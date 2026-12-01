@@ -1,19 +1,21 @@
+{{- if .Values.ingress.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ .Release.Name }}-ingress
+  name: {{ include "agent-mesh.fullname" . }}-ingress
+  labels:
+    {{- include "agent-mesh.labels" . | nindent 4 }}
   annotations:
-    cert-manager.io/cluster-issuer: {{ .Values.ingress.clusterIssuer }}
+    cert-manager.io/cluster-issuer: {{ .Values.ingress.clusterIssuer | quote }}
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-buffering: "off"
-    nginx.ingress.kubernetes.io/server-snippets: |
-      location /mcp {
-        proxy_set_header Connection '';
-        chunked_transfer_encoding off;
-      }
+    nginx.ingress.kubernetes.io/proxy-body-size: "30m"
+    {{- with .Values.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 spec:
-  ingressClassName: {{ .Values.ingress.className }}
+  ingressClassName: {{ .Values.ingress.className | quote }}
   tls:
     - secretName: {{ .Values.ingress.tlsSecretName }}
       hosts:
@@ -22,40 +24,25 @@ spec:
     - host: {{ .Values.ingress.host }}
       http:
         paths:
-{{- if .Values.dex.enabled }}
-          - path: /dex
-            pathType: Prefix
-            backend:
-              service:
-                name: {{ .Release.Name }}-dex
-                port:
-                  number: 5556
-{{- end }}
-          - path: /mcp
-            pathType: Prefix
-            backend:
-              service:
-                name: {{ .Release.Name }}-api
-                port:
-                  number: 5000
-          - path: /hubs
-            pathType: Prefix
-            backend:
-              service:
-                name: {{ .Release.Name }}-api
-                port:
-                  number: 5000
           - path: /api
             pathType: Prefix
             backend:
               service:
-                name: {{ .Release.Name }}-api
+                name: {{ include "agent-mesh.serverServiceName" . }}
                 port:
-                  number: 5000
+                  number: {{ .Values.server.port }}
+          - path: /ws
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "agent-mesh.serverServiceName" . }}
+                port:
+                  number: {{ .Values.server.port }}
           - path: /
             pathType: Prefix
             backend:
               service:
-                name: {{ .Release.Name }}-dashboard
+                name: {{ include "agent-mesh.webServiceName" . }}
                 port:
-                  number: 80
+                  number: {{ .Values.web.servicePort }}
+{{- end }}

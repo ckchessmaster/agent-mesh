@@ -1,0 +1,399 @@
+import cors from '@fastify/cors';
+import multipart from '@fastify/multipart';
+import websocket from '@fastify/websocket';
+import Fastify from 'fastify';
+import type { FastifyInstance, FastifyServerOptions } from 'fastify';
+import type { Pool } from 'pg';
+import { ZodError } from 'zod';
+import { loadConfig } from './config.js';
+import type { AppConfig } from './config.js';
+import type { Database } from './db/index.js';
+import {
+  DrizzlePushSubscriptionStore,
+  InMemoryPushSubscriptionStore,
+  WebPushService,
+} from './notifications/webpush.js';
+import type { PushSubscriptionStore } from './notifications/webpush.js';
+import { BatchDispatcher } from './batch/index.js';
+import { DrizzleRepoStore, InMemoryRepoStore } from './repos/repo-service.js';
+import type { RepoStore } from './repos/repo-service.js';
+import { registerAttachmentRoutes } from './routes/attachments.js';
+import { registerAuthRoutes } from './routes/auth.js';
+import { registerBatchRoutes } from './routes/batch.js';
+import { registerHealthRoutes } from './routes/health.js';
+import { registerProviderRoutes } from './routes/providers.js';
+import { registerPushRoutes } from './routes/push.js';
+import { registerRepoRoutes } from './routes/repos.js';
+import { registerRoutingRoutes } from './routes/routing.js';
+import { registerSessionRoutes } from './routes/sessions.js';
+import { registerShipRoutes } from './routes/ship.js';
+import {
+  createShipRunner,
+  DrizzleShipRunStore,
+  InMemoryShipRunStore,
+} from './ship/index.js';
+import type { ShipRunner, ShipRunStore } from './ship/index.js';
+import {
+  DrizzleRoutingPolicyStore,
+  InMemoryRoutingPolicyStore,
+} from './routing/policy-store.js';
+import type { RoutingPolicyStore } from './routing/policy-store.js';
+import {
+  DrizzleProviderAccountStore,
+  InMemoryProviderAccountStore,
+} from './routing/provider-store.js';
+import type { ProviderAccountStore } from './routing/provider-store.js';
+import {
+  OpenRouterBalancePoller,
+  QuotaHealthTracker,
+} from './routing/quota-health.js';
+import {
+  DrizzleUsageLedgerStore,
+  InMemoryUsageLedgerStore,
+} from './routing/usage-store.js';
+import type { UsageLedgerStore } from './routing/usage-store.js';
+import { RunnerHub } from './runner/runner-hub.js';
+import type { RunnerDispatcher } from './runner/runner-hub.js';
+import { createAuthVerifier, registerAuthHook } from './security/auth.js';
+import type { AuthVerifier, CreateAuthVerifierOptions } from './security/auth.js';
+import { SessionEventBus } from './sessions/event-bus.js';
+import { SessionOrchestrator } from './sessions/session-orchestrator.js';
+import type { SessionOrchestratorOptions } from './sessions/session-orchestrator.js';
+import {
+  DrizzleSessionStore,
+  InMemorySessionStore,
+} from './sessions/session-store.js';
+import type { SessionStore } from './sessions/session-store.js';
+import { createAttachmentStorage } from './storage/s3.js';
+import type { AttachmentStorage } from './storage/s3.js';
+
+export interface AppContext {
+  config: AppConfig;
+  db?: Database;
+  pool?: Pool;
+  repoStore: RepoStore;
+  attachmentStorage: AttachmentStorage;
+  pushSubscriptionStore: PushSubscriptionStore;
+  webPushService: WebPushService;
+  authVerifier: AuthVerifier;
+  providerStore: ProviderAccountStore;
+  policyStore: RoutingPolicyStore;
+  usageStore: UsageLedgerStore;
+  quotaHealth: QuotaHealthTracker;
+  openRouterPoller: OpenRouterBalancePoller;
+  runnerHub: RunnerHub;
+  sessionStore: SessionStore;
+  sessionEventBus: SessionEventBus;
+  sessionOrchestrator: SessionOrchestrator;
+  shipStore: ShipRunStore;
+  shipRunner: ShipRunner;
+  batchDispatcher: BatchDispatcher;
+}
+
+export type ServerPlugin = (app: FastifyInstance, ctx: AppContext) => Promise<void> | void;
+
+export interface AppDependencies {
+  config?: AppConfig;
+  db?: Database;
+  pool?: Pool;
+  repoStore?: RepoStore;
+  attachmentStorage?: AttachmentStorage;
+  pushSubscriptionStore?: PushSubscriptionStore;
+  webPushService?: WebPushService;
+  authVerifier?: AuthVerifier;
+  authOptions?: CreateAuthVerifierOptions;
+  providerStore?: ProviderAccountStore;
+  policyStore?: RoutingPolicyStore;
+  usageStore?: UsageLedgerStore;
+  quotaHealth?: QuotaHealthTracker;
+  openRouterPoller?: OpenRouterBalancePoller;
+  runnerHub?: RunnerHub;
+  runnerDispatcher?: RunnerDispatcher;
+  sessionStore?: SessionStore;
+  sessionEventBus?: SessionEventBus;
+  sessionOrchestrator?: SessionOrchestrator;
+  shipStore?: ShipRunStore;
+  shipRunner?: ShipRunner;
+  batchDispatcher?: BatchDispatcher;
+  batchFetchFn?: typeof fetch;
+  startShipPoller?: boolean;
+  onShipRequested?: SessionOrchestratorOptions['onShipRequested'];
+  now?: () => Date;
+  sseHeartbeatMs?: number;
+  /** Additional feature plugins (e.g. ship-loop, batch-homelab). */
+  plugins?: ServerPlugin[];
+  logger?: FastifyServerOptions['logger'];
+}
+
+declare module 'fastify' {
+  interface FastifyInstance {
+    ctx: AppContext;
+  }
+}
+
+export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInstance> {
+  const config = deps.config ?? loadConfig();
+  const app = Fastify({
+    logger: deps.logger ?? (config.nodeEnv !== 'test'),
+  });
+
+  const attachmentStorage = deps.attachmentStorage ?? createAttachmentStorage(config);
+
+  const repoStore =
+    deps.repoStore ??
+    (deps.db
+      ? new DrizzleRepoStore(deps.db, config.masterEncryptionKey)
+      : new InMemoryRepoStore(config.masterEncryptionKey));
+
+  const pushSubscriptionStore =
+    deps.pushSubscriptionStore ??
+    (deps.db
+      ? new DrizzlePushSubscriptionStore(deps.db)
+      : new InMemoryPushSubscriptionStore());
+
+  const webPushService =
+    deps.webPushService ??
+    new WebPushService({
+      vapidPublicKey: config.vapidPublicKey,
+      vapidPrivateKey: config.vapidPrivateKey,
+      vapidSubject: config.vapidSubject,
+      store: pushSubscriptionStore,
+    });
+
+  const authVerifier =
+    deps.authVerifier ??
+    createAuthVerifier(
+      {
+        staticApiKey: config.staticApiKey,
+        oidcIssuer: config.oidcIssuer,
+        oidcAudience: config.oidcAudience,
+        oidcClientId: config.oidcClientId,
+        oidcJwksUri: config.oidcJwksUri,
+      },
+      deps.authOptions,
+    );
+
+  const providerStore =
+    deps.providerStore ??
+    (deps.db
+      ? new DrizzleProviderAccountStore(deps.db, config.masterEncryptionKey)
+      : new InMemoryProviderAccountStore(config.masterEncryptionKey));
+
+  const policyStore =
+    deps.policyStore ??
+    (deps.db
+      ? new DrizzleRoutingPolicyStore(deps.db)
+      : new InMemoryRoutingPolicyStore());
+
+  const usageStore =
+    deps.usageStore ??
+    (deps.db
+      ? new DrizzleUsageLedgerStore(deps.db)
+      : new InMemoryUsageLedgerStore());
+
+  const quotaHealth = deps.quotaHealth ?? new QuotaHealthTracker(providerStore);
+  const openRouterPoller = deps.openRouterPoller ?? new OpenRouterBalancePoller();
+  const sessionEventBus = deps.sessionEventBus ?? new SessionEventBus();
+
+  const runnerHub =
+    deps.runnerHub ??
+    new RunnerHub({
+      runnerSharedSecret: config.runnerSharedSecret,
+      eventBus: sessionEventBus,
+      quotaHealth,
+    });
+
+  const sessionStore =
+    deps.sessionStore ??
+    (deps.db
+      ? new DrizzleSessionStore(deps.db)
+      : new InMemorySessionStore());
+
+  const shipStore =
+    deps.shipStore ??
+    (deps.db
+      ? new DrizzleShipRunStore(deps.db)
+      : new InMemoryShipRunStore());
+
+  let shipRunnerRef: ShipRunner | undefined = deps.shipRunner;
+  const resolvedRunnerDispatcher = deps.runnerDispatcher ?? runnerHub;
+
+  const sessionOrchestrator =
+    deps.sessionOrchestrator ??
+    new SessionOrchestrator({
+      sessionStore,
+      repoStore,
+      providerStore,
+      policyStore,
+      usageStore,
+      quotaHealth,
+      runnerDispatcher: resolvedRunnerDispatcher,
+      eventBus: sessionEventBus,
+      webPushService,
+      onShipRequested:
+        deps.onShipRequested ??
+        (async (session, args) => {
+          if (!shipRunnerRef) {
+            return false;
+          }
+          await shipRunnerRef.handleSlashShip(session, args);
+          return true;
+        }),
+      now: deps.now,
+    });
+
+  const shipRunner =
+    deps.shipRunner ??
+    createShipRunner({
+      shipStore,
+      sessionStore,
+      repoStore,
+      runnerDispatcher: resolvedRunnerDispatcher,
+      sessionOrchestrator,
+      eventBus: sessionEventBus,
+      webPushService,
+      now: deps.now,
+    });
+  shipRunnerRef = shipRunner;
+
+  const batchDispatcher =
+    deps.batchDispatcher ??
+    new BatchDispatcher({
+      sessionStore,
+      repoStore,
+      sessionOrchestrator,
+    });
+
+  const ctx: AppContext = {
+    config,
+    db: deps.db,
+    pool: deps.pool,
+    repoStore,
+    attachmentStorage,
+    pushSubscriptionStore,
+    webPushService,
+    authVerifier,
+    providerStore,
+    policyStore,
+    usageStore,
+    quotaHealth,
+    openRouterPoller,
+    runnerHub,
+    sessionStore,
+    sessionEventBus,
+    sessionOrchestrator,
+    shipStore,
+    shipRunner,
+    batchDispatcher,
+  };
+
+  app.decorate('ctx', ctx);
+
+  if (deps.startShipPoller ?? config.nodeEnv !== 'test') {
+    shipRunner.start();
+  }
+
+  app.addHook('onClose', async () => {
+    shipRunner.stop();
+    runnerHub.closeAll();
+    sessionEventBus.clear();
+  });
+
+  // Core Fastify plugins
+  await app.register(cors, {
+    origin: config.corsOrigin ?? true,
+    credentials: true,
+  });
+
+  await app.register(multipart, {
+    limits: {
+      fileSize: config.maxAttachmentBytes,
+      files: 5,
+    },
+  });
+
+  await app.register(websocket);
+
+  // Consistent Zod validation error formatting
+  app.setErrorHandler((err, _request, reply) => {
+    if (err instanceof ZodError) {
+      return reply.code(400).send({
+        error: 'validation_error',
+        message: 'Request validation failed',
+        issues: err.issues,
+      });
+    }
+
+    const statusCode =
+      typeof (err as { statusCode?: unknown }).statusCode === 'number'
+        ? (err as { statusCode: number }).statusCode
+        : 500;
+
+    if (statusCode >= 500) {
+      app.log.error(err);
+    }
+
+    const errMessage = err instanceof Error ? err.message : 'Request failed';
+
+    return reply.code(statusCode).send({
+      error: statusCode >= 500 ? 'internal_server_error' : 'request_error',
+      message: statusCode >= 500 ? 'Internal server error' : errMessage,
+    });
+  });
+
+  // Global authentication hook (public paths bypass automatically)
+  registerAuthHook(app, authVerifier);
+
+  // Core routes
+  registerHealthRoutes(app, {
+    pool: deps.pool,
+    attachmentStorage,
+  });
+  registerAuthRoutes(app, authVerifier);
+  registerRepoRoutes(app, repoStore);
+  registerAttachmentRoutes(app, attachmentStorage, {
+    maxAttachmentBytes: config.maxAttachmentBytes,
+  });
+  registerPushRoutes(app, webPushService);
+
+  // Runner WebSocket hub + Model Router + Session Orchestrator routes
+  runnerHub.registerRoutes(app);
+  registerProviderRoutes(app, {
+    providerStore,
+    policyStore,
+    usageStore,
+    quotaHealth,
+    openRouterPoller,
+    now: deps.now,
+  });
+  registerRoutingRoutes(app, {
+    policyStore,
+    usageStore,
+    now: deps.now,
+  });
+  registerSessionRoutes(app, {
+    sessionStore,
+    orchestrator: sessionOrchestrator,
+    eventBus: sessionEventBus,
+    sseHeartbeatMs: deps.sseHeartbeatMs,
+  });
+  registerShipRoutes(app, {
+    shipRunner,
+    shipStore,
+  });
+  registerBatchRoutes(app, {
+    batchDispatcher,
+    repoStore,
+    masterKey: config.masterEncryptionKey,
+    fetchFn: deps.batchFetchFn,
+  });
+
+  // Register downstream feature plugins cleanly
+  if (deps.plugins) {
+    for (const plugin of deps.plugins) {
+      await plugin(app, ctx);
+    }
+  }
+
+  return app;
+}

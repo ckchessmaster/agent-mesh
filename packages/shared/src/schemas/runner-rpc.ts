@@ -1,0 +1,300 @@
+import { z } from 'zod';
+import {
+  HarnessTypeSchema,
+  ProviderHealthStateSchema,
+  RoutingTierSchema,
+  SessionModeSchema,
+  SessionPhaseSchema,
+  ShipPolicySchema,
+} from './domain.js';
+import { RunnerTurnEventSchema } from './events.js';
+
+// ---------------------------------------------------------------------------
+// Supporting RPC Schemas
+// ---------------------------------------------------------------------------
+
+export const RunnerCapabilitySchema = z.object({
+  harness: HarnessTypeSchema,
+  available: z.boolean(),
+  version: z.string().nullable().optional(),
+  binaryPath: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+export type RunnerCapability = z.infer<typeof RunnerCapabilitySchema>;
+
+export const GitFileChangeSchema = z.object({
+  path: z.string().min(1),
+  oldPath: z.string().optional(),
+  status: z.enum(['added', 'modified', 'deleted', 'renamed', 'untracked']),
+  additions: z.number().int().nonnegative().default(0),
+  deletions: z.number().int().nonnegative().default(0),
+});
+export type GitFileChange = z.infer<typeof GitFileChangeSchema>;
+
+export const TurnUsageSummarySchema = z.object({
+  inputTokens: z.number().int().nonnegative().default(0),
+  outputTokens: z.number().int().nonnegative().default(0),
+  cacheReadTokens: z.number().int().nonnegative().default(0),
+  cacheWriteTokens: z.number().int().nonnegative().default(0),
+  estimatedCostUsd: z.number().nonnegative().default(0),
+});
+export type TurnUsageSummary = z.infer<typeof TurnUsageSummarySchema>;
+
+export const ProviderHealthReportItemSchema = z.object({
+  accountId: z.string().min(1).optional(),
+  harness: HarnessTypeSchema,
+  healthState: ProviderHealthStateSchema,
+  detail: z.string().optional(),
+  httpStatus: z.number().int().nullable().optional(),
+  cooldownSeconds: z.number().int().nonnegative().optional(),
+  remainingPct: z.number().min(0).max(100).optional(),
+  checkedAt: z.string().datetime(),
+});
+export type ProviderHealthReportItem = z.infer<typeof ProviderHealthReportItemSchema>;
+
+export const ShipActionTypeSchema = z.enum([
+  'push',
+  'create_pr',
+  'check_ci',
+  'merge_pr',
+  'create_release',
+  'full_ship',
+]);
+export type ShipActionType = z.infer<typeof ShipActionTypeSchema>;
+
+// ---------------------------------------------------------------------------
+// Runner -> Server WebSocket RPC Messages
+// ---------------------------------------------------------------------------
+
+export const RunnerHelloMessageSchema = z.object({
+  type: z.literal('runner_hello'),
+  runnerId: z.string().min(1),
+  hostname: z.string().min(1),
+  platform: z.string().min(1),
+  version: z.string().min(1),
+  capabilities: z.array(RunnerCapabilitySchema),
+  activeTurnIds: z.array(z.string().min(1)).default([]),
+  timestamp: z.string().datetime(),
+});
+
+export const RunnerHeartbeatMessageSchema = z.object({
+  type: z.literal('runner_heartbeat'),
+  runnerId: z.string().min(1),
+  activeTurnIds: z.array(z.string().min(1)).default([]),
+  cpuLoad: z.number().nonnegative().optional(),
+  freeMemoryMb: z.number().nonnegative().optional(),
+  diskFreeMb: z.number().nonnegative().optional(),
+  timestamp: z.string().datetime(),
+});
+
+export const RunnerTurnEventMessageSchema = z.object({
+  type: z.literal('turn_event'),
+  runnerId: z.string().min(1),
+  event: RunnerTurnEventSchema,
+});
+
+export const RunnerTurnResultMessageSchema = z.object({
+  type: z.literal('turn_result'),
+  requestId: z.string().min(1),
+  sessionId: z.string().min(1),
+  turnId: z.string().min(1),
+  status: z.enum(['completed', 'failed', 'cancelled']),
+  finalText: z.string().optional(),
+  externalSessionId: z.string().nullable().optional(),
+  usage: TurnUsageSummarySchema.optional(),
+  error: z.string().nullable().optional(),
+  errorCode: z.string().nullable().optional(),
+  httpStatus: z.number().int().nullable().optional(),
+  durationMs: z.number().int().nonnegative(),
+});
+
+export const RunnerDiffResultMessageSchema = z.object({
+  type: z.literal('diff_result'),
+  requestId: z.string().min(1),
+  sessionId: z.string().min(1),
+  branchName: z.string().nullable().optional(),
+  baseBranch: z.string().nullable().optional(),
+  files: z.array(GitFileChangeSchema).default([]),
+  patch: z.string().default(''),
+  truncated: z.boolean().default(false),
+  error: z.string().nullable().optional(),
+});
+
+export const RunnerCommandResultMessageSchema = z.object({
+  type: z.literal('command_result'),
+  requestId: z.string().min(1),
+  sessionId: z.string().min(1).optional(),
+  command: z.string().min(1),
+  exitCode: z.number().int(),
+  stdout: z.string().default(''),
+  stderr: z.string().default(''),
+  durationMs: z.number().int().nonnegative(),
+  error: z.string().nullable().optional(),
+});
+
+export const RunnerWorktreeGcResultMessageSchema = z.object({
+  type: z.literal('worktree_gc_result'),
+  requestId: z.string().min(1),
+  removedPaths: z.array(z.string()).default([]),
+  keptPaths: z.array(z.string()).default([]),
+  errors: z
+    .array(
+      z.object({
+        path: z.string(),
+        error: z.string(),
+      }),
+    )
+    .default([]),
+});
+
+export const RunnerProviderHealthReportMessageSchema = z.object({
+  type: z.literal('provider_health_report'),
+  runnerId: z.string().min(1),
+  reports: z.array(ProviderHealthReportItemSchema),
+});
+
+export const RunnerTerminalOutputMessageSchema = z.object({
+  type: z.literal('terminal_output'),
+  terminalId: z.string().min(1),
+  sessionId: z.string().min(1),
+  data: z.string(),
+});
+
+export const RunnerTerminalExitMessageSchema = z.object({
+  type: z.literal('terminal_exit'),
+  terminalId: z.string().min(1),
+  sessionId: z.string().min(1),
+  exitCode: z.number().int().nullable().optional(),
+  signal: z.string().nullable().optional(),
+});
+
+export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
+  RunnerHelloMessageSchema,
+  RunnerHeartbeatMessageSchema,
+  RunnerTurnEventMessageSchema,
+  RunnerTurnResultMessageSchema,
+  RunnerDiffResultMessageSchema,
+  RunnerCommandResultMessageSchema,
+  RunnerWorktreeGcResultMessageSchema,
+  RunnerProviderHealthReportMessageSchema,
+  RunnerTerminalOutputMessageSchema,
+  RunnerTerminalExitMessageSchema,
+]);
+
+export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
+export type RunnerToServerMessageType = RunnerToServerMessage['type'];
+
+// ---------------------------------------------------------------------------
+// Server -> Runner WebSocket RPC Messages
+// ---------------------------------------------------------------------------
+
+export const ServerDispatchTurnMessageSchema = z.object({
+  type: z.literal('dispatch_turn'),
+  requestId: z.string().min(1),
+  sessionId: z.string().min(1),
+  turnId: z.string().min(1),
+  repoLocalPath: z.string().min(1),
+  repoRemoteUrl: z.string().min(1),
+  worktreePath: z.string().min(1),
+  branchName: z.string().min(1),
+  baseBranch: z.string().min(1),
+  harness: HarnessTypeSchema,
+  accountId: z.string().min(1),
+  model: z.string().min(1),
+  tier: RoutingTierSchema,
+  phase: SessionPhaseSchema,
+  mode: SessionModeSchema,
+  prompt: z.string(),
+  handoffBrief: z.string().nullable().optional(),
+  externalSessionId: z.string().nullable().optional(),
+  cliProfile: z.string().nullable().optional(),
+  baseUrl: z.string().url().nullable().optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  attachmentPaths: z.array(z.string()).default([]),
+  homelabContextEnabled: z.boolean().default(false),
+  homelabNamespaces: z.array(z.string()).default([]),
+  timeoutMs: z.number().int().positive().optional(),
+});
+
+export const ServerCancelTurnMessageSchema = z.object({
+  type: z.literal('cancel_turn'),
+  requestId: z.string().min(1),
+  sessionId: z.string().min(1),
+  turnId: z.string().min(1),
+  reason: z.string().optional(),
+});
+
+export const ServerRequestDiffMessageSchema = z.object({
+  type: z.literal('request_diff'),
+  requestId: z.string().min(1),
+  sessionId: z.string().min(1),
+  worktreePath: z.string().min(1),
+  baseBranch: z.string().min(1),
+  includeUntracked: z.boolean().default(true),
+  maxBytes: z.number().int().positive().optional(),
+});
+
+export const ServerRequestWorktreeCleanupMessageSchema = z.object({
+  type: z.literal('request_worktree_cleanup'),
+  requestId: z.string().min(1),
+  repoLocalPath: z.string().min(1),
+  worktreePaths: z.array(z.string().min(1)).optional(),
+  olderThanHours: z.number().nonnegative().optional(),
+  pruneAllMerged: z.boolean().default(false),
+});
+
+export const ServerRequestShipActionMessageSchema = z.object({
+  type: z.literal('request_ship_action'),
+  requestId: z.string().min(1),
+  shipRunId: z.string().min(1),
+  sessionId: z.string().min(1),
+  worktreePath: z.string().min(1),
+  branchName: z.string().min(1),
+  baseBranch: z.string().min(1),
+  action: ShipActionTypeSchema,
+  policy: ShipPolicySchema,
+  prTitle: z.string().optional(),
+  prBody: z.string().optional(),
+  prNumber: z.number().int().positive().optional(),
+  releaseVersion: z.string().optional(),
+  releaseNotes: z.string().optional(),
+});
+
+export const ServerTerminalOpenMessageSchema = z.object({
+  type: z.literal('terminal_open'),
+  requestId: z.string().min(1),
+  terminalId: z.string().min(1),
+  sessionId: z.string().min(1),
+  cwd: z.string().min(1),
+  cols: z.number().int().positive().default(120),
+  rows: z.number().int().positive().default(32),
+  shell: z.string().optional(),
+});
+
+export const ServerTerminalInputMessageSchema = z.object({
+  type: z.literal('terminal_input'),
+  terminalId: z.string().min(1),
+  data: z.string(),
+  cols: z.number().int().positive().optional(),
+  rows: z.number().int().positive().optional(),
+});
+
+export const ServerTerminalCloseMessageSchema = z.object({
+  type: z.literal('terminal_close'),
+  terminalId: z.string().min(1),
+  signal: z.string().optional(),
+});
+
+export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
+  ServerDispatchTurnMessageSchema,
+  ServerCancelTurnMessageSchema,
+  ServerRequestDiffMessageSchema,
+  ServerRequestWorktreeCleanupMessageSchema,
+  ServerRequestShipActionMessageSchema,
+  ServerTerminalOpenMessageSchema,
+  ServerTerminalInputMessageSchema,
+  ServerTerminalCloseMessageSchema,
+]);
+
+export type ServerToRunnerMessage = z.infer<typeof ServerToRunnerMessageSchema>;
+export type ServerToRunnerMessageType = ServerToRunnerMessage['type'];

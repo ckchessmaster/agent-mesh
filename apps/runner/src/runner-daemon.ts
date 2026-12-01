@@ -1,0 +1,801 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  HarnessTypeSchema,
+  type HarnessType,
+  type RunnerCapability,
+  type RunnerToServerMessage,
+  type RunnerTurnEvent,
+  type ServerToRunnerMessage,
+  type TurnUsageSummary,
+} from '@agentmesh/shared';
+import type { RunnerConfig } from './config.js';
+import {
+  GitWorktreeManager,
+  deriveRepoSlug,
+} from './git/worktree-manager.js';
+import { HarnessTurnExecutor } from './harnesses/index.js';
+import { execInProcessGroup } from './process/kill-tree.js';
+import { TerminalManager } from './process/terminal-manager.js';
+import { RunnerWsClient, type RunnerWsClientLogger } from './ws/runner-client.js';
+
+export type ServerDispatchTurnMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'dispatch_turn' }
+>;
+export type ServerCancelTurnMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'cancel_turn' }
+>;
+export type ServerRequestDiffMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'request_diff' }
+>;
+export type ServerRequestWorktreeCleanupMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'request_worktree_cleanup' }
+>;
+export type ServerRequestShipActionMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'request_ship_action' }
+>;
+export type ServerTerminalOpenMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'terminal_open' }
+>;
+export type ServerTerminalInputMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'terminal_input' }
+>;
+export type ServerTerminalCloseMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'terminal_close' }
+>;
+
+export interface TurnExecutionRequest extends ServerDispatchTurnMessage {
+  /** Resolved worktree directory guaranteed to exist on disk when autoPrepareWorktree is enabled. */
+  worktreePath: string;
+  /** Active git branch checked out in the worktree. */
+  branchName: string;
+  /** Runner identifier executing this turn. */
+  runnerId: string;
+}
+
+export interface TurnExecutionResult {
+  status: 'completed' | 'failed' | 'cancelled';
+  finalText?: string;
+  externalSessionId?: string | null;
+  usage?: TurnUsageSummary;
+  error?: string | null;
+  errorCode?: string | null;
+  httpStatus?: number | null;
+}
+
+export type TurnEventCallback = (event: RunnerTurnEvent) => void;
+
+/**
+ * Pluggable turn execution contract consumed by `RunnerDaemon` and implemented by `v3-cli-harnesses`.
+ */
+export interface TurnExecutor {
+  executeTurn(
+    req: TurnExecutionRequest,
+    onEvent: TurnEventCallback,
+    signal: AbortSignal,
+  ): Promise<TurnExecutionResult>;
+}
+
+export interface ShipActionOutcome {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  error?: string | null;
+}
+
+export type ShipActionHandler = (
+  req: ServerRequestShipActionMessage,
+  worktreeManager: GitWorktreeManager,
+  signal: AbortSignal,
+) => Promise<ShipActionOutcome>;
+
+export type CapabilityDetector = () => Promise<RunnerCapability[]>;
+
+export interface RunnerDaemonOptions {
+  config: RunnerConfig;
+  turnExecutor?: TurnExecutor;
+  worktreeManager?: GitWorktreeManager;
+  terminalManager?: TerminalManager;
+  shipActionHandler?: ShipActionHandler;
+  detectCapabilities?: CapabilityDetector;
+  /** Automatically ensure bare mirror + session worktree before running a turn (default true). */
+  autoPrepareWorktree?: boolean;
+  /** Restrict terminal cwds to `config.workspacesRoot` (default true). */
+  enforceTerminalWorkspaceRoot?: boolean;
+  /** Override WS client reconnect timings (useful in tests). */
+  wsReconnectOptions?: {
+    initialReconnectDelayMs?: number;
+    maxReconnectDelayMs?: number;
+    reconnectFactor?: number;
+    reconnectJitterRatio?: number;
+  };
+  runnerVersion?: string;
+  onConnected?: () => void;
+  onDisconnected?: (code: number, reason: string) => void;
+  logger?: RunnerWsClientLogger;
+}
+
+export interface RunnerDaemonStatus {
+  runnerId: string;
+  connected: boolean;
+  maxConcurrentTurns: number;
+  activeTurnIds: string[];
+  activeTerminals: number;
+  activeWorktrees: number;
+  diskFreeMb?: number;
+}
+
+interface ActiveTurnRecord {
+  turnId: string;
+  sessionId: string;
+  requestId: string;
+  controller: AbortController;
+  startedAt: number;
+}
+
+const HARNESS_BINARIES: Record<HarnessType, string> = {
+  agy: 'agy',
+  copilot: 'copilot',
+  claude: 'claude',
+  codex: 'codex',
+};
+
+const DEFAULT_RUNNER_VERSION = '3.0.0';
+
+async function findExecutableInPath(binaryName: string): Promise<string | null> {
+  const pathEnv = process.env.PATH ?? '';
+  const dirs = pathEnv.split(path.delimiter).filter((dir) => dir.length > 0);
+  const extensions =
+    process.platform === 'win32'
+      ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';')
+      : [''];
+
+  for (const dir of dirs) {
+    for (const ext of extensions) {
+      const candidate = path.join(dir, `${binaryName}${ext}`);
+      try {
+        await fs.access(candidate, fs.constants.X_OK);
+        return candidate;
+      } catch {
+        // Keep searching PATH
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Probes PATH for installed CLI binaries (`agy`, `copilot`, `claude`, `codex`)
+ * and captures their version string when available.
+ */
+export async function detectRunnerCapabilities(): Promise<RunnerCapability[]> {
+  return Promise.all(
+    HarnessTypeSchema.options.map(async (harness): Promise<RunnerCapability> => {
+      const binaryName = HARNESS_BINARIES[harness];
+      const binaryPath = await findExecutableInPath(binaryName);
+      if (!binaryPath) {
+        return {
+          harness,
+          available: false,
+          binaryPath: null,
+          version: null,
+        };
+      }
+
+      try {
+        const res = await execInProcessGroup(binaryPath, ['--version'], {
+          timeoutMs: 2_500,
+          graceMs: 500,
+        });
+        const firstLine = (res.stdout || res.stderr)
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l.length > 0);
+        return {
+          harness,
+          available: true,
+          binaryPath,
+          version: firstLine ?? null,
+        };
+      } catch (err) {
+        return {
+          harness,
+          available: true,
+          binaryPath,
+          version: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }),
+  );
+}
+
+/**
+ * Default placeholder TurnExecutor used when no CLI harness executor has been injected yet.
+ */
+export class UnconfiguredTurnExecutor implements TurnExecutor {
+  async executeTurn(req: TurnExecutionRequest): Promise<TurnExecutionResult> {
+    return {
+      status: 'failed',
+      error: `No TurnExecutor registered for harness "${req.harness}"`,
+      errorCode: 'TURN_EXECUTOR_UNCONFIGURED',
+    };
+  }
+}
+
+async function defaultShipActionHandler(
+  req: ServerRequestShipActionMessage,
+  worktreeManager: GitWorktreeManager,
+): Promise<ShipActionOutcome> {
+  if (req.action === 'push') {
+    const commitMsg = req.prTitle?.trim() || `AgentMesh ship push (${req.branchName})`;
+    const res = await worktreeManager.commitAndPush(req.worktreePath, req.branchName, commitMsg);
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify(res),
+      stderr: '',
+    };
+  }
+
+  return {
+    exitCode: 1,
+    stdout: '',
+    stderr: `Ship action "${req.action}" requires a registered shipActionHandler`,
+    error: `Unsupported ship action "${req.action}"`,
+  };
+}
+
+async function getDiskFreeMb(targetPath: string): Promise<number | undefined> {
+  const candidates = [targetPath, path.dirname(targetPath), process.cwd()];
+  for (const candidate of candidates) {
+    try {
+      const stats = await fs.statfs(candidate);
+      const freeBytes = Number(stats.bavail) * Number(stats.bsize);
+      if (Number.isFinite(freeBytes) && freeBytes >= 0) {
+        return Math.floor(freeBytes / (1024 * 1024));
+      }
+    } catch {
+      // Try next fallback directory
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Main warm pooled runner daemon coordinating WebSocket RPCs, concurrency limits,
+ * active-turn cancellation, git worktrees, and scoped terminal sessions.
+ */
+export class RunnerDaemon {
+  readonly config: RunnerConfig;
+  readonly worktreeManager: GitWorktreeManager;
+  readonly terminalManager: TerminalManager;
+  readonly wsClient: RunnerWsClient;
+
+  private readonly turnExecutor: TurnExecutor;
+  private readonly shipActionHandler: ShipActionHandler;
+  private readonly detectCapabilities: CapabilityDetector;
+  private readonly autoPrepareWorktree: boolean;
+  private readonly runnerVersion: string;
+  private readonly activeTurns = new Map<string, ActiveTurnRecord>();
+  private readonly activeShipControllers = new Map<string, AbortController>();
+  private cachedCapabilities: RunnerCapability[] | null = null;
+
+  constructor(options: RunnerDaemonOptions) {
+    this.config = options.config;
+    this.worktreeManager =
+      options.worktreeManager ??
+      new GitWorktreeManager({ workspacesRoot: this.config.workspacesRoot });
+    this.terminalManager =
+      options.terminalManager ??
+      new TerminalManager({
+        allowedRoot:
+          options.enforceTerminalWorkspaceRoot === false
+            ? undefined
+            : this.config.workspacesRoot,
+      });
+    this.turnExecutor =
+      options.turnExecutor ??
+      new HarnessTurnExecutor({ stateRoot: this.config.stateRoot });
+    this.shipActionHandler = options.shipActionHandler ?? defaultShipActionHandler;
+    this.detectCapabilities = options.detectCapabilities ?? detectRunnerCapabilities;
+    this.autoPrepareWorktree = options.autoPrepareWorktree ?? true;
+    this.runnerVersion = options.runnerVersion ?? DEFAULT_RUNNER_VERSION;
+
+    this.wsClient = new RunnerWsClient({
+      serverWsUrl: this.config.serverWsUrl,
+      sharedSecret: this.config.runnerSharedSecret,
+      runnerId: this.config.runnerId,
+      heartbeatIntervalMs: this.config.heartbeatIntervalMs,
+      buildHello: () => this.buildHelloMessage(),
+      buildHeartbeat: () => this.buildHeartbeatMessage(),
+      onMessage: (message) => this.handleServerMessage(message),
+      onConnected: options.onConnected,
+      onDisconnected: options.onDisconnected,
+      logger: options.logger,
+      ...options.wsReconnectOptions,
+    });
+  }
+
+  get activeTurnCount(): number {
+    return this.activeTurns.size;
+  }
+
+  getActiveTurnIds(): string[] {
+    return Array.from(this.activeTurns.keys());
+  }
+
+  async getStatus(): Promise<RunnerDaemonStatus> {
+    const [worktrees, diskFreeMb] = await Promise.all([
+      this.worktreeManager.listSessionWorktrees(),
+      getDiskFreeMb(this.config.workspacesRoot),
+    ]);
+    return {
+      runnerId: this.config.runnerId,
+      connected: this.wsClient.isConnected,
+      maxConcurrentTurns: this.config.maxConcurrentTurns,
+      activeTurnIds: this.getActiveTurnIds(),
+      activeTerminals: this.terminalManager.activeCount,
+      activeWorktrees: worktrees.length,
+      diskFreeMb,
+    };
+  }
+
+  start(): void {
+    this.wsClient.start();
+  }
+
+  async stop(): Promise<void> {
+    for (const record of this.activeTurns.values()) {
+      record.controller.abort('Runner shutting down');
+    }
+    for (const controller of this.activeShipControllers.values()) {
+      controller.abort('Runner shutting down');
+    }
+    await this.terminalManager.closeAll();
+    await this.wsClient.stop();
+  }
+
+  private async buildHelloMessage(): Promise<
+    Extract<RunnerToServerMessage, { type: 'runner_hello' }>
+  > {
+    if (!this.cachedCapabilities) {
+      this.cachedCapabilities = await this.detectCapabilities();
+    }
+    return {
+      type: 'runner_hello',
+      runnerId: this.config.runnerId,
+      hostname: os.hostname() || 'localhost',
+      platform: process.platform,
+      version: this.runnerVersion,
+      capabilities: this.cachedCapabilities,
+      activeTurnIds: this.getActiveTurnIds(),
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  private async buildHeartbeatMessage(): Promise<
+    Extract<RunnerToServerMessage, { type: 'runner_heartbeat' }>
+  > {
+    const load1m = os.loadavg()[0] ?? 0;
+    const freeMemoryMb = Math.floor(os.freemem() / (1024 * 1024));
+    const diskFreeMb = await getDiskFreeMb(this.config.workspacesRoot);
+
+    return {
+      type: 'runner_heartbeat',
+      runnerId: this.config.runnerId,
+      activeTurnIds: this.getActiveTurnIds(),
+      cpuLoad: Math.max(0, Number(load1m.toFixed(2))),
+      freeMemoryMb: Math.max(0, freeMemoryMb),
+      ...(diskFreeMb !== undefined ? { diskFreeMb } : {}),
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  private async handleServerMessage(message: ServerToRunnerMessage): Promise<void> {
+    switch (message.type) {
+      case 'dispatch_turn':
+        void this.handleDispatchTurn(message);
+        break;
+      case 'cancel_turn':
+        this.handleCancelTurn(message);
+        break;
+      case 'request_diff':
+        await this.handleRequestDiff(message);
+        break;
+      case 'request_worktree_cleanup':
+        await this.handleRequestWorktreeCleanup(message);
+        break;
+      case 'request_ship_action':
+        void this.handleRequestShipAction(message);
+        break;
+      case 'terminal_open':
+        await this.handleTerminalOpen(message);
+        break;
+      case 'terminal_input':
+        this.handleTerminalInput(message);
+        break;
+      case 'terminal_close':
+        await this.handleTerminalClose(message);
+        break;
+    }
+  }
+
+  private async handleDispatchTurn(message: ServerDispatchTurnMessage): Promise<void> {
+    if (this.activeTurns.has(message.turnId)) {
+      this.wsClient.send({
+        type: 'turn_result',
+        requestId: message.requestId,
+        sessionId: message.sessionId,
+        turnId: message.turnId,
+        status: 'failed',
+        error: `Turn "${message.turnId}" is already executing on runner "${this.config.runnerId}"`,
+        errorCode: 'DUPLICATE_TURN',
+        durationMs: 0,
+      });
+      return;
+    }
+
+    if (this.activeTurns.size >= this.config.maxConcurrentTurns) {
+      this.wsClient.send({
+        type: 'turn_result',
+        requestId: message.requestId,
+        sessionId: message.sessionId,
+        turnId: message.turnId,
+        status: 'failed',
+        error: `Runner "${this.config.runnerId}" at concurrency capacity (${this.config.maxConcurrentTurns})`,
+        errorCode: 'RUNNER_AT_CAPACITY',
+        durationMs: 0,
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    const record: ActiveTurnRecord = {
+      turnId: message.turnId,
+      sessionId: message.sessionId,
+      requestId: message.requestId,
+      controller,
+      startedAt,
+    };
+    this.activeTurns.set(message.turnId, record);
+
+    const timeoutHandle =
+      message.timeoutMs && message.timeoutMs > 0
+        ? setTimeout(() => {
+            controller.abort(`Turn timed out after ${message.timeoutMs}ms`);
+          }, message.timeoutMs)
+        : null;
+
+    let emittedCancelledEvent = false;
+    const onEvent: TurnEventCallback = (event) => {
+      if (event.type === 'turn_cancelled') {
+        emittedCancelledEvent = true;
+      }
+      this.wsClient.send({
+        type: 'turn_event',
+        runnerId: this.config.runnerId,
+        event,
+      });
+    };
+
+    try {
+      let resolvedWorktreePath = message.worktreePath;
+      let resolvedBranchName = message.branchName;
+
+      if (this.autoPrepareWorktree) {
+        const cloneSource = message.repoRemoteUrl || message.repoLocalPath;
+        const repoSlug = deriveRepoSlug(cloneSource);
+        const pat = message.env?.AGENTMESH_GIT_PAT;
+        const wt = await this.worktreeManager.ensureWorktree({
+          sessionId: message.sessionId,
+          repoSlug,
+          cloneUrl: cloneSource,
+          baseBranch: message.baseBranch,
+          branchName: message.branchName,
+          worktreePath: message.worktreePath,
+          pat,
+        });
+        resolvedWorktreePath = wt.worktreePath;
+        resolvedBranchName = wt.branchName;
+      }
+
+      if (controller.signal.aborted) {
+        throw new Error(
+          typeof controller.signal.reason === 'string'
+            ? controller.signal.reason
+            : 'Turn cancelled before execution',
+        );
+      }
+
+      const execReq: TurnExecutionRequest = {
+        ...message,
+        worktreePath: resolvedWorktreePath,
+        branchName: resolvedBranchName,
+        runnerId: this.config.runnerId,
+      };
+
+      const outcome = await this.turnExecutor.executeTurn(execReq, onEvent, controller.signal);
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const finalStatus = controller.signal.aborted ? 'cancelled' : outcome.status;
+
+      if (finalStatus === 'cancelled' && !emittedCancelledEvent) {
+        onEvent({
+          type: 'turn_cancelled',
+          sessionId: message.sessionId,
+          turnId: message.turnId,
+          reason:
+            typeof controller.signal.reason === 'string'
+              ? controller.signal.reason
+              : outcome.error ?? 'Cancelled',
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      this.wsClient.send({
+        type: 'turn_result',
+        requestId: message.requestId,
+        sessionId: message.sessionId,
+        turnId: message.turnId,
+        status: finalStatus,
+        ...(outcome.finalText !== undefined ? { finalText: outcome.finalText } : {}),
+        ...(outcome.externalSessionId !== undefined
+          ? { externalSessionId: outcome.externalSessionId }
+          : {}),
+        ...(outcome.usage ? { usage: outcome.usage } : {}),
+        ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+        ...(outcome.errorCode !== undefined ? { errorCode: outcome.errorCode } : {}),
+        ...(outcome.httpStatus !== undefined ? { httpStatus: outcome.httpStatus } : {}),
+        durationMs,
+      });
+    } catch (err) {
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const wasAborted = controller.signal.aborted;
+      const errMessage = err instanceof Error ? err.message : String(err);
+
+      if (wasAborted && !emittedCancelledEvent) {
+        onEvent({
+          type: 'turn_cancelled',
+          sessionId: message.sessionId,
+          turnId: message.turnId,
+          reason:
+            typeof controller.signal.reason === 'string'
+              ? controller.signal.reason
+              : errMessage,
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      this.wsClient.send({
+        type: 'turn_result',
+        requestId: message.requestId,
+        sessionId: message.sessionId,
+        turnId: message.turnId,
+        status: wasAborted ? 'cancelled' : 'failed',
+        error: wasAborted
+          ? typeof controller.signal.reason === 'string'
+            ? controller.signal.reason
+            : errMessage
+          : errMessage,
+        errorCode: wasAborted ? 'TURN_CANCELLED' : 'TURN_EXECUTION_ERROR',
+        durationMs,
+      });
+    } finally {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+      }
+      if (this.activeTurns.get(message.turnId) === record) {
+        this.activeTurns.delete(message.turnId);
+      }
+    }
+  }
+
+  private handleCancelTurn(message: ServerCancelTurnMessage): void {
+    const active = this.activeTurns.get(message.turnId);
+    if (!active) {
+      return;
+    }
+    active.controller.abort(message.reason ?? 'Cancelled by server');
+  }
+
+  private async handleRequestDiff(message: ServerRequestDiffMessage): Promise<void> {
+    try {
+      const diff = await this.worktreeManager.getWorktreeDiff(
+        message.worktreePath,
+        message.baseBranch,
+        {
+          includeUntracked: message.includeUntracked,
+          maxBytes: message.maxBytes,
+        },
+      );
+      this.wsClient.send({
+        type: 'diff_result',
+        requestId: message.requestId,
+        sessionId: message.sessionId,
+        branchName: diff.branch,
+        baseBranch: message.baseBranch,
+        files: diff.filesChanged,
+        patch: diff.unifiedDiff,
+        truncated: diff.truncated,
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'diff_result',
+        requestId: message.requestId,
+        sessionId: message.sessionId,
+        baseBranch: message.baseBranch,
+        files: [],
+        patch: '',
+        truncated: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleRequestWorktreeCleanup(
+    message: ServerRequestWorktreeCleanupMessage,
+  ): Promise<void> {
+    if (message.worktreePaths && message.worktreePaths.length > 0) {
+      const removedPaths: string[] = [];
+      const keptPaths: string[] = [];
+      const errors: Array<{ path: string; error: string }> = [];
+
+      const activePaths = new Set(
+        Array.from(this.activeTurns.values()).map((t) =>
+          this.worktreeManager.getSessionWorktreePath(t.sessionId),
+        ),
+      );
+
+      for (const targetPath of message.worktreePaths) {
+        const resolved = path.resolve(targetPath);
+        if (activePaths.has(resolved)) {
+          keptPaths.push(resolved);
+          continue;
+        }
+        try {
+          const removed = await this.worktreeManager.removeWorktreeByPath(resolved);
+          if (removed) {
+            removedPaths.push(resolved);
+          } else {
+            keptPaths.push(resolved);
+          }
+        } catch (err) {
+          errors.push({
+            path: resolved,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      this.wsClient.send({
+        type: 'worktree_gc_result',
+        requestId: message.requestId,
+        removedPaths,
+        keptPaths,
+        errors,
+      });
+      return;
+    }
+
+    const activeSessionIds = Array.from(this.activeTurns.values()).map((t) => t.sessionId);
+    const ttlHours = message.olderThanHours ?? this.config.worktreeTtlHours;
+    const gcResult = await this.worktreeManager.gcWorktrees(activeSessionIds, ttlHours);
+    this.wsClient.send({
+      type: 'worktree_gc_result',
+      requestId: message.requestId,
+      removedPaths: gcResult.removedPaths,
+      keptPaths: gcResult.keptPaths,
+      errors: gcResult.errors,
+    });
+  }
+
+  private async handleRequestShipAction(
+    message: ServerRequestShipActionMessage,
+  ): Promise<void> {
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    this.activeShipControllers.set(message.requestId, controller);
+
+    try {
+      const outcome = await this.shipActionHandler(
+        message,
+        this.worktreeManager,
+        controller.signal,
+      );
+      this.wsClient.send({
+        type: 'command_result',
+        requestId: message.requestId,
+        sessionId: message.sessionId,
+        command: `ship:${message.action}`,
+        exitCode: outcome.exitCode,
+        stdout: outcome.stdout,
+        stderr: outcome.stderr,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'command_result',
+        requestId: message.requestId,
+        sessionId: message.sessionId,
+        command: `ship:${message.action}`,
+        exitCode: 1,
+        stdout: '',
+        stderr: err instanceof Error ? err.message : String(err),
+        durationMs: Math.max(0, Date.now() - startedAt),
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      this.activeShipControllers.delete(message.requestId);
+    }
+  }
+
+  private async handleTerminalOpen(message: ServerTerminalOpenMessage): Promise<void> {
+    try {
+      await this.terminalManager.open(
+        {
+          terminalId: message.terminalId,
+          sessionId: message.sessionId,
+          cwd: message.cwd,
+          cols: message.cols,
+          rows: message.rows,
+          shell: message.shell,
+        },
+        {
+          onOutput: (terminalId, sessionId, data) => {
+            this.wsClient.send({
+              type: 'terminal_output',
+              terminalId,
+              sessionId,
+              data,
+            });
+          },
+          onExit: (terminalId, sessionId, exitCode, signal) => {
+            this.wsClient.send({
+              type: 'terminal_exit',
+              terminalId,
+              sessionId,
+              exitCode,
+              signal,
+            });
+          },
+        },
+      );
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.wsClient.send({
+        type: 'terminal_output',
+        terminalId: message.terminalId,
+        sessionId: message.sessionId,
+        data: `[failed to open terminal: ${detail}]\r\n`,
+      });
+      this.wsClient.send({
+        type: 'terminal_exit',
+        terminalId: message.terminalId,
+        sessionId: message.sessionId,
+        exitCode: 1,
+        signal: null,
+      });
+    }
+  }
+
+  private handleTerminalInput(message: ServerTerminalInputMessage): void {
+    this.terminalManager.write(message.terminalId, message.data);
+  }
+
+  private async handleTerminalClose(message: ServerTerminalCloseMessage): Promise<void> {
+    await this.terminalManager.close(
+      message.terminalId,
+      message.signal as NodeJS.Signals | undefined,
+    );
+  }
+}

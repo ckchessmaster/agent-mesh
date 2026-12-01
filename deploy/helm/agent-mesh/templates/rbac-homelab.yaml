@@ -1,0 +1,69 @@
+{{- if .Values.runner.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "agent-mesh.runnerServiceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent-mesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+{{- if and .Values.runner.homelab.enabled .Values.runner.homelab.createRbac }}
+{{- $root := . }}
+{{- $saName := include "agent-mesh.runnerServiceAccountName" . }}
+{{- $roleName := printf "%s-homelab-readonly" (include "agent-mesh.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- range $ns := .Values.runner.homelab.namespaces }}
+---
+# Strict read-only Homelab diagnostics Role in namespace "{{ $ns }}".
+# Read-only verbs only (get/list/watch) across workload inspection resources.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $roleName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "agent-mesh.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: homelab-rbac
+rules:
+  - apiGroups: [""]
+    resources:
+      - pods
+      - pods/log
+      - services
+      - configmaps
+      - events
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources:
+      - deployments
+      - replicasets
+      - statefulsets
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources:
+      - ingresses
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["batch"]
+    resources:
+      - jobs
+      - cronjobs
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $roleName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "agent-mesh.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: homelab-rbac
+subjects:
+  - kind: ServiceAccount
+    name: {{ $saName }}
+    namespace: {{ $root.Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $roleName }}
+{{- end }}
+{{- end }}
+{{- end }}

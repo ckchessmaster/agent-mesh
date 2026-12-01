@@ -1,0 +1,532 @@
+import type { IncomingMessage } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { WebSocketServer, type WebSocket } from 'ws';
+import {
+  RunnerToServerMessageSchema,
+  type RunnerToServerMessage,
+  type ServerToRunnerMessage,
+} from '@agentmesh/shared';
+import { loadRunnerConfig } from '../config.js';
+import {
+  RunnerDaemon,
+  type TurnExecutor,
+  type TurnExecutionRequest,
+  type TurnEventCallback,
+} from '../runner-daemon.js';
+
+interface TestServerHarness {
+  wss: WebSocketServer;
+  url: string;
+  messages: RunnerToServerMessage[];
+  authHeaders: Array<string | undefined>;
+  connections: WebSocket[];
+  sendToLatest: (msg: ServerToRunnerMessage) => void;
+  waitForMessage: <T extends RunnerToServerMessage['type']>(
+    type: T,
+    predicate?: (msg: Extract<RunnerToServerMessage, { type: T }>) => boolean,
+    timeoutMs?: number,
+  ) => Promise<Extract<RunnerToServerMessage, { type: T }>>;
+  close: () => Promise<void>;
+}
+
+async function startTestWsServer(): Promise<TestServerHarness> {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+
+  const address = wss.address() as AddressInfo;
+  const url = `ws://127.0.0.1:${address.port}/ws/runner`;
+
+  const messages: RunnerToServerMessage[] = [];
+  const authHeaders: Array<string | undefined> = [];
+  const connections: WebSocket[] = [];
+  const listeners = new Set<(msg: RunnerToServerMessage) => void>();
+
+  wss.on('connection', (socket: WebSocket, req: IncomingMessage) => {
+    connections.push(socket);
+    authHeaders.push(req.headers.authorization);
+
+    socket.on('message', (data) => {
+      const parsed = RunnerToServerMessageSchema.parse(JSON.parse(data.toString('utf8')));
+      messages.push(parsed);
+      for (const listener of listeners) {
+        listener(parsed);
+      }
+    });
+  });
+
+  function waitForMessage<T extends RunnerToServerMessage['type']>(
+    type: T,
+    predicate?: (msg: Extract<RunnerToServerMessage, { type: T }>) => boolean,
+    timeoutMs = 5_000,
+  ): Promise<Extract<RunnerToServerMessage, { type: T }>> {
+    const existing = messages.find(
+      (m): m is Extract<RunnerToServerMessage, { type: T }> =>
+        m.type === type && (!predicate || predicate(m as Extract<RunnerToServerMessage, { type: T }>)),
+    );
+    if (existing) {
+      return Promise.resolve(existing);
+    }
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        listeners.delete(onMsg);
+        reject(new Error(`Timed out waiting for message type "${type}"`));
+      }, timeoutMs);
+
+      const onMsg = (msg: RunnerToServerMessage) => {
+        if (
+          msg.type === type &&
+          (!predicate || predicate(msg as Extract<RunnerToServerMessage, { type: T }>))
+        ) {
+          clearTimeout(timer);
+          listeners.delete(onMsg);
+          resolve(msg as Extract<RunnerToServerMessage, { type: T }>);
+        }
+      };
+      listeners.add(onMsg);
+    });
+  }
+
+  return {
+    wss,
+    url,
+    messages,
+    authHeaders,
+    connections,
+    sendToLatest(msg) {
+      const latest = connections[connections.length - 1];
+      if (!latest) {
+        throw new Error('No connected runner socket');
+      }
+      latest.send(JSON.stringify(msg));
+    },
+    waitForMessage,
+    async close() {
+      for (const conn of connections) {
+        try {
+          conn.terminate();
+        } catch {
+          // Ignore
+        }
+      }
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    },
+  };
+}
+
+function makeDispatchTurn(overrides: Partial<Extract<ServerToRunnerMessage, { type: 'dispatch_turn' }>> = {}): Extract<ServerToRunnerMessage, { type: 'dispatch_turn' }> {
+  return {
+    type: 'dispatch_turn',
+    requestId: 'req-1',
+    sessionId: 'sess-1',
+    turnId: 'turn-1',
+    repoLocalPath: '/workspaces/repo',
+    repoRemoteUrl: 'https://github.com/acme/repo.git',
+    worktreePath: '/workspaces/sessions/sess-1',
+    branchName: 'mesh/sess-1',
+    baseBranch: 'main',
+    harness: 'copilot',
+    accountId: 'acct-1',
+    model: 'claude-sonnet-4',
+    tier: 'workhorse',
+    phase: 'implement',
+    mode: 'interactive',
+    prompt: 'Hello runner',
+    attachmentPaths: [],
+    ...overrides,
+  };
+}
+
+const silentLogger = {
+  info() {},
+  warn() {},
+  error() {},
+};
+
+describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
+  let server: TestServerHarness;
+  let daemon: RunnerDaemon | null = null;
+  const testWorkspaceRoot = path.resolve(process.cwd(), '.test-tmp-daemon');
+
+  beforeEach(async () => {
+    await fs.mkdir(testWorkspaceRoot, { recursive: true });
+    server = await startTestWsServer();
+  });
+
+  afterEach(async () => {
+    if (daemon) {
+      await daemon.stop();
+      daemon = null;
+    }
+    await server.close();
+    await fs.rm(testWorkspaceRoot, { recursive: true, force: true });
+  });
+
+  it('authenticates with Bearer secret, sends runner_hello handshake, and emits periodic heartbeats', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'test-secret-xyz',
+      RUNNER_ID: 'runner-test-1',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '80',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [
+        { harness: 'copilot', available: true, version: '1.2.3', binaryPath: '/usr/bin/copilot' },
+        { harness: 'claude', available: false, version: null, binaryPath: null },
+        { harness: 'codex', available: false, version: null, binaryPath: null },
+        { harness: 'agy', available: false, version: null, binaryPath: null },
+      ],
+    });
+    daemon.start();
+
+    const hello = await server.waitForMessage('runner_hello');
+    expect(server.authHeaders[0]).toBe('Bearer test-secret-xyz');
+    expect(hello.runnerId).toBe('runner-test-1');
+    expect(hello.capabilities).toHaveLength(4);
+    expect(hello.capabilities[0]?.available).toBe(true);
+    expect(hello.activeTurnIds).toEqual([]);
+
+    const hb = await server.waitForMessage('runner_heartbeat');
+    expect(hb.runnerId).toBe('runner-test-1');
+    expect(hb.activeTurnIds).toEqual([]);
+    expect(typeof hb.freeMemoryMb).toBe('number');
+    expect(typeof hb.diskFreeMb).toBe('number');
+  });
+
+  it('enforces maxConcurrentTurns and streams turn events and turn_result', async () => {
+    let releaseFirstTurn!: () => void;
+    const firstTurnGate = new Promise<void>((resolve) => {
+      releaseFirstTurn = resolve;
+    });
+
+    const executor: TurnExecutor = {
+      async executeTurn(req: TurnExecutionRequest, onEvent: TurnEventCallback) {
+        onEvent({
+          type: 'assistant_delta',
+          sessionId: req.sessionId,
+          turnId: req.turnId,
+          delta: `running ${req.turnId}`,
+          timestamp: new Date().toISOString(),
+        });
+        await firstTurnGate;
+        return {
+          status: 'completed',
+          finalText: `done ${req.turnId}`,
+          usage: {
+            inputTokens: 100,
+            outputTokens: 40,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            estimatedCostUsd: 0.01,
+          },
+        };
+      },
+    };
+
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-concurrency',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      MAX_CONCURRENT_TURNS: '1',
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      turnExecutor: executor,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest(makeDispatchTurn({ requestId: 'req-1', turnId: 'turn-1' }));
+    const deltaEvent = await server.waitForMessage('turn_event', (m) => m.event.type === 'assistant_delta');
+    expect(deltaEvent.event.turnId).toBe('turn-1');
+    expect(daemon.activeTurnCount).toBe(1);
+
+    // Second concurrent turn exceeds maxConcurrentTurns=1
+    server.sendToLatest(makeDispatchTurn({ requestId: 'req-2', turnId: 'turn-2' }));
+    const rejected = await server.waitForMessage('turn_result', (m) => m.turnId === 'turn-2');
+    expect(rejected.status).toBe('failed');
+    expect(rejected.errorCode).toBe('RUNNER_AT_CAPACITY');
+
+    // Release first turn and verify clean completion
+    releaseFirstTurn();
+    const completed = await server.waitForMessage('turn_result', (m) => m.turnId === 'turn-1');
+    expect(completed.status).toBe('completed');
+    expect(completed.finalText).toBe('done turn-1');
+    expect(completed.usage?.inputTokens).toBe(100);
+    expect(daemon.activeTurnCount).toBe(0);
+  });
+
+  it('propagates cancel_turn to executor AbortSignal and emits cancelled result', async () => {
+    let sawAbort = false;
+    let startedResolve!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+
+    const executor: TurnExecutor = {
+      async executeTurn(_req, _onEvent, signal) {
+        startedResolve();
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) {
+            sawAbort = true;
+            resolve();
+            return;
+          }
+          signal.addEventListener(
+            'abort',
+            () => {
+              sawAbort = true;
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        return { status: 'cancelled', error: 'Stopped by user' };
+      },
+    };
+
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-cancel',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      turnExecutor: executor,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest(makeDispatchTurn({ requestId: 'req-c1', turnId: 'turn-cancel-1' }));
+    await started;
+
+    server.sendToLatest({
+      type: 'cancel_turn',
+      requestId: 'req-cancel-cmd',
+      sessionId: 'sess-1',
+      turnId: 'turn-cancel-1',
+      reason: 'User clicked stop',
+    });
+
+    const cancelEvent = await server.waitForMessage(
+      'turn_event',
+      (m) => m.event.type === 'turn_cancelled' && m.event.turnId === 'turn-cancel-1',
+    );
+    expect(cancelEvent.event.type).toBe('turn_cancelled');
+
+    const result = await server.waitForMessage(
+      'turn_result',
+      (m) => m.turnId === 'turn-cancel-1',
+    );
+    expect(sawAbort).toBe(true);
+    expect(result.status).toBe('cancelled');
+    expect(daemon.activeTurnCount).toBe(0);
+  });
+
+  it('reconnects automatically with backoff after server disconnects socket', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-reconnect',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      wsReconnectOptions: {
+        initialReconnectDelayMs: 40,
+        maxReconnectDelayMs: 120,
+        reconnectFactor: 2,
+        reconnectJitterRatio: 0,
+      },
+    });
+    daemon.start();
+
+    await server.waitForMessage('runner_hello');
+    expect(server.connections.length).toBe(1);
+
+    // Forcibly close the first connection from the server side
+    server.connections[0]!.close(1012, 'Server restarting');
+
+    // Wait for second hello on reconnect
+    await server.waitForMessage('runner_hello', () => server.connections.length >= 2);
+    expect(server.connections.length).toBeGreaterThanOrEqual(2);
+    expect(daemon.wsClient.reconnectAttempts).toBeGreaterThanOrEqual(1);
+  });
+
+  it('handles pluggable ship actions and scoped worktree terminal sessions', async () => {
+    const sessionDir = path.join(testWorkspaceRoot, 'sessions', 'sess-term');
+    await fs.mkdir(sessionDir, { recursive: true });
+
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-ops',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      shipActionHandler: async (req) => ({
+        exitCode: 0,
+        stdout: `shipped:${req.action}:${req.branchName}`,
+        stderr: '',
+      }),
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    // Pluggable ship action
+    server.sendToLatest({
+      type: 'request_ship_action',
+      requestId: 'ship-req-1',
+      shipRunId: 'ship-run-1',
+      sessionId: 'sess-term',
+      worktreePath: sessionDir,
+      branchName: 'mesh/term',
+      baseBranch: 'main',
+      action: 'create_pr',
+      policy: {
+        mode: 'pr_only',
+        defaultBaseBranch: 'main',
+        requireCiPass: true,
+        autoFixCi: true,
+        maxCiFixAttempts: 3,
+        squashMerge: true,
+        deleteBranchOnMerge: true,
+        releaseBump: 'patch',
+        tagPrefix: 'v',
+        createGithubRelease: false,
+      },
+    });
+
+    const cmdRes = await server.waitForMessage(
+      'command_result',
+      (m) => m.requestId === 'ship-req-1',
+    );
+    expect(cmdRes.exitCode).toBe(0);
+    expect(cmdRes.command).toBe('ship:create_pr');
+    expect(cmdRes.stdout).toBe('shipped:create_pr:mesh/term');
+
+    // Scoped worktree terminal session
+    server.sendToLatest({
+      type: 'terminal_open',
+      requestId: 'term-open-1',
+      terminalId: 'term-1',
+      sessionId: 'sess-term',
+      cwd: sessionDir,
+      cols: 100,
+      rows: 30,
+      shell: '/bin/sh',
+    });
+
+    // Give shell a brief moment to spawn, then send input
+    await new Promise((r) => setTimeout(r, 100));
+    server.sendToLatest({
+      type: 'terminal_input',
+      terminalId: 'term-1',
+      data: 'echo HELLO_FROM_WORKTREE_TERM\n',
+    });
+
+    const termOut = await server.waitForMessage(
+      'terminal_output',
+      (m) => m.terminalId === 'term-1' && m.data.includes('HELLO_FROM_WORKTREE_TERM'),
+    );
+    expect(termOut.sessionId).toBe('sess-term');
+
+    server.sendToLatest({
+      type: 'terminal_close',
+      terminalId: 'term-1',
+    });
+
+    const termExit = await server.waitForMessage(
+      'terminal_exit',
+      (m) => m.terminalId === 'term-1',
+    );
+    expect(termExit.terminalId).toBe('term-1');
+  });
+
+  it('handles request_diff error reporting and request_worktree_cleanup RPCs', async () => {
+    const staleDir = path.join(testWorkspaceRoot, 'sessions', 'sess-stale-rpc');
+    await fs.mkdir(staleDir, { recursive: true });
+    const oldTime = new Date(Date.now() - 10 * 3_600_000);
+    await fs.utimes(staleDir, oldTime, oldTime);
+
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-rpc-gc',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      WORKTREE_TTL_HOURS: '1',
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest({
+      type: 'request_diff',
+      requestId: 'diff-req-1',
+      sessionId: 'sess-missing',
+      worktreePath: path.join(testWorkspaceRoot, 'sessions', 'does-not-exist'),
+      baseBranch: 'main',
+      includeUntracked: true,
+    });
+
+    const diffRes = await server.waitForMessage(
+      'diff_result',
+      (m) => m.requestId === 'diff-req-1',
+    );
+    expect(diffRes.error).toBeTruthy();
+    expect(diffRes.files).toEqual([]);
+
+    server.sendToLatest({
+      type: 'request_worktree_cleanup',
+      requestId: 'gc-req-1',
+      repoLocalPath: testWorkspaceRoot,
+      olderThanHours: 1,
+      pruneAllMerged: false,
+    });
+
+    const gcRes = await server.waitForMessage(
+      'worktree_gc_result',
+      (m) => m.requestId === 'gc-req-1',
+    );
+    expect(gcRes.removedPaths).toContain(staleDir);
+    expect(gcRes.errors).toEqual([]);
+  });
+});

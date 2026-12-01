@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+QUERY="${1:-}"
+SINCE="${2:-15m}"
+LIMIT="${3:-100}"
+LOKI_URL="${HOMELAB_LOKI_URL:-http://loki-gateway.monitoring.svc.cluster.local}"
+
+if [[ -z "$QUERY" ]]; then
+  echo "Usage: homelab-loki '<LogQL>' [since=15m] [limit=100]" >&2
+  exit 2
+fi
+
+END_NS="$(date +%s)000000000"
+UNIT="${SINCE: -1}"
+VAL="${SINCE%?}"
+case "$UNIT" in
+  s) SECS="$VAL" ;;
+  m) SECS="$((VAL * 60))" ;;
+  h) SECS="$((VAL * 3600))" ;;
+  d) SECS="$((VAL * 86400))" ;;
+  *) echo "Invalid since duration: $SINCE (use s/m/h/d)" >&2; exit 2 ;;
+esac
+START_NS="$(( $(date +%s) - SECS ))000000000"
+
+curl -fsS --get "${LOKI_URL%/}/loki/api/v1/query_range" \
+  --data-urlencode "query=$QUERY" \
+  --data-urlencode "start=$START_NS" \
+  --data-urlencode "end=$END_NS" \
+  --data-urlencode "limit=$LIMIT" \
+  --data-urlencode "direction=backward" \
+  | head -c 16384

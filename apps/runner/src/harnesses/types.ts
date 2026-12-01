@@ -1,0 +1,113 @@
+import type {
+  ArtifactKind,
+  HarnessType,
+  TurnUsageSummary,
+} from '@agentmesh/shared';
+import type {
+  TurnEventCallback,
+  TurnExecutionRequest,
+} from '../runner-daemon.js';
+
+export type HarnessErrorCode =
+  | 'rate_limited'
+  | 'quota_exhausted'
+  | 'service_unavailable'
+  | 'companion_offline'
+  | 'auth_failed'
+  | 'cancelled'
+  | 'process_error';
+
+export interface ClassifiedHarnessError {
+  errorCode: HarnessErrorCode;
+  httpStatus: number | null;
+  retryable: boolean;
+  message: string;
+}
+
+export interface HarnessAttachmentObject {
+  url?: string;
+  path?: string;
+  filename?: string;
+  mimeType?: string;
+}
+
+export type HarnessAttachmentInput = string | HarnessAttachmentObject;
+
+/**
+ * Extended turn request allowing optional structured attachments in addition to
+ * `attachmentPaths` from `ServerDispatchTurnMessage`.
+ */
+export interface HarnessTurnRequest extends TurnExecutionRequest {
+  attachments?: HarnessAttachmentInput[];
+}
+
+export interface HarnessInvocation {
+  command: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  cwd: string;
+  stdin?: string;
+}
+
+export interface HarnessInvocationContext {
+  request: HarnessTurnRequest;
+  prompt: string;
+  stagedAttachments: string[];
+  stateRoot: string;
+  baseEnv: NodeJS.ProcessEnv;
+  binaryOverride?: string;
+}
+
+export interface HarnessParserContext {
+  request: HarnessTurnRequest;
+  emit: TurnEventCallback;
+  messageId: string;
+}
+
+export interface HarnessParseSummary {
+  finalText?: string;
+  thought?: string | null;
+  externalSessionId?: string | null;
+  usage?: TurnUsageSummary;
+  errorMessage?: string | null;
+  emittedAssistantMessage?: boolean;
+  emittedUsage?: boolean;
+}
+
+export interface HarnessOutputParser {
+  feedStdoutLine(line: string): void;
+  feedStderrLine?(line: string): void;
+  finalize(exitCode: number | null, signal: NodeJS.Signals | null): HarnessParseSummary;
+}
+
+export interface CliHarnessAdapter {
+  readonly harness: HarnessType;
+  readonly defaultBinary: string;
+  buildInvocation(ctx: HarnessInvocationContext): Promise<HarnessInvocation> | HarnessInvocation;
+  createOutputParser(ctx: HarnessParserContext): HarnessOutputParser;
+}
+
+export interface ArtifactWatchEntry {
+  relativePath: string;
+  kind: ArtifactKind;
+  defaultTitle: string;
+}
+
+export interface HarnessExecutorOptions {
+  stateRoot: string;
+  binaryOverrides?: Partial<Record<HarnessType, string>>;
+  adapters?: Partial<Record<HarnessType, CliHarnessAdapter>>;
+  baseEnv?: NodeJS.ProcessEnv;
+  killGraceMs?: number;
+  artifactFiles?: ArtifactWatchEntry[];
+  fetchImpl?: typeof fetch;
+}
+
+export function sanitizeProfileSegment(input: string): string {
+  const cleaned = input
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return cleaned || 'default';
+}

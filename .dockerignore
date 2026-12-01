@@ -1,12 +1,11 @@
 **/.git
 **/.github
-**/bin
-**/obj
 **/node_modules
 **/dist
+**/*.tsbuildinfo
 **/.vs
 **/.idea
-**/*.user
-**/*.suo
-**/TestResults
+**/.env
+**/.env.*
 deploy/helm
+

@@ -1,6 +1,6 @@
 apiVersion: v2
 name: agent-mesh
-description: Heterogeneous Agent Control Plane & Communication Bus
+description: AgentMesh v3 — Lean Multi-Harness AI Workspace, Smart Model Router & Ship Loop
 type: application
-version: 1.9.13
-appVersion: "1.9.13"
+version: 3.0.0
+appVersion: "3.0.0"

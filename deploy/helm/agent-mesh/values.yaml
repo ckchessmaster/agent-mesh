@@ -1,147 +1,140 @@
-# Default values for agent-mesh.
-replicaCount: 1
+# Default values for agent-mesh (lean homelab deployment).
+# Zero Temporal, zero Redis, zero per-persona pods.
+
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+commonLabels: {}
+
+# Name of a pre-created Kubernetes Secret (see secrets.example.yaml).
+# Never commit real credentials into values.yaml.
+secrets:
+  existingSecret: "agent-mesh-secrets"
 
 ingress:
   enabled: true
   className: "nginx"
-  host: "agents.yourdomain.local"
+  host: "agents.local.chriskingdon.com"
   clusterIssuer: "letsencrypt-prod"
   tlsSecretName: "agent-mesh-tls"
+  annotations: {}
 
-api:
+server:
+  replicas: 1
   image:
-    repository: "ghcr.io/ckchessmaster/agent-mesh-api"
+    repository: "ghcr.io/ckchessmaster/agent-mesh-server"
     # Overrides the image tag whose default is the chart appVersion.
     tag: ""
     pullPolicy: IfNotPresent
   port: 5000
   resources:
-    limits:
-      cpu: 1000m
-      # Measured in prod (2026-11-17): the API's working-set floor is ~230Mi and
-      # GC-driven spikes reach 470-510Mi, so the old 512Mi ceiling was hit several
-      # times a day and the container was OOMKilled (exit 137). The extra headroom
-      # also has to cover ~150Mi of mapped-image + shared memory the process carries
-      # alongside the managed heap.
-      memory: 1Gi
     requests:
       cpu: 100m
-      memory: 512Mi
-  # Runtime knobs injected into the API container. DOTNET_GCHeapHardLimit caps the
-  # managed heap so the GC collects *before* the container limit instead of growing
-  # into it - without a cap, server GC scales its target to whatever the cgroup
-  # allows and simply OOMs later at a bigger ceiling.
-  # Value is hexadecimal bytes: 0x28000000 = 640Mi. Keep it comfortably below
-  # api.resources.limits.memory.
-  env:
-    DOTNET_GCHeapHardLimit: "0x28000000"
-  # Prometheus scrape endpoint, implemented in src/AgentMesh.ServiceDefaults/Extensions.cs.
-  # It is served on its own container port which the Service deliberately does not publish, so
-  # the unauthenticated endpoint stays inside the pod network where the scraper lives and can
-  # never be reached through the Ingress.
-  metrics:
-    enabled: true
-    port: 9464
-    # A PodMonitor is only created when the cluster actually has the prometheus-operator CRDs,
-    # so leaving this on is harmless on a bare cluster.
-    podMonitor:
-      enabled: true
-      interval: 30s
-      scrapeTimeout: 10s
-      # Merged onto the PodMonitor, for operators that restrict selection by label.
-      labels: {}
-      # A Prometheus that scrapes by pod IP has to be able to *find* the pods, which means
-      # listing them. See templates/podmonitor-rbac.yaml for why this is not covered by the
-      # operator's own cluster roles in this fleet.
-      rbac:
-        create: true
-        # Who gets pod-read access in this namespace. Default is this fleet's Prometheus
-        # service account; kube-prometheus-stack installs name theirs after the release
-        # (e.g. <release>-kube-prometheus-stack-operator), so set this to match.
-        subjects:
-          - kind: ServiceAccount
-            name: prometheus-k8s
-            namespace: monitoring
-
-worker:
-  image:
-    repository: "ghcr.io/ckchessmaster/agent-mesh-worker"
-    # Overrides the image tag whose default is the chart appVersion.
-    tag: ""
-    pullPolicy: IfNotPresent
-  resources:
+      memory: 256Mi
     limits:
       cpu: 1000m
       memory: 512Mi
-    requests:
-      cpu: 100m
-      memory: 128Mi
+  config:
+    defaultTimezone: "America/New_York"
+    maxAttachmentBytes: 26214400
+    corsOrigin: ""
+    oidc:
+      # Authentik OIDC issuer URL, e.g. "https://auth.local.chriskingdon.com/application/o/agent-mesh/"
+      issuer: ""
+      audience: ""
+      clientId: "agentmesh-web"
+      jwksUri: ""
+    s3:
+      # SeaweedFS S3 endpoint
+      endpoint: "http://seaweedfs:8333"
+      bucket: "agent-mesh-artifacts"
+      region: "us-east-1"
+    vapid:
+      subject: "mailto:admin@local.chriskingdon.com"
+  # Extra plain environment variables injected into the server container
+  env: {}
 
-dashboard:
+web:
   replicas: 1
   image:
-    repository: "ghcr.io/ckchessmaster/agent-mesh-dashboard"
-    # Overrides the image tag whose default is the chart appVersion.
+    repository: "ghcr.io/ckchessmaster/agent-mesh-web"
     tag: ""
     pullPolicy: IfNotPresent
+  servicePort: 80
+  containerPort: 8080
   resources:
-    limits:
-      cpu: 500m
-      memory: 256Mi
     requests:
       cpu: 50m
       memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
 
-config:
-  # Name of the pre-created Kubernetes Secret containing sensitive credentials
-  # (Auth__StaticApiKey, ConnectionStrings__agentdb, ConnectionStrings__redis, Storage__S3__AccessKey, Storage__S3__SecretKey)
-  secretName: "agent-mesh-secrets"
-  temporalHost: "temporal:7233"
-  temporalNamespace: "default"
-  storage:
-    serviceUrl: "http://seaweedfs:8333"
-    bucketName: "agent-mesh-artifacts"
-    thresholdBytes: 65536
-  oidc:
-    # URL of your OpenID Connect identity provider (e.g. Keycloak, Okta, Authentik, Azure AD / Entra ID, or Dex)
-    # If dex.enabled is true and authority is left blank, it automatically defaults to: https://<ingress.host>/dex
-    authority: ""
-    # OIDC Client ID configured in the IdP for the Dashboard (public PKCE client)
-    clientId: "agentmesh-dashboard"
-    # Enforce HTTPS metadata validation (set to true in production)
-    requireHttpsMetadata: true
-  personaRunner:
-    image:
-      repository: "ghcr.io/ckchessmaster/agent-mesh-persona-runner"
-      # Overrides the image tag whose default is the chart appVersion.
-      tag: ""
-      pullPolicy: IfNotPresent
-    # Name of an existing kubernetes.io/dockerconfigjson secret if the image is in a private registry
-    imagePullSecret: ""
-    idleTimeoutMinutes: 30
-    # Automatically restart and update persona runner containers to the latest configured image when idle
-    autoUpdateIdleRunners: true
-    storage:
-      # Workspace size each persona's persistent volume claim asks for. Applies when the claim is
-      # created, and to an existing claim that is smaller than this value: the platform raises it on the
-      # persona's next start, so growing an established deployment's workspaces is a chart change rather
-      # than an operator task.
-      #
-      # Increase only. Kubernetes cannot shrink a bound claim, so a value below what a persona already
-      # has is ignored (the API warns about it once) and changing it back later does not undo the growth.
-      # Growing also needs a storage class with allowVolumeExpansion: true; Longhorn's default does, and a
-      # class that does not leaves the workspace at its current size with a warning instead of a failure.
-      size: "10Gi"
-      # Leave empty to use the cluster's default storage class.
-      storageClassName: ""
-
-# Optional: In-cluster Dex OIDC Provider (turn on if you don't have an external corporate IdP)
-dex:
-  enabled: false
+# Always-warm pooled runner (single shared Longhorn PVC, git worktrees per session, 4 CLI harnesses).
+runner:
+  enabled: true
+  # Must remain 1 when using a ReadWriteOnce Longhorn PVC.
+  replicas: 1
   image:
-    repository: "ghcr.io/dexidp/dex"
-    tag: "v2.41.1"
+    repository: "ghcr.io/ckchessmaster/agent-mesh-runner"
+    tag: ""
     pullPolicy: IfNotPresent
-  adminEmail: "admin@agentmesh.local"
-  # Default bcrypt hash for "password" - MUST be changed for production!
-  adminPasswordHash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W"
+  runnerId: "homelab-runner-1"
+  maxConcurrentTurns: 4
+  worktreeTtlHours: 72
+  heartbeatIntervalMs: 15000
+  gitAuthorName: "AgentMesh Bot"
+  gitAuthorEmail: "agentmesh@local.chriskingdon.com"
+  storage:
+    enabled: true
+    # Grow-only with Longhorn (allowVolumeExpansion: true)
+    size: "30Gi"
+    # Set to "" to use the cluster default StorageClass
+    storageClassName: "longhorn"
+    accessMode: "ReadWriteOnce"
+    existingClaim: ""
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: 4000m
+      memory: 6Gi
+  # Optional companion daemon (e.g. `aip proxy 11434` for local/Tailscale inference proxy)
+  companion:
+    setup: ""
+    command: ""
+    port: ""
+    # Sets AIP_COMPANION_URL for runner health monitoring (e.g. "http://127.0.0.1:11434")
+    aipUrl: ""
+  # Optional Tailscale connectivity sidecar for reaching homelab/Spence GPU endpoints over tailnet
+  tailscale:
+    enabled: false
+    image: "tailscale/tailscale:v1.78.1"
+    hostname: "agent-mesh-runner"
+    userspaceMode: false
+    extraArgs: ""
+    # Key inside secrets.existingSecret holding the reusable Tailscale auth key
+    authKeySecretKey: "TS_AUTHKEY"
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+  # Strict read-only Homelab Kubernetes diagnostics (explicitly NO secrets, NO pods/exec, NO writes)
+  homelab:
+    enabled: true
+    createRbac: true
+    namespaces:
+      - "budget-app"
+      - "homelab-manager"
+      - "agent-mesh"
+      - "temporal"
+      - "monitoring"
+    lokiUrl: "http://loki-gateway.monitoring.svc.cluster.local"
+    prometheusUrl: "http://prometheus-operated.monitoring.svc.cluster.local:9090"
+  # Extra plain environment variables injected into the runner container
+  env: {}

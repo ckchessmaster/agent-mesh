@@ -1,0 +1,850 @@
+import { useEffect, useState } from 'react';
+import type { ReleaseBump, RoutingTier, ShipPolicyMode } from '@agentmesh/shared';
+import {
+  CheckCircle2,
+  Clock,
+  Edit3,
+  ExternalLink,
+  Eye,
+  FileCode2,
+  FileText,
+  GitBranch,
+  GitMerge,
+  GitPullRequest,
+  Loader2,
+  RefreshCw,
+  Rocket,
+  Save,
+  Tag,
+  X,
+  XCircle,
+} from 'lucide-react';
+import type {
+  DiffResultDto,
+  SessionArtifactDto,
+  SessionDto,
+  ShipRunDto,
+  ShipStatusResponse,
+  StartShipInput,
+} from '../api/types';
+import { parseUnifiedDiff } from '../utils/diff';
+import { formatRelativeTime } from '../utils/format';
+import { MarkdownContent } from './MarkdownContent';
+
+export type DrawerTab = 'spec' | 'changes' | 'ship';
+
+export interface SideDrawerProps {
+  open: boolean;
+  onClose: () => void;
+  activeTab: DrawerTab;
+  onChangeTab: (tab: DrawerTab) => void;
+  session: SessionDto | null;
+  artifacts: SessionArtifactDto[];
+  onSaveArtifact: (name: string, kind: SessionArtifactDto['kind'], content: string) => Promise<void>;
+  onExecuteAutopilot: (options: {
+    tier?: RoutingTier;
+    routingOverride?: string | null;
+    shipMode: ShipPolicyMode;
+  }) => Promise<void>;
+  diff: DiffResultDto | null;
+  diffLoading: boolean;
+  diffError: string | null;
+  onRefreshDiff: () => Promise<void>;
+  shipStatus: ShipStatusResponse | null;
+  shipLoading: boolean;
+  shipError: string | null;
+  onRefreshShip: () => Promise<void>;
+  onStartShip: (input: StartShipInput) => Promise<void>;
+  onCancelShip: () => Promise<void>;
+}
+
+const AUTOPILOT_TIERS: Array<{ value: string; label: string }> = [
+  { value: 'auto', label: 'Auto (Phase)' },
+  { value: 'local-fast', label: 'Local Qwen' },
+  { value: 'workhorse', label: 'Workhorse' },
+  { value: 'heavy', label: 'Heavy' },
+];
+
+const SHIP_STEP_ORDER = ['pr', 'ci', 'merged', 'released'] as const;
+
+function computeShipStepState(run: ShipRunDto | null, step: (typeof SHIP_STEP_ORDER)[number]) {
+  if (!run) return 'idle' as const;
+  const s = run.status;
+  if (step === 'pr') {
+    if (run.prNumber || ['pr_open', 'ci_running', 'ci_fixing', 'merging', 'releasing', 'completed'].includes(s)) {
+      return 'done' as const;
+    }
+    if (['pending', 'pushing'].includes(s)) return 'active' as const;
+    return s === 'failed' ? ('failed' as const) : ('idle' as const);
+  }
+  if (step === 'ci') {
+    if (run.ciStatus === 'passing' || ['merging', 'releasing', 'completed'].includes(s)) {
+      return 'done' as const;
+    }
+    if (['pr_open', 'ci_running', 'ci_fixing'].includes(s)) return 'active' as const;
+    if (run.ciStatus === 'failing' || s === 'failed') return 'failed' as const;
+    return 'idle' as const;
+  }
+  if (step === 'merged') {
+    if (run.mergedAt || ['releasing', 'completed'].includes(s)) return 'done' as const;
+    if (s === 'merging') return 'active' as const;
+    return 'idle' as const;
+  }
+  if (step === 'released') {
+    if (run.releaseTag) return 'done' as const;
+    if (s === 'releasing') return 'active' as const;
+    return 'idle' as const;
+  }
+  return 'idle' as const;
+}
+
+export function SideDrawer({
+  open,
+  onClose,
+  activeTab,
+  onChangeTab,
+  session,
+  artifacts,
+  onSaveArtifact,
+  onExecuteAutopilot,
+  diff,
+  diffLoading,
+  diffError,
+  onRefreshDiff,
+  shipStatus,
+  shipLoading,
+  shipError,
+  onRefreshShip,
+  onStartShip,
+  onCancelShip,
+}: SideDrawerProps) {
+  // Spec tab state
+  const [selectedArtifactName, setSelectedArtifactName] = useState<string>('spec.md');
+  const [editingArtifact, setEditingArtifact] = useState(false);
+  const [draftContent, setDraftContent] = useState('');
+  const [savingArtifact, setSavingArtifact] = useState(false);
+  const [autopilotTier, setAutopilotTier] = useState<string>('auto');
+  const [autopilotShipMode, setAutopilotShipMode] = useState<ShipPolicyMode>('pr_only');
+  const [launchingAutopilot, setLaunchingAutopilot] = useState(false);
+
+  // Changes tab state
+  const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
+
+  // Ship tab state
+  const [shipMode, setShipMode] = useState<ShipPolicyMode>('pr_only');
+  const [releaseBump, setReleaseBump] = useState<ReleaseBump>('patch');
+  const [prTitle, setPrTitle] = useState('');
+  const [startingShip, setStartingShip] = useState(false);
+  const [cancellingShip, setCancellingShip] = useState(false);
+
+  const activeArtifact =
+    artifacts.find((a) => a.name === selectedArtifactName) ??
+    artifacts.find((a) => a.name === 'spec.md') ??
+    artifacts.find((a) => a.name === 'plan.md') ??
+    artifacts[0] ??
+    null;
+
+  useEffect(() => {
+    if (activeArtifact && !editingArtifact) {
+      setSelectedArtifactName(activeArtifact.name);
+      setDraftContent(activeArtifact.content);
+    }
+  }, [activeArtifact, editingArtifact]);
+
+  useEffect(() => {
+    if (session?.shipPolicy?.mode) {
+      setAutopilotShipMode(session.shipPolicy.mode);
+      setShipMode(session.shipPolicy.mode);
+    }
+    if (session?.shipPolicy?.releaseBump) {
+      setReleaseBump(session.shipPolicy.releaseBump);
+    }
+  }, [session?.id, session?.shipPolicy?.mode, session?.shipPolicy?.releaseBump]);
+
+  if (!open || !session) return null;
+
+  const parsedDiffFiles = parseUnifiedDiff(diff?.patch ?? '');
+  const displayedDiffFiles = selectedDiffFile
+    ? parsedDiffFiles.filter((f) => f.path === selectedDiffFile)
+    : parsedDiffFiles;
+
+  const activeRun = shipStatus?.shipRun ?? null;
+  const isShipActive =
+    activeRun !== null &&
+    !['completed', 'failed', 'cancelled'].includes(activeRun.status);
+
+  const handleSaveArtifact = async () => {
+    const name = activeArtifact?.name ?? selectedArtifactName;
+    const kind: SessionArtifactDto['kind'] =
+      name === 'plan.md' ? 'plan' : name === 'spec.md' ? 'spec' : activeArtifact?.kind ?? 'custom';
+    setSavingArtifact(true);
+    try {
+      await onSaveArtifact(name, kind, draftContent);
+      setEditingArtifact(false);
+    } finally {
+      setSavingArtifact(false);
+    }
+  };
+
+  const handleLaunchAutopilot = async () => {
+    setLaunchingAutopilot(true);
+    try {
+      await onExecuteAutopilot({
+        tier: autopilotTier === 'auto' ? undefined : (autopilotTier as RoutingTier),
+        routingOverride: autopilotTier === 'auto' ? null : autopilotTier,
+        shipMode: autopilotShipMode,
+      });
+    } finally {
+      setLaunchingAutopilot(false);
+    }
+  };
+
+  const handleStartShip = async () => {
+    setStartingShip(true);
+    try {
+      await onStartShip({
+        mode: shipMode,
+        releaseBump: shipMode === 'merge_and_release' ? releaseBump : undefined,
+        title: prTitle.trim() || undefined,
+      });
+      setPrTitle('');
+    } finally {
+      setStartingShip(false);
+    }
+  };
+
+  const drawerBody = (
+    <div className="flex h-full flex-col bg-[var(--bg-surface)]">
+      {/* Tabs Header */}
+      <div className="safe-top flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-2.5">
+        <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+          {[
+            { id: 'spec' as const, label: 'Spec', icon: FileText },
+            { id: 'changes' as const, label: 'Changes', icon: FileCode2 },
+            { id: 'ship' as const, label: 'Ship', icon: Rocket },
+          ].map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => onChangeTab(tab.id)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                  active
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <button
+          type="button"
+          onClick={onClose}
+          className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+          aria-label="Close inspector panel"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      {/* Tab Content */}
+      <div className="flex-1 overflow-y-auto p-3.5">
+        {/* ================= SPEC / PLAN TAB ================= */}
+        {activeTab === 'spec' && (
+          <div className="space-y-4">
+            {/* Execute in Autopilot Action Card */}
+            <div className="rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-3.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-400">
+                <Rocket className="h-4 w-4" />
+                <span>Execute in Autopilot</span>
+              </div>
+              <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                Hand off living <code className="font-mono">spec.md</code> /{' '}
+                <code className="font-mono">plan.md</code> to autonomous implementation.
+              </p>
+
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <label className="block">
+                  <span className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Execution Tier
+                  </span>
+                  <select
+                    value={autopilotTier}
+                    onChange={(e) => setAutopilotTier(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    {AUTOPILOT_TIERS.map((t) => (
+                      <option key={t.value} value={t.value}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="block">
+                  <span className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Ship Policy
+                  </span>
+                  <select
+                    value={autopilotShipMode}
+                    onChange={(e) => setAutopilotShipMode(e.target.value as ShipPolicyMode)}
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="pr_only">PR Only</option>
+                    <option value="auto_merge">Auto-Merge on Green</option>
+                    <option value="merge_and_release">Merge + Release</option>
+                  </select>
+                </label>
+              </div>
+
+              <button
+                type="button"
+                disabled={launchingAutopilot}
+                onClick={() => void handleLaunchAutopilot()}
+                className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+              >
+                {launchingAutopilot ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Rocket className="h-3.5 w-3.5" />
+                )}
+                <span>Start Autopilot Execution</span>
+              </button>
+            </div>
+
+            {/* Artifact Selector & Edit Toggle */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-1">
+                {['spec.md', 'plan.md', ...artifacts.map((a) => a.name).filter((n) => n !== 'spec.md' && n !== 'plan.md')].map(
+                  (name) => {
+                    const exists = artifacts.some((a) => a.name === name);
+                    const active = selectedArtifactName === name;
+                    return (
+                      <button
+                        key={name}
+                        type="button"
+                        onClick={() => {
+                          setSelectedArtifactName(name);
+                          const found = artifacts.find((a) => a.name === name);
+                          setDraftContent(found?.content ?? '');
+                          setEditingArtifact(!found);
+                        }}
+                        className={`rounded-lg px-2 py-1 font-mono text-[11px] transition ${
+                          active
+                            ? 'bg-indigo-500/20 font-semibold text-indigo-400'
+                            : exists
+                              ? 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                              : 'border border-dashed border-[var(--border-strong)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {exists ? name : `+ ${name}`}
+                      </button>
+                    );
+                  },
+                )}
+              </div>
+
+              <div className="flex items-center gap-1">
+                {editingArtifact ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraftContent(activeArtifact?.content ?? '');
+                        setEditingArtifact(false);
+                      }}
+                      className="rounded-lg px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingArtifact}
+                      onClick={() => void handleSaveArtifact()}
+                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      {savingArtifact ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Save className="h-3 w-3" />
+                      )}
+                      Save
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraftContent(activeArtifact?.content ?? '');
+                      setEditingArtifact(true);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    <Edit3 className="h-3 w-3" />
+                    Edit
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {editingArtifact ? (
+              <textarea
+                value={draftContent}
+                onChange={(e) => setDraftContent(e.target.value)}
+                rows={18}
+                placeholder={`# ${selectedArtifactName}\n\nWrite requirements, acceptance criteria, or implementation steps…`}
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3 font-mono text-xs leading-relaxed text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+              />
+            ) : activeArtifact ? (
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5">
+                <div className="mb-2 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                  <span className="inline-flex items-center gap-1">
+                    <Eye className="h-3 w-3" />
+                    v{activeArtifact.version}
+                  </span>
+                  <span>Updated {formatRelativeTime(activeArtifact.updatedAt)}</span>
+                </div>
+                <MarkdownContent content={activeArtifact.content} />
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] p-6 text-center text-xs text-[var(--text-muted)]">
+                No <code className="font-mono">{selectedArtifactName}</code> artifact yet. Run{' '}
+                <code className="font-mono text-indigo-400">/grill-me</code> or click{' '}
+                <strong>Edit</strong> to draft one.
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ================= CHANGES TAB ================= */}
+        {activeTab === 'changes' && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+                <GitBranch className="h-3.5 w-3.5 text-indigo-400" />
+                <span className="truncate font-mono">
+                  {diff?.branchName ?? session.branchName ?? 'worktree'}
+                </span>
+                {diff?.baseBranch && (
+                  <span className="text-[var(--text-muted)]">→ {diff.baseBranch}</span>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={diffLoading}
+                onClick={() => void onRefreshDiff()}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${diffLoading ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            </div>
+
+            {diffError && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-400">
+                {diffError}
+              </div>
+            )}
+
+            {diff && diff.files.length > 0 && (
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-2">
+                <div className="mb-1.5 flex items-center justify-between px-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  <span>Changed Files ({diff.files.length})</span>
+                  {selectedDiffFile && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedDiffFile(null)}
+                      className="text-indigo-400 hover:underline"
+                    >
+                      Show all
+                    </button>
+                  )}
+                </div>
+                <div className="max-h-40 space-y-0.5 overflow-y-auto">
+                  {diff.files.map((file) => {
+                    const selected = selectedDiffFile === file.path;
+                    const badge =
+                      file.status === 'added' || file.status === 'untracked'
+                        ? { text: 'A', cls: 'text-emerald-400' }
+                        : file.status === 'deleted'
+                          ? { text: 'D', cls: 'text-rose-400' }
+                          : file.status === 'renamed'
+                            ? { text: 'R', cls: 'text-sky-400' }
+                            : { text: 'M', cls: 'text-amber-400' };
+                    return (
+                      <button
+                        key={file.path}
+                        type="button"
+                        onClick={() =>
+                          setSelectedDiffFile(selected ? null : file.path)
+                        }
+                        className={`flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left font-mono text-[11px] transition ${
+                          selected
+                            ? 'bg-indigo-500/20 text-indigo-300'
+                            : 'hover:bg-[var(--bg-subtle)]'
+                        }`}
+                      >
+                        <span className={`w-3 font-bold ${badge.cls}`}>{badge.text}</span>
+                        <span className="min-w-0 flex-1 truncate text-[var(--text-primary)]">
+                          {file.path}
+                        </span>
+                        <span className="shrink-0 text-[10px] text-emerald-400">
+                          +{file.additions}
+                        </span>
+                        <span className="shrink-0 text-[10px] text-rose-400">
+                          -{file.deletions}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {displayedDiffFiles.length > 0 ? (
+              <div className="space-y-3">
+                {displayedDiffFiles.map((file) => (
+                  <div
+                    key={file.path}
+                    className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)]"
+                  >
+                    <div className="flex items-center justify-between border-b border-white/10 bg-white/[0.03] px-3 py-1.5 font-mono text-[11px] text-zinc-200">
+                      <span className="truncate">{file.path}</span>
+                      <span className="ml-2 shrink-0 text-[10px]">
+                        <span className="text-emerald-400">+{file.additions}</span>{' '}
+                        <span className="text-rose-400">-{file.deletions}</span>
+                      </span>
+                    </div>
+                    <div className="max-h-96 overflow-auto font-mono text-[11px] leading-5">
+                      {file.lines.map((line, idx) => (
+                        <div
+                          key={idx}
+                          className={`flex whitespace-pre px-2 ${
+                            line.type === 'add'
+                              ? 'bg-emerald-500/15 text-emerald-200'
+                              : line.type === 'del'
+                                ? 'bg-rose-500/15 text-rose-200'
+                                : line.type === 'hunk'
+                                  ? 'bg-indigo-500/15 text-indigo-300'
+                                  : line.type === 'meta'
+                                    ? 'text-zinc-500'
+                                    : 'text-zinc-300'
+                          }`}
+                        >
+                          <span className="mr-2 w-7 shrink-0 select-none text-right text-[10px] text-zinc-500">
+                            {line.oldLine ?? ''}
+                          </span>
+                          <span className="mr-2 w-7 shrink-0 select-none text-right text-[10px] text-zinc-500">
+                            {line.newLine ?? ''}
+                          </span>
+                          <span>{line.content}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              !diffLoading &&
+              !diffError && (
+                <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] p-6 text-center text-xs text-[var(--text-muted)]">
+                  No uncommitted or branch changes detected yet.
+                </div>
+              )
+            )}
+          </div>
+        )}
+
+        {/* ================= SHIP TAB ================= */}
+        {activeTab === 'ship' && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-semibold text-[var(--text-primary)]">
+                Autonomous Ship Loop
+              </div>
+              <button
+                type="button"
+                disabled={shipLoading}
+                onClick={() => void onRefreshShip()}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <RefreshCw className={`h-3 w-3 ${shipLoading ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            </div>
+
+            {shipError && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-400">
+                {shipError}
+              </div>
+            )}
+
+            {/* Active Ship Run Stepper */}
+            {activeRun && (
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3.5">
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/15 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-indigo-400">
+                    {activeRun.status.replace(/_/g, ' ')}
+                  </span>
+                  {isShipActive && (
+                    <button
+                      type="button"
+                      disabled={cancellingShip}
+                      onClick={async () => {
+                        setCancellingShip(true);
+                        try {
+                          await onCancelShip();
+                        } finally {
+                          setCancellingShip(false);
+                        }
+                      }}
+                      className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-400 hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      {cancellingShip ? 'Cancelling…' : 'Cancel Ship'}
+                    </button>
+                  )}
+                </div>
+
+                <ol className="space-y-2.5">
+                  {[
+                    {
+                      key: 'pr' as const,
+                      label: 'PR Opened',
+                      icon: GitPullRequest,
+                      detail: activeRun.prNumber ? (
+                        activeRun.prUrl ? (
+                          <a
+                            href={activeRun.prUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-indigo-400 hover:underline"
+                          >
+                            PR #{activeRun.prNumber}
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        ) : (
+                          `PR #${activeRun.prNumber}`
+                        )
+                      ) : (
+                        activeRun.branchName
+                      ),
+                    },
+                    {
+                      key: 'ci' as const,
+                      label: 'CI Checks',
+                      icon: Clock,
+                      detail: `Status: ${activeRun.ciStatus}${
+                        activeRun.ciFixAttempts > 0
+                          ? ` · Auto-fix attempts: ${activeRun.ciFixAttempts}`
+                          : ''
+                      }`,
+                    },
+                    {
+                      key: 'merged' as const,
+                      label: 'Merged',
+                      icon: GitMerge,
+                      detail: activeRun.mergedAt
+                        ? `Merged ${formatRelativeTime(activeRun.mergedAt)}`
+                        : 'Pending green CI',
+                    },
+                    {
+                      key: 'released' as const,
+                      label: 'Released',
+                      icon: Tag,
+                      detail: activeRun.releaseTag ? (
+                        activeRun.releaseUrl ? (
+                          <a
+                            href={activeRun.releaseUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-emerald-400 hover:underline"
+                          >
+                            {activeRun.releaseTag}
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        ) : (
+                          activeRun.releaseTag
+                        )
+                      ) : (
+                        'Optional tag/release'
+                      ),
+                    },
+                  ].map((step) => {
+                    const state = computeShipStepState(activeRun, step.key);
+                    const StepIcon = step.icon;
+                    return (
+                      <li key={step.key} className="flex items-start gap-2.5">
+                        <div className="mt-0.5">
+                          {state === 'done' ? (
+                            <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                          ) : state === 'active' ? (
+                            <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
+                          ) : state === 'failed' ? (
+                            <XCircle className="h-4 w-4 text-rose-400" />
+                          ) : (
+                            <StepIcon className="h-4 w-4 text-[var(--text-muted)]" />
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1 text-xs">
+                          <div className="font-medium text-[var(--text-primary)]">
+                            {step.label}
+                          </div>
+                          <div className="text-[11px] text-[var(--text-secondary)]">
+                            {step.detail}
+                          </div>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ol>
+
+                {(activeRun.lastError || activeRun.error) && (
+                  <div className="mt-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-2.5 text-[11px] text-rose-400">
+                    {activeRun.lastError ?? activeRun.error}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Quick Ship Trigger Card */}
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5">
+              <div className="mb-2.5 text-xs font-semibold text-[var(--text-primary)]">
+                Trigger Ship
+              </div>
+
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-1 gap-1.5">
+                  {[
+                    { value: 'pr_only' as const, label: 'PR Only', desc: 'Push & open pull request' },
+                    {
+                      value: 'auto_merge' as const,
+                      label: 'Auto-Merge on Green',
+                      desc: 'Watch CI, auto-fix failures, squash merge',
+                    },
+                    {
+                      value: 'merge_and_release' as const,
+                      label: 'Merge + Release',
+                      desc: 'Auto-merge then bump & tag a release',
+                    },
+                  ].map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setShipMode(opt.value)}
+                      className={`rounded-xl border px-3 py-2 text-left transition ${
+                        shipMode === opt.value
+                          ? 'border-indigo-500/60 bg-indigo-500/15'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-elevated)]'
+                      }`}
+                    >
+                      <div className="text-xs font-medium text-[var(--text-primary)]">
+                        {opt.label}
+                      </div>
+                      <div className="text-[10px] text-[var(--text-muted)]">{opt.desc}</div>
+                    </button>
+                  ))}
+                </div>
+
+                {shipMode === 'merge_and_release' && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                      Bump:
+                    </span>
+                    {(['patch', 'minor', 'major'] as const).map((bump) => (
+                      <button
+                        key={bump}
+                        type="button"
+                        onClick={() => setReleaseBump(bump)}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-medium capitalize ${
+                          releaseBump === bump
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                        }`}
+                      >
+                        {bump}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <input
+                  type="text"
+                  value={prTitle}
+                  onChange={(e) => setPrTitle(e.target.value)}
+                  placeholder="Optional PR title override…"
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-indigo-500 focus:outline-none"
+                />
+
+                <button
+                  type="button"
+                  disabled={startingShip || isShipActive}
+                  onClick={() => void handleStartShip()}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                >
+                  {startingShip ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Rocket className="h-3.5 w-3.5" />
+                  )}
+                  <span>{isShipActive ? 'Ship in progress…' : 'Ship Branch'}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Ship History */}
+            {shipStatus && shipStatus.history.length > 0 && (
+              <div>
+                <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Recent Ship Runs
+                </div>
+                <div className="space-y-1.5">
+                  {shipStatus.history.slice(0, 5).map((run) => (
+                    <div
+                      key={run.id}
+                      className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3 py-2 text-[11px]"
+                    >
+                      <div>
+                        <span className="font-medium capitalize text-[var(--text-primary)]">
+                          {run.status.replace(/_/g, ' ')}
+                        </span>
+                        {run.prNumber && (
+                          <span className="ml-1.5 font-mono text-[var(--text-muted)]">
+                            #{run.prNumber}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[10px] text-[var(--text-muted)]">
+                        {formatRelativeTime(run.updatedAt)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <>
+      {/* Desktop right pane */}
+      <aside className="hidden h-full w-96 shrink-0 border-l border-[var(--border-subtle)] xl:block">
+        {drawerBody}
+      </aside>
+
+      {/* Mobile & tablet slide-over sheet */}
+      <div className="fixed inset-0 z-40 flex justify-end xl:hidden">
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs" onClick={onClose} />
+        <div className="relative z-10 h-full w-[92vw] max-w-md shadow-2xl">{drawerBody}</div>
+      </div>
+    </>
+  );
+}

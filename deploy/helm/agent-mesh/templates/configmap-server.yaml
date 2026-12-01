@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "agent-mesh.serverServiceName" . }}-config
+  labels:
+    {{- include "agent-mesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+data:
+  NODE_ENV: "production"
+  HOST: "0.0.0.0"
+  PORT: {{ .Values.server.port | quote }}
+  DEFAULT_TIMEZONE: {{ .Values.server.config.defaultTimezone | quote }}
+  MAX_ATTACHMENT_BYTES: {{ .Values.server.config.maxAttachmentBytes | quote }}
+  {{- if .Values.server.config.corsOrigin }}
+  CORS_ORIGIN: {{ .Values.server.config.corsOrigin | quote }}
+  {{- end }}
+  {{- if .Values.server.config.oidc.issuer }}
+  OIDC_ISSUER: {{ .Values.server.config.oidc.issuer | quote }}
+  {{- end }}
+  {{- if .Values.server.config.oidc.audience }}
+  OIDC_AUDIENCE: {{ .Values.server.config.oidc.audience | quote }}
+  {{- end }}
+  {{- if .Values.server.config.oidc.clientId }}
+  OIDC_CLIENT_ID: {{ .Values.server.config.oidc.clientId | quote }}
+  {{- end }}
+  {{- if .Values.server.config.oidc.jwksUri }}
+  OIDC_JWKS_URI: {{ .Values.server.config.oidc.jwksUri | quote }}
+  {{- end }}
+  {{- if .Values.server.config.s3.endpoint }}
+  S3_ENDPOINT: {{ .Values.server.config.s3.endpoint | quote }}
+  {{- end }}
+  S3_BUCKET: {{ .Values.server.config.s3.bucket | quote }}
+  S3_REGION: {{ .Values.server.config.s3.region | quote }}
+  {{- if .Values.server.config.vapid.subject }}
+  VAPID_SUBJECT: {{ .Values.server.config.vapid.subject | quote }}
+  {{- end }}

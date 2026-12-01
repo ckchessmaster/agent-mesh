@@ -1,0 +1,1246 @@
+import { useEffect, useState } from 'react';
+import {
+  HarnessTypeSchema,
+  RoutingTierSchema,
+  SessionPhaseSchema,
+  type HarnessType,
+  type RoutingTier,
+  type ScheduleWindow,
+  type SessionPhase,
+} from '@agentmesh/shared';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  BarChart3,
+  Clock,
+  Coins,
+  Edit3,
+  Loader2,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldAlert,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { apiClient } from '../api/client';
+import type {
+  CreateProviderInput,
+  ProviderAccountDto,
+  ProviderStatusItem,
+  RoutingPolicyDto,
+  UpdateProviderInput,
+  UsageRollupResult,
+  WorkHoursOverride,
+} from '../api/types';
+import {
+  formatCooldownRemaining,
+  formatScheduleWindow,
+  formatTokens,
+  formatUsd,
+} from '../utils/format';
+
+export interface RoutingConsoleProps {
+  providerStatuses: ProviderStatusItem[];
+  policy: RoutingPolicyDto | null;
+  workHoursOverride: WorkHoursOverride;
+  onChangeWorkHours: (override: WorkHoursOverride) => Promise<void>;
+  onRefreshAll: (refreshBalance?: boolean) => Promise<void>;
+}
+
+const PHASE_LABELS: Record<SessionPhase, string> = {
+  chat: 'Chat',
+  grill_me: '/grill-me Discovery',
+  triage: 'Triage / Planning',
+  implement: 'Implement',
+  ci_fix: 'CI Auto-Fix',
+  ship: 'Ship / PR',
+  qa: 'QA Verification',
+};
+
+const TIER_LABELS: Record<RoutingTier, string> = {
+  heavy: 'Heavy',
+  workhorse: 'Workhorse',
+  'local-fast': 'Local Fast',
+  budget: 'Budget',
+};
+
+function healthBadgeStyle(state: string): string {
+  switch (state) {
+    case 'healthy':
+      return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400';
+    case 'degraded':
+      return 'border-amber-500/35 bg-amber-500/15 text-amber-400';
+    case 'cooldown':
+      return 'border-rose-500/35 bg-rose-500/15 text-rose-400';
+    default:
+      return 'border-zinc-500/35 bg-zinc-500/15 text-zinc-400';
+  }
+}
+
+export function RoutingConsole({
+  providerStatuses,
+  policy,
+  workHoursOverride,
+  onChangeWorkHours,
+  onRefreshAll,
+}: RoutingConsoleProps) {
+  const [usageDays, setUsageDays] = useState<number>(7);
+  const [usage, setUsage] = useState<UsageRollupResult | null>(null);
+  const [usageLoading, setUsageLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [resettingId, setResettingId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Editable policy draft
+  const [policyDraft, setPolicyDraft] = useState<RoutingPolicyDto | null>(policy);
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [policySavedNotice, setPolicySavedNotice] = useState(false);
+
+  // Add/Edit provider modal state
+  const [providerModalOpen, setProviderModalOpen] = useState(false);
+  const [editingProvider, setEditingProvider] = useState<ProviderAccountDto | null>(null);
+
+  useEffect(() => {
+    setPolicyDraft(policy);
+  }, [policy]);
+
+  // Live 1s ticker for cooldown countdowns
+  useEffect(() => {
+    const hasCooldown = providerStatuses.some((s) => s.inCooldown);
+    if (!hasCooldown) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [providerStatuses]);
+
+  // Fetch usage ledger
+  useEffect(() => {
+    let active = true;
+    const loadUsage = async () => {
+      setUsageLoading(true);
+      try {
+        const res = await apiClient.getRoutingUsage(usageDays);
+        if (active) setUsage(res);
+      } catch (err) {
+        if (active) {
+          setError(err instanceof Error ? err.message : 'Failed to load usage ledger');
+        }
+      } finally {
+        if (active) setUsageLoading(false);
+      }
+    };
+    void loadUsage();
+    return () => {
+      active = false;
+    };
+  }, [usageDays]);
+
+  const handleRefresh = async (refreshBalance = false) => {
+    setRefreshing(true);
+    setError(null);
+    try {
+      await Promise.all([
+        onRefreshAll(refreshBalance),
+        apiClient.getRoutingUsage(usageDays).then(setUsage),
+      ]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Refresh failed');
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleResetHealth = async (providerId: string) => {
+    setResettingId(providerId);
+    setError(null);
+    try {
+      await apiClient.resetProviderHealth(providerId);
+      await onRefreshAll(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reset provider health');
+    } finally {
+      setResettingId(null);
+    }
+  };
+
+  const handleToggleEnabled = async (provider: ProviderAccountDto) => {
+    setError(null);
+    try {
+      await apiClient.updateProvider(provider.id, { enabled: !provider.enabled });
+      await onRefreshAll(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update provider');
+    }
+  };
+
+  const handleDeleteProvider = async (provider: ProviderAccountDto) => {
+    if (!window.confirm(`Delete provider "${provider.name}" (${provider.id})?`)) return;
+    setError(null);
+    try {
+      await apiClient.deleteProvider(provider.id);
+      await onRefreshAll(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete provider');
+    }
+  };
+
+  const handleSavePolicy = async () => {
+    if (!policyDraft) return;
+    setSavingPolicy(true);
+    setError(null);
+    try {
+      await apiClient.updateRoutingPolicy({
+        tiers: policyDraft.tiers,
+        phaseMap: policyDraft.phaseMap,
+        escalationConfig: policyDraft.escalationConfig,
+        workHoursOverride: policyDraft.workHoursOverride,
+      });
+      await onRefreshAll(false);
+      setPolicySavedNotice(true);
+      window.setTimeout(() => setPolicySavedNotice(false), 2000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save routing policy');
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
+
+  const moveTierProvider = (tier: RoutingTier, idx: number, dir: -1 | 1) => {
+    if (!policyDraft) return;
+    const list = [...policyDraft.tiers[tier]];
+    const target = idx + dir;
+    if (target < 0 || target >= list.length) return;
+    const tmp = list[idx]!;
+    list[idx] = list[target]!;
+    list[target] = tmp;
+    setPolicyDraft({
+      ...policyDraft,
+      tiers: { ...policyDraft.tiers, [tier]: list },
+    });
+  };
+
+  const removeTierProvider = (tier: RoutingTier, providerId: string) => {
+    if (!policyDraft) return;
+    setPolicyDraft({
+      ...policyDraft,
+      tiers: {
+        ...policyDraft.tiers,
+        [tier]: policyDraft.tiers[tier].filter((id) => id !== providerId),
+      },
+    });
+  };
+
+  const addTierProvider = (tier: RoutingTier, providerId: string) => {
+    if (!policyDraft || !providerId) return;
+    if (policyDraft.tiers[tier].includes(providerId)) return;
+    setPolicyDraft({
+      ...policyDraft,
+      tiers: {
+        ...policyDraft.tiers,
+        [tier]: [...policyDraft.tiers[tier], providerId],
+      },
+    });
+  };
+
+  const allProviderIds = providerStatuses.map((s) => s.provider.id);
+  const maxProviderTurns = Math.max(
+    1,
+    ...(usage?.byProvider.map((b) => b.turns) ?? [1]),
+  );
+
+  return (
+    <div className="flex-1 overflow-y-auto px-3 py-5 sm:px-6">
+      <div className="mx-auto max-w-6xl space-y-6">
+        {/* Console Header Actions */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold text-[var(--text-primary)]">
+              Providers, Routing &amp; Quotas
+            </h2>
+            <p className="text-xs text-[var(--text-secondary)]">
+              Live health checks, schedule windows, automatic failover chains, and usage ledger.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => void handleRefresh(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+              Refresh Status &amp; Balances
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingProvider(null);
+                setProviderModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-indigo-500"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add Provider
+            </button>
+          </div>
+        </div>
+
+        {error && (
+          <div className="flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400">
+            <ShieldAlert className="h-4 w-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {/* Section 1: Live Provider Cards */}
+        <section>
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+              <Activity className="h-4 w-4 text-indigo-400" />
+              Provider Accounts ({providerStatuses.length})
+            </h3>
+            <div className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+              <span>Work Hours Override:</span>
+              {(['auto', 'force_on', 'force_off'] as const).map((ov) => (
+                <button
+                  key={ov}
+                  type="button"
+                  onClick={() => void onChangeWorkHours(ov)}
+                  className={`rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                    workHoursOverride === ov
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {ov === 'auto' ? 'Auto' : ov === 'force_on' ? 'Force On' : 'Force Off'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {providerStatuses.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center text-xs text-[var(--text-muted)]">
+              No providers configured yet. Click <strong>Add Provider</strong> to register
+              Antigravity, Copilot, Spence Qwen, or OpenRouter.
+            </div>
+          ) : (
+            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+              {providerStatuses.map((item) => {
+                const p = item.provider;
+                const cooldownText = formatCooldownRemaining(p.cooldownUntil, nowMs);
+                const dailyCap = item.quota.dailyTurnSoftCap;
+                const weeklyCap = item.quota.weeklyTurnSoftCap;
+                const dailyPct = dailyCap
+                  ? Math.min(100, Math.round((item.usage.dailyTurns / dailyCap) * 100))
+                  : null;
+                const weeklyPct = weeklyCap
+                  ? Math.min(100, Math.round((item.usage.weeklyTurns / weeklyCap) * 100))
+                  : null;
+
+                return (
+                  <div
+                    key={p.id}
+                    className={`flex flex-col justify-between rounded-2xl border bg-[var(--bg-surface)] p-4 transition ${
+                      item.eligible
+                        ? 'border-[var(--border-subtle)]'
+                        : 'border-amber-500/30 opacity-90'
+                    }`}
+                  >
+                    <div className="space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                              {p.name}
+                            </span>
+                            <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--text-secondary)]">
+                              {p.harnessType}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]">
+                            {p.id} · {p.modelId}
+                          </div>
+                        </div>
+
+                        <span
+                          className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${healthBadgeStyle(
+                            item.effectiveHealthState,
+                          )}`}
+                        >
+                          {item.effectiveHealthState}
+                        </span>
+                      </div>
+
+                      {/* Cooldown & Error */}
+                      {(cooldownText || p.lastError || item.consecutive503Count > 0) && (
+                        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-400">
+                          {cooldownText && (
+                            <div className="font-semibold">Cooldown: {cooldownText} left</div>
+                          )}
+                          {item.consecutive503Count > 0 && (
+                            <div>Consecutive 503s: {item.consecutive503Count}</div>
+                          )}
+                          {p.lastError && <div className="truncate opacity-90">{p.lastError}</div>}
+                        </div>
+                      )}
+
+                      {/* Schedule Windows */}
+                      {p.scheduleJson.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {p.scheduleJson.map((win, idx) => (
+                            <span
+                              key={idx}
+                              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-medium ${
+                                item.schedule.eligible
+                                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                                  : 'border-amber-500/30 bg-amber-500/10 text-amber-400'
+                              }`}
+                            >
+                              <Clock className="h-3 w-3" />
+                              {formatScheduleWindow(win)}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* OpenRouter Balance */}
+                      {item.openRouterBalance && (
+                        <div className="flex items-center justify-between rounded-xl border border-indigo-500/25 bg-indigo-500/10 px-2.5 py-1.5 text-[11px]">
+                          <span className="inline-flex items-center gap-1.5 font-medium text-indigo-400">
+                            <Coins className="h-3.5 w-3.5" />
+                            OpenRouter Balance
+                          </span>
+                          <span className="font-mono font-semibold text-[var(--text-primary)]">
+                            {item.openRouterBalance.error
+                              ? 'Check failed'
+                              : item.openRouterBalance.remainingUsd != null
+                                ? `${formatUsd(item.openRouterBalance.remainingUsd)} left`
+                                : `${formatUsd(item.openRouterBalance.usageUsd)} used`}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Daily & Weekly Quota Stats */}
+                      <div className="grid grid-cols-2 gap-2 pt-1 text-[11px]">
+                        <div className="rounded-xl bg-[var(--bg-elevated)] p-2">
+                          <div className="text-[10px] text-[var(--text-muted)]">24h Turns</div>
+                          <div className="font-semibold text-[var(--text-primary)]">
+                            {item.usage.dailyTurns}
+                            {dailyCap ? ` / ${dailyCap}` : ''}
+                          </div>
+                          {dailyPct !== null && (
+                            <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                              <div
+                                className={`h-full rounded-full ${
+                                  dailyPct >= 90 ? 'bg-rose-500' : 'bg-indigo-500'
+                                }`}
+                                style={{ width: `${dailyPct}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                        <div className="rounded-xl bg-[var(--bg-elevated)] p-2">
+                          <div className="text-[10px] text-[var(--text-muted)]">7d Turns / Cost</div>
+                          <div className="font-semibold text-[var(--text-primary)]">
+                            {item.usage.weeklyTurns}
+                            {weeklyCap ? ` / ${weeklyCap}` : ''} ·{' '}
+                            <span className="text-emerald-400">
+                              {formatUsd(item.usage.weeklyCostUsd)}
+                            </span>
+                          </div>
+                          {weeklyPct !== null && (
+                            <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                              <div
+                                className={`h-full rounded-full ${
+                                  weeklyPct >= 90 ? 'bg-rose-500' : 'bg-emerald-500'
+                                }`}
+                                style={{ width: `${weeklyPct}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Card Action Bar */}
+                    <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={resettingId === p.id}
+                          onClick={() => void handleResetHealth(p.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                        >
+                          <RotateCcw
+                            className={`h-3 w-3 ${resettingId === p.id ? 'animate-spin' : ''}`}
+                          />
+                          Reset Health
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleEnabled(p)}
+                          className={`rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                            p.enabled
+                              ? 'bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25'
+                              : 'bg-zinc-500/15 text-zinc-400 hover:bg-zinc-500/25'
+                          }`}
+                        >
+                          {p.enabled ? 'Enabled' : 'Disabled'}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingProvider(p);
+                            setProviderModalOpen(true);
+                          }}
+                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                          title="Edit provider"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteProvider(p)}
+                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                          title="Delete provider"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Section 2: Routing Policy Editor */}
+        {policyDraft && (
+          <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  Routing Policy &amp; Failover Order
+                </h3>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Map session phases to tiers, order fallback chains, and tune failure escalation.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={savingPolicy}
+                onClick={() => void handleSavePolicy()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+              >
+                {savingPolicy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                <span>{policySavedNotice ? 'Saved!' : 'Save Policy'}</span>
+              </button>
+            </div>
+
+            <div className="grid gap-5 lg:grid-cols-2">
+              {/* Phase -> Tier Map */}
+              <div className="space-y-3">
+                <div className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Phase → Tier Mapping
+                </div>
+                <div className="space-y-2">
+                  {SessionPhaseSchema.options.map((phase) => (
+                    <div
+                      key={phase}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2"
+                    >
+                      <span className="text-xs font-medium text-[var(--text-primary)]">
+                        {PHASE_LABELS[phase]}
+                      </span>
+                      <select
+                        value={policyDraft.phaseMap[phase]}
+                        onChange={(e) =>
+                          setPolicyDraft({
+                            ...policyDraft,
+                            phaseMap: {
+                              ...policyDraft.phaseMap,
+                              [phase]: e.target.value as RoutingTier,
+                            },
+                          })
+                        }
+                        className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-primary)]"
+                      >
+                        {RoutingTierSchema.options.map((t) => (
+                          <option key={t} value={t}>
+                            {TIER_LABELS[t]}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Escalation Config */}
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+                      Automatic Escalation
+                    </span>
+                    <label className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+                      <input
+                        type="checkbox"
+                        checked={policyDraft.escalationConfig.enabled}
+                        onChange={(e) =>
+                          setPolicyDraft({
+                            ...policyDraft,
+                            escalationConfig: {
+                              ...policyDraft.escalationConfig,
+                              enabled: e.target.checked,
+                            },
+                          })
+                        }
+                        className="rounded border-[var(--border-strong)] accent-indigo-600"
+                      />
+                      Enabled
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-xs">
+                    <label>
+                      <span className="mb-1 block text-[10px] text-[var(--text-muted)]">
+                        Fail Threshold
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={20}
+                        value={policyDraft.escalationConfig.consecutiveFailureThreshold}
+                        onChange={(e) =>
+                          setPolicyDraft({
+                            ...policyDraft,
+                            escalationConfig: {
+                              ...policyDraft.escalationConfig,
+                              consecutiveFailureThreshold: Math.max(1, Number(e.target.value) || 1),
+                            },
+                          })
+                        }
+                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
+                      />
+                    </label>
+                    <label>
+                      <span className="mb-1 block text-[10px] text-[var(--text-muted)]">
+                        Escalate To
+                      </span>
+                      <select
+                        value={policyDraft.escalationConfig.escalateToTier}
+                        onChange={(e) =>
+                          setPolicyDraft({
+                            ...policyDraft,
+                            escalationConfig: {
+                              ...policyDraft.escalationConfig,
+                              escalateToTier: e.target.value as RoutingTier,
+                            },
+                          })
+                        }
+                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
+                      >
+                        {RoutingTierSchema.options.map((t) => (
+                          <option key={t} value={t}>
+                            {TIER_LABELS[t]}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      <span className="mb-1 block text-[10px] text-[var(--text-muted)]">
+                        Max Hops
+                      </span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={10}
+                        value={policyDraft.escalationConfig.maxFailoverHops}
+                        onChange={(e) =>
+                          setPolicyDraft({
+                            ...policyDraft,
+                            escalationConfig: {
+                              ...policyDraft.escalationConfig,
+                              maxFailoverHops: Math.max(0, Number(e.target.value) || 0),
+                            },
+                          })
+                        }
+                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              {/* Tier Fallback Chains */}
+              <div className="space-y-3">
+                <div className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Tier Fallback Chains
+                </div>
+                <div className="space-y-3">
+                  {RoutingTierSchema.options.map((tier) => {
+                    const chain = policyDraft.tiers[tier] ?? [];
+                    const addable = allProviderIds.filter((id) => !chain.includes(id));
+                    return (
+                      <div
+                        key={tier}
+                        className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3"
+                      >
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[var(--text-primary)]">
+                            {TIER_LABELS[tier]}
+                          </span>
+                          {addable.length > 0 && (
+                            <select
+                              defaultValue=""
+                              onChange={(e) => {
+                                if (e.target.value) {
+                                  addTierProvider(tier, e.target.value);
+                                  e.target.value = '';
+                                }
+                              }}
+                              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
+                            >
+                              <option value="">+ Add provider…</option>
+                              {addable.map((id) => (
+                                <option key={id} value={id}>
+                                  {id}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                        <div className="space-y-1">
+                          {chain.map((pid, idx) => (
+                            <div
+                              key={pid}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs"
+                            >
+                              <span className="font-mono text-[11px]">
+                                <span className="mr-2 text-[var(--text-muted)]">{idx + 1}.</span>
+                                {pid}
+                              </span>
+                              <div className="flex items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  onClick={() => moveTierProvider(tier, idx, -1)}
+                                  className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] disabled:opacity-30"
+                                  aria-label={`Move ${pid} up`}
+                                >
+                                  <ArrowUp className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === chain.length - 1}
+                                  onClick={() => moveTierProvider(tier, idx, 1)}
+                                  className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] disabled:opacity-30"
+                                  aria-label={`Move ${pid} down`}
+                                >
+                                  <ArrowDown className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeTierProvider(tier, pid)}
+                                  className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                                  aria-label={`Remove ${pid}`}
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                          {chain.length === 0 && (
+                            <div className="text-[11px] text-[var(--text-muted)]">
+                              No providers assigned to this tier.
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* Section 3: Usage Ledger */}
+        <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+              <BarChart3 className="h-4 w-4 text-indigo-400" />
+              Usage Ledger
+            </h3>
+            <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+              {[
+                { days: 1, label: '24h' },
+                { days: 7, label: '7d' },
+                { days: 30, label: '30d' },
+              ].map((opt) => (
+                <button
+                  key={opt.days}
+                  type="button"
+                  onClick={() => setUsageDays(opt.days)}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-medium ${
+                    usageDays === opt.days
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {usageLoading && !usage ? (
+            <div className="flex items-center justify-center py-8 text-xs text-[var(--text-muted)]">
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              Loading usage…
+            </div>
+          ) : usage ? (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
+                  <div className="text-[11px] text-[var(--text-muted)]">Total Turns</div>
+                  <div className="mt-0.5 text-lg font-semibold text-[var(--text-primary)]">
+                    {usage.totals.turns}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
+                  <div className="text-[11px] text-[var(--text-muted)]">Tokens (In / Out)</div>
+                  <div className="mt-0.5 text-lg font-semibold text-[var(--text-primary)]">
+                    {formatTokens(usage.totals.inputTokens + usage.totals.outputTokens)}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
+                  <div className="text-[11px] text-[var(--text-muted)]">Est. Spend</div>
+                  <div className="mt-0.5 text-lg font-semibold text-emerald-400">
+                    {formatUsd(usage.totals.costUsd)}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
+                  <div className="text-[11px] text-[var(--text-muted)]">Failovers</div>
+                  <div className="mt-0.5 text-lg font-semibold text-amber-400">
+                    {usage.totals.failoverTurns}
+                  </div>
+                </div>
+              </div>
+
+              {usage.byProvider.length > 0 ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
+                        <th className="py-2 pr-3 font-medium">Provider</th>
+                        <th className="py-2 pr-3 font-medium">Share</th>
+                        <th className="py-2 pr-3 font-medium text-right">Turns</th>
+                        <th className="py-2 pr-3 font-medium text-right">Failovers</th>
+                        <th className="py-2 pr-3 font-medium text-right">Tokens</th>
+                        <th className="py-2 font-medium text-right">Cost</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)]">
+                      {usage.byProvider.map((row) => {
+                        const pct = Math.round((row.turns / maxProviderTurns) * 100);
+                        return (
+                          <tr key={row.key}>
+                            <td className="py-2.5 pr-3 font-mono font-medium text-[var(--text-primary)]">
+                              {row.key}
+                            </td>
+                            <td className="w-36 py-2.5 pr-3">
+                              <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+                                <div
+                                  className="h-full rounded-full bg-indigo-500"
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                            </td>
+                            <td className="py-2.5 pr-3 text-right">{row.turns}</td>
+                            <td className="py-2.5 pr-3 text-right text-amber-400">
+                              {row.failoverTurns}
+                            </td>
+                            <td className="py-2.5 pr-3 text-right font-mono text-[var(--text-secondary)]">
+                              {formatTokens(row.inputTokens + row.outputTokens)}
+                            </td>
+                            <td className="py-2.5 text-right font-mono text-emerald-400">
+                              {formatUsd(row.costUsd)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-6 text-center text-xs text-[var(--text-muted)]">
+                  No turns recorded in the last {usageDays} day{usageDays === 1 ? '' : 's'}.
+                </div>
+              )}
+            </div>
+          ) : null}
+        </section>
+      </div>
+
+      {/* Add / Edit Provider Modal */}
+      {providerModalOpen && (
+        <ProviderFormModal
+          provider={editingProvider}
+          onClose={() => setProviderModalOpen(false)}
+          onSaved={async () => {
+            setProviderModalOpen(false);
+            await onRefreshAll(true);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function ProviderFormModal({
+  provider,
+  onClose,
+  onSaved,
+}: {
+  provider: ProviderAccountDto | null;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const isEdit = Boolean(provider);
+  const [id, setId] = useState(provider?.id ?? '');
+  const [name, setName] = useState(provider?.name ?? '');
+  const [harnessType, setHarnessType] = useState<HarnessType>(provider?.harnessType ?? 'copilot');
+  const [modelId, setModelId] = useState(provider?.modelId ?? '');
+  const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? '');
+  const [apiKey, setApiKey] = useState('');
+  const [cliProfile, setCliProfile] = useState('');
+  const [dailyCap, setDailyCap] = useState(
+    provider?.quotaConfigJson?.dailyTurnSoftCap
+      ? String(provider.quotaConfigJson.dailyTurnSoftCap)
+      : '',
+  );
+  const [weeklyCap, setWeeklyCap] = useState(
+    provider?.quotaConfigJson?.weeklyTurnSoftCap
+      ? String(provider.quotaConfigJson.weeklyTurnSoftCap)
+      : '',
+  );
+  const [openRouterKeyCheck, setOpenRouterKeyCheck] = useState(
+    Boolean(provider?.quotaConfigJson?.openRouterKeyCheck),
+  );
+  const [workHoursOnly, setWorkHoursOnly] = useState(
+    Boolean(provider && provider.scheduleJson.length > 0),
+  );
+  const [timezone, setTimezone] = useState(
+    provider?.scheduleJson[0]?.timezone ?? 'America/Toronto',
+  );
+  const [startHour, setStartHour] = useState(provider?.scheduleJson[0]?.startHour ?? 8);
+  const [endHour, setEndHour] = useState(provider?.scheduleJson[0]?.endHour ?? 17);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+
+    const scheduleJson: ScheduleWindow[] = workHoursOnly
+      ? [
+          {
+            daysOfWeek: [1, 2, 3, 4, 5],
+            startHour,
+            startMinute: 0,
+            endHour,
+            endMinute: 0,
+            timezone: timezone.trim() || 'UTC',
+          },
+        ]
+      : [];
+
+    const quotaConfigJson = {
+      ...(dailyCap ? { dailyTurnSoftCap: Number(dailyCap) } : {}),
+      ...(weeklyCap ? { weeklyTurnSoftCap: Number(weeklyCap) } : {}),
+      ...(openRouterKeyCheck ? { openRouterKeyCheck: true } : {}),
+    };
+
+    const credentials =
+      apiKey.trim() || cliProfile.trim()
+        ? {
+            ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+            ...(cliProfile.trim() ? { cliProfile: cliProfile.trim() } : {}),
+          }
+        : undefined;
+
+    try {
+      if (isEdit && provider) {
+        const patch: UpdateProviderInput = {
+          name: name.trim(),
+          harnessType,
+          modelId: modelId.trim(),
+          baseUrl: baseUrl.trim() || null,
+          scheduleJson,
+          quotaConfigJson,
+          ...(credentials ? { credentials } : {}),
+        };
+        await apiClient.updateProvider(provider.id, patch);
+      } else {
+        const payload: CreateProviderInput = {
+          ...(id.trim() ? { id: id.trim() } : {}),
+          name: name.trim(),
+          harnessType,
+          modelId: modelId.trim(),
+          baseUrl: baseUrl.trim() || null,
+          scheduleJson,
+          quotaConfigJson,
+          ...(credentials ? { credentials } : {}),
+        };
+        await apiClient.createProvider(payload);
+      }
+      await onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save provider');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
+      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5 shadow-2xl">
+        <div className="mb-4 flex items-center justify-between">
+          <h3 className="text-base font-semibold text-[var(--text-primary)]">
+            {isEdit ? `Edit Provider: ${provider?.name}` : 'Add Provider Account'}
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {error && (
+          <div className="mb-3 rounded-xl border border-rose-500/35 bg-rose-500/10 p-2.5 text-xs text-rose-400">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3 text-xs">
+          <div className="grid grid-cols-2 gap-3">
+            {!isEdit && (
+              <label className="block">
+                <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                  Provider ID
+                </span>
+                <input
+                  type="text"
+                  value={id}
+                  onChange={(e) => setId(e.target.value)}
+                  placeholder="e.g. spence-qwen"
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+                />
+              </label>
+            )}
+            <label className={`block ${isEdit ? 'col-span-2' : ''}`}>
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">Name *</span>
+              <input
+                type="text"
+                required
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="e.g. Spence Local Qwen"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">Harness *</span>
+              <select
+                value={harnessType}
+                onChange={(e) => setHarnessType(e.target.value as HarnessType)}
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+              >
+                {HarnessTypeSchema.options.map((h) => (
+                  <option key={h} value={h}>
+                    {h}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Model ID *
+              </span>
+              <input
+                type="text"
+                required
+                value={modelId}
+                onChange={(e) => setModelId(e.target.value)}
+                placeholder="e.g. qwen2.5-coder:32b"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+              />
+            </label>
+          </div>
+
+          <label className="block">
+            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+              Base URL (optional)
+            </span>
+            <input
+              type="url"
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              placeholder="https://openrouter.ai/api/v1 or http://spence:11434/v1"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+            />
+          </label>
+
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                API Key {provider?.hasCredentials ? '(leave blank to keep)' : '(optional)'}
+              </span>
+              <input
+                type="password"
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                placeholder="sk-..."
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                CLI Profile (optional)
+              </span>
+              <input
+                type="text"
+                value={cliProfile}
+                onChange={(e) => setCliProfile(e.target.value)}
+                placeholder="default"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Daily Turn Soft Cap
+              </span>
+              <input
+                type="number"
+                min={1}
+                value={dailyCap}
+                onChange={(e) => setDailyCap(e.target.value)}
+                placeholder="e.g. 100"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Weekly Turn Soft Cap
+              </span>
+              <input
+                type="number"
+                min={1}
+                value={weeklyCap}
+                onChange={(e) => setWeeklyCap(e.target.value)}
+                placeholder="e.g. 500"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+              />
+            </label>
+          </div>
+
+          <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3">
+            <label className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
+              <input
+                type="checkbox"
+                checked={workHoursOnly}
+                onChange={(e) => setWorkHoursOnly(e.target.checked)}
+                className="accent-indigo-600"
+              />
+              Restrict to Work-Hours Schedule Window (Mon–Fri)
+            </label>
+            {workHoursOnly && (
+              <div className="grid grid-cols-3 gap-2 pt-1">
+                <label>
+                  <span className="mb-1 block text-[10px] text-[var(--text-muted)]">Start Hr</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={23}
+                    value={startHour}
+                    onChange={(e) => setStartHour(Number(e.target.value))}
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1"
+                  />
+                </label>
+                <label>
+                  <span className="mb-1 block text-[10px] text-[var(--text-muted)]">End Hr</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={23}
+                    value={endHour}
+                    onChange={(e) => setEndHour(Number(e.target.value))}
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1"
+                  />
+                </label>
+                <label>
+                  <span className="mb-1 block text-[10px] text-[var(--text-muted)]">Timezone</span>
+                  <input
+                    type="text"
+                    value={timezone}
+                    onChange={(e) => setTimezone(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1"
+                  />
+                </label>
+              </div>
+            )}
+
+            <label className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
+              <input
+                type="checkbox"
+                checked={openRouterKeyCheck}
+                onChange={(e) => setOpenRouterKeyCheck(e.target.checked)}
+                className="accent-indigo-600"
+              />
+              Poll OpenRouter API Balance
+            </label>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-xl border border-[var(--border-strong)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {isEdit ? 'Save Changes' : 'Add Provider'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

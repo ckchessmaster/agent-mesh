@@ -1,0 +1,536 @@
+import crypto from 'node:crypto';
+import type { HarnessType, RunnerTurnEvent } from '@agentmesh/shared';
+import { killProcessTree, spawnInProcessGroup } from '../process/kill-tree.js';
+import type {
+  TurnEventCallback,
+  TurnExecutionRequest,
+  TurnExecutionResult,
+  TurnExecutor,
+} from '../runner-daemon.js';
+import { AgyHarnessAdapter } from './agy-adapter.js';
+import {
+  DEFAULT_WATCHED_ARTIFACTS,
+  detectChangedArtifacts,
+  snapshotArtifacts,
+} from './artifacts.js';
+import { formatPromptWithContext, stageTurnAttachments } from './attachments.js';
+import { ClaudeHarnessAdapter } from './claude-adapter.js';
+import { CodexHarnessAdapter } from './codex-adapter.js';
+import { CopilotHarnessAdapter } from './copilot-adapter.js';
+import { classifyHarnessError } from './error-classifier.js';
+import { buildHomelabContextPrompt } from '../homelab/index.js';
+import type {
+  ArtifactWatchEntry,
+  CliHarnessAdapter,
+  HarnessAttachmentInput,
+  HarnessExecutorOptions,
+  HarnessTurnRequest,
+} from './types.js';
+
+export * from './types.js';
+export * from './error-classifier.js';
+export * from './attachments.js';
+export * from './artifacts.js';
+export * from './agy-adapter.js';
+export * from './copilot-adapter.js';
+export * from './claude-adapter.js';
+export * from './codex-adapter.js';
+
+export function createHarnessAdapter(harness: HarnessType): CliHarnessAdapter {
+  switch (harness) {
+    case 'agy':
+      return new AgyHarnessAdapter();
+    case 'copilot':
+      return new CopilotHarnessAdapter();
+    case 'claude':
+      return new ClaudeHarnessAdapter();
+    case 'codex':
+      return new CodexHarnessAdapter();
+  }
+}
+
+export function createDefaultHarnessAdapters(): Record<HarnessType, CliHarnessAdapter> {
+  return {
+    agy: new AgyHarnessAdapter(),
+    copilot: new CopilotHarnessAdapter(),
+    claude: new ClaudeHarnessAdapter(),
+    codex: new CodexHarnessAdapter(),
+  };
+}
+
+function collectAttachments(req: HarnessTurnRequest): HarnessAttachmentInput[] {
+  const result: HarnessAttachmentInput[] = [];
+  const seen = new Set<string>();
+
+  for (const p of req.attachmentPaths ?? []) {
+    const trimmed = p.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      result.push(trimmed);
+    }
+  }
+
+  for (const item of req.attachments ?? []) {
+    const key =
+      typeof item === 'string'
+        ? item.trim()
+        : (item.path?.trim() || item.url?.trim() || '');
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      result.push(item);
+    }
+  }
+
+  return result;
+}
+
+const MAX_CAPTURED_STREAM_CHARS = 128 * 1024;
+
+function appendBounded(current: string, chunk: string): string {
+  const combined = current + chunk;
+  if (combined.length <= MAX_CAPTURED_STREAM_CHARS) {
+    return combined;
+  }
+  return combined.slice(combined.length - MAX_CAPTURED_STREAM_CHARS);
+}
+
+/**
+ * Production `TurnExecutor` backed by the 4 CLI harness adapters (`agy`, `copilot`,
+ * `claude`, `codex`). Handles attachment staging, process-group teardown on abort,
+ * streaming JSONL normalization, error classification, and living artifact detection.
+ */
+export class HarnessTurnExecutor implements TurnExecutor {
+  private readonly stateRoot: string;
+  private readonly adapters: Record<HarnessType, CliHarnessAdapter>;
+  private readonly binaryOverrides: Partial<Record<HarnessType, string>>;
+  private readonly baseEnv: NodeJS.ProcessEnv;
+  private readonly killGraceMs: number;
+  private readonly artifactFiles: readonly ArtifactWatchEntry[];
+  private readonly fetchImpl?: typeof fetch;
+  private readonly artifactVersions = new Map<string, number>();
+
+  constructor(options: HarnessExecutorOptions) {
+    this.stateRoot = options.stateRoot;
+    this.adapters = {
+      ...createDefaultHarnessAdapters(),
+      ...(options.adapters ?? {}),
+    };
+    this.binaryOverrides = options.binaryOverrides ?? {};
+    this.baseEnv = options.baseEnv ?? process.env;
+    this.killGraceMs = options.killGraceMs ?? 1_500;
+    this.artifactFiles = options.artifactFiles ?? DEFAULT_WATCHED_ARTIFACTS;
+    this.fetchImpl = options.fetchImpl;
+  }
+
+  getAdapter(harness: HarnessType): CliHarnessAdapter {
+    return this.adapters[harness];
+  }
+
+  async executeTurn(
+    rawReq: TurnExecutionRequest,
+    onEvent: TurnEventCallback,
+    signal: AbortSignal,
+  ): Promise<TurnExecutionResult> {
+    const req = rawReq as HarnessTurnRequest;
+    const startedAt = Date.now();
+    const messageId = `msg_${crypto.randomUUID()}`;
+
+    const emit = (event: RunnerTurnEvent) => {
+      onEvent(event);
+    };
+
+    if (signal.aborted) {
+      const reason =
+        typeof signal.reason === 'string' && signal.reason.trim()
+          ? signal.reason.trim()
+          : 'Turn cancelled before start';
+      emit({
+        type: 'turn_cancelled',
+        sessionId: req.sessionId,
+        turnId: req.turnId,
+        reason,
+        timestamp: new Date().toISOString(),
+      });
+      return {
+        status: 'cancelled',
+        error: reason,
+        errorCode: 'cancelled',
+        httpStatus: null,
+      };
+    }
+
+    const adapter = this.adapters[req.harness];
+    if (!adapter) {
+      const msg = `Unsupported harness "${String(req.harness)}"`;
+      emit({
+        type: 'turn_failed',
+        sessionId: req.sessionId,
+        turnId: req.turnId,
+        error: msg,
+        errorCode: 'process_error',
+        httpStatus: null,
+        retryable: false,
+        accountId: req.accountId,
+        harness: req.harness,
+        timestamp: new Date().toISOString(),
+      });
+      return {
+        status: 'failed',
+        error: msg,
+        errorCode: 'process_error',
+        httpStatus: null,
+      };
+    }
+
+    emit({
+      type: 'turn_started',
+      sessionId: req.sessionId,
+      turnId: req.turnId,
+      harness: req.harness,
+      accountId: req.accountId,
+      model: req.model,
+      tier: req.tier,
+      phase: req.phase,
+      resumedExternalSessionId: req.externalSessionId ?? null,
+      usedHandoffBrief: Boolean(req.handoffBrief && req.handoffBrief.trim().length > 0),
+      timestamp: new Date().toISOString(),
+    });
+
+    const downloadHeaders: Record<string, string> = {};
+    const downloadToken =
+      req.env?.AGENTMESH_DOWNLOAD_TOKEN?.trim() ||
+      req.env?.RUNNER_SHARED_SECRET?.trim();
+    if (downloadToken) {
+      downloadHeaders.Authorization = `Bearer ${downloadToken}`;
+    }
+
+    let stagedAttachments: string[] = [];
+    const attachmentInputs = collectAttachments(req);
+    if (attachmentInputs.length > 0) {
+      try {
+        stagedAttachments = await stageTurnAttachments(
+          req.worktreePath,
+          attachmentInputs,
+          {
+            signal,
+            headers: Object.keys(downloadHeaders).length > 0 ? downloadHeaders : undefined,
+            fetchImpl: this.fetchImpl,
+          },
+        );
+      } catch (err) {
+        const classified = classifyHarnessError({
+          exitCode: 1,
+          signal: null,
+          aborted: signal.aborted,
+          abortReason: signal.reason,
+          stderr: err instanceof Error ? err.message : String(err),
+          stdout: '',
+          baseUrl: req.baseUrl,
+        });
+        emit({
+          type: 'turn_failed',
+          sessionId: req.sessionId,
+          turnId: req.turnId,
+          error: classified.message,
+          errorCode: classified.errorCode,
+          httpStatus: classified.httpStatus,
+          retryable: classified.retryable,
+          accountId: req.accountId,
+          harness: req.harness,
+          timestamp: new Date().toISOString(),
+        });
+        return {
+          status: classified.errorCode === 'cancelled' ? 'cancelled' : 'failed',
+          error: classified.message,
+          errorCode: classified.errorCode,
+          httpStatus: classified.httpStatus,
+        };
+      }
+    }
+
+    const beforeArtifacts = await snapshotArtifacts(req.worktreePath, this.artifactFiles);
+    const homelabNote = req.homelabContextEnabled
+      ? buildHomelabContextPrompt({
+          homelabContextEnabled: true,
+          allowedNamespaces: req.homelabNamespaces ?? [],
+          lokiUrl: this.baseEnv.LOKI_URL,
+          prometheusUrl: this.baseEnv.PROMETHEUS_URL,
+        })
+      : '';
+    const promptWithHomelab = homelabNote ? `${homelabNote}\n\n${req.prompt}` : req.prompt;
+    const composedPrompt = formatPromptWithContext(
+      promptWithHomelab,
+      req.handoffBrief,
+      stagedAttachments,
+    );
+
+    const invocation = await adapter.buildInvocation({
+      request: req,
+      prompt: composedPrompt,
+      stagedAttachments,
+      stateRoot: this.stateRoot,
+      baseEnv: this.baseEnv,
+      binaryOverride: this.binaryOverrides[req.harness],
+    });
+
+    const parser = adapter.createOutputParser({
+      request: req,
+      emit,
+      messageId,
+    });
+
+    let stdoutBuffer = '';
+    let stderrBuffer = '';
+    let capturedStdout = '';
+    let capturedStderr = '';
+    let exitCode: number | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
+    let spawnError: Error | null = null;
+    let killPromise: Promise<unknown> | null = null;
+
+    const child = spawnInProcessGroup(invocation.command, invocation.args, {
+      cwd: invocation.cwd,
+      env: invocation.env,
+      stdio: [invocation.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
+
+    if (invocation.stdin !== undefined && child.stdin) {
+      child.stdin.write(invocation.stdin);
+      child.stdin.end();
+    }
+
+    const onAbort = () => {
+      if (!killPromise) {
+        killPromise = killProcessTree(child, { graceMs: this.killGraceMs }).catch(
+          () => undefined,
+        );
+      }
+    };
+
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const flushStdoutLines = (isFinal: boolean) => {
+      const lines = stdoutBuffer.split(/\r?\n/);
+      if (!isFinal) {
+        stdoutBuffer = lines.pop() ?? '';
+      } else {
+        stdoutBuffer = '';
+      }
+      for (const line of lines) {
+        if (line.length > 0) {
+          parser.feedStdoutLine(line);
+        }
+      }
+    };
+
+    const flushStderrLines = (isFinal: boolean) => {
+      const lines = stderrBuffer.split(/\r?\n/);
+      if (!isFinal) {
+        stderrBuffer = lines.pop() ?? '';
+      } else {
+        stderrBuffer = '';
+      }
+      if (parser.feedStderrLine) {
+        for (const line of lines) {
+          if (line.length > 0) {
+            parser.feedStderrLine(line);
+          }
+        }
+      }
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      capturedStdout = appendBounded(capturedStdout, text);
+      stdoutBuffer += text;
+      flushStdoutLines(false);
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      capturedStderr = appendBounded(capturedStderr, text);
+      stderrBuffer += text;
+      flushStderrLines(false);
+    });
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+
+      child.once('error', (err) => {
+        spawnError = err;
+        done();
+      });
+
+      child.once('close', (code, sig) => {
+        exitCode = code;
+        exitSignal = sig;
+        done();
+      });
+    });
+
+    signal.removeEventListener('abort', onAbort);
+    if (killPromise) {
+      await killPromise;
+    }
+
+    // Flush any remaining buffered output without trailing newline
+    flushStdoutLines(true);
+    flushStderrLines(true);
+
+    const summary = parser.finalize(exitCode, exitSignal);
+    const durationMs = Math.max(0, Date.now() - startedAt);
+
+    // Emit artifact_updated events for any newly created or modified living artifacts
+    const changedArtifacts = await detectChangedArtifacts(
+      req.worktreePath,
+      beforeArtifacts,
+      this.artifactFiles,
+    );
+    for (const artifact of changedArtifacts) {
+      const versionKey = `${req.sessionId}:${artifact.kind}`;
+      const nextVersion = (this.artifactVersions.get(versionKey) ?? 0) + 1;
+      this.artifactVersions.set(versionKey, nextVersion);
+      emit({
+        type: 'artifact_updated',
+        sessionId: req.sessionId,
+        turnId: req.turnId,
+        artifactId: `${req.sessionId}:${artifact.kind}`,
+        kind: artifact.kind,
+        title: artifact.title,
+        content: artifact.content,
+        version: nextVersion,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    if (signal.aborted) {
+      const reason =
+        typeof signal.reason === 'string' && signal.reason.trim()
+          ? signal.reason.trim()
+          : 'Turn cancelled';
+      emit({
+        type: 'turn_cancelled',
+        sessionId: req.sessionId,
+        turnId: req.turnId,
+        reason,
+        timestamp: new Date().toISOString(),
+      });
+      return {
+        status: 'cancelled',
+        ...(summary.finalText ? { finalText: summary.finalText } : {}),
+        ...(summary.externalSessionId !== undefined
+          ? { externalSessionId: summary.externalSessionId }
+          : {}),
+        ...(summary.usage ? { usage: summary.usage } : {}),
+        error: reason,
+        errorCode: 'cancelled',
+        httpStatus: null,
+      };
+    }
+
+    const failed =
+      spawnError !== null ||
+      exitSignal !== null ||
+      (exitCode !== null && exitCode !== 0) ||
+      Boolean(summary.errorMessage);
+
+    if (failed) {
+      const classified = classifyHarnessError({
+        exitCode,
+        signal: exitSignal,
+        aborted: false,
+        stderr: capturedStderr,
+        stdout: capturedStdout,
+        parsedError: summary.errorMessage,
+        baseUrl: req.baseUrl,
+        spawnError,
+      });
+
+      emit({
+        type: 'turn_failed',
+        sessionId: req.sessionId,
+        turnId: req.turnId,
+        error: classified.message,
+        errorCode: classified.errorCode,
+        httpStatus: classified.httpStatus,
+        retryable: classified.retryable,
+        accountId: req.accountId,
+        harness: req.harness,
+        timestamp: new Date().toISOString(),
+      });
+
+      return {
+        status: 'failed',
+        ...(summary.finalText ? { finalText: summary.finalText } : {}),
+        ...(summary.externalSessionId !== undefined
+          ? { externalSessionId: summary.externalSessionId }
+          : {}),
+        ...(summary.usage ? { usage: summary.usage } : {}),
+        error: classified.message,
+        errorCode: classified.errorCode,
+        httpStatus: classified.httpStatus,
+      };
+    }
+
+    const finalText = summary.finalText ?? '';
+    if (!summary.emittedAssistantMessage) {
+      emit({
+        type: 'assistant_message',
+        sessionId: req.sessionId,
+        turnId: req.turnId,
+        messageId,
+        content: finalText,
+        thought: summary.thought ?? null,
+        harness: req.harness,
+        accountId: req.accountId,
+        model: req.model,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    if (summary.usage && !summary.emittedUsage) {
+      emit({
+        type: 'usage_recorded',
+        sessionId: req.sessionId,
+        turnId: req.turnId,
+        accountId: req.accountId,
+        harness: req.harness,
+        tier: req.tier,
+        model: req.model,
+        inputTokens: summary.usage.inputTokens,
+        outputTokens: summary.usage.outputTokens,
+        cacheReadTokens: summary.usage.cacheReadTokens,
+        cacheWriteTokens: summary.usage.cacheWriteTokens,
+        estimatedCostUsd: summary.usage.estimatedCostUsd,
+        durationMs,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    emit({
+      type: 'turn_completed',
+      sessionId: req.sessionId,
+      turnId: req.turnId,
+      messageId,
+      externalSessionId: summary.externalSessionId ?? null,
+      durationMs,
+      timestamp: new Date().toISOString(),
+    });
+
+    return {
+      status: 'completed',
+      finalText,
+      externalSessionId: summary.externalSessionId ?? null,
+      ...(summary.usage ? { usage: summary.usage } : {}),
+    };
+  }
+}
