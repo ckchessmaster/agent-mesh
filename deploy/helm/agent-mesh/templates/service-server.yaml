@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "agent-mesh.serverServiceName" . }}
+  labels:
+    {{- include "agent-mesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: {{ .Values.server.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "agent-mesh.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: server

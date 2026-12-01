@@ -1,15 +1,20 @@
-# Agentmesh Development & CLI Rules
+# AgentMesh v3 Development Rules
 
-## AgentMesh CLI Rebuild Requirement
-Whenever you modify, fix, or refactor any code in `src/AgentMesh.Cli/`:
-1. **Always rebuild and publish the CLI binary** to `dist/cli/linux-x64/agentmesh` so changes immediately take effect:
-   ```bash
-   dotnet publish src/AgentMesh.Cli/AgentMesh.Cli.csproj \
-     -c Release \
-     -r linux-x64 \
-     --self-contained true \
-     -p:PublishSingleFile=true \
-     -p:IncludeNativeLibrariesForSelfExtract=true \
-     -o dist/cli/linux-x64
-   ```
-2. When performing full releases or cross-platform builds, run `./scripts/build-cli.sh`.
+## Workspace Architecture
+AgentMesh v3 is a full-stack TypeScript npm-workspaces monorepo (Node 22+):
+- `packages/shared` (`@agentmesh/shared`): Shared Zod schemas, event types, runner RPC contracts, and cross-harness handoff brief builder.
+- `apps/server` (`@agentmesh/server`): Fastify control plane, Drizzle Postgres migrations (`apps/server/drizzle/`), ModelRouter, RunnerHub WebSocket server, SSE streaming, ShipRunner, and BatchDispatcher.
+- `apps/runner` (`@agentmesh/runner`): Always-warm pooled runner daemon, isolated git worktrees, unified CLI harness adapters (`agy`, `copilot`, `claude`, `codex`), Ship handler, and read-only Homelab K8s context.
+- `apps/web` (`@agentmesh/web`): Mobile-first React 19 + Vite 6 + Tailwind CSS 4 PWA.
+- `deploy/`: Dockerfiles (`deploy/docker/`) and Helm chart (`deploy/helm/agent-mesh/`).
+
+## Verification Commands
+Always validate changes before committing:
+```bash
+npm run typecheck
+npm run build
+npm test
+helm lint deploy/helm/agent-mesh
+```
+When editing `@agentmesh/shared`, rebuild it (`npm run build -w @agentmesh/shared`) before typechecking downstream apps.
+

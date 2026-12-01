@@ -110,7 +110,7 @@ jobs:
         with:
           # Optional PAT with delete:packages, needed if GITHUB_TOKEN can't manage the packages.
           token: ${{ secrets.PACKAGES_PAT || github.token }}
-          packages: agent-mesh-api,agent-mesh-worker,agent-mesh-dashboard,agent-mesh-persona-runner,charts/agent-mesh
+          packages: agent-mesh-server,agent-mesh-runner,agent-mesh-web,charts/agent-mesh
           keep-n-tagged: ${{ env.KEEP }}
           delete-untagged: true
           exclude-tags: latest

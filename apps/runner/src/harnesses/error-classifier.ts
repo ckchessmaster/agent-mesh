@@ -1,0 +1,188 @@
+import type { ClassifiedHarnessError } from './types.js';
+
+export interface ClassifyHarnessErrorInput {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  aborted: boolean;
+  abortReason?: unknown;
+  stderr: string;
+  stdout: string;
+  parsedError?: string | null;
+  baseUrl?: string | null;
+  spawnError?: Error | null;
+}
+
+function extractHttpStatus(text: string): number | null {
+  const patterns = [
+    /\bhttp(?:\s+status)?\s*[:/]?\s*(401|402|403|408|429|500|502|503|504|529)\b/i,
+    /\bstatus(?:\s+code)?\s*[:=]?\s*(401|402|403|408|429|500|502|503|504|529)\b/i,
+    /\berror\s+(401|402|403|429|500|502|503|504|529)\b/i,
+    /"status"\s*:\s*(401|402|403|429|500|502|503|504|529)\b/,
+    /\b(429)\s+too\s+many\s+requests\b/i,
+    /\b(503)\s+service\s+unavailable\b/i,
+    /\b(502)\s+bad\s+gateway\b/i,
+    /\b(504)\s+gateway\s+timeout\b/i,
+    /\b(401)\s+unauthorized\b/i,
+    /\b(403)\s+forbidden\b/i,
+    /\b(402)\s+payment\s+required\b/i,
+  ];
+
+  for (const pattern of patterns) {
+    const match = pattern.exec(text);
+    if (match?.[1]) {
+      return Number.parseInt(match[1], 10);
+    }
+  }
+  return null;
+}
+
+function summarizeErrorMessage(input: ClassifyHarnessErrorInput): string {
+  if (input.aborted) {
+    if (typeof input.abortReason === 'string' && input.abortReason.trim()) {
+      return input.abortReason.trim();
+    }
+    return 'Turn cancelled';
+  }
+  if (input.spawnError) {
+    return input.spawnError.message;
+  }
+  if (input.parsedError && input.parsedError.trim()) {
+    return input.parsedError.trim().slice(0, 600);
+  }
+  const stderrTrimmed = input.stderr.trim();
+  if (stderrTrimmed) {
+    const lines = stderrTrimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    return lines.slice(-6).join('\n').slice(0, 600);
+  }
+  const stdoutTrimmed = input.stdout.trim();
+  if (stdoutTrimmed) {
+    const lines = stdoutTrimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    return lines.slice(-4).join('\n').slice(0, 600);
+  }
+  if (input.signal) {
+    return `Process terminated by signal ${input.signal}`;
+  }
+  return `Process exited with code ${input.exitCode ?? 1}`;
+}
+
+/**
+ * Classifies CLI subprocess failures from exit code, stderr, stdout, and parsed error text
+ * into canonical AgentMesh v3 error codes + HTTP statuses so ModelRouter can trigger
+ * instant 503 failover or 429 cooldown.
+ */
+export function classifyHarnessError(
+  input: ClassifyHarnessErrorInput,
+): ClassifiedHarnessError {
+  const message = summarizeErrorMessage(input);
+
+  if (input.aborted) {
+    return {
+      errorCode: 'cancelled',
+      httpStatus: null,
+      retryable: false,
+      message,
+    };
+  }
+
+  const combined = [
+    input.spawnError?.message ?? '',
+    input.parsedError ?? '',
+    input.stderr,
+    input.stdout.slice(-4000),
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const detectedStatus = extractHttpStatus(combined);
+
+  // 1. Quota / billing / credit exhaustion (check before generic rate limit)
+  if (
+    detectedStatus === 402 ||
+    /\b(insufficient[_\s-]?quota|quota\s+(?:exceeded|exhausted|reached|limit)|out\s+of\s+credits|credit\s+balance|billing\s+(?:limit|hard\s+limit|inactive)|payment\s+required|usage\s+limit\s+reached|premium\s+requests?\s+(?:exhausted|exceeded|limit))\b/i.test(
+      combined,
+    )
+  ) {
+    return {
+      errorCode: 'quota_exhausted',
+      httpStatus: detectedStatus ?? 429,
+      retryable: true,
+      message,
+    };
+  }
+
+  // 2. Rate limiting (HTTP 429)
+  if (
+    detectedStatus === 429 ||
+    /\b(rate[_\s-]?limit(?:ed|ing|_exceeded)?|too\s+many\s+requests|throttl(?:ed|ing)|retry[-\s]?after|requests?\s+per\s+minute|tokens?\s+per\s+minute)\b/i.test(
+      combined,
+    )
+  ) {
+    return {
+      errorCode: 'rate_limited',
+      httpStatus: 429,
+      retryable: true,
+      message,
+    };
+  }
+
+  // 3. Companion / local proxy offline (ECONNREFUSED / unreachable local/custom endpoint)
+  const isConnectionRefused =
+    /\b(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ECONNRESET|connection\s+refused|failed\s+to\s+connect|could\s+not\s+connect|companion\s+offline|unable\s+to\s+connect|fetch\s+failed)\b/i.test(
+      combined,
+    );
+  const referencesLocalOrCompanion =
+    Boolean(input.baseUrl) ||
+    /\b(127\.0\.0\.1|localhost|11434|spence-ai|aip[_\s-]?companion|ollama)\b/i.test(combined);
+
+  if (isConnectionRefused && referencesLocalOrCompanion) {
+    return {
+      errorCode: 'companion_offline',
+      httpStatus: 503,
+      retryable: true,
+      message,
+    };
+  }
+
+  // 4. Service unavailable / overloaded / 5xx gateway failures
+  if (
+    detectedStatus === 503 ||
+    detectedStatus === 502 ||
+    detectedStatus === 504 ||
+    detectedStatus === 529 ||
+    /\b(service\s+unavailable|overloaded(?:_error)?|bad\s+gateway|gateway\s+timeout|temporarily\s+unavailable|upstream\s+(?:unavailable|error|timeout)|model\s+is\s+overloaded|server\s+is\s+busy)\b/i.test(
+      combined,
+    ) ||
+    isConnectionRefused
+  ) {
+    return {
+      errorCode: 'service_unavailable',
+      httpStatus: detectedStatus ?? 503,
+      retryable: true,
+      message,
+    };
+  }
+
+  // 5. Auth failures (401 / 403 / invalid token / classic PAT rejection)
+  if (
+    detectedStatus === 401 ||
+    detectedStatus === 403 ||
+    /\b(unauthorized|authentication\s+failed|invalid[_\s-]?api[_\s-]?key|invalid[_\s-]?token|not\s+logged\s+in|not\s+authenticated|no\s+authentication\s+information|token\s+expired|expired\s+token|classic\s+personal\s+access\s+token|forbidden|bad\s+credentials|login\s+required)\b/i.test(
+      combined,
+    )
+  ) {
+    return {
+      errorCode: 'auth_failed',
+      httpStatus: detectedStatus ?? 401,
+      retryable: false,
+      message,
+    };
+  }
+
+  // 6. Generic process error
+  return {
+    errorCode: 'process_error',
+    httpStatus: detectedStatus,
+    retryable: detectedStatus !== null && detectedStatus >= 500,
+    message,
+  };
+}

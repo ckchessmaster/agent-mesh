@@ -1,0 +1,95 @@
+import { readFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { Pool, PoolClient } from 'pg';
+import { describe, expect, it } from 'vitest';
+import { runMigrations } from './migrate.js';
+
+function createFakePgPool() {
+  const executedSql: string[] = [];
+  const appliedRows = new Map<string, string>();
+  let released = false;
+
+  const client = {
+    async query(sql: string, params?: unknown[]) {
+      executedSql.push(sql.trim());
+
+      if (sql.includes('SELECT filename, checksum FROM _agentmesh_migrations')) {
+        return {
+          rows: Array.from(appliedRows.entries()).map(([filename, checksum]) => ({
+            filename,
+            checksum,
+          })),
+        };
+      }
+
+      if (sql.includes('INSERT INTO _agentmesh_migrations')) {
+        const [filename, checksum] = params as [string, string];
+        appliedRows.set(filename, checksum);
+        return { rows: [] };
+      }
+
+      return { rows: [] };
+    },
+    release() {
+      released = true;
+    },
+  } as unknown as PoolClient;
+
+  const pool = {
+    async connect() {
+      released = false;
+      return client;
+    },
+  } as unknown as Pool;
+
+  return {
+    pool,
+    executedSql,
+    appliedRows,
+    isReleased: () => released,
+  };
+}
+
+describe('Postgres SQL migration runner', () => {
+  it('applies drizzle/0000_init.sql once and skips it idempotently on subsequent startups', async () => {
+    const fake = createFakePgPool();
+
+    const first = await runMigrations(fake.pool);
+    expect(first.applied).toEqual(['0000_init.sql']);
+    expect(first.skipped).toEqual([]);
+    expect(fake.isReleased()).toBe(true);
+    expect(fake.executedSql.some((q) => q.includes('pg_advisory_lock'))).toBe(true);
+    expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS repos'))).toBe(true);
+    expect(
+      fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS push_subscriptions')),
+    ).toBe(true);
+
+    const second = await runMigrations(fake.pool);
+    expect(second.applied).toEqual([]);
+    expect(second.skipped).toEqual(['0000_init.sql']);
+    expect(fake.isReleased()).toBe(true);
+  });
+
+  it('contains all 9 required tables in drizzle/0000_init.sql', async () => {
+    const sqlPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../drizzle/0000_init.sql');
+    const ddl = await readFile(sqlPath, 'utf8');
+
+    const expectedTables = [
+      'repos',
+      'provider_accounts',
+      'routing_policies',
+      'sessions',
+      'messages',
+      'session_artifacts',
+      'usage_ledger',
+      'ship_runs',
+      'push_subscriptions',
+    ];
+
+    for (const table of expectedTables) {
+      expect(ddl).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
+    }
+    expect(ddl).toContain('uq_session_artifacts_session_id_name');
+  });
+});

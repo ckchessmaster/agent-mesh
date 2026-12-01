@@ -1,0 +1,30 @@
+{
+  "name": "agent-mesh",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "npm run build -w @agentmesh/shared && npm run build -w @agentmesh/server && npm run build -w @agentmesh/runner && npm run build -w @agentmesh/web",
+    "typecheck": "npm run build -w @agentmesh/shared && npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "dev:server": "npm run dev -w @agentmesh/server",
+    "dev:runner": "npm run dev -w @agentmesh/runner",
+    "dev:web": "npm run dev -w @agentmesh/web"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  },
+  "overrides": {
+    "vite": "^6.2.5"
+  }
+}

@@ -1,0 +1,330 @@
+import { randomUUID } from 'node:crypto';
+import {
+  ArtifactKindSchema,
+  AttachmentSchema,
+  RoutingTierSchema,
+  SessionModeSchema,
+  SessionPhaseSchema,
+  SessionStatusSchema,
+  ShipPolicySchema,
+} from '@agentmesh/shared';
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { RunnerRpcTimeoutError, RunnerUnavailableError } from '../runner/runner-hub.js';
+import type { SessionEventBus } from '../sessions/event-bus.js';
+import {
+  RepoNotFoundError,
+  SessionNotFoundError,
+} from '../sessions/session-orchestrator.js';
+import type { SessionOrchestrator } from '../sessions/session-orchestrator.js';
+import type { SessionStore } from '../sessions/session-store.js';
+
+const CreateSessionBodySchema = z.object({
+  repoId: z.string().min(1),
+  parentSessionId: z.string().min(1).nullable().optional(),
+  title: z.string().min(1).max(200).optional(),
+  mode: SessionModeSchema.optional(),
+  phase: SessionPhaseSchema.optional(),
+  routingOverride: z.string().min(1).nullable().optional(),
+  branchName: z.string().min(1).nullable().optional(),
+  worktreePath: z.string().min(1).nullable().optional(),
+  homelabContextEnabled: z.boolean().optional(),
+  shipPolicy: ShipPolicySchema.partial().nullable().optional(),
+  initialMessage: z.string().min(1).optional(),
+  attachments: z.array(AttachmentSchema).optional(),
+});
+
+const PatchSessionBodySchema = z.object({
+  title: z.string().min(1).max(200).optional(),
+  mode: SessionModeSchema.optional(),
+  phase: SessionPhaseSchema.optional(),
+  status: SessionStatusSchema.optional(),
+  routingOverride: z.string().min(1).nullable().optional(),
+  branchName: z.string().min(1).nullable().optional(),
+  worktreePath: z.string().min(1).nullable().optional(),
+  homelabContextEnabled: z.boolean().optional(),
+  shipPolicy: ShipPolicySchema.partial().nullable().optional(),
+});
+
+const SendMessageBodySchema = z.object({
+  content: z.string().min(1),
+  attachments: z.array(AttachmentSchema).optional(),
+});
+
+const ExecuteAutopilotBodySchema = z
+  .object({
+    tier: RoutingTierSchema.optional(),
+    routingOverride: z.string().min(1).nullable().optional(),
+    prompt: z.string().optional(),
+  })
+  .default({});
+
+const SwitchModelBodySchema = z.object({
+  routingOverride: z.string().min(1).nullable().optional(),
+  providerId: z.string().min(1).nullable().optional(),
+  tier: RoutingTierSchema.nullable().optional(),
+});
+
+const CancelTurnBodySchema = z
+  .object({
+    reason: z.string().optional(),
+  })
+  .default({});
+
+const PutArtifactBodySchema = z.object({
+  kind: ArtifactKindSchema.optional(),
+  content: z.string(),
+});
+
+const ListSessionsQuerySchema = z.object({
+  repoId: z.string().min(1).optional(),
+  status: SessionStatusSchema.optional(),
+});
+
+export interface SessionRoutesDeps {
+  sessionStore: SessionStore;
+  orchestrator: SessionOrchestrator;
+  eventBus: SessionEventBus;
+  sseHeartbeatMs?: number;
+}
+
+export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesDeps): void {
+  const sseHeartbeatMs = deps.sseHeartbeatMs ?? 15_000;
+  const activeSseClosers = new Set<() => void>();
+
+  app.addHook('onClose', async () => {
+    for (const close of activeSseClosers) {
+      close();
+    }
+    activeSseClosers.clear();
+  });
+
+  app.get('/api/sessions', async (request) => {
+    const query = ListSessionsQuerySchema.parse(request.query ?? {});
+    const sessions = await deps.sessionStore.list({
+      repoId: query.repoId,
+      status: query.status,
+    });
+    return { sessions };
+  });
+
+  app.post('/api/sessions', async (request, reply) => {
+    const parsed = CreateSessionBodySchema.parse(request.body);
+    try {
+      const result = await deps.orchestrator.createSession(parsed);
+      return reply.code(201).send(result);
+    } catch (err) {
+      if (err instanceof RepoNotFoundError) {
+        return reply.code(404).send({ error: 'not_found', message: err.message });
+      }
+      throw err;
+    }
+  });
+
+  app.get<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
+    try {
+      const detail = await deps.orchestrator.getSessionDetail(request.params.id);
+      return detail;
+    } catch (err) {
+      if (err instanceof SessionNotFoundError) {
+        return reply.code(404).send({ error: 'not_found', message: err.message });
+      }
+      throw err;
+    }
+  });
+
+  app.patch<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
+    const parsed = PatchSessionBodySchema.parse(request.body);
+    const session = await deps.sessionStore.update(request.params.id, parsed);
+    if (!session) {
+      return reply.code(404).send({ error: 'not_found', message: 'Session not found' });
+    }
+    return { session };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
+    const deleted = await deps.sessionStore.delete(request.params.id);
+    if (!deleted) {
+      return reply.code(404).send({ error: 'not_found', message: 'Session not found' });
+    }
+    return reply.code(204).send();
+  });
+
+  app.post<{ Params: { id: string } }>('/api/sessions/:id/messages', async (request, reply) => {
+    const parsed = SendMessageBodySchema.parse(request.body);
+    try {
+      const result = await deps.orchestrator.sendMessage(request.params.id, parsed);
+      return reply.code(result.queued ? 202 : 201).send(result);
+    } catch (err) {
+      if (err instanceof SessionNotFoundError) {
+        return reply.code(404).send({ error: 'not_found', message: err.message });
+      }
+      throw err;
+    }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/sessions/:id/autopilot', async (request, reply) => {
+    const parsed = ExecuteAutopilotBodySchema.parse(request.body ?? {});
+    try {
+      const result = await deps.orchestrator.executeInAutopilot(request.params.id, parsed);
+      return reply.code(202).send(result);
+    } catch (err) {
+      if (err instanceof SessionNotFoundError) {
+        return reply.code(404).send({ error: 'not_found', message: err.message });
+      }
+      throw err;
+    }
+  });
+
+  app.post<{ Params: { id: string } }>(
+    '/api/sessions/:id/switch-model',
+    async (request, reply) => {
+      const parsed = SwitchModelBodySchema.parse(request.body ?? {});
+      try {
+        const session = await deps.orchestrator.switchModel(request.params.id, parsed);
+        return { session };
+      } catch (err) {
+        if (err instanceof SessionNotFoundError) {
+          return reply.code(404).send({ error: 'not_found', message: err.message });
+        }
+        throw err;
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string } }>('/api/sessions/:id/cancel', async (request, reply) => {
+    const parsed = CancelTurnBodySchema.parse(request.body ?? {});
+    try {
+      const result = await deps.orchestrator.cancelActiveTurn(request.params.id, parsed.reason);
+      return result;
+    } catch (err) {
+      if (err instanceof SessionNotFoundError) {
+        return reply.code(404).send({ error: 'not_found', message: err.message });
+      }
+      throw err;
+    }
+  });
+
+  app.get<{ Params: { id: string } }>('/api/sessions/:id/stream', async (request, reply) => {
+    const session = await deps.sessionStore.getById(request.params.id);
+    if (!session) {
+      return reply.code(404).send({ error: 'not_found', message: 'Session not found' });
+    }
+
+    const existingHeaders = reply.getHeaders();
+    const rawHeaders: Record<string, string | number | readonly string[]> = {};
+    for (const [k, v] of Object.entries(existingHeaders)) {
+      if (v !== undefined) {
+        rawHeaders[k] = v;
+      }
+    }
+
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      ...rawHeaders,
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+
+    reply.raw.write(`: connected ${session.id}\n\n`);
+
+    const unsubscribe = deps.eventBus.subscribe(session.id, (envelope) => {
+      if (reply.raw.writableEnded) return;
+      reply.raw.write(
+        `id: ${envelope.id}\nevent: ${envelope.event.type}\ndata: ${JSON.stringify(envelope.event)}\n\n`,
+      );
+    });
+
+    const heartbeat = setInterval(() => {
+      if (reply.raw.writableEnded) return;
+      reply.raw.write(`: heartbeat ${new Date().toISOString()}\n\n`);
+    }, sseHeartbeatMs);
+
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+      activeSseClosers.delete(cleanup);
+      if (!reply.raw.writableEnded) {
+        reply.raw.end();
+      }
+    };
+
+    activeSseClosers.add(cleanup);
+    request.raw.on('close', cleanup);
+    request.raw.on('error', cleanup);
+  });
+
+  app.get<{ Params: { id: string } }>('/api/sessions/:id/artifacts', async (request, reply) => {
+    const session = await deps.sessionStore.getById(request.params.id);
+    if (!session) {
+      return reply.code(404).send({ error: 'not_found', message: 'Session not found' });
+    }
+    const artifacts = await deps.sessionStore.listArtifacts(session.id);
+    return { artifacts };
+  });
+
+  app.get<{ Params: { id: string; name: string } }>(
+    '/api/sessions/:id/artifacts/:name',
+    async (request, reply) => {
+      const session = await deps.sessionStore.getById(request.params.id);
+      if (!session) {
+        return reply.code(404).send({ error: 'not_found', message: 'Session not found' });
+      }
+      const artifact = await deps.sessionStore.getArtifact(session.id, request.params.name);
+      if (!artifact) {
+        return reply.code(404).send({ error: 'not_found', message: 'Artifact not found' });
+      }
+      return { artifact };
+    },
+  );
+
+  app.put<{ Params: { id: string; name: string } }>(
+    '/api/sessions/:id/artifacts/:name',
+    async (request, reply) => {
+      const session = await deps.sessionStore.getById(request.params.id);
+      if (!session) {
+        return reply.code(404).send({ error: 'not_found', message: 'Session not found' });
+      }
+      const parsed = PutArtifactBodySchema.parse(request.body);
+      const artifact = await deps.sessionStore.upsertArtifact(
+        session.id,
+        request.params.name,
+        parsed,
+      );
+
+      deps.eventBus.publish(session.id, {
+        type: 'artifact_updated',
+        sessionId: session.id,
+        turnId: `manual-${randomUUID().slice(0, 8)}`,
+        timestamp: artifact.updatedAt,
+        artifactId: artifact.id,
+        kind: artifact.kind,
+        title: artifact.name,
+        content: artifact.content,
+        version: artifact.version,
+      });
+
+      return { artifact };
+    },
+  );
+
+  app.get<{ Params: { id: string } }>('/api/sessions/:id/diff', async (request, reply) => {
+    try {
+      const diff = await deps.orchestrator.getDiff(request.params.id);
+      return { diff };
+    } catch (err) {
+      if (err instanceof SessionNotFoundError || err instanceof RepoNotFoundError) {
+        return reply.code(404).send({ error: 'not_found', message: err.message });
+      }
+      if (err instanceof RunnerUnavailableError) {
+        return reply.code(503).send({ error: 'runner_unavailable', message: err.message });
+      }
+      if (err instanceof RunnerRpcTimeoutError) {
+        return reply.code(504).send({ error: 'runner_timeout', message: err.message });
+      }
+      throw err;
+    }
+  });
+}

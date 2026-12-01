@@ -1,0 +1,18 @@
+{{- if and .Values.runner.enabled .Values.runner.storage.enabled (not .Values.runner.storage.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "agent-mesh.runnerPvcName" . }}
+  labels:
+    {{- include "agent-mesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+spec:
+  accessModes:
+    - {{ .Values.runner.storage.accessMode | default "ReadWriteOnce" }}
+  {{- if .Values.runner.storage.storageClassName }}
+  storageClassName: {{ .Values.runner.storage.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.runner.storage.size }}
+{{- end }}

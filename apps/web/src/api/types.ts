@@ -1,0 +1,390 @@
+import type {
+  ArtifactKind,
+  Attachment,
+  CiStatus,
+  GitFileChange,
+  HarnessType,
+  MessageRole,
+  ProviderHealthState,
+  QuotaConfig,
+  ReleaseBump,
+  RoutingTier,
+  ScheduleWindow,
+  SessionMode,
+  SessionPhase,
+  SessionStatus,
+  ShipPolicy,
+  ShipPolicyMode,
+  ShipRunStatus,
+  ToolEvent,
+} from '@agentmesh/shared';
+
+export type WorkHoursOverride = 'auto' | 'force_on' | 'force_off';
+
+export interface PublicAuthConfig {
+  authEnabled: boolean;
+  oidcEnabled: boolean;
+  oidcAuthority: string | null;
+  oidcClientId: string | null;
+  staticApiKeyEnabled: boolean;
+  devBypass: boolean;
+  // Optional compatibility aliases
+  issuer?: string | null;
+  clientId?: string | null;
+  staticKeyEnabled?: boolean;
+}
+
+export interface AuthenticatedUser {
+  subject: string;
+  authMethod: 'static_api_key' | 'oidc_jwt' | 'dev_bypass';
+  email?: string;
+  name?: string;
+  scopes?: string[];
+}
+
+export interface HealthResponse {
+  status: string;
+  service: string;
+  harnesses: HarnessType[];
+  uptimeSeconds: number;
+}
+
+export interface ReleaseConfig {
+  bump?: ReleaseBump;
+  tagPrefix?: string;
+  createGithubRelease?: boolean;
+  releaseBranch?: string;
+  changelogPath?: string;
+}
+
+export interface RepoDto {
+  id: string;
+  slug: string;
+  name: string;
+  cloneUrl: string;
+  defaultBranch: string;
+  hasGithubPat: boolean;
+  defaultRoutingPreset: string | null;
+  homelabNamespaces: string[];
+  releaseConfig: ReleaseConfig;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateRepoInput {
+  slug?: string;
+  name: string;
+  cloneUrl: string;
+  defaultBranch?: string;
+  githubPat?: string | null;
+  defaultRoutingPreset?: string | null;
+  homelabNamespaces?: string[];
+  releaseConfig?: ReleaseConfig;
+}
+
+export interface ProviderCredentialsInput {
+  apiKey?: string;
+  cliProfile?: string;
+  env?: Record<string, string>;
+}
+
+export interface ProviderAccountDto {
+  id: string;
+  name: string;
+  harnessType: HarnessType;
+  baseUrl: string | null;
+  modelId: string;
+  hasCredentials: boolean;
+  scheduleJson: ScheduleWindow[];
+  quotaConfigJson: QuotaConfig;
+  healthState: ProviderHealthState;
+  cooldownUntil: string | null;
+  lastError: string | null;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateProviderInput {
+  id?: string;
+  name: string;
+  harnessType: HarnessType;
+  baseUrl?: string | null;
+  modelId: string;
+  credentials?: ProviderCredentialsInput | null;
+  scheduleJson?: ScheduleWindow[];
+  quotaConfigJson?: QuotaConfig;
+  enabled?: boolean;
+}
+
+export interface UpdateProviderInput {
+  name?: string;
+  harnessType?: HarnessType;
+  baseUrl?: string | null;
+  modelId?: string;
+  credentials?: ProviderCredentialsInput | null;
+  scheduleJson?: ScheduleWindow[];
+  quotaConfigJson?: QuotaConfig;
+  healthState?: ProviderHealthState;
+  cooldownUntil?: string | null;
+  lastError?: string | null;
+  enabled?: boolean;
+}
+
+export interface ProviderUsageStats {
+  providerId: string;
+  dailyTurns: number;
+  weeklyTurns: number;
+  dailyInputTokens: number;
+  dailyOutputTokens: number;
+  weeklyInputTokens: number;
+  weeklyOutputTokens: number;
+  dailyCostUsd: number;
+  weeklyCostUsd: number;
+  dailyFailovers: number;
+  weeklyFailovers: number;
+}
+
+export interface QuotaEvaluationResult {
+  softCapped: boolean;
+  reason?: string;
+  dailyTurns: number;
+  weeklyTurns: number;
+  dailyTurnSoftCap?: number;
+  weeklyTurnSoftCap?: number;
+  manualRemainingPct?: number;
+}
+
+export interface OpenRouterBalanceInfo {
+  providerId: string;
+  label?: string | null;
+  usageUsd: number | null;
+  limitUsd: number | null;
+  remainingUsd: number | null;
+  isFreeTier?: boolean;
+  checkedAt: string;
+  error?: string;
+}
+
+export interface ProviderStatusItem {
+  provider: ProviderAccountDto;
+  effectiveHealthState: ProviderHealthState;
+  inCooldown: boolean;
+  consecutive503Count: number;
+  eligible: boolean;
+  schedule: {
+    eligible: boolean;
+    reason?: string;
+    nextChangeAt: string | null;
+  };
+  quota: QuotaEvaluationResult;
+  usage: ProviderUsageStats;
+  openRouterBalance: OpenRouterBalanceInfo | null;
+}
+
+export interface ProviderStatusResponse {
+  evaluatedAt: string;
+  workHoursOverride: WorkHoursOverride;
+  providers: ProviderStatusItem[];
+}
+
+export interface EscalationConfig {
+  enabled: boolean;
+  consecutiveFailureThreshold: number;
+  escalateToTier: RoutingTier;
+  maxFailoverHops: number;
+}
+
+export type RoutingTiersMap = Record<RoutingTier, string[]>;
+export type RoutingPhaseMap = Record<SessionPhase, RoutingTier>;
+
+export interface RoutingPolicyDto {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  tiers: RoutingTiersMap;
+  phaseMap: RoutingPhaseMap;
+  escalationConfig: EscalationConfig;
+  workHoursOverride: WorkHoursOverride;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpdateRoutingPolicyInput {
+  name?: string;
+  tiers?: Partial<RoutingTiersMap>;
+  phaseMap?: Partial<RoutingPhaseMap>;
+  escalationConfig?: Partial<EscalationConfig>;
+  workHoursOverride?: WorkHoursOverride;
+}
+
+export interface UsageRollupBucket {
+  key: string;
+  turns: number;
+  successTurns: number;
+  failoverTurns: number;
+  errorTurns: number;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  durationMs: number;
+}
+
+export interface UsageRollupResult {
+  since: string | null;
+  until: string | null;
+  totals: Omit<UsageRollupBucket, 'key'>;
+  byProvider: UsageRollupBucket[];
+  byDay: UsageRollupBucket[];
+  byPhase: UsageRollupBucket[];
+}
+
+export interface QueuedPromptItem {
+  id: string;
+  content: string;
+  attachments?: Attachment[];
+  createdAt: string;
+}
+
+export interface SessionDto {
+  id: string;
+  repoId: string;
+  parentSessionId: string | null;
+  title: string;
+  mode: SessionMode;
+  phase: SessionPhase;
+  status: SessionStatus;
+  routingOverride: string | null;
+  activeProviderId: string | null;
+  nativeSessionMap: Record<string, string>;
+  branchName: string | null;
+  worktreePath: string | null;
+  homelabContextEnabled: boolean;
+  shipPolicy: Partial<ShipPolicy> | null;
+  queuedPrompts: QueuedPromptItem[];
+  consecutiveFailures: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MessageDto {
+  id: string;
+  sessionId: string;
+  role: MessageRole;
+  content: string;
+  attachments: Attachment[];
+  providerId: string | null;
+  modelId: string | null;
+  toolEvents: ToolEvent[];
+  createdAt: string;
+}
+
+export interface SessionArtifactDto {
+  id: string;
+  sessionId: string;
+  name: string;
+  kind: ArtifactKind;
+  content: string;
+  version: number;
+  updatedAt: string;
+}
+
+export interface SessionDetailResponse {
+  session: SessionDto;
+  messages: MessageDto[];
+  artifacts: SessionArtifactDto[];
+}
+
+export interface CreateSessionInput {
+  repoId: string;
+  parentSessionId?: string | null;
+  title?: string;
+  mode?: SessionMode;
+  phase?: SessionPhase;
+  routingOverride?: string | null;
+  branchName?: string | null;
+  homelabContextEnabled?: boolean;
+  shipPolicy?: Partial<ShipPolicy> | null;
+  initialMessage?: string;
+  attachments?: Attachment[];
+}
+
+export interface SendMessageResponse {
+  message: MessageDto;
+  queued: boolean;
+  turnId: string | null;
+  session: SessionDto;
+  slashCommand?: 'grill_me' | 'ship';
+}
+
+export interface DiffResultDto {
+  branchName?: string | null;
+  baseBranch?: string | null;
+  files: GitFileChange[];
+  patch: string;
+  truncated?: boolean;
+  error?: string | null;
+}
+
+export interface ShipRunDto {
+  id: string;
+  sessionId: string;
+  prNumber?: number | null;
+  prUrl?: string | null;
+  branchName: string;
+  ciStatus: CiStatus;
+  ciFixAttempts: number;
+  mergedAt?: string | null;
+  releaseTag?: string | null;
+  releaseUrl?: string | null;
+  status: ShipRunStatus;
+  lastError?: string | null;
+  error?: string | null;
+  createdAt?: string;
+  startedAt?: string;
+  updatedAt: string;
+}
+
+export interface ShipStatusResponse {
+  shipRun: ShipRunDto | null;
+  history: ShipRunDto[];
+}
+
+export interface StartShipInput {
+  mode?: ShipPolicyMode;
+  releaseBump?: ReleaseBump;
+  title?: string;
+  body?: string;
+}
+
+export interface GitHubIssueDto {
+  number: number;
+  title: string;
+  body?: string | null;
+  state?: string;
+  labels?: Array<string | { name: string; color?: string }>;
+  url?: string;
+  htmlUrl?: string;
+  author?: string;
+  createdAt?: string;
+}
+
+export interface BatchDispatchInput {
+  mode: 'issues' | 'milestone_markdown';
+  issues?: Array<{ number: number; title: string; body?: string | null; url?: string }>;
+  milestoneMarkdown?: string;
+  routingOverride?: string | null;
+  shipPolicy?: Partial<ShipPolicy> | null;
+  homelabContextEnabled?: boolean;
+  autoStart?: boolean;
+}
+
+export interface BatchDispatchResponse {
+  sessions: SessionDto[];
+  parentSession?: SessionDto | null;
+}
+
+export interface VapidKeyResponse {
+  enabled: boolean;
+  publicKey: string | null;
+}

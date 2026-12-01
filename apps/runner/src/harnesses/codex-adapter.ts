@@ -1,0 +1,385 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type { TurnUsageSummary } from '@agentmesh/shared';
+import { isImageFilePath } from './attachments.js';
+import {
+  sanitizeProfileSegment,
+  type CliHarnessAdapter,
+  type HarnessInvocation,
+  type HarnessInvocationContext,
+  type HarnessOutputParser,
+  type HarnessParseSummary,
+  type HarnessParserContext,
+} from './types.js';
+
+interface JsonRecord {
+  [key: string]: unknown;
+}
+
+function asRecord(value: unknown): JsonRecord | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as JsonRecord)
+    : null;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function extractItemText(item: JsonRecord): string {
+  const direct = asString(item.text);
+  if (direct) {
+    return direct;
+  }
+  if (Array.isArray(item.content)) {
+    const parts: string[] = [];
+    for (const part of item.content) {
+      const rec = asRecord(part);
+      const t = rec ? asString(rec.text) : undefined;
+      if (t) {
+        parts.push(t);
+      }
+    }
+    return parts.join('');
+  }
+  return '';
+}
+
+/**
+ * OpenAI Codex CLI harness adapter (`codex exec --json` / `codex exec resume <id> --json`).
+ * Also supports custom `OPENAI_BASE_URL` + `OPENAI_API_KEY` for on-prem `spence-ai` / `aip`
+ * or OpenRouter endpoints.
+ */
+export class CodexHarnessAdapter implements CliHarnessAdapter {
+  readonly harness = 'codex' as const;
+  readonly defaultBinary = 'codex';
+
+  async buildInvocation(ctx: HarnessInvocationContext): Promise<HarnessInvocation> {
+    const { request, prompt, stagedAttachments, stateRoot, baseEnv, binaryOverride } = ctx;
+    const command = binaryOverride ?? request.env?.CODEX_BIN ?? this.defaultBinary;
+
+    const args: string[] = request.externalSessionId?.trim()
+      ? ['exec', 'resume', request.externalSessionId.trim(), '--json']
+      : ['exec', '--json'];
+
+    if (request.model.trim()) {
+      args.push('-m', request.model.trim());
+    }
+
+    if (request.mode === 'autopilot') {
+      if (request.env?.CODEX_BYPASS_SANDBOX === 'true') {
+        args.push('--dangerously-bypass-approvals-and-sandbox');
+      } else {
+        args.push('--full-auto');
+      }
+    }
+
+    for (const attachmentPath of stagedAttachments) {
+      if (isImageFilePath(attachmentPath)) {
+        args.push('-i', attachmentPath);
+      }
+    }
+
+    if (prompt.startsWith('-')) {
+      args.push('--', prompt);
+    } else {
+      args.push(prompt);
+    }
+
+    const env: NodeJS.ProcessEnv = {
+      ...baseEnv,
+      ...(request.env ?? {}),
+      AGENTMESH_SESSION_ID: request.sessionId,
+      AGENTMESH_TURN_ID: request.turnId,
+      AGENTMESH_ACCOUNT_ID: request.accountId,
+      AGENTMESH_HARNESS: this.harness,
+    };
+
+    if (request.baseUrl?.trim()) {
+      env.OPENAI_BASE_URL = request.baseUrl.trim();
+    }
+
+    if (!env.OPENAI_API_KEY) {
+      const fallbackKey =
+        request.env?.OPENROUTER_API_KEY?.trim() || request.env?.API_KEY?.trim();
+      if (fallbackKey) {
+        env.OPENAI_API_KEY = fallbackKey;
+      }
+    }
+
+    if (request.cliProfile?.trim() && !request.env?.CODEX_HOME) {
+      const profileDir = path.join(
+        stateRoot,
+        'codex',
+        sanitizeProfileSegment(request.cliProfile),
+      );
+      await fs.mkdir(profileDir, { recursive: true });
+      env.CODEX_HOME = profileDir;
+    }
+
+    return {
+      command,
+      args,
+      env,
+      cwd: request.worktreePath,
+    };
+  }
+
+  createOutputParser(ctx: HarnessParserContext): HarnessOutputParser {
+    const { request, emit, messageId } = ctx;
+    const harness = this.harness;
+    const textChunks: string[] = [];
+    const thoughtChunks: string[] = [];
+    const startedToolCalls = new Set<string>();
+
+    let externalSessionId: string | null = request.externalSessionId ?? null;
+    let latestUsage: TurnUsageSummary | undefined;
+    let emittedUsage = false;
+    let errorMessage: string | null = null;
+    let toolSeq = 0;
+
+    const emitToolStartIfNeeded = (
+      toolCallId: string,
+      toolName: string,
+      input: unknown,
+    ) => {
+      if (startedToolCalls.has(toolCallId)) {
+        return;
+      }
+      startedToolCalls.add(toolCallId);
+      emit({
+        type: 'tool_call',
+        sessionId: request.sessionId,
+        turnId: request.turnId,
+        toolCallId,
+        toolName,
+        input,
+        timestamp: new Date().toISOString(),
+      });
+    };
+
+    const handleItemEvent = (eventType: string, item: JsonRecord) => {
+      const itemType = asString(item.type) ?? '';
+      const isCompleted = eventType === 'item.completed';
+
+      if (itemType === 'agent_message' || itemType === 'message') {
+        const text = extractItemText(item);
+        if (text && isCompleted) {
+          textChunks.push(text);
+          emit({
+            type: 'assistant_delta',
+            sessionId: request.sessionId,
+            turnId: request.turnId,
+            messageId,
+            delta: text,
+            timestamp: new Date().toISOString(),
+          });
+        }
+        return;
+      }
+
+      if (itemType === 'reasoning') {
+        const text = extractItemText(item);
+        if (text && isCompleted) {
+          thoughtChunks.push(text);
+          emit({
+            type: 'thought_delta',
+            sessionId: request.sessionId,
+            turnId: request.turnId,
+            delta: text,
+            timestamp: new Date().toISOString(),
+          });
+        }
+        return;
+      }
+
+      if (itemType === 'command_execution') {
+        toolSeq += 1;
+        const toolCallId = asString(item.id) ?? `codex-cmd-${toolSeq}`;
+        const command = asString(item.command) ?? '';
+        emitToolStartIfNeeded(toolCallId, 'command_execution', { command });
+
+        if (isCompleted) {
+          const exitCode =
+            typeof item.exit_code === 'number' ? item.exit_code : undefined;
+          const failed =
+            item.status === 'failed' || (exitCode !== undefined && exitCode !== 0);
+          const output = asString(item.aggregated_output) ?? item.output;
+          emit({
+            type: 'tool_result',
+            sessionId: request.sessionId,
+            turnId: request.turnId,
+            toolCallId,
+            toolName: 'command_execution',
+            status: failed ? 'failed' : 'completed',
+            output,
+            error: failed ? `Command exited with code ${exitCode ?? 1}` : null,
+            timestamp: new Date().toISOString(),
+          });
+        }
+        return;
+      }
+
+      if (
+        itemType === 'file_change' ||
+        itemType === 'mcp_tool_call' ||
+        itemType === 'web_search' ||
+        itemType === 'tool_call'
+      ) {
+        toolSeq += 1;
+        const toolCallId = asString(item.id) ?? `codex-item-${toolSeq}`;
+        const toolName =
+          asString(item.tool) ?? asString(item.name) ?? itemType;
+        emitToolStartIfNeeded(
+          toolCallId,
+          toolName,
+          item.arguments ?? item.changes ?? item.query ?? item.input,
+        );
+
+        if (isCompleted) {
+          const failed = item.status === 'failed' || Boolean(item.error);
+          emit({
+            type: 'tool_result',
+            sessionId: request.sessionId,
+            turnId: request.turnId,
+            toolCallId,
+            toolName,
+            status: failed ? 'failed' : 'completed',
+            output: item.result ?? item.changes ?? item.output,
+            error: failed
+              ? asString(asRecord(item.error)?.message) ??
+                asString(item.error) ??
+                'Tool failed'
+              : null,
+            timestamp: new Date().toISOString(),
+          });
+        }
+      }
+    };
+
+    return {
+      feedStdoutLine(rawLine: string) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) {
+          return;
+        }
+
+        if (!trimmed.startsWith('{')) {
+          textChunks.push(rawLine);
+          emit({
+            type: 'assistant_delta',
+            sessionId: request.sessionId,
+            turnId: request.turnId,
+            messageId,
+            delta: `${rawLine}\n`,
+            timestamp: new Date().toISOString(),
+          });
+          return;
+        }
+
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          textChunks.push(rawLine);
+          emit({
+            type: 'assistant_delta',
+            sessionId: request.sessionId,
+            turnId: request.turnId,
+            messageId,
+            delta: `${rawLine}\n`,
+            timestamp: new Date().toISOString(),
+          });
+          return;
+        }
+
+        const root = asRecord(parsed);
+        if (!root) {
+          return;
+        }
+
+        const type = asString(root.type);
+        if (!type) {
+          return;
+        }
+
+        if (type === 'thread.started') {
+          const threadId = asString(root.thread_id) ?? asString(root.threadId);
+          if (threadId?.trim()) {
+            externalSessionId = threadId.trim();
+          }
+          return;
+        }
+
+        if (
+          type === 'item.started' ||
+          type === 'item.updated' ||
+          type === 'item.completed'
+        ) {
+          const item = asRecord(root.item);
+          if (item) {
+            handleItemEvent(type, item);
+          }
+          return;
+        }
+
+        if (type === 'turn.completed') {
+          const usageRec = asRecord(root.usage);
+          if (usageRec) {
+            const usage: TurnUsageSummary = {
+              inputTokens: Math.floor(asNumber(usageRec.input_tokens ?? usageRec.inputTokens)),
+              outputTokens: Math.floor(asNumber(usageRec.output_tokens ?? usageRec.outputTokens)),
+              cacheReadTokens: Math.floor(
+                asNumber(usageRec.cached_input_tokens ?? usageRec.cache_read_tokens),
+              ),
+              cacheWriteTokens: 0,
+              estimatedCostUsd: asNumber(usageRec.estimated_cost_usd ?? usageRec.cost_usd),
+            };
+            latestUsage = usage;
+            emittedUsage = true;
+            emit({
+              type: 'usage_recorded',
+              sessionId: request.sessionId,
+              turnId: request.turnId,
+              accountId: request.accountId,
+              harness,
+              tier: request.tier,
+              model: request.model,
+              inputTokens: usage.inputTokens,
+              outputTokens: usage.outputTokens,
+              cacheReadTokens: usage.cacheReadTokens,
+              cacheWriteTokens: usage.cacheWriteTokens,
+              estimatedCostUsd: usage.estimatedCostUsd,
+              timestamp: new Date().toISOString(),
+            });
+          }
+          return;
+        }
+
+        if (type === 'turn.failed' || type === 'error') {
+          const errRec = asRecord(root.error);
+          errorMessage =
+            asString(errRec?.message) ??
+            asString(root.message) ??
+            asString(root.error) ??
+            'Codex CLI turn failed';
+        }
+      },
+
+      finalize(): HarnessParseSummary {
+        return {
+          finalText: textChunks.join('').trim(),
+          thought: thoughtChunks.join('').trim() || null,
+          externalSessionId,
+          usage: latestUsage,
+          errorMessage,
+          emittedUsage,
+        };
+      },
+    };
+  }
+}

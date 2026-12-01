@@ -1,354 +1,259 @@
-﻿# AgentMesh
+# AgentMesh v3 — Operator Quickstart & Cutover Guide
 
-> **Heterogeneous Agent Control Plane & Communication Bus**
+AgentMesh v3 is a lean, TypeScript-native multi-harness AI coding workspace running as **3 pods** (`server`, `web`, and one always-warm `runner`) — with **zero Temporal**, **zero Redis**, and **zero per-persona pods**.
 
-AgentMesh is a centralized control plane, identity fabric, and durable execution engine for heterogeneous AI software engineering agents. It connects external cloud agents (OpenAI, Anthropic Claude, Gemini), local terminal coding harnesses (`agy` / Antigravity), self-hosted LLMs (Qwen/Llama via Ollama/vLLM), and IDE assistants (GitHub Copilot) into a coordinated development team.
-
----
-
-## Key Highlights
-
-* **Job-First Autonomous Lifecycle**: Models software development through structured, verifiable 4-stage engineering jobs: Stage 1 Discovery & Planning $\to$ Stage 2 Plan Alignment Gate $\to$ Stage 3 Task Execution & Observability $\to$ Stage 4 Verification & Two-Man Review.
-* **KV Prefix Cache Preservation**: Optimizes LLM inference latency and token costs through a strict 6-layer volatility-ordered prompt stack that physically isolates long-lived invariants from per-turn volatile state.
-* **Decoupled Identity vs. Runtime**: Separates **Personas** (semantic roles, system prompts, context budgets, GitHub credentials) from **Drivers** (technical execution harnesses, API endpoints, model discovery, sidecars).
-* **Durable Orchestration via Temporal**: Crash-proof workflows, durable timers, signal-based approvals, and automatic handoffs spanning days without maintaining open connections or losing state.
-* **Model Context Protocol (MCP) Suite**: Zero-friction `/mcp` endpoint providing autonomous agent tools (`manage_task`, `post_job_message`, `save_memory`, `open_pull_request`).
-* **Unified Dual-Stack Developer Experience**: Rapid local development orchestrated by .NET 10 Aspire (`Aspire.AppHost`) with OpenTelemetry, and scalable cloud deployments using production Kubernetes Helm charts.
+- **Control Plane (`server`)**: Node 22 + Fastify + Drizzle PostgreSQL + S3 attachments + Authentik OIDC + Smart Model Router (503/429 failover & scheduled work-hours windows) + Ship Loop + Web Push.
+- **Chat PWA (`web`)**: React 19 + Vite + Tailwind served by unprivileged, read-only-rootfs `nginx` with SSE streaming (`proxy_buffering off`), WebSocket proxy, and Service Worker push notifications.
+- **Warm Pooled Runner (`runner`)**: Always-warm single pod with a shared 30Gi Longhorn PVC, per-session git worktrees, all 4 coding CLIs (`agy`, `copilot`, `claude`, `codex`), optional Tailscale + `aip` companion sidecar, and strict read-only Homelab K8s diagnostics (`homelab-pods`, `homelab-logs`, `homelab-loki`).
 
 ---
 
-## Architecture Overview
+## 1. Local Development
 
-```text
-┌────────────────────────────────────────────────────────────────────────┐
-│                        HETEROGENEOUS AGENTS                            │
-│  [Cloud Models]       [agy / Antigravity]    [Copilot]   [Local Qwen]  │
-│  (OpenAI / Claude)    (CLI / Stdout Daemon)  (Webhooks)  (Ollama/vLLM) │
-└───────┬───────────────────────┬──────────────────┬─────────────┬───────┘
-        │ HTTP / SSE            │ REST / gRPC      │ Webhooks    │ REST
-        ▼                       ▼                  ▼             ▼
-┌────────────────────────────────────────────────────────────────────────┐
-│                 AGENTMESH CONTROL PLANE API (`/mcp`, `/api`)           │
-│                 (ASP.NET Core 10 / Aspire Service Defaults)            │
-│                                                                        │
-│   ├── MCP Tool Registry (manage_task, post_job_message, save_memory)   │
-│   ├── Prompt Stack Builder (6-Layer Volatility-Ordered Assembly)       │
-│   ├── Job Turn Dispatcher & Macro-Turn Controller                      │
-│   ├── SignalR Real-Time Hubs (/hubs/agent-mesh, /hubs/terminal)        │
-│   └── Temporal Workflow Client Launcher                                │
-└──────────────┬──────────────────────────────────────────┬──────────────┘
-               │                                          │
-               ▼ (Workflows & Signals)                    ▼ (State & Audits)
-┌──────────────────────────────┐        ┌────────────────────────────────┐
-│      TEMPORAL CLUSTER        │        │      POSTGRESQL & REDIS        │
-│  (Existing K8s Service)      │        │      (EF Core 10 / PubSub)     │
-└──────────────┬───────────────┘        └────────────────┬───────────────┘
-               │                                         │ (Large Payloads > 64KB)
-               ▼ (Durable Activities)                    ▼
-┌────────────────────────────────────────────────────────────────────────┐
-│                   AUTONOMOUS WORKER FLEET (.NET 10)                    │
-│                                                                        │
-│  ├── JobExecutionWorkflow (4-stage autonomous lifecycle gating)        │
-│  ├── TaskExecutionWorkflow (macro-turn dispatch, retries, handoffs)    │
-│  ├── SeaweedFS S3 Storage Bridge (artifact & execution offload)        │
-│  └── Runner Container Managers (Docker local / Kubernetes Pods)        │
-└────────────────────────────────────────────────────────────────────────┘
-```
-
----
-
-## System Architecture & Specifications
-
-| Living Specification | Scope & Focus |
-| :--- | :--- |
-| 📖 [**Master Architecture Plan**](docs/architecture-plan.md) | Canonical system architecture, data models, entity relationships, and technology decision matrix. |
-| 📋 [**Job Lifecycle & Workflows**](docs/specs/job-lifecycle-and-workflows.md) | 4-stage lifecycle (Discovery $\to$ Alignment $\to$ Execution $\to$ Review), Temporal workflows, macro-turns, and handoffs. |
-| 🧠 [**Prompt Stack Architecture**](docs/specs/prompt-stack-architecture.md) | 6-layer volatility-ordered prompt stack, KV prefix cache optimization, sliding windows, and payload caps. |
-| 🤖 [**Personas, Drivers & Runners**](docs/specs/personas-drivers-and-runners.md) | Persona vs. Driver decoupling, runner pods, companion supervisors, sidecars, and container managers. |
-| 🛠️ [**Platform MCP Tools & Contracts**](docs/specs/platform-mcp-tools-and-contracts.md) | Platform MCP tools (`manage_task`, `post_job_message`, `save_memory`, `open_pull_request`), schemas, and SignalR events. |
-| 📦 [**Archived Development Phases**](docs/archive/phases/) | Historical documentation covering initial bootstrap phases 1 through 7. |
-
----
-
-## Operator Attention & Desktop Notifications
-
-The cockpit answers one question continuously: **what needs a human right now, across every project?**
-
-### What counts as "waiting on you"
-
-The rules live server-side (`src/AgentMesh.Api/Services/AttentionQueryService.cs`) so the desktop
-banner and the bell inbox can never disagree about what is blocked. A job contributes **at most one**
-item, and only `Active` / `Pending` jobs are considered — a job that finishes or is archived resolves
-itself. Everything else resolves by the record of the wait stopping being a wait: approving the plan card,
-answering the discovery card, or commenting on the escalation card takes it out of `PendingInput`, so
-there is no "resolved" flag to write and nothing to get out of sync.
-
-Every kind is read from the two places a wait is recorded: the job's free-text `ProgressHeartbeat` and its
-timeline cards (`Escalation3R` for a parked ask, `PrReview` for a review gate, `PlanApproval` /
-`DiscoveryQa` for the gates, `TurnInterrupted` for the prose of an interrupt).
-
-| Kind (`type`) | Raised when you are needed |
-| :--- | :--- |
-| `planApproval` | A plan is parked at the approval gate. |
-| `discoveryQuestions` | An agent posted discovery/trade-off questions and is waiting for answers. |
-| `interruptedTurn` | A turn was interrupted mid-flight and needs an operator to recover it. |
-| `prReview` | The job's heartbeat says it is awaiting a pull-request review; the click-through link comes from the open `PrReview` card. |
-| `escalation` | An escalation card sits in `PendingInput` asking the operator — `requiresReply`, with no `targetPersona` naming another persona. A payload we cannot parse counts as awaiting *you*: a missed ping is worse than a duplicate one. |
-
-The heartbeat-driven kinds are recognised from substrings that code in this repository writes
-("Awaiting plan approval", "Awaiting discovery Q&A" / "planning questions", "Turn interrupted", "Awaiting
-PR review"). A heartbeat that matches nothing raises nothing, on the rule that a wrong notification is
-worse than a missing one — the job's own timeline still shows the wait either way. A consult aimed at
-another persona ("Awaiting input from @astra on planning questions") is likewise not your problem and
-stays out of the bell.
-
-### Contract
-
-| Surface | Shape |
-| :--- | :--- |
-| `GET /api/attention` (authorized) | `{ items: [{ id, type, title, detail, jobId, jobTitle, projectId, projectName, cardId, prUrl, prNumber, since }], count, generatedAt }` — oldest first, empty rather than 404 when nothing is blocked. `id` is `"{jobId}:{type}"`. |
-| SignalR `AttentionNeeded` (broadcast to all clients) | One `AttentionItem`, emitted when a job starts waiting. |
-| SignalR `AttentionResolved` (broadcast to all clients) | `{ jobId }`, emitted when that job stops waiting. |
-
-Both events fire from the state-transition write sites that can open or close a wait — the timeline card
-routes (a comment on a pending escalation closes it, and
-`POST /api/jobs/{jobId}/timeline/cards/{cardId}/notify-updated` is how a worker announces a wait it just
-wrote itself), the plan gate, the job lifecycle routes, `manage_task` / `open_pull_request`, and the two
-places an agent stops and asks a human something (`post_job_message` with `requires_reply: true`, and an
-`ask_question` turn parked by `SessionsController`) — so a wait is announced when it opens rather than on
-the next poll.
-
-The push is an optimisation, not a guarantee. The notifier is deliberately stateless — there is no
-SignalR backplane, so a per-process "already announced" cache would swallow events on the next replica —
-and it *recomputes* the rollup instead of classifying the write that triggered it. Re-announcements are
-therefore expected and harmless: the id `{jobId}:{type}` is stable, so the seen-set dedupes the duplicate
-banner. Anything the socket misses self-heals on the bell's next read (every 30 s, or immediately when the
-tab comes forward).
-
-### In the cockpit
-
-The header **bell** badges the number of waits you have not looked at, lists them with the job, the
-project, the reason and how long each has been waiting, and click-throughs: a PR review opens the pull
-request, everything else selects that project and job in the cockpit. Dismissing hides a wait from the
-list without answering the agent — it returns if the job clears and parks again. The switch beside the
-bell is the master mute for desktop alerts.
-
-State is deliberately operator-local (there is no "ack" endpoint; the server's answer to "is this still
-waiting?" is "ask me again"):
-
-| `localStorage` key | Holds | Lifetime |
-| :--- | :--- | :--- |
-| `agentmesh_attention_seen_v1` | Which waits were already announced (banner + chime), shared by the push path and the poll. | 24h — a wait still open tomorrow nudges again. |
-| `agentmesh_attention_read_v1` | Which rows you have opened in the bell (clears the badge). | 24h |
-| `agentmesh_attention_dismissed_v1` | Rows you hid from the list. | 24h, or until the wait resolves |
-| `agentmesh_notifications_muted_v1` | The master mute flag. | until toggled back |
-
-### Two attention indicators, on purpose
-
-The bell is not the Dashboard tab's amber counter, and the two numbers are allowed to differ:
-
-| Indicator | Endpoint | What it counts |
-| :--- | :--- | :--- |
-| Header **bell** (rendered in the header on every viewport, mobile included) | `GET /api/attention` | One item per job per wait, camelCase `type`, id `"{jobId}:{type}"`. **The only surface that raises an OS banner and chimes.** |
-| **Dashboard** tab badge (desktop tab bar and mobile bottom nav) and the landing overview | `GET /api/dashboard/overview` | One row per card (`card:{id}`), per waiting session (`session:{id}`) or per blocked job (`job:{id}`), snake_case `kind` with a `severity`, capped by `attentionLimit` (default 50). |
-
-The overview is a board metric, so it counts things that are not a parked ask: an agent session sitting
-in `waiting_for_input`, or a job whose lifecycle state says blocked with no card behind it. Those never
-ring the bell. Conversely the bell's seen-set is operator-local, so a wait you have already read keeps
-sitting on the tab badge until it actually clears. Both readings are correct. Do not collapse them into
-one vocabulary: the bell's ids are persisted in `localStorage`, so renaming a `type` silently
-re-notifies every operator who already saw that wait.
-
-### Secure context — read this if no banner ever appears
-
-Browsers only expose the `Notification` API and an audible `AudioContext` in a **secure context**:
-`https://…`, or `http://localhost` / `http://127.0.0.1`. Serving the cockpit on a bare LAN address or an
-http tunnel — `http://192.168.0.20:5173`, `http://agents.internal` — means the OS banner is never raised
-and the chime is silent, **with no error thrown**, because the API is simply not exposed to insecure
-origins. The bell states this in its footer instead of failing silently:
-
-> Desktop alerts need HTTPS or localhost
-
-The in-app bell, badge and inbox keep working either way; only the operating-system alert is lost.
-
-* **Deployment:** terminate TLS at the ingress. The Helm chart ships `ingress.className`, `ingress.host`,
-  `ingress.clusterIssuer` (Let's Encrypt) and `ingress.tlsSecretName`, so a normal install is already a
-  secure context.
-* **Remote machine, no certificate:** port-forward and open it as localhost —
-  `kubectl port-forward svc/<release>-dashboard 8080:80` then browse `http://localhost:8080`.
-* **Local development:** `npm run dev` serves `http://localhost:5173`, which *is* a secure context, so
-  notifications work in development. Opening the dev server through a machine name or LAN IP instead
-  turns them off.
-* **Permission is asked, never assumed:** the browser prompt fires only from the bell's
-  *Enable desktop alerts* button, never on page load (browsers auto-deny unprompted requests, and an
-  immediate prompt trains you to dismiss it unread). A prior "block" is a terminal state — the footer
-  then tells you to allow alerts in site settings.
-* **Sound needs a gesture too:** autoplay policy creates `AudioContext` suspended until the page sees
-  input, so the cockpit registers a one-shot `pointerdown`/`keydown` listener. A tab that is never
-  touched will banner silently, by design.
-
----
-
-## Local Development Quickstart
-
-### Prerequisites
-* .NET SDK 10.0+
-* Docker or Podman
-* Node.js v20+
-
-### Launching with Aspire
-```bash
-# Clone the repository
-git clone https://github.com/your-org/agent-mesh.git
-cd agent-mesh
-
-# Run the Aspire orchestrator (starts Postgres, Redis, Temporal, API, Worker, and Dashboard)
-dotnet run --project src/AgentMesh.AppHost
-```
-
-Open the Aspire dashboard link output in your console to monitor container statuses, distributed traces, and metrics.
-
-### Verifying changes (CI parity)
-
-`.github/workflows/ci.yml` runs three jobs; these are the commands the two gating jobs actually execute,
-so a local green run means the pipeline will be green:
+Requires **Node.js 22+**.
 
 ```bash
-# backend job — .NET 10 solution
-dotnet restore AgentMesh.slnx
-dotnet build AgentMesh.slnx --configuration Release --no-restore
-dotnet test AgentMesh.slnx --configuration Release --no-build
+npm install
 
-# frontend job — working-directory: src/AgentMesh.Dashboard
-npm ci
-npm run lint
-npm test
+# Run checks & tests
+npm run typecheck
 npm run build
-```
+npm test
 
-* **`npm run lint` (oxlint) is not a CI step** — CI installs, tests and builds the cockpit only. Lint debt
-  is caught in review instead, so keep errors at zero and do not add warnings to a file you touch. When a
-  file already carries pre-existing warnings, compare against `git show origin/main:<path>` rather than
-  expecting zero.
-* The Postgres-backed tests (migrations, repository concurrency) skip themselves when no database is
-  reachable, so a handful of `Skipped` results on a laptop is the expected outcome, not a failure.
-* The dashboard build reports chunks over 500 kB. That warning is pre-existing and does not fail
-  `npm run build`.
-* The `helm-and-docker` job (`helm lint`, `helm template`, four image builds) has no local equivalent you
-  need to run unless you change `deploy/`.
+# Start all 3 services in separate terminals (server runs in-memory if DATABASE_URL is unset)
+npm run dev:server   # http://127.0.0.1:5000 (or PORT env)
+npm run dev:runner   # connects to ws://127.0.0.1:5000/ws/runner
+npm run dev:web      # http://127.0.0.1:5173
+```
 
 ---
 
-## Observability & Metrics
+## 2. Homelab Prerequisites (Side-by-Side with v2)
 
-The .NET services publish OpenTelemetry metrics through `src/AgentMesh.ServiceDefaults`. The Aspire
-dashboard receives them over OTLP (as above); a Prometheus scraper can pull the same `MeterProvider`
-from a `/metrics` endpoint, which is opt-in through configuration and wired up for the API by the
-Helm chart:
+### 2.1 Create the `agentmesh` Database in `cnpg-services`
+
+Keep v3 completely isolated from v2's database so both versions run side-by-side safely:
 
 ```bash
-# Local run: served on the port the app already listens on.
-Metrics__Prometheus__Enabled=true dotnet run --project src/AgentMesh.Api
+# Find the primary pod in cnpg-services
+PRIMARY_POD=$(kubectl -n databases get pod -l cnpg.io/cluster=cnpg-services,role=primary -o jsonpath='{.items[0].metadata.name}')
 
-# Serve it on a dedicated listener instead. The port must also be in the app's listen URLs -
-# ASPNETCORE_URLS="http://+:5000;http://+:9464" - because binding it from code makes Kestrel
-# discard the configured list and the application's own port stops listening.
+# Create role (if needed) and database agentmesh
+kubectl -n databases exec -i "$PRIMARY_POD" -- psql -U postgres <<'SQL'
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'agentmesh') THEN
+    CREATE ROLE agentmesh LOGIN PASSWORD 'REPLACE_WITH_STRONG_PASSWORD';
+  END IF;
+END
+$$;
+CREATE DATABASE agentmesh OWNER agentmesh;
+SQL
 ```
 
-In Kubernetes, `api.metrics` in `deploy/helm/agent-mesh/values.yaml` enables the endpoint on
-container port 9464 and creates a PodMonitor when the cluster has the prometheus-operator CRDs.
-Three details are deliberate:
+> Migrations (`v3/apps/server/drizzle/*.sql`) run automatically at server startup under a PostgreSQL advisory lock.
 
-* **The metrics port is not part of the `agent-mesh-api` Service.** The scrape endpoint cannot be
-  authenticated without handing Prometheus a bearer token, so it stays reachable only from the pod
-  network and can never be hit through the Ingress. The listener answers nothing but `/metrics`.
-* **`AddPrometheusExporter` is additive to the OTLP exporter**, so the Aspire dashboard keeps
-  working with metrics enabled.
-* **The chart grants Prometheus pod-read access in this namespace** (`api.metrics.podMonitor.rbac`).
-  Discovery is the part people forget: a PodMonitor that syncs happily and shows up in
-  `prometheus.yaml` can still scrape nothing, because listing pods is a permission the operator's
-  own cluster roles may not cover. The symptom is an empty target list plus
-  `pods is forbidden: User "system:serviceaccount:monitoring:prometheus-k8s"` in the Prometheus
-  log. Set `api.metrics.podMonitor.rbac.subjects` if your Prometheus runs under a different
-  service account, or `rbac.create=false` if the namespace is already authorised.
+### 2.2 Create SeaweedFS Bucket & Authentik OIDC Application
 
-### Triaging memory and restarts
+1. **SeaweedFS**: Create bucket `agent-mesh-artifacts` (e.g. via `aws --endpoint-url http://seaweedfs:8333 s3 mb s3://agent-mesh-artifacts`).
+2. **Authentik**: Create an OAuth2/OIDC Provider + Application for AgentMesh v3:
+   - Client type: **Public (PKCE)**
+   - Client ID: `agentmesh-web`
+   - Redirect URIs:
+     - `https://agents.local.chriskingdon.com/auth/callback`
+     - `https://agents.local.chriskingdon.com/`
+     - *(add `https://agents.local.chriskingdon.com/...` before cutover)*
+   - Scopes: `openid profile email`
 
-The API's `OOMKilled` restarts (exit `137`) were invisible from the outside: container metrics show
-total memory but cannot distinguish "the GC is holding committed heap it means to return" from
-"something is leaking". These series answer that:
-
-```promql
-# Am I about to be OOM-killed? Committed GC heap against the container ceiling.
-dotnet_gc_last_collection_memory_committed_size_bytes{namespace="agent-mesh"}
-container_spec_memory_limit_bytes{namespace="agent-mesh",container="api"}
-
-# Where the heap actually is - gen2 vs LOH vs POH is the whole diagnosis.
-dotnet_gc_last_collection_heap_size_bytes{namespace="agent-mesh",container="api"}
-
-# Allocation pressure and how much of the interval is spent collecting.
-rate(dotnet_gc_heap_total_allocated_bytes_total{namespace="agent-mesh"}[5m])
-rate(dotnet_gc_pause_time_seconds_total{namespace="agent-mesh"}[5m])
-
-# The kernel's side of the story, from cAdvisor.
-increase(container_oom_events_total{namespace="agent-mesh",container="api"}[1h])
-```
-
-The same exporter carries the operational context around the heap, all of it worth reading next to
-the memory curve: `aspnetcore_memory_pool_pooled_bytes` and
-`aspnetcore_memory_pool_allocated_bytes_total` (the buffer pools that actually account for an
-allocation spike), `dotnet_process_memory_working_set_bytes` (the process's own view of what the
-cgroup sees), `dotnet_thread_pool_queue_length_total` and `kestrel_active_connections` for back-pressure,
-and `http_server_active_requests` for what was in flight when it happened.
-
----
-
-## Repository Structure
-
-```text
-agent-mesh/
-├── AgentMesh.sln
-├── src/
-│   ├── AgentMesh.AppHost/             # Aspire 10 Host (Local dev orchestrator)
-│   ├── AgentMesh.ServiceDefaults/     # OpenTelemetry, Health checks, Resiliency
-│   ├── AgentMesh.Core/                # Domain Entities, Workflow Contracts, DTOs
-│   ├── AgentMesh.Infrastructure/      # EF Core DbContext, Migrations, Repositories
-│   ├── AgentMesh.Api/                 # Web API, MCP Endpoint (/mcp), SignalR Hubs
-│   ├── AgentMesh.Cli/                 # Cross-platform CLI runner daemon for external agents
-│   ├── AgentMesh.Worker/              # Temporal Worker, Workflows, Activities, Prompt Stack
-│   └── AgentMesh.Dashboard/           # React 19 + Vite + Tailwind Cockpit UI
-├── deploy/
-│   ├── docker/                        # Dockerfiles for API, Worker, Dashboard
-│   └── helm/agent-mesh/               # Production Kubernetes Helm charts
-├── tests/
-│   └── AgentMesh.Tests/               # Comprehensive xUnit .NET 10 Test Suite
-├── scripts/
-│   └── build-cli.sh                   # Builds single-file CLI binaries for Linux, Windows & macOS
-└── docs/
-    ├── architecture-plan.md           # Master canonical architecture plan
-    ├── specs/                         # Modular living system specifications
-    └── archive/                       # Historical phase records
-```
-
----
-
-## AgentMesh CLI Cross-Platform Binaries
-
-The AgentMesh CLI (`agentmesh`) connects external CLI coding harnesses (`agy`, `copilot`) to the AgentMesh control plane, handles real-time trajectory streaming, artifact syncing, execution mode controls, and command interruption.
-
-### Building Binaries
-
-Build self-contained, single-file executables for all platforms:
+### 2.3 Create the `agent-mesh-secrets` Secret
 
 ```bash
-./scripts/build-cli.sh
+kubectl create namespace agent-mesh --dry-run=client -o yaml | kubectl apply -f -
+
+# Copy template, fill in real values (never commit!), and apply
+cp deploy/helm/agent-mesh/secrets.example.yaml secrets.v3.local.yaml
+# Generate keys:
+#   openssl rand -hex 32                    # MASTER_ENCRYPTION_KEY & RUNNER_SHARED_SECRET
+#   npx web-push generate-vapid-keys        # VAPID_PUBLIC_KEY & VAPID_PRIVATE_KEY
+kubectl apply -n agent-mesh -f secrets.v3.local.yaml
+rm -f secrets.v3.local.yaml
 ```
 
-Binaries are output to `dist/cli/`:
+---
 
-| Platform | Target Identifier | Output Binary |
-| :--- | :--- | :--- |
-| **Linux (x64)** | `linux-x64` | `dist/cli/linux-x64/agentmesh` |
-| **Windows (x64)** | `win-x64` | `dist/cli/win-x64/agentmesh.exe` |
-| **macOS (Apple Silicon M-Series)** | `osx-arm64` | `dist/cli/osx-arm64/agentmesh` |
-| **macOS (Intel x64)** | `osx-x64` | `dist/cli/osx-x64/agentmesh` |
+## 3. Deploy Side-by-Side with Helm
+
+Deploy into the dedicated `agent-mesh` namespace on `agents.local.chriskingdon.com`:
+
+```bash
+helm upgrade --install agent-mesh deploy/helm/agent-mesh \
+  --namespace agent-mesh \
+  --create-namespace \
+  --set ingress.host="agents.local.chriskingdon.com" \
+  --set server.config.oidc.issuer="https://auth.local.chriskingdon.com/application/o/agent-mesh/" \
+  --set server.config.oidc.clientId="agentmesh-web" \
+  --set server.config.s3.endpoint="http://seaweedfs.storage.svc.cluster.local:8333" \
+  --set runner.tailscale.enabled=true \
+  --set runner.companion.command="aip proxy 11434" \
+  --set runner.companion.port="11434" \
+  --set runner.companion.aipUrl="http://127.0.0.1:11434"
+```
+
+Or install directly from the published GHCR OCI chart after tagging a `v3.*` release:
+
+```bash
+helm upgrade --install agent-mesh oci://ghcr.io/ckchessmaster/charts/agent-mesh \
+  --version 3.0.0 \
+  --namespace agent-mesh \
+  --create-namespace \
+  -f my-v3-values.yaml
+```
+
+Verify pods, readiness, and runner WebSocket registration:
+
+```bash
+kubectl -n agent-mesh get pods
+curl -fsS https://agents.local.chriskingdon.com/readyz
+curl -fsS -H "Authorization: Bearer $STATIC_API_KEY" https://agents.local.chriskingdon.com/api/runners
+```
+
+---
+
+## 4. Authenticate CLI Harnesses in the Warm Runner
+
+Auth state persists on the runner's 30Gi Longhorn PVC under `/workspaces/.state/` (`.gemini`, `.copilot`, `.claude`, `.codex`, `.aip`) and syncs automatically every 60 seconds:
+
+```bash
+kubectl -n agent-mesh exec -it deploy/agent-mesh-runner -c runner -- bash
+
+# Inside the runner pod:
+copilot login      # Uses isolated device-code OAuth; never reads GH_TOKEN / ghp_* PATs
+claude auth login
+codex login
+agy login          # Or seed ANTIGRAVITY_OAUTH_TOKEN in agent-mesh-secrets
+```
+
+---
+
+## 5. Seed Provider Accounts
+
+Set your API base URL and bootstrap `STATIC_API_KEY`:
+
+```bash
+export API="https://agents.local.chriskingdon.com"
+export AUTH="Authorization: Bearer ${STATIC_API_KEY}"
+```
+
+### 5.1 Antigravity (`agy` — Google AI Pro)
+
+```bash
+curl -fsS -X POST "$API/api/providers" -H "$AUTH" -H "Content-Type: application/json" -d '{
+  "id": "antigravity",
+  "name": "Google AI Pro (Antigravity)",
+  "harnessType": "agy",
+  "modelId": "claude-opus-4-6-thinking",
+  "scheduleJson": [],
+  "quotaConfigJson": { "cooldownSecondsOn503": 60 },
+  "enabled": true
+}'
+```
+
+### 5.2 GitHub Copilot (`copilot` — Mon–Fri 08:00–17:00 `America/New_York`)
+
+```bash
+curl -fsS -X POST "$API/api/providers" -H "$AUTH" -H "Content-Type: application/json" -d '{
+  "id": "copilot",
+  "name": "GitHub Copilot (Work Hours)",
+  "harnessType": "copilot",
+  "modelId": "claude-sonnet-4.6",
+  "scheduleJson": [
+    {
+      "daysOfWeek": [1, 2, 3, 4, 5],
+      "startHour": 8,
+      "startMinute": 0,
+      "endHour": 17,
+      "endMinute": 0,
+      "timezone": "America/New_York"
+    }
+  ],
+  "quotaConfigJson": { "dailyTurnSoftCap": 120 },
+  "enabled": true
+}'
+```
+
+### 5.3 Spence Qwen (Local / Tailscale GPU via `aip` companion)
+
+```bash
+curl -fsS -X POST "$API/api/providers" -H "$AUTH" -H "Content-Type: application/json" -d '{
+  "id": "spence-qwen",
+  "name": "Spence Qwen 3 (Local GPU)",
+  "harnessType": "claude",
+  "baseUrl": "http://127.0.0.1:11434",
+  "modelId": "qwen3-coder:30b",
+  "credentials": { "apiKey": "ollama-local" },
+  "scheduleJson": [],
+  "quotaConfigJson": { "cooldownSecondsOn503": 30 },
+  "enabled": true
+}'
+```
+
+### 5.4 OpenRouter (Budget / Spillover Fallback with Balance Polling)
+
+```bash
+curl -fsS -X POST "$API/api/providers" -H "$AUTH" -H "Content-Type: application/json" -d '{
+  "id": "openrouter",
+  "name": "OpenRouter Fallback",
+  "harnessType": "claude",
+  "baseUrl": "https://openrouter.ai/api/v1",
+  "modelId": "anthropic/claude-sonnet-4",
+  "credentials": { "apiKey": "sk-or-v1-REPLACE_ME" },
+  "scheduleJson": [],
+  "quotaConfigJson": { "openRouterKeyCheck": true, "cooldownSecondsOn429": 300 },
+  "enabled": true
+}'
+```
+
+Verify effective eligibility, schedule windows, and balances:
+
+```bash
+curl -fsS -H "$AUTH" "$API/api/providers/status?refreshBalance=true" | jq '.providers[] | {id: .provider.id, eligible, health: .effectiveHealthState, schedule: .schedule.reason}'
+```
+
+---
+
+## 6. Validate 503 Failover, Homelab RBAC & Ship Loop
+
+1. **503 Failover Verification**:
+   - Inspect `/api/providers/status` and simulate a transient upstream error (e.g., temporarily set a provider's `healthState` to `cooldown` via `PATCH /api/providers/antigravity` or trigger a real 503).
+   - Send a chat turn in the PWA and confirm the router automatically advances to the next eligible provider in the tier, records a handoff brief if the harness changes, and logs the failover in `/api/usage/rollup`.
+2. **Homelab Read-Only RBAC Verification**:
+   ```bash
+   kubectl -n agent-mesh exec deploy/agent-mesh-runner -c runner -- homelab-pods agent-mesh
+   # Confirm secrets access is DENIED by Kubernetes RBAC:
+   kubectl -n agent-mesh exec deploy/agent-mesh-runner -c runner -- kubectl auth can-i get secrets -n agent-mesh
+   # Expected output: no
+   ```
+3. **Ship Loop Verification**:
+   - Register a test repo in Settings, open a session, make a small branch change, and type `/ship` (or click **Ship**) in chat.
+   - Verify the runner pushes the branch, opens the PR, polls GitHub Actions checks, and merges/releases according to the repository's `shipPolicy`.
+
+---
+
+## 7. Cutover from v2 to v3
+
+Once side-by-side validation on `agents.local.chriskingdon.com` passes:
+
+1. Add `https://agents.local.chriskingdon.com/auth/callback` and `https://agents.local.chriskingdon.com/` to the Authentik OIDC application.
+2. Disable v2's Ingress (or scale v2 down):
+   ```bash
+   helm -n agent-mesh upgrade agent-mesh deploy/helm/agent-mesh --reuse-values --set ingress.enabled=false
+   ```
+3. Flip v3's Ingress host with one flag:
+   ```bash
+   helm -n agent-mesh upgrade agent-mesh deploy/helm/agent-mesh \
+     --reuse-values \
+     --set ingress.host="agents.local.chriskingdon.com" \
+     --set ingress.tlsSecretName="agent-mesh-prod-tls"
+   ```
+4. Verify TLS certificate issuance (`kubectl -n agent-mesh get certificate`) and test login + live streaming + Web Push at `https://agents.local.chriskingdon.com`.
+5. Keep v2's database backup for a soak period, then uninstall the legacy `agent-mesh` release and Temporal when comfortable.

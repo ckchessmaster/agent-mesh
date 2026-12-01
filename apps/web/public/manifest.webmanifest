@@ -1,0 +1,26 @@
+{
+  "name": "AgentMesh v3",
+  "short_name": "AgentMesh",
+  "description": "Multi-harness AI coding workspace with smart model routing, live streaming, and autonomous shipping",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Routing & Quota Console",
+      "short_name": "Routing",
+      "url": "/?view=routing"
+    }
+  ]
+}

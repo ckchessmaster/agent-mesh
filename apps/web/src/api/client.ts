@@ -1,0 +1,504 @@
+import type { Attachment, RoutingTier, SessionMode, SessionPhase, ShipPolicy } from '@agentmesh/shared';
+import type {
+  AuthenticatedUser,
+  BatchDispatchInput,
+  BatchDispatchResponse,
+  CreateProviderInput,
+  CreateRepoInput,
+  CreateSessionInput,
+  DiffResultDto,
+  GitHubIssueDto,
+  HealthResponse,
+  ProviderAccountDto,
+  ProviderStatusResponse,
+  PublicAuthConfig,
+  RepoDto,
+  RoutingPolicyDto,
+  SendMessageResponse,
+  SessionArtifactDto,
+  SessionDetailResponse,
+  SessionDto,
+  ShipRunDto,
+  ShipStatusResponse,
+  StartShipInput,
+  UpdateProviderInput,
+  UpdateRoutingPolicyInput,
+  UsageRollupResult,
+  VapidKeyResponse,
+  WorkHoursOverride,
+} from './types';
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, message: string, code = 'api_error') {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export type TokenProvider = () => string | null;
+
+export class ApiClient {
+  private readonly baseUrl: string;
+  private getToken: TokenProvider;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: {
+    baseUrl?: string;
+    getToken?: TokenProvider;
+    fetchImpl?: typeof fetch;
+  } = {}) {
+    this.baseUrl = (options.baseUrl ?? '').replace(/\/+$/, '');
+    this.getToken = options.getToken ?? (() => null);
+    this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+  }
+
+  setTokenProvider(provider: TokenProvider): void {
+    this.getToken = provider;
+  }
+
+  getAuthToken(): string | null {
+    return this.getToken();
+  }
+
+  buildUrl(path: string): string {
+    const normalized = path.startsWith('/') ? path : `/${path}`;
+    return `${this.baseUrl}${normalized}`;
+  }
+
+  private async request<T>(
+    path: string,
+    init: RequestInit & { skipAuth?: boolean } = {},
+  ): Promise<T> {
+    const headers = new Headers(init.headers);
+    if (!init.skipAuth) {
+      const token = this.getToken();
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+    }
+    if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+
+    const response = await this.fetchImpl(this.buildUrl(path), {
+      ...init,
+      headers,
+    });
+
+    if (response.status === 204) {
+      return undefined as T;
+    }
+
+    const contentType = response.headers.get('content-type') ?? '';
+    const isJson = contentType.includes('application/json');
+
+    if (!response.ok) {
+      let message = `Request failed (${response.status})`;
+      let code = 'http_error';
+      if (isJson) {
+        try {
+          const errBody = (await response.json()) as { message?: string; error?: string };
+          if (errBody.message) message = errBody.message;
+          if (errBody.error) code = errBody.error;
+        } catch {
+          // keep fallback message
+        }
+      } else {
+        const text = await response.text().catch(() => '');
+        if (text) message = text.slice(0, 240);
+      }
+      throw new ApiError(response.status, message, code);
+    }
+
+    if (isJson) {
+      return (await response.json()) as T;
+    }
+    return (await response.text()) as T;
+  }
+
+  // ---- Health & Auth ----
+
+  getHealth(): Promise<HealthResponse> {
+    return this.request<HealthResponse>('/healthz', { skipAuth: true });
+  }
+
+  async getAuthConfig(): Promise<PublicAuthConfig> {
+    const raw = await this.request<PublicAuthConfig>('/api/auth/config', { skipAuth: true });
+    return {
+      ...raw,
+      oidcAuthority: raw.oidcAuthority ?? raw.issuer ?? null,
+      oidcClientId: raw.oidcClientId ?? raw.clientId ?? null,
+      staticApiKeyEnabled: raw.staticApiKeyEnabled ?? raw.staticKeyEnabled ?? false,
+    };
+  }
+
+  async getMe(): Promise<{ user: AuthenticatedUser | null }> {
+    return this.request<{ user: AuthenticatedUser | null }>('/api/auth/me');
+  }
+
+  // ---- Repos ----
+
+  async listRepos(): Promise<RepoDto[]> {
+    const res = await this.request<{ repos: RepoDto[] }>('/api/repos');
+    return res.repos;
+  }
+
+  async createRepo(input: CreateRepoInput): Promise<RepoDto> {
+    const res = await this.request<{ repo: RepoDto }>('/api/repos', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return res.repo;
+  }
+
+  async updateRepo(id: string, input: Partial<CreateRepoInput>): Promise<RepoDto> {
+    const res = await this.request<{ repo: RepoDto }>(`/api/repos/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    });
+    return res.repo;
+  }
+
+  deleteRepo(id: string): Promise<void> {
+    return this.request<void>(`/api/repos/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // ---- Providers ----
+
+  async listProviders(): Promise<ProviderAccountDto[]> {
+    const res = await this.request<{ providers: ProviderAccountDto[] }>('/api/providers');
+    return res.providers;
+  }
+
+  getProvidersStatus(options?: { refreshBalance?: boolean }): Promise<ProviderStatusResponse> {
+    const qs = options?.refreshBalance ? '?refreshBalance=true' : '';
+    return this.request<ProviderStatusResponse>(`/api/providers/status${qs}`);
+  }
+
+  async createProvider(input: CreateProviderInput): Promise<ProviderAccountDto> {
+    const res = await this.request<{ provider: ProviderAccountDto }>('/api/providers', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return res.provider;
+  }
+
+  async updateProvider(id: string, input: UpdateProviderInput): Promise<ProviderAccountDto> {
+    const res = await this.request<{ provider: ProviderAccountDto }>(
+      `/api/providers/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.provider;
+  }
+
+  deleteProvider(id: string): Promise<void> {
+    return this.request<void>(`/api/providers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async resetProviderHealth(id: string): Promise<ProviderAccountDto> {
+    const res = await this.request<{ provider: ProviderAccountDto }>(
+      `/api/providers/${encodeURIComponent(id)}/reset-health`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+    return res.provider;
+  }
+
+  // ---- Routing & Usage ----
+
+  async getRoutingPolicy(): Promise<RoutingPolicyDto> {
+    const res = await this.request<{ policy: RoutingPolicyDto }>('/api/routing/policy');
+    return res.policy;
+  }
+
+  async updateRoutingPolicy(input: UpdateRoutingPolicyInput): Promise<RoutingPolicyDto> {
+    const res = await this.request<{ policy: RoutingPolicyDto }>('/api/routing/policy', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+    return res.policy;
+  }
+
+  async setWorkHoursOverride(
+    override: WorkHoursOverride,
+  ): Promise<{ workHoursOverride: WorkHoursOverride; policy: RoutingPolicyDto }> {
+    return this.request<{ workHoursOverride: WorkHoursOverride; policy: RoutingPolicyDto }>(
+      '/api/routing/work-hours',
+      {
+        method: 'POST',
+        body: JSON.stringify({ override }),
+      },
+    );
+  }
+
+  async getRoutingUsage(days = 7): Promise<UsageRollupResult> {
+    const res = await this.request<{ usage: UsageRollupResult }>(
+      `/api/routing/usage?days=${encodeURIComponent(String(days))}`,
+    );
+    return res.usage;
+  }
+
+  // ---- Sessions ----
+
+  async listSessions(filter?: { repoId?: string }): Promise<SessionDto[]> {
+    const qs = filter?.repoId ? `?repoId=${encodeURIComponent(filter.repoId)}` : '';
+    const res = await this.request<{ sessions: SessionDto[] }>(`/api/sessions${qs}`);
+    return res.sessions;
+  }
+
+  async createSession(
+    input: CreateSessionInput,
+  ): Promise<{ session: SessionDto; initialDispatch?: SendMessageResponse }> {
+    return this.request<{ session: SessionDto; initialDispatch?: SendMessageResponse }>(
+      '/api/sessions',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  getSession(id: string): Promise<SessionDetailResponse> {
+    return this.request<SessionDetailResponse>(`/api/sessions/${encodeURIComponent(id)}`);
+  }
+
+  async updateSession(
+    id: string,
+    patch: {
+      title?: string;
+      mode?: SessionMode;
+      phase?: SessionPhase;
+      routingOverride?: string | null;
+      homelabContextEnabled?: boolean;
+      shipPolicy?: Partial<ShipPolicy> | null;
+    },
+  ): Promise<SessionDto> {
+    const res = await this.request<{ session: SessionDto }>(
+      `/api/sessions/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    );
+    return res.session;
+  }
+
+  deleteSession(id: string): Promise<void> {
+    return this.request<void>(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  sendMessage(
+    id: string,
+    input: {
+      content: string;
+      attachments?: Attachment[];
+      mode?: SessionMode;
+      routingOverride?: string | null;
+    },
+  ): Promise<SendMessageResponse> {
+    return this.request<SendMessageResponse>(
+      `/api/sessions/${encodeURIComponent(id)}/messages`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  executeAutopilot(
+    id: string,
+    input: {
+      tier?: RoutingTier;
+      routingOverride?: string | null;
+      shipPolicy?: Partial<ShipPolicy> | null;
+      prompt?: string;
+    } = {},
+  ): Promise<{ session: SessionDto; turnId: string | null }> {
+    return this.request<{ session: SessionDto; turnId: string | null }>(
+      `/api/sessions/${encodeURIComponent(id)}/autopilot`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  async switchModel(
+    id: string,
+    input: { routingOverride?: string | null; providerId?: string | null; tier?: RoutingTier | null },
+  ): Promise<SessionDto> {
+    const res = await this.request<{ session: SessionDto }>(
+      `/api/sessions/${encodeURIComponent(id)}/switch-model`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.session;
+  }
+
+  cancelSession(id: string, reason?: string): Promise<{ cancelled: boolean }> {
+    return this.request<{ cancelled: boolean }>(
+      `/api/sessions/${encodeURIComponent(id)}/cancel`,
+      {
+        method: 'POST',
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+    );
+  }
+
+  async listArtifacts(id: string): Promise<SessionArtifactDto[]> {
+    const res = await this.request<{ artifacts: SessionArtifactDto[] }>(
+      `/api/sessions/${encodeURIComponent(id)}/artifacts`,
+    );
+    return res.artifacts;
+  }
+
+  async putArtifact(
+    id: string,
+    name: string,
+    input: { kind?: SessionArtifactDto['kind']; content: string },
+  ): Promise<SessionArtifactDto> {
+    const res = await this.request<{ artifact: SessionArtifactDto }>(
+      `/api/sessions/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(name)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.artifact;
+  }
+
+  async getDiff(id: string): Promise<DiffResultDto> {
+    const res = await this.request<{ diff: DiffResultDto }>(
+      `/api/sessions/${encodeURIComponent(id)}/diff`,
+    );
+    return res.diff;
+  }
+
+  // ---- Attachments ----
+
+  async uploadAttachment(sessionId: string, file: File): Promise<Attachment> {
+    const form = new FormData();
+    form.append('sessionId', sessionId);
+    form.append('file', file, file.name || `screenshot-${Date.now()}.png`);
+    const res = await this.request<{ attachment: Attachment }>(
+      `/api/attachments?sessionId=${encodeURIComponent(sessionId)}`,
+      {
+        method: 'POST',
+        body: form,
+      },
+    );
+    return res.attachment;
+  }
+
+  getAttachmentUrl(storageKey: string): string {
+    const encodedPath = storageKey
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    return this.buildUrl(`/api/attachments/${encodedPath}`);
+  }
+
+  async fetchAttachmentBlob(storageKey: string): Promise<Blob> {
+    const headers = new Headers();
+    const token = this.getToken();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    const response = await this.fetchImpl(this.getAttachmentUrl(storageKey), { headers });
+    if (!response.ok) {
+      throw new ApiError(response.status, 'Failed to load attachment');
+    }
+    return response.blob();
+  }
+
+  // ---- Web Push ----
+
+  getVapidPublicKey(): Promise<VapidKeyResponse> {
+    return this.request<VapidKeyResponse>('/api/push/vapid-public-key');
+  }
+
+  subscribePush(subscription: {
+    endpoint: string;
+    keys: { p256dh: string; auth: string };
+  }): Promise<unknown> {
+    return this.request('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify(subscription),
+    });
+  }
+
+  unsubscribePush(endpoint: string): Promise<void> {
+    return this.request<void>('/api/push/subscribe', {
+      method: 'DELETE',
+      body: JSON.stringify({ endpoint }),
+    });
+  }
+
+  // ---- Ship Loop ----
+
+  async startShip(id: string, input: StartShipInput = {}): Promise<ShipRunDto> {
+    const res = await this.request<{ shipRun: ShipRunDto }>(
+      `/api/sessions/${encodeURIComponent(id)}/ship`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.shipRun;
+  }
+
+  getShipStatus(id: string): Promise<ShipStatusResponse> {
+    return this.request<ShipStatusResponse>(`/api/sessions/${encodeURIComponent(id)}/ship`);
+  }
+
+  cancelShip(id: string): Promise<{ shipRun?: ShipRunDto; cancelled?: boolean }> {
+    return this.request<{ shipRun?: ShipRunDto; cancelled?: boolean }>(
+      `/api/sessions/${encodeURIComponent(id)}/ship/cancel`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
+  }
+
+  // ---- Batch / Issues ----
+
+  async listRepoIssues(repoId: string): Promise<GitHubIssueDto[]> {
+    const res = await this.request<{ issues: GitHubIssueDto[] }>(
+      `/api/repos/${encodeURIComponent(repoId)}/issues`,
+    );
+    return res.issues;
+  }
+
+  createBatchSessions(
+    repoId: string,
+    input: BatchDispatchInput,
+  ): Promise<BatchDispatchResponse> {
+    return this.request<BatchDispatchResponse>(
+      `/api/repos/${encodeURIComponent(repoId)}/batch-sessions`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+}
+
+export const apiClient = new ApiClient({
+  baseUrl: import.meta.env.VITE_API_URL ?? '',
+});

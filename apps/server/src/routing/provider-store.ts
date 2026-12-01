@@ -1,0 +1,394 @@
+import { randomUUID } from 'node:crypto';
+import {
+  HarnessTypeSchema,
+  ProviderHealthStateSchema,
+  QuotaConfigSchema,
+  ScheduleWindowSchema,
+} from '@agentmesh/shared';
+import type {
+  HarnessType,
+  ProviderHealthState,
+  QuotaConfig,
+  ScheduleWindow,
+} from '@agentmesh/shared';
+import { asc, eq } from 'drizzle-orm';
+import { z } from 'zod';
+import type { Database } from '../db/index.js';
+import { providerAccounts } from '../db/schema.js';
+import type { ProviderAccountRow } from '../db/schema.js';
+import { decryptJson, encryptJson } from '../security/crypto.js';
+
+export interface ProviderCredentials {
+  apiKey?: string;
+  cliProfile?: string;
+  env?: Record<string, string>;
+  [key: string]: unknown;
+}
+
+export const ProviderCredentialsSchema = z
+  .object({
+    apiKey: z.string().min(1).optional(),
+    cliProfile: z.string().min(1).optional(),
+    env: z.record(z.string(), z.string()).optional(),
+  })
+  .passthrough();
+
+export const CreateProviderBodySchema = z.object({
+  id: z
+    .string()
+    .min(1)
+    .max(100)
+    .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/, 'Provider ID must be alphanumeric with ._-')
+    .optional(),
+  name: z.string().min(1).max(200),
+  harnessType: HarnessTypeSchema,
+  baseUrl: z.string().url().nullable().optional(),
+  modelId: z.string().min(1).max(200),
+  credentials: ProviderCredentialsSchema.nullable().optional(),
+  scheduleJson: z.array(ScheduleWindowSchema).default([]),
+  quotaConfigJson: QuotaConfigSchema.default({}),
+  enabled: z.boolean().default(true),
+});
+
+export type CreateProviderBody = z.infer<typeof CreateProviderBodySchema>;
+
+export const UpdateProviderBodySchema = z.object({
+  name: z.string().min(1).max(200).optional(),
+  harnessType: HarnessTypeSchema.optional(),
+  baseUrl: z.string().url().nullable().optional(),
+  modelId: z.string().min(1).max(200).optional(),
+  credentials: ProviderCredentialsSchema.nullable().optional(),
+  scheduleJson: z.array(ScheduleWindowSchema).optional(),
+  quotaConfigJson: QuotaConfigSchema.optional(),
+  healthState: ProviderHealthStateSchema.optional(),
+  cooldownUntil: z.string().datetime().nullable().optional(),
+  lastError: z.string().nullable().optional(),
+  enabled: z.boolean().optional(),
+});
+
+export type UpdateProviderBody = z.infer<typeof UpdateProviderBodySchema>;
+
+export interface ProviderHealthPatch {
+  healthState: ProviderHealthState;
+  cooldownUntil: Date | null;
+  lastError: string | null;
+}
+
+/**
+ * Public-safe provider DTO: never leaks raw credentials or encrypted blobs.
+ */
+export interface ProviderAccountDto {
+  id: string;
+  name: string;
+  harnessType: HarnessType;
+  baseUrl: string | null;
+  modelId: string;
+  hasCredentials: boolean;
+  scheduleJson: ScheduleWindow[];
+  quotaConfigJson: QuotaConfig;
+  healthState: ProviderHealthState;
+  cooldownUntil: string | null;
+  lastError: string | null;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export class ProviderConflictError extends Error {
+  readonly code = 'PROVIDER_ID_CONFLICT';
+  constructor(id: string) {
+    super(`Provider account with id "${id}" already exists`);
+    this.name = 'ProviderConflictError';
+  }
+}
+
+export interface ProviderAccountStore {
+  list(): Promise<ProviderAccountDto[]>;
+  getById(id: string): Promise<ProviderAccountDto | null>;
+  create(input: CreateProviderBody): Promise<ProviderAccountDto>;
+  update(id: string, input: UpdateProviderBody): Promise<ProviderAccountDto | null>;
+  updateHealth(id: string, patch: ProviderHealthPatch): Promise<ProviderAccountDto | null>;
+  resetHealth(id: string): Promise<ProviderAccountDto | null>;
+  delete(id: string): Promise<boolean>;
+  getDecryptedCredentials(id: string): Promise<ProviderCredentials | null>;
+}
+
+function rowToDto(row: ProviderAccountRow): ProviderAccountDto {
+  return {
+    id: row.id,
+    name: row.name,
+    harnessType: row.harnessType,
+    baseUrl: row.baseUrl ?? null,
+    modelId: row.modelId,
+    hasCredentials: Boolean(row.encryptedCreds),
+    scheduleJson: row.scheduleJson ?? [],
+    quotaConfigJson: row.quotaConfigJson ?? {},
+    healthState: row.healthState,
+    cooldownUntil: row.cooldownUntil ? row.cooldownUntil.toISOString() : null,
+    lastError: row.lastError ?? null,
+    enabled: row.enabled,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function isPgUniqueViolation(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { code?: string; cause?: { code?: string } };
+  return candidate.code === '23505' || candidate.cause?.code === '23505';
+}
+
+export class DrizzleProviderAccountStore implements ProviderAccountStore {
+  constructor(
+    private readonly db: Database,
+    private readonly encryptionKey: Buffer,
+  ) {}
+
+  async list(): Promise<ProviderAccountDto[]> {
+    const rows = await this.db
+      .select()
+      .from(providerAccounts)
+      .orderBy(asc(providerAccounts.name));
+    return rows.map(rowToDto);
+  }
+
+  async getById(id: string): Promise<ProviderAccountDto | null> {
+    const rows = await this.db
+      .select()
+      .from(providerAccounts)
+      .where(eq(providerAccounts.id, id))
+      .limit(1);
+    const row = rows[0];
+    return row ? rowToDto(row) : null;
+  }
+
+  async create(input: CreateProviderBody): Promise<ProviderAccountDto> {
+    const id = input.id ?? randomUUID();
+    const now = new Date();
+    const encryptedCreds = input.credentials
+      ? encryptJson(input.credentials, this.encryptionKey)
+      : null;
+
+    try {
+      const inserted = await this.db
+        .insert(providerAccounts)
+        .values({
+          id,
+          name: input.name,
+          harnessType: input.harnessType,
+          baseUrl: input.baseUrl ?? null,
+          modelId: input.modelId,
+          encryptedCreds,
+          scheduleJson: input.scheduleJson ?? [],
+          quotaConfigJson: input.quotaConfigJson ?? {},
+          healthState: 'healthy',
+          cooldownUntil: null,
+          lastError: null,
+          enabled: input.enabled ?? true,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+
+      const row = inserted[0];
+      if (!row) {
+        throw new Error('Failed to create provider account');
+      }
+      return rowToDto(row);
+    } catch (err) {
+      if (isPgUniqueViolation(err)) {
+        throw new ProviderConflictError(id);
+      }
+      throw err;
+    }
+  }
+
+  async update(id: string, input: UpdateProviderBody): Promise<ProviderAccountDto | null> {
+    const patch: Partial<typeof providerAccounts.$inferInsert> = {
+      updatedAt: new Date(),
+    };
+
+    if (input.name !== undefined) patch.name = input.name;
+    if (input.harnessType !== undefined) patch.harnessType = input.harnessType;
+    if (input.baseUrl !== undefined) patch.baseUrl = input.baseUrl;
+    if (input.modelId !== undefined) patch.modelId = input.modelId;
+    if (input.scheduleJson !== undefined) patch.scheduleJson = input.scheduleJson;
+    if (input.quotaConfigJson !== undefined) patch.quotaConfigJson = input.quotaConfigJson;
+    if (input.healthState !== undefined) patch.healthState = input.healthState;
+    if (input.cooldownUntil !== undefined) {
+      patch.cooldownUntil = input.cooldownUntil ? new Date(input.cooldownUntil) : null;
+    }
+    if (input.lastError !== undefined) patch.lastError = input.lastError;
+    if (input.enabled !== undefined) patch.enabled = input.enabled;
+    if (input.credentials !== undefined) {
+      patch.encryptedCreds = input.credentials
+        ? encryptJson(input.credentials, this.encryptionKey)
+        : null;
+    }
+
+    const updated = await this.db
+      .update(providerAccounts)
+      .set(patch)
+      .where(eq(providerAccounts.id, id))
+      .returning();
+
+    const row = updated[0];
+    return row ? rowToDto(row) : null;
+  }
+
+  async updateHealth(id: string, patch: ProviderHealthPatch): Promise<ProviderAccountDto | null> {
+    const updated = await this.db
+      .update(providerAccounts)
+      .set({
+        healthState: patch.healthState,
+        cooldownUntil: patch.cooldownUntil,
+        lastError: patch.lastError,
+        updatedAt: new Date(),
+      })
+      .where(eq(providerAccounts.id, id))
+      .returning();
+    const row = updated[0];
+    return row ? rowToDto(row) : null;
+  }
+
+  async resetHealth(id: string): Promise<ProviderAccountDto | null> {
+    return this.updateHealth(id, {
+      healthState: 'healthy',
+      cooldownUntil: null,
+      lastError: null,
+    });
+  }
+
+  async delete(id: string): Promise<boolean> {
+    const deleted = await this.db
+      .delete(providerAccounts)
+      .where(eq(providerAccounts.id, id))
+      .returning({ id: providerAccounts.id });
+    return deleted.length > 0;
+  }
+
+  async getDecryptedCredentials(id: string): Promise<ProviderCredentials | null> {
+    const rows = await this.db
+      .select({ encryptedCreds: providerAccounts.encryptedCreds })
+      .from(providerAccounts)
+      .where(eq(providerAccounts.id, id))
+      .limit(1);
+    const encrypted = rows[0]?.encryptedCreds;
+    if (!encrypted) return null;
+    return decryptJson<ProviderCredentials>(encrypted, this.encryptionKey);
+  }
+}
+
+export class InMemoryProviderAccountStore implements ProviderAccountStore {
+  private readonly rows = new Map<string, ProviderAccountRow>();
+
+  constructor(private readonly encryptionKey: Buffer) {}
+
+  async list(): Promise<ProviderAccountDto[]> {
+    return Array.from(this.rows.values())
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map(rowToDto);
+  }
+
+  async getById(id: string): Promise<ProviderAccountDto | null> {
+    const row = this.rows.get(id);
+    return row ? rowToDto(row) : null;
+  }
+
+  async create(input: CreateProviderBody): Promise<ProviderAccountDto> {
+    const id = input.id ?? randomUUID();
+    if (this.rows.has(id)) {
+      throw new ProviderConflictError(id);
+    }
+
+    const now = new Date();
+    const row: ProviderAccountRow = {
+      id,
+      name: input.name,
+      harnessType: input.harnessType,
+      baseUrl: input.baseUrl ?? null,
+      modelId: input.modelId,
+      encryptedCreds: input.credentials
+        ? encryptJson(input.credentials, this.encryptionKey)
+        : null,
+      scheduleJson: input.scheduleJson ?? [],
+      quotaConfigJson: input.quotaConfigJson ?? {},
+      healthState: 'healthy',
+      cooldownUntil: null,
+      lastError: null,
+      enabled: input.enabled ?? true,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.rows.set(id, row);
+    return rowToDto(row);
+  }
+
+  async update(id: string, input: UpdateProviderBody): Promise<ProviderAccountDto | null> {
+    const existing = this.rows.get(id);
+    if (!existing) return null;
+
+    const updated: ProviderAccountRow = {
+      ...existing,
+      name: input.name ?? existing.name,
+      harnessType: input.harnessType ?? existing.harnessType,
+      baseUrl: input.baseUrl !== undefined ? input.baseUrl : existing.baseUrl,
+      modelId: input.modelId ?? existing.modelId,
+      scheduleJson: input.scheduleJson ?? existing.scheduleJson,
+      quotaConfigJson: input.quotaConfigJson ?? existing.quotaConfigJson,
+      healthState: input.healthState ?? existing.healthState,
+      cooldownUntil:
+        input.cooldownUntil !== undefined
+          ? input.cooldownUntil
+            ? new Date(input.cooldownUntil)
+            : null
+          : existing.cooldownUntil,
+      lastError: input.lastError !== undefined ? input.lastError : existing.lastError,
+      enabled: input.enabled ?? existing.enabled,
+      encryptedCreds:
+        input.credentials !== undefined
+          ? input.credentials
+            ? encryptJson(input.credentials, this.encryptionKey)
+            : null
+          : existing.encryptedCreds,
+      updatedAt: new Date(),
+    };
+
+    this.rows.set(id, updated);
+    return rowToDto(updated);
+  }
+
+  async updateHealth(id: string, patch: ProviderHealthPatch): Promise<ProviderAccountDto | null> {
+    const existing = this.rows.get(id);
+    if (!existing) return null;
+
+    const updated: ProviderAccountRow = {
+      ...existing,
+      healthState: patch.healthState,
+      cooldownUntil: patch.cooldownUntil,
+      lastError: patch.lastError,
+      updatedAt: new Date(),
+    };
+    this.rows.set(id, updated);
+    return rowToDto(updated);
+  }
+
+  async resetHealth(id: string): Promise<ProviderAccountDto | null> {
+    return this.updateHealth(id, {
+      healthState: 'healthy',
+      cooldownUntil: null,
+      lastError: null,
+    });
+  }
+
+  async delete(id: string): Promise<boolean> {
+    return this.rows.delete(id);
+  }
+
+  async getDecryptedCredentials(id: string): Promise<ProviderCredentials | null> {
+    const row = this.rows.get(id);
+    if (!row?.encryptedCreds) return null;
+    return decryptJson<ProviderCredentials>(row.encryptedCreds, this.encryptionKey);
+  }
+}

@@ -1,0 +1,1089 @@
+import { randomUUID } from 'node:crypto';
+import { buildHandoffBriefMarkdown } from '@agentmesh/shared';
+import type {
+  Attachment,
+  HarnessType,
+  RoutingTier,
+  RunnerTurnEvent,
+  SessionMode,
+  SessionPhase,
+  ShipPolicy,
+  ToolEvent,
+} from '@agentmesh/shared';
+import type { WebPushService } from '../notifications/webpush.js';
+import type { RepoStore } from '../repos/repo-service.js';
+import { selectProvider } from '../routing/model-router.js';
+import type { RoutingPolicyStore } from '../routing/policy-store.js';
+import type {
+  ProviderAccountDto,
+  ProviderAccountStore,
+  ProviderCredentials,
+} from '../routing/provider-store.js';
+import { classifyProviderFailure } from '../routing/quota-health.js';
+import type { QuotaHealthTracker } from '../routing/quota-health.js';
+import type { UsageLedgerStore } from '../routing/usage-store.js';
+import {
+  RunnerRpcTimeoutError,
+  RunnerUnavailableError,
+} from '../runner/runner-hub.js';
+import type {
+  RunnerDiffResultMessage,
+  RunnerDispatcher,
+  RunnerTurnResultMessage,
+} from '../runner/runner-hub.js';
+import type { SessionEventBus } from './event-bus.js';
+import type { MessageDto, SessionArtifactDto, SessionDto, SessionStore } from './session-store.js';
+
+export interface CreateSessionInput {
+  repoId: string;
+  parentSessionId?: string | null;
+  title?: string;
+  mode?: SessionMode;
+  phase?: SessionPhase;
+  routingOverride?: string | null;
+  branchName?: string | null;
+  worktreePath?: string | null;
+  homelabContextEnabled?: boolean;
+  shipPolicy?: Partial<ShipPolicy> | null;
+  initialMessage?: string;
+  attachments?: Attachment[];
+}
+
+export interface SendMessageInput {
+  content: string;
+  attachments?: Attachment[];
+}
+
+export interface SendMessageResult {
+  message: MessageDto;
+  queued: boolean;
+  turnId: string | null;
+  session: SessionDto;
+  slashCommand?: 'grill_me' | 'ship';
+}
+
+export interface ExecuteAutopilotInput {
+  tier?: RoutingTier;
+  routingOverride?: string | null;
+  prompt?: string;
+}
+
+export interface SwitchModelInput {
+  routingOverride?: string | null;
+  providerId?: string | null;
+  tier?: RoutingTier | null;
+}
+
+export interface SessionOrchestratorOptions {
+  sessionStore: SessionStore;
+  repoStore: RepoStore;
+  providerStore: ProviderAccountStore;
+  policyStore: RoutingPolicyStore;
+  usageStore: UsageLedgerStore;
+  quotaHealth: QuotaHealthTracker;
+  runnerDispatcher: RunnerDispatcher;
+  eventBus: SessionEventBus;
+  webPushService?: WebPushService;
+  /** Optional hook for v3-ship-loop when `/ship` slash command is sent. */
+  onShipRequested?: (session: SessionDto, argsText: string) => Promise<boolean | void>;
+  now?: () => Date;
+}
+
+export class SessionNotFoundError extends Error {
+  readonly statusCode = 404;
+  constructor(sessionId: string) {
+    super(`Session "${sessionId}" not found`);
+    this.name = 'SessionNotFoundError';
+  }
+}
+
+export class RepoNotFoundError extends Error {
+  readonly statusCode = 404;
+  constructor(repoId: string) {
+    super(`Repository "${repoId}" not found`);
+    this.name = 'RepoNotFoundError';
+  }
+}
+
+interface TurnWorkItem {
+  turnId: string;
+  prompt: string;
+  attachments: Attachment[];
+}
+
+interface ParsedSlashCommand {
+  command?: 'grill_me' | 'ship';
+  strippedPrompt: string;
+}
+
+function parseSlashCommand(rawContent: string): ParsedSlashCommand {
+  const trimmed = rawContent.trim();
+  const grillMatch = /^\/grill-me(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (grillMatch) {
+    const rest = grillMatch[1]?.trim() ?? '';
+    return {
+      command: 'grill_me',
+      strippedPrompt:
+        rest ||
+        'Begin a /grill-me discovery session. Ask focused clarifying questions and capture requirements in spec.md.',
+    };
+  }
+
+  const shipMatch = /^\/ship(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (shipMatch) {
+    const rest = shipMatch[1]?.trim() ?? '';
+    return {
+      command: 'ship',
+      strippedPrompt: rest || 'Prepare and ship the current branch according to the repo ship policy.',
+    };
+  }
+
+  return { strippedPrompt: rawContent };
+}
+
+function buildProviderEnv(
+  provider: ProviderAccountDto,
+  creds: ProviderCredentials | null,
+): { env?: Record<string, string>; cliProfile?: string | null } {
+  const env: Record<string, string> = {};
+  if (creds?.env) {
+    for (const [k, v] of Object.entries(creds.env)) {
+      env[k] = v;
+    }
+  }
+  if (creds?.apiKey) {
+    if (
+      provider.baseUrl?.toLowerCase().includes('openrouter.ai') ||
+      provider.id.toLowerCase().includes('openrouter')
+    ) {
+      env['OPENROUTER_API_KEY'] ??= creds.apiKey;
+      env['OPENAI_API_KEY'] ??= creds.apiKey;
+    } else if (provider.harnessType === 'claude') {
+      env['ANTHROPIC_API_KEY'] ??= creds.apiKey;
+    } else if (provider.harnessType === 'codex') {
+      env['OPENAI_API_KEY'] ??= creds.apiKey;
+    } else if (provider.harnessType === 'copilot') {
+      env['GITHUB_TOKEN'] ??= creds.apiKey;
+    } else {
+      env['API_KEY'] ??= creds.apiKey;
+    }
+  }
+
+  const cliProfile = creds?.cliProfile ?? null;
+  return {
+    env: Object.keys(env).length > 0 ? env : undefined,
+    cliProfile,
+  };
+}
+
+export class SessionOrchestrator {
+  private readonly activeRuns = new Map<string, Promise<void>>();
+  private readonly activeTurnIds = new Map<string, string>();
+  private readonly cancelledSessions = new Set<string>();
+  private readonly getNow: () => Date;
+
+  constructor(private readonly deps: SessionOrchestratorOptions) {
+    this.getNow = deps.now ?? (() => new Date());
+  }
+
+  async createSession(input: CreateSessionInput): Promise<{
+    session: SessionDto;
+    initialDispatch?: SendMessageResult;
+  }> {
+    const repo = await this.deps.repoStore.getById(input.repoId);
+    if (!repo) {
+      throw new RepoNotFoundError(input.repoId);
+    }
+
+    const sessionId = randomUUID();
+    const shortId = sessionId.slice(0, 8);
+    const mode: SessionMode = input.mode ?? 'interactive';
+    const phase: SessionPhase = input.phase ?? (mode === 'grill_me' ? 'grill_me' : 'chat');
+    const title =
+      input.title?.trim() ||
+      (input.initialMessage ? input.initialMessage.trim().slice(0, 80) : `Session ${shortId}`);
+    const branchName = input.branchName ?? `agentmesh/${shortId}`;
+    const worktreePath = input.worktreePath ?? `/worktrees/${repo.slug}/${sessionId}`;
+
+    const session = await this.deps.sessionStore.create({
+      id: sessionId,
+      repoId: repo.id,
+      parentSessionId: input.parentSessionId ?? null,
+      title,
+      mode,
+      phase,
+      status: 'idle',
+      routingOverride: input.routingOverride ?? repo.defaultRoutingPreset ?? null,
+      branchName,
+      worktreePath,
+      homelabContextEnabled: input.homelabContextEnabled ?? false,
+      shipPolicy: input.shipPolicy ?? null,
+    });
+
+    if (input.initialMessage && input.initialMessage.trim().length > 0) {
+      const initialDispatch = await this.sendMessage(session.id, {
+        content: input.initialMessage,
+        attachments: input.attachments,
+      });
+      return { session: initialDispatch.session, initialDispatch };
+    }
+
+    return { session };
+  }
+
+  async getSessionDetail(sessionId: string): Promise<{
+    session: SessionDto;
+    messages: MessageDto[];
+    artifacts: SessionArtifactDto[];
+  }> {
+    const session = await this.deps.sessionStore.getById(sessionId);
+    if (!session) {
+      throw new SessionNotFoundError(sessionId);
+    }
+    const [messages, artifacts] = await Promise.all([
+      this.deps.sessionStore.listMessages(sessionId),
+      this.deps.sessionStore.listArtifacts(sessionId),
+    ]);
+    return { session, messages, artifacts };
+  }
+
+  async sendMessage(sessionId: string, input: SendMessageInput): Promise<SendMessageResult> {
+    let session = await this.deps.sessionStore.getById(sessionId);
+    if (!session) {
+      throw new SessionNotFoundError(sessionId);
+    }
+
+    const attachments = input.attachments ?? [];
+    const parsedSlash = parseSlashCommand(input.content);
+
+    // Persist user message immediately
+    const message = await this.deps.sessionStore.appendMessage({
+      sessionId,
+      role: 'user',
+      content: input.content,
+      attachments,
+    });
+
+    // Apply slash-command transitions
+    if (parsedSlash.command === 'grill_me') {
+      session =
+        (await this.deps.sessionStore.update(sessionId, {
+          mode: 'grill_me',
+          phase: 'grill_me',
+        })) ?? session;
+    } else if (parsedSlash.command === 'ship') {
+      session =
+        (await this.deps.sessionStore.update(sessionId, {
+          phase: 'ship',
+        })) ?? session;
+
+      if (this.deps.onShipRequested) {
+        const handled = await this.deps.onShipRequested(session, parsedSlash.strippedPrompt);
+        if (handled !== false) {
+          return {
+            message,
+            queued: false,
+            turnId: null,
+            session,
+            slashCommand: 'ship',
+          };
+        }
+      }
+    }
+
+    // Mid-flight steering: queue prompt instead of rejecting when session is running
+    if (this.activeRuns.has(sessionId) || session.status === 'running') {
+      const updated =
+        (await this.deps.sessionStore.enqueuePrompt(sessionId, {
+          id: randomUUID(),
+          content: parsedSlash.strippedPrompt,
+          attachments,
+          createdAt: this.getNow().toISOString(),
+        })) ?? session;
+
+      return {
+        message,
+        queued: true,
+        turnId: null,
+        session: updated,
+        slashCommand: parsedSlash.command,
+      };
+    }
+
+    const turnId = randomUUID();
+    const runningSession =
+      (await this.deps.sessionStore.update(sessionId, {
+        status: 'running',
+      })) ?? session;
+
+    this.startBackgroundLoop(sessionId, {
+      turnId,
+      prompt: parsedSlash.strippedPrompt,
+      attachments,
+    });
+
+    return {
+      message,
+      queued: false,
+      turnId,
+      session: runningSession,
+      slashCommand: parsedSlash.command,
+    };
+  }
+
+  /**
+   * Transitions a `/grill-me` or `interactive` session to `autopilot` + `implement`
+   * phase, embedding references to living `spec.md` / `plan.md` artifacts.
+   */
+  async executeInAutopilot(
+    sessionId: string,
+    input: ExecuteAutopilotInput = {},
+  ): Promise<SendMessageResult> {
+    const existing = await this.deps.sessionStore.getById(sessionId);
+    if (!existing) {
+      throw new SessionNotFoundError(sessionId);
+    }
+
+    const nextOverride =
+      input.tier !== undefined
+        ? input.tier
+        : input.routingOverride !== undefined
+          ? input.routingOverride
+          : existing.routingOverride;
+
+    const updated =
+      (await this.deps.sessionStore.update(sessionId, {
+        mode: 'autopilot',
+        phase: 'implement',
+        routingOverride: nextOverride,
+      })) ?? existing;
+
+    const [specArtifact, planArtifact] = await Promise.all([
+      this.deps.sessionStore.getArtifact(sessionId, 'spec.md'),
+      this.deps.sessionStore.getArtifact(sessionId, 'plan.md'),
+    ]);
+
+    const promptParts: string[] = [
+      'Execute the agreed specification in Autopilot mode. Implement cleanly in the current worktree, run tests, and report results.',
+    ];
+    if (specArtifact) {
+      promptParts.push(
+        `\n## Living Artifact: spec.md (v${specArtifact.version})\n${specArtifact.content}`,
+      );
+    }
+    if (planArtifact) {
+      promptParts.push(
+        `\n## Living Artifact: plan.md (v${planArtifact.version})\n${planArtifact.content}`,
+      );
+    }
+    if (input.prompt?.trim()) {
+      promptParts.push(`\n## Additional Instructions\n${input.prompt.trim()}`);
+    }
+
+    const fullPrompt = promptParts.join('\n');
+    const message = await this.deps.sessionStore.appendMessage({
+      sessionId,
+      role: 'user',
+      content: input.prompt?.trim()
+        ? `[Execute in Autopilot] ${input.prompt.trim()}`
+        : '[Execute in Autopilot]',
+    });
+
+    if (this.activeRuns.has(sessionId) || updated.status === 'running') {
+      const queuedSession =
+        (await this.deps.sessionStore.enqueuePrompt(sessionId, {
+          id: randomUUID(),
+          content: fullPrompt,
+          attachments: [],
+          createdAt: this.getNow().toISOString(),
+        })) ?? updated;
+
+      return {
+        message,
+        queued: true,
+        turnId: null,
+        session: queuedSession,
+      };
+    }
+
+    const turnId = randomUUID();
+    const runningSession =
+      (await this.deps.sessionStore.update(sessionId, {
+        status: 'running',
+      })) ?? updated;
+
+    this.startBackgroundLoop(sessionId, {
+      turnId,
+      prompt: fullPrompt,
+      attachments: [],
+    });
+
+    return {
+      message,
+      queued: false,
+      turnId,
+      session: runningSession,
+    };
+  }
+
+  /**
+   * Mid-session tier or specific provider switch. Next turn will automatically
+   * generate a compact cross-harness handoff brief when switching harnesses.
+   */
+  async switchModel(sessionId: string, input: SwitchModelInput): Promise<SessionDto> {
+    const existing = await this.deps.sessionStore.getById(sessionId);
+    if (!existing) {
+      throw new SessionNotFoundError(sessionId);
+    }
+
+    const nextOverride =
+      input.providerId !== undefined
+        ? input.providerId
+        : input.tier !== undefined
+          ? input.tier
+          : input.routingOverride !== undefined
+            ? input.routingOverride
+            : null;
+
+    const updated =
+      (await this.deps.sessionStore.update(sessionId, {
+        routingOverride: nextOverride,
+      })) ?? existing;
+
+    // Emit live model_switched notification if targeting a concrete provider
+    if (nextOverride) {
+      const targetProvider = await this.deps.providerStore.getById(nextOverride);
+      if (targetProvider && targetProvider.id !== existing.activeProviderId) {
+        const prevProvider = existing.activeProviderId
+          ? await this.deps.providerStore.getById(existing.activeProviderId)
+          : null;
+        this.deps.eventBus.publish(sessionId, {
+          type: 'model_switched',
+          sessionId,
+          turnId: this.activeTurnIds.get(sessionId) ?? `switch-${randomUUID().slice(0, 8)}`,
+          timestamp: this.getNow().toISOString(),
+          fromAccountId: prevProvider?.id ?? null,
+          toAccountId: targetProvider.id,
+          fromHarness: prevProvider?.harnessType ?? null,
+          toHarness: targetProvider.harnessType,
+          fromModel: prevProvider?.modelId ?? null,
+          toModel: targetProvider.modelId,
+          reason: 'user_requested_model_switch',
+        });
+      }
+    }
+
+    return updated;
+  }
+
+  async cancelActiveTurn(sessionId: string, reason = 'Cancelled by user'): Promise<{
+    cancelled: boolean;
+    session: SessionDto;
+  }> {
+    const existing = await this.deps.sessionStore.getById(sessionId);
+    if (!existing) {
+      throw new SessionNotFoundError(sessionId);
+    }
+
+    this.cancelledSessions.add(sessionId);
+    const activeTurnId = this.activeTurnIds.get(sessionId);
+    let cancelled = false;
+
+    if (activeTurnId) {
+      cancelled = await this.deps.runnerDispatcher.cancelTurn({
+        sessionId,
+        turnId: activeTurnId,
+        reason,
+      });
+    }
+
+    const updated =
+      (await this.deps.sessionStore.update(sessionId, {
+        status: 'idle',
+      })) ?? existing;
+
+    this.deps.eventBus.publish(sessionId, {
+      type: 'turn_cancelled',
+      sessionId,
+      turnId: activeTurnId ?? `cancel-${randomUUID().slice(0, 8)}`,
+      timestamp: this.getNow().toISOString(),
+      reason,
+    });
+
+    return { cancelled: cancelled || Boolean(activeTurnId), session: updated };
+  }
+
+  async getDiff(
+    sessionId: string,
+    options: { includeUntracked?: boolean; maxBytes?: number } = {},
+  ): Promise<RunnerDiffResultMessage> {
+    const session = await this.deps.sessionStore.getById(sessionId);
+    if (!session) {
+      throw new SessionNotFoundError(sessionId);
+    }
+    const repo = await this.deps.repoStore.getById(session.repoId);
+    if (!repo) {
+      throw new RepoNotFoundError(session.repoId);
+    }
+
+    return this.deps.runnerDispatcher.requestDiff({
+      sessionId: session.id,
+      worktreePath: session.worktreePath ?? `/worktrees/${repo.slug}/${session.id}`,
+      baseBranch: repo.defaultBranch,
+      includeUntracked: options.includeUntracked ?? true,
+      maxBytes: options.maxBytes,
+    });
+  }
+
+  /**
+   * Awaits completion of any in-flight turn loop (and queued steering prompts) for a session.
+   */
+  async waitForSessionIdle(sessionId: string): Promise<void> {
+    const pending = this.activeRuns.get(sessionId);
+    if (pending) {
+      await pending;
+    }
+  }
+
+  private startBackgroundLoop(sessionId: string, initialWork: TurnWorkItem): void {
+    this.cancelledSessions.delete(sessionId);
+    const runPromise = this.runSessionLoop(sessionId, initialWork).finally(() => {
+      if (this.activeRuns.get(sessionId) === runPromise) {
+        this.activeRuns.delete(sessionId);
+      }
+      this.activeTurnIds.delete(sessionId);
+    });
+    this.activeRuns.set(sessionId, runPromise);
+  }
+
+  private async runSessionLoop(sessionId: string, firstWork: TurnWorkItem): Promise<void> {
+    let currentWork: TurnWorkItem | null = firstWork;
+
+    while (currentWork) {
+      if (this.cancelledSessions.has(sessionId)) {
+        break;
+      }
+
+      const outcome = await this.executeSingleTurnWithFailover(sessionId, currentWork);
+      if (outcome !== 'completed' || this.cancelledSessions.has(sessionId)) {
+        return;
+      }
+
+      // Drain queued mid-flight steering prompts automatically
+      const dequeued = await this.deps.sessionStore.dequeuePrompt(sessionId);
+      if (dequeued.item) {
+        currentWork = {
+          turnId: randomUUID(),
+          prompt: dequeued.item.content,
+          attachments: dequeued.item.attachments ?? [],
+        };
+      } else {
+        currentWork = null;
+      }
+    }
+
+    const latest = await this.deps.sessionStore.getById(sessionId);
+    if (!latest || this.cancelledSessions.has(sessionId)) return;
+
+    const finalStatus = latest.mode === 'grill_me' ? 'waiting_user' : 'idle';
+    await this.deps.sessionStore.update(sessionId, { status: finalStatus });
+
+    // Send Web Push ONLY on meaningful events (autopilot finished, waiting for user input)
+    if (this.deps.webPushService) {
+      if (latest.mode === 'autopilot') {
+        await this.deps.webPushService.sendNotification({
+          title: `Autopilot finished: ${latest.title}`,
+          body: 'Implementation turn completed and is ready for review.',
+          sessionId: latest.id,
+          url: `/sessions/${latest.id}`,
+          tag: `session-${latest.id}`,
+        });
+      } else if (finalStatus === 'waiting_user') {
+        await this.deps.webPushService.sendNotification({
+          title: `Waiting for input: ${latest.title}`,
+          body: 'Agent has follow-up questions in /grill-me mode.',
+          sessionId: latest.id,
+          url: `/sessions/${latest.id}`,
+          tag: `session-${latest.id}`,
+        });
+      }
+    }
+  }
+
+  private async executeSingleTurnWithFailover(
+    sessionId: string,
+    work: TurnWorkItem,
+  ): Promise<'completed' | 'failed' | 'cancelled'> {
+    this.activeTurnIds.set(sessionId, work.turnId);
+
+    const excludeProviderIds: string[] = [];
+    let failoverAttempt = 0;
+    let lastAttemptProvider: ProviderAccountDto | null = null;
+    let lastFailoverReason: string | null = null;
+
+    const policy = await this.deps.policyStore.getDefault();
+    const maxFailoverHops = policy.escalationConfig.maxFailoverHops ?? 3;
+
+    while (true) {
+      if (this.cancelledSessions.has(sessionId)) {
+        return 'cancelled';
+      }
+
+      const now = this.getNow();
+      const [session, providers, currentPolicy, dailyUsageMap] = await Promise.all([
+        this.deps.sessionStore.getById(sessionId),
+        this.deps.providerStore.list(),
+        this.deps.policyStore.getDefault(),
+        this.deps.usageStore.getProviderRollingUsage(now),
+      ]);
+
+      if (!session) return 'failed';
+
+      const repo = await this.deps.repoStore.getById(session.repoId);
+      if (!repo) return 'failed';
+
+      const selection = selectProvider({
+        policy: currentPolicy,
+        providers,
+        phase: session.phase,
+        routingOverride: session.routingOverride,
+        excludeProviderIds,
+        consecutiveFailures: session.consecutiveFailures,
+        dailyUsageMap,
+        now,
+      });
+
+      if (!selection.selected) {
+        const skippedSummary = selection.skipped
+          .map((s) => `${s.providerId} (${s.reason})`)
+          .join(', ');
+        const errMsg = skippedSummary
+          ? `No eligible provider available for phase "${session.phase}" (tier ${selection.tier}). Skipped: ${skippedSummary}`
+          : `No eligible provider available for phase "${session.phase}" (tier ${selection.tier})`;
+
+        await this.handleUnrecoverableFailure(session, work.turnId, errMsg, 'no_eligible_provider');
+        return 'failed';
+      }
+
+      const provider = selection.selected;
+
+      // Determine native resume vs cross-harness handoff brief
+      const previousProviderId = lastAttemptProvider?.id ?? session.activeProviderId;
+      const previousProvider = lastAttemptProvider
+        ? lastAttemptProvider
+        : previousProviderId
+          ? providers.find((p) => p.id === previousProviderId) ?? null
+          : null;
+
+      const stayingOnSameProvider =
+        !lastAttemptProvider && session.activeProviderId === provider.id;
+      const existingNativeId = session.nativeSessionMap[provider.id] ?? null;
+
+      let externalSessionId: string | null = null;
+      let handoffBrief: string | null = null;
+
+      if (stayingOnSameProvider && existingNativeId) {
+        // Zero-overhead native resume on the same provider/harness
+        externalSessionId = existingNativeId;
+      } else if (previousProvider && previousProvider.id !== provider.id) {
+        // Cross-harness or cross-provider switch (mid-session switch OR auto-failover!)
+        const reason = lastFailoverReason
+          ? `failover: ${lastFailoverReason}`
+          : selection.escalated
+            ? `auto_escalated_to_${selection.tier}`
+            : 'model_switched';
+
+        handoffBrief = await this.buildSessionHandoffBrief(
+          session,
+          repo.defaultBranch,
+          previousProvider.harnessType,
+          provider.harnessType,
+          reason,
+        );
+
+        this.deps.eventBus.publish(sessionId, {
+          type: 'model_switched',
+          sessionId,
+          turnId: work.turnId,
+          timestamp: now.toISOString(),
+          fromAccountId: previousProvider.id,
+          toAccountId: provider.id,
+          fromHarness: previousProvider.harnessType,
+          toHarness: provider.harnessType,
+          fromModel: previousProvider.modelId,
+          toModel: provider.modelId,
+          reason,
+        });
+      }
+
+      const creds = await this.deps.providerStore.getDecryptedCredentials(provider.id);
+      const { env, cliProfile } = buildProviderEnv(provider, creds);
+
+      // Emit turn_started
+      this.deps.eventBus.publish(sessionId, {
+        type: 'turn_started',
+        sessionId,
+        turnId: work.turnId,
+        timestamp: now.toISOString(),
+        harness: provider.harnessType,
+        accountId: provider.id,
+        model: provider.modelId,
+        tier: selection.tier,
+        phase: session.phase,
+        resumedExternalSessionId: externalSessionId,
+        usedHandoffBrief: Boolean(handoffBrief),
+      });
+
+      const collectedToolEvents: ToolEvent[] = [];
+      let streamedText = '';
+
+      const onRunnerEvent = async (event: RunnerTurnEvent) => {
+        this.deps.eventBus.publish(sessionId, event);
+
+        if (event.type === 'assistant_delta') {
+          streamedText += event.delta;
+        } else if (event.type === 'tool_call') {
+          collectedToolEvents.push({
+            id: randomUUID(),
+            sessionId,
+            turnId: work.turnId,
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            status: 'started',
+            input: event.input,
+            createdAt: event.timestamp,
+          });
+        } else if (event.type === 'tool_result') {
+          collectedToolEvents.push({
+            id: randomUUID(),
+            sessionId,
+            turnId: work.turnId,
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            status: event.status,
+            output: event.output,
+            error: event.error ?? null,
+            durationMs: event.durationMs ?? null,
+            createdAt: event.timestamp,
+          });
+        } else if (event.type === 'artifact_updated') {
+          await this.deps.sessionStore.upsertArtifact(sessionId, event.title, {
+            kind: event.kind,
+            content: event.content,
+          });
+        }
+      };
+
+      let result: RunnerTurnResultMessage;
+      const attemptStartMs = this.getNow().getTime();
+
+      try {
+        result = await this.deps.runnerDispatcher.dispatchTurn(
+          {
+            sessionId: session.id,
+            turnId: work.turnId,
+            repoLocalPath: `/repos/${repo.slug}`,
+            repoRemoteUrl: repo.cloneUrl,
+            worktreePath: session.worktreePath ?? `/worktrees/${repo.slug}/${session.id}`,
+            branchName: session.branchName ?? `agentmesh/${session.id.slice(0, 8)}`,
+            baseBranch: repo.defaultBranch,
+            harness: provider.harnessType,
+            accountId: provider.id,
+            model: provider.modelId,
+            tier: selection.tier,
+            phase: session.phase,
+            mode: session.mode,
+            prompt: work.prompt,
+            handoffBrief,
+            externalSessionId,
+            cliProfile,
+            baseUrl: provider.baseUrl,
+            env,
+            attachmentPaths: work.attachments.map((a) => a.storageKey),
+            homelabContextEnabled: session.homelabContextEnabled,
+            homelabNamespaces: repo.homelabNamespaces,
+          },
+          { onEvent: onRunnerEvent },
+        );
+      } catch (err) {
+        const durationMs = Math.max(0, this.getNow().getTime() - attemptStartMs);
+        const httpStatus =
+          err instanceof RunnerUnavailableError || err instanceof RunnerRpcTimeoutError
+            ? err.httpStatus
+            : 503;
+        const errorCode =
+          err instanceof RunnerUnavailableError || err instanceof RunnerRpcTimeoutError
+            ? err.code
+            : 'service_unavailable';
+        result = {
+          type: 'turn_result',
+          requestId: 'dispatch-error',
+          sessionId: session.id,
+          turnId: work.turnId,
+          status: 'failed',
+          error: err instanceof Error ? err.message : String(err),
+          errorCode,
+          httpStatus,
+          durationMs,
+        };
+      }
+
+      if (result.status === 'cancelled' || this.cancelledSessions.has(sessionId)) {
+        await this.deps.usageStore.record({
+          sessionId: session.id,
+          providerId: provider.id,
+          modelId: provider.modelId,
+          phase: session.phase,
+          inputTokens: result.usage?.inputTokens ?? 0,
+          outputTokens: result.usage?.outputTokens ?? 0,
+          costUsd: result.usage?.estimatedCostUsd ?? 0,
+          durationMs: result.durationMs,
+          outcome: 'cancelled',
+          createdAt: this.getNow(),
+        });
+        await this.deps.sessionStore.update(sessionId, { status: 'idle' });
+        return 'cancelled';
+      }
+
+      if (result.status === 'completed') {
+        const completedAt = this.getNow();
+        await this.deps.quotaHealth.recordSuccess(provider.id);
+
+        const finalText = result.finalText ?? streamedText;
+        const assistantMessage = await this.deps.sessionStore.appendMessage({
+          sessionId: session.id,
+          role: 'assistant',
+          content: finalText,
+          providerId: provider.id,
+          modelId: provider.modelId,
+          toolEvents: collectedToolEvents,
+        });
+
+        const nextNativeMap = { ...session.nativeSessionMap };
+        if (result.externalSessionId) {
+          nextNativeMap[provider.id] = result.externalSessionId;
+        }
+
+        await this.deps.sessionStore.update(session.id, {
+          activeProviderId: provider.id,
+          nativeSessionMap: nextNativeMap,
+          consecutiveFailures: 0,
+        });
+
+        const inputTokens = result.usage?.inputTokens ?? 0;
+        const outputTokens = result.usage?.outputTokens ?? 0;
+        const costUsd = result.usage?.estimatedCostUsd ?? 0;
+
+        await this.deps.usageStore.record({
+          sessionId: session.id,
+          providerId: provider.id,
+          modelId: provider.modelId,
+          phase: session.phase,
+          inputTokens,
+          outputTokens,
+          costUsd,
+          durationMs: result.durationMs,
+          outcome: 'success',
+          createdAt: completedAt,
+        });
+
+        this.deps.eventBus.publish(sessionId, {
+          type: 'usage_recorded',
+          sessionId: session.id,
+          turnId: work.turnId,
+          timestamp: completedAt.toISOString(),
+          accountId: provider.id,
+          harness: provider.harnessType,
+          tier: selection.tier,
+          model: provider.modelId,
+          inputTokens,
+          outputTokens,
+          cacheReadTokens: result.usage?.cacheReadTokens,
+          cacheWriteTokens: result.usage?.cacheWriteTokens,
+          estimatedCostUsd: costUsd,
+          durationMs: result.durationMs,
+        });
+
+        this.deps.eventBus.publish(sessionId, {
+          type: 'assistant_message',
+          sessionId: session.id,
+          turnId: work.turnId,
+          timestamp: completedAt.toISOString(),
+          messageId: assistantMessage.id,
+          content: finalText,
+          harness: provider.harnessType,
+          accountId: provider.id,
+          model: provider.modelId,
+        });
+
+        this.deps.eventBus.publish(sessionId, {
+          type: 'turn_completed',
+          sessionId: session.id,
+          turnId: work.turnId,
+          timestamp: completedAt.toISOString(),
+          messageId: assistantMessage.id,
+          externalSessionId: result.externalSessionId ?? null,
+          durationMs: result.durationMs,
+        });
+
+        return 'completed';
+      }
+
+      // Failed turn -> classify for automatic 503/429 failover
+      const failureTime = this.getNow();
+      const failureInput = {
+        httpStatus: result.httpStatus,
+        errorCode: result.errorCode,
+        errorMessage: result.error,
+      };
+      const failureKind = classifyProviderFailure(failureInput);
+      const recorded = await this.deps.quotaHealth.recordFailure(
+        provider,
+        failureInput,
+        failureTime,
+      );
+
+      await this.deps.usageStore.record({
+        sessionId: session.id,
+        providerId: provider.id,
+        modelId: provider.modelId,
+        phase: session.phase,
+        inputTokens: result.usage?.inputTokens ?? 0,
+        outputTokens: result.usage?.outputTokens ?? 0,
+        costUsd: result.usage?.estimatedCostUsd ?? 0,
+        durationMs: result.durationMs,
+        outcome: recorded.outcome,
+        createdAt: failureTime,
+      });
+
+      if (recorded.failoverEligible && failoverAttempt < maxFailoverHops) {
+        failoverAttempt += 1;
+        excludeProviderIds.push(provider.id);
+        lastAttemptProvider = provider;
+        lastFailoverReason =
+          result.error ||
+          result.errorCode ||
+          (failureKind === 'rate_limit' ? '429 rate limited' : '503 service unavailable');
+
+        // Peek next candidate so failover_notice can include target details
+        const refreshedProviders = await this.deps.providerStore.list();
+        const peekNext = selectProvider({
+          policy: currentPolicy,
+          providers: refreshedProviders,
+          phase: session.phase,
+          routingOverride: session.routingOverride,
+          excludeProviderIds,
+          consecutiveFailures: session.consecutiveFailures,
+          dailyUsageMap,
+          now: failureTime,
+        });
+
+        this.deps.eventBus.publish(sessionId, {
+          type: 'failover_notice',
+          sessionId: session.id,
+          turnId: work.turnId,
+          timestamp: failureTime.toISOString(),
+          fromAccountId: provider.id,
+          toAccountId: peekNext.selected?.id ?? null,
+          fromHarness: provider.harnessType,
+          toHarness: peekNext.selected?.harnessType ?? null,
+          reason: lastFailoverReason,
+          httpStatus: result.httpStatus ?? (failureKind === 'rate_limit' ? 429 : 503),
+          cooldownSeconds: recorded.cooldownSeconds,
+          attempt: failoverAttempt,
+        });
+
+        // Immediately retry on next eligible provider WITHOUT pausing for the user
+        continue;
+      }
+
+      // Unrecoverable error or failover hops exhausted
+      await this.handleUnrecoverableFailure(
+        session,
+        work.turnId,
+        result.error || result.errorCode || 'Turn failed',
+        result.errorCode ?? null,
+        result.httpStatus ?? null,
+        provider.id,
+        provider.harnessType,
+      );
+      return 'failed';
+    }
+  }
+
+  private async buildSessionHandoffBrief(
+    session: SessionDto,
+    baseBranch: string,
+    fromHarness: HarnessType,
+    toHarness: HarnessType,
+    reason: string,
+  ): Promise<string> {
+    const [messages, specArtifact, planArtifact] = await Promise.all([
+      this.deps.sessionStore.listMessages(session.id),
+      this.deps.sessionStore.getArtifact(session.id, 'spec.md'),
+      this.deps.sessionStore.getArtifact(session.id, 'plan.md'),
+    ]);
+
+    const specExcerpt = [specArtifact?.content, planArtifact?.content]
+      .filter((s): s is string => Boolean(s && s.trim().length > 0))
+      .join('\n\n');
+
+    return buildHandoffBriefMarkdown({
+      sessionId: session.id,
+      sessionTitle: session.title,
+      goal: session.title,
+      phase: session.phase,
+      mode: session.mode,
+      fromHarness,
+      toHarness,
+      reason,
+      specExcerpt: specExcerpt || undefined,
+      gitBranch: session.branchName ?? undefined,
+      gitBaseBranch: baseBranch,
+      recentTurns: messages.slice(-6).map((m) => ({
+        role: m.role,
+        content: m.content,
+        timestamp: m.createdAt,
+      })),
+    });
+  }
+
+  private async handleUnrecoverableFailure(
+    session: SessionDto,
+    turnId: string,
+    error: string,
+    errorCode: string | null = null,
+    httpStatus: number | null = null,
+    accountId: string | null = null,
+    harness: HarnessType | null = null,
+  ): Promise<void> {
+    const now = this.getNow();
+    await this.deps.sessionStore.update(session.id, {
+      status: 'error',
+      consecutiveFailures: session.consecutiveFailures + 1,
+    });
+
+    this.deps.eventBus.publish(session.id, {
+      type: 'turn_failed',
+      sessionId: session.id,
+      turnId,
+      timestamp: now.toISOString(),
+      error,
+      errorCode,
+      httpStatus,
+      retryable: false,
+      accountId,
+      harness,
+    });
+
+    if (this.deps.webPushService) {
+      await this.deps.webPushService.sendNotification({
+        title: `Session error: ${session.title}`,
+        body: error.slice(0, 180),
+        sessionId: session.id,
+        url: `/sessions/${session.id}`,
+        tag: `session-error-${session.id}`,
+      });
+    }
+  }
+}

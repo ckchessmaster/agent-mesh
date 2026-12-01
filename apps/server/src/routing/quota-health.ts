@@ -1,0 +1,498 @@
+import type { ProviderHealthReportItem, ProviderHealthState } from '@agentmesh/shared';
+import type { ProviderAccountDto, ProviderAccountStore } from './provider-store.js';
+import type { ProviderUsageStats, UsageOutcome } from './usage-store.js';
+
+export const BACKOFF_503_SECONDS = [30, 120, 300] as const;
+export const DEFAULT_COOLDOWN_429_SECONDS = 900; // 15 minutes
+export const DEFAULT_OPENROUTER_AUTH_KEY_URL = 'https://openrouter.ai/api/v1/auth/key';
+
+export type ProviderFailureKind = 'rate_limit' | 'service_unavailable' | 'other';
+
+export interface ProviderFailureInput {
+  httpStatus?: number | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}
+
+export interface RecordedFailureResult {
+  kind: ProviderFailureKind;
+  failoverEligible: boolean;
+  cooldownSeconds: number;
+  cooldownUntil: Date | null;
+  healthState: ProviderHealthState;
+  outcome: UsageOutcome;
+  consecutive503Count: number;
+}
+
+export interface QuotaEvaluationResult {
+  softCapped: boolean;
+  reason?: string;
+  dailyTurns: number;
+  weeklyTurns: number;
+  dailyTurnSoftCap?: number;
+  weeklyTurnSoftCap?: number;
+  manualRemainingPct?: number;
+}
+
+export interface OpenRouterBalanceInfo {
+  providerId: string;
+  label?: string | null;
+  usageUsd: number | null;
+  limitUsd: number | null;
+  remainingUsd: number | null;
+  isFreeTier?: boolean;
+  checkedAt: string;
+  error?: string;
+}
+
+const RATE_LIMIT_CODES = new Set([
+  '429',
+  'rate_limited',
+  'rate_limit',
+  'quota_exhausted',
+  'too_many_requests',
+]);
+
+const UNAVAILABLE_CODES = new Set([
+  '502',
+  '503',
+  '504',
+  'service_unavailable',
+  'companion_offline',
+  'runner_disconnected',
+  'upstream_unavailable',
+  'econnrefused',
+]);
+
+export function classifyProviderFailure(input: ProviderFailureInput): ProviderFailureKind {
+  const code = input.errorCode?.trim().toLowerCase() ?? '';
+  const msg = input.errorMessage?.trim().toLowerCase() ?? '';
+
+  if (
+    input.httpStatus === 429 ||
+    RATE_LIMIT_CODES.has(code) ||
+    /\b429\b|rate[\s_-]?limit|quota[\s_-]?exhaust|too many requests/i.test(msg)
+  ) {
+    return 'rate_limit';
+  }
+
+  if (
+    input.httpStatus === 502 ||
+    input.httpStatus === 503 ||
+    input.httpStatus === 504 ||
+    UNAVAILABLE_CODES.has(code) ||
+    /\b503\b|service[\s_-]?unavailable|companion[\s_-]?offline|econnrefused/i.test(msg)
+  ) {
+    return 'service_unavailable';
+  }
+
+  return 'other';
+}
+
+export function isFailoverEligibleFailure(input: ProviderFailureInput): boolean {
+  const kind = classifyProviderFailure(input);
+  return kind === 'rate_limit' || kind === 'service_unavailable';
+}
+
+/**
+ * Exponential backoff for 503 / service_unavailable / companion_offline:
+ * default 30s -> 120s -> 300s (attempt 1, 2, 3+).
+ */
+export function compute503BackoffSeconds(
+  consecutiveCount: number,
+  configuredBaseSeconds?: number,
+): number {
+  const idx = Math.max(0, Math.min(consecutiveCount - 1, BACKOFF_503_SECONDS.length - 1));
+  if (!configuredBaseSeconds || configuredBaseSeconds === BACKOFF_503_SECONDS[0]) {
+    return BACKOFF_503_SECONDS[idx] ?? 300;
+  }
+  const multipliers = [1, 4, 10] as const;
+  return configuredBaseSeconds * (multipliers[idx] ?? 10);
+}
+
+export function isProviderInCooldown(
+  provider: Pick<ProviderAccountDto, 'healthState' | 'cooldownUntil'>,
+  now: Date = new Date(),
+): boolean {
+  if (provider.healthState !== 'cooldown') return false;
+  if (!provider.cooldownUntil) return false;
+  return new Date(provider.cooldownUntil).getTime() > now.getTime();
+}
+
+export function getEffectiveHealthState(
+  provider: Pick<ProviderAccountDto, 'enabled' | 'healthState' | 'cooldownUntil'>,
+  now: Date = new Date(),
+): ProviderHealthState {
+  if (!provider.enabled || provider.healthState === 'disabled') {
+    return 'disabled';
+  }
+  if (provider.healthState === 'cooldown') {
+    if (provider.cooldownUntil && new Date(provider.cooldownUntil).getTime() <= now.getTime()) {
+      return 'healthy';
+    }
+    return 'cooldown';
+  }
+  return provider.healthState;
+}
+
+export function evaluateQuotaStatus(
+  provider: Pick<ProviderAccountDto, 'quotaConfigJson'>,
+  usage?: ProviderUsageStats | null,
+): QuotaEvaluationResult {
+  const quota = provider.quotaConfigJson ?? {};
+  const dailyTurns = usage?.dailyTurns ?? 0;
+  const weeklyTurns = usage?.weeklyTurns ?? 0;
+
+  const base: QuotaEvaluationResult = {
+    softCapped: false,
+    dailyTurns,
+    weeklyTurns,
+    dailyTurnSoftCap: quota.dailyTurnSoftCap,
+    weeklyTurnSoftCap: quota.weeklyTurnSoftCap,
+    manualRemainingPct: quota.manualRemainingPct,
+  };
+
+  if (quota.manualRemainingPct !== undefined && quota.manualRemainingPct <= 0) {
+    return {
+      ...base,
+      softCapped: true,
+      reason: `Manual remaining quota is ${quota.manualRemainingPct}%`,
+    };
+  }
+
+  if (quota.dailyTurnSoftCap !== undefined && dailyTurns >= quota.dailyTurnSoftCap) {
+    return {
+      ...base,
+      softCapped: true,
+      reason: `Daily soft cap reached (${dailyTurns}/${quota.dailyTurnSoftCap} turns)`,
+    };
+  }
+
+  if (quota.weeklyTurnSoftCap !== undefined && weeklyTurns >= quota.weeklyTurnSoftCap) {
+    return {
+      ...base,
+      softCapped: true,
+      reason: `Weekly soft cap reached (${weeklyTurns}/${quota.weeklyTurnSoftCap} turns)`,
+    };
+  }
+
+  return base;
+}
+
+/**
+ * Tracks per-provider circuit breaker state, 503 exponential backoff,
+ * 429 cooldowns, and live runner provider health reports.
+ */
+export class QuotaHealthTracker {
+  private readonly consecutive503Counts = new Map<string, number>();
+
+  constructor(private readonly providerStore: ProviderAccountStore) {}
+
+  getConsecutive503Count(providerId: string): number {
+    return this.consecutive503Counts.get(providerId) ?? 0;
+  }
+
+  async recordFailure(
+    provider: ProviderAccountDto,
+    failure: ProviderFailureInput,
+    now: Date = new Date(),
+  ): Promise<RecordedFailureResult> {
+    const kind = classifyProviderFailure(failure);
+    const errorSummary =
+      failure.errorMessage ||
+      failure.errorCode ||
+      (failure.httpStatus ? `HTTP ${failure.httpStatus}` : 'Provider error');
+
+    if (kind === 'service_unavailable') {
+      const nextCount = (this.consecutive503Counts.get(provider.id) ?? 0) + 1;
+      this.consecutive503Counts.set(provider.id, nextCount);
+
+      const cooldownSeconds = compute503BackoffSeconds(
+        nextCount,
+        provider.quotaConfigJson?.cooldownSecondsOn503,
+      );
+      const cooldownUntil = new Date(now.getTime() + cooldownSeconds * 1000);
+
+      await this.providerStore.updateHealth(provider.id, {
+        healthState: 'cooldown',
+        cooldownUntil,
+        lastError: errorSummary,
+      });
+
+      return {
+        kind,
+        failoverEligible: true,
+        cooldownSeconds,
+        cooldownUntil,
+        healthState: 'cooldown',
+        outcome: '503_failover',
+        consecutive503Count: nextCount,
+      };
+    }
+
+    if (kind === 'rate_limit') {
+      const cooldownSeconds =
+        provider.quotaConfigJson?.cooldownSecondsOn429 ?? DEFAULT_COOLDOWN_429_SECONDS;
+      const cooldownUntil = new Date(now.getTime() + cooldownSeconds * 1000);
+
+      await this.providerStore.updateHealth(provider.id, {
+        healthState: 'cooldown',
+        cooldownUntil,
+        lastError: errorSummary,
+      });
+
+      return {
+        kind,
+        failoverEligible: true,
+        cooldownSeconds,
+        cooldownUntil,
+        healthState: 'cooldown',
+        outcome: '429_quota',
+        consecutive503Count: this.getConsecutive503Count(provider.id),
+      };
+    }
+
+    // Other non-failover error: record lastError without putting provider into cooldown
+    await this.providerStore.updateHealth(provider.id, {
+      healthState: provider.healthState === 'disabled' ? 'disabled' : 'degraded',
+      cooldownUntil: provider.cooldownUntil ? new Date(provider.cooldownUntil) : null,
+      lastError: errorSummary,
+    });
+
+    return {
+      kind,
+      failoverEligible: false,
+      cooldownSeconds: 0,
+      cooldownUntil: null,
+      healthState: 'degraded',
+      outcome: 'error',
+      consecutive503Count: this.getConsecutive503Count(provider.id),
+    };
+  }
+
+  async recordSuccess(providerId: string): Promise<void> {
+    this.consecutive503Counts.delete(providerId);
+    const provider = await this.providerStore.getById(providerId);
+    if (!provider) return;
+    if (provider.healthState !== 'healthy' || provider.cooldownUntil || provider.lastError) {
+      await this.providerStore.resetHealth(providerId);
+    }
+  }
+
+  async resetHealth(providerId: string): Promise<ProviderAccountDto | null> {
+    this.consecutive503Counts.delete(providerId);
+    return this.providerStore.resetHealth(providerId);
+  }
+
+  /**
+   * Applies live provider health reports emitted by connected runners
+   * (e.g., spence-qwen / aip companion probe results).
+   */
+  async applyRunnerHealthReport(
+    report: ProviderHealthReportItem,
+    now: Date = new Date(),
+  ): Promise<ProviderAccountDto[]> {
+    const allProviders = await this.providerStore.list();
+    const targets = report.accountId
+      ? allProviders.filter((p) => p.id === report.accountId)
+      : allProviders.filter((p) => p.harnessType === report.harness);
+
+    const updated: ProviderAccountDto[] = [];
+
+    for (const provider of targets) {
+      if (report.healthState === 'healthy') {
+        this.consecutive503Counts.delete(provider.id);
+        const res = await this.providerStore.updateHealth(provider.id, {
+          healthState: 'healthy',
+          cooldownUntil: null,
+          lastError: null,
+        });
+        if (res) updated.push(res);
+      } else if (report.healthState === 'disabled') {
+        const res = await this.providerStore.updateHealth(provider.id, {
+          healthState: 'disabled',
+          cooldownUntil: null,
+          lastError: report.detail ?? 'Disabled by runner health report',
+        });
+        if (res) updated.push(res);
+      } else if (report.healthState === 'cooldown') {
+        const cooldownSeconds =
+          report.cooldownSeconds ??
+          (report.httpStatus === 429
+            ? (provider.quotaConfigJson?.cooldownSecondsOn429 ?? DEFAULT_COOLDOWN_429_SECONDS)
+            : compute503BackoffSeconds(
+                (this.consecutive503Counts.get(provider.id) ?? 0) + 1,
+                provider.quotaConfigJson?.cooldownSecondsOn503,
+              ));
+        const cooldownUntil = new Date(now.getTime() + cooldownSeconds * 1000);
+        const res = await this.providerStore.updateHealth(provider.id, {
+          healthState: 'cooldown',
+          cooldownUntil,
+          lastError: report.detail ?? `Runner reported ${report.healthState}`,
+        });
+        if (res) updated.push(res);
+      } else {
+        // degraded
+        const res = await this.providerStore.updateHealth(provider.id, {
+          healthState: 'degraded',
+          cooldownUntil: null,
+          lastError: report.detail ?? 'Degraded',
+        });
+        if (res) updated.push(res);
+      }
+    }
+
+    return updated;
+  }
+}
+
+export interface OpenRouterBalancePollerOptions {
+  fetchFn?: typeof fetch;
+  endpoint?: string;
+  cacheTtlMs?: number;
+}
+
+interface CachedBalance {
+  info: OpenRouterBalanceInfo;
+  expiresAtMs: number;
+}
+
+export class OpenRouterBalancePoller {
+  private readonly fetchFn: typeof fetch;
+  private readonly endpoint: string;
+  private readonly cacheTtlMs: number;
+  private readonly cache = new Map<string, CachedBalance>();
+
+  constructor(options: OpenRouterBalancePollerOptions = {}) {
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.endpoint = options.endpoint ?? DEFAULT_OPENROUTER_AUTH_KEY_URL;
+    this.cacheTtlMs = options.cacheTtlMs ?? 60_000;
+  }
+
+  isOpenRouterAccount(provider: ProviderAccountDto): boolean {
+    if (provider.quotaConfigJson?.openRouterKeyCheck === true) return true;
+    if (provider.quotaConfigJson?.openRouterKeyCheck === false) return false;
+    if (provider.baseUrl?.toLowerCase().includes('openrouter.ai')) return true;
+    return provider.id.toLowerCase().includes('openrouter');
+  }
+
+  clearCache(providerId?: string): void {
+    if (providerId) {
+      this.cache.delete(providerId);
+    } else {
+      this.cache.clear();
+    }
+  }
+
+  async fetchBalance(
+    providerId: string,
+    apiKey: string,
+    options: { now?: Date; forceRefresh?: boolean } = {},
+  ): Promise<OpenRouterBalanceInfo> {
+    const now = options.now ?? new Date();
+    const nowMs = now.getTime();
+
+    if (!options.forceRefresh) {
+      const cached = this.cache.get(providerId);
+      if (cached && cached.expiresAtMs > nowMs) {
+        return cached.info;
+      }
+    }
+
+    try {
+      const response = await this.fetchFn(this.endpoint, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          Accept: 'application/json',
+        },
+      });
+
+      if (!response.ok) {
+        const info: OpenRouterBalanceInfo = {
+          providerId,
+          usageUsd: null,
+          limitUsd: null,
+          remainingUsd: null,
+          checkedAt: now.toISOString(),
+          error: `OpenRouter API returned HTTP ${response.status}`,
+        };
+        return info;
+      }
+
+      const payload = (await response.json()) as {
+        data?: {
+          label?: string | null;
+          usage?: number | null;
+          limit?: number | null;
+          limit_remaining?: number | null;
+          is_free_tier?: boolean;
+        };
+      };
+
+      const data = payload?.data;
+      const usageUsd = typeof data?.usage === 'number' ? data.usage : null;
+      const limitUsd = typeof data?.limit === 'number' ? data.limit : null;
+      const remainingUsd =
+        typeof data?.limit_remaining === 'number'
+          ? data.limit_remaining
+          : limitUsd !== null && usageUsd !== null
+            ? Math.max(0, limitUsd - usageUsd)
+            : null;
+
+      const info: OpenRouterBalanceInfo = {
+        providerId,
+        label: data?.label ?? null,
+        usageUsd,
+        limitUsd,
+        remainingUsd,
+        isFreeTier: typeof data?.is_free_tier === 'boolean' ? data.is_free_tier : undefined,
+        checkedAt: now.toISOString(),
+      };
+
+      this.cache.set(providerId, {
+        info,
+        expiresAtMs: nowMs + this.cacheTtlMs,
+      });
+
+      return info;
+    } catch (err) {
+      return {
+        providerId,
+        usageUsd: null,
+        limitUsd: null,
+        remainingUsd: null,
+        checkedAt: now.toISOString(),
+        error: err instanceof Error ? err.message : 'Failed to query OpenRouter balance',
+      };
+    }
+  }
+
+  async getAccountBalance(
+    provider: ProviderAccountDto,
+    providerStore: ProviderAccountStore,
+    options: { now?: Date; forceRefresh?: boolean } = {},
+  ): Promise<OpenRouterBalanceInfo | null> {
+    if (!this.isOpenRouterAccount(provider)) {
+      return null;
+    }
+    const creds = await providerStore.getDecryptedCredentials(provider.id);
+    const apiKey =
+      creds?.apiKey ??
+      creds?.env?.['OPENROUTER_API_KEY'] ??
+      creds?.env?.['OPENAI_API_KEY'] ??
+      null;
+    if (!apiKey) {
+      return {
+        providerId: provider.id,
+        usageUsd: null,
+        limitUsd: null,
+        remainingUsd: null,
+        checkedAt: (options.now ?? new Date()).toISOString(),
+        error: 'No API key configured for OpenRouter balance check',
+      };
+    }
+
+    return this.fetchBalance(provider.id, apiKey, options);
+  }
+}

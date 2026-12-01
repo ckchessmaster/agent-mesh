@@ -1,0 +1,389 @@
+import { z } from 'zod';
+
+// ---------------------------------------------------------------------------
+// Core Enums
+// ---------------------------------------------------------------------------
+
+export const HarnessTypeSchema = z.enum(['agy', 'copilot', 'claude', 'codex']);
+export type HarnessType = z.infer<typeof HarnessTypeSchema>;
+
+export const RoutingTierSchema = z.enum(['heavy', 'workhorse', 'local-fast', 'budget']);
+export type RoutingTier = z.infer<typeof RoutingTierSchema>;
+
+export const SessionModeSchema = z.enum(['interactive', 'grill_me', 'autopilot']);
+export type SessionMode = z.infer<typeof SessionModeSchema>;
+
+export const SessionPhaseSchema = z.enum([
+  'chat',
+  'grill_me',
+  'triage',
+  'implement',
+  'ci_fix',
+  'ship',
+  'qa',
+]);
+export type SessionPhase = z.infer<typeof SessionPhaseSchema>;
+
+export const SessionStatusSchema = z.enum([
+  'idle',
+  'queued',
+  'running',
+  'waiting_user',
+  'shipping',
+  'error',
+  'archived',
+]);
+export type SessionStatus = z.infer<typeof SessionStatusSchema>;
+
+export const ProviderHealthStateSchema = z.enum([
+  'healthy',
+  'degraded',
+  'cooldown',
+  'disabled',
+]);
+export type ProviderHealthState = z.infer<typeof ProviderHealthStateSchema>;
+
+export const ShipPolicyModeSchema = z.enum([
+  'pr_only',
+  'auto_merge',
+  'merge_and_release',
+]);
+export type ShipPolicyMode = z.infer<typeof ShipPolicyModeSchema>;
+
+export const ReleaseBumpSchema = z.enum(['patch', 'minor', 'major']);
+export type ReleaseBump = z.infer<typeof ReleaseBumpSchema>;
+
+export const MessageRoleSchema = z.enum(['user', 'assistant', 'system', 'handoff']);
+export type MessageRole = z.infer<typeof MessageRoleSchema>;
+
+export const ToolEventStatusSchema = z.enum(['started', 'completed', 'failed']);
+export type ToolEventStatus = z.infer<typeof ToolEventStatusSchema>;
+
+export const ArtifactKindSchema = z.enum([
+  'spec',
+  'plan',
+  'handoff_brief',
+  'diff',
+  'qa_report',
+  'release_notes',
+  'custom',
+]);
+export type ArtifactKind = z.infer<typeof ArtifactKindSchema>;
+
+export const ShipRunStatusSchema = z.enum([
+  'pending',
+  'pushing',
+  'pr_open',
+  'ci_running',
+  'ci_fixing',
+  'merging',
+  'releasing',
+  'completed',
+  'failed',
+  'cancelled',
+]);
+export type ShipRunStatus = z.infer<typeof ShipRunStatusSchema>;
+
+export const CiStatusSchema = z.enum(['unknown', 'pending', 'passing', 'failing']);
+export type CiStatus = z.infer<typeof CiStatusSchema>;
+
+// ---------------------------------------------------------------------------
+// Scheduling, Quotas, & Ship Policy
+// ---------------------------------------------------------------------------
+
+export const ScheduleWindowSchema = z.object({
+  /** 0 = Sunday .. 6 = Saturday */
+  daysOfWeek: z.array(z.number().int().min(0).max(6)).min(1),
+  startHour: z.number().int().min(0).max(23),
+  startMinute: z.number().int().min(0).max(59).default(0),
+  endHour: z.number().int().min(0).max(23),
+  endMinute: z.number().int().min(0).max(59).default(0),
+  timezone: z.string().min(1).default('UTC'),
+});
+export type ScheduleWindow = z.infer<typeof ScheduleWindowSchema>;
+
+export const QuotaConfigSchema = z.object({
+  dailyTurnSoftCap: z.number().int().positive().optional(),
+  weeklyTurnSoftCap: z.number().int().positive().optional(),
+  manualRemainingPct: z.number().min(0).max(100).optional(),
+  cooldownSecondsOn429: z.number().int().positive().optional(),
+  cooldownSecondsOn503: z.number().int().positive().optional(),
+  openRouterKeyCheck: z.boolean().optional(),
+});
+export type QuotaConfig = z.infer<typeof QuotaConfigSchema>;
+
+export const ShipPolicySchema = z.object({
+  mode: ShipPolicyModeSchema.default('pr_only'),
+  defaultBaseBranch: z.string().min(1).default('main'),
+  requireCiPass: z.boolean().default(true),
+  autoFixCi: z.boolean().default(true),
+  maxCiFixAttempts: z.number().int().min(0).max(10).default(3),
+  squashMerge: z.boolean().default(true),
+  deleteBranchOnMerge: z.boolean().default(true),
+  releaseBump: ReleaseBumpSchema.default('patch'),
+  tagPrefix: z.string().default('v'),
+  createGithubRelease: z.boolean().default(false),
+  releaseBranch: z.string().min(1).optional(),
+});
+export type ShipPolicy = z.infer<typeof ShipPolicySchema>;
+
+// ---------------------------------------------------------------------------
+// Repositories
+// ---------------------------------------------------------------------------
+
+export const RepoSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  slug: z.string().min(1),
+  remoteUrl: z.string().min(1),
+  localPath: z.string().min(1),
+  defaultBranch: z.string().min(1).default('main'),
+  githubOwner: z.string().min(1).nullable().optional(),
+  githubRepo: z.string().min(1).nullable().optional(),
+  shipPolicy: ShipPolicySchema,
+  defaultRoutingPolicyId: z.string().min(1).nullable().optional(),
+  worktreeBaseDir: z.string().min(1).nullable().optional(),
+  setupScript: z.string().nullable().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type Repo = z.infer<typeof RepoSchema>;
+
+export const CreateRepoInputSchema = z.object({
+  name: z.string().min(1),
+  slug: z.string().min(1).optional(),
+  remoteUrl: z.string().min(1),
+  localPath: z.string().min(1),
+  defaultBranch: z.string().min(1).default('main'),
+  githubOwner: z.string().min(1).nullable().optional(),
+  githubRepo: z.string().min(1).nullable().optional(),
+  shipPolicy: ShipPolicySchema.partial().optional(),
+  defaultRoutingPolicyId: z.string().min(1).nullable().optional(),
+  worktreeBaseDir: z.string().min(1).nullable().optional(),
+  setupScript: z.string().nullable().optional(),
+});
+export type CreateRepoInput = z.infer<typeof CreateRepoInputSchema>;
+
+// ---------------------------------------------------------------------------
+// Provider Accounts & Routing Policies
+// ---------------------------------------------------------------------------
+
+export const ProviderAccountSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  harness: HarnessTypeSchema,
+  tier: RoutingTierSchema,
+  model: z.string().min(1),
+  allowedModels: z.array(z.string().min(1)).default([]),
+  priority: z.number().int().default(100),
+  enabled: z.boolean().default(true),
+  healthState: ProviderHealthStateSchema.default('healthy'),
+  cooldownUntil: z.string().datetime().nullable().optional(),
+  lastError: z.string().nullable().optional(),
+  lastErrorAt: z.string().datetime().nullable().optional(),
+  consecutiveFailures: z.number().int().min(0).default(0),
+  scheduleWindows: z.array(ScheduleWindowSchema).default([]),
+  quotaConfig: QuotaConfigSchema.default({}),
+  cliProfile: z.string().nullable().optional(),
+  baseUrl: z.string().url().nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type ProviderAccount = z.infer<typeof ProviderAccountSchema>;
+
+export const CreateProviderAccountInputSchema = z.object({
+  name: z.string().min(1),
+  harness: HarnessTypeSchema,
+  tier: RoutingTierSchema,
+  model: z.string().min(1),
+  allowedModels: z.array(z.string().min(1)).optional(),
+  priority: z.number().int().optional(),
+  enabled: z.boolean().optional(),
+  scheduleWindows: z.array(ScheduleWindowSchema).optional(),
+  quotaConfig: QuotaConfigSchema.optional(),
+  cliProfile: z.string().nullable().optional(),
+  baseUrl: z.string().url().nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+});
+export type CreateProviderAccountInput = z.infer<typeof CreateProviderAccountInputSchema>;
+
+export const RoutingPhaseRuleSchema = z.object({
+  phase: SessionPhaseSchema,
+  tier: RoutingTierSchema,
+  preferredAccountIds: z.array(z.string().min(1)).default([]),
+  fallbackTiers: z.array(RoutingTierSchema).default([]),
+  allowCrossHarnessFailover: z.boolean().default(true),
+});
+export type RoutingPhaseRule = z.infer<typeof RoutingPhaseRuleSchema>;
+
+export const RoutingPolicySchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().nullable().optional(),
+  defaultTier: RoutingTierSchema.default('workhorse'),
+  phaseRules: z.array(RoutingPhaseRuleSchema).default([]),
+  preferLocalWhenAvailable: z.boolean().default(false),
+  maxFailoversPerTurn: z.number().int().min(0).max(10).default(3),
+  isDefault: z.boolean().default(false),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type RoutingPolicy = z.infer<typeof RoutingPolicySchema>;
+
+// ---------------------------------------------------------------------------
+// Sessions, Messages, Attachments, Tool Events, Artifacts
+// ---------------------------------------------------------------------------
+
+export const SessionSchema = z.object({
+  id: z.string().min(1),
+  repoId: z.string().min(1),
+  title: z.string().min(1),
+  goal: z.string().default(''),
+  mode: SessionModeSchema.default('interactive'),
+  phase: SessionPhaseSchema.default('chat'),
+  status: SessionStatusSchema.default('idle'),
+  branchName: z.string().nullable().optional(),
+  baseBranch: z.string().min(1).default('main'),
+  worktreePath: z.string().nullable().optional(),
+  activeHarness: HarnessTypeSchema.nullable().optional(),
+  activeAccountId: z.string().nullable().optional(),
+  activeModel: z.string().nullable().optional(),
+  activeTier: RoutingTierSchema.nullable().optional(),
+  routingPolicyId: z.string().nullable().optional(),
+  /** Maps accountId or harness -> native CLI session id for native resume */
+  externalSessionIds: z.record(z.string(), z.string()).default({}),
+  shipPolicyOverride: ShipPolicySchema.partial().nullable().optional(),
+  prNumber: z.number().int().positive().nullable().optional(),
+  prUrl: z.string().url().nullable().optional(),
+  lastError: z.string().nullable().optional(),
+  turnCount: z.number().int().min(0).default(0),
+  createdBy: z.string().nullable().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+  archivedAt: z.string().datetime().nullable().optional(),
+});
+export type Session = z.infer<typeof SessionSchema>;
+
+export const CreateSessionInputSchema = z.object({
+  repoId: z.string().min(1),
+  title: z.string().min(1).optional(),
+  goal: z.string().default(''),
+  mode: SessionModeSchema.default('interactive'),
+  phase: SessionPhaseSchema.default('chat'),
+  baseBranch: z.string().min(1).optional(),
+  branchName: z.string().min(1).optional(),
+  routingPolicyId: z.string().min(1).nullable().optional(),
+  preferredAccountId: z.string().min(1).nullable().optional(),
+  preferredTier: RoutingTierSchema.nullable().optional(),
+  shipPolicyOverride: ShipPolicySchema.partial().nullable().optional(),
+  initialMessage: z.string().min(1).optional(),
+});
+export type CreateSessionInput = z.infer<typeof CreateSessionInputSchema>;
+
+export const AttachmentSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  messageId: z.string().nullable().optional(),
+  filename: z.string().min(1),
+  mimeType: z.string().min(1),
+  sizeBytes: z.number().int().nonnegative(),
+  storageKey: z.string().min(1),
+  url: z.string().optional(),
+  sha256: z.string().optional(),
+  createdAt: z.string().datetime(),
+});
+export type Attachment = z.infer<typeof AttachmentSchema>;
+
+export const MessageSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  turnId: z.string().nullable().optional(),
+  role: MessageRoleSchema,
+  content: z.string(),
+  thought: z.string().nullable().optional(),
+  harness: HarnessTypeSchema.nullable().optional(),
+  accountId: z.string().nullable().optional(),
+  model: z.string().nullable().optional(),
+  attachments: z.array(AttachmentSchema).default([]),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+  createdAt: z.string().datetime(),
+});
+export type Message = z.infer<typeof MessageSchema>;
+
+export const ToolEventSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  turnId: z.string().min(1),
+  toolCallId: z.string().min(1),
+  toolName: z.string().min(1),
+  status: ToolEventStatusSchema,
+  input: z.unknown().optional(),
+  output: z.unknown().optional(),
+  error: z.string().nullable().optional(),
+  durationMs: z.number().int().nonnegative().nullable().optional(),
+  createdAt: z.string().datetime(),
+});
+export type ToolEvent = z.infer<typeof ToolEventSchema>;
+
+export const SessionArtifactSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  kind: ArtifactKindSchema,
+  title: z.string().min(1),
+  content: z.string(),
+  version: z.number().int().positive().default(1),
+  createdByHarness: HarnessTypeSchema.nullable().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type SessionArtifact = z.infer<typeof SessionArtifactSchema>;
+
+// ---------------------------------------------------------------------------
+// Usage Ledger & Ship Runs
+// ---------------------------------------------------------------------------
+
+export const UsageLedgerEntrySchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  turnId: z.string().min(1),
+  accountId: z.string().min(1),
+  harness: HarnessTypeSchema,
+  tier: RoutingTierSchema,
+  model: z.string().min(1),
+  phase: SessionPhaseSchema,
+  inputTokens: z.number().int().nonnegative().default(0),
+  outputTokens: z.number().int().nonnegative().default(0),
+  cacheReadTokens: z.number().int().nonnegative().default(0),
+  cacheWriteTokens: z.number().int().nonnegative().default(0),
+  estimatedCostUsd: z.number().nonnegative().default(0),
+  durationMs: z.number().int().nonnegative().default(0),
+  success: z.boolean().default(true),
+  httpStatus: z.number().int().nullable().optional(),
+  errorCode: z.string().nullable().optional(),
+  createdAt: z.string().datetime(),
+});
+export type UsageLedgerEntry = z.infer<typeof UsageLedgerEntrySchema>;
+
+export const ShipRunSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  repoId: z.string().min(1),
+  policyMode: ShipPolicyModeSchema,
+  status: ShipRunStatusSchema,
+  branchName: z.string().min(1),
+  baseBranch: z.string().min(1),
+  prNumber: z.number().int().positive().nullable().optional(),
+  prUrl: z.string().url().nullable().optional(),
+  ciStatus: CiStatusSchema.default('unknown'),
+  ciFixAttempts: z.number().int().min(0).default(0),
+  mergeCommitSha: z.string().nullable().optional(),
+  releaseTag: z.string().nullable().optional(),
+  releaseUrl: z.string().url().nullable().optional(),
+  error: z.string().nullable().optional(),
+  logs: z.array(z.string()).default([]),
+  startedAt: z.string().datetime(),
+  completedAt: z.string().datetime().nullable().optional(),
+  updatedAt: z.string().datetime(),
+});
+export type ShipRun = z.infer<typeof ShipRunSchema>;

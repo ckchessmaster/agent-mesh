@@ -1,0 +1,509 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type { TurnUsageSummary } from '@agentmesh/shared';
+import {
+  sanitizeProfileSegment,
+  type CliHarnessAdapter,
+  type HarnessInvocation,
+  type HarnessInvocationContext,
+  type HarnessOutputParser,
+  type HarnessParseSummary,
+  type HarnessParserContext,
+} from './types.js';
+
+interface JsonRecord {
+  [key: string]: unknown;
+}
+
+function asRecord(value: unknown): JsonRecord | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as JsonRecord)
+    : null;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+/**
+ * Returns true if the token is a classic GitHub PAT (`ghp_...`).
+ * Copilot CLI exits immediately if `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, or `GITHUB_TOKEN`
+ * contains a classic PAT.
+ */
+export function isClassicGitHubPat(token: string | undefined | null): boolean {
+  if (!token) {
+    return false;
+  }
+  return token.trim().toLowerCase().startsWith('ghp_');
+}
+
+/**
+ * Returns true if a token is eligible for Copilot CLI authentication.
+ * Rejects classic `ghp_` PATs and AgentMesh internal tokens (`mesh_tok_`).
+ */
+export function isSupportedCopilotToken(token: string | undefined | null): boolean {
+  if (!token) {
+    return false;
+  }
+  const trimmed = token.trim();
+  if (!trimmed) {
+    return false;
+  }
+  if (isClassicGitHubPat(trimmed)) {
+    return false;
+  }
+  if (trimmed.toLowerCase().startsWith('mesh_tok_')) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Sanitizes an inherited `COPILOT_GITHUB_TOKEN` value, stripping classic `ghp_` PATs
+ * and rejecting values that merely mirror the repo's `GH_TOKEN`/`GITHUB_TOKEN` PAT.
+ */
+export function sanitizeCopilotEnvToken(
+  copilotEnvToken: string | undefined | null,
+  repoGitHubToken?: string | null,
+): string | null {
+  if (!isSupportedCopilotToken(copilotEnvToken)) {
+    return null;
+  }
+  const trimmed = copilotEnvToken!.trim();
+  if (repoGitHubToken && trimmed === repoGitHubToken.trim()) {
+    return null;
+  }
+  return trimmed;
+}
+
+export interface IsolateCopilotEnvOptions {
+  baseEnv: NodeJS.ProcessEnv;
+  requestEnv?: Record<string, string>;
+  stateRoot: string;
+  cliProfile?: string | null;
+}
+
+/**
+ * Enforces AgentMesh v2's critical Copilot auth isolation contract:
+ * - ALWAYS removes `GH_TOKEN` and `GITHUB_TOKEN` from the Copilot CLI child process
+ *   (preserving them under `AGENTMESH_PERSONA_GITHUB_TOKEN` if needed by inner git helpers).
+ * - NEVER passes classic `ghp_` PATs into `COPILOT_GITHUB_TOKEN`.
+ * - Populates `COPILOT_GITHUB_TOKEN` ONLY from validated Copilot OAuth credentials
+ *   (`COPILOT_OAUTH_TOKEN`, `AGENTMESH_COPILOT_OAUTH_TOKEN`, a sanitized non-PAT
+ *   `COPILOT_GITHUB_TOKEN`, or an isolated profile OAuth token file).
+ */
+export async function isolateCopilotEnvironment(
+  options: IsolateCopilotEnvOptions,
+): Promise<NodeJS.ProcessEnv> {
+  const env: NodeJS.ProcessEnv = {
+    ...options.baseEnv,
+    ...(options.requestEnv ?? {}),
+  };
+
+  const repoGitHubToken =
+    env.AGENTMESH_PERSONA_GITHUB_TOKEN?.trim() ||
+    env.GH_TOKEN?.trim() ||
+    env.GITHUB_TOKEN?.trim() ||
+    undefined;
+
+  if (repoGitHubToken && !env.AGENTMESH_PERSONA_GITHUB_TOKEN) {
+    env.AGENTMESH_PERSONA_GITHUB_TOKEN = repoGitHubToken;
+  }
+
+  // Copilot CLI inspects GH_TOKEN & GITHUB_TOKEN ahead of ~/.copilot/config.json
+  // and fails immediately if either holds a classic ghp_ PAT. Always unset them.
+  delete env.GH_TOKEN;
+  delete env.GITHUB_TOKEN;
+
+  const profileSlug = options.cliProfile?.trim()
+    ? sanitizeProfileSegment(options.cliProfile)
+    : null;
+
+  if (profileSlug && !options.requestEnv?.COPILOT_HOME) {
+    const profileHome = path.join(options.stateRoot, 'copilot', profileSlug);
+    await fs.mkdir(profileHome, { recursive: true });
+    env.COPILOT_HOME = profileHome;
+  }
+
+  // Resolve COPILOT_GITHUB_TOKEN exclusively from validated Copilot OAuth credentials
+  let resolvedOAuthToken: string | null = null;
+
+  const explicitOAuthCandidates = [
+    options.requestEnv?.COPILOT_OAUTH_TOKEN,
+    options.requestEnv?.AGENTMESH_COPILOT_OAUTH_TOKEN,
+    options.baseEnv.COPILOT_OAUTH_TOKEN,
+    options.baseEnv.AGENTMESH_COPILOT_OAUTH_TOKEN,
+  ];
+  for (const candidate of explicitOAuthCandidates) {
+    if (isSupportedCopilotToken(candidate)) {
+      resolvedOAuthToken = candidate!.trim();
+      break;
+    }
+  }
+
+  if (!resolvedOAuthToken) {
+    resolvedOAuthToken = sanitizeCopilotEnvToken(
+      env.COPILOT_GITHUB_TOKEN,
+      repoGitHubToken,
+    );
+  }
+
+  if (!resolvedOAuthToken && profileSlug) {
+    const tokenFile = path.join(options.stateRoot, 'copilot', profileSlug, 'oauth.token');
+    try {
+      const fileTok = (await fs.readFile(tokenFile, 'utf8')).trim();
+      if (isSupportedCopilotToken(fileTok)) {
+        resolvedOAuthToken = fileTok;
+      }
+    } catch {
+      // No profile token file present
+    }
+  }
+
+  if (resolvedOAuthToken) {
+    env.COPILOT_GITHUB_TOKEN = resolvedOAuthToken;
+  } else {
+    delete env.COPILOT_GITHUB_TOKEN;
+  }
+
+  return env;
+}
+
+function looksLikeRawJsonBlob(trimmed: string): boolean {
+  return trimmed.startsWith('{') && trimmed.endsWith('}');
+}
+
+/**
+ * GitHub Copilot CLI harness adapter (`copilot`).
+ */
+export class CopilotHarnessAdapter implements CliHarnessAdapter {
+  readonly harness = 'copilot' as const;
+  readonly defaultBinary = 'copilot';
+
+  async buildInvocation(ctx: HarnessInvocationContext): Promise<HarnessInvocation> {
+    const { request, prompt, stateRoot, baseEnv, binaryOverride } = ctx;
+    const command = binaryOverride ?? request.env?.COPILOT_BIN ?? this.defaultBinary;
+
+    const args: string[] = [];
+
+    if (request.externalSessionId?.trim()) {
+      args.push('--resume', request.externalSessionId.trim());
+    }
+
+    if (request.model.trim()) {
+      args.push('--model', request.model.trim());
+    }
+
+    if (request.mode === 'autopilot') {
+      args.push('--allow-all-tools', '--autopilot');
+    } else if (request.mode === 'grill_me') {
+      args.push('--mode', 'plan');
+    } else {
+      args.push('--allow-all-tools');
+    }
+
+    args.push('--no-color', '--output-format', 'json', '--stream', 'on', '-p', prompt);
+
+    const env = await isolateCopilotEnvironment({
+      baseEnv,
+      requestEnv: request.env,
+      stateRoot,
+      cliProfile: request.cliProfile,
+    });
+
+    env.AGENTMESH_SESSION_ID = request.sessionId;
+    env.AGENTMESH_TURN_ID = request.turnId;
+    env.AGENTMESH_ACCOUNT_ID = request.accountId;
+    env.AGENTMESH_HARNESS = this.harness;
+
+    return {
+      command,
+      args,
+      env,
+      cwd: request.worktreePath,
+    };
+  }
+
+  createOutputParser(ctx: HarnessParserContext): HarnessOutputParser {
+    const { request, emit, messageId } = ctx;
+    const textChunks: string[] = [];
+    const thoughtChunks: string[] = [];
+    const toolNamesById = new Map<string, string>();
+
+    let externalSessionId: string | null = request.externalSessionId ?? null;
+    let latestUsage: TurnUsageSummary | undefined;
+    let emittedUsage = false;
+    let errorMessage: string | null = null;
+    let sawDeltas = false;
+    let toolSeq = 0;
+
+    const recordUsage = (raw: unknown) => {
+      const rec = asRecord(raw);
+      if (!rec) return;
+      const usage: TurnUsageSummary = {
+        inputTokens: Math.floor(asNumber(rec.inputTokens ?? rec.input_tokens)),
+        outputTokens: Math.floor(asNumber(rec.outputTokens ?? rec.output_tokens)),
+        cacheReadTokens: Math.floor(
+          asNumber(rec.cacheReadTokens ?? rec.cache_read_tokens ?? rec.cached_tokens),
+        ),
+        cacheWriteTokens: Math.floor(
+          asNumber(rec.cacheWriteTokens ?? rec.cache_write_tokens),
+        ),
+        estimatedCostUsd: asNumber(rec.estimatedCostUsd ?? rec.cost_usd ?? rec.cost),
+      };
+      if (
+        usage.inputTokens === 0 &&
+        usage.outputTokens === 0 &&
+        usage.cacheReadTokens === 0 &&
+        usage.cacheWriteTokens === 0 &&
+        usage.estimatedCostUsd === 0
+      ) {
+        return;
+      }
+      latestUsage = usage;
+      if (!emittedUsage) {
+        emittedUsage = true;
+        emit({
+          type: 'usage_recorded',
+          sessionId: request.sessionId,
+          turnId: request.turnId,
+          accountId: request.accountId,
+          harness: this.harness,
+          tier: request.tier,
+          model: request.model,
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+          cacheReadTokens: usage.cacheReadTokens,
+          cacheWriteTokens: usage.cacheWriteTokens,
+          estimatedCostUsd: usage.estimatedCostUsd,
+          timestamp: new Date().toISOString(),
+        });
+      }
+    };
+
+    return {
+      feedStdoutLine(rawLine: string) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) {
+          return;
+        }
+
+        if (!looksLikeRawJsonBlob(trimmed)) {
+          textChunks.push(rawLine);
+          emit({
+            type: 'assistant_delta',
+            sessionId: request.sessionId,
+            turnId: request.turnId,
+            messageId,
+            delta: `${rawLine}\n`,
+            timestamp: new Date().toISOString(),
+          });
+          return;
+        }
+
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          // Do not leak malformed/partial JSON event blobs into assistant prose
+          return;
+        }
+
+        const root = asRecord(parsed);
+        if (!root) {
+          return;
+        }
+
+        const data = asRecord(root.data) ?? root;
+        const sid =
+          asString(root.sessionId) ??
+          asString(root.session_id) ??
+          asString(root.conversation_id) ??
+          asString(root.conversationId) ??
+          asString(data.sessionId) ??
+          asString(data.session_id) ??
+          asString(data.conversation_id);
+        if (sid?.trim()) {
+          externalSessionId = sid.trim();
+        }
+
+        const type = asString(root.type) ?? asString(root.eventType) ?? '';
+
+        if (
+          type === 'assistant.message_delta' ||
+          type === 'message_delta' ||
+          type === 'assistant_delta'
+        ) {
+          const delta =
+            asString(data.deltaContent) ??
+            asString(data.delta) ??
+            asString(data.content) ??
+            asString(root.delta);
+          if (delta) {
+            sawDeltas = true;
+            textChunks.push(delta);
+            emit({
+              type: 'assistant_delta',
+              sessionId: request.sessionId,
+              turnId: request.turnId,
+              messageId,
+              delta,
+              timestamp: new Date().toISOString(),
+            });
+          }
+          return;
+        }
+
+        if (
+          type === 'assistant.reasoning_delta' ||
+          type === 'reasoning_delta' ||
+          type === 'thought_delta' ||
+          type === 'assistant.reasoning' ||
+          type === 'thought'
+        ) {
+          const delta =
+            asString(data.deltaContent) ??
+            asString(data.delta) ??
+            asString(data.content) ??
+            asString(root.content);
+          if (delta) {
+            thoughtChunks.push(delta);
+            emit({
+              type: 'thought_delta',
+              sessionId: request.sessionId,
+              turnId: request.turnId,
+              delta,
+              timestamp: new Date().toISOString(),
+            });
+          }
+          return;
+        }
+
+        if (type === 'assistant.message' || type === 'message' || type === 'assistant') {
+          const content = asString(data.content) ?? asString(root.content);
+          if (content && !sawDeltas) {
+            textChunks.push(content);
+            emit({
+              type: 'assistant_delta',
+              sessionId: request.sessionId,
+              turnId: request.turnId,
+              messageId,
+              delta: content,
+              timestamp: new Date().toISOString(),
+            });
+          }
+          if (data.usage ?? root.usage) {
+            recordUsage(data.usage ?? root.usage);
+          }
+          return;
+        }
+
+        if (type === 'tool.execution_start' || type === 'tool_call') {
+          toolSeq += 1;
+          const toolCallId =
+            asString(data.toolCallId) ??
+            asString(data.tool_call_id) ??
+            asString(data.id) ??
+            `copilot-tool-${toolSeq}`;
+          const toolName =
+            asString(data.toolName) ??
+            asString(data.tool_name) ??
+            asString(data.name) ??
+            'tool';
+          toolNamesById.set(toolCallId, toolName);
+          emit({
+            type: 'tool_call',
+            sessionId: request.sessionId,
+            turnId: request.turnId,
+            toolCallId,
+            toolName,
+            input: data.arguments ?? data.args ?? data.input,
+            timestamp: new Date().toISOString(),
+          });
+          return;
+        }
+
+        if (type === 'tool.execution_complete' || type === 'tool_result') {
+          toolSeq += 1;
+          const toolCallId =
+            asString(data.toolCallId) ??
+            asString(data.tool_call_id) ??
+            asString(data.id) ??
+            `copilot-tool-${toolSeq}`;
+          const toolName =
+            asString(data.toolName) ??
+            asString(data.tool_name) ??
+            asString(data.name) ??
+            toolNamesById.get(toolCallId) ??
+            'tool';
+          const failed =
+            data.success === false ||
+            data.status === 'failed' ||
+            Boolean(data.error);
+          const resultVal = data.result ?? data.output ?? data.content;
+          emit({
+            type: 'tool_result',
+            sessionId: request.sessionId,
+            turnId: request.turnId,
+            toolCallId,
+            toolName,
+            status: failed ? 'failed' : 'completed',
+            output: resultVal,
+            error: failed
+              ? asString(asRecord(data.error)?.message) ??
+                asString(data.error) ??
+                'Tool execution failed'
+              : null,
+            timestamp: new Date().toISOString(),
+          });
+          return;
+        }
+
+        if (type === 'result' || type === 'session.usage' || type === 'usage') {
+          if (data.usage ?? root.usage ?? root.inputTokens ?? root.input_tokens) {
+            recordUsage(data.usage ?? root.usage ?? data);
+          }
+          const content =
+            asString(data.content) ?? asString(data.result) ?? asString(root.result);
+          if (content && textChunks.length === 0) {
+            textChunks.push(content);
+            emit({
+              type: 'assistant_delta',
+              sessionId: request.sessionId,
+              turnId: request.turnId,
+              messageId,
+              delta: content,
+              timestamp: new Date().toISOString(),
+            });
+          }
+          return;
+        }
+
+        if (type === 'error' || type === 'session.error') {
+          const errRec = asRecord(data.error ?? root.error);
+          errorMessage =
+            asString(errRec?.message) ??
+            asString(data.message) ??
+            asString(root.message) ??
+            asString(root.error) ??
+            'Copilot CLI error';
+        }
+      },
+
+      finalize(): HarnessParseSummary {
+        return {
+          finalText: textChunks.join('').trim(),
+          thought: thoughtChunks.join('').trim() || null,
+          externalSessionId,
+          usage: latestUsage,
+          errorMessage,
+          emittedUsage,
+        };
+      },
+    };
+  }
+}

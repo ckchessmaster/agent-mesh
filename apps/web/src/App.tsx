@@ -1,0 +1,719 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { Attachment, RoutingTier, SessionMode, ShipPolicyMode } from '@agentmesh/shared';
+import { AlertCircle, X } from 'lucide-react';
+import { apiClient } from './api/client';
+import type {
+  DiffResultDto,
+  MessageDto,
+  ProviderStatusItem,
+  RepoDto,
+  RoutingPolicyDto,
+  SessionArtifactDto,
+  SessionDto,
+  ShipStatusResponse,
+  StartShipInput,
+  WorkHoursOverride,
+} from './api/types';
+import { AuthProvider, useAuth } from './auth/AuthProvider';
+import { BatchDispatchModal } from './components/BatchDispatchModal';
+import { ChatView } from './components/ChatView';
+import { Composer } from './components/Composer';
+import { NewSessionModal } from './components/NewSessionModal';
+import { RepoModal } from './components/RepoModal';
+import { RoutingConsole } from './components/RoutingConsole';
+import { SideDrawer, type DrawerTab } from './components/SideDrawer';
+import { Sidebar } from './components/Sidebar';
+import { TopBar } from './components/TopBar';
+import { usePushNotifications } from './hooks/usePushNotifications';
+import { useSessionStream } from './hooks/useSessionStream';
+import { useTheme } from './hooks/useTheme';
+
+function readInitialUrlState(): { sessionId: string | null; view: 'chat' | 'routing' } {
+  if (typeof window === 'undefined') return { sessionId: null, view: 'chat' };
+  const params = new URLSearchParams(window.location.search);
+  const view = params.get('view') === 'routing' ? 'routing' : 'chat';
+  const sessionId = params.get('session');
+  return { sessionId, view };
+}
+
+function WorkspaceShell() {
+  const { authenticated, config, user, token, signOut } = useAuth();
+  const { theme, toggleTheme } = useTheme();
+  const { pushState, busy: pushBusy, error: pushError, togglePush } =
+    usePushNotifications(authenticated);
+
+  const initialUrl = useMemo(readInitialUrlState, []);
+  const [activeView, setActiveView] = useState<'chat' | 'routing'>(initialUrl.view);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+  );
+  const [rightDrawerOpen, setRightDrawerOpen] = useState(false);
+  const [rightDrawerTab, setRightDrawerTab] = useState<DrawerTab>('spec');
+
+  // Global server data
+  const [serverHealthy, setServerHealthy] = useState(true);
+  const [repos, setRepos] = useState<RepoDto[]>([]);
+  const [selectedRepoFilter, setSelectedRepoFilter] = useState<string | null>(null);
+  const [sessions, setSessions] = useState<SessionDto[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(initialUrl.sessionId);
+
+  // Active session detail
+  const [messages, setMessages] = useState<MessageDto[]>([]);
+  const [artifacts, setArtifacts] = useState<SessionArtifactDto[]>([]);
+  const [sessionLoading, setSessionLoading] = useState(false);
+
+  // Diff & Ship state
+  const [diff, setDiff] = useState<DiffResultDto | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
+
+  const [shipStatus, setShipStatus] = useState<ShipStatusResponse | null>(null);
+  const [shipLoading, setShipLoading] = useState(false);
+  const [shipError, setShipError] = useState<string | null>(null);
+
+  // Providers & Routing policy
+  const [providerStatuses, setProviderStatuses] = useState<ProviderStatusItem[]>([]);
+  const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicyDto | null>(null);
+  const [workHoursOverride, setWorkHoursOverride] = useState<WorkHoursOverride>('auto');
+  const [workHoursBusy, setWorkHoursBusy] = useState(false);
+
+  // Modals & notifications
+  const [repoModalState, setRepoModalState] = useState<{ open: boolean; repo: RepoDto | null }>({
+    open: false,
+    repo: null,
+  });
+  const [newSessionOpen, setNewSessionOpen] = useState(false);
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [bannerError, setBannerError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (pushError) setBannerError(pushError);
+  }, [pushError]);
+
+  // Sync URL query params
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    if (activeView === 'routing') {
+      url.searchParams.set('view', 'routing');
+    } else {
+      url.searchParams.delete('view');
+    }
+    if (activeSessionId) {
+      url.searchParams.set('session', activeSessionId);
+    } else {
+      url.searchParams.delete('session');
+    }
+    window.history.replaceState({}, '', url.toString());
+  }, [activeView, activeSessionId]);
+
+  // Listen for Service Worker notification navigation messages
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handler = (event: MessageEvent) => {
+      const data = event.data as { type?: string; sessionId?: string | null } | undefined;
+      if (data?.type === 'agentmesh:navigate' && data.sessionId) {
+        setActiveSessionId(data.sessionId);
+        setActiveView('chat');
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handler);
+    return () => navigator.serviceWorker.removeEventListener('message', handler);
+  }, []);
+
+  const refreshRoutingAndProviders = useCallback(async (refreshBalance = false) => {
+    const [statusRes, policyRes] = await Promise.all([
+      apiClient.getProvidersStatus({ refreshBalance }),
+      apiClient.getRoutingPolicy(),
+    ]);
+    setProviderStatuses(statusRes.providers);
+    setWorkHoursOverride(statusRes.workHoursOverride);
+    setRoutingPolicy(policyRes);
+  }, []);
+
+  const refreshSessionsList = useCallback(async () => {
+    const list = await apiClient.listSessions();
+    setSessions(list);
+    return list;
+  }, []);
+
+  // Bootstrap initial workspace data
+  useEffect(() => {
+    if (!authenticated) return;
+    let active = true;
+
+    const loadAll = async () => {
+      try {
+        const [healthOk, repoList, sessionList] = await Promise.all([
+          apiClient
+            .getHealth()
+            .then(() => true)
+            .catch(() => false),
+          apiClient.listRepos(),
+          apiClient.listSessions(),
+        ]);
+        if (!active) return;
+        setServerHealthy(healthOk);
+        setRepos(repoList);
+        setSessions(sessionList);
+        setActiveSessionId((prev) => {
+          if (prev && sessionList.some((s) => s.id === prev)) return prev;
+          return sessionList[0]?.id ?? null;
+        });
+
+        await refreshRoutingAndProviders(false).catch(() => {});
+      } catch (err) {
+        if (active) {
+          setServerHealthy(false);
+          setBannerError(err instanceof Error ? err.message : 'Failed to load workspace');
+        }
+      }
+    };
+
+    void loadAll();
+    const interval = window.setInterval(() => {
+      void apiClient
+        .getHealth()
+        .then(() => setServerHealthy(true))
+        .catch(() => setServerHealthy(false));
+      void refreshRoutingAndProviders(false).catch(() => {});
+    }, 30_000);
+
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [authenticated, refreshRoutingAndProviders]);
+
+  const loadSessionDetail = useCallback(async (sessionId: string) => {
+    setSessionLoading(true);
+    try {
+      const detail = await apiClient.getSession(sessionId);
+      setMessages(detail.messages);
+      setArtifacts(detail.artifacts);
+      setSessions((prev) =>
+        prev.map((s) => (s.id === detail.session.id ? detail.session : s)),
+      );
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to load session');
+    } finally {
+      setSessionLoading(false);
+    }
+  }, []);
+
+  const refreshDiff = useCallback(async (sessionId: string) => {
+    setDiffLoading(true);
+    setDiffError(null);
+    try {
+      const res = await apiClient.getDiff(sessionId);
+      setDiff(res);
+    } catch (err) {
+      setDiffError(err instanceof Error ? err.message : 'Unable to fetch git diff');
+    } finally {
+      setDiffLoading(false);
+    }
+  }, []);
+
+  const refreshShip = useCallback(async (sessionId: string) => {
+    setShipLoading(true);
+    setShipError(null);
+    try {
+      const res = await apiClient.getShipStatus(sessionId);
+      setShipStatus(res);
+    } catch (err) {
+      if (err instanceof Error && !err.message.toLowerCase().includes('not found')) {
+        setShipError(err.message);
+      } else {
+        setShipStatus({ shipRun: null, history: [] });
+      }
+    } finally {
+      setShipLoading(false);
+    }
+  }, []);
+
+  // Load selected session detail
+  useEffect(() => {
+    if (!activeSessionId) {
+      setMessages([]);
+      setArtifacts([]);
+      setDiff(null);
+      setShipStatus(null);
+      return;
+    }
+    setDiff(null);
+    setDiffError(null);
+    setShipStatus(null);
+    setShipError(null);
+    void loadSessionDetail(activeSessionId);
+  }, [activeSessionId, loadSessionDetail]);
+
+  // Auto-load Diff or Ship tab when opened
+  useEffect(() => {
+    if (!rightDrawerOpen || !activeSessionId) return;
+    if (rightDrawerTab === 'changes') {
+      void refreshDiff(activeSessionId);
+    } else if (rightDrawerTab === 'ship') {
+      void refreshShip(activeSessionId);
+    }
+  }, [rightDrawerOpen, rightDrawerTab, activeSessionId, refreshDiff, refreshShip]);
+
+  // Live SSE Stream
+  const { streamState, connectionState } = useSessionStream(activeSessionId, token, {
+    onTurnStarted: (ev) => {
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === ev.sessionId
+            ? { ...s, status: 'running', activeProviderId: ev.accountId, phase: ev.phase }
+            : s,
+        ),
+      );
+    },
+    onArtifactUpdated: (ev) => {
+      setArtifacts((prev) => {
+        const idx = prev.findIndex((a) => a.name === ev.title || a.id === ev.artifactId);
+        const updated: SessionArtifactDto = {
+          id: ev.artifactId,
+          sessionId: ev.sessionId,
+          name: ev.title,
+          kind: ev.kind,
+          content: ev.content,
+          version: ev.version,
+          updatedAt: ev.timestamp,
+        };
+        if (idx >= 0) {
+          return prev.map((a, i) => (i === idx ? updated : a));
+        }
+        return [updated, ...prev];
+      });
+    },
+    onShipUpdated: (ev) => {
+      setShipStatus((prev) => {
+        const baseRun = prev?.shipRun;
+        const nextRun = {
+          id: ev.shipRunId,
+          sessionId: ev.sessionId,
+          branchName: baseRun?.branchName ?? '',
+          status: ev.status,
+          prNumber: ev.prNumber ?? baseRun?.prNumber ?? null,
+          prUrl: ev.prUrl ?? baseRun?.prUrl ?? null,
+          ciStatus: ev.ciStatus ?? baseRun?.ciStatus ?? 'unknown',
+          ciFixAttempts: ev.ciFixAttempts ?? baseRun?.ciFixAttempts ?? 0,
+          releaseTag: ev.releaseTag ?? baseRun?.releaseTag ?? null,
+          releaseUrl: ev.releaseUrl ?? baseRun?.releaseUrl ?? null,
+          lastError: ev.error ?? null,
+          mergedAt: baseRun?.mergedAt ?? null,
+          updatedAt: ev.timestamp,
+        };
+        return {
+          shipRun: nextRun,
+          history: prev?.history ?? [],
+        };
+      });
+      if (activeSessionId && ev.sessionId === activeSessionId) {
+        void refreshShip(activeSessionId);
+      }
+    },
+    onModelSwitched: () => {
+      if (activeSessionId) {
+        void loadSessionDetail(activeSessionId);
+      }
+    },
+    onTurnFinished: () => {
+      if (activeSessionId) {
+        void loadSessionDetail(activeSessionId);
+        if (rightDrawerOpen && rightDrawerTab === 'changes') {
+          void refreshDiff(activeSessionId);
+        }
+      }
+      void refreshSessionsList();
+      void refreshRoutingAndProviders(false).catch(() => {});
+    },
+  });
+
+  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const activeRepo = activeSession
+    ? repos.find((r) => r.id === activeSession.repoId) ?? null
+    : null;
+
+  const degradedProviderCount = providerStatuses.filter(
+    (p) =>
+      p.provider.enabled &&
+      (p.effectiveHealthState === 'cooldown' || p.effectiveHealthState === 'degraded'),
+  ).length;
+
+  // Actions
+  const handleChangeWorkHours = async (override: WorkHoursOverride) => {
+    setWorkHoursBusy(true);
+    try {
+      const res = await apiClient.setWorkHoursOverride(override);
+      setWorkHoursOverride(res.workHoursOverride);
+      setRoutingPolicy(res.policy);
+      await refreshRoutingAndProviders(false);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to toggle work hours');
+    } finally {
+      setWorkHoursBusy(false);
+    }
+  };
+
+  const handleSendMessage = async (payload: {
+    content: string;
+    attachments: Attachment[];
+    mode: SessionMode;
+    routingOverride: string | null;
+  }) => {
+    if (!activeSession) return;
+    setBannerError(null);
+    try {
+      const res = await apiClient.sendMessage(activeSession.id, payload);
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === res.message.id)) return prev;
+        return [...prev, res.message];
+      });
+      setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
+      if (res.slashCommand === 'ship') {
+        setRightDrawerTab('ship');
+        setRightDrawerOpen(true);
+        void refreshShip(activeSession.id);
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to send message');
+      throw err;
+    }
+  };
+
+  const handleChangeMode = async (mode: SessionMode) => {
+    if (!activeSession) return;
+    try {
+      const updated = await apiClient.updateSession(activeSession.id, {
+        mode,
+        phase: mode === 'grill_me' ? 'grill_me' : mode === 'autopilot' ? 'implement' : 'chat',
+      });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to switch mode');
+    }
+  };
+
+  const handleChangeRouting = async (routingOverride: string | null) => {
+    if (!activeSession) return;
+    try {
+      const updated = await apiClient.switchModel(activeSession.id, { routingOverride });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to switch model');
+    }
+  };
+
+  const handleToggleHomelab = async (enabled: boolean) => {
+    if (!activeSession) return;
+    try {
+      const updated = await apiClient.updateSession(activeSession.id, {
+        homelabContextEnabled: enabled,
+      });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to toggle homelab context');
+    }
+  };
+
+  const handleCancelTurn = async () => {
+    if (!activeSession) return;
+    try {
+      await apiClient.cancelSession(activeSession.id, 'Cancelled by user');
+      await loadSessionDetail(activeSession.id);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to cancel active turn');
+    }
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    try {
+      await apiClient.deleteSession(sessionId);
+      setSessions((prev) => {
+        const next = prev.filter((s) => s.id !== sessionId);
+        if (activeSessionId === sessionId) {
+          setActiveSessionId(next[0]?.id ?? null);
+        }
+        return next;
+      });
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to delete session');
+    }
+  };
+
+  const handleSaveArtifact = async (
+    name: string,
+    kind: SessionArtifactDto['kind'],
+    content: string,
+  ) => {
+    if (!activeSession) return;
+    try {
+      const saved = await apiClient.putArtifact(activeSession.id, name, { kind, content });
+      setArtifacts((prev) => {
+        const idx = prev.findIndex((a) => a.name === saved.name);
+        return idx >= 0 ? prev.map((a, i) => (i === idx ? saved : a)) : [saved, ...prev];
+      });
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to save artifact');
+      throw err;
+    }
+  };
+
+  const handleExecuteAutopilot = async (options: {
+    tier?: RoutingTier;
+    routingOverride?: string | null;
+    shipMode: ShipPolicyMode;
+  }) => {
+    if (!activeSession) return;
+    try {
+      await apiClient.updateSession(activeSession.id, {
+        shipPolicy: { ...(activeSession.shipPolicy ?? {}), mode: options.shipMode },
+      });
+      const res = await apiClient.executeAutopilot(activeSession.id, {
+        tier: options.tier,
+        routingOverride: options.routingOverride,
+        shipPolicy: { mode: options.shipMode },
+      });
+      setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
+      await loadSessionDetail(activeSession.id);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to start autopilot');
+    }
+  };
+
+  const handleStartShip = async (input: StartShipInput) => {
+    if (!activeSession) return;
+    setShipError(null);
+    try {
+      const run = await apiClient.startShip(activeSession.id, input);
+      setShipStatus((prev) => ({
+        shipRun: run,
+        history: [run, ...(prev?.history.filter((h) => h.id !== run.id) ?? [])],
+      }));
+    } catch (err) {
+      setShipError(err instanceof Error ? err.message : 'Failed to start ship loop');
+    }
+  };
+
+  const handleCancelShip = async () => {
+    if (!activeSession) return;
+    try {
+      await apiClient.cancelShip(activeSession.id);
+      await refreshShip(activeSession.id);
+    } catch (err) {
+      setShipError(err instanceof Error ? err.message : 'Failed to cancel ship');
+    }
+  };
+
+  const isRunning = activeSession?.status === 'running' || streamState.isStreaming;
+
+  return (
+    <div className="flex h-full w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {/* Left Sidebar (Desktop collapsible + Mobile slide-over) */}
+      <Sidebar
+        open={sidebarOpen}
+        onCloseMobile={() => {
+          if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+            setSidebarOpen(false);
+          }
+        }}
+        repos={repos}
+        selectedRepoId={selectedRepoFilter}
+        onSelectRepoFilter={setSelectedRepoFilter}
+        sessions={sessions}
+        activeSessionId={activeSessionId}
+        onSelectSession={(id) => {
+          setActiveSessionId(id);
+          setActiveView('chat');
+        }}
+        onDeleteSession={(id) => void handleDeleteSession(id)}
+        onOpenNewSession={() => setNewSessionOpen(true)}
+        onOpenNewRepo={() => setRepoModalState({ open: true, repo: null })}
+        onOpenEditRepo={(repo) => setRepoModalState({ open: true, repo })}
+        onOpenBatchDispatch={() => setBatchModalOpen(true)}
+        onOpenRoutingConsole={() => setActiveView('routing')}
+        showSignOut={Boolean(config?.authEnabled)}
+        userName={user?.name ?? user?.email}
+        onSignOut={() => void signOut()}
+      />
+
+      {/* Main Column */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <TopBar
+          activeView={activeView}
+          onChangeView={setActiveView}
+          session={activeSession}
+          repo={activeRepo}
+          serverHealthy={serverHealthy}
+          streamConnection={connectionState}
+          workHoursOverride={workHoursOverride}
+          workHoursBusy={workHoursBusy}
+          onChangeWorkHours={(ov) => void handleChangeWorkHours(ov)}
+          degradedProviderCount={degradedProviderCount}
+          pushState={pushState}
+          pushBusy={pushBusy}
+          onTogglePush={() => void togglePush()}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onToggleSidebar={() => setSidebarOpen((p) => !p)}
+          rightDrawerOpen={rightDrawerOpen}
+          onToggleRightDrawer={() => setRightDrawerOpen((p) => !p)}
+        />
+
+        {bannerError && (
+          <div className="flex items-center justify-between gap-2 border-b border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs text-rose-400">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span>{bannerError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setBannerError(null)}
+              className="rounded p-0.5 hover:bg-rose-500/20"
+              aria-label="Dismiss error"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {activeView === 'routing' ? (
+          <RoutingConsole
+            providerStatuses={providerStatuses}
+            policy={routingPolicy}
+            workHoursOverride={workHoursOverride}
+            onChangeWorkHours={handleChangeWorkHours}
+            onRefreshAll={refreshRoutingAndProviders}
+          />
+        ) : (
+          <div className="flex min-h-0 flex-1">
+            {/* Center Chat Column */}
+            <div className="flex min-w-0 flex-1 flex-col">
+              <ChatView
+                session={activeSession}
+                repo={activeRepo}
+                reposCount={repos.length}
+                messages={messages}
+                streamState={streamState}
+                loading={sessionLoading}
+                onQuickPrompt={(prompt, mode) => {
+                  if (!activeSession) return;
+                  void handleSendMessage({
+                    content: prompt,
+                    attachments: [],
+                    mode: mode ?? activeSession.mode,
+                    routingOverride: activeSession.routingOverride,
+                  });
+                }}
+                onOpenNewSession={() => setNewSessionOpen(true)}
+                onOpenNewRepo={() => setRepoModalState({ open: true, repo: null })}
+                onOpenBatchDispatch={() => setBatchModalOpen(true)}
+              />
+
+              <Composer
+                session={activeSession}
+                providerStatuses={providerStatuses}
+                isRunning={isRunning}
+                onSend={handleSendMessage}
+                onChangeMode={handleChangeMode}
+                onChangeRouting={handleChangeRouting}
+                onToggleHomelab={handleToggleHomelab}
+                onCancel={handleCancelTurn}
+              />
+            </div>
+
+            {/* Right Inspector Drawer (Spec / Changes / Ship) */}
+            <SideDrawer
+              open={rightDrawerOpen}
+              onClose={() => setRightDrawerOpen(false)}
+              activeTab={rightDrawerTab}
+              onChangeTab={setRightDrawerTab}
+              session={activeSession}
+              artifacts={artifacts}
+              onSaveArtifact={handleSaveArtifact}
+              onExecuteAutopilot={handleExecuteAutopilot}
+              diff={diff}
+              diffLoading={diffLoading}
+              diffError={diffError}
+              onRefreshDiff={async () => {
+                if (activeSessionId) await refreshDiff(activeSessionId);
+              }}
+              shipStatus={shipStatus}
+              shipLoading={shipLoading}
+              shipError={shipError}
+              onRefreshShip={async () => {
+                if (activeSessionId) await refreshShip(activeSessionId);
+              }}
+              onStartShip={handleStartShip}
+              onCancelShip={handleCancelShip}
+            />
+          </div>
+        )}
+      </div>
+
+      {/* Modals */}
+      {repoModalState.open && (
+        <RepoModal
+          repo={repoModalState.repo}
+          onClose={() => setRepoModalState({ open: false, repo: null })}
+          onSaved={(saved) => {
+            setRepos((prev) => {
+              const exists = prev.some((r) => r.id === saved.id);
+              return exists
+                ? prev.map((r) => (r.id === saved.id ? saved : r))
+                : [...prev, saved].sort((a, b) => a.name.localeCompare(b.name));
+            });
+            setRepoModalState({ open: false, repo: null });
+          }}
+          onDeleted={(repoId) => {
+            setRepos((prev) => prev.filter((r) => r.id !== repoId));
+            setSessions((prev) => prev.filter((s) => s.repoId !== repoId));
+            if (selectedRepoFilter === repoId) setSelectedRepoFilter(null);
+          }}
+        />
+      )}
+
+      {newSessionOpen && (
+        <NewSessionModal
+          repos={repos}
+          defaultRepoId={selectedRepoFilter ?? activeSession?.repoId ?? null}
+          providerStatuses={providerStatuses}
+          onClose={() => setNewSessionOpen(false)}
+          onCreated={(session) => {
+            setSessions((prev) => [session, ...prev]);
+            setActiveSessionId(session.id);
+            setActiveView('chat');
+            setNewSessionOpen(false);
+          }}
+          onRequestAddRepo={() => setRepoModalState({ open: true, repo: null })}
+        />
+      )}
+
+      {batchModalOpen && (
+        <BatchDispatchModal
+          repos={repos}
+          defaultRepoId={selectedRepoFilter ?? activeSession?.repoId ?? null}
+          providerStatuses={providerStatuses}
+          onClose={() => setBatchModalOpen(false)}
+          onDispatched={(createdSessions) => {
+            setSessions((prev) => [...createdSessions, ...prev]);
+            if (createdSessions[0]) {
+              setActiveSessionId(createdSessions[0].id);
+              setActiveView('chat');
+            }
+            setBatchModalOpen(false);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+export function App() {
+  return (
+    <AuthProvider>
+      <WorkspaceShell />
+    </AuthProvider>
+  );
+}

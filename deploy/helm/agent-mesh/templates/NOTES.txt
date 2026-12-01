@@ -1,0 +1,19 @@
+AgentMesh v3 has been deployed into namespace "{{ .Release.Namespace }}".
+
+{{- if .Values.ingress.enabled }}
+  URL: https://{{ .Values.ingress.host }}
+{{- else }}
+  Port-forward the web UI locally:
+    kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "agent-mesh.webServiceName" . }} 8080:{{ .Values.web.servicePort }}
+{{- end }}
+
+Verify server readiness and connected runner:
+  kubectl -n {{ .Release.Namespace }} get pods
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "agent-mesh.serverServiceName" . }} -- \
+    node -e "fetch('http://127.0.0.1:{{ .Values.server.port }}/readyz').then(r=>r.text()).then(console.log)"
+
+{{- if .Values.runner.enabled }}
+Authenticate CLI harnesses inside the warm runner pod (persisted under /workspaces/.state):
+  kubectl -n {{ .Release.Namespace }} exec -it deploy/{{ include "agent-mesh.runnerName" . }} -c runner -- bash
+  # Inside the pod: copilot login | claude auth | codex login | agy login
+{{- end }}

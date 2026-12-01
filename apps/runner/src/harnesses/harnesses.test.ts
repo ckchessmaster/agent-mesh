@@ -1,0 +1,718 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  RunnerTurnEventSchema,
+  type HarnessType,
+  type RunnerTurnEvent,
+} from '@agentmesh/shared';
+import { isProcessAlive } from '../process/kill-tree.js';
+import type { TurnExecutionRequest } from '../runner-daemon.js';
+import {
+  HarnessTurnExecutor,
+  classifyHarnessError,
+  isolateCopilotEnvironment,
+  type HarnessTurnRequest,
+} from './index.js';
+
+const execFileAsync = promisify(execFile);
+
+async function writeStubCli(
+  dir: string,
+  name: string,
+  bodyJs: string,
+): Promise<string> {
+  const filename = name.endsWith('.cjs') ? name : `${name}.cjs`;
+  const filePath = path.join(dir, filename);
+  const content = `#!${process.execPath}\n${bodyJs}\n`;
+  await fs.writeFile(filePath, content, { encoding: 'utf8', mode: 0o755 });
+  await fs.chmod(filePath, 0o755);
+  return filePath;
+}
+
+function makeTurnRequest(
+  worktreePath: string,
+  overrides: Partial<HarnessTurnRequest> = {},
+): HarnessTurnRequest {
+  return {
+    type: 'dispatch_turn',
+    requestId: 'req-1',
+    sessionId: 'sess-1',
+    turnId: 'turn-1',
+    repoLocalPath: worktreePath,
+    repoRemoteUrl: 'https://github.com/acme/repo.git',
+    worktreePath,
+    branchName: 'mesh/sess-1',
+    baseBranch: 'main',
+    harness: 'claude',
+    accountId: 'acct-1',
+    model: 'claude-sonnet-4-5',
+    tier: 'workhorse',
+    phase: 'implement',
+    mode: 'autopilot',
+    prompt: 'Implement the feature',
+    attachmentPaths: [],
+    runnerId: 'runner-test',
+    ...overrides,
+  };
+}
+
+describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
+  let rootDir: string;
+  let binDir: string;
+  let worktreeDir: string;
+  let stateDir: string;
+
+  beforeEach(async () => {
+    rootDir = path.resolve(
+      process.cwd(),
+      `.test-tmp-harnesses-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    );
+    binDir = path.join(rootDir, 'bin');
+    worktreeDir = path.join(rootDir, 'worktree');
+    stateDir = path.join(rootDir, 'state');
+    await Promise.all([
+      fs.mkdir(binDir, { recursive: true }),
+      fs.mkdir(worktreeDir, { recursive: true }),
+      fs.mkdir(stateDir, { recursive: true }),
+    ]);
+  });
+
+  afterEach(async () => {
+    await fs.rm(rootDir, { recursive: true, force: true });
+  });
+
+  it('claude adapter: streams JSONL events, captures session_id & usage, passes --resume and custom ANTHROPIC_BASE_URL', async () => {
+    const captureFile = path.join(rootDir, 'claude-capture.json');
+    const stubBin = await writeStubCli(
+      binDir,
+      'fake-claude',
+      `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+        argv: process.argv.slice(2),
+        env: {
+          ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL,
+          ANTHROPIC_AUTH_TOKEN: process.env.ANTHROPIC_AUTH_TOKEN,
+          CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+        },
+      }));
+      const lines = [
+        { type: 'system', subtype: 'init', session_id: 'claude-sess-xyz' },
+        {
+          type: 'assistant',
+          session_id: 'claude-sess-xyz',
+          message: {
+            content: [
+              { type: 'thinking', thinking: 'Planning edits...' },
+              { type: 'tool_use', id: 'tu_1', name: 'Bash', input: { command: 'npm test' } },
+              { type: 'text', text: 'All tests pass.' },
+            ],
+          },
+        },
+        {
+          type: 'user',
+          message: {
+            content: [
+              { type: 'tool_result', tool_use_id: 'tu_1', content: 'ok', is_error: false },
+            ],
+          },
+        },
+        {
+          type: 'result',
+          subtype: 'success',
+          session_id: 'claude-sess-xyz',
+          result: 'All tests pass.',
+          duration_ms: 420,
+          total_cost_usd: 0.0125,
+          usage: {
+            input_tokens: 1200,
+            output_tokens: 350,
+            cache_read_input_tokens: 800,
+            cache_creation_input_tokens: 100,
+          },
+        },
+      ];
+      for (const l of lines) process.stdout.write(JSON.stringify(l) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stubBin },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const req = makeTurnRequest(worktreeDir, {
+      harness: 'claude',
+      model: 'qwen3.8-flash-next',
+      mode: 'autopilot',
+      externalSessionId: 'prev-claude-sess',
+      cliProfile: 'onprem-qwen',
+      baseUrl: 'http://127.0.0.1:11434/anthropic',
+      env: { ANTHROPIC_AUTH_TOKEN: 'spence-token-123' },
+    });
+
+    const result = await executor.executeTurn(
+      req,
+      (e) => {
+        RunnerTurnEventSchema.parse(e);
+        events.push(e);
+      },
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('completed');
+    expect(result.externalSessionId).toBe('claude-sess-xyz');
+    expect(result.finalText).toBe('All tests pass.');
+    expect(result.usage).toEqual({
+      inputTokens: 1200,
+      outputTokens: 350,
+      cacheReadTokens: 800,
+      cacheWriteTokens: 100,
+      estimatedCostUsd: 0.0125,
+    });
+
+    const captured = JSON.parse(await fs.readFile(captureFile, 'utf8'));
+    expect(captured.argv).toContain('-p');
+    expect(captured.argv).toContain('--output-format');
+    expect(captured.argv).toContain('stream-json');
+    expect(captured.argv).toContain('--verbose');
+    expect(captured.argv).toContain('--resume');
+    expect(captured.argv).toContain('prev-claude-sess');
+    expect(captured.argv).toContain('--model');
+    expect(captured.argv).toContain('qwen3.8-flash-next');
+    expect(captured.argv).toContain('--dangerously-skip-permissions');
+    expect(captured.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:11434/anthropic');
+    expect(captured.env.ANTHROPIC_AUTH_TOKEN).toBe('spence-token-123');
+    expect(captured.env.CLAUDE_CONFIG_DIR).toContain(path.join('claude', 'onprem-qwen'));
+
+    const types = events.map((e) => e.type);
+    expect(types).toContain('turn_started');
+    expect(types).toContain('thought_delta');
+    expect(types).toContain('tool_call');
+    expect(types).toContain('tool_result');
+    expect(types).toContain('assistant_delta');
+    expect(types).toContain('usage_recorded');
+    expect(types).toContain('assistant_message');
+    expect(types).toContain('turn_completed');
+  });
+
+  it('codex adapter: parses thread.started, item.completed, turn.completed and passes resume + OPENAI_BASE_URL', async () => {
+    const captureFile = path.join(rootDir, 'codex-capture.json');
+    const stubBin = await writeStubCli(
+      binDir,
+      'fake-codex',
+      `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+        argv: process.argv.slice(2),
+        env: {
+          OPENAI_BASE_URL: process.env.OPENAI_BASE_URL,
+          OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+          CODEX_HOME: process.env.CODEX_HOME,
+        },
+      }));
+      const lines = [
+        { type: 'thread.started', thread_id: 'thr_codex_999' },
+        { type: 'turn.started' },
+        { type: 'item.completed', item: { id: 'r1', type: 'reasoning', text: 'Checking repo status' } },
+        { type: 'item.started', item: { id: 'c1', type: 'command_execution', command: 'git status', status: 'in_progress' } },
+        { type: 'item.completed', item: { id: 'c1', type: 'command_execution', command: 'git status', aggregated_output: 'clean', exit_code: 0, status: 'completed' } },
+        { type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Codex finished cleanly.' } },
+        { type: 'turn.completed', usage: { input_tokens: 900, cached_input_tokens: 200, output_tokens: 150 } },
+      ];
+      for (const l of lines) process.stdout.write(JSON.stringify(l) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { codex: stubBin },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const req = makeTurnRequest(worktreeDir, {
+      harness: 'codex',
+      model: 'gpt-5.3-codex',
+      externalSessionId: 'thr_old_1',
+      cliProfile: 'codex-work',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      env: { OPENAI_API_KEY: 'sk-local-key' },
+    });
+
+    const result = await executor.executeTurn(
+      req,
+      (e) => {
+        RunnerTurnEventSchema.parse(e);
+        events.push(e);
+      },
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('completed');
+    expect(result.externalSessionId).toBe('thr_codex_999');
+    expect(result.finalText).toBe('Codex finished cleanly.');
+    expect(result.usage).toEqual({
+      inputTokens: 900,
+      outputTokens: 150,
+      cacheReadTokens: 200,
+      cacheWriteTokens: 0,
+      estimatedCostUsd: 0,
+    });
+
+    const captured = JSON.parse(await fs.readFile(captureFile, 'utf8'));
+    expect(captured.argv.slice(0, 4)).toEqual(['exec', 'resume', 'thr_old_1', '--json']);
+    expect(captured.argv).toContain('-m');
+    expect(captured.argv).toContain('gpt-5.3-codex');
+    expect(captured.argv).toContain('--full-auto');
+    expect(captured.env.OPENAI_BASE_URL).toBe('http://127.0.0.1:11434/v1');
+    expect(captured.env.OPENAI_API_KEY).toBe('sk-local-key');
+    expect(captured.env.CODEX_HOME).toContain(path.join('codex', 'codex-work'));
+
+    const toolCall = events.find((e) => e.type === 'tool_call');
+    const toolResult = events.find((e) => e.type === 'tool_result');
+    expect(toolCall?.type === 'tool_call' && toolCall.toolName).toBe('command_execution');
+    expect(toolResult?.type === 'tool_result' && toolResult.status).toBe('completed');
+  });
+
+  it('copilot adapter: strips GH_TOKEN/GITHUB_TOKEN & classic ghp_ PATs, injects only Copilot OAuth token, and parses JSONL stream', async () => {
+    const captureFile = path.join(rootDir, 'copilot-capture.json');
+    const stubBin = await writeStubCli(
+      binDir,
+      'fake-copilot',
+      `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+        argv: process.argv.slice(2),
+        env: {
+          GH_TOKEN: process.env.GH_TOKEN ?? null,
+          GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null,
+          COPILOT_GITHUB_TOKEN: process.env.COPILOT_GITHUB_TOKEN ?? null,
+          AGENTMESH_PERSONA_GITHUB_TOKEN: process.env.AGENTMESH_PERSONA_GITHUB_TOKEN ?? null,
+          COPILOT_HOME: process.env.COPILOT_HOME ?? null,
+        },
+      }));
+      const lines = [
+        { type: 'session.start', data: { sessionId: 'cop-sess-42' } },
+        { type: 'assistant.reasoning_delta', data: { deltaContent: 'Analyzing diff...' } },
+        { type: 'tool.execution_start', data: { toolCallId: 'tc_1', toolName: 'view', arguments: { path: 'README.md' } } },
+        { type: 'tool.execution_complete', data: { toolCallId: 'tc_1', toolName: 'view', success: true, result: '# Repo' } },
+        { type: 'assistant.message_delta', data: { deltaContent: 'Hello ' } },
+        { type: 'assistant.message_delta', data: { deltaContent: 'from Copilot!' } },
+        { type: 'result', data: { usage: { inputTokens: 400, outputTokens: 80, cacheReadTokens: 50 } } },
+      ];
+      for (const l of lines) process.stdout.write(JSON.stringify(l) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { copilot: stubBin },
+      baseEnv: {
+        ...process.env,
+        GH_TOKEN: 'ghp_classic_pat_must_never_leak',
+        GITHUB_TOKEN: 'ghp_another_classic_pat',
+        COPILOT_GITHUB_TOKEN: 'ghp_poisoned_classic_pat',
+      },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const req = makeTurnRequest(worktreeDir, {
+      harness: 'copilot',
+      model: 'claude-sonnet-4.5',
+      mode: 'autopilot',
+      externalSessionId: 'cop-prev-1',
+      cliProfile: 'copilot-pro',
+      env: {
+        COPILOT_OAUTH_TOKEN: 'gho_valid_copilot_oauth_token_123',
+      },
+    });
+
+    const result = await executor.executeTurn(
+      req,
+      (e) => {
+        RunnerTurnEventSchema.parse(e);
+        events.push(e);
+      },
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('completed');
+    expect(result.externalSessionId).toBe('cop-sess-42');
+    expect(result.finalText).toBe('Hello from Copilot!');
+    expect(result.usage?.inputTokens).toBe(400);
+    expect(result.usage?.outputTokens).toBe(80);
+
+    const captured = JSON.parse(await fs.readFile(captureFile, 'utf8'));
+    // Auth isolation verification
+    expect(captured.env.GH_TOKEN).toBeNull();
+    expect(captured.env.GITHUB_TOKEN).toBeNull();
+    expect(captured.env.COPILOT_GITHUB_TOKEN).toBe('gho_valid_copilot_oauth_token_123');
+    expect(captured.env.AGENTMESH_PERSONA_GITHUB_TOKEN).toBe('ghp_classic_pat_must_never_leak');
+    expect(captured.env.COPILOT_HOME).toContain(path.join('copilot', 'copilot-pro'));
+
+    // Flags verification
+    expect(captured.argv).toContain('--resume');
+    expect(captured.argv).toContain('cop-prev-1');
+    expect(captured.argv).toContain('--model');
+    expect(captured.argv).toContain('claude-sonnet-4.5');
+    expect(captured.argv).toContain('--allow-all-tools');
+    expect(captured.argv).toContain('--autopilot');
+
+    // Also verify isolateCopilotEnvironment strips poisoned classic PAT when no OAuth token is present
+    const strippedEnv = await isolateCopilotEnvironment({
+      baseEnv: {
+        GH_TOKEN: 'ghp_repo_pat',
+        GITHUB_TOKEN: 'ghp_repo_pat',
+        COPILOT_GITHUB_TOKEN: 'ghp_repo_pat',
+      },
+      stateRoot: stateDir,
+    });
+    expect(strippedEnv.GH_TOKEN).toBeUndefined();
+    expect(strippedEnv.GITHUB_TOKEN).toBeUndefined();
+    expect(strippedEnv.COPILOT_GITHUB_TOKEN).toBeUndefined();
+  });
+
+  it('agy adapter: isolates XDG_CONFIG_HOME/HOME under STATE_ROOT, passes --resume & OAuth token, and parses stream-json', async () => {
+    const captureFile = path.join(rootDir, 'agy-capture.json');
+    const stubBin = await writeStubCli(
+      binDir,
+      'fake-agy',
+      `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+        argv: process.argv.slice(2),
+        env: {
+          ANTIGRAVITY_OAUTH_TOKEN: process.env.ANTIGRAVITY_OAUTH_TOKEN ?? null,
+          XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME ?? null,
+          HOME: process.env.HOME ?? null,
+        },
+      }));
+      const lines = [
+        { event: 'init', conversation_id: 'agy-conv-777' },
+        { event: 'step_update', step_update: { step_type: 'agent_response', thinking_delta: 'Thinking in agy...' } },
+        { event: 'step_update', step_update: { step_type: 'tool', step_id: 'st-1', tool_name: 'read_file', state: 'RUNNING', tool_info: { parameters: { path: 'src/app.ts' } } } },
+        { event: 'step_update', step_update: { step_type: 'tool', step_id: 'st-1', tool_name: 'read_file', state: 'DONE', tool_info: { output: 'export const x = 1;' } } },
+        { event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'Agy completed the task.', state: 'DONE', usage: { input_tokens: 550, output_tokens: 120 } } },
+      ];
+      for (const l of lines) process.stdout.write(JSON.stringify(l) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { agy: stubBin },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const req = makeTurnRequest(worktreeDir, {
+      harness: 'agy',
+      model: 'gemini-3-pro',
+      externalSessionId: 'agy-conv-old',
+      cliProfile: 'agy-account-2',
+      env: { ANTIGRAVITY_OAUTH_TOKEN: 'agy-oauth-secret' },
+    });
+
+    const result = await executor.executeTurn(
+      req,
+      (e) => {
+        RunnerTurnEventSchema.parse(e);
+        events.push(e);
+      },
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('completed');
+    expect(result.externalSessionId).toBe('agy-conv-777');
+    expect(result.finalText).toBe('Agy completed the task.');
+    expect(result.usage?.inputTokens).toBe(550);
+    expect(result.usage?.outputTokens).toBe(120);
+
+    const captured = JSON.parse(await fs.readFile(captureFile, 'utf8'));
+    expect(captured.argv).toContain('--resume');
+    expect(captured.argv).toContain('agy-conv-old');
+    expect(captured.argv).toContain('--model');
+    expect(captured.argv).toContain('gemini-3-pro');
+    expect(captured.argv).toContain('--output-format');
+    expect(captured.argv).toContain('stream-json');
+    expect(captured.env.ANTIGRAVITY_OAUTH_TOKEN).toBe('agy-oauth-secret');
+    expect(captured.env.XDG_CONFIG_HOME).toContain(path.join(stateDir, 'agy', 'agy-account-2'));
+    expect(captured.env.HOME).toContain(path.join(stateDir, 'agy', 'agy-account-2'));
+    expect(events.some((e) => e.type === 'thought_delta')).toBe(true);
+    expect(events.some((e) => e.type === 'tool_call')).toBe(true);
+    expect(events.some((e) => e.type === 'tool_result')).toBe(true);
+    expect(events.some((e) => e.type === 'usage_recorded')).toBe(true);
+  });
+
+  it('classifies HTTP 503, 429, quota_exhausted, companion_offline, and 401 auth_failed errors accurately', async () => {
+    const stub503 = await writeStubCli(
+      binDir,
+      'fail-503',
+      `process.stderr.write('Error: HTTP 503 Service Unavailable - upstream overloaded\\n'); process.exit(1);`,
+    );
+    const stub429 = await writeStubCli(
+      binDir,
+      'fail-429',
+      `process.stderr.write('API Error 429 Too Many Requests: rate_limit_exceeded\\n'); process.exit(1);`,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stub503, codex: stub429 },
+    });
+
+    const events503: RunnerTurnEvent[] = [];
+    const res503 = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, { harness: 'claude' }),
+      (e) => events503.push(e),
+      new AbortController().signal,
+    );
+    expect(res503.status).toBe('failed');
+    expect(res503.errorCode).toBe('service_unavailable');
+    expect(res503.httpStatus).toBe(503);
+    expect(
+      events503.some(
+        (e) => e.type === 'turn_failed' && e.errorCode === 'service_unavailable' && e.httpStatus === 503,
+      ),
+    ).toBe(true);
+
+    const res429 = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, { harness: 'codex' }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(res429.status).toBe('failed');
+    expect(res429.errorCode).toBe('rate_limited');
+    expect(res429.httpStatus).toBe(429);
+
+    // Direct classifier checks for companion_offline, quota_exhausted, auth_failed
+    expect(
+      classifyHarnessError({
+        exitCode: 1,
+        signal: null,
+        aborted: false,
+        stderr: 'fetch failed: connect ECONNREFUSED 127.0.0.1:11434',
+        stdout: '',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+      }),
+    ).toMatchObject({ errorCode: 'companion_offline', httpStatus: 503, retryable: true });
+
+    expect(
+      classifyHarnessError({
+        exitCode: 1,
+        signal: null,
+        aborted: false,
+        stderr: 'insufficient_quota: credit balance depleted',
+        stdout: '',
+      }),
+    ).toMatchObject({ errorCode: 'quota_exhausted', httpStatus: 429, retryable: true });
+
+    expect(
+      classifyHarnessError({
+        exitCode: 1,
+        signal: null,
+        aborted: false,
+        stderr: 'HTTP 401 Unauthorized: invalid_api_key',
+        stdout: '',
+      }),
+    ).toMatchObject({ errorCode: 'auth_failed', httpStatus: 401, retryable: false });
+  });
+
+  it('kills the entire subprocess tree (including grandchild) on AbortSignal cancellation', async () => {
+    const childPidFile = path.join(rootDir, 'grandchild.pid');
+    const stubHang = await writeStubCli(
+      binDir,
+      'hang-cli',
+      `
+      const { spawn } = require('node:child_process');
+      const fs = require('node:fs');
+      const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      fs.writeFileSync(${JSON.stringify(childPidFile)}, String(grandchild.pid));
+      process.stdout.write(JSON.stringify({ type: 'system', session_id: 'hang-1' }) + '\\n');
+      setInterval(() => {}, 1000);
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stubHang },
+      killGraceMs: 250,
+    });
+
+    const controller = new AbortController();
+    const events: RunnerTurnEvent[] = [];
+
+    const turnPromise = executor.executeTurn(
+      makeTurnRequest(worktreeDir, { harness: 'claude' }),
+      (e) => events.push(e),
+      controller.signal,
+    );
+
+    // Wait until grandchild PID is written
+    let grandchildPid = 0;
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      try {
+        const raw = (await fs.readFile(childPidFile, 'utf8')).trim();
+        if (raw) {
+          grandchildPid = Number.parseInt(raw, 10);
+          break;
+        }
+      } catch {
+        // Keep waiting
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    expect(grandchildPid).toBeGreaterThan(0);
+    expect(isProcessAlive(grandchildPid)).toBe(true);
+
+    controller.abort('User clicked stop');
+    const result = await turnPromise;
+
+    expect(result.status).toBe('cancelled');
+    expect(result.errorCode).toBe('cancelled');
+    expect(events.some((e) => e.type === 'turn_cancelled')).toBe(true);
+    expect(isProcessAlive(grandchildPid)).toBe(false);
+  });
+
+  it('detects newly created & updated .agentmesh/spec.md living artifacts and emits artifact_updated', async () => {
+    const stubSpecWriter = await writeStubCli(
+      binDir,
+      'spec-writer',
+      `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const specDir = path.join(process.cwd(), '.agentmesh');
+      fs.mkdirSync(specDir, { recursive: true });
+      const marker = process.env.SPEC_VERSION || 'v1';
+      fs.writeFileSync(
+        path.join(specDir, 'spec.md'),
+        '# Checkout Flow Spec\\n\\nRevision: ' + marker + '\\n',
+      );
+      process.stdout.write(JSON.stringify({
+        type: 'result',
+        session_id: 'spec-sess',
+        result: 'Updated spec ' + marker,
+      }) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stubSpecWriter },
+    });
+
+    const events1: RunnerTurnEvent[] = [];
+    const res1 = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'claude',
+        env: { SPEC_VERSION: 'v1' },
+      }),
+      (e) => {
+        RunnerTurnEventSchema.parse(e);
+        events1.push(e);
+      },
+      new AbortController().signal,
+    );
+    expect(res1.status).toBe('completed');
+
+    const artifact1 = events1.find((e) => e.type === 'artifact_updated');
+    expect(artifact1?.type).toBe('artifact_updated');
+    if (artifact1?.type === 'artifact_updated') {
+      expect(artifact1.kind).toBe('spec');
+      expect(artifact1.title).toBe('Checkout Flow Spec');
+      expect(artifact1.version).toBe(1);
+      expect(artifact1.content).toContain('Revision: v1');
+    }
+
+    // Second turn modifies spec.md -> version increments to 2
+    const events2: RunnerTurnEvent[] = [];
+    await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'claude',
+        turnId: 'turn-2',
+        env: { SPEC_VERSION: 'v2' },
+      }),
+      (e) => events2.push(e),
+      new AbortController().signal,
+    );
+    const artifact2 = events2.find((e) => e.type === 'artifact_updated');
+    expect(artifact2?.type === 'artifact_updated' && artifact2.version).toBe(2);
+    expect(artifact2?.type === 'artifact_updated' && artifact2.content).toContain('Revision: v2');
+  });
+
+  it('stages local & HTTP screenshot attachments under .agentmesh/attachments/ and excludes them from git status', async () => {
+    // Initialize a real git repo in worktreeDir to verify git status stays clean
+    await execFileAsync('git', ['init'], { cwd: worktreeDir });
+
+    const localShot = path.join(rootDir, 'local-bug.png');
+    await fs.writeFile(localShot, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]));
+
+    // Start local HTTP server serving a second screenshot
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02]));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    const remoteUrl = `http://127.0.0.1:${port}/downloads/ui-screenshot.png`;
+
+    try {
+      const promptCapture = path.join(rootDir, 'prompt-capture.txt');
+      const stubBin = await writeStubCli(
+        binDir,
+        'attach-cli',
+        `
+        const fs = require('node:fs');
+        fs.writeFileSync(${JSON.stringify(promptCapture)}, JSON.stringify(process.argv.slice(2)));
+        process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5 } }) + '\\n');
+        `,
+      );
+
+      const executor = new HarnessTurnExecutor({
+        stateRoot: stateDir,
+        binaryOverrides: { codex: stubBin },
+      });
+
+      const req: HarnessTurnRequest = makeTurnRequest(worktreeDir, {
+        harness: 'codex' as HarnessType,
+        attachmentPaths: [localShot],
+        attachments: [{ url: remoteUrl, filename: 'ui-screenshot.png' }],
+      });
+
+      const res = await executor.executeTurn(
+        req as TurnExecutionRequest,
+        () => {},
+        new AbortController().signal,
+      );
+      expect(res.status).toBe('completed');
+
+      const stagedFiles = await fs.readdir(
+        path.join(worktreeDir, '.agentmesh', 'attachments'),
+      );
+      expect(stagedFiles).toContain('local-bug.png');
+      expect(stagedFiles).toContain('ui-screenshot.png');
+
+      // Codex receives native -i flags for image attachments AND prompt mentions staged paths
+      const argv: string[] = JSON.parse(await fs.readFile(promptCapture, 'utf8'));
+      expect(argv).toContain('-i');
+      expect(argv.some((a) => a.includes('local-bug.png'))).toBe(true);
+      expect(argv.some((a) => a.includes('ui-screenshot.png'))).toBe(true);
+
+      // Verify git status is completely clean (screenshots excluded via .git/info/exclude)
+      const { stdout: gitStatus } = await execFileAsync(
+        'git',
+        ['status', '--porcelain'],
+        { cwd: worktreeDir },
+      );
+      expect(gitStatus.trim()).toBe('');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

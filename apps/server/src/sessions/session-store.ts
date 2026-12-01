@@ -1,0 +1,580 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  ArtifactKind,
+  Attachment,
+  MessageRole,
+  SessionMode,
+  SessionPhase,
+  SessionStatus,
+  ShipPolicy,
+  ToolEvent,
+} from '@agentmesh/shared';
+import { and, asc, desc, eq } from 'drizzle-orm';
+import type { Database } from '../db/index.js';
+import { messages, sessionArtifacts, sessions } from '../db/schema.js';
+import type {
+  MessageRow,
+  QueuedPromptItem,
+  SessionArtifactRow,
+  SessionRow,
+} from '../db/schema.js';
+
+export interface SessionDto {
+  id: string;
+  repoId: string;
+  parentSessionId: string | null;
+  title: string;
+  mode: SessionMode;
+  phase: SessionPhase;
+  status: SessionStatus;
+  routingOverride: string | null;
+  activeProviderId: string | null;
+  nativeSessionMap: Record<string, string>;
+  branchName: string | null;
+  worktreePath: string | null;
+  homelabContextEnabled: boolean;
+  shipPolicy: Partial<ShipPolicy> | null;
+  queuedPrompts: QueuedPromptItem[];
+  consecutiveFailures: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MessageDto {
+  id: string;
+  sessionId: string;
+  role: MessageRole;
+  content: string;
+  attachments: Attachment[];
+  providerId: string | null;
+  modelId: string | null;
+  toolEvents: ToolEvent[];
+  createdAt: string;
+}
+
+export interface SessionArtifactDto {
+  id: string;
+  sessionId: string;
+  name: string;
+  kind: ArtifactKind;
+  content: string;
+  version: number;
+  updatedAt: string;
+}
+
+export interface CreateSessionRecordInput {
+  id?: string;
+  repoId: string;
+  parentSessionId?: string | null;
+  title: string;
+  mode?: SessionMode;
+  phase?: SessionPhase;
+  status?: SessionStatus;
+  routingOverride?: string | null;
+  branchName?: string | null;
+  worktreePath?: string | null;
+  homelabContextEnabled?: boolean;
+  shipPolicy?: Partial<ShipPolicy> | null;
+}
+
+export interface UpdateSessionRecordInput {
+  title?: string;
+  mode?: SessionMode;
+  phase?: SessionPhase;
+  status?: SessionStatus;
+  routingOverride?: string | null;
+  activeProviderId?: string | null;
+  nativeSessionMap?: Record<string, string>;
+  branchName?: string | null;
+  worktreePath?: string | null;
+  homelabContextEnabled?: boolean;
+  shipPolicy?: Partial<ShipPolicy> | null;
+  queuedPrompts?: QueuedPromptItem[];
+  consecutiveFailures?: number;
+}
+
+export interface AppendMessageInput {
+  id?: string;
+  sessionId: string;
+  role: MessageRole;
+  content: string;
+  attachments?: Attachment[];
+  providerId?: string | null;
+  modelId?: string | null;
+  toolEvents?: ToolEvent[];
+}
+
+export interface UpsertArtifactInput {
+  kind?: ArtifactKind;
+  content: string;
+}
+
+export interface ListSessionsFilter {
+  repoId?: string;
+  status?: SessionStatus;
+}
+
+export interface SessionStore {
+  list(filter?: ListSessionsFilter): Promise<SessionDto[]>;
+  getById(id: string): Promise<SessionDto | null>;
+  create(input: CreateSessionRecordInput): Promise<SessionDto>;
+  update(id: string, input: UpdateSessionRecordInput): Promise<SessionDto | null>;
+  delete(id: string): Promise<boolean>;
+
+  listMessages(sessionId: string): Promise<MessageDto[]>;
+  appendMessage(input: AppendMessageInput): Promise<MessageDto>;
+
+  listArtifacts(sessionId: string): Promise<SessionArtifactDto[]>;
+  getArtifact(sessionId: string, name: string): Promise<SessionArtifactDto | null>;
+  upsertArtifact(
+    sessionId: string,
+    name: string,
+    input: UpsertArtifactInput,
+  ): Promise<SessionArtifactDto>;
+
+  enqueuePrompt(sessionId: string, item: QueuedPromptItem): Promise<SessionDto | null>;
+  dequeuePrompt(sessionId: string): Promise<{ item: QueuedPromptItem | null; session: SessionDto | null }>;
+}
+
+function sessionRowToDto(row: SessionRow): SessionDto {
+  return {
+    id: row.id,
+    repoId: row.repoId,
+    parentSessionId: row.parentSessionId ?? null,
+    title: row.title,
+    mode: row.mode,
+    phase: row.phase,
+    status: row.status,
+    routingOverride: row.routingOverride ?? null,
+    activeProviderId: row.activeProviderId ?? null,
+    nativeSessionMap: row.nativeSessionMap ?? {},
+    branchName: row.branchName ?? null,
+    worktreePath: row.worktreePath ?? null,
+    homelabContextEnabled: row.homelabContextEnabled,
+    shipPolicy: row.shipPolicy ?? null,
+    queuedPrompts: row.queuedPrompts ?? [],
+    consecutiveFailures: row.consecutiveFailures,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function messageRowToDto(row: MessageRow): MessageDto {
+  return {
+    id: row.id,
+    sessionId: row.sessionId,
+    role: row.role,
+    content: row.content,
+    attachments: row.attachments ?? [],
+    providerId: row.providerId ?? null,
+    modelId: row.modelId ?? null,
+    toolEvents: row.toolEvents ?? [],
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+function artifactRowToDto(row: SessionArtifactRow): SessionArtifactDto {
+  return {
+    id: row.id,
+    sessionId: row.sessionId,
+    name: row.name,
+    kind: row.kind,
+    content: row.content,
+    version: row.version,
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+export function inferArtifactKind(name: string): ArtifactKind {
+  const lower = name.toLowerCase();
+  if (lower.includes('spec')) return 'spec';
+  if (lower.includes('plan')) return 'plan';
+  if (lower.includes('handoff')) return 'handoff_brief';
+  if (lower.includes('diff')) return 'diff';
+  if (lower.includes('qa')) return 'qa_report';
+  if (lower.includes('release')) return 'release_notes';
+  return 'custom';
+}
+
+export class DrizzleSessionStore implements SessionStore {
+  constructor(private readonly db: Database) {}
+
+  async list(filter: ListSessionsFilter = {}): Promise<SessionDto[]> {
+    const conditions = [];
+    if (filter.repoId) conditions.push(eq(sessions.repoId, filter.repoId));
+    if (filter.status) conditions.push(eq(sessions.status, filter.status));
+
+    const rows =
+      conditions.length > 0
+        ? await this.db
+            .select()
+            .from(sessions)
+            .where(and(...conditions))
+            .orderBy(desc(sessions.updatedAt))
+        : await this.db.select().from(sessions).orderBy(desc(sessions.updatedAt));
+
+    return rows.map(sessionRowToDto);
+  }
+
+  async getById(id: string): Promise<SessionDto | null> {
+    const rows = await this.db.select().from(sessions).where(eq(sessions.id, id)).limit(1);
+    return rows[0] ? sessionRowToDto(rows[0]) : null;
+  }
+
+  async create(input: CreateSessionRecordInput): Promise<SessionDto> {
+    const id = input.id ?? randomUUID();
+    const now = new Date();
+    const inserted = await this.db
+      .insert(sessions)
+      .values({
+        id,
+        repoId: input.repoId,
+        parentSessionId: input.parentSessionId ?? null,
+        title: input.title,
+        mode: input.mode ?? 'interactive',
+        phase: input.phase ?? 'chat',
+        status: input.status ?? 'idle',
+        routingOverride: input.routingOverride ?? null,
+        activeProviderId: null,
+        nativeSessionMap: {},
+        branchName: input.branchName ?? null,
+        worktreePath: input.worktreePath ?? null,
+        homelabContextEnabled: input.homelabContextEnabled ?? false,
+        shipPolicy: input.shipPolicy ?? null,
+        queuedPrompts: [],
+        consecutiveFailures: 0,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
+
+    const row = inserted[0];
+    if (!row) {
+      throw new Error('Failed to create session');
+    }
+    return sessionRowToDto(row);
+  }
+
+  async update(id: string, input: UpdateSessionRecordInput): Promise<SessionDto | null> {
+    const patch: Partial<typeof sessions.$inferInsert> = {
+      updatedAt: new Date(),
+    };
+
+    if (input.title !== undefined) patch.title = input.title;
+    if (input.mode !== undefined) patch.mode = input.mode;
+    if (input.phase !== undefined) patch.phase = input.phase;
+    if (input.status !== undefined) patch.status = input.status;
+    if (input.routingOverride !== undefined) patch.routingOverride = input.routingOverride;
+    if (input.activeProviderId !== undefined) patch.activeProviderId = input.activeProviderId;
+    if (input.nativeSessionMap !== undefined) patch.nativeSessionMap = input.nativeSessionMap;
+    if (input.branchName !== undefined) patch.branchName = input.branchName;
+    if (input.worktreePath !== undefined) patch.worktreePath = input.worktreePath;
+    if (input.homelabContextEnabled !== undefined) {
+      patch.homelabContextEnabled = input.homelabContextEnabled;
+    }
+    if (input.shipPolicy !== undefined) patch.shipPolicy = input.shipPolicy;
+    if (input.queuedPrompts !== undefined) patch.queuedPrompts = input.queuedPrompts;
+    if (input.consecutiveFailures !== undefined) {
+      patch.consecutiveFailures = input.consecutiveFailures;
+    }
+
+    const updated = await this.db
+      .update(sessions)
+      .set(patch)
+      .where(eq(sessions.id, id))
+      .returning();
+
+    return updated[0] ? sessionRowToDto(updated[0]) : null;
+  }
+
+  async delete(id: string): Promise<boolean> {
+    const deleted = await this.db
+      .delete(sessions)
+      .where(eq(sessions.id, id))
+      .returning({ id: sessions.id });
+    return deleted.length > 0;
+  }
+
+  async listMessages(sessionId: string): Promise<MessageDto[]> {
+    const rows = await this.db
+      .select()
+      .from(messages)
+      .where(eq(messages.sessionId, sessionId))
+      .orderBy(asc(messages.createdAt));
+    return rows.map(messageRowToDto);
+  }
+
+  async appendMessage(input: AppendMessageInput): Promise<MessageDto> {
+    const inserted = await this.db
+      .insert(messages)
+      .values({
+        id: input.id ?? randomUUID(),
+        sessionId: input.sessionId,
+        role: input.role,
+        content: input.content,
+        attachments: input.attachments ?? [],
+        providerId: input.providerId ?? null,
+        modelId: input.modelId ?? null,
+        toolEvents: input.toolEvents ?? [],
+        createdAt: new Date(),
+      })
+      .returning();
+
+    const row = inserted[0];
+    if (!row) {
+      throw new Error('Failed to append message');
+    }
+    return messageRowToDto(row);
+  }
+
+  async listArtifacts(sessionId: string): Promise<SessionArtifactDto[]> {
+    const rows = await this.db
+      .select()
+      .from(sessionArtifacts)
+      .where(eq(sessionArtifacts.sessionId, sessionId))
+      .orderBy(asc(sessionArtifacts.name));
+    return rows.map(artifactRowToDto);
+  }
+
+  async getArtifact(sessionId: string, name: string): Promise<SessionArtifactDto | null> {
+    const rows = await this.db
+      .select()
+      .from(sessionArtifacts)
+      .where(and(eq(sessionArtifacts.sessionId, sessionId), eq(sessionArtifacts.name, name)))
+      .limit(1);
+    return rows[0] ? artifactRowToDto(rows[0]) : null;
+  }
+
+  async upsertArtifact(
+    sessionId: string,
+    name: string,
+    input: UpsertArtifactInput,
+  ): Promise<SessionArtifactDto> {
+    const existing = await this.getArtifact(sessionId, name);
+    const nextVersion = existing ? existing.version + 1 : 1;
+    const kind = input.kind ?? existing?.kind ?? inferArtifactKind(name);
+    const now = new Date();
+
+    const rows = await this.db
+      .insert(sessionArtifacts)
+      .values({
+        id: existing?.id ?? randomUUID(),
+        sessionId,
+        name,
+        kind,
+        content: input.content,
+        version: nextVersion,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: [sessionArtifacts.sessionId, sessionArtifacts.name],
+        set: {
+          kind,
+          content: input.content,
+          version: nextVersion,
+          updatedAt: now,
+        },
+      })
+      .returning();
+
+    const row = rows[0];
+    if (!row) {
+      throw new Error('Failed to upsert session artifact');
+    }
+    return artifactRowToDto(row);
+  }
+
+  async enqueuePrompt(sessionId: string, item: QueuedPromptItem): Promise<SessionDto | null> {
+    const current = await this.getById(sessionId);
+    if (!current) return null;
+    return this.update(sessionId, {
+      queuedPrompts: [...current.queuedPrompts, item],
+    });
+  }
+
+  async dequeuePrompt(
+    sessionId: string,
+  ): Promise<{ item: QueuedPromptItem | null; session: SessionDto | null }> {
+    const current = await this.getById(sessionId);
+    if (!current) return { item: null, session: null };
+    if (current.queuedPrompts.length === 0) {
+      return { item: null, session: current };
+    }
+    const [next, ...rest] = current.queuedPrompts;
+    const updated = await this.update(sessionId, { queuedPrompts: rest });
+    return { item: next ?? null, session: updated };
+  }
+}
+
+export class InMemorySessionStore implements SessionStore {
+  private readonly sessionRows = new Map<string, SessionDto>();
+  private readonly messageRows = new Map<string, MessageDto[]>();
+  private readonly artifactRows = new Map<string, Map<string, SessionArtifactDto>>();
+
+  async list(filter: ListSessionsFilter = {}): Promise<SessionDto[]> {
+    return Array.from(this.sessionRows.values())
+      .filter((s) => {
+        if (filter.repoId && s.repoId !== filter.repoId) return false;
+        if (filter.status && s.status !== filter.status) return false;
+        return true;
+      })
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((s) => structuredClone(s));
+  }
+
+  async getById(id: string): Promise<SessionDto | null> {
+    const row = this.sessionRows.get(id);
+    return row ? structuredClone(row) : null;
+  }
+
+  async create(input: CreateSessionRecordInput): Promise<SessionDto> {
+    const id = input.id ?? randomUUID();
+    const now = new Date().toISOString();
+    const dto: SessionDto = {
+      id,
+      repoId: input.repoId,
+      parentSessionId: input.parentSessionId ?? null,
+      title: input.title,
+      mode: input.mode ?? 'interactive',
+      phase: input.phase ?? 'chat',
+      status: input.status ?? 'idle',
+      routingOverride: input.routingOverride ?? null,
+      activeProviderId: null,
+      nativeSessionMap: {},
+      branchName: input.branchName ?? null,
+      worktreePath: input.worktreePath ?? null,
+      homelabContextEnabled: input.homelabContextEnabled ?? false,
+      shipPolicy: input.shipPolicy ?? null,
+      queuedPrompts: [],
+      consecutiveFailures: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.sessionRows.set(id, dto);
+    this.messageRows.set(id, []);
+    this.artifactRows.set(id, new Map());
+    return structuredClone(dto);
+  }
+
+  async update(id: string, input: UpdateSessionRecordInput): Promise<SessionDto | null> {
+    const existing = this.sessionRows.get(id);
+    if (!existing) return null;
+
+    const updated: SessionDto = {
+      ...existing,
+      title: input.title ?? existing.title,
+      mode: input.mode ?? existing.mode,
+      phase: input.phase ?? existing.phase,
+      status: input.status ?? existing.status,
+      routingOverride:
+        input.routingOverride !== undefined ? input.routingOverride : existing.routingOverride,
+      activeProviderId:
+        input.activeProviderId !== undefined ? input.activeProviderId : existing.activeProviderId,
+      nativeSessionMap:
+        input.nativeSessionMap !== undefined
+          ? { ...input.nativeSessionMap }
+          : existing.nativeSessionMap,
+      branchName: input.branchName !== undefined ? input.branchName : existing.branchName,
+      worktreePath: input.worktreePath !== undefined ? input.worktreePath : existing.worktreePath,
+      homelabContextEnabled: input.homelabContextEnabled ?? existing.homelabContextEnabled,
+      shipPolicy: input.shipPolicy !== undefined ? input.shipPolicy : existing.shipPolicy,
+      queuedPrompts:
+        input.queuedPrompts !== undefined ? [...input.queuedPrompts] : existing.queuedPrompts,
+      consecutiveFailures:
+        input.consecutiveFailures !== undefined
+          ? input.consecutiveFailures
+          : existing.consecutiveFailures,
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.sessionRows.set(id, updated);
+    return structuredClone(updated);
+  }
+
+  async delete(id: string): Promise<boolean> {
+    const existed = this.sessionRows.delete(id);
+    this.messageRows.delete(id);
+    this.artifactRows.delete(id);
+    return existed;
+  }
+
+  async listMessages(sessionId: string): Promise<MessageDto[]> {
+    return structuredClone(this.messageRows.get(sessionId) ?? []);
+  }
+
+  async appendMessage(input: AppendMessageInput): Promise<MessageDto> {
+    const msg: MessageDto = {
+      id: input.id ?? randomUUID(),
+      sessionId: input.sessionId,
+      role: input.role,
+      content: input.content,
+      attachments: input.attachments ? [...input.attachments] : [],
+      providerId: input.providerId ?? null,
+      modelId: input.modelId ?? null,
+      toolEvents: input.toolEvents ? [...input.toolEvents] : [],
+      createdAt: new Date().toISOString(),
+    };
+    const list = this.messageRows.get(input.sessionId) ?? [];
+    list.push(msg);
+    this.messageRows.set(input.sessionId, list);
+    return structuredClone(msg);
+  }
+
+  async listArtifacts(sessionId: string): Promise<SessionArtifactDto[]> {
+    const map = this.artifactRows.get(sessionId);
+    if (!map) return [];
+    return Array.from(map.values())
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((a) => structuredClone(a));
+  }
+
+  async getArtifact(sessionId: string, name: string): Promise<SessionArtifactDto | null> {
+    const artifact = this.artifactRows.get(sessionId)?.get(name);
+    return artifact ? structuredClone(artifact) : null;
+  }
+
+  async upsertArtifact(
+    sessionId: string,
+    name: string,
+    input: UpsertArtifactInput,
+  ): Promise<SessionArtifactDto> {
+    let map = this.artifactRows.get(sessionId);
+    if (!map) {
+      map = new Map();
+      this.artifactRows.set(sessionId, map);
+    }
+    const existing = map.get(name);
+    const dto: SessionArtifactDto = {
+      id: existing?.id ?? randomUUID(),
+      sessionId,
+      name,
+      kind: input.kind ?? existing?.kind ?? inferArtifactKind(name),
+      content: input.content,
+      version: existing ? existing.version + 1 : 1,
+      updatedAt: new Date().toISOString(),
+    };
+    map.set(name, dto);
+    return structuredClone(dto);
+  }
+
+  async enqueuePrompt(sessionId: string, item: QueuedPromptItem): Promise<SessionDto | null> {
+    const current = this.sessionRows.get(sessionId);
+    if (!current) return null;
+    return this.update(sessionId, {
+      queuedPrompts: [...current.queuedPrompts, item],
+    });
+  }
+
+  async dequeuePrompt(
+    sessionId: string,
+  ): Promise<{ item: QueuedPromptItem | null; session: SessionDto | null }> {
+    const current = this.sessionRows.get(sessionId);
+    if (!current) return { item: null, session: null };
+    if (current.queuedPrompts.length === 0) {
+      return { item: null, session: structuredClone(current) };
+    }
+    const [next, ...rest] = current.queuedPrompts;
+    const updated = await this.update(sessionId, { queuedPrompts: rest });
+    return { item: next ?? null, session: updated };
+  }
+}

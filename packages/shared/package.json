@@ -1,0 +1,39 @@
+{
+  "name": "@agentmesh/shared",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./schemas/domain": {
+      "types": "./dist/schemas/domain.d.ts",
+      "import": "./dist/schemas/domain.js"
+    },
+    "./schemas/events": {
+      "types": "./dist/schemas/events.d.ts",
+      "import": "./dist/schemas/events.js"
+    },
+    "./schemas/runner-rpc": {
+      "types": "./dist/schemas/runner-rpc.d.ts",
+      "import": "./dist/schemas/runner-rpc.js"
+    },
+    "./prompts/handoff": {
+      "types": "./dist/prompts/handoff.d.ts",
+      "import": "./dist/prompts/handoff.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "^3.24.2"
+  }
+}

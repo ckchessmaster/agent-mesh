@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+NS="${1:-}"
+TARGET="${2:-}"
+TAIL="${3:-100}"
+
+if [[ -z "$NS" || -z "$TARGET" ]]; then
+  echo "Usage: homelab-logs <namespace> <pod|deploy/name> [tail=100]" >&2
+  exit 2
+fi
+
+ALLOWED="${HOMELAB_ALLOWED_NAMESPACES:-}"
+if [[ -z "$ALLOWED" ]] || [[ ",$ALLOWED," != *",$NS,"* ]]; then
+  echo "Error: namespace '$NS' is not in HOMELAB_ALLOWED_NAMESPACES ($ALLOWED)" >&2
+  exit 1
+fi
+
+kubectl logs -n "$NS" "$TARGET" --tail="$TAIL" --timestamps

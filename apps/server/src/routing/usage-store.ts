@@ -1,0 +1,348 @@
+import { randomUUID } from 'node:crypto';
+import type { SessionPhase } from '@agentmesh/shared';
+import { and, desc, eq, gte, lte } from 'drizzle-orm';
+import type { Database } from '../db/index.js';
+import { usageLedger } from '../db/schema.js';
+import type { UsageLedgerRow } from '../db/schema.js';
+
+export type UsageOutcome = 'success' | '503_failover' | '429_quota' | 'error' | 'cancelled' | string;
+
+export interface CreateUsageEntryInput {
+  sessionId?: string | null;
+  providerId: string;
+  modelId: string;
+  phase: SessionPhase;
+  inputTokens?: number;
+  outputTokens?: number;
+  costUsd?: number;
+  durationMs?: number;
+  outcome?: UsageOutcome;
+  createdAt?: Date;
+}
+
+export interface UsageLedgerEntryDto {
+  id: string;
+  sessionId: string | null;
+  providerId: string;
+  modelId: string;
+  phase: SessionPhase;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  durationMs: number;
+  outcome: UsageOutcome;
+  createdAt: string;
+}
+
+export interface ProviderUsageStats {
+  providerId: string;
+  dailyTurns: number;
+  weeklyTurns: number;
+  dailyInputTokens: number;
+  dailyOutputTokens: number;
+  weeklyInputTokens: number;
+  weeklyOutputTokens: number;
+  dailyCostUsd: number;
+  weeklyCostUsd: number;
+  dailyFailovers: number;
+  weeklyFailovers: number;
+}
+
+export interface UsageRollupBucket {
+  key: string;
+  turns: number;
+  successTurns: number;
+  failoverTurns: number;
+  errorTurns: number;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  durationMs: number;
+}
+
+export interface UsageRollupFilter {
+  since?: Date;
+  until?: Date;
+  providerId?: string;
+}
+
+export interface UsageRollupResult {
+  since: string | null;
+  until: string | null;
+  totals: Omit<UsageRollupBucket, 'key'>;
+  byProvider: UsageRollupBucket[];
+  byDay: UsageRollupBucket[];
+  byPhase: UsageRollupBucket[];
+}
+
+export interface UsageLedgerStore {
+  record(input: CreateUsageEntryInput): Promise<UsageLedgerEntryDto>;
+  list(filter?: UsageRollupFilter): Promise<UsageLedgerEntryDto[]>;
+  getProviderRollingUsage(now?: Date): Promise<Map<string, ProviderUsageStats>>;
+  getRollup(filter?: UsageRollupFilter): Promise<UsageRollupResult>;
+}
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MS_PER_WEEK = 7 * MS_PER_DAY;
+
+function rowToDto(row: UsageLedgerRow): UsageLedgerEntryDto {
+  return {
+    id: row.id,
+    sessionId: row.sessionId ?? null,
+    providerId: row.providerId,
+    modelId: row.modelId,
+    phase: row.phase,
+    inputTokens: row.inputTokens,
+    outputTokens: row.outputTokens,
+    costUsd: row.costUsd,
+    durationMs: row.durationMs,
+    outcome: row.outcome,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+function emptyStats(providerId: string): ProviderUsageStats {
+  return {
+    providerId,
+    dailyTurns: 0,
+    weeklyTurns: 0,
+    dailyInputTokens: 0,
+    dailyOutputTokens: 0,
+    weeklyInputTokens: 0,
+    weeklyOutputTokens: 0,
+    dailyCostUsd: 0,
+    weeklyCostUsd: 0,
+    dailyFailovers: 0,
+    weeklyFailovers: 0,
+  };
+}
+
+function isFailoverOutcome(outcome: string): boolean {
+  return outcome === '503_failover' || outcome === '429_quota';
+}
+
+export function computeRollingUsageFromEntries(
+  entries: UsageLedgerEntryDto[],
+  now: Date = new Date(),
+): Map<string, ProviderUsageStats> {
+  const nowMs = now.getTime();
+  const dayCutoff = nowMs - MS_PER_DAY;
+  const weekCutoff = nowMs - MS_PER_WEEK;
+  const map = new Map<string, ProviderUsageStats>();
+
+  for (const entry of entries) {
+    const ts = new Date(entry.createdAt).getTime();
+    if (ts < weekCutoff || ts > nowMs + 60_000) continue;
+
+    let stats = map.get(entry.providerId);
+    if (!stats) {
+      stats = emptyStats(entry.providerId);
+      map.set(entry.providerId, stats);
+    }
+
+    const failover = isFailoverOutcome(entry.outcome);
+    if (failover) {
+      stats.weeklyFailovers += 1;
+    } else {
+      stats.weeklyTurns += 1;
+    }
+    stats.weeklyInputTokens += entry.inputTokens;
+    stats.weeklyOutputTokens += entry.outputTokens;
+    stats.weeklyCostUsd += entry.costUsd;
+
+    if (ts >= dayCutoff) {
+      if (failover) {
+        stats.dailyFailovers += 1;
+      } else {
+        stats.dailyTurns += 1;
+      }
+      stats.dailyInputTokens += entry.inputTokens;
+      stats.dailyOutputTokens += entry.outputTokens;
+      stats.dailyCostUsd += entry.costUsd;
+    }
+  }
+
+  return map;
+}
+
+function accumulateBucket(
+  map: Map<string, UsageRollupBucket>,
+  key: string,
+  entry: UsageLedgerEntryDto,
+): void {
+  let bucket = map.get(key);
+  if (!bucket) {
+    bucket = {
+      key,
+      turns: 0,
+      successTurns: 0,
+      failoverTurns: 0,
+      errorTurns: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      costUsd: 0,
+      durationMs: 0,
+    };
+    map.set(key, bucket);
+  }
+  bucket.turns += 1;
+  if (entry.outcome === 'success') bucket.successTurns += 1;
+  else if (isFailoverOutcome(entry.outcome)) bucket.failoverTurns += 1;
+  else if (entry.outcome === 'error') bucket.errorTurns += 1;
+
+  bucket.inputTokens += entry.inputTokens;
+  bucket.outputTokens += entry.outputTokens;
+  bucket.costUsd += entry.costUsd;
+  bucket.durationMs += entry.durationMs;
+}
+
+export function computeRollupFromEntries(
+  entries: UsageLedgerEntryDto[],
+  filter: UsageRollupFilter = {},
+): UsageRollupResult {
+  const byProvider = new Map<string, UsageRollupBucket>();
+  const byDay = new Map<string, UsageRollupBucket>();
+  const byPhase = new Map<string, UsageRollupBucket>();
+
+  const totals: Omit<UsageRollupBucket, 'key'> = {
+    turns: 0,
+    successTurns: 0,
+    failoverTurns: 0,
+    errorTurns: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    costUsd: 0,
+    durationMs: 0,
+  };
+
+  for (const entry of entries) {
+    totals.turns += 1;
+    if (entry.outcome === 'success') totals.successTurns += 1;
+    else if (isFailoverOutcome(entry.outcome)) totals.failoverTurns += 1;
+    else if (entry.outcome === 'error') totals.errorTurns += 1;
+
+    totals.inputTokens += entry.inputTokens;
+    totals.outputTokens += entry.outputTokens;
+    totals.costUsd += entry.costUsd;
+    totals.durationMs += entry.durationMs;
+
+    accumulateBucket(byProvider, entry.providerId, entry);
+    accumulateBucket(byDay, entry.createdAt.slice(0, 10), entry);
+    accumulateBucket(byPhase, entry.phase, entry);
+  }
+
+  return {
+    since: filter.since ? filter.since.toISOString() : null,
+    until: filter.until ? filter.until.toISOString() : null,
+    totals,
+    byProvider: Array.from(byProvider.values()).sort((a, b) => b.turns - a.turns),
+    byDay: Array.from(byDay.values()).sort((a, b) => a.key.localeCompare(b.key)),
+    byPhase: Array.from(byPhase.values()).sort((a, b) => b.turns - a.turns),
+  };
+}
+
+export class DrizzleUsageLedgerStore implements UsageLedgerStore {
+  constructor(private readonly db: Database) {}
+
+  async record(input: CreateUsageEntryInput): Promise<UsageLedgerEntryDto> {
+    const inserted = await this.db
+      .insert(usageLedger)
+      .values({
+        id: randomUUID(),
+        sessionId: input.sessionId ?? null,
+        providerId: input.providerId,
+        modelId: input.modelId,
+        phase: input.phase,
+        inputTokens: input.inputTokens ?? 0,
+        outputTokens: input.outputTokens ?? 0,
+        costUsd: input.costUsd ?? 0,
+        durationMs: input.durationMs ?? 0,
+        outcome: input.outcome ?? 'success',
+        createdAt: input.createdAt ?? new Date(),
+      })
+      .returning();
+
+    const row = inserted[0];
+    if (!row) {
+      throw new Error('Failed to record usage ledger entry');
+    }
+    return rowToDto(row);
+  }
+
+  async list(filter: UsageRollupFilter = {}): Promise<UsageLedgerEntryDto[]> {
+    const conditions = [];
+    if (filter.since) conditions.push(gte(usageLedger.createdAt, filter.since));
+    if (filter.until) conditions.push(lte(usageLedger.createdAt, filter.until));
+    if (filter.providerId) conditions.push(eq(usageLedger.providerId, filter.providerId));
+
+    const rows =
+      conditions.length > 0
+        ? await this.db
+            .select()
+            .from(usageLedger)
+            .where(and(...conditions))
+            .orderBy(desc(usageLedger.createdAt))
+        : await this.db.select().from(usageLedger).orderBy(desc(usageLedger.createdAt));
+
+    return rows.map(rowToDto);
+  }
+
+  async getProviderRollingUsage(now: Date = new Date()): Promise<Map<string, ProviderUsageStats>> {
+    const since = new Date(now.getTime() - MS_PER_WEEK);
+    const entries = await this.list({ since, until: new Date(now.getTime() + 60_000) });
+    return computeRollingUsageFromEntries(entries, now);
+  }
+
+  async getRollup(filter: UsageRollupFilter = {}): Promise<UsageRollupResult> {
+    const entries = await this.list(filter);
+    return computeRollupFromEntries(entries, filter);
+  }
+}
+
+export class InMemoryUsageLedgerStore implements UsageLedgerStore {
+  private readonly entries: UsageLedgerEntryDto[] = [];
+
+  async record(input: CreateUsageEntryInput): Promise<UsageLedgerEntryDto> {
+    const entry: UsageLedgerEntryDto = {
+      id: randomUUID(),
+      sessionId: input.sessionId ?? null,
+      providerId: input.providerId,
+      modelId: input.modelId,
+      phase: input.phase,
+      inputTokens: input.inputTokens ?? 0,
+      outputTokens: input.outputTokens ?? 0,
+      costUsd: input.costUsd ?? 0,
+      durationMs: input.durationMs ?? 0,
+      outcome: input.outcome ?? 'success',
+      createdAt: (input.createdAt ?? new Date()).toISOString(),
+    };
+    this.entries.push(entry);
+    return entry;
+  }
+
+  async list(filter: UsageRollupFilter = {}): Promise<UsageLedgerEntryDto[]> {
+    const sinceMs = filter.since?.getTime();
+    const untilMs = filter.until?.getTime();
+
+    return this.entries
+      .filter((e) => {
+        const ts = new Date(e.createdAt).getTime();
+        if (sinceMs !== undefined && ts < sinceMs) return false;
+        if (untilMs !== undefined && ts > untilMs) return false;
+        if (filter.providerId && e.providerId !== filter.providerId) return false;
+        return true;
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async getProviderRollingUsage(now: Date = new Date()): Promise<Map<string, ProviderUsageStats>> {
+    const since = new Date(now.getTime() - MS_PER_WEEK);
+    const entries = await this.list({ since });
+    return computeRollingUsageFromEntries(entries, now);
+  }
+
+  async getRollup(filter: UsageRollupFilter = {}): Promise<UsageRollupResult> {
+    const entries = await this.list(filter);
+    return computeRollupFromEntries(entries, filter);
+  }
+}

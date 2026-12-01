@@ -1,0 +1,189 @@
+{{- if .Values.runner.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agent-mesh.runnerName" . }}
+  labels:
+    {{- include "agent-mesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+spec:
+  replicas: {{ .Values.runner.replicas }}
+  # Recreate prevents Multi-Attach deadlocks on the ReadWriteOnce Longhorn PVC
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "agent-mesh.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: runner
+  template:
+    metadata:
+      labels:
+        {{- include "agent-mesh.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: runner
+    spec:
+      serviceAccountName: {{ include "agent-mesh.runnerServiceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.runner.homelab.enabled }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: runner
+          image: "{{ .Values.runner.image.repository }}:{{ .Values.runner.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.runner.image.pullPolicy }}
+          env:
+            - name: SERVER_WS_URL
+              value: "ws://{{ include "agent-mesh.serverServiceName" . }}:{{ .Values.server.port }}/ws/runner"
+            - name: RUNNER_ID
+              value: {{ .Values.runner.runnerId | quote }}
+            - name: WORKSPACES_ROOT
+              value: "/workspaces"
+            - name: STATE_ROOT
+              value: "/workspaces/.state"
+            - name: MAX_CONCURRENT_TURNS
+              value: {{ .Values.runner.maxConcurrentTurns | quote }}
+            - name: WORKTREE_TTL_HOURS
+              value: {{ .Values.runner.worktreeTtlHours | quote }}
+            - name: HEARTBEAT_INTERVAL_MS
+              value: {{ .Values.runner.heartbeatIntervalMs | quote }}
+            {{- if .Values.runner.gitAuthorName }}
+            - name: GIT_AUTHOR_NAME
+              value: {{ .Values.runner.gitAuthorName | quote }}
+            {{- end }}
+            {{- if .Values.runner.gitAuthorEmail }}
+            - name: GIT_AUTHOR_EMAIL
+              value: {{ .Values.runner.gitAuthorEmail | quote }}
+            {{- end }}
+            - name: RUNNER_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agent-mesh.secretName" . }}
+                  key: RUNNER_SHARED_SECRET
+            - name: AGENTMESH_GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agent-mesh.secretName" . }}
+                  key: AGENTMESH_GITHUB_TOKEN
+                  optional: true
+            - name: ANTIGRAVITY_OAUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agent-mesh.secretName" . }}
+                  key: ANTIGRAVITY_OAUTH_TOKEN
+                  optional: true
+            {{- if .Values.runner.companion.setup }}
+            - name: COMPANION_SETUP
+              value: {{ .Values.runner.companion.setup | quote }}
+            {{- end }}
+            {{- if .Values.runner.companion.command }}
+            - name: COMPANION_COMMAND
+              value: {{ .Values.runner.companion.command | quote }}
+            {{- end }}
+            {{- if .Values.runner.companion.port }}
+            - name: COMPANION_PORT
+              value: {{ .Values.runner.companion.port | quote }}
+            {{- end }}
+            {{- if .Values.runner.companion.aipUrl }}
+            - name: AIP_COMPANION_URL
+              value: {{ .Values.runner.companion.aipUrl | quote }}
+            {{- end }}
+            {{- if .Values.runner.tailscale.enabled }}
+            - name: SIDECAR_ENABLED
+              value: "true"
+            {{- if .Values.runner.tailscale.userspaceMode }}
+            - name: SIDECAR_USERSPACE
+              value: "true"
+            {{- end }}
+            {{- end }}
+            {{- if .Values.runner.homelab.enabled }}
+            - name: HOMELAB_CONTEXT_ENABLED
+              value: "true"
+            - name: HOMELAB_ALLOWED_NAMESPACES
+              value: {{ join "," .Values.runner.homelab.namespaces | quote }}
+            {{- if .Values.runner.homelab.lokiUrl }}
+            - name: HOMELAB_LOKI_URL
+              value: {{ .Values.runner.homelab.lokiUrl | quote }}
+            {{- end }}
+            {{- if .Values.runner.homelab.prometheusUrl }}
+            - name: HOMELAB_PROMETHEUS_URL
+              value: {{ .Values.runner.homelab.prometheusUrl | quote }}
+            {{- end }}
+            {{- else }}
+            - name: HOMELAB_CONTEXT_ENABLED
+              value: "false"
+            {{- end }}
+            {{- range $name, $value := .Values.runner.env }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+          volumeMounts:
+            - name: workspaces
+              mountPath: /workspaces
+          resources:
+            {{- toYaml .Values.runner.resources | nindent 12 }}
+        {{- if .Values.runner.tailscale.enabled }}
+        - name: tailscale
+          image: {{ .Values.runner.tailscale.image | quote }}
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: TS_AUTHKEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agent-mesh.secretName" . }}
+                  key: {{ .Values.runner.tailscale.authKeySecretKey | default "TS_AUTHKEY" }}
+            - name: TS_HOSTNAME
+              value: {{ .Values.runner.tailscale.hostname | quote }}
+            - name: TS_STATE_DIR
+              value: "/var/lib/tailscale"
+            {{- if .Values.runner.tailscale.userspaceMode }}
+            - name: TS_USERSPACE
+              value: "true"
+            {{- else }}
+            - name: TS_USERSPACE
+              value: "false"
+            {{- end }}
+            {{- if .Values.runner.tailscale.extraArgs }}
+            - name: TS_EXTRA_ARGS
+              value: {{ .Values.runner.tailscale.extraArgs | quote }}
+            {{- end }}
+          {{- if not .Values.runner.tailscale.userspaceMode }}
+          securityContext:
+            capabilities:
+              add:
+                - NET_ADMIN
+          {{- end }}
+          volumeMounts:
+            {{- if .Values.runner.storage.enabled }}
+            - name: workspaces
+              mountPath: /var/lib/tailscale
+              subPath: .state/tailscale
+            {{- else }}
+            - name: tailscale-state
+              mountPath: /var/lib/tailscale
+            {{- end }}
+            {{- if not .Values.runner.tailscale.userspaceMode }}
+            - name: tun-dev
+              mountPath: /dev/net/tun
+            {{- end }}
+          resources:
+            {{- toYaml .Values.runner.tailscale.resources | nindent 12 }}
+        {{- end }}
+      volumes:
+        - name: workspaces
+          {{- if .Values.runner.storage.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "agent-mesh.runnerPvcName" . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if and .Values.runner.tailscale.enabled (not .Values.runner.storage.enabled) }}
+        - name: tailscale-state
+          emptyDir: {}
+        {{- end }}
+        {{- if and .Values.runner.tailscale.enabled (not .Values.runner.tailscale.userspaceMode) }}
+        - name: tun-dev
+          hostPath:
+            path: /dev/net/tun
+            type: CharDevice
+        {{- end }}
+{{- end }}

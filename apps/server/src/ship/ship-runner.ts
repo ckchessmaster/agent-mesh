@@ -1,0 +1,1160 @@
+import { ShipPolicySchema } from '@agentmesh/shared';
+import type {
+  CiStatus,
+  ShipPolicy,
+  ShipRunStatus,
+} from '@agentmesh/shared';
+import type { WebPushService } from '../notifications/webpush.js';
+import type { RepoDto, RepoStore } from '../repos/repo-service.js';
+import {
+  RunnerRpcTimeoutError,
+  RunnerUnavailableError,
+} from '../runner/runner-hub.js';
+import type { RunnerDispatcher } from '../runner/runner-hub.js';
+import type { SessionEventBus } from '../sessions/event-bus.js';
+import {
+  RepoNotFoundError,
+  SessionNotFoundError,
+} from '../sessions/session-orchestrator.js';
+import type { SessionOrchestrator } from '../sessions/session-orchestrator.js';
+import type { SessionDto, SessionStore } from '../sessions/session-store.js';
+import {
+  createGitHubClient,
+  parseGitHubOwnerRepo,
+} from './github-client.js';
+import type { CheckRunSummary, GitHubClient } from './github-client.js';
+import { isActiveShipRunStatus } from './ship-store.js';
+import type { ShipRunDto, ShipRunStore } from './ship-store.js';
+
+export interface StartShipOptions extends Partial<ShipPolicy> {
+  prTitle?: string;
+  prBody?: string;
+  commitMessage?: string;
+}
+
+export interface ShipRunnerLogger {
+  info?(message: string, meta?: Record<string, unknown>): void;
+  warn?(message: string, meta?: Record<string, unknown>): void;
+  error?(message: string, meta?: Record<string, unknown>): void;
+}
+
+export interface ShipRunnerOptions {
+  shipStore: ShipRunStore;
+  sessionStore: SessionStore;
+  repoStore: RepoStore;
+  runnerDispatcher: RunnerDispatcher;
+  sessionOrchestrator: SessionOrchestrator;
+  eventBus: SessionEventBus;
+  webPushService?: WebPushService;
+  /** Durable poll interval in milliseconds (default 15_000). */
+  pollIntervalMs?: number;
+  /** Factory for creating GitHub API clients (injectable in unit tests). */
+  githubClientFactory?: (pat: string) => GitHubClient;
+  /** Clock provider (injectable in unit tests). */
+  now?: () => Date;
+  logger?: ShipRunnerLogger;
+}
+
+export class ShipValidationError extends Error {
+  readonly statusCode = 400;
+  constructor(message: string) {
+    super(message);
+    this.name = 'ShipValidationError';
+  }
+}
+
+export class ShipRunAlreadyActiveError extends Error {
+  readonly statusCode = 409;
+  readonly shipRunId: string;
+  constructor(sessionId: string, shipRunId: string) {
+    super(`Session "${sessionId}" already has an active ship run "${shipRunId}"`);
+    this.name = 'ShipRunAlreadyActiveError';
+    this.shipRunId = shipRunId;
+  }
+}
+
+export class ShipRunNotFoundError extends Error {
+  readonly statusCode = 404;
+  constructor(sessionId: string) {
+    super(`No ship run found for session "${sessionId}"`);
+    this.name = 'ShipRunNotFoundError';
+  }
+}
+
+interface ParsedOpenPrStdout {
+  prNumber?: number;
+  prUrl?: string;
+  branchName?: string;
+}
+
+interface ParsedCutReleaseStdout {
+  releaseTag?: string;
+  releaseUrl?: string | null;
+  targetCommitish?: string;
+}
+
+const DEFAULT_POLL_INTERVAL_MS = 15_000;
+const MAX_COMBINED_CI_LOG_BYTES = 8 * 1024;
+const FAILING_CONCLUSIONS = new Set([
+  'failure',
+  'timed_out',
+  'cancelled',
+  'action_required',
+  'startup_failure',
+  'stale',
+]);
+
+/**
+ * Parses `/ship` slash command arguments (e.g. `pr`, `merge`, `release minor`) into `StartShipOptions`.
+ */
+export function parseShipSlashArgs(argsText: string): StartShipOptions {
+  const lower = argsText.trim().toLowerCase();
+  if (!lower) {
+    return {};
+  }
+
+  const opts: StartShipOptions = {};
+
+  if (/\brelease\b/.test(lower) || /\bmerge_and_release\b/.test(lower)) {
+    opts.mode = 'merge_and_release';
+  } else if (/\bauto[_-]?merge\b/.test(lower) || /\bmerge\b/.test(lower)) {
+    opts.mode = 'auto_merge';
+  } else if (/\bpr[_-]?only\b/.test(lower) || /\bpr\b/.test(lower)) {
+    opts.mode = 'pr_only';
+  }
+
+  if (/\bmajor\b/.test(lower)) {
+    opts.releaseBump = 'major';
+  } else if (/\bminor\b/.test(lower)) {
+    opts.releaseBump = 'minor';
+  } else if (/\bpatch\b/.test(lower)) {
+    opts.releaseBump = 'patch';
+  }
+
+  return opts;
+}
+
+function resolveEffectiveShipPolicy(
+  repo: RepoDto,
+  session: SessionDto,
+  overrides: StartShipOptions = {},
+): ShipPolicy {
+  const repoRelease = repo.releaseConfig ?? {};
+  const merged: Partial<ShipPolicy> = {
+    defaultBaseBranch: repo.defaultBranch || 'main',
+    ...(repoRelease.bump ? { releaseBump: repoRelease.bump } : {}),
+    ...(repoRelease.tagPrefix !== undefined ? { tagPrefix: repoRelease.tagPrefix } : {}),
+    ...(repoRelease.createGithubRelease !== undefined
+      ? { createGithubRelease: repoRelease.createGithubRelease }
+      : {}),
+    ...(repoRelease.releaseBranch ? { releaseBranch: repoRelease.releaseBranch } : {}),
+    ...(session.shipPolicy ?? {}),
+    ...(overrides.mode !== undefined ? { mode: overrides.mode } : {}),
+    ...(overrides.defaultBaseBranch !== undefined
+      ? { defaultBaseBranch: overrides.defaultBaseBranch }
+      : {}),
+    ...(overrides.requireCiPass !== undefined ? { requireCiPass: overrides.requireCiPass } : {}),
+    ...(overrides.autoFixCi !== undefined ? { autoFixCi: overrides.autoFixCi } : {}),
+    ...(overrides.maxCiFixAttempts !== undefined
+      ? { maxCiFixAttempts: overrides.maxCiFixAttempts }
+      : {}),
+    ...(overrides.squashMerge !== undefined ? { squashMerge: overrides.squashMerge } : {}),
+    ...(overrides.deleteBranchOnMerge !== undefined
+      ? { deleteBranchOnMerge: overrides.deleteBranchOnMerge }
+      : {}),
+    ...(overrides.releaseBump !== undefined ? { releaseBump: overrides.releaseBump } : {}),
+    ...(overrides.tagPrefix !== undefined ? { tagPrefix: overrides.tagPrefix } : {}),
+    ...(overrides.createGithubRelease !== undefined
+      ? { createGithubRelease: overrides.createGithubRelease }
+      : {}),
+    ...(overrides.releaseBranch !== undefined ? { releaseBranch: overrides.releaseBranch } : {}),
+  };
+
+  return ShipPolicySchema.parse(merged);
+}
+
+function safeJsonParse<T>(text: string): T | null {
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.byteLength <= maxBytes) return text;
+  const suffix = '\n...[truncated]';
+  const keep = Math.max(0, maxBytes - Buffer.byteLength(suffix, 'utf8'));
+  return `${buf.subarray(0, keep).toString('utf8')}${suffix}`;
+}
+
+function formatCiFixPrompt(params: {
+  prNumber: number;
+  prUrl: string | null;
+  branchName: string;
+  attempt: number;
+  maxAttempts: number;
+  failedChecks: CheckRunSummary[];
+  logsSection: string;
+}): string {
+  const checkLines = params.failedChecks
+    .map(
+      (c) =>
+        `- **${c.name}** (${c.conclusion ?? c.status})${c.detailsUrl ? ` — ${c.detailsUrl}` : ''}`,
+    )
+    .join('\n');
+
+  const lines = [
+    `CI failed on PR #${params.prNumber}${params.prUrl ? ` (${params.prUrl})` : ''} on branch \`${params.branchName}\`.`,
+    `This is automated CI fix attempt ${params.attempt}/${params.maxAttempts}.`,
+    '',
+    '### Failing Checks',
+    checkLines || '- One or more checks failed.',
+    '',
+  ];
+
+  if (params.logsSection.trim().length > 0) {
+    lines.push('### Failing Job Logs (tail)', '```', params.logsSection.trim(), '```', '');
+  }
+
+  lines.push(
+    '### Instructions',
+    '1. Diagnose the root cause from the failing checks and logs above.',
+    '2. Apply a clean, minimal fix in the worktree and run relevant tests/typecheck locally to verify.',
+    '3. Leave the worktree clean or with your changes ready so the Ship Loop can commit & push the fix and re-watch CI.',
+  );
+
+  return lines.join('\n');
+}
+
+function formatConflictPrompt(params: {
+  prNumber: number;
+  prUrl: string | null;
+  branchName: string;
+  baseBranch: string;
+  attempt: number;
+  maxAttempts: number;
+  reason: string;
+}): string {
+  return [
+    `PR #${params.prNumber}${params.prUrl ? ` (${params.prUrl})` : ''} on branch \`${params.branchName}\` has a merge conflict against \`${params.baseBranch}\`.`,
+    `Conflict detail: ${params.reason}`,
+    `Automated resolution attempt ${params.attempt}/${params.maxAttempts}.`,
+    '',
+    '### Instructions',
+    `1. Run \`git fetch origin ${params.baseBranch}\` and merge \`origin/${params.baseBranch}\` into \`${params.branchName}\` (\`git merge origin/${params.baseBranch}\`).`,
+    '2. Resolve all merge conflicts cleanly while preserving the PR intent.',
+    '3. Run the relevant build/tests to verify the merged branch is green.',
+    '4. Commit the merge resolution so the Ship Loop can push and re-watch CI.',
+  ].join('\n');
+}
+
+function formatPrReadyMessage(run: ShipRunDto): string {
+  const prLink = run.prUrl ? `[PR #${run.prNumber}](${run.prUrl})` : `PR #${run.prNumber}`;
+  return [
+    `Ship complete (PR ready): ${prLink} on branch \`${run.branchName}\` passed CI and is ready for review.`,
+    'You can ask follow-up questions, request edits, or trigger `/ship merge` right here in this thread.',
+  ].join('\n');
+}
+
+function formatMergedMessage(run: ShipRunDto): string {
+  const prLink = run.prUrl ? `[PR #${run.prNumber}](${run.prUrl})` : `PR #${run.prNumber}`;
+  return [
+    `Ship complete (merged): ${prLink} from \`${run.branchName}\` has been merged.`,
+    'Ask any post-merge verification, rollout, or QA questions right here in this thread.',
+  ].join('\n');
+}
+
+function formatReleaseMessage(run: ShipRunDto, repo: RepoDto): string {
+  const prLink = run.prUrl ? `[PR #${run.prNumber}](${run.prUrl})` : `PR #${run.prNumber}`;
+  const releaseLink =
+    run.releaseTag && run.releaseUrl
+      ? `[${run.releaseTag}](${run.releaseUrl})`
+      : run.releaseTag ?? 'new release';
+  const namespacesHint =
+    repo.homelabNamespaces.length > 0
+      ? ` (namespaces: ${repo.homelabNamespaces.join(', ')})`
+      : '';
+
+  return [
+    `Ship complete (merged & released): ${prLink} was merged and released as ${releaseLink}.`,
+    `Next steps: ask me to check the release workflow, watch the Helm/Flux deployment${namespacesHint}, or inspect pod logs right in this thread.`,
+  ].join('\n');
+}
+
+function formatFailureMessage(run: ShipRunDto, reason: string): string {
+  const prRef = run.prNumber ? `PR #${run.prNumber}` : `branch \`${run.branchName}\``;
+  return `Ship failed for ${prRef}: ${reason}`;
+}
+
+function sanitizeOptionalUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    new URL(url);
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Durable Postgres-backed Ship Loop state poller (no Temporal).
+ * Polls active `ship_runs` rows every `pollIntervalMs` and advances each run
+ * idempotently across `pushing` -> `ci_running` -> `ci_fixing` -> `merging` -> `releasing` -> `completed`.
+ */
+export class ShipRunner {
+  private readonly pollIntervalMs: number;
+  private readonly githubClientFactory: (pat: string) => GitHubClient;
+  private readonly getNow: () => Date;
+  private readonly tickingRunIds = new Set<string>();
+  private pollTimer: NodeJS.Timeout | null = null;
+  private running = false;
+
+  constructor(private readonly deps: ShipRunnerOptions) {
+    this.pollIntervalMs = deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.githubClientFactory =
+      deps.githubClientFactory ?? ((pat: string) => createGitHubClient({ pat }));
+    this.getNow = deps.now ?? (() => new Date());
+  }
+
+  get isRunning(): boolean {
+    return this.running;
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.pollTimer = setInterval(() => {
+      void this.tickAll();
+    }, this.pollIntervalMs);
+    this.pollTimer.unref?.();
+    void this.tickAll();
+  }
+
+  stop(): void {
+    this.running = false;
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  /**
+   * Convenience adapter for `SessionOrchestratorOptions.onShipRequested`.
+   */
+  async handleSlashShip(session: SessionDto, argsText: string): Promise<boolean> {
+    const opts = parseShipSlashArgs(argsText);
+    await this.startShip(session.id, opts);
+    return true;
+  }
+
+  /**
+   * Validates session + repo, creates a durable `ship_runs` row, commits & pushes changes,
+   * opens (or reuses) the PR on the runner, and moves the run into `ci_running` (or `completed`).
+   */
+  async startShip(sessionId: string, opts: StartShipOptions = {}): Promise<ShipRunDto> {
+    const session = await this.deps.sessionStore.getById(sessionId);
+    if (!session) {
+      throw new SessionNotFoundError(sessionId);
+    }
+
+    const repo = await this.deps.repoStore.getById(session.repoId);
+    if (!repo) {
+      throw new RepoNotFoundError(session.repoId);
+    }
+
+    const existingLatest = await this.deps.shipStore.getLatestBySession(sessionId);
+    if (existingLatest && isActiveShipRunStatus(existingLatest.status)) {
+      throw new ShipRunAlreadyActiveError(sessionId, existingLatest.id);
+    }
+
+    const branchName = session.branchName?.trim();
+    if (!branchName) {
+      throw new ShipValidationError(`Session "${sessionId}" has no active git branch to ship`);
+    }
+
+    // Validate GitHub clone URL & repo PAT up front before creating a ship run
+    try {
+      parseGitHubOwnerRepo(repo.cloneUrl);
+    } catch (err) {
+      throw new ShipValidationError(
+        err instanceof Error ? err.message : 'Repository clone URL is not a valid GitHub URL',
+      );
+    }
+
+    const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
+    if (!pat) {
+      throw new ShipValidationError(
+        `Repository "${repo.slug}" does not have a GitHub PAT configured`,
+      );
+    }
+
+    const effectivePolicy = resolveEffectiveShipPolicy(repo, session, opts);
+
+    // Persist effective policy onto session so crash recovery after server restart preserves mode & bump
+    await this.deps.sessionStore.update(session.id, {
+      phase: 'ship',
+      status: 'shipping',
+      shipPolicy: effectivePolicy,
+    });
+
+    const created = await this.deps.shipStore.create({
+      sessionId: session.id,
+      branchName,
+      ciStatus: 'unknown',
+      ciFixAttempts: 0,
+      status: 'pushing',
+    });
+
+    this.emitShipUpdated(created, 'Committing, pushing branch, and opening pull request...');
+
+    const worktreePath = session.worktreePath?.trim() || `/worktrees/${repo.slug}/${session.id}`;
+    return this.executePushAndOpenPr(created, session, repo, effectivePolicy, worktreePath, opts);
+  }
+
+  /**
+   * Polls all active `ship_runs` rows once. Errors are isolated per run.
+   */
+  async tickAll(): Promise<ShipRunDto[]> {
+    const active = await this.deps.shipStore.listActive();
+    const results: ShipRunDto[] = [];
+    for (const run of active) {
+      try {
+        results.push(await this.tickRun(run));
+      } catch (err) {
+        this.deps.logger?.error?.('Unhandled error ticking ship run', {
+          shipRunId: run.id,
+          sessionId: run.sessionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return results;
+  }
+
+  /**
+   * Idempotently advances one ship run by a single durable state transition.
+   */
+  async tickRun(shipRun: ShipRunDto): Promise<ShipRunDto> {
+    if (this.tickingRunIds.has(shipRun.id)) {
+      return shipRun;
+    }
+
+    this.tickingRunIds.add(shipRun.id);
+    try {
+      const current = await this.deps.shipStore.getById(shipRun.id);
+      if (!current || !isActiveShipRunStatus(current.status)) {
+        return current ?? shipRun;
+      }
+
+      const session = await this.deps.sessionStore.getById(current.sessionId);
+      if (!session) {
+        return this.failRun(current, null, `Session "${current.sessionId}" no longer exists`);
+      }
+
+      const repo = await this.deps.repoStore.getById(session.repoId);
+      if (!repo) {
+        return this.failRun(current, session, `Repository "${session.repoId}" no longer exists`);
+      }
+
+      const policy = resolveEffectiveShipPolicy(repo, session);
+      const worktreePath = session.worktreePath?.trim() || `/worktrees/${repo.slug}/${session.id}`;
+
+      switch (current.status) {
+        case 'pending':
+        case 'pushing':
+          return await this.executePushAndOpenPr(current, session, repo, policy, worktreePath);
+
+        case 'pr_open':
+          return await this.handlePrOpenState(current, session, policy);
+
+        case 'ci_running':
+          return await this.handleCiRunningState(current, session, repo, policy);
+
+        case 'ci_fixing':
+          return await this.handleCiFixingState(current, session, repo, policy, worktreePath);
+
+        case 'merging':
+          return await this.handleMergingState(current, session, repo, policy);
+
+        case 'releasing':
+          return await this.handleReleasingState(current, session, repo, policy, worktreePath);
+
+        default:
+          return current;
+      }
+    } finally {
+      this.tickingRunIds.delete(shipRun.id);
+    }
+  }
+
+  /**
+   * Cancels the latest active ship run for a session and emits `ship_updated`.
+   */
+  async cancelShip(sessionId: string): Promise<ShipRunDto> {
+    const latest = await this.deps.shipStore.getLatestBySession(sessionId);
+    if (!latest) {
+      throw new ShipRunNotFoundError(sessionId);
+    }
+
+    if (!isActiveShipRunStatus(latest.status)) {
+      return latest;
+    }
+
+    if (latest.status === 'ci_fixing') {
+      await this.deps.sessionOrchestrator
+        .cancelActiveTurn(sessionId, 'Ship run cancelled by user')
+        .catch(() => undefined);
+    }
+
+    const cancelled =
+      (await this.deps.shipStore.update(latest.id, {
+        status: 'cancelled',
+        lastError: 'Cancelled by user',
+      })) ?? latest;
+
+    const session = await this.deps.sessionStore.getById(sessionId);
+    if (session && (session.status === 'shipping' || session.status === 'running')) {
+      await this.deps.sessionStore.update(sessionId, { status: 'idle' });
+    }
+
+    this.emitShipUpdated(cancelled, 'Ship run cancelled.');
+    return cancelled;
+  }
+
+  private async executePushAndOpenPr(
+    run: ShipRunDto,
+    session: SessionDto,
+    repo: RepoDto,
+    policy: ShipPolicy,
+    worktreePath: string,
+    opts: StartShipOptions = {},
+  ): Promise<ShipRunDto> {
+    const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
+    const prTitle = opts.prTitle?.trim() || session.title || `Ship ${run.branchName}`;
+    const commitMsg = opts.commitMessage?.trim() || prTitle;
+
+    try {
+      // 1. Commit & push branch on runner
+      const pushRes = await this.deps.runnerDispatcher.requestShipAction({
+        shipRunId: run.id,
+        sessionId: session.id,
+        worktreePath,
+        branchName: run.branchName,
+        baseBranch,
+        action: 'push',
+        policy,
+        prTitle: commitMsg,
+      });
+
+      if (pushRes.exitCode !== 0) {
+        const errText =
+          pushRes.error || pushRes.stderr.trim() || `git push exited with code ${pushRes.exitCode}`;
+        return this.failRun(run, session, `Failed to commit & push branch: ${errText}`);
+      }
+
+      // 2. Open PR (or reuse existing open PR) on runner
+      const prRes = await this.deps.runnerDispatcher.requestShipAction({
+        shipRunId: run.id,
+        sessionId: session.id,
+        worktreePath,
+        branchName: run.branchName,
+        baseBranch,
+        action: 'create_pr',
+        policy,
+        prTitle,
+        ...(opts.prBody ? { prBody: opts.prBody } : {}),
+      });
+
+      if (prRes.exitCode !== 0) {
+        const errText =
+          prRes.error || prRes.stderr.trim() || `open_pr exited with code ${prRes.exitCode}`;
+        return this.failRun(run, session, `Failed to open pull request: ${errText}`);
+      }
+
+      const parsed = safeJsonParse<ParsedOpenPrStdout>(prRes.stdout);
+      const prNumber = parsed?.prNumber ?? null;
+      const prUrl = sanitizeOptionalUrl(parsed?.prUrl);
+      const branchName = parsed?.branchName || run.branchName;
+
+      if (!prNumber || !prUrl) {
+        return this.failRun(
+          run,
+          session,
+          `open_pr succeeded but returned invalid PR metadata: ${prRes.stdout.slice(0, 200)}`,
+        );
+      }
+
+      if (policy.mode === 'pr_only' && !policy.requireCiPass) {
+        const completed =
+          (await this.deps.shipStore.update(run.id, {
+            prNumber,
+            prUrl,
+            branchName,
+            ciStatus: 'unknown',
+            status: 'completed',
+            lastError: null,
+          })) ?? run;
+
+        await this.deps.sessionStore.update(session.id, { status: 'idle', phase: 'qa' });
+        this.emitShipUpdated(completed, `PR #${prNumber} opened and ready for review.`);
+        await this.postChatSummary(session.id, formatPrReadyMessage(completed));
+        await this.notifyPush(session, {
+          title: `PR #${prNumber} ready: ${session.title}`,
+          body: `Opened ${prUrl}`,
+        });
+        return completed;
+      }
+
+      const nextStatus: ShipRunStatus = policy.requireCiPass ? 'ci_running' : 'merging';
+      const nextCiStatus: CiStatus = policy.requireCiPass ? 'pending' : 'unknown';
+
+      const updated =
+        (await this.deps.shipStore.update(run.id, {
+          prNumber,
+          prUrl,
+          branchName,
+          ciStatus: nextCiStatus,
+          status: nextStatus,
+          lastError: null,
+        })) ?? run;
+
+      this.emitShipUpdated(
+        updated,
+        nextStatus === 'ci_running'
+          ? `PR #${prNumber} opened; watching CI checks.`
+          : `PR #${prNumber} opened; ready to merge.`,
+      );
+      return updated;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      await this.failRun(run, session, errMsg);
+      if (err instanceof RunnerUnavailableError || err instanceof RunnerRpcTimeoutError) {
+        throw err;
+      }
+      const failed = await this.deps.shipStore.getById(run.id);
+      return failed ?? run;
+    }
+  }
+
+  private async handlePrOpenState(
+    run: ShipRunDto,
+    session: SessionDto,
+    policy: ShipPolicy,
+  ): Promise<ShipRunDto> {
+    if (policy.mode === 'pr_only' && !policy.requireCiPass) {
+      const completed =
+        (await this.deps.shipStore.update(run.id, { status: 'completed', lastError: null })) ?? run;
+      await this.deps.sessionStore.update(session.id, { status: 'idle', phase: 'qa' });
+      this.emitShipUpdated(completed, `PR #${run.prNumber} ready for review.`);
+      await this.postChatSummary(session.id, formatPrReadyMessage(completed));
+      await this.notifyPush(session, {
+        title: `PR #${run.prNumber} ready: ${session.title}`,
+        body: completed.prUrl ?? `PR #${run.prNumber} is ready for review.`,
+      });
+      return completed;
+    }
+
+    const nextStatus: ShipRunStatus = policy.requireCiPass ? 'ci_running' : 'merging';
+    const updated =
+      (await this.deps.shipStore.update(run.id, {
+        status: nextStatus,
+        ciStatus: policy.requireCiPass ? 'pending' : run.ciStatus,
+      })) ?? run;
+    this.emitShipUpdated(updated);
+    return updated;
+  }
+
+  private async handleCiRunningState(
+    run: ShipRunDto,
+    session: SessionDto,
+    repo: RepoDto,
+    policy: ShipPolicy,
+  ): Promise<ShipRunDto> {
+    if (!run.prNumber) {
+      return this.failRun(run, session, 'Missing PR number while watching CI');
+    }
+
+    const github = await this.getGitHubClient(repo);
+    const { owner, repo: repoName } = parseGitHubOwnerRepo(repo.cloneUrl);
+
+    const pr = await github.getPullRequestStatus(owner, repoName, run.prNumber);
+    if (pr.merged) {
+      return this.handleAlreadyMerged(run, session, repo, policy);
+    }
+    if (pr.state === 'closed') {
+      return this.failRun(run, session, `PR #${run.prNumber} was closed without being merged`);
+    }
+
+    const rollupRes = await github.getCheckRunsRollup(owner, repoName, pr.headSha);
+
+    if (rollupRes.rollup === 'pending') {
+      if (run.ciStatus !== 'pending') {
+        const updated =
+          (await this.deps.shipStore.update(run.id, { ciStatus: 'pending' })) ?? run;
+        this.emitShipUpdated(updated, 'CI checks are still running...');
+        return updated;
+      }
+      return run;
+    }
+
+    if (rollupRes.rollup === 'success') {
+      if (policy.mode === 'pr_only') {
+        const completed =
+          (await this.deps.shipStore.update(run.id, {
+            ciStatus: 'passing',
+            status: 'completed',
+            lastError: null,
+          })) ?? run;
+        await this.deps.sessionStore.update(session.id, { status: 'idle', phase: 'qa' });
+        this.emitShipUpdated(completed, `CI passed on PR #${run.prNumber}; ready for review.`);
+        await this.postChatSummary(session.id, formatPrReadyMessage(completed));
+        await this.notifyPush(session, {
+          title: `PR #${run.prNumber} ready: ${session.title}`,
+          body: `All CI checks passed on ${completed.prUrl ?? run.branchName}.`,
+        });
+        return completed;
+      }
+
+      const merging =
+        (await this.deps.shipStore.update(run.id, {
+          ciStatus: 'passing',
+          status: 'merging',
+          lastError: null,
+        })) ?? run;
+      this.emitShipUpdated(merging, `CI passed on PR #${run.prNumber}; merging pull request.`);
+      return merging;
+    }
+
+    // CI failed -> trigger automated ci_fix turn if retries remain
+    const failedChecks = rollupRes.checks.filter(
+      (c) => c.conclusion !== null && FAILING_CONCLUSIONS.has(c.conclusion),
+    );
+    const failedNames = failedChecks.map((c) => c.name).join(', ') || 'CI check';
+
+    if (!policy.autoFixCi || run.ciFixAttempts >= policy.maxCiFixAttempts) {
+      const reason = !policy.autoFixCi
+        ? `CI failed (${failedNames}) and autoFixCi is disabled`
+        : `CI failed (${failedNames}) after exhausting ${policy.maxCiFixAttempts} automated fix attempt(s)`;
+      return this.failRun(run, session, reason, 'failing');
+    }
+
+    // Fetch bounded failing job logs (~8 KB max across failing jobs)
+    const logsParts: string[] = [];
+    let collectedBytes = 0;
+    for (const check of failedChecks.slice(0, 3)) {
+      if (!check.jobId || collectedBytes >= MAX_COMBINED_CI_LOG_BYTES) {
+        continue;
+      }
+      try {
+        const remaining = MAX_COMBINED_CI_LOG_BYTES - collectedBytes;
+        const logText = await github.getFailedJobLogs(owner, repoName, check.jobId, remaining);
+        const section = `=== ${check.name} (job ${check.jobId}) ===\n${logText}`;
+        logsParts.push(section);
+        collectedBytes += Buffer.byteLength(section, 'utf8');
+      } catch {
+        // Best-effort log retrieval; continue even if job logs are unavailable
+      }
+    }
+
+    const nextAttempts = run.ciFixAttempts + 1;
+    const fixing =
+      (await this.deps.shipStore.update(run.id, {
+        status: 'ci_fixing',
+        ciStatus: 'failing',
+        ciFixAttempts: nextAttempts,
+        lastError: `CI failed (${failedNames}); running fix attempt ${nextAttempts}/${policy.maxCiFixAttempts}`,
+      })) ?? run;
+
+    this.emitShipUpdated(
+      fixing,
+      `CI failed (${failedNames}); dispatching fix attempt ${nextAttempts}/${policy.maxCiFixAttempts}.`,
+    );
+
+    // Attempt 1 uses consecutiveFailures=0 -> routes to local-fast (Qwen).
+    // Repeat failures (attempt >= 2) set consecutiveFailures >= 2 -> auto-escalates to heavy tier!
+    await this.deps.sessionStore.update(session.id, {
+      phase: 'ci_fix',
+      consecutiveFailures: nextAttempts === 1 ? 0 : nextAttempts,
+    });
+
+    const prompt = formatCiFixPrompt({
+      prNumber: run.prNumber,
+      prUrl: run.prUrl,
+      branchName: run.branchName,
+      attempt: nextAttempts,
+      maxAttempts: policy.maxCiFixAttempts,
+      failedChecks,
+      logsSection: truncateUtf8(logsParts.join('\n\n'), MAX_COMBINED_CI_LOG_BYTES),
+    });
+
+    await this.deps.sessionOrchestrator.sendMessage(session.id, { content: prompt });
+    return fixing;
+  }
+
+  private async handleCiFixingState(
+    run: ShipRunDto,
+    session: SessionDto,
+    repo: RepoDto,
+    policy: ShipPolicy,
+    worktreePath: string,
+  ): Promise<ShipRunDto> {
+    // Wait until the dispatched ci_fix/conflict turn finishes running
+    if (session.status === 'running' || session.status === 'queued') {
+      return run;
+    }
+
+    // If the agent turn itself failed with an unrecoverable error:
+    if (session.status === 'error') {
+      if (run.ciFixAttempts >= policy.maxCiFixAttempts) {
+        return this.failRun(
+          run,
+          session,
+          `Automated fix attempt ${run.ciFixAttempts}/${policy.maxCiFixAttempts} failed`,
+          run.ciStatus,
+        );
+      }
+      // Return to ci_running so next tick can re-check CI and escalate to heavy tier
+      await this.deps.sessionStore.update(session.id, { phase: 'ship', status: 'shipping' });
+      const resumed =
+        (await this.deps.shipStore.update(run.id, {
+          status: 'ci_running',
+          ciStatus: 'failing',
+        })) ?? run;
+      this.emitShipUpdated(resumed, 'Fix turn failed; re-checking CI for next attempt.');
+      return resumed;
+    }
+
+    const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
+    const pushRes = await this.deps.runnerDispatcher.requestShipAction({
+      shipRunId: run.id,
+      sessionId: session.id,
+      worktreePath,
+      branchName: run.branchName,
+      baseBranch,
+      action: 'push',
+      policy,
+      prTitle: `fix: automated ship fix attempt ${run.ciFixAttempts}`,
+    });
+
+    if (pushRes.exitCode !== 0) {
+      const errText =
+        pushRes.error || pushRes.stderr.trim() || `git push exited with code ${pushRes.exitCode}`;
+      return this.failRun(run, session, `Failed to push CI fix: ${errText}`, 'failing');
+    }
+
+    await this.deps.sessionStore.update(session.id, {
+      phase: 'ship',
+      status: 'shipping',
+    });
+
+    const watching =
+      (await this.deps.shipStore.update(run.id, {
+        status: 'ci_running',
+        ciStatus: 'pending',
+        lastError: null,
+      })) ?? run;
+
+    this.emitShipUpdated(
+      watching,
+      `Pushed fix attempt ${run.ciFixAttempts}; watching CI checks.`,
+    );
+    return watching;
+  }
+
+  private async handleMergingState(
+    run: ShipRunDto,
+    session: SessionDto,
+    repo: RepoDto,
+    policy: ShipPolicy,
+  ): Promise<ShipRunDto> {
+    if (!run.prNumber) {
+      return this.failRun(run, session, 'Missing PR number during merge');
+    }
+
+    const github = await this.getGitHubClient(repo);
+    const { owner, repo: repoName } = parseGitHubOwnerRepo(repo.cloneUrl);
+    const pr = await github.getPullRequestStatus(owner, repoName, run.prNumber);
+
+    if (pr.merged) {
+      return this.handleAlreadyMerged(run, session, repo, policy);
+    }
+    if (pr.state === 'closed') {
+      return this.failRun(run, session, `PR #${run.prNumber} was closed before merge`);
+    }
+
+    const mergeRes = await github.mergePullRequest(owner, repoName, run.prNumber, pr.headSha, {
+      mergeMethod: policy.squashMerge ? 'squash' : 'merge',
+    });
+
+    if (mergeRes.outcome === 'checks_in_progress') {
+      // Retryable HTTP 405 ("checks in progress"): stay in 'merging' and retry on next tick
+      this.deps.logger?.info?.('Merge deferred because checks are still in progress', {
+        shipRunId: run.id,
+        prNumber: run.prNumber,
+        message: mergeRes.message,
+      });
+      return run;
+    }
+
+    if (mergeRes.outcome === 'merge_conflict') {
+      if (run.ciFixAttempts >= policy.maxCiFixAttempts) {
+        return this.failRun(
+          run,
+          session,
+          `Merge conflict on PR #${run.prNumber} could not be resolved after ${policy.maxCiFixAttempts} attempt(s): ${mergeRes.message}`,
+        );
+      }
+
+      const nextAttempts = run.ciFixAttempts + 1;
+      const fixing =
+        (await this.deps.shipStore.update(run.id, {
+          status: 'ci_fixing',
+          ciFixAttempts: nextAttempts,
+          lastError: `Merge conflict detected (${mergeRes.message}); dispatching conflict resolution`,
+        })) ?? run;
+
+      this.emitShipUpdated(
+        fixing,
+        `Merge conflict on PR #${run.prNumber}; dispatching conflict resolution attempt ${nextAttempts}/${policy.maxCiFixAttempts}.`,
+      );
+
+      await this.deps.sessionStore.update(session.id, {
+        phase: 'ci_fix',
+        consecutiveFailures: nextAttempts === 1 ? 0 : nextAttempts,
+      });
+
+      const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
+      const conflictPrompt = formatConflictPrompt({
+        prNumber: run.prNumber,
+        prUrl: run.prUrl,
+        branchName: run.branchName,
+        baseBranch,
+        attempt: nextAttempts,
+        maxAttempts: policy.maxCiFixAttempts,
+        reason: mergeRes.message,
+      });
+
+      await this.deps.sessionOrchestrator.sendMessage(session.id, { content: conflictPrompt });
+      return fixing;
+    }
+
+    if (mergeRes.outcome === 'failed') {
+      return this.failRun(
+        run,
+        session,
+        `Failed to merge PR #${run.prNumber} (HTTP ${mergeRes.status}): ${mergeRes.message}`,
+      );
+    }
+
+    // Merged! Best-effort branch cleanup
+    if (policy.deleteBranchOnMerge) {
+      await github.deleteBranch(owner, repoName, run.branchName).catch(() => undefined);
+    }
+
+    return this.handleAlreadyMerged(run, session, repo, policy);
+  }
+
+  private async handleAlreadyMerged(
+    run: ShipRunDto,
+    session: SessionDto,
+    repo: RepoDto,
+    policy: ShipPolicy,
+  ): Promise<ShipRunDto> {
+    const mergedAt = run.mergedAt ?? this.getNow().toISOString();
+
+    if (policy.mode === 'merge_and_release') {
+      const releasing =
+        (await this.deps.shipStore.update(run.id, {
+          mergedAt,
+          status: 'releasing',
+          lastError: null,
+        })) ?? run;
+      this.emitShipUpdated(
+        releasing,
+        `PR #${run.prNumber} merged; cutting ${policy.releaseBump} release.`,
+      );
+      return releasing;
+    }
+
+    const completed =
+      (await this.deps.shipStore.update(run.id, {
+        mergedAt,
+        status: 'completed',
+        lastError: null,
+      })) ?? run;
+
+    await this.deps.sessionStore.update(session.id, { status: 'idle', phase: 'qa' });
+    this.emitShipUpdated(completed, `PR #${run.prNumber} merged successfully.`);
+    await this.postChatSummary(session.id, formatMergedMessage(completed));
+    await this.notifyPush(session, {
+      title: `PR #${run.prNumber} merged: ${session.title}`,
+      body: completed.prUrl ?? `Branch ${run.branchName} merged.`,
+    });
+    return completed;
+  }
+
+  private async handleReleasingState(
+    run: ShipRunDto,
+    session: SessionDto,
+    repo: RepoDto,
+    policy: ShipPolicy,
+    worktreePath: string,
+  ): Promise<ShipRunDto> {
+    const baseBranch = policy.releaseBranch || policy.defaultBaseBranch || repo.defaultBranch || 'main';
+
+    const releaseRes = await this.deps.runnerDispatcher.requestShipAction({
+      shipRunId: run.id,
+      sessionId: session.id,
+      worktreePath,
+      branchName: run.branchName,
+      baseBranch,
+      action: 'create_release',
+      policy,
+      ...(run.prNumber ? { prNumber: run.prNumber } : {}),
+    });
+
+    if (releaseRes.exitCode !== 0) {
+      const errText =
+        releaseRes.error ||
+        releaseRes.stderr.trim() ||
+        `cut_release exited with code ${releaseRes.exitCode}`;
+      return this.failRun(run, session, `Failed to cut release: ${errText}`);
+    }
+
+    const parsed = safeJsonParse<ParsedCutReleaseStdout>(releaseRes.stdout);
+    const releaseTag = parsed?.releaseTag?.trim() || null;
+    let releaseUrl = sanitizeOptionalUrl(parsed?.releaseUrl);
+
+    if (!releaseTag) {
+      return this.failRun(
+        run,
+        session,
+        `cut_release succeeded but did not return a releaseTag: ${releaseRes.stdout.slice(0, 200)}`,
+      );
+    }
+
+    // If runner pushed the annotated tag without creating the GitHub Release (e.g. gh unavailable),
+    // create the GitHub Release cleanly via the server GitHub REST API.
+    if (!releaseUrl) {
+      try {
+        const github = await this.getGitHubClient(repo);
+        const { owner, repo: repoName } = parseGitHubOwnerRepo(repo.cloneUrl);
+        const createdRelease = await github.createGitHubRelease(
+          owner,
+          repoName,
+          releaseTag,
+          parsed?.targetCommitish,
+        );
+        releaseUrl = sanitizeOptionalUrl(createdRelease.htmlUrl);
+      } catch (err) {
+        return this.failRun(
+          run,
+          session,
+          `Tag ${releaseTag} pushed, but GitHub Release creation failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    const completed =
+      (await this.deps.shipStore.update(run.id, {
+        releaseTag,
+        releaseUrl,
+        status: 'completed',
+        lastError: null,
+      })) ?? run;
+
+    await this.deps.sessionStore.update(session.id, { status: 'idle', phase: 'qa' });
+    this.emitShipUpdated(completed, `Released ${releaseTag}.`);
+    await this.postChatSummary(session.id, formatReleaseMessage(completed, repo));
+    await this.notifyPush(session, {
+      title: `Released ${releaseTag}: ${repo.name}`,
+      body: releaseUrl ?? `Release ${releaseTag} created for ${repo.name}.`,
+    });
+    return completed;
+  }
+
+  private async getGitHubClient(repo: RepoDto): Promise<GitHubClient> {
+    const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
+    if (!pat) {
+      throw new ShipValidationError(
+        `Repository "${repo.slug}" does not have a GitHub PAT configured`,
+      );
+    }
+    return this.githubClientFactory(pat);
+  }
+
+  private async failRun(
+    run: ShipRunDto,
+    session: SessionDto | null,
+    reason: string,
+    ciStatus?: CiStatus,
+  ): Promise<ShipRunDto> {
+    const failed =
+      (await this.deps.shipStore.update(run.id, {
+        status: 'failed',
+        ...(ciStatus ? { ciStatus } : {}),
+        lastError: reason,
+      })) ?? run;
+
+    if (session) {
+      await this.deps.sessionStore.update(session.id, { status: 'error' });
+      await this.postChatSummary(session.id, formatFailureMessage(failed, reason));
+      await this.notifyPush(session, {
+        title: `Ship failed: ${session.title}`,
+        body: reason,
+      });
+    }
+
+    this.emitShipUpdated(failed, reason);
+    return failed;
+  }
+
+  private emitShipUpdated(run: ShipRunDto, message?: string): void {
+    this.deps.eventBus.publish(run.sessionId, {
+      type: 'ship_updated',
+      sessionId: run.sessionId,
+      turnId: `ship-${run.id}`,
+      timestamp: this.getNow().toISOString(),
+      shipRunId: run.id,
+      status: run.status,
+      prNumber: run.prNumber,
+      prUrl: sanitizeOptionalUrl(run.prUrl),
+      ciStatus: run.ciStatus,
+      ciFixAttempts: run.ciFixAttempts,
+      releaseTag: run.releaseTag,
+      releaseUrl: sanitizeOptionalUrl(run.releaseUrl),
+      ...(message ? { message } : {}),
+      error: run.lastError,
+    });
+  }
+
+  private async postChatSummary(sessionId: string, content: string): Promise<void> {
+    await this.deps.sessionStore.appendMessage({
+      sessionId,
+      role: 'system',
+      content,
+    });
+  }
+
+  private async notifyPush(
+    session: SessionDto,
+    input: { title: string; body: string },
+  ): Promise<void> {
+    if (!this.deps.webPushService) return;
+    await this.deps.webPushService
+      .sendNotification({
+        title: input.title,
+        body: input.body,
+        sessionId: session.id,
+        url: `/sessions/${session.id}`,
+        tag: `ship-${session.id}`,
+      })
+      .catch(() => undefined);
+  }
+}
+
+export function createShipRunner(options: ShipRunnerOptions): ShipRunner {
+  return new ShipRunner(options);
+}
