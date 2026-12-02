@@ -370,6 +370,24 @@ describe('UI component render checks', () => {
     expect(hints.urls).toEqual(['https://github.com/login/device']);
     expect(hints.deviceCodes).toEqual(['WDJB-MJHT']);
 
+    // Full OSC 8 Google OAuth URL (agy wraps visible text across lines while emitting full URL in OSC 8)
+    const fullGoogleUrl =
+      'https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=Q_hAFo59';
+    const rawAgyPty =
+      ` \u001b[34;4m\u001b]8;id=abc;${fullGoogleUrl}\u0007https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=1071006060591-tmhssin2h21l\u001b[m\u001b]8;;\u0007\r\n` +
+      ` - Terms of Service: https://antigravity.google/terms\r\n` +
+      ` - Privacy Policy: https://policies.google.com/privacy\r\n`;
+    const agyHints = extractLoginHints(rawAgyPty);
+    expect(agyHints.urls).toEqual([fullGoogleUrl]);
+
+    // Hard-wrapped plain URL without OSC 8 should also stitch cleanly
+    const wrappedPlain =
+      'Open:\n  https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-\n  5944d1962f5e&response_type=code&state=xyz123\n\nPaste code below:';
+    const wrappedHints = extractLoginHints(wrappedPlain);
+    expect(wrappedHints.urls).toEqual([
+      'https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&state=xyz123',
+    ]);
+
     expect(appendTerminalOutput('abcdef', 'ghij', 6)).toBe('efghij');
 
     const html = renderToStaticMarkup(
@@ -392,7 +410,10 @@ describe('UI component render checks', () => {
     expect(html).toContain('target="_blank"');
     expect(html).toContain('rel="noopener noreferrer"');
     expect(html).toContain('ABCD-1234');
-    expect(html).toContain('Copy');
+    expect(html).toContain('Copy URL');
+    expect(html).toContain('Arrow Up');
+    expect(html).toContain('Tab');
+    expect(html).toContain('Space');
     expect(html).toContain('Send');
     expect(html).toContain('Enter');
     expect(html).toContain('Yes (y)');

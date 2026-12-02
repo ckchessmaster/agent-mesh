@@ -920,7 +920,12 @@ export class RunnerDaemon {
   }
 
   private handleTerminalInput(message: ServerTerminalInputMessage): void {
-    this.terminalManager.write(message.terminalId, message.data);
+    if (message.cols && message.rows) {
+      this.terminalManager.resize(message.terminalId, message.cols, message.rows);
+    }
+    if (message.data.length > 0) {
+      this.terminalManager.write(message.terminalId, message.data);
+    }
   }
 
   private async handleTerminalClose(message: ServerTerminalCloseMessage): Promise<void> {
