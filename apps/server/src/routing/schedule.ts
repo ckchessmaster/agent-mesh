@@ -32,17 +32,22 @@ const formatterCache = new Map<string, Intl.DateTimeFormat>();
 function getFormatter(timezone: string): Intl.DateTimeFormat {
   let fmt = formatterCache.get(timezone);
   if (!fmt) {
-    fmt = new Intl.DateTimeFormat('en-US', {
-      timeZone: timezone,
-      weekday: 'short',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hourCycle: 'h23',
-    });
+    try {
+      fmt = new Intl.DateTimeFormat('en-US', {
+        timeZone: timezone,
+        weekday: 'short',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+      });
+    } catch {
+      // Fall back to UTC if a persisted schedule row contains a non-IANA timezone
+      fmt = getFormatter('UTC');
+    }
     formatterCache.set(timezone, fmt);
   }
   return fmt;
@@ -138,6 +143,9 @@ function addCalendarDays(
 }
 
 function isPointInSingleWindow(now: Date, window: ScheduleWindow): boolean {
+  if (!window || !Array.isArray(window.daysOfWeek) || window.daysOfWeek.length === 0) {
+    return false;
+  }
   const tz = window.timezone || 'UTC';
   const local = getLocalParts(now, tz);
   const startMinutes = window.startHour * 60 + (window.startMinute ?? 0);
@@ -177,6 +185,9 @@ function collectBoundaryCandidates(
   const fromMs = from.getTime();
 
   for (const window of schedule) {
+    if (!window || !Array.isArray(window.daysOfWeek) || window.daysOfWeek.length === 0) {
+      continue;
+    }
     const tz = window.timezone || 'UTC';
     const baseLocal = getLocalParts(from, tz);
     const startMinutes = window.startHour * 60 + (window.startMinute ?? 0);
@@ -255,8 +266,10 @@ function formatTime(hour: number, minute = 0): string {
 
 function describeWindow(w: ScheduleWindow): string {
   const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const days = w.daysOfWeek.map((d) => dayNames[d] ?? String(d)).join(',');
-  return `${days} ${formatTime(w.startHour, w.startMinute)}-${formatTime(w.endHour, w.endMinute)} ${w.timezone}`;
+  const days = Array.isArray(w?.daysOfWeek)
+    ? w.daysOfWeek.map((d) => dayNames[d] ?? String(d)).join(',')
+    : '';
+  return `${days} ${formatTime(w?.startHour ?? 0, w?.startMinute)}-${formatTime(w?.endHour ?? 0, w?.endMinute)} ${w?.timezone || 'UTC'}`;
 }
 
 /**
@@ -273,7 +286,7 @@ export function isWithinScheduleWindow(
   now: Date = new Date(),
   workHoursOverride: WorkHoursOverride = 'auto',
 ): ScheduleEvaluationResult {
-  if (!schedule || schedule.length === 0) {
+  if (!Array.isArray(schedule) || schedule.length === 0) {
     return {
       eligible: true,
       reason: 'Always eligible (no schedule restrictions)',

@@ -553,4 +553,95 @@ describe('Config & Fastify App Factory', () => {
 
     await app.close();
   });
+
+  it('keeps /api/providers/status returning 200 when credential decryption or per-provider evaluation fails', async () => {
+    const app = await buildApp({ config: createTestConfig() });
+    const headers = { 'x-api-key': 'test-api-key' };
+
+    // Create one healthy provider and one OpenRouter provider
+    const copilotRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'copilot-work',
+        name: 'GitHub Copilot',
+        harnessType: 'copilot',
+        modelId: 'claude-sonnet-4.5',
+      },
+    });
+    expect(copilotRes.statusCode).toBe(201);
+
+    const openRouterRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'openrouter-main',
+        name: 'OpenRouter Main',
+        harnessType: 'claude',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        modelId: 'anthropic/claude-sonnet-4.5',
+        credentials: { apiKey: 'sk-or-secret' },
+        quotaConfigJson: { openRouterKeyCheck: true },
+      },
+    });
+    expect(openRouterRes.statusCode).toBe(201);
+
+    // Reject invalid IANA timezone at write time
+    const badTzRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'bad-tz',
+        name: 'Bad TZ',
+        harnessType: 'codex',
+        modelId: 'gpt-5',
+        scheduleJson: [
+          {
+            daysOfWeek: [1, 2, 3, 4, 5],
+            startHour: 8,
+            endHour: 17,
+            timezone: 'Not/A_Timezone',
+          },
+        ],
+      },
+    });
+    expect(badTzRes.statusCode).toBe(400);
+
+    // Simulate rotated MASTER_ENCRYPTION_KEY / corrupted ciphertext on OpenRouter
+    const origGetCreds = app.ctx.providerStore.getDecryptedCredentials.bind(app.ctx.providerStore);
+    vi.spyOn(app.ctx.providerStore, 'getDecryptedCredentials').mockImplementation(async (id) => {
+      if (id === 'openrouter-main') {
+        throw new Error('Unsupported state or unable to authenticate data');
+      }
+      return origGetCreds(id);
+    });
+
+    const statusRes = await app.inject({
+      method: 'GET',
+      url: '/api/providers/status',
+      headers,
+    });
+    expect(statusRes.statusCode).toBe(200);
+    const body = statusRes.json();
+    expect(body.providers).toHaveLength(2);
+    const orEntry = body.providers.find((p: any) => p.provider.id === 'openrouter-main');
+    expect(orEntry.openRouterBalance?.error).toContain('Failed to decrypt OpenRouter credentials');
+
+    // Simulate an unexpected per-provider evaluation failure and verify isolation
+    vi.spyOn(app.ctx.openRouterPoller, 'getAccountBalance').mockImplementationOnce(async () => {
+      throw new Error('Unexpected poller crash');
+    });
+    const isolatedRes = await app.inject({
+      method: 'GET',
+      url: '/api/providers/status',
+      headers,
+    });
+    expect(isolatedRes.statusCode).toBe(200);
+    expect(isolatedRes.json().providers).toHaveLength(2);
+
+    await app.close();
+  });
 });

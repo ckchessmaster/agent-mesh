@@ -109,6 +109,18 @@ describe('shared Zod contracts', () => {
         ],
       }),
     ).toThrow();
+
+    expect(() =>
+      CreateProviderAccountInputSchema.parse({
+        name: 'Bad Timezone',
+        harness: 'codex',
+        tier: 'workhorse',
+        model: 'gpt-5',
+        scheduleWindows: [
+          { daysOfWeek: [1, 2, 3], startHour: 9, endHour: 17, timezone: 'Not/A_Timezone' },
+        ],
+      }),
+    ).toThrow();
   });
 
   it('parses CLI auth status, model discovery, baseUrl health reports, and PTY login terminal RPC messages', () => {

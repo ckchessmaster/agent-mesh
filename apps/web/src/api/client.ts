@@ -113,8 +113,21 @@ export class ApiClient {
       let code = 'http_error';
       if (isJson) {
         try {
-          const errBody = (await response.json()) as { message?: string; error?: string };
-          if (errBody.message) message = errBody.message;
+          const errBody = (await response.json()) as {
+            message?: string;
+            error?: string;
+            issues?: Array<{ message?: string; path?: Array<string | number> }>;
+          };
+          const firstIssue = errBody.issues?.[0];
+          if (firstIssue?.message) {
+            const pathPrefix =
+              Array.isArray(firstIssue.path) && firstIssue.path.length > 0
+                ? `${firstIssue.path.join('.')}: `
+                : '';
+            message = `${pathPrefix}${firstIssue.message}`;
+          } else if (errBody.message) {
+            message = errBody.message;
+          }
           if (errBody.error) code = errBody.error;
         } catch {
           // keep fallback message

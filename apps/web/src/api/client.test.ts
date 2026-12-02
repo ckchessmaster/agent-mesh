@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiClient, ApiError } from './client';
+import { providerToFallbackStatus } from '../App';
 
 function mockJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -221,5 +222,55 @@ describe('ApiClient', () => {
         value: originalWindow,
       });
     }
+  });
+
+  it('formats Zod validation issue details in ApiError and builds fallback provider status items', async () => {
+    const client = new ApiClient({
+      baseUrl: 'http://localhost:3000',
+      fetchImpl: vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            error: 'validation_error',
+            message: 'Request validation failed',
+            issues: [
+              {
+                path: ['scheduleJson', 0, 'timezone'],
+                message: 'Must be a valid IANA timezone (e.g. America/New_York, UTC)',
+              },
+            ],
+          }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        ),
+      ),
+    });
+
+    await expect(
+      client.createProvider({
+        name: 'Test',
+        harnessType: 'codex',
+        modelId: 'gpt-5',
+      }),
+    ).rejects.toThrow('scheduleJson.0.timezone: Must be a valid IANA timezone');
+
+    const fallback = providerToFallbackStatus({
+      id: 'openrouter-1',
+      name: 'OpenRouter',
+      harnessType: 'claude',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      modelId: 'anthropic/claude-sonnet-4.5',
+      hasCredentials: true,
+      scheduleJson: [],
+      quotaConfigJson: { dailyTurnSoftCap: 50 },
+      healthState: 'healthy',
+      cooldownUntil: null,
+      lastError: null,
+      enabled: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    });
+    expect(fallback.provider.id).toBe('openrouter-1');
+    expect(fallback.effectiveHealthState).toBe('healthy');
+    expect(fallback.eligible).toBe(true);
+    expect(fallback.quota.dailyTurnSoftCap).toBe(50);
   });
 });

@@ -430,12 +430,17 @@ export class OpenRouterBalancePoller {
     }
 
     try {
+      const signal =
+        typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(8_000)
+          : undefined;
       const response = await this.fetchFn(this.endpoint, {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${apiKey}`,
           Accept: 'application/json',
         },
+        ...(signal ? { signal } : {}),
       });
 
       if (!response.ok) {
@@ -506,7 +511,24 @@ export class OpenRouterBalancePoller {
     if (!this.isOpenRouterAccount(provider)) {
       return null;
     }
-    const creds = await providerStore.getDecryptedCredentials(provider.id);
+
+    let creds: Awaited<ReturnType<ProviderAccountStore['getDecryptedCredentials']>>;
+    try {
+      creds = await providerStore.getDecryptedCredentials(provider.id);
+    } catch (err) {
+      return {
+        providerId: provider.id,
+        usageUsd: null,
+        limitUsd: null,
+        remainingUsd: null,
+        checkedAt: (options.now ?? new Date()).toISOString(),
+        error:
+          err instanceof Error
+            ? `Failed to decrypt OpenRouter credentials: ${err.message}`
+            : 'Failed to decrypt OpenRouter credentials',
+      };
+    }
+
     const apiKey =
       creds?.apiKey ??
       creds?.env?.['OPENROUTER_API_KEY'] ??

@@ -76,53 +76,82 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
     const statuses = await Promise.all(
       providers.map(async (provider) => {
         const usage = usageMap.get(provider.id);
-        const schedule = isWithinScheduleWindow(
-          provider.scheduleJson,
-          now,
-          policy.workHoursOverride,
-        );
-        const quota = evaluateQuotaStatus(provider, usage);
-        const effectiveHealth = getEffectiveHealthState(provider, now);
-        const inCooldown = isProviderInCooldown(provider, now);
-        const openRouterBalance = await deps.openRouterPoller.getAccountBalance(
-          provider,
-          deps.providerStore,
-          { now, forceRefresh },
-        );
-
-        const eligible =
-          provider.enabled &&
-          effectiveHealth !== 'disabled' &&
-          !inCooldown &&
-          schedule.eligible;
-
-        return {
-          provider,
-          effectiveHealthState: effectiveHealth,
-          inCooldown,
-          consecutive503Count: deps.quotaHealth.getConsecutive503Count(provider.id),
-          eligible,
-          schedule: {
-            eligible: schedule.eligible,
-            reason: schedule.reason,
-            nextChangeAt: schedule.nextChangeAt?.toISOString() ?? null,
-          },
-          quota,
-          usage: usage ?? {
-            providerId: provider.id,
-            dailyTurns: 0,
-            weeklyTurns: 0,
-            dailyInputTokens: 0,
-            dailyOutputTokens: 0,
-            weeklyInputTokens: 0,
-            weeklyOutputTokens: 0,
-            dailyCostUsd: 0,
-            weeklyCostUsd: 0,
-            dailyFailovers: 0,
-            weeklyFailovers: 0,
-          },
-          openRouterBalance,
+        const defaultUsage = usage ?? {
+          providerId: provider.id,
+          dailyTurns: 0,
+          weeklyTurns: 0,
+          dailyInputTokens: 0,
+          dailyOutputTokens: 0,
+          weeklyInputTokens: 0,
+          weeklyOutputTokens: 0,
+          dailyCostUsd: 0,
+          weeklyCostUsd: 0,
+          dailyFailovers: 0,
+          weeklyFailovers: 0,
         };
+
+        try {
+          const schedule = isWithinScheduleWindow(
+            provider.scheduleJson,
+            now,
+            policy.workHoursOverride,
+          );
+          const quota = evaluateQuotaStatus(provider, usage);
+          const effectiveHealth = getEffectiveHealthState(provider, now);
+          const inCooldown = isProviderInCooldown(provider, now);
+          const openRouterBalance = await deps.openRouterPoller.getAccountBalance(
+            provider,
+            deps.providerStore,
+            { now, forceRefresh },
+          );
+
+          const eligible =
+            provider.enabled &&
+            effectiveHealth !== 'disabled' &&
+            !inCooldown &&
+            schedule.eligible;
+
+          return {
+            provider,
+            effectiveHealthState: effectiveHealth,
+            inCooldown,
+            consecutive503Count: deps.quotaHealth.getConsecutive503Count(provider.id),
+            eligible,
+            schedule: {
+              eligible: schedule.eligible,
+              reason: schedule.reason,
+              nextChangeAt: schedule.nextChangeAt?.toISOString() ?? null,
+            },
+            quota,
+            usage: defaultUsage,
+            openRouterBalance,
+          };
+        } catch (err) {
+          request.log.error(
+            { err, providerId: provider.id },
+            'Failed to evaluate provider status',
+          );
+          const fallbackMessage =
+            err instanceof Error ? err.message : 'Failed to evaluate provider status';
+          return {
+            provider: {
+              ...provider,
+              lastError: provider.lastError ?? fallbackMessage,
+            },
+            effectiveHealthState: 'degraded' as const,
+            inCooldown: false,
+            consecutive503Count: deps.quotaHealth.getConsecutive503Count(provider.id),
+            eligible: false,
+            schedule: {
+              eligible: true,
+              reason: `Status evaluation failed: ${fallbackMessage}`,
+              nextChangeAt: null,
+            },
+            quota: evaluateQuotaStatus(provider, usage),
+            usage: defaultUsage,
+            openRouterBalance: null,
+          };
+        }
       }),
     );
 
@@ -172,7 +201,13 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
     if (body.accountId) {
       const [existing, creds] = await Promise.all([
         deps.providerStore.getById(body.accountId),
-        deps.providerStore.getDecryptedCredentials(body.accountId),
+        deps.providerStore.getDecryptedCredentials(body.accountId).catch((err) => {
+          request.log.warn(
+            { err, providerId: body.accountId },
+            'Failed to decrypt provider credentials for model discovery',
+          );
+          return null;
+        }),
       ]);
       if (existing && baseUrl === undefined) {
         baseUrl = existing.baseUrl;
