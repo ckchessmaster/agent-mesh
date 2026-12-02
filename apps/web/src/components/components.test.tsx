@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type {
   CliAuthStatusResponse,
   DiscoverModelsResponse,
+  GitHubPatDto,
   ProviderStatusItem,
   RepoDto,
   RoutingPolicyDto,
@@ -18,7 +19,8 @@ import {
   stripAnsi,
 } from './CliLoginModal';
 import { Composer } from './Composer';
-import { ProviderFormModal, RoutingConsole } from './RoutingConsole';
+import { RepoModal } from './RepoModal';
+import { GitHubPatFormModal, ProviderFormModal, RoutingConsole } from './RoutingConsole';
 import { SideDrawer } from './SideDrawer';
 import { TopBar } from './TopBar';
 
@@ -28,6 +30,8 @@ const sampleRepo: RepoDto = {
   name: 'agent-mesh',
   cloneUrl: 'https://github.com/ckingdon/agent-mesh.git',
   defaultBranch: 'main',
+  githubPatId: null,
+  githubPatMode: 'default',
   hasGithubPat: true,
   defaultRoutingPreset: null,
   homelabNamespaces: ['agentmesh'],
@@ -498,5 +502,71 @@ describe('UI component render checks', () => {
     expect(htmlRequiresAuth).toContain('Authentication required to list models');
     expect(htmlRequiresAuth).toContain('Run copilot login first');
     expect(htmlRequiresAuth).toContain('Sign in to discover models');
+  });
+
+  it('renders global GitHub PATs in RoutingConsole and PAT selector in RepoModal', () => {
+    const pats: GitHubPatDto[] = [
+      {
+        id: 'pat-1',
+        name: 'Personal',
+        isDefault: true,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      },
+      {
+        id: 'pat-2',
+        name: 'Work Org',
+        isDefault: false,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      },
+    ];
+
+    const consoleHtml = renderToStaticMarkup(
+      <RoutingConsole
+        providerStatuses={[sampleProviderStatus]}
+        policy={samplePolicy}
+        workHoursOverride="auto"
+        onChangeWorkHours={vi.fn(async () => {})}
+        onRefreshAll={vi.fn(async () => {})}
+        githubPats={pats}
+        onRefreshGitHubPats={vi.fn(async () => {})}
+        initialCliAuthStatus={{ runnerOnline: true, statuses: [], error: null }}
+      />,
+    );
+
+    expect(consoleHtml).toContain('GitHub PATs (2)');
+    expect(consoleHtml).toContain('Add GitHub PAT');
+    expect(consoleHtml).toContain('Personal');
+    expect(consoleHtml).toContain('Work Org');
+    expect(consoleHtml).toContain('Used by repos set to Default');
+    expect(consoleHtml).toContain('Set Default');
+
+    const patModalHtml = renderToStaticMarkup(
+      <GitHubPatFormModal
+        pat={null}
+        onClose={vi.fn()}
+        onSaved={vi.fn(async () => {})}
+      />,
+    );
+    expect(patModalHtml).toContain('Add GitHub PAT');
+    expect(patModalHtml).toContain('Set as default PAT for repositories');
+
+    const repoModalHtml = renderToStaticMarkup(
+      <RepoModal
+        repo={{ ...sampleRepo, githubPatMode: 'specific', githubPatId: 'pat-2' }}
+        githubPats={pats}
+        onManageGitHubPats={vi.fn()}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    expect(repoModalHtml).toContain('Use Global Default (Personal)');
+    expect(repoModalHtml).toContain('Personal (Default)');
+    expect(repoModalHtml).toContain('Work Org');
+    expect(repoModalHtml).toContain('None (no GitHub PAT)');
+    expect(repoModalHtml).toContain('Manage global PATs');
+    expect(repoModalHtml).not.toContain('type="password"');
   });
 });

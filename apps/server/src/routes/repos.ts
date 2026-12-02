@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import {
   CreateRepoBodySchema,
+  InvalidGitHubPatError,
   RepoConflictError,
   UpdateRepoBodySchema,
 } from '../repos/repo-service.js';
@@ -29,6 +30,9 @@ export function registerRepoRoutes(app: FastifyInstance, repoStore: RepoStore): 
       if (err instanceof RepoConflictError) {
         return reply.code(409).send({ error: 'conflict', message: err.message });
       }
+      if (err instanceof InvalidGitHubPatError) {
+        return reply.code(400).send({ error: 'invalid_github_pat', message: err.message });
+      }
       throw err;
     }
   });
@@ -44,6 +48,9 @@ export function registerRepoRoutes(app: FastifyInstance, repoStore: RepoStore): 
     } catch (err) {
       if (err instanceof RepoConflictError) {
         return reply.code(409).send({ error: 'conflict', message: err.message });
+      }
+      if (err instanceof InvalidGitHubPatError) {
+        return reply.code(400).send({ error: 'invalid_github_pat', message: err.message });
       }
       throw err;
     }

@@ -189,6 +189,153 @@ describe('Config & Fastify App Factory', () => {
     await app.close();
   });
 
+  it('supports global /api/github-pats CRUD, single default, and per-repo PAT resolution', async () => {
+    const app = await buildApp({ config: createTestConfig() });
+    const headers = { authorization: 'Bearer test-api-key' };
+
+    // Create two global PATs; second marked default
+    const pat1Res = await app.inject({
+      method: 'POST',
+      url: '/api/github-pats',
+      headers,
+      payload: {
+        name: 'Personal',
+        token: 'ghp_personal_token',
+        isDefault: true,
+      },
+    });
+    expect(pat1Res.statusCode).toBe(201);
+    const pat1 = pat1Res.json().githubPat;
+    expect(pat1.isDefault).toBe(true);
+    expect(JSON.stringify(pat1)).not.toContain('ghp_personal_token');
+
+    const pat2Res = await app.inject({
+      method: 'POST',
+      url: '/api/github-pats',
+      headers,
+      payload: {
+        name: 'Work Org',
+        token: 'ghp_work_token',
+        isDefault: true,
+      },
+    });
+    expect(pat2Res.statusCode).toBe(201);
+    const pat2 = pat2Res.json().githubPat;
+    expect(pat2.isDefault).toBe(true);
+
+    // Duplicate name -> 409
+    const dupPatRes = await app.inject({
+      method: 'POST',
+      url: '/api/github-pats',
+      headers,
+      payload: { name: 'Work Org', token: 'ghp_other' },
+    });
+    expect(dupPatRes.statusCode).toBe(409);
+
+    // Only Work Org should remain default
+    const listPatsRes = await app.inject({ method: 'GET', url: '/api/github-pats', headers });
+    expect(listPatsRes.statusCode).toBe(200);
+    const listedPats = listPatsRes.json().githubPats as Array<{ id: string; isDefault: boolean }>;
+    expect(listedPats.find((p) => p.id === pat1.id)?.isDefault).toBe(false);
+    expect(listedPats.find((p) => p.id === pat2.id)?.isDefault).toBe(true);
+
+    // Repo with default mode resolves to default PAT (Work Org)
+    const defaultRepoRes = await app.inject({
+      method: 'POST',
+      url: '/api/repos',
+      headers,
+      payload: {
+        name: 'DefaultRepo',
+        cloneUrl: 'https://github.com/ckingdon/default-repo.git',
+      },
+    });
+    expect(defaultRepoRes.statusCode).toBe(201);
+    const defaultRepo = defaultRepoRes.json().repo;
+    expect(defaultRepo.githubPatMode).toBe('default');
+    expect(defaultRepo.githubPatId).toBeNull();
+    expect(defaultRepo.hasGithubPat).toBe(true);
+    expect(await app.ctx.repoStore.getDecryptedGithubPat(defaultRepo.id)).toBe('ghp_work_token');
+
+    // Repo with specific PAT (Personal)
+    const specificRepoRes = await app.inject({
+      method: 'POST',
+      url: '/api/repos',
+      headers,
+      payload: {
+        name: 'PersonalRepo',
+        cloneUrl: 'https://github.com/ckingdon/personal-repo.git',
+        githubPatId: pat1.id,
+      },
+    });
+    expect(specificRepoRes.statusCode).toBe(201);
+    const specificRepo = specificRepoRes.json().repo;
+    expect(specificRepo.githubPatMode).toBe('specific');
+    expect(specificRepo.githubPatId).toBe(pat1.id);
+    expect(specificRepo.hasGithubPat).toBe(true);
+    expect(await app.ctx.repoStore.getDecryptedGithubPat(specificRepo.id)).toBe('ghp_personal_token');
+
+    // Invalid githubPatId -> 400
+    const badRepoRes = await app.inject({
+      method: 'POST',
+      url: '/api/repos',
+      headers,
+      payload: {
+        name: 'BadRepo',
+        cloneUrl: 'https://github.com/ckingdon/bad-repo.git',
+        githubPatMode: 'specific',
+        githubPatId: 'non-existent-pat',
+      },
+    });
+    expect(badRepoRes.statusCode).toBe(400);
+
+    // Switch specificRepo to 'none' -> resolves null even though default PAT exists
+    const nonePatchRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/repos/${specificRepo.id}`,
+      headers,
+      payload: { githubPatMode: 'none' },
+    });
+    expect(nonePatchRes.statusCode).toBe(200);
+    expect(nonePatchRes.json().repo.hasGithubPat).toBe(false);
+    expect(await app.ctx.repoStore.getDecryptedGithubPat(specificRepo.id)).toBeNull();
+
+    // Switch specificRepo back to Personal and rotate Personal token
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/repos/${specificRepo.id}`,
+      headers,
+      payload: { githubPatMode: 'specific', githubPatId: pat1.id },
+    });
+    const rotateRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/github-pats/${pat1.id}`,
+      headers,
+      payload: { token: 'ghp_personal_rotated' },
+    });
+    expect(rotateRes.statusCode).toBe(200);
+    expect(await app.ctx.repoStore.getDecryptedGithubPat(specificRepo.id)).toBe(
+      'ghp_personal_rotated',
+    );
+
+    // Deleting Personal clears specificRepo's resolved PAT
+    const delPatRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/github-pats/${pat1.id}`,
+      headers,
+    });
+    expect(delPatRes.statusCode).toBe(204);
+    const reloadedSpecific = await app.inject({
+      method: 'GET',
+      url: `/api/repos/${specificRepo.id}`,
+      headers,
+    });
+    expect(reloadedSpecific.json().repo.githubPatId).toBeNull();
+    expect(reloadedSpecific.json().repo.hasGithubPat).toBe(false);
+    expect(await app.ctx.repoStore.getDecryptedGithubPat(specificRepo.id)).toBeNull();
+
+    await app.close();
+  });
+
   it('handles multipart attachment upload and streaming download', async () => {
     const app = await buildApp({ config: createTestConfig() });
     const headers = { authorization: 'Bearer test-api-key' };

@@ -29,6 +29,7 @@ import {
   Save,
   ShieldAlert,
   Sparkles,
+  Star,
   Terminal,
   Trash2,
   X,
@@ -38,6 +39,7 @@ import type {
   CliAuthStatusResponse,
   CreateProviderInput,
   DiscoverModelsResponse,
+  GitHubPatDto,
   ProviderAccountDto,
   ProviderStatusItem,
   RoutingPolicyDto,
@@ -59,6 +61,10 @@ export interface RoutingConsoleProps {
   workHoursOverride: WorkHoursOverride;
   onChangeWorkHours: (override: WorkHoursOverride) => Promise<void>;
   onRefreshAll: (refreshBalance?: boolean) => Promise<void>;
+  /** Configured global GitHub PATs (optional for backwards-compatible callers/tests). */
+  githubPats?: GitHubPatDto[];
+  /** Refresh callback invoked after creating, editing, or deleting a global PAT. */
+  onRefreshGitHubPats?: () => Promise<void>;
   /** Optional initial CLI auth snapshot (useful for SSR/tests). */
   initialCliAuthStatus?: CliAuthStatusResponse | null;
 }
@@ -180,6 +186,8 @@ export function RoutingConsole({
   workHoursOverride,
   onChangeWorkHours,
   onRefreshAll,
+  githubPats = [],
+  onRefreshGitHubPats,
   initialCliAuthStatus = null,
 }: RoutingConsoleProps) {
   const [usageDays, setUsageDays] = useState<number>(7);
@@ -210,6 +218,11 @@ export function RoutingConsole({
   // Add/Edit provider modal state
   const [providerModalOpen, setProviderModalOpen] = useState(false);
   const [editingProvider, setEditingProvider] = useState<ProviderAccountDto | null>(null);
+
+  // Add/Edit global GitHub PAT modal state
+  const [patModalOpen, setPatModalOpen] = useState(false);
+  const [editingPat, setEditingPat] = useState<GitHubPatDto | null>(null);
+  const [patBusyId, setPatBusyId] = useState<string | null>(null);
 
   useEffect(() => {
     setPolicyDraft(policy);
@@ -294,6 +307,7 @@ export function RoutingConsole({
         onRefreshAll(refreshBalance),
         apiClient.getRoutingUsage(usageDays).then(setUsage),
         loadCliAuthStatus(),
+        onRefreshGitHubPats?.(),
       ]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Refresh failed');
@@ -344,6 +358,39 @@ export function RoutingConsole({
       await onRefreshAll(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete provider');
+    }
+  };
+
+  const handleSetDefaultPat = async (pat: GitHubPatDto) => {
+    setPatBusyId(pat.id);
+    setError(null);
+    try {
+      await apiClient.updateGitHubPat(pat.id, { isDefault: true });
+      await onRefreshGitHubPats?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update default GitHub PAT');
+    } finally {
+      setPatBusyId(null);
+    }
+  };
+
+  const handleDeletePat = async (pat: GitHubPatDto) => {
+    if (
+      !window.confirm(
+        `Delete GitHub PAT "${pat.name}"? Any repositories configured to use it will lose their linked token.`,
+      )
+    ) {
+      return;
+    }
+    setPatBusyId(pat.id);
+    setError(null);
+    try {
+      await apiClient.deleteGitHubPat(pat.id);
+      await onRefreshGitHubPats?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete GitHub PAT');
+    } finally {
+      setPatBusyId(null);
     }
   };
 
@@ -535,6 +582,117 @@ export function RoutingConsole({
               );
             })}
           </div>
+        </section>
+
+        {/* Section 0.5: Global GitHub PATs */}
+        <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                <KeyRound className="h-4 w-4 text-indigo-400" />
+                GitHub PATs ({githubPats.length})
+              </h3>
+              <p className="text-xs text-[var(--text-secondary)]">
+                Configure personal access tokens globally once, then select which token each
+                repository uses for PRs, CI checks, and Issues.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingPat(null);
+                setPatModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add GitHub PAT
+            </button>
+          </div>
+
+          {githubPats.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-5 text-center text-xs text-[var(--text-muted)]">
+              No global GitHub PATs configured yet. Add a token to enable Ship PRs and GitHub
+              Issue batch dispatch.
+            </div>
+          ) : (
+            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              {githubPats.map((pat) => {
+                const busy = patBusyId === pat.id;
+                return (
+                  <div
+                    key={pat.id}
+                    className={`flex flex-col justify-between gap-2.5 rounded-xl border bg-[var(--bg-elevated)]/60 p-3 ${
+                      pat.isDefault
+                        ? 'border-indigo-500/40'
+                        : 'border-[var(--border-subtle)]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                            {pat.name}
+                          </span>
+                          {pat.isDefault && (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
+                              <Star className="h-2.5 w-2.5 fill-current" />
+                              Default
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]">
+                          Encrypted token saved
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+                      {pat.isDefault ? (
+                        <span className="text-[11px] font-medium text-indigo-400">
+                          Used by repos set to Default
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleSetDefaultPat(pat)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-50"
+                        >
+                          <Star className="h-3 w-3" />
+                          Set Default
+                        </button>
+                      )}
+
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            setEditingPat(pat);
+                            setPatModalOpen(true);
+                          }}
+                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                          title="Edit GitHub PAT"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleDeletePat(pat)}
+                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-50"
+                          title="Delete GitHub PAT"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
 
         {/* Section 1: Live Provider Cards */}
@@ -1161,6 +1319,18 @@ export function RoutingConsole({
           onCompleted={() => void handleCliLoginCompleted()}
         />
       )}
+
+      {/* Add / Edit Global GitHub PAT Modal */}
+      {patModalOpen && (
+        <GitHubPatFormModal
+          pat={editingPat}
+          onClose={() => setPatModalOpen(false)}
+          onSaved={async () => {
+            setPatModalOpen(false);
+            await onRefreshGitHubPats?.();
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -1711,6 +1881,135 @@ export function ProviderFormModal({
             >
               {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               {isEdit ? 'Save Changes' : 'Add Provider'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+export interface GitHubPatFormModalProps {
+  pat: GitHubPatDto | null;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}
+
+export function GitHubPatFormModal({ pat, onClose, onSaved }: GitHubPatFormModalProps) {
+  const isEdit = Boolean(pat);
+  const [name, setName] = useState(pat?.name ?? '');
+  const [token, setToken] = useState('');
+  const [isDefault, setIsDefault] = useState(pat?.isDefault ?? false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+
+    try {
+      if (isEdit && pat) {
+        await apiClient.updateGitHubPat(pat.id, {
+          name: name.trim(),
+          ...(token.trim() ? { token: token.trim() } : {}),
+          isDefault,
+        });
+      } else {
+        await apiClient.createGitHubPat({
+          name: name.trim(),
+          token: token.trim(),
+          isDefault,
+        });
+      }
+      await onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save GitHub PAT');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
+      <div className="w-full max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5 shadow-2xl">
+        <div className="mb-4 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <KeyRound className="h-5 w-5 text-indigo-400" />
+            <h3 className="text-base font-semibold text-[var(--text-primary)]">
+              {isEdit ? `Edit GitHub PAT: ${pat?.name}` : 'Add GitHub PAT'}
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {error && (
+          <div className="mb-3 rounded-xl border border-rose-500/35 bg-rose-500/10 p-2.5 text-xs text-rose-400">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3 text-xs">
+          <label className="block">
+            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+              Label / Name *
+            </span>
+            <input
+              type="text"
+              required
+              autoFocus
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="e.g. Personal GitHub or Work Org"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+            />
+          </label>
+
+          <label className="block">
+            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+              GitHub PAT {isEdit ? '(leave blank to keep existing token)' : '*'}
+            </span>
+            <input
+              type="password"
+              required={!isEdit}
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+              placeholder="ghp_... or github_pat_..."
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-[var(--text-primary)]"
+            />
+          </label>
+
+          <label className="flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3 font-medium text-[var(--text-primary)]">
+            <input
+              type="checkbox"
+              checked={isDefault}
+              onChange={(e) => setIsDefault(e.target.checked)}
+              className="accent-indigo-600"
+            />
+            <span>Set as default PAT for repositories</span>
+          </label>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-xl border border-[var(--border-strong)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {isEdit ? 'Save PAT' : 'Add PAT'}
             </button>
           </div>
         </form>

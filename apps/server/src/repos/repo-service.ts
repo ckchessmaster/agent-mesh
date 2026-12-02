@@ -3,8 +3,11 @@ import { asc, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Database } from '../db/index.js';
 import { repos } from '../db/schema.js';
-import type { ReleaseConfig, RepoRow } from '../db/schema.js';
+import type { GitHubPatMode, ReleaseConfig, RepoRow } from '../db/schema.js';
 import { decryptSecret, encryptSecret } from '../security/crypto.js';
+import type { GitHubPatDto, GitHubPatStore } from './github-pat-store.js';
+
+export const GitHubPatModeSchema = z.enum(['default', 'specific', 'none']);
 
 export const ReleaseConfigSchema = z
   .object({
@@ -26,6 +29,8 @@ export const CreateRepoBodySchema = z.object({
   name: z.string().min(1).max(200),
   cloneUrl: z.string().min(1),
   defaultBranch: z.string().min(1).default('main'),
+  githubPatId: z.string().min(1).nullable().optional(),
+  githubPatMode: GitHubPatModeSchema.optional(),
   githubPat: z.string().min(1).nullable().optional(),
   defaultRoutingPreset: z.string().min(1).nullable().optional(),
   homelabNamespaces: z.array(z.string().min(1)).default([]),
@@ -44,6 +49,8 @@ export const UpdateRepoBodySchema = z.object({
   name: z.string().min(1).max(200).optional(),
   cloneUrl: z.string().min(1).optional(),
   defaultBranch: z.string().min(1).optional(),
+  githubPatId: z.string().min(1).nullable().optional(),
+  githubPatMode: GitHubPatModeSchema.optional(),
   githubPat: z.string().min(1).nullable().optional(),
   defaultRoutingPreset: z.string().min(1).nullable().optional(),
   homelabNamespaces: z.array(z.string().min(1)).optional(),
@@ -58,6 +65,8 @@ export interface RepoDto {
   name: string;
   cloneUrl: string;
   defaultBranch: string;
+  githubPatId: string | null;
+  githubPatMode: GitHubPatMode;
   hasGithubPat: boolean;
   defaultRoutingPreset: string | null;
   homelabNamespaces: string[];
@@ -68,9 +77,19 @@ export interface RepoDto {
 
 export class RepoConflictError extends Error {
   readonly code = 'REPO_SLUG_CONFLICT';
+  readonly statusCode = 409;
   constructor(slug: string) {
     super(`Repository with slug "${slug}" already exists`);
     this.name = 'RepoConflictError';
+  }
+}
+
+export class InvalidGitHubPatError extends Error {
+  readonly code = 'INVALID_GITHUB_PAT';
+  readonly statusCode = 400;
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidGitHubPatError';
   }
 }
 
@@ -93,14 +112,48 @@ export function slugifyRepoName(name: string): string {
   return base || `repo-${randomUUID().slice(0, 8)}`;
 }
 
-function rowToDto(row: RepoRow): RepoDto {
+async function resolvePatLookup(
+  githubPatStore?: GitHubPatStore,
+): Promise<{ patMap: Map<string, GitHubPatDto>; defaultPat: GitHubPatDto | null }> {
+  if (!githubPatStore) {
+    return { patMap: new Map(), defaultPat: null };
+  }
+  const pats = await githubPatStore.list();
+  const patMap = new Map(pats.map((p) => [p.id, p]));
+  const defaultPat = pats.find((p) => p.isDefault) ?? null;
+  return { patMap, defaultPat };
+}
+
+function rowToDtoWithPats(
+  row: RepoRow,
+  patLookup: { patMap: Map<string, GitHubPatDto>; defaultPat: GitHubPatDto | null },
+  hasPatStore: boolean,
+): RepoDto {
+  const mode: GitHubPatMode = row.githubPatMode ?? 'default';
+  const rawPatId = row.githubPatId ?? null;
+  const effectivePatId =
+    mode === 'specific' && rawPatId && (!hasPatStore || patLookup.patMap.has(rawPatId))
+      ? rawPatId
+      : null;
+
+  let hasGithubPat = false;
+  if (mode === 'none') {
+    hasGithubPat = false;
+  } else if (mode === 'specific') {
+    hasGithubPat = Boolean(effectivePatId) || Boolean(row.encryptedGithubPat);
+  } else {
+    hasGithubPat = Boolean(patLookup.defaultPat) || Boolean(row.encryptedGithubPat);
+  }
+
   return {
     id: row.id,
     slug: row.slug,
     name: row.name,
     cloneUrl: row.cloneUrl,
     defaultBranch: row.defaultBranch,
-    hasGithubPat: Boolean(row.encryptedGithubPat),
+    githubPatId: effectivePatId,
+    githubPatMode: mode,
+    hasGithubPat,
     defaultRoutingPreset: row.defaultRoutingPreset ?? null,
     homelabNamespaces: row.homelabNamespaces ?? [],
     releaseConfig: row.releaseConfig ?? {},
@@ -119,32 +172,66 @@ export class DrizzleRepoStore implements RepoStore {
   constructor(
     private readonly db: Database,
     private readonly encryptionKey: Buffer,
+    private readonly githubPatStore?: GitHubPatStore,
   ) {}
 
+  private async toDto(row: RepoRow): Promise<RepoDto> {
+    const patLookup = await resolvePatLookup(this.githubPatStore);
+    return rowToDtoWithPats(row, patLookup, Boolean(this.githubPatStore));
+  }
+
+  private async assertValidPatId(patId: string | null | undefined): Promise<string> {
+    if (!patId) {
+      throw new InvalidGitHubPatError('A GitHub PAT must be selected when githubPatMode is "specific"');
+    }
+    if (this.githubPatStore) {
+      const pat = await this.githubPatStore.getById(patId);
+      if (!pat) {
+        throw new InvalidGitHubPatError(`GitHub PAT "${patId}" not found`);
+      }
+    }
+    return patId;
+  }
+
   async list(): Promise<RepoDto[]> {
-    const rows = await this.db.select().from(repos).orderBy(asc(repos.name));
-    return rows.map(rowToDto);
+    const [rows, patLookup] = await Promise.all([
+      this.db.select().from(repos).orderBy(asc(repos.name)),
+      resolvePatLookup(this.githubPatStore),
+    ]);
+    return rows.map((row) => rowToDtoWithPats(row, patLookup, Boolean(this.githubPatStore)));
   }
 
   async getById(id: string): Promise<RepoDto | null> {
     const rows = await this.db.select().from(repos).where(eq(repos.id, id)).limit(1);
     const row = rows[0];
-    return row ? rowToDto(row) : null;
+    return row ? this.toDto(row) : null;
   }
 
   async getBySlug(slug: string): Promise<RepoDto | null> {
     const rows = await this.db.select().from(repos).where(eq(repos.slug, slug)).limit(1);
     const row = rows[0];
-    return row ? rowToDto(row) : null;
+    return row ? this.toDto(row) : null;
   }
 
   async create(input: CreateRepoBody): Promise<RepoDto> {
     const id = randomUUID();
     const slug = input.slug ?? slugifyRepoName(input.name);
     const now = new Date();
-    const encryptedGithubPat = input.githubPat
-      ? encryptSecret(input.githubPat, this.encryptionKey)
-      : null;
+
+    let encryptedGithubPat: string | null = null;
+    let githubPatId: string | null = null;
+    let githubPatMode: GitHubPatMode = 'default';
+
+    if (input.githubPat) {
+      encryptedGithubPat = encryptSecret(input.githubPat, this.encryptionKey);
+      githubPatMode = 'specific';
+    } else {
+      githubPatMode =
+        input.githubPatMode ?? (input.githubPatId ? 'specific' : 'default');
+      if (githubPatMode === 'specific') {
+        githubPatId = await this.assertValidPatId(input.githubPatId);
+      }
+    }
 
     try {
       const inserted = await this.db
@@ -156,6 +243,8 @@ export class DrizzleRepoStore implements RepoStore {
           cloneUrl: input.cloneUrl,
           defaultBranch: input.defaultBranch ?? 'main',
           encryptedGithubPat,
+          githubPatId,
+          githubPatMode,
           defaultRoutingPreset: input.defaultRoutingPreset ?? null,
           homelabNamespaces: input.homelabNamespaces ?? [],
           releaseConfig: input.releaseConfig ?? {},
@@ -168,7 +257,7 @@ export class DrizzleRepoStore implements RepoStore {
       if (!row) {
         throw new Error('Failed to insert repository');
       }
-      return rowToDto(row);
+      return this.toDto(row);
     } catch (err) {
       if (isPgUniqueViolation(err)) {
         throw new RepoConflictError(slug);
@@ -178,6 +267,12 @@ export class DrizzleRepoStore implements RepoStore {
   }
 
   async update(id: string, input: UpdateRepoBody): Promise<RepoDto | null> {
+    const existingRows = await this.db.select().from(repos).where(eq(repos.id, id)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      return null;
+    }
+
     const updateValues: Partial<typeof repos.$inferInsert> = {
       updatedAt: new Date(),
     };
@@ -195,10 +290,31 @@ export class DrizzleRepoStore implements RepoStore {
     if (input.releaseConfig !== undefined) {
       updateValues.releaseConfig = input.releaseConfig;
     }
+
     if (input.githubPat !== undefined) {
-      updateValues.encryptedGithubPat = input.githubPat
-        ? encryptSecret(input.githubPat, this.encryptionKey)
-        : null;
+      if (input.githubPat) {
+        updateValues.encryptedGithubPat = encryptSecret(input.githubPat, this.encryptionKey);
+        updateValues.githubPatId = null;
+        updateValues.githubPatMode = 'specific';
+      } else {
+        updateValues.encryptedGithubPat = null;
+        updateValues.githubPatId = null;
+        updateValues.githubPatMode = 'none';
+      }
+    } else if (input.githubPatMode !== undefined || input.githubPatId !== undefined) {
+      const nextMode: GitHubPatMode =
+        input.githubPatMode ?? (input.githubPatId ? 'specific' : 'default');
+      if (nextMode === 'specific') {
+        const candidateId =
+          input.githubPatId !== undefined ? input.githubPatId : existing.githubPatId;
+        updateValues.githubPatId = await this.assertValidPatId(candidateId);
+        updateValues.githubPatMode = 'specific';
+        updateValues.encryptedGithubPat = null;
+      } else {
+        updateValues.githubPatId = null;
+        updateValues.githubPatMode = nextMode;
+        updateValues.encryptedGithubPat = null;
+      }
     }
 
     try {
@@ -208,7 +324,7 @@ export class DrizzleRepoStore implements RepoStore {
         .where(eq(repos.id, id))
         .returning();
       const row = updated[0];
-      return row ? rowToDto(row) : null;
+      return row ? this.toDto(row) : null;
     } catch (err) {
       if (isPgUniqueViolation(err)) {
         throw new RepoConflictError(input.slug ?? id);
@@ -227,13 +343,39 @@ export class DrizzleRepoStore implements RepoStore {
 
   async getDecryptedGithubPat(id: string): Promise<string | null> {
     const rows = await this.db
-      .select({ encryptedGithubPat: repos.encryptedGithubPat })
+      .select({
+        encryptedGithubPat: repos.encryptedGithubPat,
+        githubPatId: repos.githubPatId,
+        githubPatMode: repos.githubPatMode,
+      })
       .from(repos)
       .where(eq(repos.id, id))
       .limit(1);
-    const encrypted = rows[0]?.encryptedGithubPat;
-    if (!encrypted) return null;
-    return decryptSecret(encrypted, this.encryptionKey);
+    const row = rows[0];
+    if (!row) return null;
+
+    const mode: GitHubPatMode = row.githubPatMode ?? 'default';
+    if (mode === 'none') {
+      return null;
+    }
+    if (mode === 'specific') {
+      if (row.githubPatId && this.githubPatStore) {
+        return this.githubPatStore.getDecryptedToken(row.githubPatId);
+      }
+      if (row.encryptedGithubPat) {
+        return decryptSecret(row.encryptedGithubPat, this.encryptionKey);
+      }
+      return null;
+    }
+
+    if (this.githubPatStore) {
+      const defaultToken = await this.githubPatStore.getDecryptedDefaultToken();
+      if (defaultToken) return defaultToken;
+    }
+    if (row.encryptedGithubPat) {
+      return decryptSecret(row.encryptedGithubPat, this.encryptionKey);
+    }
+    return null;
   }
 }
 
@@ -243,22 +385,44 @@ export class DrizzleRepoStore implements RepoStore {
 export class InMemoryRepoStore implements RepoStore {
   private readonly rows = new Map<string, RepoRow>();
 
-  constructor(private readonly encryptionKey: Buffer) {}
+  constructor(
+    private readonly encryptionKey: Buffer,
+    private readonly githubPatStore?: GitHubPatStore,
+  ) {}
+
+  private async toDto(row: RepoRow): Promise<RepoDto> {
+    const patLookup = await resolvePatLookup(this.githubPatStore);
+    return rowToDtoWithPats(row, patLookup, Boolean(this.githubPatStore));
+  }
+
+  private async assertValidPatId(patId: string | null | undefined): Promise<string> {
+    if (!patId) {
+      throw new InvalidGitHubPatError('A GitHub PAT must be selected when githubPatMode is "specific"');
+    }
+    if (this.githubPatStore) {
+      const pat = await this.githubPatStore.getById(patId);
+      if (!pat) {
+        throw new InvalidGitHubPatError(`GitHub PAT "${patId}" not found`);
+      }
+    }
+    return patId;
+  }
 
   async list(): Promise<RepoDto[]> {
+    const patLookup = await resolvePatLookup(this.githubPatStore);
     return Array.from(this.rows.values())
       .sort((a, b) => a.name.localeCompare(b.name))
-      .map(rowToDto);
+      .map((row) => rowToDtoWithPats(row, patLookup, Boolean(this.githubPatStore)));
   }
 
   async getById(id: string): Promise<RepoDto | null> {
     const row = this.rows.get(id);
-    return row ? rowToDto(row) : null;
+    return row ? this.toDto(row) : null;
   }
 
   async getBySlug(slug: string): Promise<RepoDto | null> {
     for (const row of this.rows.values()) {
-      if (row.slug === slug) return rowToDto(row);
+      if (row.slug === slug) return this.toDto(row);
     }
     return null;
   }
@@ -271,6 +435,21 @@ export class InMemoryRepoStore implements RepoStore {
       }
     }
 
+    let encryptedGithubPat: string | null = null;
+    let githubPatId: string | null = null;
+    let githubPatMode: GitHubPatMode = 'default';
+
+    if (input.githubPat) {
+      encryptedGithubPat = encryptSecret(input.githubPat, this.encryptionKey);
+      githubPatMode = 'specific';
+    } else {
+      githubPatMode =
+        input.githubPatMode ?? (input.githubPatId ? 'specific' : 'default');
+      if (githubPatMode === 'specific') {
+        githubPatId = await this.assertValidPatId(input.githubPatId);
+      }
+    }
+
     const now = new Date();
     const row: RepoRow = {
       id: randomUUID(),
@@ -278,9 +457,9 @@ export class InMemoryRepoStore implements RepoStore {
       name: input.name,
       cloneUrl: input.cloneUrl,
       defaultBranch: input.defaultBranch ?? 'main',
-      encryptedGithubPat: input.githubPat
-        ? encryptSecret(input.githubPat, this.encryptionKey)
-        : null,
+      encryptedGithubPat,
+      githubPatId,
+      githubPatMode,
       defaultRoutingPreset: input.defaultRoutingPreset ?? null,
       homelabNamespaces: input.homelabNamespaces ?? [],
       releaseConfig: input.releaseConfig ?? {},
@@ -289,7 +468,7 @@ export class InMemoryRepoStore implements RepoStore {
     };
 
     this.rows.set(row.id, row);
-    return rowToDto(row);
+    return this.toDto(row);
   }
 
   async update(id: string, input: UpdateRepoBody): Promise<RepoDto | null> {
@@ -301,6 +480,36 @@ export class InMemoryRepoStore implements RepoStore {
         if (other.id !== id && other.slug === input.slug) {
           throw new RepoConflictError(input.slug);
         }
+      }
+    }
+
+    let nextEncryptedGithubPat = existing.encryptedGithubPat;
+    let nextGithubPatId = existing.githubPatId;
+    let nextGithubPatMode: GitHubPatMode = existing.githubPatMode ?? 'default';
+
+    if (input.githubPat !== undefined) {
+      if (input.githubPat) {
+        nextEncryptedGithubPat = encryptSecret(input.githubPat, this.encryptionKey);
+        nextGithubPatId = null;
+        nextGithubPatMode = 'specific';
+      } else {
+        nextEncryptedGithubPat = null;
+        nextGithubPatId = null;
+        nextGithubPatMode = 'none';
+      }
+    } else if (input.githubPatMode !== undefined || input.githubPatId !== undefined) {
+      const requestedMode: GitHubPatMode =
+        input.githubPatMode ?? (input.githubPatId ? 'specific' : 'default');
+      if (requestedMode === 'specific') {
+        const candidateId =
+          input.githubPatId !== undefined ? input.githubPatId : existing.githubPatId;
+        nextGithubPatId = await this.assertValidPatId(candidateId);
+        nextGithubPatMode = 'specific';
+        nextEncryptedGithubPat = null;
+      } else {
+        nextGithubPatId = null;
+        nextGithubPatMode = requestedMode;
+        nextEncryptedGithubPat = null;
       }
     }
 
@@ -316,17 +525,14 @@ export class InMemoryRepoStore implements RepoStore {
           : existing.defaultRoutingPreset,
       homelabNamespaces: input.homelabNamespaces ?? existing.homelabNamespaces,
       releaseConfig: input.releaseConfig ?? existing.releaseConfig,
-      encryptedGithubPat:
-        input.githubPat !== undefined
-          ? input.githubPat
-            ? encryptSecret(input.githubPat, this.encryptionKey)
-            : null
-          : existing.encryptedGithubPat,
+      encryptedGithubPat: nextEncryptedGithubPat,
+      githubPatId: nextGithubPatId,
+      githubPatMode: nextGithubPatMode,
       updatedAt: new Date(),
     };
 
     this.rows.set(id, updated);
-    return rowToDto(updated);
+    return this.toDto(updated);
   }
 
   async delete(id: string): Promise<boolean> {
@@ -335,7 +541,29 @@ export class InMemoryRepoStore implements RepoStore {
 
   async getDecryptedGithubPat(id: string): Promise<string | null> {
     const row = this.rows.get(id);
-    if (!row?.encryptedGithubPat) return null;
-    return decryptSecret(row.encryptedGithubPat, this.encryptionKey);
+    if (!row) return null;
+
+    const mode: GitHubPatMode = row.githubPatMode ?? 'default';
+    if (mode === 'none') {
+      return null;
+    }
+    if (mode === 'specific') {
+      if (row.githubPatId && this.githubPatStore) {
+        return this.githubPatStore.getDecryptedToken(row.githubPatId);
+      }
+      if (row.encryptedGithubPat) {
+        return decryptSecret(row.encryptedGithubPat, this.encryptionKey);
+      }
+      return null;
+    }
+
+    if (this.githubPatStore) {
+      const defaultToken = await this.githubPatStore.getDecryptedDefaultToken();
+      if (defaultToken) return defaultToken;
+    }
+    if (row.encryptedGithubPat) {
+      return decryptSecret(row.encryptedGithubPat, this.encryptionKey);
+    }
+    return null;
   }
 }
