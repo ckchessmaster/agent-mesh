@@ -1,0 +1,578 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  CLAUDE_CLI_ALIASES,
+  buildCliLoginLaunchSpec,
+  buildHarnessAuthEnv,
+  checkCliAuthStatus,
+  discoverCliModels,
+  parseAgyModelsOutput,
+  parseCodexModelsOutput,
+  parseCopilotConfigModels,
+  syncCliAuthState,
+  type ExecFileFn,
+} from './cli-discovery.js';
+
+describe('CLI auth status, model discovery & interactive login specs', () => {
+  let rootDir: string;
+  let stateDir: string;
+  let fakeHomeDir: string;
+
+  beforeEach(async () => {
+    rootDir = path.resolve(
+      process.cwd(),
+      `.test-tmp-cli-discovery-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    );
+    stateDir = path.join(rootDir, 'state');
+    fakeHomeDir = path.join(rootDir, 'home');
+    await Promise.all([
+      fs.mkdir(stateDir, { recursive: true }),
+      fs.mkdir(fakeHomeDir, { recursive: true }),
+    ]);
+  });
+
+  afterEach(async () => {
+    await fs.rm(rootDir, { recursive: true, force: true });
+  });
+
+  it('buildHarnessAuthEnv builds per-harness auth/profile isolation matching adapters', async () => {
+    const copilotEnv = await buildHarnessAuthEnv({
+      harness: 'copilot',
+      stateRoot: stateDir,
+      baseEnv: {
+        GH_TOKEN: 'ghp_classic_pat_123',
+        GITHUB_TOKEN: 'ghp_classic_pat_456',
+        COPILOT_GITHUB_TOKEN: 'ghp_classic_pat_789',
+      },
+    });
+    expect(copilotEnv.GH_TOKEN).toBeUndefined();
+    expect(copilotEnv.GITHUB_TOKEN).toBeUndefined();
+    expect(copilotEnv.COPILOT_GITHUB_TOKEN).toBeUndefined();
+    expect(copilotEnv.GH_CONFIG_DIR).toContain(stateDir);
+
+    const claudeDefault = await buildHarnessAuthEnv({
+      harness: 'claude',
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir },
+    });
+    expect(claudeDefault.CLAUDE_CONFIG_DIR).toBeUndefined();
+
+    const claudeProfile = await buildHarnessAuthEnv({
+      harness: 'claude',
+      cliProfile: 'work-acct',
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir },
+    });
+    expect(claudeProfile.CLAUDE_CONFIG_DIR).toBe(path.join(stateDir, 'claude', 'work-acct'));
+
+    const codexProfile = await buildHarnessAuthEnv({
+      harness: 'codex',
+      cliProfile: 'codex-pro',
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir },
+    });
+    expect(codexProfile.CODEX_HOME).toBe(path.join(stateDir, 'codex', 'codex-pro'));
+
+    const agyDefault = await buildHarnessAuthEnv({
+      harness: 'agy',
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir, XDG_CONFIG_HOME: path.join(fakeHomeDir, '.config') },
+    });
+    expect(agyDefault.HOME).toBe(fakeHomeDir);
+    expect(agyDefault.XDG_CONFIG_HOME).toBe(path.join(fakeHomeDir, '.config'));
+
+    const agyProfile = await buildHarnessAuthEnv({
+      harness: 'agy',
+      cliProfile: 'personal',
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir, XDG_CONFIG_HOME: path.join(fakeHomeDir, '.config') },
+    });
+    expect(agyProfile.XDG_CONFIG_HOME).toBe(path.join(stateDir, 'agy', 'personal', 'config'));
+    expect(agyProfile.HOME).toBe(path.join(stateDir, 'agy', 'personal', 'home'));
+
+    // Traversal profile segments must never escape the harness subdirectory
+    const traversalProfile = await buildHarnessAuthEnv({
+      harness: 'claude',
+      cliProfile: '..',
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir, CLAUDE_CONFIG_DIR: '/should/be/overridden' },
+    });
+    expect(traversalProfile.CLAUDE_CONFIG_DIR).toBe(path.join(stateDir, 'claude', 'default'));
+  });
+
+  it('buildCliLoginLaunchSpec returns allowlisted commands and strips PATs + isolates GH_CONFIG_DIR for copilot', async () => {
+    const agySpec = await buildCliLoginLaunchSpec({
+      harness: 'agy',
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+    expect(agySpec.command).toBe('agy');
+    expect(agySpec.args).toEqual([]);
+
+    const claudeSpec = await buildCliLoginLaunchSpec({
+      harness: 'claude',
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+    expect(claudeSpec.command).toBe('claude');
+    expect(claudeSpec.args).toEqual(['auth', 'login']);
+
+    const codexSpec = await buildCliLoginLaunchSpec({
+      harness: 'codex',
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+    expect(codexSpec.command).toBe('codex');
+    expect(codexSpec.args).toEqual(['login', '--device-auth']);
+
+    const copilotSpec = await buildCliLoginLaunchSpec({
+      harness: 'copilot',
+      stateRoot: stateDir,
+      baseEnv: {
+        GH_TOKEN: 'ghp_123',
+        GITHUB_TOKEN: 'ghp_456',
+        COPILOT_GITHUB_TOKEN: 'gho_existing',
+        COPILOT_OAUTH_TOKEN: 'gho_oauth',
+      },
+    });
+    expect(copilotSpec.command).toBe('copilot');
+    expect(copilotSpec.args).toEqual(['login', '--device-code']);
+    expect(copilotSpec.env.GH_TOKEN).toBeUndefined();
+    expect(copilotSpec.env.GITHUB_TOKEN).toBeUndefined();
+    expect(copilotSpec.env.COPILOT_GITHUB_TOKEN).toBeUndefined();
+    expect(copilotSpec.env.COPILOT_OAUTH_TOKEN).toBeUndefined();
+    expect(copilotSpec.env.GH_CONFIG_DIR).toContain('.copilot-gh-iso-');
+
+    const statBefore = await fs.stat(copilotSpec.env.GH_CONFIG_DIR!);
+    expect(statBefore.isDirectory()).toBe(true);
+    await copilotSpec.cleanup?.();
+    const statAfter = await fs.stat(copilotSpec.env.GH_CONFIG_DIR!).catch(() => null);
+    expect(statAfter).toBeNull();
+  });
+
+  it('syncCliAuthState copies auth dirs while skipping antigravity-cli/{log,crashes,cache} and safely no-ops on missing source', async () => {
+    await fs.mkdir(path.join(fakeHomeDir, '.gemini', 'antigravity-cli', 'log'), { recursive: true });
+    await fs.mkdir(path.join(fakeHomeDir, '.gemini', 'antigravity-cli', 'crashes'), { recursive: true });
+    await fs.mkdir(path.join(fakeHomeDir, '.gemini', 'antigravity-cli', 'cache'), { recursive: true });
+    await fs.mkdir(path.join(fakeHomeDir, '.copilot'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHomeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+      'tok-123',
+    );
+    await fs.writeFile(
+      path.join(fakeHomeDir, '.gemini', 'antigravity-cli', 'log', 'debug.log'),
+      'skip-me',
+    );
+    await fs.writeFile(
+      path.join(fakeHomeDir, '.gemini', 'antigravity-cli', 'crashes', 'dump.bin'),
+      'skip-me',
+    );
+    await fs.writeFile(
+      path.join(fakeHomeDir, '.gemini', 'antigravity-cli', 'cache', 'item.bin'),
+      'skip-me',
+    );
+    await fs.writeFile(
+      path.join(fakeHomeDir, '.copilot', 'config.json'),
+      JSON.stringify({ oauth_token: 'gho_saved' }),
+    );
+
+    await syncCliAuthState(stateDir, fakeHomeDir);
+
+    expect(
+      await fs.readFile(
+        path.join(stateDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+        'utf8',
+      ),
+    ).toBe('tok-123');
+    expect(
+      await fs.readFile(path.join(stateDir, '.copilot', 'config.json'), 'utf8'),
+    ).toContain('gho_saved');
+    expect(
+      await fs.stat(path.join(stateDir, '.gemini', 'antigravity-cli', 'log')).catch(() => null),
+    ).toBeNull();
+    expect(
+      await fs.stat(path.join(stateDir, '.gemini', 'antigravity-cli', 'crashes')).catch(() => null),
+    ).toBeNull();
+    expect(
+      await fs.stat(path.join(stateDir, '.gemini', 'antigravity-cli', 'cache')).catch(() => null),
+    ).toBeNull();
+
+    // Missing source home safely no-ops
+    await expect(
+      syncCliAuthState(stateDir, path.join(rootDir, 'does-not-exist')),
+    ).resolves.toBeUndefined();
+  });
+
+  it('checkCliAuthStatus checks claude, codex, copilot, and agy accurately', async () => {
+    // Seed copilot stored OAuth token in fakeHome/.copilot/hosts.json
+    await fs.mkdir(path.join(fakeHomeDir, '.copilot'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHomeDir, '.copilot', 'hosts.json'),
+      JSON.stringify({ 'github.com': { oauth_token: 'gho_copilot_stored_token' } }),
+    );
+
+    const execMock: ExecFileFn = async (cmd, args) => {
+      if (cmd === 'claude' && args[0] === 'auth') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            loggedIn: true,
+            authMethod: 'claude.ai',
+            subscriptionType: 'max',
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'codex' && args[0] === 'login') {
+        return {
+          exitCode: 0,
+          stdout: 'Logged in using ChatGPT\n',
+          stderr: '',
+        };
+      }
+      if (cmd === 'copilot' && args[0] === '--version') {
+        return { exitCode: 0, stdout: '1.0.0\n', stderr: '' };
+      }
+      if (cmd === 'agy' && args[0] === 'models') {
+        return { exitCode: 1, stdout: '', stderr: 'Please sign in first' };
+      }
+      return { exitCode: 127, stdout: '', stderr: 'not found', errorCode: 'ENOENT' };
+    };
+
+    const statuses = await checkCliAuthStatus({
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir },
+      execFileImpl: execMock,
+    });
+
+    const byHarness = Object.fromEntries(statuses.map((s) => [s.harness, s]));
+    expect(byHarness.claude).toMatchObject({
+      available: true,
+      authenticated: true,
+      authMethod: 'claude.ai',
+    });
+    expect(byHarness.codex).toMatchObject({
+      available: true,
+      authenticated: true,
+      authMethod: 'chatgpt',
+      detail: 'Logged in using ChatGPT',
+    });
+    expect(byHarness.copilot).toMatchObject({
+      available: true,
+      authenticated: true,
+      authMethod: 'oauth_file',
+    });
+    expect(byHarness.agy).toMatchObject({
+      available: true,
+      authenticated: false,
+    });
+
+    // Classic ghp_ PAT in copilot config must NOT count as authenticated
+    await fs.writeFile(
+      path.join(fakeHomeDir, '.copilot', 'hosts.json'),
+      JSON.stringify({ 'github.com': { oauth_token: 'ghp_classic_pat_rejected' } }),
+    );
+    const [copilotRejected] = await checkCliAuthStatus({
+      harnesses: ['copilot'],
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir, GH_TOKEN: 'ghp_classic_pat_rejected' },
+      execFileImpl: execMock,
+    });
+    expect(copilotRejected?.authenticated).toBe(false);
+
+    // Agy token file counts as authenticated without calling `agy models`
+    await fs.mkdir(path.join(fakeHomeDir, '.gemini', 'antigravity-cli'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHomeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+      'agy-token-xyz',
+    );
+    const [agyAuthed] = await checkCliAuthStatus({
+      harnesses: ['agy'],
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir },
+      execFileImpl: async (cmd, args) =>
+        cmd === 'agy' && args[0] === '--version'
+          ? { exitCode: 0, stdout: '0.4.0', stderr: '' }
+          : { exitCode: 1, stdout: '', stderr: 'unexpected' },
+    });
+    expect(agyAuthed).toMatchObject({
+      available: true,
+      authenticated: true,
+      authMethod: 'oauth_file',
+    });
+  });
+
+  it('parses agy models (JSON, table/list, and requiresAuth sign-in prompt)', async () => {
+    const tableOutput = [
+      'Fetching available models...',
+      '',
+      'Model                    Display Name           Description',
+      '---------------------------------------------------------------',
+      'gemini-2.5-pro           Gemini 2.5 Pro         Deep reasoning',
+      'claude-sonnet-4-5        Claude Sonnet 4.5      Fast coding',
+      '- gemini-2.5-flash (Gemini 2.5 Flash) - Low latency',
+    ].join('\n');
+
+    const parsedTable = parseAgyModelsOutput(tableOutput);
+    expect(parsedTable.map((m) => m.id)).toEqual([
+      'gemini-2.5-pro',
+      'claude-sonnet-4-5',
+      'gemini-2.5-flash',
+    ]);
+    expect(parsedTable[0]).toMatchObject({
+      id: 'gemini-2.5-pro',
+      displayName: 'Gemini 2.5 Pro',
+      description: 'Deep reasoning',
+      source: 'cli',
+    });
+
+    const parsedJson = parseAgyModelsOutput(
+      JSON.stringify([
+        { id: 'gemini-3-pro', display_name: 'Gemini 3 Pro' },
+        'gemini-3-flash',
+      ]),
+    );
+    expect(parsedJson.map((m) => m.id)).toEqual(['gemini-3-pro', 'gemini-3-flash']);
+
+    const authRequired = await discoverCliModels({
+      harness: 'agy',
+      stateRoot: stateDir,
+      execFileImpl: async () => ({
+        exitCode: 1,
+        stdout: 'Fetching available models...\n',
+        stderr: 'Please sign in by running `agy` interactively.',
+      }),
+    });
+    expect(authRequired.requiresAuth).toBe(true);
+    expect(authRequired.models).toEqual([]);
+  });
+
+  it('parses codex debug models JSON and skips hidden entries', async () => {
+    const codexJson = JSON.stringify({
+      models: [
+        {
+          slug: 'gpt-5.3-codex',
+          display_name: 'GPT-5.3 Codex',
+          description: 'Flagship coding model',
+          visibility: 'list',
+        },
+        {
+          slug: 'internal-hidden-model',
+          display_name: 'Hidden',
+          visibility: 'hide',
+        },
+        {
+          slug: 'gpt-5.1-codex-mini',
+          display_name: 'GPT-5.1 Codex Mini',
+          description: 'Fast model',
+        },
+      ],
+    });
+
+    expect(parseCodexModelsOutput(codexJson)).toEqual([
+      {
+        id: 'gpt-5.3-codex',
+        displayName: 'GPT-5.3 Codex',
+        description: 'Flagship coding model',
+        source: 'cli',
+      },
+      {
+        id: 'gpt-5.1-codex-mini',
+        displayName: 'GPT-5.1 Codex Mini',
+        description: 'Fast model',
+        source: 'cli',
+      },
+    ]);
+
+    const discovered = await discoverCliModels({
+      harness: 'codex',
+      stateRoot: stateDir,
+      execFileImpl: async (cmd, args) => {
+        expect(cmd).toBe('codex');
+        expect(args).toEqual(['debug', 'models']);
+        return { exitCode: 0, stdout: codexJson, stderr: '' };
+      },
+    });
+    expect(discovered.requiresAuth).toBe(false);
+    expect(discovered.models.map((m) => m.id)).toEqual(['gpt-5.3-codex', 'gpt-5.1-codex-mini']);
+  });
+
+  it('parses copilot help config model section and prepends deduplicated auto', async () => {
+    const helpOutput = `
+Configuration options:
+
+  \`theme\`: Color theme
+    - "dark"
+    - "light"
+
+  \`model\`: AI model to use for Copilot CLI
+    - "claude-sonnet-4.5"
+    - "gpt-5.2"
+    - "auto"
+    - "gemini-2.5-pro"
+
+  \`log_level\`: Logging verbosity
+    - "info"
+    - "debug"
+`;
+
+    const parsed = parseCopilotConfigModels(helpOutput);
+    expect(parsed.map((m) => m.id)).toEqual([
+      'auto',
+      'claude-sonnet-4.5',
+      'gpt-5.2',
+      'gemini-2.5-pro',
+    ]);
+    expect(parsed[0]).toEqual({
+      id: 'auto',
+      displayName: 'Auto',
+      description: 'Let Copilot pick automatically',
+      source: 'cli',
+    });
+
+    const discovered = await discoverCliModels({
+      harness: 'copilot',
+      stateRoot: stateDir,
+      execFileImpl: async (cmd, args) => {
+        expect(cmd).toBe('copilot');
+        expect(args).toEqual(['help', 'config']);
+        return { exitCode: 0, stdout: helpOutput, stderr: '' };
+      },
+    });
+    expect(discovered.models.map((m) => m.id)).toEqual([
+      'auto',
+      'claude-sonnet-4.5',
+      'gpt-5.2',
+      'gemini-2.5-pro',
+    ]);
+  });
+
+  it('discovers claude aliases and merges Anthropic API models when apiKey is supplied', async () => {
+    const aliasOnly = await discoverCliModels({
+      harness: 'claude',
+      stateRoot: stateDir,
+    });
+    expect(aliasOnly.requiresAuth).toBe(false);
+    expect(aliasOnly.models).toEqual(CLAUDE_CLI_ALIASES);
+
+    const seenRequests: Array<{ url: string; headers: HeadersInit | undefined }> = [];
+    const withApi = await discoverCliModels({
+      harness: 'claude',
+      apiKey: 'sk-ant-test-key',
+      stateRoot: stateDir,
+      fetchImpl: async (input, init) => {
+        seenRequests.push({ url: String(input), headers: init?.headers });
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 'claude-sonnet-4-5-20250929', display_name: 'Claude Sonnet 4.5' },
+              { id: 'claude-opus-4-1-20250805', display_name: 'Claude Opus 4.1' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]?.url).toBe('https://api.anthropic.com/v1/models');
+    expect(seenRequests[0]?.headers).toMatchObject({
+      'x-api-key': 'sk-ant-test-key',
+      'anthropic-version': '2023-06-01',
+    });
+    expect(withApi.models.slice(0, 2)).toEqual([
+      {
+        id: 'claude-sonnet-4-5-20250929',
+        displayName: 'Claude Sonnet 4.5',
+        description: null,
+        source: 'api',
+      },
+      {
+        id: 'claude-opus-4-1-20250805',
+        displayName: 'Claude Opus 4.1',
+        description: null,
+        source: 'api',
+      },
+    ]);
+    // Aliases are always included
+    for (const alias of CLAUDE_CLI_ALIASES) {
+      expect(withApi.models.some((m) => m.id === alias.id && m.source === 'alias')).toBe(true);
+    }
+  });
+
+  it('discovers models from custom baseUrl (OpenRouter/OpenAI /models and Ollama /api/tags fallback)', async () => {
+    // 1. OpenRouter / OpenAI style `/models`
+    const openRouterRes = await discoverCliModels({
+      harness: 'claude',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      apiKey: 'sk-or-v1-test',
+      stateRoot: stateDir,
+      fetchImpl: async (input, init) => {
+        expect(String(input)).toBe('https://openrouter.ai/api/v1/models');
+        expect(init?.headers).toMatchObject({
+          Authorization: 'Bearer sk-or-v1-test',
+          'x-api-key': 'sk-or-v1-test',
+        });
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 'qwen/qwen3-coder', name: 'Qwen3 Coder', description: 'Code model' },
+              { id: 'deepseek/deepseek-r1', name: 'DeepSeek R1' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+    expect(openRouterRes.requiresAuth).toBe(false);
+    expect(openRouterRes.models).toEqual([
+      {
+        id: 'qwen/qwen3-coder',
+        displayName: 'Qwen3 Coder',
+        description: 'Code model',
+        source: 'api',
+      },
+      {
+        id: 'deepseek/deepseek-r1',
+        displayName: 'DeepSeek R1',
+        description: null,
+        source: 'api',
+      },
+    ]);
+
+    // 2. Ollama fallback to `/api/tags` when `/models` and `/v1/models` return 404
+    const requestedUrls: string[] = [];
+    const ollamaRes = await discoverCliModels({
+      harness: 'codex',
+      baseUrl: 'http://127.0.0.1:11434',
+      stateRoot: stateDir,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url.endsWith('/api/tags')) {
+          return new Response(
+            JSON.stringify({
+              models: [
+                { name: 'qwen3:32b', model: 'qwen3:32b' },
+                { name: 'llama3.3:latest', model: 'llama3.3:latest' },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    });
+    expect(requestedUrls).toEqual([
+      'http://127.0.0.1:11434/models',
+      'http://127.0.0.1:11434/v1/models',
+      'http://127.0.0.1:11434/api/tags',
+    ]);
+    expect(ollamaRes.requiresAuth).toBe(false);
+    expect(ollamaRes.models).toEqual([
+      { id: 'qwen3:32b', displayName: 'qwen3:32b', description: null, source: 'api' },
+      { id: 'llama3.3:latest', displayName: 'llama3.3:latest', description: null, source: 'api' },
+    ]);
+  });
+});

@@ -38,7 +38,7 @@ export interface CreateAuthVerifierOptions {
   fetchFn?: typeof fetch;
   /** Routes that bypass standard API auth (defaults to health/ready/auth-config/runner-ws). */
   publicPathPrefixes?: string[];
-  /** Custom matcher for routes allowed to authenticate via `?token=` (defaults to SSE session stream). */
+  /** Custom matcher for routes allowed to authenticate via `?token=` (defaults to SSE session stream and CLI login WS). */
   allowQueryToken?: (pathname: string) => boolean;
 }
 
@@ -66,6 +66,7 @@ const DEFAULT_PUBLIC_PATHS = [
 ];
 
 const SSE_STREAM_PATH_REGEX = /^\/api\/sessions\/[^/]+\/stream$/;
+const CLI_LOGIN_WS_PATH = '/ws/cli-login';
 
 /**
  * Constant-time string comparison via SHA-256 digest comparison so differing
@@ -166,7 +167,8 @@ export function createAuthVerifier(
   const isDevBypass = !isAuthEnabled;
   const publicPaths = options.publicPathPrefixes ?? DEFAULT_PUBLIC_PATHS;
   const allowQueryToken =
-    options.allowQueryToken ?? ((pathname: string) => SSE_STREAM_PATH_REGEX.test(pathname));
+    options.allowQueryToken ??
+    ((pathname: string) => SSE_STREAM_PATH_REGEX.test(pathname) || pathname === CLI_LOGIN_WS_PATH);
   const fetchFn = options.fetchFn ?? fetch;
 
   let jwksPromise: Promise<JWTVerifyGetKey> | null = options.jwks
@@ -264,7 +266,7 @@ export function createAuthVerifier(
       return verifyToken(bearer);
     }
 
-    // 3. Query token fallback ONLY on permitted SSE stream endpoints
+    // 3. Query token fallback ONLY on permitted SSE stream and WebSocket endpoints
     const pathname = getPathname(request.url);
     if (allowQueryToken(pathname)) {
       const queryToken = extractQueryToken(request);

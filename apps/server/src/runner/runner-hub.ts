@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { RunnerToServerMessageSchema } from '@agentmesh/shared';
 import type {
+  CliHarnessAuthStatus,
+  DiscoveredModel,
   HarnessType,
   ProviderHealthReportItem,
   RunnerCapability,
@@ -26,6 +28,14 @@ export type RunnerTerminalOutputMessage = Extract<
   { type: 'terminal_output' }
 >;
 export type RunnerTerminalExitMessage = Extract<RunnerToServerMessage, { type: 'terminal_exit' }>;
+export type RunnerCliAuthStatusResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'cli_auth_status_result' }
+>;
+export type RunnerDiscoverModelsResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'discover_models_result' }
+>;
 
 export type ServerDispatchTurnInput = Omit<
   Extract<ServerToRunnerMessage, { type: 'dispatch_turn' }>,
@@ -45,8 +55,11 @@ export type ServerRequestWorktreeCleanupInput = Omit<
 >;
 export type ServerTerminalOpenInput = Omit<
   Extract<ServerToRunnerMessage, { type: 'terminal_open' }>,
-  'type' | 'requestId'
->;
+  'type' | 'requestId' | 'cols' | 'rows'
+> & {
+  cols?: number;
+  rows?: number;
+};
 
 export interface RunnerConnectionInfo {
   runnerId: string;
@@ -96,6 +109,26 @@ export interface RunnerDispatcher {
     input: ServerRequestWorktreeCleanupInput,
     timeoutMs?: number,
   ): Promise<RunnerWorktreeGcResultMessage>;
+  requestCliAuthStatus?(params?: {
+    harnesses?: HarnessType[];
+    cliProfile?: string;
+    runnerId?: string;
+    timeoutMs?: number;
+  }): Promise<{ statuses: CliHarnessAuthStatus[]; error?: string | null }>;
+  discoverModels?(params: {
+    harness: HarnessType;
+    cliProfile?: string;
+    baseUrl?: string | null;
+    apiKey?: string;
+    runnerId?: string;
+    timeoutMs?: number;
+  }): Promise<{
+    harness: HarnessType;
+    models: DiscoveredModel[];
+    requiresAuth: boolean;
+    detail?: string | null;
+    error?: string | null;
+  }>;
 }
 
 export class RunnerUnavailableError extends Error {
@@ -177,6 +210,14 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly pendingWorktreeGcResults = new Map<
     string,
     PendingRpc<RunnerWorktreeGcResultMessage>
+  >();
+  private readonly pendingCliAuthStatus = new Map<
+    string,
+    PendingRpc<RunnerCliAuthStatusResultMessage>
+  >();
+  private readonly pendingDiscoverModels = new Map<
+    string,
+    PendingRpc<RunnerDiscoverModelsResultMessage>
   >();
   private readonly turnEventListeners = new Map<
     string,
@@ -397,6 +438,26 @@ export class RunnerHub implements RunnerDispatcher {
         });
         break;
       }
+
+      case 'cli_auth_status_result': {
+        const pending = this.pendingCliAuthStatus.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingCliAuthStatus.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
+
+      case 'discover_models_result': {
+        const pending = this.pendingDiscoverModels.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingDiscoverModels.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
     }
   }
 
@@ -427,10 +488,19 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingDiffResults);
     rejectMap(this.pendingCommandResults);
     rejectMap(this.pendingWorktreeGcResults);
+    rejectMap(this.pendingCliAuthStatus);
+    rejectMap(this.pendingDiscoverModels);
 
     for (const [terminalId, mappedRunnerId] of this.terminalRunnerMap.entries()) {
       if (mappedRunnerId === runnerId) {
         this.terminalRunnerMap.delete(terminalId);
+        this.emitTerminalEvent(terminalId, {
+          type: 'exit',
+          terminalId,
+          sessionId: '',
+          exitCode: null,
+          signal: 'RUNNER_DISCONNECTED',
+        });
       }
     }
   }
@@ -671,8 +741,132 @@ export class RunnerHub implements RunnerDispatcher {
     });
   }
 
+  private resolveRunner(runnerId?: string, harness?: HarnessType): ConnectedRunner | null {
+    if (runnerId) {
+      const specific = this.runners.get(runnerId);
+      if (specific && specific.socket.readyState === WS_OPEN) {
+        return specific;
+      }
+      return null;
+    }
+    return this.selectLeastLoadedRunner(harness);
+  }
+
+  async requestCliAuthStatus(
+    params: {
+      harnesses?: HarnessType[];
+      cliProfile?: string;
+      runnerId?: string;
+      timeoutMs?: number;
+    } = {},
+  ): Promise<{ statuses: CliHarnessAuthStatus[]; error?: string | null }> {
+    const runner = this.resolveRunner(params.runnerId);
+    if (!runner) {
+      throw new RunnerUnavailableError('No online runner available for CLI auth status');
+    }
+
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? this.defaultRpcTimeoutMs;
+
+    const result = await new Promise<RunnerCliAuthStatusResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingCliAuthStatus.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`CLI auth status request timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingCliAuthStatus.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner, {
+          type: 'cli_auth_status_request',
+          requestId,
+          ...(params.harnesses ? { harnesses: params.harnesses } : {}),
+          ...(params.cliProfile ? { cliProfile: params.cliProfile } : {}),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingCliAuthStatus.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    return {
+      statuses: result.statuses,
+      error: result.error ?? null,
+    };
+  }
+
+  async discoverModels(params: {
+    harness: HarnessType;
+    cliProfile?: string;
+    baseUrl?: string | null;
+    apiKey?: string;
+    runnerId?: string;
+    timeoutMs?: number;
+  }): Promise<{
+    harness: HarnessType;
+    models: DiscoveredModel[];
+    requiresAuth: boolean;
+    detail?: string | null;
+    error?: string | null;
+  }> {
+    const runner = params.runnerId
+      ? this.resolveRunner(params.runnerId)
+      : (this.selectLeastLoadedRunner(params.harness) ?? this.selectLeastLoadedRunner());
+    if (!runner) {
+      throw new RunnerUnavailableError('No online runner available for model discovery');
+    }
+
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? this.defaultRpcTimeoutMs;
+
+    const result = await new Promise<RunnerDiscoverModelsResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingDiscoverModels.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`Model discovery timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingDiscoverModels.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner, {
+          type: 'discover_models_request',
+          requestId,
+          harness: params.harness,
+          ...(params.cliProfile ? { cliProfile: params.cliProfile } : {}),
+          ...(params.baseUrl !== undefined ? { baseUrl: params.baseUrl } : {}),
+          ...(params.apiKey ? { apiKey: params.apiKey } : {}),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingDiscoverModels.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    return {
+      harness: result.harness,
+      models: result.models,
+      requiresAuth: result.requiresAuth,
+      detail: result.detail ?? null,
+      error: result.error ?? null,
+    };
+  }
+
   openTerminal(input: ServerTerminalOpenInput): string {
-    const runner = this.selectLeastLoadedRunner();
+    const runner = input.cliLoginHarness
+      ? (this.selectLeastLoadedRunner(input.cliLoginHarness) ?? this.selectLeastLoadedRunner())
+      : this.selectLeastLoadedRunner();
     if (!runner) {
       throw new RunnerUnavailableError('No online runner available to open terminal');
     }
@@ -680,6 +874,8 @@ export class RunnerHub implements RunnerDispatcher {
     this.terminalRunnerMap.set(input.terminalId, runner.info.runnerId);
     this.sendToRunner(runner, {
       ...input,
+      cols: input.cols ?? 120,
+      rows: input.rows ?? 32,
       type: 'terminal_open',
       requestId: randomUUID(),
     });
@@ -688,6 +884,7 @@ export class RunnerHub implements RunnerDispatcher {
 
   sendTerminalInput(params: {
     terminalId: string;
+    sessionId?: string;
     data: string;
     cols?: number;
     rows?: number;
@@ -771,6 +968,8 @@ export class RunnerHub implements RunnerDispatcher {
     clearPending(this.pendingDiffResults);
     clearPending(this.pendingCommandResults);
     clearPending(this.pendingWorktreeGcResults);
+    clearPending(this.pendingCliAuthStatus);
+    clearPending(this.pendingDiscoverModels);
 
     for (const runner of this.runners.values()) {
       try {

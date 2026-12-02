@@ -62,13 +62,6 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
 
     args.push('--output-format', 'stream-json', '-p', prompt);
 
-    const profileSlug = sanitizeProfileSegment(
-      request.cliProfile?.trim() || request.accountId,
-    );
-    const agyStateDir = path.join(stateRoot, 'agy', profileSlug);
-    const xdgConfigHome = path.join(agyStateDir, 'config');
-    await fs.mkdir(xdgConfigHome, { recursive: true });
-
     const env: NodeJS.ProcessEnv = {
       ...baseEnv,
       ...(request.env ?? {}),
@@ -78,14 +71,21 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
       AGENTMESH_HARNESS: this.harness,
     };
 
-    if (!request.env?.XDG_CONFIG_HOME) {
-      env.XDG_CONFIG_HOME = xdgConfigHome;
-    }
+    if (request.cliProfile?.trim()) {
+      const profileSlug = sanitizeProfileSegment(request.cliProfile);
+      const agyStateDir = path.join(stateRoot, 'agy', profileSlug);
 
-    if (request.cliProfile?.trim() && !request.env?.HOME) {
-      const isolatedHome = path.join(agyStateDir, 'home');
-      await fs.mkdir(isolatedHome, { recursive: true });
-      env.HOME = isolatedHome;
+      if (!request.env?.XDG_CONFIG_HOME) {
+        const xdgConfigHome = path.join(agyStateDir, 'config');
+        await fs.mkdir(xdgConfigHome, { recursive: true });
+        env.XDG_CONFIG_HOME = xdgConfigHome;
+      }
+
+      if (!request.env?.HOME) {
+        const isolatedHome = path.join(agyStateDir, 'home');
+        await fs.mkdir(isolatedHome, { recursive: true });
+        env.HOME = isolatedHome;
+      }
     }
 
     const oauthToken =

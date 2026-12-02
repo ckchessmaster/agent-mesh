@@ -1,6 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import type {
+  CliAuthStatusResponse,
+  DiscoverModelsResponse,
   ProviderStatusItem,
   RepoDto,
   RoutingPolicyDto,
@@ -9,8 +11,14 @@ import type {
 } from '../api/types';
 import { createInitialStreamState } from '../hooks/streamReducer';
 import { ChatView } from './ChatView';
+import {
+  appendTerminalOutput,
+  CliLoginModal,
+  extractLoginHints,
+  stripAnsi,
+} from './CliLoginModal';
 import { Composer } from './Composer';
-import { RoutingConsole } from './RoutingConsole';
+import { ProviderFormModal, RoutingConsole } from './RoutingConsole';
 import { SideDrawer } from './SideDrawer';
 import { TopBar } from './TopBar';
 
@@ -294,7 +302,18 @@ describe('UI component render checks', () => {
     expect(specHtml).toContain('Start Autopilot Execution');
   });
 
-  it('renders RoutingConsole with provider schedule window and Reset Health', () => {
+  it('renders RoutingConsole with provider schedule window, CLI auth badges, and Reset Health', () => {
+    const cliAuthStatus: CliAuthStatusResponse = {
+      runnerOnline: true,
+      statuses: [
+        { harness: 'agy', available: true, authenticated: false, detail: 'Not logged in' },
+        { harness: 'copilot', available: true, authenticated: true, authMethod: 'oauth' },
+        { harness: 'claude', available: false, authenticated: false, detail: 'Binary not found' },
+        { harness: 'codex', available: true, authenticated: false },
+      ],
+      error: null,
+    };
+
     const html = renderToStaticMarkup(
       <RoutingConsole
         providerStatuses={[sampleProviderStatus]}
@@ -302,12 +321,161 @@ describe('UI component render checks', () => {
         workHoursOverride="auto"
         onChangeWorkHours={vi.fn(async () => {})}
         onRefreshAll={vi.fn(async () => {})}
+        initialCliAuthStatus={cliAuthStatus}
       />,
     );
 
+    expect(html).toContain('CLI Authentication');
+    expect(html).toContain('Signed in');
+    expect(html).toContain('Sign in needed');
+    expect(html).toContain('CLI missing');
+    expect(html).toContain('Re-authenticate');
+    expect(html).toContain('Sign In');
     expect(html).toContain('GitHub Copilot');
     expect(html).toContain('Mon–Fri 08:00–17:00 America/Toronto');
     expect(html).toContain('Reset Health');
     expect(html).toContain('Routing Policy &amp; Failover Order');
+  });
+
+  it('renders Runner offline state in RoutingConsole CLI Authentication strip', () => {
+    const offlineStatus: CliAuthStatusResponse = {
+      runnerOnline: false,
+      statuses: [],
+      error: 'No online runner connected',
+    };
+
+    const html = renderToStaticMarkup(
+      <RoutingConsole
+        providerStatuses={[sampleProviderStatus]}
+        policy={samplePolicy}
+        workHoursOverride="auto"
+        onChangeWorkHours={vi.fn(async () => {})}
+        onRefreshAll={vi.fn(async () => {})}
+        initialCliAuthStatus={offlineStatus}
+      />,
+    );
+
+    expect(html).toContain('Runner offline');
+  });
+
+  it('renders CliLoginModal with detected OAuth link, device code copy banner, and controls', () => {
+    const rawOutput =
+      '\u001b[32mOpen https://github.com/login/device and enter code \u001b[1mABCD-1234\u001b[0m\r\n';
+    const cleaned = stripAnsi(rawOutput);
+    expect(cleaned).toBe('Open https://github.com/login/device and enter code ABCD-1234\n');
+
+    const hints = extractLoginHints(
+      'Date 2026-12-02: Visit https://github.com/login/device. Enter WDJB-MJHT to continue.',
+    );
+    expect(hints.urls).toEqual(['https://github.com/login/device']);
+    expect(hints.deviceCodes).toEqual(['WDJB-MJHT']);
+
+    expect(appendTerminalOutput('abcdef', 'ghij', 6)).toBe('efghij');
+
+    const html = renderToStaticMarkup(
+      <CliLoginModal
+        harness="copilot"
+        cliProfile="work"
+        onClose={vi.fn()}
+        onCompleted={vi.fn()}
+        initialState={{
+          status: 'running',
+          output: rawOutput,
+        }}
+      />,
+    );
+
+    expect(html).toContain('Sign in to GitHub Copilot (copilot)');
+    expect(html).toContain('Interactive session running');
+    expect(html).toContain('profile: work');
+    expect(html).toContain('href="https://github.com/login/device"');
+    expect(html).toContain('target="_blank"');
+    expect(html).toContain('rel="noopener noreferrer"');
+    expect(html).toContain('ABCD-1234');
+    expect(html).toContain('Copy');
+    expect(html).toContain('Send');
+    expect(html).toContain('Enter');
+    expect(html).toContain('Yes (y)');
+    expect(html).toContain('Ctrl+C');
+    expect(html).toContain('Restart');
+    expect(html).toContain('Done');
+  });
+
+  it('renders ProviderFormModal with discovered model picker and requiresAuth sign-in prompt', () => {
+    const cliAuthStatus: CliAuthStatusResponse = {
+      runnerOnline: true,
+      statuses: [{ harness: 'copilot', available: true, authenticated: true }],
+      error: null,
+    };
+
+    const discoveryWithModels: DiscoverModelsResponse = {
+      runnerOnline: true,
+      harness: 'copilot',
+      models: [
+        {
+          id: 'claude-sonnet-4.5',
+          displayName: 'Claude Sonnet 4.5',
+          description: 'Primary coding model',
+          source: 'cli',
+        },
+        {
+          id: 'gpt-5',
+          displayName: 'GPT-5',
+          source: 'alias',
+        },
+      ],
+      requiresAuth: false,
+      detail: null,
+      error: null,
+    };
+
+    const htmlWithModels = renderToStaticMarkup(
+      <ProviderFormModal
+        provider={sampleProviderStatus.provider}
+        cliAuthStatus={cliAuthStatus}
+        onOpenCliLogin={vi.fn()}
+        onClose={vi.fn()}
+        onSaved={vi.fn(async () => {})}
+        initialDiscovery={discoveryWithModels}
+      />,
+    );
+
+    expect(htmlWithModels).toContain('requires no API key');
+    expect(htmlWithModels).toContain('Sign in to copilot');
+    expect(htmlWithModels).toContain('Discover Models');
+    expect(htmlWithModels).toContain('Discovered Models (2)');
+    expect(htmlWithModels).toContain('claude-sonnet-4.5');
+    expect(htmlWithModels).toContain('Claude Sonnet 4.5');
+    expect(htmlWithModels).toContain('Primary coding model');
+    expect(htmlWithModels).toContain('gpt-5');
+
+    const discoveryRequiresAuth: DiscoverModelsResponse = {
+      runnerOnline: true,
+      harness: 'copilot',
+      models: [],
+      requiresAuth: true,
+      detail: 'Run copilot login first',
+      error: null,
+    };
+
+    const htmlRequiresAuth = renderToStaticMarkup(
+      <ProviderFormModal
+        provider={null}
+        cliAuthStatus={{
+          runnerOnline: true,
+          statuses: [{ harness: 'copilot', available: true, authenticated: false }],
+          error: null,
+        }}
+        onOpenCliLogin={vi.fn()}
+        onClose={vi.fn()}
+        onSaved={vi.fn(async () => {})}
+        initialDiscovery={discoveryRequiresAuth}
+      />,
+    );
+
+    expect(htmlRequiresAuth).toContain('Sign in needed');
+    expect(htmlRequiresAuth).toContain('Authentication required to list models');
+    expect(htmlRequiresAuth).toContain('Run copilot login first');
+    expect(htmlRequiresAuth).toContain('Sign in to discover models');
   });
 });

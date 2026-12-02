@@ -64,6 +64,18 @@ const UNAVAILABLE_CODES = new Set([
   'econnrefused',
 ]);
 
+export function normalizeBaseUrl(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const pathname = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${pathname}`;
+  } catch {
+    return trimmed.replace(/\/+$/, '').toLowerCase();
+  }
+}
+
 export function classifyProviderFailure(input: ProviderFailureInput): ProviderFailureKind {
   const code = input.errorCode?.trim().toLowerCase() ?? '';
   const msg = input.errorMessage?.trim().toLowerCase() ?? '';
@@ -293,9 +305,27 @@ export class QuotaHealthTracker {
     now: Date = new Date(),
   ): Promise<ProviderAccountDto[]> {
     const allProviders = await this.providerStore.list();
-    const targets = report.accountId
-      ? allProviders.filter((p) => p.id === report.accountId)
-      : allProviders.filter((p) => p.harnessType === report.harness);
+    let targets: ProviderAccountDto[];
+    if (report.accountId) {
+      targets = allProviders.filter((p) => p.id === report.accountId);
+    } else if (report.baseUrl) {
+      const normalizedReportBaseUrl = normalizeBaseUrl(report.baseUrl).replace(
+        /(\/v1\/models|\/models|\/healthz?)$/i,
+        '',
+      );
+      targets = allProviders.filter((p) => {
+        if (p.harnessType !== report.harness || p.baseUrl === null) {
+          return false;
+        }
+        const normalizedProviderBaseUrl = normalizeBaseUrl(p.baseUrl);
+        return (
+          normalizedProviderBaseUrl === normalizedReportBaseUrl ||
+          normalizedProviderBaseUrl.startsWith(`${normalizedReportBaseUrl}/`)
+        );
+      });
+    } else {
+      targets = allProviders.filter((p) => p.harnessType === report.harness);
+    }
 
     const updated: ProviderAccountDto[] = [];
 

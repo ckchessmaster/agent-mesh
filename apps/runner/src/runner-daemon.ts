@@ -15,7 +15,13 @@ import {
   GitWorktreeManager,
   deriveRepoSlug,
 } from './git/worktree-manager.js';
-import { HarnessTurnExecutor } from './harnesses/index.js';
+import {
+  HarnessTurnExecutor,
+  buildCliLoginLaunchSpec,
+  checkCliAuthStatus,
+  discoverCliModels,
+  syncCliAuthState,
+} from './harnesses/index.js';
 import { execInProcessGroup } from './process/kill-tree.js';
 import { TerminalManager } from './process/terminal-manager.js';
 import { RunnerWsClient, type RunnerWsClientLogger } from './ws/runner-client.js';
@@ -51,6 +57,14 @@ export type ServerTerminalInputMessage = Extract<
 export type ServerTerminalCloseMessage = Extract<
   ServerToRunnerMessage,
   { type: 'terminal_close' }
+>;
+export type ServerCliAuthStatusRequestMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'cli_auth_status_request' }
+>;
+export type ServerDiscoverModelsRequestMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'discover_models_request' }
 >;
 
 export interface TurnExecutionRequest extends ServerDispatchTurnMessage {
@@ -107,6 +121,10 @@ export interface RunnerDaemonOptions {
   terminalManager?: TerminalManager;
   shipActionHandler?: ShipActionHandler;
   detectCapabilities?: CapabilityDetector;
+  checkCliAuthStatusImpl?: typeof checkCliAuthStatus;
+  discoverCliModelsImpl?: typeof discoverCliModels;
+  buildCliLoginLaunchSpecImpl?: typeof buildCliLoginLaunchSpec;
+  syncCliAuthStateImpl?: typeof syncCliAuthState;
   /** Automatically ensure bare mirror + session worktree before running a turn (default true). */
   autoPrepareWorktree?: boolean;
   /** Restrict terminal cwds to `config.workspacesRoot` (default true). */
@@ -283,6 +301,10 @@ export class RunnerDaemon {
   private readonly turnExecutor: TurnExecutor;
   private readonly shipActionHandler: ShipActionHandler;
   private readonly detectCapabilities: CapabilityDetector;
+  private readonly checkCliAuthStatusImpl: typeof checkCliAuthStatus;
+  private readonly discoverCliModelsImpl: typeof discoverCliModels;
+  private readonly buildCliLoginLaunchSpecImpl: typeof buildCliLoginLaunchSpec;
+  private readonly syncCliAuthStateImpl: typeof syncCliAuthState;
   private readonly autoPrepareWorktree: boolean;
   private readonly runnerVersion: string;
   private readonly activeTurns = new Map<string, ActiveTurnRecord>();
@@ -307,6 +329,11 @@ export class RunnerDaemon {
       new HarnessTurnExecutor({ stateRoot: this.config.stateRoot });
     this.shipActionHandler = options.shipActionHandler ?? defaultShipActionHandler;
     this.detectCapabilities = options.detectCapabilities ?? detectRunnerCapabilities;
+    this.checkCliAuthStatusImpl = options.checkCliAuthStatusImpl ?? checkCliAuthStatus;
+    this.discoverCliModelsImpl = options.discoverCliModelsImpl ?? discoverCliModels;
+    this.buildCliLoginLaunchSpecImpl =
+      options.buildCliLoginLaunchSpecImpl ?? buildCliLoginLaunchSpec;
+    this.syncCliAuthStateImpl = options.syncCliAuthStateImpl ?? syncCliAuthState;
     this.autoPrepareWorktree = options.autoPrepareWorktree ?? true;
     this.runnerVersion = options.runnerVersion ?? DEFAULT_RUNNER_VERSION;
 
@@ -425,6 +452,12 @@ export class RunnerDaemon {
         break;
       case 'terminal_close':
         await this.handleTerminalClose(message);
+        break;
+      case 'cli_auth_status_request':
+        void this.handleCliAuthStatusRequest(message);
+        break;
+      case 'discover_models_request':
+        void this.handleDiscoverModelsRequest(message);
         break;
     }
   }
@@ -739,37 +772,135 @@ export class RunnerDaemon {
     }
   }
 
+  private async handleCliAuthStatusRequest(
+    message: ServerCliAuthStatusRequestMessage,
+  ): Promise<void> {
+    try {
+      const statuses = await this.checkCliAuthStatusImpl({
+        harnesses: message.harnesses,
+        cliProfile: message.cliProfile,
+        stateRoot: this.config.stateRoot,
+      });
+      this.wsClient.send({
+        type: 'cli_auth_status_result',
+        requestId: message.requestId,
+        statuses,
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'cli_auth_status_result',
+        requestId: message.requestId,
+        statuses: [],
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleDiscoverModelsRequest(
+    message: ServerDiscoverModelsRequestMessage,
+  ): Promise<void> {
+    try {
+      const result = await this.discoverCliModelsImpl({
+        harness: message.harness,
+        cliProfile: message.cliProfile,
+        baseUrl: message.baseUrl,
+        apiKey: message.apiKey,
+        stateRoot: this.config.stateRoot,
+      });
+      this.wsClient.send({
+        type: 'discover_models_result',
+        requestId: message.requestId,
+        harness: message.harness,
+        models: result.models,
+        requiresAuth: result.requiresAuth,
+        ...(result.detail !== undefined ? { detail: result.detail } : {}),
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'discover_models_result',
+        requestId: message.requestId,
+        harness: message.harness,
+        models: [],
+        requiresAuth: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   private async handleTerminalOpen(message: ServerTerminalOpenMessage): Promise<void> {
     try {
-      await this.terminalManager.open(
-        {
-          terminalId: message.terminalId,
-          sessionId: message.sessionId,
-          cwd: message.cwd,
-          cols: message.cols,
-          rows: message.rows,
-          shell: message.shell,
+      const cwd = message.cwd?.trim() || this.config.workspacesRoot;
+      if (!message.cwd?.trim()) {
+        await fs.mkdir(cwd, { recursive: true });
+      }
+
+      const callbacks = {
+        onOutput: (terminalId: string, sessionId: string, data: string) => {
+          this.wsClient.send({
+            type: 'terminal_output',
+            terminalId,
+            sessionId,
+            data,
+          });
         },
-        {
-          onOutput: (terminalId, sessionId, data) => {
-            this.wsClient.send({
-              type: 'terminal_output',
-              terminalId,
-              sessionId,
-              data,
-            });
-          },
-          onExit: (terminalId, sessionId, exitCode, signal) => {
-            this.wsClient.send({
-              type: 'terminal_exit',
-              terminalId,
-              sessionId,
-              exitCode,
-              signal,
-            });
-          },
+        onExit: (
+          terminalId: string,
+          sessionId: string,
+          exitCode: number | null,
+          signal: string | null,
+        ) => {
+          this.wsClient.send({
+            type: 'terminal_exit',
+            terminalId,
+            sessionId,
+            exitCode,
+            signal,
+          });
         },
-      );
+      };
+
+      if (message.cliLoginHarness) {
+        const launchSpec = await this.buildCliLoginLaunchSpecImpl({
+          harness: message.cliLoginHarness,
+          cliProfile: message.cliProfile,
+          stateRoot: this.config.stateRoot,
+          baseEnv: process.env,
+        });
+        await this.terminalManager.open(
+          {
+            terminalId: message.terminalId,
+            sessionId: message.sessionId,
+            cwd,
+            cols: message.cols,
+            rows: message.rows,
+            command: launchSpec.command,
+            args: launchSpec.args,
+            env: launchSpec.env,
+            pty: message.pty ?? true,
+            onAfterExit: async () => {
+              try {
+                await launchSpec.cleanup?.();
+              } finally {
+                await this.syncCliAuthStateImpl(this.config.stateRoot);
+              }
+            },
+          },
+          callbacks,
+        );
+      } else {
+        await this.terminalManager.open(
+          {
+            terminalId: message.terminalId,
+            sessionId: message.sessionId,
+            cwd,
+            cols: message.cols,
+            rows: message.rows,
+            shell: message.shell,
+            pty: message.pty,
+          },
+          callbacks,
+        );
+      }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       this.wsClient.send({

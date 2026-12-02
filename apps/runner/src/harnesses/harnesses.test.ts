@@ -449,6 +449,36 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(events.some((e) => e.type === 'usage_recorded')).toBe(true);
   });
 
+  it('agy adapter: inherits default HOME and XDG_CONFIG_HOME when cliProfile is not set', async () => {
+    const adapter = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      baseEnv: {
+        ...process.env,
+        HOME: '/root',
+        XDG_CONFIG_HOME: '/root/.config',
+      },
+    }).getAdapter('agy');
+
+    const invocation = await adapter.buildInvocation({
+      request: makeTurnRequest(worktreeDir, {
+        harness: 'agy',
+        accountId: 'acct-default-agy',
+        model: 'gemini-3-pro',
+        cliProfile: undefined,
+      }),
+      prompt: 'Hello agy',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv: {
+        HOME: '/root',
+        XDG_CONFIG_HOME: '/root/.config',
+      },
+    });
+
+    expect(invocation.env.HOME).toBe('/root');
+    expect(invocation.env.XDG_CONFIG_HOME).toBe('/root/.config');
+  });
+
   it('classifies HTTP 503, 429, quota_exhausted, companion_offline, and 401 auth_failed errors accurately', async () => {
     const stub503 = await writeStubCli(
       binDir,

@@ -1,12 +1,23 @@
-import type { Attachment, RoutingTier, SessionMode, SessionPhase, ShipPolicy } from '@agentmesh/shared';
+import type {
+  Attachment,
+  HarnessType,
+  RoutingTier,
+  SessionMode,
+  SessionPhase,
+  ShipPolicy,
+} from '@agentmesh/shared';
 import type {
   AuthenticatedUser,
   BatchDispatchInput,
   BatchDispatchResponse,
+  CliAuthStatusResponse,
+  CliLoginWsParams,
   CreateProviderInput,
   CreateRepoInput,
   CreateSessionInput,
   DiffResultDto,
+  DiscoverModelsInput,
+  DiscoverModelsResponse,
   GitHubIssueDto,
   HealthResponse,
   ProviderAccountDto,
@@ -213,6 +224,51 @@ export class ApiClient {
       { method: 'POST', body: JSON.stringify({}) },
     );
     return res.provider;
+  }
+
+  getCliAuthStatus(cliProfile?: string): Promise<CliAuthStatusResponse> {
+    const trimmed = cliProfile?.trim();
+    const qs = trimmed ? `?cliProfile=${encodeURIComponent(trimmed)}` : '';
+    return this.request<CliAuthStatusResponse>(`/api/providers/cli-auth-status${qs}`);
+  }
+
+  discoverProviderModels(input: DiscoverModelsInput): Promise<DiscoverModelsResponse> {
+    return this.request<DiscoverModelsResponse>('/api/providers/discover-models', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  getCliLoginWsUrl(params: CliLoginWsParams & { harness: HarnessType }): string {
+    const query = new URLSearchParams();
+    query.set('harness', params.harness);
+    if (params.cliProfile?.trim()) {
+      query.set('cliProfile', params.cliProfile.trim());
+    }
+    if (params.cols !== undefined && Number.isInteger(params.cols) && params.cols > 0) {
+      query.set('cols', String(params.cols));
+    }
+    if (params.rows !== undefined && Number.isInteger(params.rows) && params.rows > 0) {
+      query.set('rows', String(params.rows));
+    }
+    const token = this.getToken();
+    if (token) {
+      query.set('token', token);
+    }
+
+    const pathWithQuery = `${this.buildUrl('/ws/cli-login')}?${query.toString()}`;
+    if (/^https?:\/\//i.test(pathWithQuery)) {
+      return pathWithQuery.replace(/^http/i, 'ws');
+    }
+    if (/^wss?:\/\//i.test(pathWithQuery)) {
+      return pathWithQuery;
+    }
+
+    const loc = typeof window !== 'undefined' && window.location ? window.location : null;
+    const protocol = loc?.protocol === 'https:' ? 'wss:' : 'ws:';
+    const host = loc?.host || 'localhost';
+    const normalizedPath = pathWithQuery.startsWith('/') ? pathWithQuery : `/${pathWithQuery}`;
+    return `${protocol}//${host}${normalizedPath}`;
   }
 
   // ---- Routing & Usage ----

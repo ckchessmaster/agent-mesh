@@ -35,6 +35,7 @@ export * from './agy-adapter.js';
 export * from './copilot-adapter.js';
 export * from './claude-adapter.js';
 export * from './codex-adapter.js';
+export * from './cli-discovery.js';
 
 export function createHarnessAdapter(harness: HarnessType): CliHarnessAdapter {
   switch (harness) {

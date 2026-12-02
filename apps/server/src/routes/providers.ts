@@ -1,4 +1,7 @@
+import { randomUUID } from 'node:crypto';
+import { HarnessTypeSchema } from '@agentmesh/shared';
 import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
 import type { RoutingPolicyStore } from '../routing/policy-store.js';
 import {
   CreateProviderBodySchema,
@@ -14,6 +17,7 @@ import {
 import type { OpenRouterBalancePoller, QuotaHealthTracker } from '../routing/quota-health.js';
 import { isWithinScheduleWindow } from '../routing/schedule.js';
 import type { UsageLedgerStore } from '../routing/usage-store.js';
+import type { RunnerHub } from '../runner/runner-hub.js';
 
 export interface ProviderRoutesDeps {
   providerStore: ProviderAccountStore;
@@ -21,7 +25,33 @@ export interface ProviderRoutesDeps {
   usageStore: UsageLedgerStore;
   quotaHealth: QuotaHealthTracker;
   openRouterPoller: OpenRouterBalancePoller;
+  runnerHub?: RunnerHub;
   now?: () => Date;
+}
+
+const DiscoverModelsBodySchema = z.object({
+  harnessType: HarnessTypeSchema,
+  baseUrl: z.string().url().nullable().optional(),
+  apiKey: z.string().min(1).optional(),
+  cliProfile: z.string().min(1).optional(),
+  accountId: z.string().min(1).optional(),
+});
+
+const WS_OPEN = 1;
+
+function parsePositiveInt(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isInteger(value) && value > 0) return value;
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Number(value);
+    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  }
+  return undefined;
+}
+
+function parseNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoutesDeps): void {
@@ -101,6 +131,223 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
       workHoursOverride: policy.workHoursOverride,
       providers: statuses,
     };
+  });
+
+  app.get('/api/providers/cli-auth-status', async (request) => {
+    const query = request.query as Record<string, unknown> | undefined;
+    const cliProfile = parseNonEmptyString(query?.['cliProfile']);
+
+    if (!deps.runnerHub || !deps.runnerHub.hasOnlineRunner()) {
+      return {
+        runnerOnline: false,
+        statuses: [],
+        error: 'No online runner connected',
+      };
+    }
+
+    try {
+      const result = await deps.runnerHub.requestCliAuthStatus({ cliProfile });
+      return {
+        runnerOnline: true,
+        statuses: result.statuses,
+        error: result.error ?? null,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to check CLI auth status';
+      return {
+        runnerOnline: deps.runnerHub.hasOnlineRunner(),
+        statuses: [],
+        error: message,
+      };
+    }
+  });
+
+  app.post('/api/providers/discover-models', async (request) => {
+    const body = DiscoverModelsBodySchema.parse(request.body);
+
+    let baseUrl = body.baseUrl;
+    let apiKey = body.apiKey;
+    let cliProfile = body.cliProfile;
+
+    if (body.accountId) {
+      const [existing, creds] = await Promise.all([
+        deps.providerStore.getById(body.accountId),
+        deps.providerStore.getDecryptedCredentials(body.accountId),
+      ]);
+      if (existing && baseUrl === undefined) {
+        baseUrl = existing.baseUrl;
+      }
+      if (creds) {
+        if (!apiKey) {
+          apiKey =
+            creds.apiKey ??
+            creds.env?.['OPENROUTER_API_KEY'] ??
+            creds.env?.['OPENAI_API_KEY'] ??
+            creds.env?.['ANTHROPIC_API_KEY'] ??
+            undefined;
+        }
+        if (!cliProfile && creds.cliProfile) {
+          cliProfile = creds.cliProfile;
+        }
+      }
+    }
+
+    if (!deps.runnerHub || !deps.runnerHub.hasOnlineRunner()) {
+      return {
+        runnerOnline: false,
+        harness: body.harnessType,
+        models: [],
+        requiresAuth: false,
+        detail: 'No online runner connected',
+      };
+    }
+
+    try {
+      const result = await deps.runnerHub.discoverModels({
+        harness: body.harnessType,
+        cliProfile,
+        baseUrl,
+        apiKey,
+      });
+      return {
+        runnerOnline: true,
+        ...result,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to discover models';
+      return {
+        runnerOnline: deps.runnerHub.hasOnlineRunner(),
+        harness: body.harnessType,
+        models: [],
+        requiresAuth: false,
+        detail: null,
+        error: message,
+      };
+    }
+  });
+
+  app.get('/ws/cli-login', { websocket: true }, (socket, request) => {
+    const query = request.query as Record<string, unknown> | undefined;
+    const sendJson = (payload: Record<string, unknown>) => {
+      if (socket.readyState === WS_OPEN) {
+        try {
+          socket.send(JSON.stringify(payload));
+        } catch {
+          // ignore write errors on closing sockets
+        }
+      }
+    };
+
+    const harnessParsed = HarnessTypeSchema.safeParse(query?.['harness']);
+    if (!harnessParsed.success) {
+      sendJson({ type: 'error', message: 'Invalid or missing harness parameter' });
+      socket.close(1008, 'Invalid harness');
+      return;
+    }
+
+    const runnerHub = deps.runnerHub;
+    if (!runnerHub || !runnerHub.hasOnlineRunner()) {
+      sendJson({ type: 'error', message: 'No online runner connected' });
+      socket.close(1013, 'No online runner connected');
+      return;
+    }
+
+    const harness = harnessParsed.data;
+    const cliProfile = parseNonEmptyString(query?.['cliProfile']);
+    const cols = parsePositiveInt(query?.['cols']);
+    const rows = parsePositiveInt(query?.['rows']);
+    const terminalId = `cli-login-${randomUUID()}`;
+
+    let cleanedUp = false;
+    let unsubscribe = () => {};
+
+    const cleanup = (closeRemote: boolean) => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      unsubscribe();
+      if (closeRemote) {
+        runnerHub.closeTerminal(terminalId);
+      }
+    };
+
+    unsubscribe = runnerHub.subscribeTerminal(terminalId, (event) => {
+      if (event.type === 'output') {
+        sendJson({ type: 'output', data: event.data });
+      } else {
+        sendJson({
+          type: 'exit',
+          exitCode: event.exitCode ?? null,
+          signal: event.signal ?? null,
+        });
+        cleanup(false);
+        if (socket.readyState === WS_OPEN) {
+          socket.close(1000, 'Terminal exited');
+        }
+      }
+    });
+
+    try {
+      runnerHub.openTerminal({
+        terminalId,
+        sessionId: terminalId,
+        pty: true,
+        cliLoginHarness: harness,
+        ...(cliProfile ? { cliProfile } : {}),
+        ...(cols ? { cols } : {}),
+        ...(rows ? { rows } : {}),
+      });
+    } catch (err) {
+      cleanup(false);
+      sendJson({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Failed to start CLI login terminal',
+      });
+      socket.close(1013, 'Runner unavailable');
+      return;
+    }
+
+    socket.on('message', (rawData) => {
+      let frame: unknown;
+      try {
+        const text = typeof rawData === 'string' ? rawData : rawData.toString('utf8');
+        frame = JSON.parse(text);
+      } catch {
+        return;
+      }
+
+      if (!frame || typeof frame !== 'object') return;
+      const msg = frame as Record<string, unknown>;
+
+      if (msg['type'] === 'input' && typeof msg['data'] === 'string') {
+        runnerHub.sendTerminalInput({
+          terminalId,
+          sessionId: terminalId,
+          data: msg['data'],
+          cols: parsePositiveInt(msg['cols']),
+          rows: parsePositiveInt(msg['rows']),
+        });
+      } else if (msg['type'] === 'resize') {
+        const nextCols = parsePositiveInt(msg['cols']);
+        const nextRows = parsePositiveInt(msg['rows']);
+        if (nextCols && nextRows) {
+          runnerHub.sendTerminalInput({
+            terminalId,
+            sessionId: terminalId,
+            data: '',
+            cols: nextCols,
+            rows: nextRows,
+          });
+        }
+      } else if (msg['type'] === 'close') {
+        cleanup(true);
+        if (socket.readyState === WS_OPEN) {
+          socket.close(1000, 'Closed by client');
+        }
+      }
+    });
+
+    socket.on('close', () => cleanup(true));
+    socket.on('error', () => cleanup(true));
   });
 
   app.get<{ Params: { id: string } }>('/api/providers/:id', async (request, reply) => {

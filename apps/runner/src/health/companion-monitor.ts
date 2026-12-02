@@ -196,7 +196,7 @@ export class CompanionMonitor {
 
   constructor(options: CompanionMonitorOptions) {
     this.runnerId = options.runnerId;
-    this.aipCompanionUrl = options.aipCompanionUrl;
+    this.aipCompanionUrl = options.aipCompanionUrl?.trim() || undefined;
     this.companionAccountId = options.companionAccountId;
     this.companionHarnesses = options.companionHarnesses ?? ['claude', 'codex'];
     this.intervalMs = options.intervalMs ?? 30_000;
@@ -299,6 +299,7 @@ export class CompanionMonitor {
           reports.push({
             ...(this.companionAccountId ? { accountId: this.companionAccountId } : {}),
             harness: cap.harness,
+            ...(this.aipCompanionUrl ? { baseUrl: this.aipCompanionUrl } : {}),
             healthState: companionProbe.healthState,
             httpStatus: companionProbe.httpStatus,
             ...(companionProbe.cooldownSeconds !== undefined
@@ -329,6 +330,7 @@ export class CompanionMonitor {
             reports.push({
               ...(this.companionAccountId ? { accountId: this.companionAccountId } : {}),
               harness,
+              ...(this.aipCompanionUrl ? { baseUrl: this.aipCompanionUrl } : {}),
               healthState: companionProbe.healthState,
               httpStatus: companionProbe.httpStatus,
               ...(companionProbe.cooldownSeconds !== undefined
