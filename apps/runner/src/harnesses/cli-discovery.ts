@@ -252,18 +252,42 @@ export async function buildHarnessAuthEnv(
 /**
  * Returns an allowlisted interactive CLI login command + isolated environment for a harness.
  */
+export interface BuildCliLoginLaunchSpecOptions extends BuildHarnessAuthEnvOptions {
+  reauthenticate?: boolean;
+  execFileImpl?: ExecFileFn;
+}
+
 export async function buildCliLoginLaunchSpec(
-  options: BuildHarnessAuthEnvOptions,
+  options: BuildCliLoginLaunchSpecOptions,
 ): Promise<CliLoginLaunchSpec> {
   const env = await buildHarnessAuthEnv(options);
+  const execFileImpl = options.execFileImpl ?? defaultExecFile;
 
   switch (options.harness) {
-    case 'agy':
+    case 'agy': {
+      if (options.reauthenticate) {
+        const home = env.HOME || os.homedir();
+        const xdg = env.XDG_CONFIG_HOME || path.join(home, '.config');
+        const pathsToClear = [
+          path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+          path.join(xdg, 'antigravity', 'credential-user-scope'),
+        ];
+        if (!options.cliProfile?.trim()) {
+          pathsToClear.push(
+            path.join(options.stateRoot, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+            path.join(options.stateRoot, '.config', 'antigravity', 'credential-user-scope'),
+          );
+        }
+        await Promise.all(
+          pathsToClear.map((p) => fs.rm(p, { force: true }).catch(() => undefined)),
+        );
+      }
       return {
         command: 'agy',
         args: [],
         env,
       };
+    }
 
     case 'copilot': {
       delete env.GH_TOKEN;
@@ -271,6 +295,12 @@ export async function buildCliLoginLaunchSpec(
       delete env.COPILOT_GITHUB_TOKEN;
       delete env.COPILOT_OAUTH_TOKEN;
       delete env.AGENTMESH_COPILOT_OAUTH_TOKEN;
+
+      if (options.reauthenticate && options.cliProfile?.trim() && env.COPILOT_HOME) {
+        await fs
+          .rm(path.join(env.COPILOT_HOME, 'oauth.token'), { force: true })
+          .catch(() => undefined);
+      }
 
       const tempGhDir = path.join(
         options.stateRoot,
@@ -289,19 +319,29 @@ export async function buildCliLoginLaunchSpec(
       };
     }
 
-    case 'claude':
+    case 'claude': {
+      if (options.reauthenticate) {
+        await execFileImpl('claude', ['auth', 'logout'], { env, timeoutMs: 5_000 }).catch(
+          () => undefined,
+        );
+      }
       return {
         command: 'claude',
         args: ['auth', 'login'],
         env,
       };
+    }
 
-    case 'codex':
+    case 'codex': {
+      if (options.reauthenticate) {
+        await execFileImpl('codex', ['logout'], { env, timeoutMs: 5_000 }).catch(() => undefined);
+      }
       return {
         command: 'codex',
         args: ['login', '--device-auth'],
         env,
       };
+    }
 
     default:
       throw new Error(`Interactive CLI login is not allowlisted for harness "${String(options.harness)}"`);
@@ -425,12 +465,21 @@ function containsSupportedCopilotTokenInObject(value: unknown, insideTokenKey = 
   return false;
 }
 
-async function findStoredCopilotOAuth(copilotHome: string): Promise<string | null> {
+function stripJsoncLineComments(raw: string): string {
+  return raw.replace(/^\s*\/\/.*$/gm, '');
+}
+
+interface StoredCopilotAuthInfo {
+  source: string;
+  login?: string;
+}
+
+async function findStoredCopilotOAuth(copilotHome: string): Promise<StoredCopilotAuthInfo | null> {
   const tokenPath = path.join(copilotHome, 'oauth.token');
   try {
     const raw = (await fs.readFile(tokenPath, 'utf8')).trim();
     if (isSupportedCopilotToken(raw)) {
-      return 'oauth.token';
+      return { source: 'oauth.token' };
     }
   } catch {
     // Not present
@@ -440,9 +489,12 @@ async function findStoredCopilotOAuth(copilotHome: string): Promise<string | nul
     const filePath = path.join(copilotHome, filename);
     try {
       const raw = await fs.readFile(filePath, 'utf8');
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(stripJsoncLineComments(raw));
       if (containsSupportedCopilotTokenInObject(parsed)) {
-        return filename;
+        const rec = asRecord(parsed);
+        const lastUser = asRecord(rec?.lastLoggedInUser);
+        const login = asNonEmptyString(lastUser?.login);
+        return { source: filename, ...(login ? { login } : {}) };
       }
     } catch {
       // Missing or unparseable
@@ -582,14 +634,16 @@ async function checkSingleHarnessAuth(
 
     const home = env.HOME || options.homeDir || os.homedir();
     const copilotHome = env.COPILOT_HOME || path.join(home, '.copilot');
-    const storedSource = await findStoredCopilotOAuth(copilotHome);
-    if (storedSource) {
+    const storedAuth = await findStoredCopilotOAuth(copilotHome);
+    if (storedAuth) {
       return {
         harness,
         available,
         authenticated: true,
         authMethod: 'oauth_file',
-        detail: `Authenticated via ${storedSource}`,
+        detail: storedAuth.login
+          ? `Signed in as ${storedAuth.login}`
+          : `Authenticated via ${storedAuth.source}`,
         cliProfile,
       };
     }

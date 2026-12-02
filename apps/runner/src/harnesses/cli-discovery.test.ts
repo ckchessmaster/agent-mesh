@@ -204,6 +204,45 @@ describe('CLI auth status, model discovery & interactive login specs', () => {
     ).resolves.toBeUndefined();
   });
 
+  it('checkCliAuthStatus parses Copilot JSONC config.json comments and buildCliLoginLaunchSpec clears agy token on reauthenticate', async () => {
+    await fs.mkdir(path.join(fakeHomeDir, '.copilot'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHomeDir, '.copilot', 'config.json'),
+      `// User settings belong in settings.json\n${JSON.stringify({
+        authTokens: {
+          'https://github.com:CKingdon_bee': { token: 'gho_copilot_jsonc_token' },
+        },
+        lastLoggedInUser: { host: 'https://github.com', login: 'CKingdon_bee' },
+      })}`,
+    );
+
+    const [copilotStatus] = await checkCliAuthStatus({
+      harnesses: ['copilot'],
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir },
+      execFileImpl: async () => ({ exitCode: 0, stdout: '1.0.112\n', stderr: '' }),
+    });
+    expect(copilotStatus).toMatchObject({
+      harness: 'copilot',
+      available: true,
+      authenticated: true,
+      authMethod: 'oauth_file',
+      detail: 'Signed in as CKingdon_bee',
+    });
+
+    const agyTokenPath = path.join(fakeHomeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    await fs.mkdir(path.dirname(agyTokenPath), { recursive: true });
+    await fs.writeFile(agyTokenPath, 'old-token');
+
+    await buildCliLoginLaunchSpec({
+      harness: 'agy',
+      reauthenticate: true,
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir },
+    });
+    await expect(fs.stat(agyTokenPath)).rejects.toThrow();
+  });
+
   it('checkCliAuthStatus checks claude, codex, copilot, and agy accurately', async () => {
     // Seed copilot stored OAuth token in fakeHome/.copilot/hosts.json
     await fs.mkdir(path.join(fakeHomeDir, '.copilot'), { recursive: true });
