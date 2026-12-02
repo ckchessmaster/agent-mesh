@@ -47,6 +47,7 @@ export interface CliLoginModalInitialState {
 export interface CliLoginModalProps {
   harness: HarnessType;
   cliProfile?: string;
+  reauthenticate?: boolean;
   onClose: () => void;
   onCompleted: () => void;
   /** Optional initial display state (primarily for SSR/tests). */
@@ -266,6 +267,7 @@ function mergeUniqueUrls(prev: string[], next: string[]): string[] {
 export function CliLoginModal({
   harness,
   cliProfile,
+  reauthenticate,
   onClose,
   onCompleted,
   initialState,
@@ -457,6 +459,7 @@ export function CliLoginModal({
     const wsUrl = apiClient.getCliLoginWsUrl({
       harness,
       cliProfile,
+      reauthenticate,
       cols: initialCols,
       rows: initialRows,
     });
@@ -553,7 +556,7 @@ export function CliLoginModal({
         // ignore
       }
     };
-  }, [harness, cliProfile, sessionNonce, sendResize]);
+  }, [harness, cliProfile, reauthenticate, sessionNonce, sendResize]);
 
   useEffect(() => {
     const el = fallbackPreRef.current;

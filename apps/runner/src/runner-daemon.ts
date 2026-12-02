@@ -863,6 +863,7 @@ export class RunnerDaemon {
         const launchSpec = await this.buildCliLoginLaunchSpecImpl({
           harness: message.cliLoginHarness,
           cliProfile: message.cliProfile,
+          reauthenticate: message.reauthenticate,
           stateRoot: this.config.stateRoot,
           baseEnv: process.env,
         });

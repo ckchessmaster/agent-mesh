@@ -218,6 +218,7 @@ export interface DiscoverModelsResponse {
 export interface CliLoginWsParams {
   harness: HarnessType;
   cliProfile?: string;
+  reauthenticate?: boolean;
   cols?: number;
   rows?: number;
 }

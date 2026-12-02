@@ -254,6 +254,8 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
 
     const harness = harnessParsed.data;
     const cliProfile = parseNonEmptyString(query?.['cliProfile']);
+    const reauthenticate =
+      query?.['reauthenticate'] === 'true' || query?.['reauthenticate'] === '1';
     const cols = parsePositiveInt(query?.['cols']);
     const rows = parsePositiveInt(query?.['rows']);
     const terminalId = `cli-login-${randomUUID()}`;
@@ -293,6 +295,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
         pty: true,
         cliLoginHarness: harness,
         ...(cliProfile ? { cliProfile } : {}),
+        ...(reauthenticate ? { reauthenticate: true } : {}),
         ...(cols ? { cols } : {}),
         ...(rows ? { rows } : {}),
       });

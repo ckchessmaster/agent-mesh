@@ -245,6 +245,9 @@ export class ApiClient {
     if (params.cliProfile?.trim()) {
       query.set('cliProfile', params.cliProfile.trim());
     }
+    if (params.reauthenticate) {
+      query.set('reauthenticate', 'true');
+    }
     if (params.cols !== undefined && Number.isInteger(params.cols) && params.cols > 0) {
       query.set('cols', String(params.cols));
     }

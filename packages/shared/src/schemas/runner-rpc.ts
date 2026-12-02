@@ -310,6 +310,7 @@ export const ServerTerminalOpenMessageSchema = z.object({
   pty: z.boolean().optional(),
   cliLoginHarness: HarnessTypeSchema.optional(),
   cliProfile: z.string().min(1).optional(),
+  reauthenticate: z.boolean().optional(),
 });
 
 export const ServerTerminalInputMessageSchema = z.object({

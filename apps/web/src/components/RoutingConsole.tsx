@@ -198,6 +198,7 @@ export function RoutingConsole({
   const [cliLoginTarget, setCliLoginTarget] = useState<{
     harness: HarnessType;
     cliProfile?: string;
+    reauthenticate?: boolean;
   } | null>(null);
   const [cliAuthRevision, setCliAuthRevision] = useState(0);
 
@@ -515,7 +516,12 @@ export function RoutingConsole({
                   <button
                     type="button"
                     disabled={!info.canSignIn}
-                    onClick={() => setCliLoginTarget({ harness })}
+                    onClick={() =>
+                      setCliLoginTarget({
+                        harness,
+                        reauthenticate: info.isAuthenticated,
+                      })
+                    }
                     className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
                       info.isAuthenticated
                         ? 'border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -1150,6 +1156,7 @@ export function RoutingConsole({
         <CliLoginModal
           harness={cliLoginTarget.harness}
           cliProfile={cliLoginTarget.cliProfile}
+          reauthenticate={cliLoginTarget.reauthenticate}
           onClose={handleCliLoginClosed}
           onCompleted={() => void handleCliLoginCompleted()}
         />
