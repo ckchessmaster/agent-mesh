@@ -29,6 +29,8 @@ import type {
 
 export type WorkHoursOverride = 'auto' | 'force_on' | 'force_off';
 
+export type GitHubPatMode = 'default' | 'specific' | 'none';
+
 export interface ReleaseConfig {
   bump?: 'patch' | 'minor' | 'major';
   tagPrefix?: string;
@@ -45,6 +47,19 @@ export interface QueuedPromptItem {
   createdAt: string;
 }
 
+export const githubPats = pgTable(
+  'github_pats',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull().unique(),
+    encryptedToken: text('encrypted_token').notNull(),
+    isDefault: boolean('is_default').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_github_pats_default').on(table.isDefault)],
+);
+
 export const repos = pgTable('repos', {
   id: text('id').primaryKey(),
   slug: text('slug').notNull().unique(),
@@ -52,6 +67,8 @@ export const repos = pgTable('repos', {
   cloneUrl: text('clone_url').notNull(),
   defaultBranch: text('default_branch').notNull().default('main'),
   encryptedGithubPat: text('encrypted_github_pat'),
+  githubPatId: text('github_pat_id').references(() => githubPats.id, { onDelete: 'set null' }),
+  githubPatMode: text('github_pat_mode').$type<GitHubPatMode>().notNull().default('default'),
   defaultRoutingPreset: text('default_routing_preset'),
   homelabNamespaces: jsonb('homelab_namespaces').$type<string[]>().notNull().default([]),
   releaseConfig: jsonb('release_config').$type<ReleaseConfig>().notNull().default({}),
@@ -230,6 +247,7 @@ export const pushSubscriptions = pgTable('push_subscriptions', {
 });
 
 export const schema = {
+  githubPats,
   repos,
   providerAccounts,
   routingPolicies,
@@ -241,6 +259,8 @@ export const schema = {
   pushSubscriptions,
 };
 
+export type GitHubPatRow = typeof githubPats.$inferSelect;
+export type NewGitHubPatRow = typeof githubPats.$inferInsert;
 export type RepoRow = typeof repos.$inferSelect;
 export type NewRepoRow = typeof repos.$inferInsert;
 export type ProviderAccountRow = typeof providerAccounts.$inferSelect;

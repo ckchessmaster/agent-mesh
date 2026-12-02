@@ -1,21 +1,61 @@
 import { useState } from 'react';
 import { FolderGit2, Loader2, Trash2, X } from 'lucide-react';
 import { apiClient } from '../api/client';
-import type { RepoDto } from '../api/types';
+import type { GitHubPatDto, GitHubPatMode, RepoDto } from '../api/types';
 
 export interface RepoModalProps {
   repo: RepoDto | null;
+  githubPats?: GitHubPatDto[];
+  onManageGitHubPats?: () => void;
   onClose: () => void;
   onSaved: (repo: RepoDto) => void;
   onDeleted?: (repoId: string) => void;
 }
 
-export function RepoModal({ repo, onClose, onSaved, onDeleted }: RepoModalProps) {
+function getInitialPatSelection(repo: RepoDto | null, githubPats: GitHubPatDto[]): string {
+  if (!repo) return 'default';
+  if (repo.githubPatMode === 'none') return 'none';
+  if (
+    repo.githubPatMode === 'specific' &&
+    repo.githubPatId &&
+    githubPats.some((p) => p.id === repo.githubPatId)
+  ) {
+    return `pat:${repo.githubPatId}`;
+  }
+  if (repo.githubPatMode === 'specific') {
+    return 'none';
+  }
+  return 'default';
+}
+
+function parsePatSelection(selection: string): {
+  githubPatMode: GitHubPatMode;
+  githubPatId: string | null;
+} {
+  if (selection === 'none') {
+    return { githubPatMode: 'none', githubPatId: null };
+  }
+  if (selection.startsWith('pat:')) {
+    return { githubPatMode: 'specific', githubPatId: selection.slice(4) };
+  }
+  return { githubPatMode: 'default', githubPatId: null };
+}
+
+export function RepoModal({
+  repo,
+  githubPats = [],
+  onManageGitHubPats,
+  onClose,
+  onSaved,
+  onDeleted,
+}: RepoModalProps) {
   const isEdit = Boolean(repo);
   const [name, setName] = useState(repo?.name ?? '');
   const [cloneUrl, setCloneUrl] = useState(repo?.cloneUrl ?? '');
   const [defaultBranch, setDefaultBranch] = useState(repo?.defaultBranch ?? 'main');
-  const [githubPat, setGithubPat] = useState('');
+  const [patSelection, setPatSelection] = useState(() =>
+    getInitialPatSelection(repo, githubPats),
+  );
   const [defaultRoutingPreset, setDefaultRoutingPreset] = useState(
     repo?.defaultRoutingPreset ?? '',
   );
@@ -26,6 +66,11 @@ export function RepoModal({ repo, onClose, onSaved, onDeleted }: RepoModalProps)
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const defaultPat = githubPats.find((p) => p.isDefault) ?? null;
+  const hadMissingSpecificPat = Boolean(
+    repo && repo.githubPatMode === 'specific' && !repo.githubPatId && !repo.hasGithubPat,
+  );
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -35,6 +80,7 @@ export function RepoModal({ repo, onClose, onSaved, onDeleted }: RepoModalProps)
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+    const { githubPatMode, githubPatId } = parsePatSelection(patSelection);
 
     try {
       const saved = isEdit && repo
@@ -42,7 +88,8 @@ export function RepoModal({ repo, onClose, onSaved, onDeleted }: RepoModalProps)
             name: name.trim(),
             cloneUrl: cloneUrl.trim(),
             defaultBranch: defaultBranch.trim() || 'main',
-            ...(githubPat.trim() ? { githubPat: githubPat.trim() } : {}),
+            githubPatMode,
+            githubPatId,
             defaultRoutingPreset: defaultRoutingPreset.trim() || null,
             homelabNamespaces,
           })
@@ -50,7 +97,8 @@ export function RepoModal({ repo, onClose, onSaved, onDeleted }: RepoModalProps)
             name: name.trim(),
             cloneUrl: cloneUrl.trim(),
             defaultBranch: defaultBranch.trim() || 'main',
-            ...(githubPat.trim() ? { githubPat: githubPat.trim() } : {}),
+            githubPatMode,
+            githubPatId,
             defaultRoutingPreset: defaultRoutingPreset.trim() || null,
             homelabNamespaces,
           });
@@ -164,18 +212,45 @@ export function RepoModal({ repo, onClose, onSaved, onDeleted }: RepoModalProps)
             </label>
           </div>
 
-          <label className="block">
-            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-              GitHub PAT {repo?.hasGithubPat ? '(saved — leave blank to keep)' : '(optional, for PRs & Issues)'}
-            </span>
-            <input
-              type="password"
-              value={githubPat}
-              onChange={(e) => setGithubPat(e.target.value)}
-              placeholder="ghp_... or github_pat_..."
-              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-[var(--text-primary)]"
-            />
-          </label>
+          <div className="block">
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <span className="font-medium text-[var(--text-secondary)]">
+                GitHub PAT (for PRs &amp; Issues)
+              </span>
+              {onManageGitHubPats && (
+                <button
+                  type="button"
+                  onClick={onManageGitHubPats}
+                  className="text-[11px] font-medium text-indigo-400 hover:text-indigo-300"
+                >
+                  Manage global PATs →
+                </button>
+              )}
+            </div>
+            <select
+              value={patSelection}
+              onChange={(e) => setPatSelection(e.target.value)}
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+            >
+              <option value="default">
+                {defaultPat
+                  ? `Use Global Default (${defaultPat.name})`
+                  : 'Use Global Default (none configured)'}
+              </option>
+              {githubPats.map((pat) => (
+                <option key={pat.id} value={`pat:${pat.id}`}>
+                  {pat.name}
+                  {pat.isDefault ? ' (Default)' : ''}
+                </option>
+              ))}
+              <option value="none">None (no GitHub PAT)</option>
+            </select>
+            {hadMissingSpecificPat && (
+              <p className="mt-1 text-[11px] text-amber-400">
+                Previously selected PAT was deleted. Choose a PAT, Use Global Default, or None.
+              </p>
+            )}
+          </div>
 
           <label className="block">
             <span className="mb-1 block font-medium text-[var(--text-secondary)]">

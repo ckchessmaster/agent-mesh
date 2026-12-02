@@ -4,6 +4,7 @@ import { AlertCircle, X } from 'lucide-react';
 import { apiClient } from './api/client';
 import type {
   DiffResultDto,
+  GitHubPatDto,
   MessageDto,
   ProviderAccountDto,
   ProviderStatusItem,
@@ -101,6 +102,7 @@ function WorkspaceShell() {
   // Global server data
   const [serverHealthy, setServerHealthy] = useState(true);
   const [repos, setRepos] = useState<RepoDto[]>([]);
+  const [githubPats, setGithubPats] = useState<GitHubPatDto[]>([]);
   const [selectedRepoFilter, setSelectedRepoFilter] = useState<string | null>(null);
   const [sessions, setSessions] = useState<SessionDto[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(initialUrl.sessionId);
@@ -210,6 +212,15 @@ function WorkspaceShell() {
     setBannerError(`Failed to load provider status: ${statusMsg}`);
   }, []);
 
+  const refreshGitHubPats = useCallback(async () => {
+    const [patList, repoList] = await Promise.all([
+      apiClient.listGitHubPats(),
+      apiClient.listRepos(),
+    ]);
+    setGithubPats(patList);
+    setRepos(repoList);
+  }, []);
+
   const refreshSessionsList = useCallback(async () => {
     const list = await apiClient.listSessions();
     setSessions(list);
@@ -223,17 +234,19 @@ function WorkspaceShell() {
 
     const loadAll = async () => {
       try {
-        const [healthOk, repoList, sessionList] = await Promise.all([
+        const [healthOk, repoList, patList, sessionList] = await Promise.all([
           apiClient
             .getHealth()
             .then(() => true)
             .catch(() => false),
           apiClient.listRepos(),
+          apiClient.listGitHubPats().catch(() => [] as GitHubPatDto[]),
           apiClient.listSessions(),
         ]);
         if (!active) return;
         setServerHealthy(healthOk);
         setRepos(repoList);
+        setGithubPats(patList);
         setSessions(sessionList);
         setActiveSessionId((prev) => {
           if (prev && sessionList.some((s) => s.id === prev)) return prev;
@@ -664,6 +677,8 @@ function WorkspaceShell() {
             workHoursOverride={workHoursOverride}
             onChangeWorkHours={handleChangeWorkHours}
             onRefreshAll={refreshRoutingAndProviders}
+            githubPats={githubPats}
+            onRefreshGitHubPats={refreshGitHubPats}
           />
         ) : (
           <div className="flex min-h-0 flex-1">
@@ -735,6 +750,11 @@ function WorkspaceShell() {
       {repoModalState.open && (
         <RepoModal
           repo={repoModalState.repo}
+          githubPats={githubPats}
+          onManageGitHubPats={() => {
+            setRepoModalState({ open: false, repo: null });
+            setActiveView('routing');
+          }}
           onClose={() => setRepoModalState({ open: false, repo: null })}
           onSaved={(saved) => {
             setRepos((prev) => {

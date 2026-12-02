@@ -273,4 +273,69 @@ describe('ApiClient', () => {
     expect(fallback.eligible).toBe(true);
     expect(fallback.quota.dailyTurnSoftCap).toBe(50);
   });
+
+  it('manages global GitHub PATs via /api/github-pats endpoints', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.endsWith('/api/github-pats') && method === 'GET') {
+        return mockJsonResponse({
+          githubPats: [
+            {
+              id: 'pat-1',
+              name: 'Personal',
+              isDefault: true,
+              createdAt: '2026-12-01T00:00:00.000Z',
+              updatedAt: '2026-12-01T00:00:00.000Z',
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/api/github-pats') && method === 'POST') {
+        return mockJsonResponse(
+          {
+            githubPat: {
+              id: 'pat-2',
+              name: 'Work',
+              isDefault: false,
+              createdAt: '2026-12-01T00:00:00.000Z',
+              updatedAt: '2026-12-01T00:00:00.000Z',
+            },
+          },
+          201,
+        );
+      }
+      if (url.endsWith('/api/github-pats/pat-2') && method === 'PATCH') {
+        return mockJsonResponse({
+          githubPat: {
+            id: 'pat-2',
+            name: 'Work',
+            isDefault: true,
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-01T00:00:00.000Z',
+          },
+        });
+      }
+      return new Response(null, { status: 204 });
+    });
+
+    const client = new ApiClient({
+      baseUrl: 'http://localhost:3000',
+      getToken: () => 'tok-pat',
+      fetchImpl: fetchMock,
+    });
+
+    const list = await client.listGitHubPats();
+    expect(list).toHaveLength(1);
+    expect(list[0]?.name).toBe('Personal');
+
+    const created = await client.createGitHubPat({ name: 'Work', token: 'ghp_work' });
+    expect(created.id).toBe('pat-2');
+
+    const updated = await client.updateGitHubPat('pat-2', { isDefault: true });
+    expect(updated.isDefault).toBe(true);
+
+    await client.deleteGitHubPat('pat-2');
+    expect(fetchMock.mock.calls[3]?.[1]?.method).toBe('DELETE');
+  });
 });

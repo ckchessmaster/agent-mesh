@@ -52,26 +52,29 @@ function createFakePgPool() {
 }
 
 describe('Postgres SQL migration runner', () => {
-  it('applies drizzle/0000_init.sql once and skips it idempotently on subsequent startups', async () => {
+  it('applies drizzle SQL migrations once and skips them idempotently on subsequent startups', async () => {
     const fake = createFakePgPool();
 
     const first = await runMigrations(fake.pool);
-    expect(first.applied).toEqual(['0000_init.sql']);
+    expect(first.applied).toEqual(['0000_init.sql', '0001_global_github_pats.sql']);
     expect(first.skipped).toEqual([]);
     expect(fake.isReleased()).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('pg_advisory_lock'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS repos'))).toBe(true);
+    expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS github_pats'))).toBe(
+      true,
+    );
     expect(
       fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS push_subscriptions')),
     ).toBe(true);
 
     const second = await runMigrations(fake.pool);
     expect(second.applied).toEqual([]);
-    expect(second.skipped).toEqual(['0000_init.sql']);
+    expect(second.skipped).toEqual(['0000_init.sql', '0001_global_github_pats.sql']);
     expect(fake.isReleased()).toBe(true);
   });
 
-  it('contains all 9 required tables in drizzle/0000_init.sql', async () => {
+  it('contains all 9 required tables in drizzle/0000_init.sql and global PAT DDL in 0001_global_github_pats.sql', async () => {
     const sqlPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../drizzle/0000_init.sql');
     const ddl = await readFile(sqlPath, 'utf8');
 
@@ -91,5 +94,15 @@ describe('Postgres SQL migration runner', () => {
       expect(ddl).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
     }
     expect(ddl).toContain('uq_session_artifacts_session_id_name');
+
+    const patMigrationPath = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      '../../drizzle/0001_global_github_pats.sql',
+    );
+    const patDdl = await readFile(patMigrationPath, 'utf8');
+    expect(patDdl).toContain('CREATE TABLE IF NOT EXISTS github_pats');
+    expect(patDdl).toContain('uq_github_pats_single_default');
+    expect(patDdl).toContain('github_pat_id');
+    expect(patDdl).toContain('github_pat_mode');
   });
 });

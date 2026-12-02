@@ -61,12 +61,36 @@ export interface ReleaseConfig {
   changelogPath?: string;
 }
 
+export type GitHubPatMode = 'default' | 'specific' | 'none';
+
+export interface GitHubPatDto {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateGitHubPatInput {
+  name: string;
+  token: string;
+  isDefault?: boolean;
+}
+
+export interface UpdateGitHubPatInput {
+  name?: string;
+  token?: string;
+  isDefault?: boolean;
+}
+
 export interface RepoDto {
   id: string;
   slug: string;
   name: string;
   cloneUrl: string;
   defaultBranch: string;
+  githubPatId: string | null;
+  githubPatMode: GitHubPatMode;
   hasGithubPat: boolean;
   defaultRoutingPreset: string | null;
   homelabNamespaces: string[];
@@ -80,6 +104,8 @@ export interface CreateRepoInput {
   name: string;
   cloneUrl: string;
   defaultBranch?: string;
+  githubPatId?: string | null;
+  githubPatMode?: GitHubPatMode;
   githubPat?: string | null;
   defaultRoutingPreset?: string | null;
   homelabNamespaces?: string[];

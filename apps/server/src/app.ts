@@ -15,11 +15,17 @@ import {
 } from './notifications/webpush.js';
 import type { PushSubscriptionStore } from './notifications/webpush.js';
 import { BatchDispatcher } from './batch/index.js';
+import {
+  DrizzleGitHubPatStore,
+  InMemoryGitHubPatStore,
+} from './repos/github-pat-store.js';
+import type { GitHubPatStore } from './repos/github-pat-store.js';
 import { DrizzleRepoStore, InMemoryRepoStore } from './repos/repo-service.js';
 import type { RepoStore } from './repos/repo-service.js';
 import { registerAttachmentRoutes } from './routes/attachments.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerBatchRoutes } from './routes/batch.js';
+import { registerGitHubPatRoutes } from './routes/github-pats.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerProviderRoutes } from './routes/providers.js';
 import { registerPushRoutes } from './routes/push.js';
@@ -71,6 +77,7 @@ export interface AppContext {
   config: AppConfig;
   db?: Database;
   pool?: Pool;
+  githubPatStore: GitHubPatStore;
   repoStore: RepoStore;
   attachmentStorage: AttachmentStorage;
   pushSubscriptionStore: PushSubscriptionStore;
@@ -96,6 +103,7 @@ export interface AppDependencies {
   config?: AppConfig;
   db?: Database;
   pool?: Pool;
+  githubPatStore?: GitHubPatStore;
   repoStore?: RepoStore;
   attachmentStorage?: AttachmentStorage;
   pushSubscriptionStore?: PushSubscriptionStore;
@@ -139,11 +147,17 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
 
   const attachmentStorage = deps.attachmentStorage ?? createAttachmentStorage(config);
 
+  const githubPatStore =
+    deps.githubPatStore ??
+    (deps.db
+      ? new DrizzleGitHubPatStore(deps.db, config.masterEncryptionKey)
+      : new InMemoryGitHubPatStore(config.masterEncryptionKey));
+
   const repoStore =
     deps.repoStore ??
     (deps.db
-      ? new DrizzleRepoStore(deps.db, config.masterEncryptionKey)
-      : new InMemoryRepoStore(config.masterEncryptionKey));
+      ? new DrizzleRepoStore(deps.db, config.masterEncryptionKey, githubPatStore)
+      : new InMemoryRepoStore(config.masterEncryptionKey, githubPatStore));
 
   const pushSubscriptionStore =
     deps.pushSubscriptionStore ??
@@ -268,6 +282,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     config,
     db: deps.db,
     pool: deps.pool,
+    githubPatStore,
     repoStore,
     attachmentStorage,
     pushSubscriptionStore,
@@ -350,6 +365,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     attachmentStorage,
   });
   registerAuthRoutes(app, authVerifier);
+  registerGitHubPatRoutes(app, githubPatStore);
   registerRepoRoutes(app, repoStore);
   registerAttachmentRoutes(app, attachmentStorage, {
     maxAttachmentBytes: config.maxAttachmentBytes,

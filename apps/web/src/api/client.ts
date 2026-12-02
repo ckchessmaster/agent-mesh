@@ -12,6 +12,7 @@ import type {
   BatchDispatchResponse,
   CliAuthStatusResponse,
   CliLoginWsParams,
+  CreateGitHubPatInput,
   CreateProviderInput,
   CreateRepoInput,
   CreateSessionInput,
@@ -19,6 +20,7 @@ import type {
   DiscoverModelsInput,
   DiscoverModelsResponse,
   GitHubIssueDto,
+  GitHubPatDto,
   HealthResponse,
   ProviderAccountDto,
   ProviderStatusResponse,
@@ -32,6 +34,7 @@ import type {
   ShipRunDto,
   ShipStatusResponse,
   StartShipInput,
+  UpdateGitHubPatInput,
   UpdateProviderInput,
   UpdateRoutingPolicyInput,
   UsageRollupResult,
@@ -190,6 +193,38 @@ export class ApiClient {
 
   deleteRepo(id: string): Promise<void> {
     return this.request<void>(`/api/repos/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // ---- GitHub PATs ----
+
+  async listGitHubPats(): Promise<GitHubPatDto[]> {
+    const res = await this.request<{ githubPats: GitHubPatDto[] }>('/api/github-pats');
+    return res.githubPats;
+  }
+
+  async createGitHubPat(input: CreateGitHubPatInput): Promise<GitHubPatDto> {
+    const res = await this.request<{ githubPat: GitHubPatDto }>('/api/github-pats', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return res.githubPat;
+  }
+
+  async updateGitHubPat(id: string, input: UpdateGitHubPatInput): Promise<GitHubPatDto> {
+    const res = await this.request<{ githubPat: GitHubPatDto }>(
+      `/api/github-pats/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.githubPat;
+  }
+
+  deleteGitHubPat(id: string): Promise<void> {
+    return this.request<void>(`/api/github-pats/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
   }

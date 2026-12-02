@@ -61,9 +61,24 @@ export type {
   UploadAttachmentInput,
 } from './storage/s3.js';
 export {
+  CreateGitHubPatBodySchema,
+  DrizzleGitHubPatStore,
+  GitHubPatConflictError,
+  InMemoryGitHubPatStore,
+  UpdateGitHubPatBodySchema,
+} from './repos/github-pat-store.js';
+export type {
+  CreateGitHubPatBody,
+  GitHubPatDto,
+  GitHubPatStore,
+  UpdateGitHubPatBody,
+} from './repos/github-pat-store.js';
+export {
   CreateRepoBodySchema,
   DrizzleRepoStore,
+  GitHubPatModeSchema,
   InMemoryRepoStore,
+  InvalidGitHubPatError,
   ReleaseConfigSchema,
   RepoConflictError,
   slugifyRepoName,
