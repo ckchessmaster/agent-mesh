@@ -113,7 +113,19 @@ export interface ProviderAccountStore {
   getDecryptedCredentials(id: string): Promise<ProviderCredentials | null>;
 }
 
+function toIsoStringSafe(value: Date | string | null | undefined, fallback?: Date): string | null {
+  if (!value) {
+    return fallback ? fallback.toISOString() : null;
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return fallback ? fallback.toISOString() : null;
+  }
+  return date.toISOString();
+}
+
 function rowToDto(row: ProviderAccountRow): ProviderAccountDto {
+  const nowFallback = new Date();
   return {
     id: row.id,
     name: row.name,
@@ -121,14 +133,19 @@ function rowToDto(row: ProviderAccountRow): ProviderAccountDto {
     baseUrl: row.baseUrl ?? null,
     modelId: row.modelId,
     hasCredentials: Boolean(row.encryptedCreds),
-    scheduleJson: row.scheduleJson ?? [],
-    quotaConfigJson: row.quotaConfigJson ?? {},
+    scheduleJson: Array.isArray(row.scheduleJson) ? row.scheduleJson : [],
+    quotaConfigJson:
+      row.quotaConfigJson &&
+      typeof row.quotaConfigJson === 'object' &&
+      !Array.isArray(row.quotaConfigJson)
+        ? row.quotaConfigJson
+        : {},
     healthState: row.healthState,
-    cooldownUntil: row.cooldownUntil ? row.cooldownUntil.toISOString() : null,
+    cooldownUntil: toIsoStringSafe(row.cooldownUntil),
     lastError: row.lastError ?? null,
-    enabled: row.enabled,
-    createdAt: row.createdAt.toISOString(),
-    updatedAt: row.updatedAt.toISOString(),
+    enabled: Boolean(row.enabled),
+    createdAt: toIsoStringSafe(row.createdAt, nowFallback)!,
+    updatedAt: toIsoStringSafe(row.updatedAt, nowFallback)!,
   };
 }
 

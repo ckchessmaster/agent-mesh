@@ -5,6 +5,7 @@ import { apiClient } from './api/client';
 import type {
   DiffResultDto,
   MessageDto,
+  ProviderAccountDto,
   ProviderStatusItem,
   RepoDto,
   RoutingPolicyDto,
@@ -27,6 +28,53 @@ import { TopBar } from './components/TopBar';
 import { usePushNotifications } from './hooks/usePushNotifications';
 import { useSessionStream } from './hooks/useSessionStream';
 import { useTheme } from './hooks/useTheme';
+
+export function providerToFallbackStatus(provider: ProviderAccountDto): ProviderStatusItem {
+  const effectiveHealthState = !provider.enabled
+    ? 'disabled'
+    : provider.healthState === 'cooldown' &&
+        provider.cooldownUntil &&
+        new Date(provider.cooldownUntil).getTime() <= Date.now()
+      ? 'healthy'
+      : provider.healthState;
+
+  return {
+    provider,
+    effectiveHealthState,
+    inCooldown:
+      provider.healthState === 'cooldown' &&
+      Boolean(provider.cooldownUntil && new Date(provider.cooldownUntil).getTime() > Date.now()),
+    consecutive503Count: 0,
+    eligible: provider.enabled && effectiveHealthState !== 'disabled',
+    schedule: {
+      eligible: true,
+      reason: 'Status check unavailable; showing saved provider record',
+      nextChangeAt: null,
+    },
+    quota: {
+      softCapped: false,
+      dailyTurns: 0,
+      weeklyTurns: 0,
+      dailyTurnSoftCap: provider.quotaConfigJson?.dailyTurnSoftCap,
+      weeklyTurnSoftCap: provider.quotaConfigJson?.weeklyTurnSoftCap,
+      manualRemainingPct: provider.quotaConfigJson?.manualRemainingPct,
+    },
+    usage: {
+      providerId: provider.id,
+      dailyTurns: 0,
+      weeklyTurns: 0,
+      dailyInputTokens: 0,
+      dailyOutputTokens: 0,
+      weeklyInputTokens: 0,
+      weeklyOutputTokens: 0,
+      dailyCostUsd: 0,
+      weeklyCostUsd: 0,
+      dailyFailovers: 0,
+      weeklyFailovers: 0,
+    },
+    openRouterBalance: null,
+  };
+}
 
 function readInitialUrlState(): { sessionId: string | null; view: 'chat' | 'routing' } {
   if (typeof window === 'undefined') return { sessionId: null, view: 'chat' };
@@ -122,13 +170,44 @@ function WorkspaceShell() {
   }, []);
 
   const refreshRoutingAndProviders = useCallback(async (refreshBalance = false) => {
-    const [statusRes, policyRes] = await Promise.all([
+    const [statusResult, policyResult] = await Promise.allSettled([
       apiClient.getProvidersStatus({ refreshBalance }),
       apiClient.getRoutingPolicy(),
     ]);
-    setProviderStatuses(statusRes.providers);
-    setWorkHoursOverride(statusRes.workHoursOverride);
-    setRoutingPolicy(policyRes);
+
+    if (policyResult.status === 'fulfilled') {
+      setRoutingPolicy(policyResult.value);
+    }
+
+    if (statusResult.status === 'fulfilled') {
+      setProviderStatuses(statusResult.value.providers);
+      setWorkHoursOverride(statusResult.value.workHoursOverride);
+      setBannerError((prev) =>
+        prev && prev.startsWith('Failed to load provider status:') ? null : prev,
+      );
+      if (policyResult.status === 'rejected') {
+        const msg =
+          policyResult.reason instanceof Error
+            ? policyResult.reason.message
+            : 'Failed to load routing policy';
+        setBannerError(`Failed to load routing policy: ${msg}`);
+      }
+      return;
+    }
+
+    const statusMsg =
+      statusResult.reason instanceof Error
+        ? statusResult.reason.message
+        : 'Failed to load provider status';
+
+    try {
+      const providers = await apiClient.listProviders();
+      setProviderStatuses(providers.map(providerToFallbackStatus));
+    } catch {
+      // keep existing providerStatuses if fallback list also fails
+    }
+
+    setBannerError(`Failed to load provider status: ${statusMsg}`);
   }, []);
 
   const refreshSessionsList = useCallback(async () => {

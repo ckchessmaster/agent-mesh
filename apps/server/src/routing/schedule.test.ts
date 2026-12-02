@@ -115,4 +115,28 @@ describe('isWithinScheduleWindow', () => {
     // Saturday 02:05 UTC -> closed
     expect(isWithinScheduleWindow(multi, new Date('2026-07-18T02:05:00Z')).eligible).toBe(false);
   });
+
+  it('degrades gracefully when persisted schedule windows have invalid timezones or malformed entries', () => {
+    const wedNoon = new Date('2026-07-15T12:00:00Z');
+    const badTz: ScheduleWindow[] = [
+      {
+        daysOfWeek: [1, 2, 3, 4, 5],
+        startHour: 8,
+        startMinute: 0,
+        endHour: 17,
+        endMinute: 0,
+        timezone: 'Invalid/Timezone',
+      },
+    ];
+    expect(() => isWithinScheduleWindow(badTz, wedNoon, 'auto')).not.toThrow();
+    expect(isWithinScheduleWindow(badTz, wedNoon, 'auto').eligible).toBe(true);
+
+    // Malformed non-array scheduleJson from legacy/corrupt DB rows
+    expect(() =>
+      isWithinScheduleWindow({} as unknown as ScheduleWindow[], wedNoon, 'auto'),
+    ).not.toThrow();
+    expect(
+      isWithinScheduleWindow({} as unknown as ScheduleWindow[], wedNoon, 'auto').eligible,
+    ).toBe(true);
+  });
 });

@@ -91,6 +91,17 @@ export type CiStatus = z.infer<typeof CiStatusSchema>;
 // Scheduling, Quotas, & Ship Policy
 // ---------------------------------------------------------------------------
 
+export function isValidIanaTimezone(timezone: string): boolean {
+  const trimmed = timezone.trim();
+  if (!trimmed) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export const ScheduleWindowSchema = z.object({
   /** 0 = Sunday .. 6 = Saturday */
   daysOfWeek: z.array(z.number().int().min(0).max(6)).min(1),
@@ -98,7 +109,13 @@ export const ScheduleWindowSchema = z.object({
   startMinute: z.number().int().min(0).max(59).default(0),
   endHour: z.number().int().min(0).max(23),
   endMinute: z.number().int().min(0).max(59).default(0),
-  timezone: z.string().min(1).default('UTC'),
+  timezone: z
+    .string()
+    .min(1)
+    .default('UTC')
+    .refine(isValidIanaTimezone, {
+      message: 'Must be a valid IANA timezone (e.g. America/New_York, UTC)',
+    }),
 });
 export type ScheduleWindow = z.infer<typeof ScheduleWindowSchema>;
 
