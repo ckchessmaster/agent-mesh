@@ -97,4 +97,43 @@ describe('TerminalManager PTY & fallback support', () => {
     expect(code).toBe(0);
     expect(output).toContain('FALLBACK_OK');
   });
+
+  it('resizes an active POSIX PTY via fd 3 and delivers SIGWINCH with updated dimensions', async () => {
+    if (process.platform === 'win32') return;
+    let output = '';
+    let resized = false;
+
+    const exitPromise = new Promise<number | null>((resolve) => {
+      void manager.open(
+        {
+          terminalId: 'pty-resize-1',
+          sessionId: 'sess-resize',
+          cwd: rootDir,
+          cols: 80,
+          rows: 24,
+          pty: true,
+          command: process.execPath,
+          args: [
+            '-e',
+            'console.log("INIT=" + process.stdout.columns + "x" + process.stdout.rows); process.stdout.on("resize", () => { console.log("RESIZED=" + process.stdout.columns + "x" + process.stdout.rows); process.exit(0); }); setTimeout(() => process.exit(2), 4000);',
+          ],
+        },
+        {
+          onOutput: (_tid, _sid, data) => {
+            output += data;
+            if (!resized && output.includes('INIT=80x24')) {
+              resized = true;
+              expect(manager.resize('pty-resize-1', 132, 42)).toBe(true);
+            }
+          },
+          onExit: (_tid, _sid, code) => resolve(code),
+        },
+      );
+    });
+
+    const code = await exitPromise;
+    expect(code).toBe(0);
+    expect(output).toContain('INIT=80x24');
+    expect(output).toContain('RESIZED=132x42');
+  });
 });

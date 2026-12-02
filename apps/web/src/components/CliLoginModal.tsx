@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { HarnessType } from '@agentmesh/shared';
+import '@xterm/xterm/css/xterm.css';
 import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   Check,
   Copy,
   CornerDownLeft,
@@ -55,6 +60,7 @@ const HARNESS_DISPLAY_NAMES: Record<HarnessType, string> = {
   codex: 'OpenAI Codex (codex)',
 };
 
+const OSC_HYPERLINK_PATTERN = /\u001b\]8;[^;\u0007\u001b]*;(https:\/\/[^\u0007\u001b]+)(?:\u0007|\u001b\\)/g;
 const OSC_PATTERN = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
 const CSI_PATTERN = /\u001b\[[0-?]*[ -/]*[@-~]/g;
 const ESC_TWO_BYTE_PATTERN = /\u001b[@-Z\\-_]/g;
@@ -91,22 +97,88 @@ function trimUrlTrailingPunctuation(raw: string): string {
   return url;
 }
 
-export function extractLoginHints(text: string): CliLoginHints {
-  const urls: string[] = [];
-  const seenUrls = new Set<string>();
-  const urlRegex = /https:\/\/[^\s"'<>]+/g;
+function isInformationalUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.toLowerCase();
+    if (host === 'policies.google.com' || host === 'docs.github.com') {
+      return true;
+    }
+    if (/\/(terms|privacy|legal|tos)(\/|$)/i.test(pathname) && !parsed.search) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
+/**
+ * Reassembles long URLs that a terminal UI wrapped across adjacent lines
+ * (stripping leading spaces and box-drawing borders from continuation lines).
+ */
+function stitchWrappedUrls(strippedText: string): string {
+  const lines = strippedText.split('\n');
+  const out: string[] = [];
+  const urlContLineRe = /^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+$/;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    let line = lines[i]!;
+    if (/https:\/\/[^\s"'<>]+$/.test(line.trimEnd())) {
+      line = line.trimEnd();
+      while (i + 1 < lines.length) {
+        const nextTrimmed = lines[i + 1]!
+          .replace(/^[\s│┃║]+/, '')
+          .replace(/[\s│┃║]+$/, '');
+        if (
+          nextTrimmed.length > 0 &&
+          !nextTrimmed.startsWith('http://') &&
+          !nextTrimmed.startsWith('https://') &&
+          urlContLineRe.test(nextTrimmed) &&
+          // Avoid stitching ordinary single words (like "Continue") onto a clean short URL
+          (/[=&%_/?#]/.test(nextTrimmed) || line.length >= 60)
+        ) {
+          line += nextTrimmed;
+          i += 1;
+        } else {
+          break;
+        }
+      }
+    }
+    out.push(line);
+  }
+
+  return out.join('\n');
+}
+
+export function extractLoginHints(rawText: string): CliLoginHints {
+  // 1. Extract full unwrapped OSC 8 hyperlinks directly from raw PTY output first
+  //    (e.g. Bubbletea / agy emits the complete Google OAuth URL in OSC 8 while visually wrapping text).
+  let urls: string[] = [];
   let match: RegExpExecArray | null;
-  while ((match = urlRegex.exec(text)) !== null) {
+  OSC_HYPERLINK_PATTERN.lastIndex = 0;
+  while ((match = OSC_HYPERLINK_PATTERN.exec(rawText)) !== null) {
+    const cleaned = trimUrlTrailingPunctuation(match[1]!);
+    if (cleaned.length > 'https://'.length && !isInformationalUrl(cleaned)) {
+      urls = mergeUniqueUrls(urls, [cleaned]);
+    }
+  }
+
+  // 2. Strip ANSI and stitch hard-wrapped plain URLs for CLIs that don't emit OSC 8.
+  const stripped = stripAnsi(rawText);
+  const stitched = stitchWrappedUrls(stripped);
+  const urlRegex = /https:\/\/[^\s"'<>│┃║]+/g;
+
+  while ((match = urlRegex.exec(stitched)) !== null) {
     const cleaned = trimUrlTrailingPunctuation(match[0]);
-    if (cleaned.length > 'https://'.length && !seenUrls.has(cleaned)) {
-      seenUrls.add(cleaned);
-      urls.push(cleaned);
+    if (cleaned.length > 'https://'.length && !isInformationalUrl(cleaned)) {
+      urls = mergeUniqueUrls(urls, [cleaned]);
     }
   }
 
   // Remove URLs before scanning for device codes so URL path/query segments never false-match.
-  const textWithoutUrls = text.replace(urlRegex, ' ');
+  const textWithoutUrls = stitched.replace(urlRegex, ' ');
   const deviceCodes: string[] = [];
   const seenCodes = new Set<string>();
   const codeRegex = /(?<![A-Za-z0-9-])([A-Z0-9]{4}-[A-Z0-9]{4}(?:-[A-Z0-9]{4})?)(?![A-Za-z0-9-])/g;
@@ -198,14 +270,15 @@ export function CliLoginModal({
   onCompleted,
   initialState,
 }: CliLoginModalProps) {
-  const initialHints = initialState?.output ? extractLoginHints(stripAnsi(initialState.output)) : null;
+  const initialHints = initialState?.output ? extractLoginHints(initialState.output) : null;
 
   const [status, setStatus] = useState<CliLoginConnectionStatus>(
     initialState?.status ?? 'connecting',
   );
-  const [output, setOutput] = useState<string>(
+  const [fallbackOutput, setFallbackOutput] = useState<string>(
     initialState?.output ? stripAnsi(initialState.output) : '',
   );
+  const [xtermReady, setXtermReady] = useState(false);
   const [exitCode, setExitCode] = useState<number | null>(initialState?.exitCode ?? null);
   const [exitSignal, setExitSignal] = useState<string | null>(initialState?.exitSignal ?? null);
   const [errorMessage, setErrorMessage] = useState<string | null>(
@@ -218,16 +291,40 @@ export function CliLoginModal({
     initialState?.detectedCodes ?? initialHints?.deviceCodes ?? [],
   );
   const [inputText, setInputText] = useState('');
-  const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [sessionNonce, setSessionNonce] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
-  const terminalRef = useRef<HTMLPreElement | null>(null);
-  const outputBufferRef = useRef<string>(
-    initialState?.output ? stripAnsi(initialState.output) : '',
-  );
+  const xtermHostRef = useRef<HTMLDivElement | null>(null);
+  const xtermInstanceRef = useRef<{
+    write: (data: string) => void;
+    clear: () => void;
+    reset: () => void;
+    focus: () => void;
+    dispose: () => void;
+    cols: number;
+    rows: number;
+  } | null>(null);
+  const fitAddonRef = useRef<{ fit: () => void } | null>(null);
+  const pendingWritesRef = useRef<string[]>([]);
+  const rawBufferRef = useRef<string>(initialState?.output ?? '');
+  const fallbackPreRef = useRef<HTMLPreElement | null>(null);
   const statusRef = useRef<CliLoginConnectionStatus>(status);
   statusRef.current = status;
+
+  const sendInput = useCallback((data: string) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'input', data }));
+  }, []);
+
+  const sendResize = useCallback((cols: number, rows: number) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (cols > 0 && rows > 0) {
+      ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+    }
+  }, []);
 
   const closeCurrentSocket = useCallback(() => {
     const ws = wsRef.current;
@@ -247,11 +344,102 @@ export function CliLoginModal({
     }
   }, []);
 
+  // Mount real xterm.js terminal in the browser so full-screen Bubbletea/Ink TUIs
+  // (agy, claude, copilot, codex) render colors, alt-screen, cursor moves, and native keys.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !xtermHostRef.current) return;
+    let disposed = false;
+    let resizeObserver: ResizeObserver | null = null;
+
+    void (async () => {
+      try {
+        const [{ Terminal: XTerm }, { FitAddon }, { WebLinksAddon }] = await Promise.all([
+          import('@xterm/xterm'),
+          import('@xterm/addon-fit'),
+          import('@xterm/addon-web-links'),
+        ]);
+        if (disposed || !xtermHostRef.current) return;
+
+        const term = new XTerm({
+          cursorBlink: true,
+          convertEol: false,
+          fontSize: 13,
+          lineHeight: 1.25,
+          fontFamily:
+            'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+          scrollback: 2000,
+          theme: {
+            background: '#09090b',
+            foreground: '#f4f4f5',
+            cursor: '#818cf8',
+            selectionBackground: '#4f46e580',
+          },
+        });
+        const fitAddon = new FitAddon();
+        const webLinksAddon = new WebLinksAddon();
+        term.loadAddon(fitAddon);
+        term.loadAddon(webLinksAddon);
+        term.open(xtermHostRef.current);
+
+        try {
+          fitAddon.fit();
+        } catch {
+          // ignore initial fit if container is hidden
+        }
+
+        term.onData((data) => {
+          sendInput(data);
+        });
+
+        xtermInstanceRef.current = term;
+        fitAddonRef.current = fitAddon;
+        setXtermReady(true);
+
+        if (pendingWritesRef.current.length > 0) {
+          for (const chunk of pendingWritesRef.current) {
+            term.write(chunk);
+          }
+          pendingWritesRef.current = [];
+        }
+
+        sendResize(term.cols, term.rows);
+        term.focus();
+
+        if (typeof ResizeObserver !== 'undefined') {
+          resizeObserver = new ResizeObserver(() => {
+            try {
+              fitAddon.fit();
+              sendResize(term.cols, term.rows);
+            } catch {
+              // ignore resize errors during modal transition
+            }
+          });
+          resizeObserver.observe(xtermHostRef.current);
+        }
+      } catch {
+        // Fallback to plain <pre> in non-canvas environments
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      resizeObserver?.disconnect();
+      if (xtermInstanceRef.current) {
+        xtermInstanceRef.current.dispose();
+        xtermInstanceRef.current = null;
+      }
+      fitAddonRef.current = null;
+      setXtermReady(false);
+    };
+  }, [sendInput, sendResize]);
+
   useEffect(() => {
     let active = true;
-    outputBufferRef.current = '';
+    rawBufferRef.current = '';
+    pendingWritesRef.current = [];
+    xtermInstanceRef.current?.reset();
     setStatus('connecting');
-    setOutput('');
+    setFallbackOutput('');
     setExitCode(null);
     setExitSignal(null);
     setErrorMessage(null);
@@ -264,11 +452,13 @@ export function CliLoginModal({
       return;
     }
 
+    const initialCols = xtermInstanceRef.current?.cols ?? 100;
+    const initialRows = xtermInstanceRef.current?.rows ?? 30;
     const wsUrl = apiClient.getCliLoginWsUrl({
       harness,
       cliProfile,
-      cols: 120,
-      rows: 32,
+      cols: initialCols,
+      rows: initialRows,
     });
 
     const ws = new WebSocket(wsUrl);
@@ -277,6 +467,15 @@ export function CliLoginModal({
     ws.onopen = () => {
       if (!active) return;
       setStatus('running');
+      if (xtermInstanceRef.current) {
+        try {
+          fitAddonRef.current?.fit();
+        } catch {
+          // ignore
+        }
+        sendResize(xtermInstanceRef.current.cols, xtermInstanceRef.current.rows);
+        xtermInstanceRef.current.focus();
+      }
     };
 
     ws.onmessage = (event) => {
@@ -286,12 +485,17 @@ export function CliLoginModal({
       if (!frame) return;
 
       if (frame.type === 'output') {
-        const cleaned = stripAnsi(frame.data);
-        const next = appendTerminalOutput(outputBufferRef.current, cleaned);
-        outputBufferRef.current = next;
-        setOutput(next);
+        if (xtermInstanceRef.current) {
+          xtermInstanceRef.current.write(frame.data);
+        } else {
+          pendingWritesRef.current.push(frame.data);
+        }
 
-        const hints = extractLoginHints(next);
+        const nextRaw = appendTerminalOutput(rawBufferRef.current, frame.data);
+        rawBufferRef.current = nextRaw;
+        setFallbackOutput(stripAnsi(nextRaw));
+
+        const hints = extractLoginHints(nextRaw);
         if (hints.urls.length > 0) {
           setDetectedUrls((prevUrls) => mergeUniqueUrls(prevUrls, hints.urls));
         }
@@ -349,36 +553,36 @@ export function CliLoginModal({
         // ignore
       }
     };
-  }, [harness, cliProfile, sessionNonce]);
+  }, [harness, cliProfile, sessionNonce, sendResize]);
 
   useEffect(() => {
-    const el = terminalRef.current;
+    const el = fallbackPreRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [output]);
-
-  const sendInput = useCallback((data: string) => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ type: 'input', data }));
-  }, []);
+  }, [fallbackOutput]);
 
   const handleSubmitInput = (e: React.FormEvent) => {
     e.preventDefault();
     sendInput(`${inputText}\r`);
     setInputText('');
+    xtermInstanceRef.current?.focus();
   };
 
-  const handleCopyCode = async (code: string) => {
+  const handleCopyText = async (value: string, key: string) => {
     try {
-      await navigator.clipboard?.writeText(code);
-      setCopiedCode(code);
+      await navigator.clipboard?.writeText(value);
+      setCopiedKey(key);
       window.setTimeout(() => {
-        setCopiedCode((prev) => (prev === code ? null : prev));
+        setCopiedKey((prev) => (prev === key ? null : prev));
       }, 2000);
     } catch {
       // ignore clipboard restrictions
     }
+  };
+
+  const handleQuickKey = (seq: string) => {
+    sendInput(seq);
+    xtermInstanceRef.current?.focus();
   };
 
   const handleRestart = () => {
@@ -415,7 +619,7 @@ export function CliLoginModal({
       aria-modal="true"
       aria-label={`CLI Sign In: ${harness}`}
     >
-      <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl">
+      <div className="flex max-h-[94vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3 sm:px-5">
           <div className="flex min-w-0 items-center gap-2.5">
@@ -470,71 +674,111 @@ export function CliLoginModal({
 
               {detectedCodes.length > 0 && (
                 <div className="flex flex-wrap items-center gap-2">
-                  {detectedCodes.map((code) => (
-                    <div
-                      key={code}
-                      className="inline-flex items-center gap-2 rounded-xl border border-indigo-400/40 bg-[var(--bg-surface)] px-3 py-1.5"
-                    >
-                      <span className="text-[11px] text-[var(--text-secondary)]">Code:</span>
-                      <span className="font-mono text-sm font-bold tracking-wider text-[var(--text-primary)]">
-                        {code}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyCode(code)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2 py-1 text-[11px] font-medium text-white transition hover:bg-indigo-500"
+                  {detectedCodes.map((code) => {
+                    const key = `code:${code}`;
+                    return (
+                      <div
+                        key={code}
+                        className="inline-flex items-center gap-2 rounded-xl border border-indigo-400/40 bg-[var(--bg-surface)] px-3 py-1.5"
                       >
-                        {copiedCode === code ? (
-                          <>
-                            <Check className="h-3 w-3" />
-                            Copied
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3 w-3" />
-                            Copy
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  ))}
+                        <span className="text-[11px] text-[var(--text-secondary)]">Code:</span>
+                        <span className="font-mono text-sm font-bold tracking-wider text-[var(--text-primary)]">
+                          {code}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText(code, key)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2 py-1 text-[11px] font-medium text-white transition hover:bg-indigo-500"
+                        >
+                          {copiedKey === key ? (
+                            <>
+                              <Check className="h-3 w-3" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              Copy
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
 
               {detectedUrls.length > 0 && (
                 <div className="flex flex-col gap-1.5">
-                  {detectedUrls.map((url) => (
-                    <a
-                      key={url}
-                      href={url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center justify-between gap-2 rounded-xl border border-indigo-400/35 bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium text-indigo-300 transition hover:bg-indigo-500/20"
-                    >
-                      <span className="truncate font-mono">{url}</span>
-                      <span className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-indigo-600 px-2 py-1 text-[11px] font-semibold text-white">
-                        Open
-                        <ExternalLink className="h-3 w-3" />
-                      </span>
-                    </a>
-                  ))}
+                  {detectedUrls.map((url) => {
+                    const key = `url:${url}`;
+                    return (
+                      <div
+                        key={url}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-indigo-400/35 bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium text-indigo-300"
+                      >
+                        <span className="min-w-0 flex-1 truncate font-mono" title={url}>
+                          {url}
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyText(url, key)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-indigo-400/40 bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/25"
+                          >
+                            {copiedKey === key ? (
+                              <>
+                                <Check className="h-3 w-3" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                Copy URL
+                              </>
+                            )}
+                          </button>
+                          <a
+                            href={url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-indigo-500"
+                          >
+                            Open
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
           )}
 
-          {/* Scrollable Monospace Terminal */}
-          <pre
-            ref={terminalRef}
-            className="min-h-[220px] max-h-[42vh] flex-1 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[var(--border-subtle)] bg-zinc-950 p-3 font-mono text-[12px] leading-relaxed text-zinc-100"
+          {/* Live Interactive Terminal (xterm.js in browser; plain <pre> fallback for SSR/tests) */}
+          <div
+            onClick={() => xtermInstanceRef.current?.focus()}
+            className="relative min-h-[280px] h-[44vh] w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-zinc-950 p-2"
           >
-            {output ||
-              (status === 'connecting'
-                ? 'Starting interactive CLI login session on runner...'
-                : 'Waiting for CLI output...')}
-          </pre>
+            <div
+              ref={xtermHostRef}
+              className={`h-full w-full ${xtermReady ? 'block' : 'hidden'}`}
+            />
+            {!xtermReady && (
+              <pre
+                ref={fallbackPreRef}
+                className="h-full w-full overflow-auto whitespace-pre-wrap break-words p-1 font-mono text-[12px] leading-relaxed text-zinc-100"
+              >
+                {fallbackOutput ||
+                  (status === 'connecting'
+                    ? 'Starting interactive CLI login session on runner...'
+                    : 'Waiting for CLI output...')}
+              </pre>
+            )}
+          </div>
 
-          {/* Interactive Input Bar */}
+          {/* Interactive Input Bar & TUI Quick Keys */}
           <form onSubmit={handleSubmitInput} className="space-y-2">
             <div className="flex items-center gap-2">
               <input
@@ -542,7 +786,7 @@ export function CliLoginModal({
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
                 disabled={!canSendInput}
-                placeholder="Paste OAuth callback URL/code or type response..."
+                placeholder="Paste OAuth callback URL/code or type response (or click terminal above to type directly)..."
                 className="min-w-0 flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] disabled:opacity-50"
               />
               <button
@@ -556,11 +800,63 @@ export function CliLoginModal({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="mr-1 text-[11px] text-[var(--text-muted)]">Quick keys:</span>
+              <span className="mr-1 text-[11px] text-[var(--text-muted)]">Keys:</span>
               <button
                 type="button"
                 disabled={!canSendInput}
-                onClick={() => sendInput('\r')}
+                onClick={() => handleQuickKey('\x1b[A')}
+                aria-label="Arrow Up"
+                className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+              >
+                <ArrowUp className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                disabled={!canSendInput}
+                onClick={() => handleQuickKey('\x1b[B')}
+                aria-label="Arrow Down"
+                className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+              >
+                <ArrowDown className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                disabled={!canSendInput}
+                onClick={() => handleQuickKey('\x1b[D')}
+                aria-label="Arrow Left"
+                className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+              >
+                <ArrowLeft className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                disabled={!canSendInput}
+                onClick={() => handleQuickKey('\x1b[C')}
+                aria-label="Arrow Right"
+                className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+              >
+                <ArrowRight className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                disabled={!canSendInput}
+                onClick={() => handleQuickKey('\t')}
+                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+              >
+                Tab
+              </button>
+              <button
+                type="button"
+                disabled={!canSendInput}
+                onClick={() => handleQuickKey(' ')}
+                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+              >
+                Space
+              </button>
+              <button
+                type="button"
+                disabled={!canSendInput}
+                onClick={() => handleQuickKey('\r')}
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
               >
                 <CornerDownLeft className="h-3 w-3" />
@@ -569,15 +865,15 @@ export function CliLoginModal({
               <button
                 type="button"
                 disabled={!canSendInput}
-                onClick={() => sendInput('y\r')}
-                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+                onClick={() => handleQuickKey('y\r')}
+                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
               >
                 Yes (y)
               </button>
               <button
                 type="button"
                 disabled={!canSendInput}
-                onClick={() => sendInput('\x03')}
+                onClick={() => handleQuickKey('\x03')}
                 className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-400 transition hover:bg-rose-500/20 disabled:opacity-40"
               >
                 <Square className="h-2.5 w-2.5 fill-current" />

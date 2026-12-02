@@ -52,16 +52,34 @@ if len(sys.argv) < 2:
 cmd = sys.argv[1:]
 master_fd, slave_fd = pty.openpty()
 
+def _set_winsize(fd, rows, cols):
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", max(1, rows), max(1, cols), 0, 0))
+    except Exception:
+        pass
+
 try:
     rows = int(os.environ.get("LINES", "32") or "32")
     cols = int(os.environ.get("COLUMNS", "120") or "120")
-    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    _set_winsize(slave_fd, rows, cols)
 except Exception:
     pass
+
+resize_fd = None
+try:
+    os.fstat(3)
+    resize_fd = 3
+except OSError:
+    resize_fd = None
 
 pid = os.fork()
 if pid == 0:
     os.close(master_fd)
+    if resize_fd is not None:
+        try:
+            os.close(resize_fd)
+        except OSError:
+            pass
     try:
         os.setsid()
     except Exception:
@@ -111,6 +129,9 @@ for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
 stdin_fd = sys.stdin.fileno()
 stdout_fd = sys.stdout.fileno()
 watch_fds = [master_fd, stdin_fd]
+if resize_fd is not None:
+    watch_fds.append(resize_fd)
+resize_buf = b""
 
 try:
     while master_fd in watch_fds and not terminated:
@@ -151,11 +172,33 @@ try:
                     os.write(master_fd, data)
                 except OSError:
                     break
+
+        if resize_fd is not None and resize_fd in ready:
+            try:
+                chunk = os.read(resize_fd, 256)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                if resize_fd in watch_fds:
+                    watch_fds.remove(resize_fd)
+            else:
+                resize_buf += chunk
+                while b"\\n" in resize_buf:
+                    line, resize_buf = resize_buf.split(b"\\n", 1)
+                    parts = line.decode("ascii", errors="ignore").strip().split()
+                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                        _set_winsize(master_fd, int(parts[0]), int(parts[1]))
+                        _signal_child_group(signal.SIGWINCH)
 finally:
     try:
         os.close(master_fd)
     except OSError:
         pass
+    if resize_fd is not None:
+        try:
+            os.close(resize_fd)
+        except OSError:
+            pass
 
 status = None
 if terminated:
@@ -265,7 +308,7 @@ export class TerminalManager {
           {
             cwd: resolvedCwd,
             env,
-            stdio: ['pipe', 'pipe', 'pipe'],
+            stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
           },
         )
       : spawnDirect();
@@ -338,6 +381,27 @@ export class TerminalManager {
     return true;
   }
 
+  resize(terminalId: string, cols: number, rows: number): boolean {
+    const entry = this.terminals.get(terminalId);
+    if (!entry || !Number.isFinite(cols) || !Number.isFinite(rows)) {
+      return false;
+    }
+    const resizePipe = entry.child.stdio?.[3];
+    if (!resizePipe || typeof (resizePipe as NodeJS.WritableStream).write !== 'function') {
+      return false;
+    }
+    const writable = resizePipe as NodeJS.WritableStream & { destroyed?: boolean };
+    if (writable.destroyed) {
+      return false;
+    }
+    try {
+      writable.write(`${Math.max(1, Math.floor(rows))} ${Math.max(1, Math.floor(cols))}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async close(terminalId: string, signal?: NodeJS.Signals): Promise<boolean> {
     const entry = this.terminals.get(terminalId);
     if (!entry) {
@@ -348,6 +412,12 @@ export class TerminalManager {
       entry.child.stdin?.end();
     } catch {
       // Ignore stdin close errors
+    }
+    try {
+      const resizePipe = entry.child.stdio?.[3] as (NodeJS.WritableStream & { end?: () => void }) | undefined;
+      resizePipe?.end?.();
+    } catch {
+      // Ignore resize pipe close errors
     }
     await killProcessTree(entry.child, {
       graceMs: this.killGraceMs,
