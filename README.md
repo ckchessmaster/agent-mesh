@@ -92,8 +92,19 @@ helm upgrade --install agent-mesh deploy/helm/agent-mesh \
   --set ingress.host="agents.local.chriskingdon.com" \
   --set server.config.oidc.issuer="https://auth.local.chriskingdon.com/application/o/agent-mesh/" \
   --set server.config.oidc.clientId="agentmesh-web" \
-  --set server.config.s3.endpoint="http://seaweedfs.storage.svc.cluster.local:8333" \
+  --set server.config.s3.endpoint="http://seaweedfs.storage.svc.cluster.local:8333"
+```
+
+### Optional: Enabling Tailscale & `aip` Companion
+
+If you want the runner pod to join your tailnet and run a local inference proxy companion (such as `aip`), first ensure `TS_AUTHKEY` is present in the `agent-mesh-secrets` Kubernetes Secret before enabling `runner.tailscale.enabled=true` (otherwise the Tailscale sidecar will fail with `CreateContainerConfigError`). Also provide `runner.companion.setup` to install the companion binary if it is not pre-installed in the runner image:
+
+```bash
+helm upgrade --install agent-mesh deploy/helm/agent-mesh \
+  --namespace agent-mesh \
+  --reuse-values \
   --set runner.tailscale.enabled=true \
+  --set runner.companion.setup="curl -fsSL https://example.com/install-aip.sh | sh" \
   --set runner.companion.command="aip proxy 11434" \
   --set runner.companion.port="11434" \
   --set runner.companion.aipUrl="http://127.0.0.1:11434"
@@ -121,7 +132,9 @@ curl -fsS -H "Authorization: Bearer $STATIC_API_KEY" https://agents.local.chrisk
 
 ## 4. Authenticate CLI Harnesses in the Warm Runner
 
-Auth state persists on the runner's 30Gi Longhorn PVC under `/workspaces/.state/` (`.gemini`, `.copilot`, `.claude`, `.codex`, `.aip`) and syncs automatically every 60 seconds:
+Interactive CLI login (`agy`, `copilot`, `claude`, `codex`) and live model discovery are available directly in the web UI under **Providers, Routing & Quotas**.
+
+You can also authenticate manually via `kubectl exec`. Auth state persists on the runner's 30Gi Longhorn PVC under `/workspaces/.state/` (`.gemini`, `.copilot`, `.claude`, `.codex`, `.aip`) and syncs automatically every 60 seconds:
 
 ```bash
 kubectl -n agent-mesh exec -it deploy/agent-mesh-runner -c runner -- bash

@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   HarnessTypeSchema,
   RoutingTierSchema,
   SessionPhaseSchema,
+  type CliHarnessAuthStatus,
+  type DiscoveredModel,
   type HarnessType,
   type RoutingTier,
   type ScheduleWindow,
@@ -14,21 +16,28 @@ import {
   ArrowDown,
   ArrowUp,
   BarChart3,
+  Check,
   Clock,
   Coins,
   Edit3,
+  KeyRound,
   Loader2,
+  LogIn,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
   ShieldAlert,
+  Sparkles,
+  Terminal,
   Trash2,
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type {
+  CliAuthStatusResponse,
   CreateProviderInput,
+  DiscoverModelsResponse,
   ProviderAccountDto,
   ProviderStatusItem,
   RoutingPolicyDto,
@@ -42,6 +51,7 @@ import {
   formatTokens,
   formatUsd,
 } from '../utils/format';
+import { CliLoginModal } from './CliLoginModal';
 
 export interface RoutingConsoleProps {
   providerStatuses: ProviderStatusItem[];
@@ -49,6 +59,89 @@ export interface RoutingConsoleProps {
   workHoursOverride: WorkHoursOverride;
   onChangeWorkHours: (override: WorkHoursOverride) => Promise<void>;
   onRefreshAll: (refreshBalance?: boolean) => Promise<void>;
+  /** Optional initial CLI auth snapshot (useful for SSR/tests). */
+  initialCliAuthStatus?: CliAuthStatusResponse | null;
+}
+
+const HARNESS_LABELS: Record<HarnessType, string> = {
+  agy: 'Antigravity',
+  copilot: 'Copilot',
+  claude: 'Claude',
+  codex: 'Codex',
+};
+
+export interface CliAuthBadgeInfo {
+  label: 'Signed in' | 'Sign in needed' | 'CLI missing' | 'Runner offline' | 'Checking...';
+  badgeClass: string;
+  canSignIn: boolean;
+  isAuthenticated: boolean;
+  detail: string | null;
+}
+
+export function resolveCliAuthBadge(
+  cliAuthStatus: CliAuthStatusResponse | null,
+  harness: HarnessType,
+  loading = false,
+): CliAuthBadgeInfo {
+  if (!cliAuthStatus) {
+    if (loading) {
+      return {
+        label: 'Checking...',
+        badgeClass: 'border-zinc-500/35 bg-zinc-500/15 text-zinc-400',
+        canSignIn: true,
+        isAuthenticated: false,
+        detail: null,
+      };
+    }
+    return {
+      label: 'Runner offline',
+      badgeClass: 'border-amber-500/35 bg-amber-500/15 text-amber-400',
+      canSignIn: false,
+      isAuthenticated: false,
+      detail: null,
+    };
+  }
+
+  if (!cliAuthStatus.runnerOnline) {
+    return {
+      label: 'Runner offline',
+      badgeClass: 'border-amber-500/35 bg-amber-500/15 text-amber-400',
+      canSignIn: false,
+      isAuthenticated: false,
+      detail: cliAuthStatus.error,
+    };
+  }
+
+  const entry: CliHarnessAuthStatus | undefined = cliAuthStatus.statuses.find(
+    (s) => s.harness === harness,
+  );
+  if (!entry || !entry.available) {
+    return {
+      label: 'CLI missing',
+      badgeClass: 'border-zinc-500/35 bg-zinc-500/15 text-zinc-400',
+      canSignIn: false,
+      isAuthenticated: false,
+      detail: entry?.detail ?? null,
+    };
+  }
+
+  if (entry.authenticated) {
+    return {
+      label: 'Signed in',
+      badgeClass: 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400',
+      canSignIn: true,
+      isAuthenticated: true,
+      detail: entry.authMethod ?? entry.detail ?? null,
+    };
+  }
+
+  return {
+    label: 'Sign in needed',
+    badgeClass: 'border-amber-500/35 bg-amber-500/15 text-amber-400',
+    canSignIn: true,
+    isAuthenticated: false,
+    detail: entry.detail ?? null,
+  };
 }
 
 const PHASE_LABELS: Record<SessionPhase, string> = {
@@ -87,6 +180,7 @@ export function RoutingConsole({
   workHoursOverride,
   onChangeWorkHours,
   onRefreshAll,
+  initialCliAuthStatus = null,
 }: RoutingConsoleProps) {
   const [usageDays, setUsageDays] = useState<number>(7);
   const [usage, setUsage] = useState<UsageRollupResult | null>(null);
@@ -95,6 +189,17 @@ export function RoutingConsole({
   const [resettingId, setResettingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // CLI authentication status & interactive login modal state
+  const [cliAuthStatus, setCliAuthStatus] = useState<CliAuthStatusResponse | null>(
+    initialCliAuthStatus,
+  );
+  const [cliAuthLoading, setCliAuthLoading] = useState(initialCliAuthStatus === null);
+  const [cliLoginTarget, setCliLoginTarget] = useState<{
+    harness: HarnessType;
+    cliProfile?: string;
+  } | null>(null);
+  const [cliAuthRevision, setCliAuthRevision] = useState(0);
 
   // Editable policy draft
   const [policyDraft, setPolicyDraft] = useState<RoutingPolicyDto | null>(policy);
@@ -108,6 +213,47 @@ export function RoutingConsole({
   useEffect(() => {
     setPolicyDraft(policy);
   }, [policy]);
+
+  const loadCliAuthStatus = useCallback(async () => {
+    setCliAuthLoading(true);
+    try {
+      const res = await apiClient.getCliAuthStatus();
+      setCliAuthStatus(res);
+    } catch (err) {
+      setCliAuthStatus({
+        runnerOnline: false,
+        statuses: [],
+        error: err instanceof Error ? err.message : 'Failed to check CLI auth status',
+      });
+    } finally {
+      setCliAuthLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const initCliAuth = async () => {
+      setCliAuthLoading(true);
+      try {
+        const res = await apiClient.getCliAuthStatus();
+        if (active) setCliAuthStatus(res);
+      } catch (err) {
+        if (active) {
+          setCliAuthStatus({
+            runnerOnline: false,
+            statuses: [],
+            error: err instanceof Error ? err.message : 'Failed to check CLI auth status',
+          });
+        }
+      } finally {
+        if (active) setCliAuthLoading(false);
+      }
+    };
+    void initCliAuth();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Live 1s ticker for cooldown countdowns
   useEffect(() => {
@@ -146,12 +292,24 @@ export function RoutingConsole({
       await Promise.all([
         onRefreshAll(refreshBalance),
         apiClient.getRoutingUsage(usageDays).then(setUsage),
+        loadCliAuthStatus(),
       ]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Refresh failed');
     } finally {
       setRefreshing(false);
     }
+  };
+
+  const handleCliLoginCompleted = async () => {
+    setCliLoginTarget(null);
+    await loadCliAuthStatus();
+    setCliAuthRevision((n) => n + 1);
+  };
+
+  const handleCliLoginClosed = () => {
+    setCliLoginTarget(null);
+    void loadCliAuthStatus();
   };
 
   const handleResetHealth = async (providerId: string) => {
@@ -295,6 +453,83 @@ export function RoutingConsole({
             <span>{error}</span>
           </div>
         )}
+
+        {/* Section 0: CLI Authentication */}
+        <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                <Terminal className="h-4 w-4 text-indigo-400" />
+                CLI Authentication
+              </h3>
+              <p className="text-xs text-[var(--text-secondary)]">
+                Sign in interactively on the runner—no API keys needed for CLI harnesses.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {cliAuthStatus && !cliAuthStatus.runnerOnline && (
+                <span className="rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-400">
+                  Runner offline
+                </span>
+              )}
+              {cliAuthLoading && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Checking…
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            {HarnessTypeSchema.options.map((harness) => {
+              const info = resolveCliAuthBadge(cliAuthStatus, harness, cliAuthLoading);
+              return (
+                <div
+                  key={harness}
+                  className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-semibold text-[var(--text-primary)]">
+                          {HARNESS_LABELS[harness]}
+                        </span>
+                        <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                          {harness}
+                        </span>
+                      </div>
+                      {info.detail && (
+                        <div className="mt-1 truncate text-[10px] text-[var(--text-muted)]" title={info.detail}>
+                          {info.detail}
+                        </div>
+                      )}
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${info.badgeClass}`}
+                    >
+                      {info.label}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!info.canSignIn}
+                    onClick={() => setCliLoginTarget({ harness })}
+                    className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                      info.isAuthenticated
+                        ? 'border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        : 'bg-indigo-600 text-white hover:bg-indigo-500'
+                    }`}
+                  >
+                    <LogIn className="h-3 w-3" />
+                    {info.isAuthenticated ? 'Re-authenticate' : 'Sign In'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
 
         {/* Section 1: Live Provider Cards */}
         <section>
@@ -898,6 +1133,10 @@ export function RoutingConsole({
       {providerModalOpen && (
         <ProviderFormModal
           provider={editingProvider}
+          cliAuthStatus={cliAuthStatus}
+          cliAuthLoading={cliAuthLoading}
+          cliAuthRevision={cliAuthRevision}
+          onOpenCliLogin={(harness, cliProfile) => setCliLoginTarget({ harness, cliProfile })}
           onClose={() => setProviderModalOpen(false)}
           onSaved={async () => {
             setProviderModalOpen(false);
@@ -905,19 +1144,53 @@ export function RoutingConsole({
           }}
         />
       )}
+
+      {/* Interactive CLI Login Modal */}
+      {cliLoginTarget && (
+        <CliLoginModal
+          harness={cliLoginTarget.harness}
+          cliProfile={cliLoginTarget.cliProfile}
+          onClose={handleCliLoginClosed}
+          onCompleted={() => void handleCliLoginCompleted()}
+        />
+      )}
     </div>
   );
 }
 
-function ProviderFormModal({
-  provider,
-  onClose,
-  onSaved,
-}: {
+function sourceBadgeStyle(source: DiscoveredModel['source']): string {
+  switch (source) {
+    case 'cli':
+      return 'border-indigo-500/35 bg-indigo-500/15 text-indigo-300';
+    case 'api':
+      return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400';
+    case 'alias':
+      return 'border-amber-500/35 bg-amber-500/15 text-amber-300';
+  }
+}
+
+export interface ProviderFormModalProps {
   provider: ProviderAccountDto | null;
+  cliAuthStatus: CliAuthStatusResponse | null;
+  cliAuthLoading?: boolean;
+  cliAuthRevision?: number;
+  onOpenCliLogin: (harness: HarnessType, cliProfile?: string) => void;
   onClose: () => void;
   onSaved: () => Promise<void>;
-}) {
+  /** Optional initial discovery result (useful for SSR/tests). */
+  initialDiscovery?: DiscoverModelsResponse | null;
+}
+
+export function ProviderFormModal({
+  provider,
+  cliAuthStatus,
+  cliAuthLoading = false,
+  cliAuthRevision = 0,
+  onOpenCliLogin,
+  onClose,
+  onSaved,
+  initialDiscovery = null,
+}: ProviderFormModalProps) {
   const isEdit = Boolean(provider);
   const [id, setId] = useState(provider?.id ?? '');
   const [name, setName] = useState(provider?.name ?? '');
@@ -949,6 +1222,58 @@ function ProviderFormModal({
   const [endHour, setEndHour] = useState(provider?.scheduleJson[0]?.endHour ?? 17);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Discoverable models state
+  const [discovery, setDiscovery] = useState<DiscoverModelsResponse | null>(initialDiscovery);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const discoverSeqRef = useRef(0);
+  const latestInputsRef = useRef({ baseUrl, apiKey, cliProfile });
+  latestInputsRef.current = { baseUrl, apiKey, cliProfile };
+
+  const runDiscoverModels = useCallback(
+    async (targetHarness: HarnessType) => {
+      const seq = ++discoverSeqRef.current;
+      setDiscovering(true);
+      setDiscoverError(null);
+      const {
+        baseUrl: currentBaseUrl,
+        apiKey: currentApiKey,
+        cliProfile: currentCliProfile,
+      } = latestInputsRef.current;
+
+      try {
+        const res = await apiClient.discoverProviderModels({
+          harnessType: targetHarness,
+          baseUrl: currentBaseUrl.trim() || null,
+          apiKey: currentApiKey.trim() || undefined,
+          cliProfile: currentCliProfile.trim() || undefined,
+          accountId: provider?.id,
+        });
+        if (discoverSeqRef.current !== seq) return;
+        setDiscovery(res);
+        if (res.error) {
+          setDiscoverError(res.error);
+        }
+      } catch (err) {
+        if (discoverSeqRef.current !== seq) return;
+        setDiscoverError(err instanceof Error ? err.message : 'Failed to discover models');
+      } finally {
+        if (discoverSeqRef.current === seq) {
+          setDiscovering(false);
+        }
+      }
+    },
+    [provider?.id],
+  );
+
+  useEffect(() => {
+    void runDiscoverModels(harnessType);
+  }, [harnessType, cliAuthRevision, runDiscoverModels]);
+
+  const harnessAuthBadge = resolveCliAuthBadge(cliAuthStatus, harnessType, cliAuthLoading);
+  const discoveredModels = discovery?.models ?? [];
+  const requiresAuth = Boolean(discovery?.requiresAuth);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1066,13 +1391,14 @@ function ProviderFormModal({
             </label>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          {/* Harness & Inline CLI Auth Status */}
+          <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3">
             <label className="block">
               <span className="mb-1 block font-medium text-[var(--text-secondary)]">Harness *</span>
               <select
                 value={harnessType}
                 onChange={(e) => setHarnessType(e.target.value as HarnessType)}
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[var(--text-primary)]"
               >
                 {HarnessTypeSchema.options.map((h) => (
                   <option key={h} value={h}>
@@ -1081,19 +1407,147 @@ function ProviderFormModal({
                 ))}
               </select>
             </label>
-            <label className="block">
-              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] text-[var(--text-secondary)]">CLI Auth:</span>
+                <span
+                  className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${harnessAuthBadge.badgeClass}`}
+                >
+                  {harnessAuthBadge.label}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                disabled={!harnessAuthBadge.canSignIn}
+                onClick={() => onOpenCliLogin(harnessType, cliProfile.trim() || undefined)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-300 transition hover:bg-indigo-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <LogIn className="h-3 w-3" />
+                Sign in to {harnessType}
+              </button>
+            </div>
+          </div>
+
+          {/* Discoverable Model ID Picker + Freeform Input */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="provider-model-id"
+                className="font-medium text-[var(--text-secondary)]"
+              >
                 Model ID *
-              </span>
-              <input
-                type="text"
-                required
-                value={modelId}
-                onChange={(e) => setModelId(e.target.value)}
-                placeholder="e.g. qwen2.5-coder:32b"
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
-              />
-            </label>
+              </label>
+              <button
+                type="button"
+                disabled={discovering}
+                onClick={() => void runDiscoverModels(harnessType)}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+              >
+                {discovering ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3 w-3 text-indigo-400" />
+                )}
+                Discover Models
+              </button>
+            </div>
+
+            <input
+              id="provider-model-id"
+              type="text"
+              required
+              value={modelId}
+              onChange={(e) => setModelId(e.target.value)}
+              placeholder="e.g. claude-sonnet-4.5, qwen2.5-coder:32b, or auto"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-[var(--text-primary)]"
+            />
+
+            {requiresAuth && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
+                <div className="min-w-0 flex-1">
+                  <div className="font-semibold">Authentication required to list models</div>
+                  {discovery?.detail && (
+                    <div className="mt-0.5 text-[10px] opacity-90">{discovery.detail}</div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onOpenCliLogin(harnessType, cliProfile.trim() || undefined)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400"
+                >
+                  <LogIn className="h-3 w-3" />
+                  Sign in to discover models
+                </button>
+              </div>
+            )}
+
+            {!requiresAuth && discovery && !discovery.runnerOnline && (
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2 text-[11px] text-[var(--text-muted)]">
+                Runner offline — enter any custom Model ID or alias manually.
+              </div>
+            )}
+
+            {discoverError && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">
+                {discoverError}
+              </div>
+            )}
+
+            {discoveredModels.length > 0 && (
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-2">
+                <div className="mb-1.5 flex items-center justify-between px-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  <span>Discovered Models ({discoveredModels.length})</span>
+                  <span>Click to select or type above</span>
+                </div>
+                <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+                  {discoveredModels.map((m) => {
+                    const selected = modelId.trim() === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setModelId(m.id)}
+                        className={`flex w-full items-start justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition ${
+                          selected
+                            ? 'border-indigo-500 bg-indigo-500/15 text-[var(--text-primary)]'
+                            : 'border-transparent bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--border-strong)]'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate font-mono text-[11px] font-semibold">
+                              {m.id}
+                            </span>
+                            {m.displayName && m.displayName !== m.id && (
+                              <span className="truncate text-[11px] text-[var(--text-secondary)]">
+                                {m.displayName}
+                              </span>
+                            )}
+                          </div>
+                          {m.description && (
+                            <div className="mt-0.5 line-clamp-2 text-[10px] text-[var(--text-muted)]">
+                              {m.description}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <span
+                            className={`rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase ${sourceBadgeStyle(
+                              m.source,
+                            )}`}
+                          >
+                            {m.source}
+                          </span>
+                          {selected && <Check className="h-3.5 w-3.5 text-indigo-400" />}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <label className="block">
@@ -1109,31 +1563,44 @@ function ProviderFormModal({
             />
           </label>
 
-          <div className="grid grid-cols-2 gap-3">
-            <label className="block">
-              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                API Key {provider?.hasCredentials ? '(leave blank to keep)' : '(optional)'}
+          {/* Credentials Hint & Inputs */}
+          <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3">
+            <div className="flex items-start gap-2 text-[11px] text-[var(--text-secondary)]">
+              <KeyRound className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-400" />
+              <span>
+                Interactive CLI login (<code className="font-mono">agy</code>,{' '}
+                <code className="font-mono">copilot</code>,{' '}
+                <code className="font-mono">claude</code>, <code className="font-mono">codex</code>)
+                requires no API key. Only enter an API key for API/BYOK endpoints (e.g. OpenRouter).
               </span>
-              <input
-                type="password"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder="sk-..."
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
-              />
-            </label>
-            <label className="block">
-              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                CLI Profile (optional)
-              </span>
-              <input
-                type="text"
-                value={cliProfile}
-                onChange={(e) => setCliProfile(e.target.value)}
-                placeholder="default"
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
-              />
-            </label>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block">
+                <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                  API Key {provider?.hasCredentials ? '(leave blank to keep)' : '(optional)'}
+                </span>
+                <input
+                  type="password"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder="sk-..."
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[var(--text-primary)]"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                  CLI Profile (optional)
+                </span>
+                <input
+                  type="text"
+                  value={cliProfile}
+                  onChange={(e) => setCliProfile(e.target.value)}
+                  placeholder="default"
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[var(--text-primary)]"
+                />
+              </label>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-3">

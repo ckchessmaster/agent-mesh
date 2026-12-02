@@ -147,4 +147,49 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
     expect(cooldownProbe.httpStatus).toBe(429);
     expect(cooldownProbe.cooldownSeconds).toBe(60);
   });
+
+  it('includes baseUrl on companion harness reports (claude/codex) and omits it on non-companion reports (copilot/agy)', async () => {
+    const mock = await startMockServer((req, res) => {
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'qwen3-coder' }] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const sent: ProviderHealthReportMessage[] = [];
+    const monitor = new CompanionMonitor({
+      runnerId: 'runner-baseurl-1',
+      aipCompanionUrl: mock.url,
+      companionHarnesses: ['claude', 'codex'],
+      probeTimeoutMs: 1_500,
+      detectCapabilities: async () => [
+        { harness: 'claude', available: true, version: '1.0.0', binaryPath: '/usr/bin/claude' },
+        { harness: 'copilot', available: true, version: '1.1.0', binaryPath: '/usr/bin/copilot' },
+        { harness: 'agy', available: true, version: '0.5.0', binaryPath: '/usr/bin/agy' },
+        // Deliberately omit `codex` from capabilities to also verify fallback companion report path
+      ],
+      sendReport: (msg) => {
+        RunnerToServerMessageSchema.parse(msg);
+        sent.push(msg);
+        return true;
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    const reports = await monitor.probeOnce();
+    expect(sent).toHaveLength(1);
+
+    const claudeReport = reports.find((r) => r.harness === 'claude');
+    const codexReport = reports.find((r) => r.harness === 'codex');
+    const copilotReport = reports.find((r) => r.harness === 'copilot');
+    const agyReport = reports.find((r) => r.harness === 'agy');
+
+    expect(claudeReport?.baseUrl).toBe(mock.url);
+    expect(codexReport?.baseUrl).toBe(mock.url);
+    expect(copilotReport?.baseUrl).toBeUndefined();
+    expect(agyReport?.baseUrl).toBeUndefined();
+  });
 });

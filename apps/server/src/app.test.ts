@@ -1,8 +1,38 @@
 import { randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import type { RunnerToServerMessage, ServerToRunnerMessage } from '@agentmesh/shared';
 import { describe, expect, it, vi } from 'vitest';
+import type { WebSocket } from 'ws';
 import { buildApp } from './app.js';
 import { loadConfig } from './config.js';
 import { InMemoryPushSubscriptionStore, WebPushService } from './notifications/webpush.js';
+
+class MockRunnerSocket extends EventEmitter {
+  readyState = 1;
+  readonly sent: ServerToRunnerMessage[] = [];
+  private readonly onServerMessage?: (msg: ServerToRunnerMessage, sock: MockRunnerSocket) => void;
+
+  constructor(onServerMessage?: (msg: ServerToRunnerMessage, sock: MockRunnerSocket) => void) {
+    super();
+    this.onServerMessage = onServerMessage;
+  }
+
+  send(data: string): void {
+    const parsed = JSON.parse(data) as ServerToRunnerMessage;
+    this.sent.push(parsed);
+    this.onServerMessage?.(parsed, this);
+  }
+
+  emitFromRunner(msg: RunnerToServerMessage): void {
+    this.emit('message', JSON.stringify(msg));
+  }
+
+  close(): void {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.emit('close');
+  }
+}
 
 function createTestConfig(overrides: Partial<NodeJS.ProcessEnv> = {}) {
   return loadConfig(
@@ -280,6 +310,245 @@ describe('Config & Fastify App Factory', () => {
     expect(res.json()).toEqual({
       timezone: 'America/New_York',
       hasStorage: true,
+    });
+
+    await app.close();
+  });
+
+  it('serves /api/providers/cli-auth-status and /api/providers/discover-models with offline fallback and accountId credentials', async () => {
+    const app = await buildApp({ config: createTestConfig() });
+    const headers = { authorization: 'Bearer test-api-key' };
+
+    // 1. Offline runner returns HTTP 200 gracefully
+    const offlineAuth = await app.inject({
+      method: 'GET',
+      url: '/api/providers/cli-auth-status',
+      headers,
+    });
+    expect(offlineAuth.statusCode).toBe(200);
+    expect(offlineAuth.json()).toEqual({
+      runnerOnline: false,
+      statuses: [],
+      error: 'No online runner connected',
+    });
+
+    const offlineDiscover = await app.inject({
+      method: 'POST',
+      url: '/api/providers/discover-models',
+      headers,
+      payload: { harnessType: 'claude' },
+    });
+    expect(offlineDiscover.statusCode).toBe(200);
+    expect(offlineDiscover.json()).toEqual({
+      runnerOnline: false,
+      harness: 'claude',
+      models: [],
+      requiresAuth: false,
+      detail: 'No online runner connected',
+    });
+
+    // Create a stored provider account with encrypted API key & cliProfile
+    const createdProvider = await app.ctx.providerStore.create({
+      id: 'openrouter-saved',
+      name: 'OpenRouter Saved',
+      harnessType: 'codex',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      modelId: 'openai/gpt-5',
+      credentials: {
+        apiKey: 'sk-or-secret-123',
+        cliProfile: 'work-profile',
+      },
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+
+    // Attach mock runner over RunnerHub
+    const mockRunner = new MockRunnerSocket((msg, sock) => {
+      if (msg.type === 'cli_auth_status_request') {
+        sock.emitFromRunner({
+          type: 'cli_auth_status_result',
+          requestId: msg.requestId,
+          statuses: [
+            {
+              harness: 'claude',
+              available: true,
+              authenticated: true,
+              authMethod: 'oauth',
+              cliProfile: msg.cliProfile ?? null,
+            },
+          ],
+          error: null,
+        });
+      } else if (msg.type === 'discover_models_request') {
+        sock.emitFromRunner({
+          type: 'discover_models_result',
+          requestId: msg.requestId,
+          harness: msg.harness,
+          models: [
+            { id: 'openai/gpt-5', displayName: 'GPT-5', source: 'api' },
+          ],
+          requiresAuth: false,
+          detail: `Discovered via ${msg.baseUrl ?? 'cli'}`,
+          error: null,
+        });
+      }
+    });
+
+    app.ctx.runnerHub.attachSocket(mockRunner as unknown as WebSocket);
+    mockRunner.emitFromRunner({
+      type: 'runner_hello',
+      runnerId: 'runner-test-1',
+      hostname: 'test-host',
+      platform: 'linux',
+      version: '3.0.0',
+      capabilities: [
+        { harness: 'claude', available: true },
+        { harness: 'codex', available: true },
+      ],
+      activeTurnIds: [],
+      timestamp: new Date().toISOString(),
+    });
+
+    // 2. Online runner CLI auth status
+    const onlineAuth = await app.inject({
+      method: 'GET',
+      url: '/api/providers/cli-auth-status?cliProfile=personal',
+      headers,
+    });
+    expect(onlineAuth.statusCode).toBe(200);
+    expect(onlineAuth.json()).toEqual({
+      runnerOnline: true,
+      statuses: [
+        {
+          harness: 'claude',
+          available: true,
+          authenticated: true,
+          authMethod: 'oauth',
+          cliProfile: 'personal',
+        },
+      ],
+      error: null,
+    });
+
+    // 3. Online runner discover-models with accountId fills baseUrl, apiKey, and cliProfile from store
+    const discoverRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers/discover-models',
+      headers,
+      payload: {
+        harnessType: 'codex',
+        accountId: createdProvider.id,
+      },
+    });
+    expect(discoverRes.statusCode).toBe(200);
+    expect(discoverRes.json()).toEqual({
+      runnerOnline: true,
+      harness: 'codex',
+      models: [{ id: 'openai/gpt-5', displayName: 'GPT-5', source: 'api' }],
+      requiresAuth: false,
+      detail: 'Discovered via https://openrouter.ai/api/v1',
+      error: null,
+    });
+
+    const discoverReq = mockRunner.sent.find((m) => m.type === 'discover_models_request');
+    expect(discoverReq).toMatchObject({
+      type: 'discover_models_request',
+      harness: 'codex',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      apiKey: 'sk-or-secret-123',
+      cliProfile: 'work-profile',
+    });
+
+    await app.close();
+  });
+
+  it('authenticates /ws/cli-login via ?token= query param and proxies interactive PTY login traffic', async () => {
+    const app = await buildApp({ config: createTestConfig() });
+
+    let openedTerminal: { terminalId: string; sessionId: string } | null = null;
+    const mockRunner = new MockRunnerSocket((msg) => {
+      if (msg.type === 'terminal_open') {
+        openedTerminal = { terminalId: msg.terminalId, sessionId: msg.sessionId };
+      }
+    });
+
+    app.ctx.runnerHub.attachSocket(mockRunner as unknown as WebSocket);
+    mockRunner.emitFromRunner({
+      type: 'runner_hello',
+      runnerId: 'runner-ws-1',
+      hostname: 'test-host',
+      platform: 'linux',
+      version: '3.0.0',
+      capabilities: [{ harness: 'copilot', available: true }],
+      activeTurnIds: [],
+      timestamp: new Date().toISOString(),
+    });
+
+    // Unauthenticated upgrade request is rejected with 401
+    const unauthRes = await app.inject({
+      method: 'GET',
+      url: '/ws/cli-login?harness=copilot',
+    });
+    expect(unauthRes.statusCode).toBe(401);
+
+    // Authenticated WS connection via ?token=
+    const ws = await app.injectWS(
+      '/ws/cli-login?token=test-api-key&harness=copilot&cliProfile=work&cols=100&rows=30',
+    );
+
+    const openReq = mockRunner.sent.find((m) => m.type === 'terminal_open');
+    expect(openReq).toMatchObject({
+      type: 'terminal_open',
+      pty: true,
+      cliLoginHarness: 'copilot',
+      cliProfile: 'work',
+      cols: 100,
+      rows: 30,
+    });
+    expect(openedTerminal).not.toBeNull();
+    expect(openedTerminal!.terminalId).toMatch(/^cli-login-/);
+
+    const firstMsgPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for WS output')), 2000);
+      ws.once('message', (data) => {
+        clearTimeout(timer);
+        resolve(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+      });
+    });
+
+    mockRunner.emitFromRunner({
+      type: 'terminal_output',
+      terminalId: openedTerminal!.terminalId,
+      sessionId: openedTerminal!.sessionId,
+      data: 'Open https://example.com/device and enter ABCD-1234\r\n',
+    });
+
+    const firstMsg = await firstMsgPromise;
+    expect(firstMsg).toEqual({
+      type: 'output',
+      data: 'Open https://example.com/device and enter ABCD-1234\r\n',
+    });
+
+    // Forward browser input -> runner terminal_input
+    ws.send(JSON.stringify({ type: 'input', data: '\r' }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    const inputReq = mockRunner.sent.find((m) => m.type === 'terminal_input');
+    expect(inputReq).toMatchObject({
+      type: 'terminal_input',
+      terminalId: openedTerminal!.terminalId,
+      data: '\r',
+    });
+
+    // Closing browser WS sends terminal_close to runner to prevent orphan process
+    ws.terminate();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const closeReq = mockRunner.sent.find((m) => m.type === 'terminal_close');
+    expect(closeReq).toMatchObject({
+      type: 'terminal_close',
+      terminalId: openedTerminal!.terminalId,
     });
 
     await app.close();

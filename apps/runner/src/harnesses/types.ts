@@ -108,6 +108,6 @@ export function sanitizeProfileSegment(input: string): string {
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+    .replace(/^[.-]+|[.-]+$/g, '');
   return cleaned || 'default';
 }

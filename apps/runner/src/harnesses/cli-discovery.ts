@@ -1,0 +1,1266 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  HarnessTypeSchema,
+  type CliHarnessAuthStatus,
+  type DiscoveredModel,
+  type HarnessType,
+} from '@agentmesh/shared';
+import { execInProcessGroup } from '../process/kill-tree.js';
+import {
+  isSupportedCopilotToken,
+  isolateCopilotEnvironment,
+} from './copilot-adapter.js';
+import { sanitizeProfileSegment } from './types.js';
+
+export interface ExecFileResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  errorCode?: string;
+}
+
+export type ExecFileFn = (
+  command: string,
+  args: readonly string[],
+  options: { env?: NodeJS.ProcessEnv; timeoutMs?: number; cwd?: string },
+) => Promise<ExecFileResult>;
+
+export interface BuildHarnessAuthEnvOptions {
+  harness: HarnessType;
+  cliProfile?: string | null;
+  stateRoot: string;
+  baseEnv?: NodeJS.ProcessEnv;
+}
+
+export interface CliLoginLaunchSpec {
+  command: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  cleanup?: () => Promise<void>;
+}
+
+export interface CheckCliAuthStatusOptions {
+  harnesses?: readonly HarnessType[];
+  cliProfile?: string | null;
+  stateRoot: string;
+  baseEnv?: NodeJS.ProcessEnv;
+  execFileImpl?: ExecFileFn;
+  homeDir?: string;
+}
+
+export interface DiscoverCliModelsOptions {
+  harness: HarnessType;
+  cliProfile?: string | null;
+  baseUrl?: string | null;
+  apiKey?: string | null;
+  stateRoot: string;
+  baseEnv?: NodeJS.ProcessEnv;
+  execFileImpl?: ExecFileFn;
+  fetchImpl?: typeof fetch;
+}
+
+export interface DiscoverCliModelsResult {
+  models: DiscoveredModel[];
+  requiresAuth: boolean;
+  detail?: string;
+}
+
+export const CLAUDE_CLI_ALIASES: readonly DiscoveredModel[] = [
+  {
+    id: 'default',
+    displayName: 'Default',
+    description: 'Claude CLI default model',
+    source: 'alias',
+  },
+  {
+    id: 'opus',
+    displayName: 'Opus',
+    description: 'Latest Claude Opus alias',
+    source: 'alias',
+  },
+  {
+    id: 'sonnet',
+    displayName: 'Sonnet',
+    description: 'Latest Claude Sonnet alias',
+    source: 'alias',
+  },
+  {
+    id: 'haiku',
+    displayName: 'Haiku',
+    description: 'Latest Claude Haiku alias',
+    source: 'alias',
+  },
+  {
+    id: 'opusplan',
+    displayName: 'Opus Plan',
+    description: 'Opus for planning, Sonnet for execution',
+    source: 'alias',
+  },
+];
+
+const SYNC_AUTH_DIRS = ['.gemini', '.copilot', '.claude', '.codex', '.config'] as const;
+const AGY_SKIP_DIRS = new Set(['log', 'crashes', 'cache']);
+
+// Strip ANSI escape codes from CLI stdout/stderr before parsing
+const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
+
+function stripAnsi(text: string): string {
+  return text.replace(ANSI_ESCAPE_RE, '');
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function deduplicateModels(models: readonly DiscoveredModel[]): DiscoveredModel[] {
+  const seen = new Set<string>();
+  const out: DiscoveredModel[] = [];
+  for (const model of models) {
+    const id = model.id.trim();
+    if (!id || seen.has(id)) {
+      continue;
+    }
+    seen.add(id);
+    out.push({
+      id,
+      displayName: model.displayName ?? null,
+      description: model.description ?? null,
+      source: model.source ?? 'cli',
+    });
+  }
+  return out;
+}
+
+export const defaultExecFile: ExecFileFn = async (command, args, options) => {
+  try {
+    const res = await execInProcessGroup(command, args, {
+      env: options.env,
+      timeoutMs: options.timeoutMs,
+      cwd: options.cwd,
+      graceMs: 1_000,
+    });
+    return {
+      exitCode: res.exitCode,
+      stdout: res.stdout,
+      stderr: res.stderr,
+    };
+  } catch (err) {
+    const errno = err as NodeJS.ErrnoException;
+    return {
+      exitCode: 127,
+      stdout: '',
+      stderr: err instanceof Error ? err.message : String(err),
+      errorCode: errno?.code,
+    };
+  }
+};
+
+/**
+ * Builds the exact process environment each CLI harness adapter uses for auth and state.
+ */
+export async function buildHarnessAuthEnv(
+  options: BuildHarnessAuthEnvOptions,
+): Promise<NodeJS.ProcessEnv> {
+  const baseEnv = options.baseEnv ?? process.env;
+  const profileTrimmed = options.cliProfile?.trim() || undefined;
+
+  switch (options.harness) {
+    case 'copilot': {
+      const env = await isolateCopilotEnvironment({
+        baseEnv,
+        stateRoot: options.stateRoot,
+        cliProfile: profileTrimmed,
+      });
+      const ghIsoDir = profileTrimmed
+        ? path.join(
+            options.stateRoot,
+            'copilot',
+            sanitizeProfileSegment(profileTrimmed),
+            '.gh-iso',
+          )
+        : path.join(options.stateRoot, '.copilot-gh-iso');
+      await fs.mkdir(ghIsoDir, { recursive: true });
+      env.GH_CONFIG_DIR = ghIsoDir;
+      return env;
+    }
+
+    case 'claude': {
+      const env: NodeJS.ProcessEnv = { ...baseEnv };
+      if (profileTrimmed) {
+        const profileDir = path.join(
+          options.stateRoot,
+          'claude',
+          sanitizeProfileSegment(profileTrimmed),
+        );
+        await fs.mkdir(profileDir, { recursive: true });
+        env.CLAUDE_CONFIG_DIR = profileDir;
+      }
+      return env;
+    }
+
+    case 'codex': {
+      const env: NodeJS.ProcessEnv = { ...baseEnv };
+      if (profileTrimmed) {
+        const profileDir = path.join(
+          options.stateRoot,
+          'codex',
+          sanitizeProfileSegment(profileTrimmed),
+        );
+        await fs.mkdir(profileDir, { recursive: true });
+        env.CODEX_HOME = profileDir;
+      }
+      return env;
+    }
+
+    case 'agy': {
+      const env: NodeJS.ProcessEnv = { ...baseEnv };
+      if (profileTrimmed) {
+        const agyStateDir = path.join(
+          options.stateRoot,
+          'agy',
+          sanitizeProfileSegment(profileTrimmed),
+        );
+        const xdgConfigHome = path.join(agyStateDir, 'config');
+        const isolatedHome = path.join(agyStateDir, 'home');
+        await fs.mkdir(xdgConfigHome, { recursive: true });
+        await fs.mkdir(isolatedHome, { recursive: true });
+        env.XDG_CONFIG_HOME = xdgConfigHome;
+        env.HOME = isolatedHome;
+      }
+      return env;
+    }
+
+    default: {
+      throw new Error(`Unsupported CLI harness: ${String(options.harness)}`);
+    }
+  }
+}
+
+/**
+ * Returns an allowlisted interactive CLI login command + isolated environment for a harness.
+ */
+export async function buildCliLoginLaunchSpec(
+  options: BuildHarnessAuthEnvOptions,
+): Promise<CliLoginLaunchSpec> {
+  const env = await buildHarnessAuthEnv(options);
+
+  switch (options.harness) {
+    case 'agy':
+      return {
+        command: 'agy',
+        args: [],
+        env,
+      };
+
+    case 'copilot': {
+      delete env.GH_TOKEN;
+      delete env.GITHUB_TOKEN;
+      delete env.COPILOT_GITHUB_TOKEN;
+      delete env.COPILOT_OAUTH_TOKEN;
+      delete env.AGENTMESH_COPILOT_OAUTH_TOKEN;
+
+      const tempGhDir = path.join(
+        options.stateRoot,
+        `.copilot-gh-iso-${crypto.randomUUID().slice(0, 8)}`,
+      );
+      await fs.mkdir(tempGhDir, { recursive: true });
+      env.GH_CONFIG_DIR = tempGhDir;
+
+      return {
+        command: 'copilot',
+        args: ['login', '--device-code'],
+        env,
+        cleanup: async () => {
+          await fs.rm(tempGhDir, { recursive: true, force: true }).catch(() => undefined);
+        },
+      };
+    }
+
+    case 'claude':
+      return {
+        command: 'claude',
+        args: ['auth', 'login'],
+        env,
+      };
+
+    case 'codex':
+      return {
+        command: 'codex',
+        args: ['login', '--device-auth'],
+        env,
+      };
+
+    default:
+      throw new Error(`Interactive CLI login is not allowlisted for harness "${String(options.harness)}"`);
+  }
+}
+
+/**
+ * Best-effort copy of CLI auth state from `/root/.{gemini,copilot,claude,codex,config}`
+ * into `stateRoot`, skipping ephemeral `antigravity-cli/{log,crashes,cache}` directories.
+ * Safely no-ops if `sourceHome` does not exist (e.g. local dev/tests).
+ */
+export async function syncCliAuthState(
+  stateRoot: string,
+  sourceHome = '/root',
+): Promise<void> {
+  const resolvedSource = path.resolve(sourceHome);
+  const resolvedState = path.resolve(stateRoot);
+  if (resolvedSource === resolvedState) {
+    return;
+  }
+
+  const rootStat = await fs.stat(resolvedSource).catch(() => null);
+  if (!rootStat || !rootStat.isDirectory()) {
+    return;
+  }
+
+  await fs.mkdir(resolvedState, { recursive: true }).catch(() => undefined);
+
+  for (const dir of SYNC_AUTH_DIRS) {
+    const srcDir = path.join(resolvedSource, dir);
+    const srcStat = await fs.stat(srcDir).catch(() => null);
+    if (!srcStat || !srcStat.isDirectory()) {
+      continue;
+    }
+
+    const dstDir = path.join(resolvedState, dir);
+    try {
+      await fs.mkdir(dstDir, { recursive: true });
+      await fs.cp(srcDir, dstDir, {
+        recursive: true,
+        force: true,
+        filter: (srcPath) => {
+          if (dir !== '.gemini') {
+            return true;
+          }
+          const rel = path.relative(srcDir, srcPath);
+          if (!rel) {
+            return true;
+          }
+          const parts = rel.split(path.sep);
+          if (
+            parts.length >= 2 &&
+            parts[0] === 'antigravity-cli' &&
+            AGY_SKIP_DIRS.has(parts[1]!)
+          ) {
+            return false;
+          }
+          return true;
+        },
+      });
+    } catch {
+      // Best-effort sync; ignore individual permission or race errors
+    }
+  }
+}
+
+function tryParseJson(text: string): unknown | null {
+  const trimmed = stripAnsi(text).trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // Try extracting the outermost JSON object or array
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+      } catch {
+        // Fall through
+      }
+    }
+    const firstBracket = trimmed.indexOf('[');
+    const lastBracket = trimmed.lastIndexOf(']');
+    if (firstBracket >= 0 && lastBracket > firstBracket) {
+      try {
+        return JSON.parse(trimmed.slice(firstBracket, lastBracket + 1));
+      } catch {
+        // Fall through
+      }
+    }
+    return null;
+  }
+}
+
+function containsSupportedCopilotTokenInObject(value: unknown, insideTokenKey = false): boolean {
+  if (typeof value === 'string') {
+    return insideTokenKey && isSupportedCopilotToken(value);
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => containsSupportedCopilotTokenInObject(item, insideTokenKey));
+  }
+  const rec = asRecord(value);
+  if (!rec) {
+    return false;
+  }
+  for (const [key, val] of Object.entries(rec)) {
+    const keyLooksLikeToken = /token/i.test(key);
+    if (typeof val === 'string') {
+      if ((insideTokenKey || keyLooksLikeToken) && isSupportedCopilotToken(val)) {
+        return true;
+      }
+    } else if (val && typeof val === 'object') {
+      if (containsSupportedCopilotTokenInObject(val, insideTokenKey || keyLooksLikeToken)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function findStoredCopilotOAuth(copilotHome: string): Promise<string | null> {
+  const tokenPath = path.join(copilotHome, 'oauth.token');
+  try {
+    const raw = (await fs.readFile(tokenPath, 'utf8')).trim();
+    if (isSupportedCopilotToken(raw)) {
+      return 'oauth.token';
+    }
+  } catch {
+    // Not present
+  }
+
+  for (const filename of ['config.json', 'apps.json', 'hosts.json']) {
+    const filePath = path.join(copilotHome, filename);
+    try {
+      const raw = await fs.readFile(filePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (containsSupportedCopilotTokenInObject(parsed)) {
+        return filename;
+      }
+    } catch {
+      // Missing or unparseable
+    }
+  }
+
+  return null;
+}
+
+function mentionsSignInRequired(text: string): boolean {
+  return /please\s+sign\s+in|not\s+signed\s+in|sign\s+in\s+required|not\s+logged\s+in|login\s+required|unauthorized|unauthenticated/i.test(
+    stripAnsi(text),
+  );
+}
+
+async function checkSingleHarnessAuth(
+  harness: HarnessType,
+  options: {
+    cliProfile?: string | null;
+    stateRoot: string;
+    baseEnv: NodeJS.ProcessEnv;
+    execFileImpl: ExecFileFn;
+    homeDir?: string;
+  },
+): Promise<CliHarnessAuthStatus> {
+  const cliProfile = options.cliProfile?.trim() || null;
+  const env = await buildHarnessAuthEnv({
+    harness,
+    cliProfile,
+    stateRoot: options.stateRoot,
+    baseEnv: options.baseEnv,
+  });
+
+  if (harness === 'claude') {
+    const res = await options.execFileImpl('claude', ['auth', 'status'], {
+      env,
+      timeoutMs: 10_000,
+    });
+    if (res.errorCode === 'ENOENT') {
+      return {
+        harness,
+        available: false,
+        authenticated: false,
+        authMethod: null,
+        detail: 'claude CLI not found on PATH',
+        cliProfile,
+      };
+    }
+
+    const parsed = asRecord(tryParseJson(res.stdout));
+    if (parsed && typeof parsed.loggedIn === 'boolean') {
+      const authMethod = asNonEmptyString(parsed.authMethod) ?? null;
+      const extra = [
+        authMethod,
+        asNonEmptyString(parsed.subscriptionType),
+        asNonEmptyString(parsed.email),
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      return {
+        harness,
+        available: true,
+        authenticated: parsed.loggedIn,
+        authMethod,
+        detail: parsed.loggedIn ? extra || 'Authenticated' : 'Not logged in',
+        cliProfile,
+      };
+    }
+
+    const combined = stripAnsi(res.stdout || res.stderr).trim();
+    const authenticated = res.exitCode === 0 && !mentionsSignInRequired(combined);
+    return {
+      harness,
+      available: true,
+      authenticated,
+      authMethod: null,
+      detail: combined || (authenticated ? 'Authenticated' : 'Not logged in'),
+      cliProfile,
+    };
+  }
+
+  if (harness === 'codex') {
+    const res = await options.execFileImpl('codex', ['login', 'status'], {
+      env,
+      timeoutMs: 10_000,
+    });
+    if (res.errorCode === 'ENOENT') {
+      return {
+        harness,
+        available: false,
+        authenticated: false,
+        authMethod: null,
+        detail: 'codex CLI not found on PATH',
+        cliProfile,
+      };
+    }
+
+    const detail = stripAnsi(res.stdout || res.stderr).trim() || null;
+    const authenticated = res.exitCode === 0 && !mentionsSignInRequired(res.stdout);
+    let authMethod: string | null = null;
+    if (authenticated) {
+      if (detail && /chatgpt/i.test(detail)) {
+        authMethod = 'chatgpt';
+      } else if (detail && /api[\s_-]?key/i.test(detail)) {
+        authMethod = 'api_key';
+      } else {
+        authMethod = 'oauth';
+      }
+    }
+    return {
+      harness,
+      available: true,
+      authenticated,
+      authMethod,
+      detail,
+      cliProfile,
+    };
+  }
+
+  if (harness === 'copilot') {
+    const ver = await options.execFileImpl('copilot', ['--version'], {
+      env,
+      timeoutMs: 5_000,
+    });
+    const available = ver.errorCode !== 'ENOENT';
+
+    if (isSupportedCopilotToken(env.COPILOT_GITHUB_TOKEN)) {
+      return {
+        harness,
+        available,
+        authenticated: true,
+        authMethod: 'oauth_token',
+        detail: 'Authenticated via Copilot OAuth token',
+        cliProfile,
+      };
+    }
+
+    const home = env.HOME || options.homeDir || os.homedir();
+    const copilotHome = env.COPILOT_HOME || path.join(home, '.copilot');
+    const storedSource = await findStoredCopilotOAuth(copilotHome);
+    if (storedSource) {
+      return {
+        harness,
+        available,
+        authenticated: true,
+        authMethod: 'oauth_file',
+        detail: `Authenticated via ${storedSource}`,
+        cliProfile,
+      };
+    }
+
+    return {
+      harness,
+      available,
+      authenticated: false,
+      authMethod: null,
+      detail: available ? 'Not signed in' : 'copilot CLI not found on PATH',
+      cliProfile,
+    };
+  }
+
+  // harness === 'agy'
+  const home = env.HOME || options.homeDir || os.homedir();
+  const envToken = asNonEmptyString(env.ANTIGRAVITY_OAUTH_TOKEN);
+  let hasTokenFile = false;
+  if (!envToken) {
+    const tokenPath = path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    try {
+      const content = (await fs.readFile(tokenPath, 'utf8')).trim();
+      hasTokenFile = content.length > 0;
+    } catch {
+      hasTokenFile = false;
+    }
+  }
+
+  if (envToken || hasTokenFile) {
+    const ver = await options.execFileImpl('agy', ['--version'], {
+      env,
+      timeoutMs: 5_000,
+    });
+    return {
+      harness,
+      available: ver.errorCode !== 'ENOENT',
+      authenticated: true,
+      authMethod: envToken ? 'oauth_env' : 'oauth_file',
+      detail: envToken
+        ? 'Authenticated via ANTIGRAVITY_OAUTH_TOKEN'
+        : 'Authenticated via antigravity-oauth-token',
+      cliProfile,
+    };
+  }
+
+  const res = await options.execFileImpl('agy', ['models'], {
+    env,
+    timeoutMs: 10_000,
+  });
+  if (res.errorCode === 'ENOENT') {
+    return {
+      harness,
+      available: false,
+      authenticated: false,
+      authMethod: null,
+      detail: 'agy CLI not found on PATH',
+      cliProfile,
+    };
+  }
+
+  const combined = `${res.stdout}\n${res.stderr}`;
+  const signInNeeded = mentionsSignInRequired(combined);
+  const authenticated = res.exitCode === 0 && !signInNeeded;
+  return {
+    harness,
+    available: true,
+    authenticated,
+    authMethod: authenticated ? 'oauth' : null,
+    detail: authenticated
+      ? 'Authenticated via agy CLI'
+      : stripAnsi(res.stderr || res.stdout).trim() || 'Please sign in',
+    cliProfile,
+  };
+}
+
+/**
+ * Checks CLI installation and authentication status across the requested harnesses
+ * (defaults to all 4 harnesses).
+ */
+export async function checkCliAuthStatus(
+  options: CheckCliAuthStatusOptions,
+): Promise<CliHarnessAuthStatus[]> {
+  const harnesses =
+    options.harnesses && options.harnesses.length > 0
+      ? options.harnesses
+      : HarnessTypeSchema.options;
+  const baseEnv = options.baseEnv ?? process.env;
+  const execFileImpl = options.execFileImpl ?? defaultExecFile;
+
+  return Promise.all(
+    harnesses.map((harness) =>
+      checkSingleHarnessAuth(harness, {
+        cliProfile: options.cliProfile,
+        stateRoot: options.stateRoot,
+        baseEnv,
+        execFileImpl,
+        homeDir: options.homeDir,
+      }),
+    ),
+  );
+}
+
+/**
+ * Parses OpenAI/OpenRouter/Anthropic (`{ data: [...] }`) or Ollama (`{ models: [...] }`)
+ * model listing JSON payloads.
+ */
+export function parseApiModelsPayload(payload: unknown): DiscoveredModel[] {
+  const root = asRecord(payload);
+  const out: DiscoveredModel[] = [];
+
+  const pushEntry = (item: unknown) => {
+    if (typeof item === 'string') {
+      const id = item.trim();
+      if (id) {
+        out.push({ id, displayName: null, description: null, source: 'api' });
+      }
+      return;
+    }
+    const rec = asRecord(item);
+    if (!rec) {
+      return;
+    }
+    const id =
+      asNonEmptyString(rec.id) ??
+      asNonEmptyString(rec.model) ??
+      asNonEmptyString(rec.name) ??
+      asNonEmptyString(rec.slug);
+    if (!id) {
+      return;
+    }
+    const displayName =
+      asNonEmptyString(rec.display_name) ??
+      asNonEmptyString(rec.displayName) ??
+      asNonEmptyString(rec.name) ??
+      null;
+    const description = asNonEmptyString(rec.description) ?? null;
+    out.push({
+      id,
+      displayName,
+      description,
+      source: 'api',
+    });
+  };
+
+  if (Array.isArray(payload)) {
+    for (const item of payload) {
+      pushEntry(item);
+    }
+    return deduplicateModels(out);
+  }
+
+  if (!root) {
+    return [];
+  }
+
+  if (Array.isArray(root.data)) {
+    for (const item of root.data) {
+      pushEntry(item);
+    }
+  }
+  if (Array.isArray(root.models)) {
+    for (const item of root.models) {
+      pushEntry(item);
+    }
+  }
+
+  return deduplicateModels(out);
+}
+
+function buildCustomBaseUrlCandidates(baseUrl: string): string[] {
+  const trimmed = baseUrl.trim().replace(/\/+$/, '');
+  if (/\/models$/i.test(trimmed) || /\/api\/tags$/i.test(trimmed)) {
+    return [trimmed];
+  }
+  const candidates: string[] = [`${trimmed}/models`];
+  if (!/\/v1$/i.test(trimmed)) {
+    candidates.push(`${trimmed}/v1/models`);
+  }
+  const rootBase = trimmed.replace(/\/(v1|anthropic)$/i, '');
+  candidates.push(`${rootBase}/api/tags`);
+  return Array.from(new Set(candidates));
+}
+
+async function discoverModelsFromBaseUrl(
+  baseUrl: string,
+  apiKey: string | null | undefined,
+  fetchImpl: typeof fetch,
+): Promise<DiscoverCliModelsResult> {
+  const candidates = buildCustomBaseUrlCandidates(baseUrl);
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+  const trimmedKey = apiKey?.trim();
+  if (trimmedKey) {
+    headers.Authorization = `Bearer ${trimmedKey}`;
+    headers['x-api-key'] = trimmedKey;
+  }
+
+  let authFailed = false;
+  let lastDetail: string | undefined;
+
+  for (const url of candidates) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort('Model discovery timeout'), 10_000);
+    try {
+      const response = await fetchImpl(url, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      if (response.status === 401 || response.status === 403) {
+        authFailed = true;
+        lastDetail = `Authentication failed at ${url} (HTTP ${response.status})`;
+        continue;
+      }
+
+      if (!response.ok) {
+        lastDetail = `Endpoint ${url} returned HTTP ${response.status}`;
+        continue;
+      }
+
+      const payload = await response.json().catch(() => null);
+      const models = parseApiModelsPayload(payload);
+      if (models.length > 0) {
+        return {
+          models,
+          requiresAuth: false,
+          detail: `Discovered ${models.length} model(s) from ${url}`,
+        };
+      }
+      lastDetail = `Endpoint ${url} returned no models`;
+    } catch (err) {
+      clearTimeout(timer);
+      lastDetail = `Failed to reach ${url}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  return {
+    models: [],
+    requiresAuth: authFailed,
+    detail: lastDetail ?? 'Failed to discover models from base URL',
+  };
+}
+
+const IGNORED_AGY_TOKENS = new Set([
+  'model',
+  'models',
+  'id',
+  'name',
+  'slug',
+  'available',
+  'fetching',
+  'loading',
+  'description',
+  'provider',
+  'status',
+  'total',
+  'none',
+  'error',
+  'warning',
+]);
+
+/**
+ * Parses `agy models` output (either JSON array/object or line-based table/list).
+ */
+export function parseAgyModelsOutput(stdout: string): DiscoveredModel[] {
+  const clean = stripAnsi(stdout).trim();
+  if (!clean) {
+    return [];
+  }
+
+  const parsedJson = tryParseJson(clean);
+  if (parsedJson !== null) {
+    const out: DiscoveredModel[] = [];
+    const items = Array.isArray(parsedJson)
+      ? parsedJson
+      : Array.isArray(asRecord(parsedJson)?.models)
+        ? (asRecord(parsedJson)!.models as unknown[])
+        : Array.isArray(asRecord(parsedJson)?.data)
+          ? (asRecord(parsedJson)!.data as unknown[])
+          : [];
+
+    for (const item of items) {
+      if (typeof item === 'string' && item.trim()) {
+        out.push({ id: item.trim(), displayName: null, description: null, source: 'cli' });
+      } else {
+        const rec = asRecord(item);
+        if (!rec) continue;
+        const id =
+          asNonEmptyString(rec.id) ??
+          asNonEmptyString(rec.slug) ??
+          asNonEmptyString(rec.model) ??
+          asNonEmptyString(rec.name);
+        if (!id) continue;
+        out.push({
+          id,
+          displayName:
+            asNonEmptyString(rec.display_name) ??
+            asNonEmptyString(rec.displayName) ??
+            asNonEmptyString(rec.name) ??
+            null,
+          description: asNonEmptyString(rec.description) ?? null,
+          source: 'cli',
+        });
+      }
+    }
+    if (out.length > 0) {
+      return deduplicateModels(out);
+    }
+  }
+
+  const out: DiscoveredModel[] = [];
+  for (const rawLine of clean.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line) continue;
+
+    // Skip status/spinner/header/divider lines
+    if (
+      /^(fetching|loading|available\s+models|models\s*:|run\s+|use\s+|note\s*:|tip\s*:)/i.test(
+        line,
+      ) ||
+      /^[-=─━+|:\s]+$/.test(line)
+    ) {
+      continue;
+    }
+
+    // Pipe-delimited markdown/table row: `| gemini-2.5-pro | Gemini 2.5 Pro | ... |`
+    if (line.includes('|')) {
+      const cells = line
+        .split('|')
+        .map((c) => c.trim())
+        .filter((c) => c.length > 0);
+      if (cells.length === 0) continue;
+      const first = cells[0]!.replace(/^`|`$/g, '');
+      if (
+        !first ||
+        IGNORED_AGY_TOKENS.has(first.toLowerCase()) ||
+        !/^[a-z0-9][a-z0-9._:/-]{1,}$/i.test(first) ||
+        !/[a-z]/i.test(first)
+      ) {
+        continue;
+      }
+      out.push({
+        id: first,
+        displayName: cells[1] ?? null,
+        description: cells[2] ?? null,
+        source: 'cli',
+      });
+      continue;
+    }
+
+    // Strip leading bullets or numbering (`- `, `* `, `• `, `1. `)
+    line = line.replace(/^(?:[-*•▸→]|\d+[.)])\s+/, '').trim();
+    if (!line) continue;
+
+    // Multi-space or tab separated columns: `gemini-2.5-pro    Gemini 2.5 Pro    Fast reasoning`
+    const columns = line.split(/\t+|\s{2,}/).map((c) => c.trim()).filter(Boolean);
+    if (columns.length >= 2) {
+      const candidate = columns[0]!.replace(/^`|`$/g, '');
+      if (
+        !IGNORED_AGY_TOKENS.has(candidate.toLowerCase()) &&
+        /^[a-z0-9][a-z0-9._:/-]{1,}$/i.test(candidate) &&
+        /[a-z]/i.test(candidate)
+      ) {
+        out.push({
+          id: candidate,
+          displayName: columns[1] ?? null,
+          description: columns.slice(2).join(' — ') || null,
+          source: 'cli',
+        });
+        continue;
+      }
+    }
+
+    // `model-id (Display Name)` or `model-id - Description`
+    const parenMatch = line.match(/^`?([a-z0-9][a-z0-9._:/-]{1,})`?\s*\(([^)]+)\)(?:\s*[-–—:]\s*(.+))?$/i);
+    if (parenMatch) {
+      const candidate = parenMatch[1]!;
+      if (!IGNORED_AGY_TOKENS.has(candidate.toLowerCase()) && /[a-z]/i.test(candidate)) {
+        out.push({
+          id: candidate,
+          displayName: parenMatch[2]?.trim() || null,
+          description: parenMatch[3]?.trim() || null,
+          source: 'cli',
+        });
+        continue;
+      }
+    }
+
+    const dashMatch = line.match(/^`?([a-z0-9][a-z0-9._:/-]{1,})`?\s+[-–—:]\s+(.+)$/i);
+    if (dashMatch) {
+      const candidate = dashMatch[1]!;
+      if (!IGNORED_AGY_TOKENS.has(candidate.toLowerCase()) && /[a-z]/i.test(candidate)) {
+        out.push({
+          id: candidate,
+          displayName: null,
+          description: dashMatch[2]?.trim() || null,
+          source: 'cli',
+        });
+        continue;
+      }
+    }
+
+    // Single token line (e.g. `gemini-2.5-pro`)
+    const bare = line.replace(/^`|`$/g, '');
+    if (
+      !bare.includes(' ') &&
+      !IGNORED_AGY_TOKENS.has(bare.toLowerCase()) &&
+      /^[a-z0-9][a-z0-9._:/-]{1,}$/i.test(bare) &&
+      /[a-z]/i.test(bare)
+    ) {
+      out.push({
+        id: bare,
+        displayName: null,
+        description: null,
+        source: 'cli',
+      });
+    }
+  }
+
+  return deduplicateModels(out);
+}
+
+/**
+ * Parses `codex debug models` JSON output, skipping hidden models (`visibility === 'hide'`).
+ */
+export function parseCodexModelsOutput(stdout: string): DiscoveredModel[] {
+  const parsed = tryParseJson(stdout);
+  if (parsed === null) {
+    return [];
+  }
+
+  const root = asRecord(parsed);
+  const items = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(root?.models)
+      ? (root.models as unknown[])
+      : Array.isArray(root?.data)
+        ? (root.data as unknown[])
+        : [];
+
+  const out: DiscoveredModel[] = [];
+  for (const item of items) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    if (rec.visibility === 'hide') {
+      continue;
+    }
+    const id =
+      asNonEmptyString(rec.slug) ??
+      asNonEmptyString(rec.id) ??
+      asNonEmptyString(rec.model);
+    if (!id) continue;
+    out.push({
+      id,
+      displayName:
+        asNonEmptyString(rec.display_name) ??
+        asNonEmptyString(rec.displayName) ??
+        null,
+      description: asNonEmptyString(rec.description) ?? null,
+      source: 'cli',
+    });
+  }
+
+  return deduplicateModels(out);
+}
+
+/**
+ * Parses `copilot help config` output by extracting quoted model entries `- "<model>"`
+ * under the `` `model`: `` section, prepending `auto`.
+ */
+export function parseCopilotConfigModels(stdout: string): DiscoveredModel[] {
+  const clean = stripAnsi(stdout);
+  const lines = clean.split(/\r?\n/);
+
+  const extracted: DiscoveredModel[] = [
+    {
+      id: 'auto',
+      displayName: 'Auto',
+      description: 'Let Copilot pick automatically',
+      source: 'cli',
+    },
+  ];
+
+  let inModelSection = false;
+  for (const line of lines) {
+    if (!inModelSection) {
+      if (/^\s*`model`\s*:/i.test(line) || /^model\s*:/i.test(line)) {
+        inModelSection = true;
+      }
+      continue;
+    }
+
+    // Stop when reaching the next config key header (e.g., `` `theme`: ``)
+    if (
+      /^\s*`[a-z0-9_.-]+`\s*:/i.test(line) ||
+      (/^[a-z0-9_.-]+\s*:/i.test(line) && !/^\s*-/.test(line))
+    ) {
+      break;
+    }
+
+    const match = line.match(/^\s*-\s*["']([^"']+)["']/);
+    if (match?.[1]?.trim()) {
+      extracted.push({
+        id: match[1].trim(),
+        displayName: null,
+        description: null,
+        source: 'cli',
+      });
+    }
+  }
+
+  return deduplicateModels(extracted);
+}
+
+/**
+ * Discovers available models for a harness (or custom `baseUrl` provider).
+ */
+export async function discoverCliModels(
+  options: DiscoverCliModelsOptions,
+): Promise<DiscoverCliModelsResult> {
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const execFileImpl = options.execFileImpl ?? defaultExecFile;
+  const baseEnv = options.baseEnv ?? process.env;
+
+  if (options.baseUrl?.trim()) {
+    return discoverModelsFromBaseUrl(options.baseUrl.trim(), options.apiKey, fetchImpl);
+  }
+
+  const env = await buildHarnessAuthEnv({
+    harness: options.harness,
+    cliProfile: options.cliProfile,
+    stateRoot: options.stateRoot,
+    baseEnv,
+  });
+
+  switch (options.harness) {
+    case 'agy': {
+      const res = await execFileImpl('agy', ['models'], {
+        env,
+        timeoutMs: 15_000,
+      });
+      if (res.errorCode === 'ENOENT') {
+        return {
+          models: [],
+          requiresAuth: false,
+          detail: 'agy CLI not found on PATH',
+        };
+      }
+      const combined = `${res.stdout}\n${res.stderr}`;
+      if (mentionsSignInRequired(combined) || /sign\s+in/i.test(stripAnsi(combined))) {
+        return {
+          models: [],
+          requiresAuth: true,
+          detail: stripAnsi(res.stderr || res.stdout).trim() || 'Please sign in to agy CLI',
+        };
+      }
+      const models = parseAgyModelsOutput(res.stdout);
+      if (res.exitCode !== 0 && models.length === 0) {
+        return {
+          models: [],
+          requiresAuth: false,
+          detail:
+            stripAnsi(res.stderr || res.stdout).trim() ||
+            `agy models exited with code ${res.exitCode}`,
+        };
+      }
+      return {
+        models,
+        requiresAuth: false,
+        detail: `Discovered ${models.length} model(s) from agy CLI`,
+      };
+    }
+
+    case 'codex': {
+      const res = await execFileImpl('codex', ['debug', 'models'], {
+        env,
+        timeoutMs: 15_000,
+      });
+      if (res.errorCode === 'ENOENT') {
+        return {
+          models: [],
+          requiresAuth: false,
+          detail: 'codex CLI not found on PATH',
+        };
+      }
+      const models = parseCodexModelsOutput(res.stdout);
+      const combined = `${res.stdout}\n${res.stderr}`;
+      if (models.length === 0 && mentionsSignInRequired(combined)) {
+        return {
+          models: [],
+          requiresAuth: true,
+          detail: stripAnsi(res.stderr || res.stdout).trim() || 'Please sign in to codex CLI',
+        };
+      }
+      if (res.exitCode !== 0 && models.length === 0) {
+        return {
+          models: [],
+          requiresAuth: false,
+          detail:
+            stripAnsi(res.stderr || res.stdout).trim() ||
+            `codex debug models exited with code ${res.exitCode}`,
+        };
+      }
+      return {
+        models,
+        requiresAuth: false,
+        detail: `Discovered ${models.length} model(s) from codex CLI`,
+      };
+    }
+
+    case 'copilot': {
+      const res = await execFileImpl('copilot', ['help', 'config'], {
+        env,
+        timeoutMs: 15_000,
+      });
+      if (res.errorCode === 'ENOENT') {
+        return {
+          models: [],
+          requiresAuth: false,
+          detail: 'copilot CLI not found on PATH',
+        };
+      }
+      const models = parseCopilotConfigModels(res.stdout);
+      return {
+        models,
+        requiresAuth: false,
+        detail: `Discovered ${models.length} model(s) from copilot CLI`,
+      };
+    }
+
+    case 'claude': {
+      const apiKey = options.apiKey?.trim();
+      const apiModels: DiscoveredModel[] = [];
+      let apiDetail: string | undefined;
+
+      if (apiKey) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort('Anthropic models timeout'), 10_000);
+        try {
+          const response = await fetchImpl('https://api.anthropic.com/v1/models', {
+            method: 'GET',
+            headers: {
+              'x-api-key': apiKey,
+              'anthropic-version': '2023-06-01',
+              Accept: 'application/json',
+            },
+            signal: controller.signal,
+          });
+          clearTimeout(timer);
+          if (response.ok) {
+            const payload = await response.json().catch(() => null);
+            apiModels.push(...parseApiModelsPayload(payload));
+            apiDetail = `Discovered ${apiModels.length} Anthropic API model(s) + Claude CLI aliases`;
+          } else {
+            apiDetail = `Anthropic API returned HTTP ${response.status}; returning Claude CLI aliases`;
+          }
+        } catch (err) {
+          clearTimeout(timer);
+          apiDetail = `Anthropic API lookup failed (${err instanceof Error ? err.message : String(err)}); returning Claude CLI aliases`;
+        }
+      }
+
+      const combined = deduplicateModels([...apiModels, ...CLAUDE_CLI_ALIASES]);
+      return {
+        models: combined,
+        requiresAuth: false,
+        detail: apiDetail ?? 'Returning official Claude CLI model aliases',
+      };
+    }
+  }
+}

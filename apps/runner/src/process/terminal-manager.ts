@@ -10,6 +10,11 @@ export interface TerminalOpenOptions {
   cols?: number;
   rows?: number;
   shell?: string;
+  command?: string;
+  args?: string[];
+  env?: NodeJS.ProcessEnv;
+  pty?: boolean;
+  onAfterExit?: () => Promise<void> | void;
 }
 
 export interface TerminalCallbacks {
@@ -37,6 +42,148 @@ export interface TerminalManagerOptions {
   /** Grace period in ms when tearing down a terminal process tree. */
   killGraceMs?: number;
 }
+
+const PYTHON_PTY_BRIDGE_SCRIPT = `
+import errno, fcntl, os, pty, select, signal, struct, sys, termios, time
+
+if len(sys.argv) < 2:
+    sys.exit(2)
+
+cmd = sys.argv[1:]
+master_fd, slave_fd = pty.openpty()
+
+try:
+    rows = int(os.environ.get("LINES", "32") or "32")
+    cols = int(os.environ.get("COLUMNS", "120") or "120")
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+except Exception:
+    pass
+
+pid = os.fork()
+if pid == 0:
+    os.close(master_fd)
+    try:
+        os.setsid()
+    except Exception:
+        pass
+    try:
+        fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+    except Exception:
+        pass
+    os.dup2(slave_fd, 0)
+    os.dup2(slave_fd, 1)
+    os.dup2(slave_fd, 2)
+    if slave_fd > 2:
+        os.close(slave_fd)
+    try:
+        os.execvp(cmd[0], cmd)
+    except Exception as exc:
+        os.write(2, f"{cmd[0]}: {exc}\\n".encode("utf-8", errors="replace"))
+        os._exit(127)
+
+os.close(slave_fd)
+
+terminated = False
+
+def _signal_child_group(signum):
+    try:
+        os.killpg(pid, signum)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        try:
+            os.kill(pid, signum)
+        except ProcessLookupError:
+            pass
+
+def _forward_signal(signum, _frame):
+    global terminated
+    if signum in (signal.SIGTERM, signal.SIGHUP):
+        terminated = True
+    _signal_child_group(signum)
+
+for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    try:
+        signal.signal(_sig, _forward_signal)
+    except Exception:
+        pass
+
+stdin_fd = sys.stdin.fileno()
+stdout_fd = sys.stdout.fileno()
+watch_fds = [master_fd, stdin_fd]
+
+try:
+    while master_fd in watch_fds and not terminated:
+        try:
+            ready, _, _ = select.select(watch_fds, [], [], 0.2)
+        except InterruptedError:
+            continue
+        except ValueError:
+            break
+
+        if master_fd in ready:
+            try:
+                data = os.read(master_fd, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not data:
+                break
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(stdout_fd, view[written:])
+                if n <= 0:
+                    break
+                written += n
+
+        if stdin_fd in ready:
+            try:
+                data = os.read(stdin_fd, 4096)
+            except OSError:
+                data = b""
+            if not data:
+                if stdin_fd in watch_fds:
+                    watch_fds.remove(stdin_fd)
+            else:
+                try:
+                    os.write(master_fd, data)
+                except OSError:
+                    break
+finally:
+    try:
+        os.close(master_fd)
+    except OSError:
+        pass
+
+status = None
+if terminated:
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        try:
+            waited_pid, st = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            sys.exit(0)
+        if waited_pid == pid:
+            status = st
+            break
+        time.sleep(0.02)
+    if status is None:
+        _signal_child_group(signal.SIGKILL)
+
+if status is None:
+    try:
+        _, status = os.waitpid(pid, 0)
+    except ChildProcessError:
+        sys.exit(0)
+
+if os.WIFEXITED(status):
+    sys.exit(os.WEXITSTATUS(status))
+if os.WIFSIGNALED(status):
+    sys.exit(128 + os.WTERMSIG(status))
+sys.exit(1)
+`.trim();
 
 function isPathInsideRoot(candidatePath: string, rootPath: string): boolean {
   const resolvedCandidate = path.resolve(candidatePath);
@@ -92,50 +239,94 @@ export class TerminalManager {
       throw new Error(`Terminal cwd does not exist or is not a directory: ${resolvedCwd}`);
     }
 
-    const shell = options.shell ?? this.defaultShell;
+    const targetCommand = options.command ?? options.shell ?? this.defaultShell;
+    const targetArgs = options.args ?? [];
+    const baseEnv = options.env ? { ...options.env } : { ...process.env };
     const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      TERM: process.env.TERM ?? 'xterm-256color',
+      ...baseEnv,
+      TERM: baseEnv.TERM ?? 'xterm-256color',
       COLUMNS: String(options.cols ?? 120),
       LINES: String(options.rows ?? 32),
     };
 
-    const child = spawnInProcessGroup(shell, [], {
-      cwd: resolvedCwd,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    const usePty = Boolean(options.pty) && process.platform !== 'win32';
+
+    const spawnDirect = () =>
+      spawnInProcessGroup(targetCommand, targetArgs, {
+        cwd: resolvedCwd,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+    const initialChild = usePty
+      ? spawnInProcessGroup(
+          'python3',
+          ['-u', '-c', PYTHON_PTY_BRIDGE_SCRIPT, targetCommand, ...targetArgs],
+          {
+            cwd: resolvedCwd,
+            env,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          },
+        )
+      : spawnDirect();
 
     const entry: ActiveTerminal = {
       terminalId: options.terminalId,
       sessionId: options.sessionId,
       cwd: resolvedCwd,
-      child,
+      child: initialChild,
     };
     this.terminals.set(options.terminalId, entry);
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      callbacks.onOutput(options.terminalId, options.sessionId, chunk.toString('utf8'));
-    });
+    const attachChild = (child: ChildProcess, allowPtyFallback: boolean) => {
+      let fellBack = false;
 
-    child.stderr?.on('data', (chunk: Buffer) => {
-      callbacks.onOutput(options.terminalId, options.sessionId, chunk.toString('utf8'));
-    });
+      child.stdout?.on('data', (chunk: Buffer) => {
+        callbacks.onOutput(options.terminalId, options.sessionId, chunk.toString('utf8'));
+      });
 
-    child.on('error', (err) => {
-      callbacks.onOutput(
-        options.terminalId,
-        options.sessionId,
-        `\r\n[terminal error: ${err.message}]\r\n`,
-      );
-    });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        callbacks.onOutput(options.terminalId, options.sessionId, chunk.toString('utf8'));
+      });
 
-    child.on('close', (code, sig) => {
-      if (this.terminals.get(options.terminalId) === entry) {
-        this.terminals.delete(options.terminalId);
-      }
-      callbacks.onExit(options.terminalId, options.sessionId, code, sig);
-    });
+      child.on('error', (err: NodeJS.ErrnoException) => {
+        if (allowPtyFallback && err.code === 'ENOENT' && !fellBack) {
+          fellBack = true;
+          const fallbackChild = spawnDirect();
+          entry.child = fallbackChild;
+          attachChild(fallbackChild, false);
+          return;
+        }
+        callbacks.onOutput(
+          options.terminalId,
+          options.sessionId,
+          `\r\n[terminal error: ${err.message}]\r\n`,
+        );
+      });
+
+      child.on('close', (code, sig) => {
+        if (fellBack) {
+          return;
+        }
+        if (this.terminals.get(options.terminalId) === entry) {
+          this.terminals.delete(options.terminalId);
+        }
+        if (options.onAfterExit) {
+          void (async () => {
+            try {
+              await options.onAfterExit!();
+            } catch {
+              // Best-effort post-exit hook
+            }
+            callbacks.onExit(options.terminalId, options.sessionId, code, sig);
+          })();
+          return;
+        }
+        callbacks.onExit(options.terminalId, options.sessionId, code, sig);
+      });
+    };
+
+    attachChild(initialChild, usePty);
   }
 
   write(terminalId: string, data: string): boolean {

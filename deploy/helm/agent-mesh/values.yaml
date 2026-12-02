@@ -101,21 +101,25 @@ runner:
     limits:
       cpu: 4000m
       memory: 6Gi
-  # Optional companion daemon (e.g. `aip proxy 11434` for local/Tailscale inference proxy)
+  # Optional companion daemon (e.g. `aip proxy 11434` for local/Tailscale inference proxy).
+  # `setup` is required if the companion binary (e.g. `aip`) is not pre-installed in the runner image.
   companion:
+    # Shell command run on startup to install/prepare the companion binary (e.g. installing `aip`)
     setup: ""
     command: ""
     port: ""
     # Sets AIP_COMPANION_URL for runner health monitoring (e.g. "http://127.0.0.1:11434")
     aipUrl: ""
-  # Optional Tailscale connectivity sidecar for reaching homelab/Spence GPU endpoints over tailnet
+  # Optional Tailscale connectivity sidecar for reaching homelab/Spence GPU endpoints over tailnet.
+  # When `enabled: true`, `authKeySecretKey` (`TS_AUTHKEY`) MUST exist in `secrets.existingSecret`
+  # or the sidecar will fail with CreateContainerConfigError.
   tailscale:
     enabled: false
     image: "tailscale/tailscale:v1.78.1"
     hostname: "agent-mesh-runner"
     userspaceMode: false
     extraArgs: ""
-    # Key inside secrets.existingSecret holding the reusable Tailscale auth key
+    # Key inside secrets.existingSecret holding the reusable Tailscale auth key (required when enabled: true)
     authKeySecretKey: "TS_AUTHKEY"
     resources:
       requests:

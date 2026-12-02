@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CliHarnessAuthStatusSchema,
   CreateProviderAccountInputSchema,
   CreateRepoInputSchema,
   CreateSessionInputSchema,
+  DiscoveredModelSchema,
+  ProviderHealthReportItemSchema,
   RunnerToServerMessageSchema,
   RunnerTurnEventSchema,
   ServerToRunnerMessageSchema,
@@ -106,5 +109,84 @@ describe('shared Zod contracts', () => {
         ],
       }),
     ).toThrow();
+  });
+
+  it('parses CLI auth status, model discovery, baseUrl health reports, and PTY login terminal RPC messages', () => {
+    const now = new Date().toISOString();
+
+    const healthReport = ProviderHealthReportItemSchema.parse({
+      harness: 'agy',
+      baseUrl: 'http://127.0.0.1:8080/v1',
+      healthState: 'healthy',
+      checkedAt: now,
+    });
+    expect(healthReport.baseUrl).toBe('http://127.0.0.1:8080/v1');
+
+    const authStatus = CliHarnessAuthStatusSchema.parse({
+      harness: 'claude',
+      available: true,
+      authenticated: true,
+      authMethod: 'oauth',
+      cliProfile: 'work',
+    });
+    expect(authStatus.authenticated).toBe(true);
+
+    const model = DiscoveredModelSchema.parse({ id: 'claude-sonnet-4-5' });
+    expect(model.source).toBe('cli');
+
+    const authReq = ServerToRunnerMessageSchema.parse({
+      type: 'cli_auth_status_request',
+      requestId: 'req_auth_1',
+      harnesses: ['claude', 'codex'],
+      cliProfile: 'work',
+    });
+    expect(authReq.type).toBe('cli_auth_status_request');
+
+    const authRes = RunnerToServerMessageSchema.parse({
+      type: 'cli_auth_status_result',
+      requestId: 'req_auth_1',
+      statuses: [authStatus],
+    });
+    expect(authRes.type).toBe('cli_auth_status_result');
+    if (authRes.type === 'cli_auth_status_result') {
+      expect(authRes.statuses).toHaveLength(1);
+    }
+
+    const discoverReq = ServerToRunnerMessageSchema.parse({
+      type: 'discover_models_request',
+      requestId: 'req_disc_1',
+      harness: 'agy',
+      baseUrl: 'http://127.0.0.1:8080/v1',
+      apiKey: 'sk-test',
+    });
+    expect(discoverReq.type).toBe('discover_models_request');
+
+    const discoverRes = RunnerToServerMessageSchema.parse({
+      type: 'discover_models_result',
+      requestId: 'req_disc_1',
+      harness: 'agy',
+      models: [{ id: 'gpt-5', source: 'api' }],
+    });
+    expect(discoverRes.type).toBe('discover_models_result');
+    if (discoverRes.type === 'discover_models_result') {
+      expect(discoverRes.requiresAuth).toBe(false);
+      expect(discoverRes.models[0]?.source).toBe('api');
+    }
+
+    const loginTerminalOpen = ServerToRunnerMessageSchema.parse({
+      type: 'terminal_open',
+      requestId: 'req_term_1',
+      terminalId: 'term_1',
+      sessionId: 'cli-login',
+      pty: true,
+      cliLoginHarness: 'copilot',
+      cliProfile: 'default',
+    });
+    expect(loginTerminalOpen.type).toBe('terminal_open');
+    if (loginTerminalOpen.type === 'terminal_open') {
+      expect(loginTerminalOpen.cwd).toBeUndefined();
+      expect(loginTerminalOpen.pty).toBe(true);
+      expect(loginTerminalOpen.cliLoginHarness).toBe('copilot');
+    }
   });
 });

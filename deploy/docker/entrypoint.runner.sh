@@ -262,6 +262,13 @@ if [[ -n "${COMPANION_COMMAND:-}" ]]; then
     echo "[entrypoint] Starting companion supervisor: ${COMPANION_COMMAND}"
     (
         companion_bin="$(echo "$COMPANION_COMMAND" | awk '{print $1}')"
+        missing_backoff=5
+        missing_logged=0
+        if [[ -n "${COMPANION_SETUP:-}" ]]; then
+            companion_setup_state="COMPANION_SETUP is configured"
+        else
+            companion_setup_state="COMPANION_SETUP is not configured"
+        fi
         while true; do
             if [[ -n "$companion_bin" ]] && ! command -v "$companion_bin" >/dev/null 2>&1; then
                 ensure_tailscale_dns
@@ -271,11 +278,23 @@ if [[ -n "${COMPANION_COMMAND:-}" ]]; then
                     sync_runner_state 2>/dev/null || true
                 fi
                 if ! command -v "$companion_bin" >/dev/null 2>&1; then
-                    echo "[entrypoint] Waiting for companion binary '${companion_bin}'..."
-                    sleep 5
+                    if [[ "$missing_logged" -eq 0 ]]; then
+                        echo "[entrypoint] Companion binary '${companion_bin}' not found on PATH (${companion_setup_state}); retrying in ${missing_backoff}s..."
+                        missing_logged=1
+                    elif [[ "$missing_backoff" -ge 60 && "$missing_logged" -eq 1 ]]; then
+                        echo "[entrypoint] Companion binary '${companion_bin}' still not found on PATH (${companion_setup_state}); continuing to retry every ${missing_backoff}s (suppressing further logs)..."
+                        missing_logged=2
+                    fi
+                    sleep "$missing_backoff"
+                    missing_backoff=$(( missing_backoff * 2 ))
+                    if [[ "$missing_backoff" -gt 60 ]]; then
+                        missing_backoff=60
+                    fi
                     continue
                 fi
             fi
+            missing_backoff=5
+            missing_logged=0
             eval "$COMPANION_COMMAND" || true
             sleep 2
         done

@@ -529,4 +529,120 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     expect(gcRes.removedPaths).toContain(staleDir);
     expect(gcRes.errors).toEqual([]);
   });
+
+  it('handles cli_auth_status_request, discover_models_request, and interactive cliLoginHarness terminal_open with auth sync', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-discovery-rpc',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      STATE_ROOT: path.join(testWorkspaceRoot, '.state'),
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    const eventsOrder: string[] = [];
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      checkCliAuthStatusImpl: async (opts) => [
+        {
+          harness: opts.harnesses?.[0] ?? 'claude',
+          available: true,
+          authenticated: true,
+          authMethod: 'oauth',
+          detail: 'Authenticated in test',
+          cliProfile: opts.cliProfile ?? null,
+        },
+      ],
+      discoverCliModelsImpl: async (opts) => ({
+        models: [
+          {
+            id: `${opts.harness}-model-1`,
+            displayName: 'Test Model',
+            description: 'From mock discovery',
+            source: 'cli',
+          },
+        ],
+        requiresAuth: false,
+        detail: 'Mock discovered 1 model',
+      }),
+      buildCliLoginLaunchSpecImpl: async (opts) => ({
+        command: process.execPath,
+        args: ['-e', `console.log("LOGIN_OK:" + ${JSON.stringify(opts.harness)})`],
+        env: { ...process.env },
+        cleanup: async () => {
+          eventsOrder.push('cleanup');
+        },
+      }),
+      syncCliAuthStateImpl: async (stateRoot) => {
+        eventsOrder.push(`sync:${stateRoot}`);
+      },
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    // 1. cli_auth_status_request
+    server.sendToLatest({
+      type: 'cli_auth_status_request',
+      requestId: 'auth-req-1',
+      harnesses: ['claude'],
+      cliProfile: 'work',
+    });
+    const authRes = await server.waitForMessage(
+      'cli_auth_status_result',
+      (m) => m.requestId === 'auth-req-1',
+    );
+    expect(authRes.statuses).toEqual([
+      {
+        harness: 'claude',
+        available: true,
+        authenticated: true,
+        authMethod: 'oauth',
+        detail: 'Authenticated in test',
+        cliProfile: 'work',
+      },
+    ]);
+
+    // 2. discover_models_request
+    server.sendToLatest({
+      type: 'discover_models_request',
+      requestId: 'models-req-1',
+      harness: 'codex',
+    });
+    const modelsRes = await server.waitForMessage(
+      'discover_models_result',
+      (m) => m.requestId === 'models-req-1',
+    );
+    expect(modelsRes.harness).toBe('codex');
+    expect(modelsRes.requiresAuth).toBe(false);
+    expect(modelsRes.models[0]?.id).toBe('codex-model-1');
+
+    // 3. terminal_open with cliLoginHarness and omitted cwd
+    server.sendToLatest({
+      type: 'terminal_open',
+      requestId: 'login-term-1',
+      terminalId: 'term-login-1',
+      sessionId: 'cli-login-session',
+      cols: 100,
+      rows: 30,
+      cliLoginHarness: 'codex',
+    });
+
+    const loginOut = await server.waitForMessage(
+      'terminal_output',
+      (m) => m.terminalId === 'term-login-1' && m.data.includes('LOGIN_OK:codex'),
+    );
+    expect(loginOut.sessionId).toBe('cli-login-session');
+
+    const loginExit = await server.waitForMessage(
+      'terminal_exit',
+      (m) => m.terminalId === 'term-login-1',
+    );
+    expect(loginExit.exitCode).toBe(0);
+    // Cleanup & syncCliAuthState must have run BEFORE terminal_exit was emitted
+    expect(eventsOrder).toEqual(['cleanup', `sync:${config.stateRoot}`]);
+  });
 });

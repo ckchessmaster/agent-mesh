@@ -2,6 +2,8 @@ import type {
   ArtifactKind,
   Attachment,
   CiStatus,
+  CliHarnessAuthStatus,
+  DiscoveredModel,
   GitFileChange,
   HarnessType,
   MessageRole,
@@ -18,6 +20,8 @@ import type {
   ShipRunStatus,
   ToolEvent,
 } from '@agentmesh/shared';
+
+export type { CliHarnessAuthStatus, DiscoveredModel, HarnessType };
 
 export type WorkHoursOverride = 'auto' | 'force_on' | 'force_off';
 
@@ -186,6 +190,36 @@ export interface ProviderStatusResponse {
   evaluatedAt: string;
   workHoursOverride: WorkHoursOverride;
   providers: ProviderStatusItem[];
+}
+
+export interface CliAuthStatusResponse {
+  runnerOnline: boolean;
+  statuses: CliHarnessAuthStatus[];
+  error: string | null;
+}
+
+export interface DiscoverModelsInput {
+  harnessType: HarnessType;
+  baseUrl?: string | null;
+  apiKey?: string;
+  cliProfile?: string;
+  accountId?: string;
+}
+
+export interface DiscoverModelsResponse {
+  runnerOnline: boolean;
+  harness: HarnessType;
+  models: DiscoveredModel[];
+  requiresAuth: boolean;
+  detail?: string | null;
+  error?: string | null;
+}
+
+export interface CliLoginWsParams {
+  harness: HarnessType;
+  cliProfile?: string;
+  cols?: number;
+  rows?: number;
 }
 
 export interface EscalationConfig {

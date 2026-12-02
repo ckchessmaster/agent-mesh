@@ -19,6 +19,7 @@ async function buildProtectedTestApp(config: Parameters<typeof createAuthVerifie
   app.get('/api/auth/config', async () => verifier.getPublicAuthConfig());
   app.get('/api/repos', async (req) => ({ user: req.user }));
   app.get('/api/sessions/:id/stream', async (req) => ({ user: req.user }));
+  app.get('/ws/cli-login', async (req) => ({ user: req.user }));
 
   return app;
 }
@@ -129,7 +130,7 @@ describe('Authentication middleware (dual static API key + Authentik OIDC JWT)',
     await app.close();
   });
 
-  it('allows ?token= query auth ONLY on SSE session stream route', async () => {
+  it('allows ?token= query auth ONLY on SSE session stream and /ws/cli-login routes', async () => {
     const app = await buildProtectedTestApp({ staticApiKey: 'sse-secret-key' });
 
     const streamRes = await app.inject({
@@ -137,6 +138,12 @@ describe('Authentication middleware (dual static API key + Authentik OIDC JWT)',
       url: '/api/sessions/sess-123/stream?token=sse-secret-key',
     });
     expect(streamRes.statusCode).toBe(200);
+
+    const cliLoginRes = await app.inject({
+      method: 'GET',
+      url: '/ws/cli-login?token=sse-secret-key',
+    });
+    expect(cliLoginRes.statusCode).toBe(200);
 
     const normalRouteWithQuery = await app.inject({
       method: 'GET',

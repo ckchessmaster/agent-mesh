@@ -111,4 +111,115 @@ describe('ApiClient', () => {
     });
     expect(batch.sessions).toEqual([]);
   });
+
+  it('fetches CLI auth status and discovers provider models', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/providers/cli-auth-status')) {
+        return mockJsonResponse({
+          runnerOnline: true,
+          statuses: [
+            {
+              harness: 'copilot',
+              available: true,
+              authenticated: true,
+              authMethod: 'oauth',
+              detail: 'Signed in as ckingdon',
+            },
+          ],
+          error: null,
+        });
+      }
+      if (url.includes('/api/providers/discover-models')) {
+        return mockJsonResponse({
+          runnerOnline: true,
+          harness: 'copilot',
+          models: [
+            {
+              id: 'claude-sonnet-4.5',
+              displayName: 'Claude Sonnet 4.5',
+              description: 'Balanced coding model',
+              source: 'cli',
+            },
+          ],
+          requiresAuth: false,
+          detail: null,
+          error: null,
+        });
+      }
+      return mockJsonResponse({});
+    });
+
+    const client = new ApiClient({
+      baseUrl: 'http://localhost:3000',
+      getToken: () => 'tok-abc',
+      fetchImpl: fetchMock,
+    });
+
+    const authStatus = await client.getCliAuthStatus('work');
+    expect(authStatus.runnerOnline).toBe(true);
+    expect(authStatus.statuses[0]?.harness).toBe('copilot');
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      'http://localhost:3000/api/providers/cli-auth-status?cliProfile=work',
+    );
+
+    const discovered = await client.discoverProviderModels({
+      harnessType: 'copilot',
+      cliProfile: 'work',
+      accountId: 'copilot',
+    });
+    expect(discovered.models).toHaveLength(1);
+    expect(discovered.models[0]?.id).toBe('claude-sonnet-4.5');
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe('POST');
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      harnessType: 'copilot',
+      cliProfile: 'work',
+      accountId: 'copilot',
+    });
+  });
+
+  it('builds ws:// and wss:// CLI login URLs with optional query params and auth token', () => {
+    const httpClient = new ApiClient({
+      baseUrl: 'http://localhost:3000',
+      getToken: () => 'bearer-123',
+    });
+    expect(
+      httpClient.getCliLoginWsUrl({
+        harness: 'copilot',
+        cliProfile: 'work',
+        cols: 120,
+        rows: 32,
+      }),
+    ).toBe(
+      'ws://localhost:3000/ws/cli-login?harness=copilot&cliProfile=work&cols=120&rows=32&token=bearer-123',
+    );
+
+    const httpsClient = new ApiClient({
+      baseUrl: 'https://mesh.example.com',
+      getToken: () => null,
+    });
+    expect(httpsClient.getCliLoginWsUrl({ harness: 'claude' })).toBe(
+      'wss://mesh.example.com/ws/cli-login?harness=claude',
+    );
+
+    const originalWindow = globalThis.window;
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { location: { protocol: 'https:', host: 'mesh.homelab.local' } },
+    });
+    try {
+      const relativeClient = new ApiClient({
+        baseUrl: '',
+        getToken: () => 'tok-rel',
+      });
+      expect(relativeClient.getCliLoginWsUrl({ harness: 'agy' })).toBe(
+        'wss://mesh.homelab.local/ws/cli-login?harness=agy&token=tok-rel',
+      );
+    } finally {
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: originalWindow,
+      });
+    }
+  });
 });

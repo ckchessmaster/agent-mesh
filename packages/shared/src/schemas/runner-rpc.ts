@@ -43,6 +43,7 @@ export type TurnUsageSummary = z.infer<typeof TurnUsageSummarySchema>;
 export const ProviderHealthReportItemSchema = z.object({
   accountId: z.string().min(1).optional(),
   harness: HarnessTypeSchema,
+  baseUrl: z.string().url().optional(),
   healthState: ProviderHealthStateSchema,
   detail: z.string().optional(),
   httpStatus: z.number().int().nullable().optional(),
@@ -51,6 +52,24 @@ export const ProviderHealthReportItemSchema = z.object({
   checkedAt: z.string().datetime(),
 });
 export type ProviderHealthReportItem = z.infer<typeof ProviderHealthReportItemSchema>;
+
+export const CliHarnessAuthStatusSchema = z.object({
+  harness: HarnessTypeSchema,
+  available: z.boolean(),
+  authenticated: z.boolean(),
+  authMethod: z.string().nullable().optional(),
+  detail: z.string().nullable().optional(),
+  cliProfile: z.string().nullable().optional(),
+});
+export type CliHarnessAuthStatus = z.infer<typeof CliHarnessAuthStatusSchema>;
+
+export const DiscoveredModelSchema = z.object({
+  id: z.string().min(1),
+  displayName: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  source: z.enum(['cli', 'api', 'alias']).default('cli'),
+});
+export type DiscoveredModel = z.infer<typeof DiscoveredModelSchema>;
 
 export const ShipActionTypeSchema = z.enum([
   'push',
@@ -168,6 +187,23 @@ export const RunnerTerminalExitMessageSchema = z.object({
   signal: z.string().nullable().optional(),
 });
 
+export const RunnerCliAuthStatusResultMessageSchema = z.object({
+  type: z.literal('cli_auth_status_result'),
+  requestId: z.string().min(1),
+  statuses: z.array(CliHarnessAuthStatusSchema).default([]),
+  error: z.string().nullable().optional(),
+});
+
+export const RunnerDiscoverModelsResultMessageSchema = z.object({
+  type: z.literal('discover_models_result'),
+  requestId: z.string().min(1),
+  harness: HarnessTypeSchema,
+  models: z.array(DiscoveredModelSchema).default([]),
+  requiresAuth: z.boolean().default(false),
+  detail: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+
 export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHelloMessageSchema,
   RunnerHeartbeatMessageSchema,
@@ -179,6 +215,8 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerProviderHealthReportMessageSchema,
   RunnerTerminalOutputMessageSchema,
   RunnerTerminalExitMessageSchema,
+  RunnerCliAuthStatusResultMessageSchema,
+  RunnerDiscoverModelsResultMessageSchema,
 ]);
 
 export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
@@ -265,10 +303,13 @@ export const ServerTerminalOpenMessageSchema = z.object({
   requestId: z.string().min(1),
   terminalId: z.string().min(1),
   sessionId: z.string().min(1),
-  cwd: z.string().min(1),
+  cwd: z.string().min(1).optional(),
   cols: z.number().int().positive().default(120),
   rows: z.number().int().positive().default(32),
   shell: z.string().optional(),
+  pty: z.boolean().optional(),
+  cliLoginHarness: HarnessTypeSchema.optional(),
+  cliProfile: z.string().min(1).optional(),
 });
 
 export const ServerTerminalInputMessageSchema = z.object({
@@ -285,6 +326,22 @@ export const ServerTerminalCloseMessageSchema = z.object({
   signal: z.string().optional(),
 });
 
+export const ServerCliAuthStatusRequestMessageSchema = z.object({
+  type: z.literal('cli_auth_status_request'),
+  requestId: z.string().min(1),
+  harnesses: z.array(HarnessTypeSchema).optional(),
+  cliProfile: z.string().min(1).optional(),
+});
+
+export const ServerDiscoverModelsRequestMessageSchema = z.object({
+  type: z.literal('discover_models_request'),
+  requestId: z.string().min(1),
+  harness: HarnessTypeSchema,
+  cliProfile: z.string().min(1).optional(),
+  baseUrl: z.string().url().nullable().optional(),
+  apiKey: z.string().min(1).optional(),
+});
+
 export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerDispatchTurnMessageSchema,
   ServerCancelTurnMessageSchema,
@@ -294,6 +351,8 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerTerminalOpenMessageSchema,
   ServerTerminalInputMessageSchema,
   ServerTerminalCloseMessageSchema,
+  ServerCliAuthStatusRequestMessageSchema,
+  ServerDiscoverModelsRequestMessageSchema,
 ]);
 
 export type ServerToRunnerMessage = z.infer<typeof ServerToRunnerMessageSchema>;

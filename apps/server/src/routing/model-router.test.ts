@@ -6,6 +6,7 @@ import type { RoutingPolicyConfig } from './policy-store.js';
 import { InMemoryProviderAccountStore } from './provider-store.js';
 import type { ProviderAccountDto } from './provider-store.js';
 import {
+  normalizeBaseUrl,
   OpenRouterBalancePoller,
   QuotaHealthTracker,
 } from './quota-health.js';
@@ -401,5 +402,112 @@ describe('Phase-Aware ModelRouter & QuotaHealthTracker', () => {
     });
     expect(bal2.remainingUsd).toBe(21.75);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('scopes companion health reports by baseUrl without degrading direct or OpenRouter providers', async () => {
+    expect(normalizeBaseUrl('  HTTP://127.0.0.1:11434/  ')).toBe('http://127.0.0.1:11434');
+    expect(normalizeBaseUrl('https://Example.COM/V1/Api///')).toBe('https://example.com/V1/Api');
+
+    const store = new InMemoryProviderAccountStore(randomBytes(32));
+    const localClaude = await store.create({
+      id: 'local-claude',
+      name: 'Local Claude Companion',
+      harnessType: 'claude',
+      modelId: 'qwen3-coder',
+      baseUrl: 'http://127.0.0.1:11434/anthropic',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+    const localCodex = await store.create({
+      id: 'local-codex',
+      name: 'Local Codex Companion',
+      harnessType: 'codex',
+      modelId: 'qwen3-coder',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+    const directClaude = await store.create({
+      id: 'anthropic-direct',
+      name: 'Anthropic Direct',
+      harnessType: 'claude',
+      modelId: 'claude-sonnet-4-5',
+      baseUrl: null,
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+    const openRouterClaude = await store.create({
+      id: 'openrouter-claude',
+      name: 'OpenRouter Claude',
+      harnessType: 'claude',
+      modelId: 'anthropic/claude-sonnet-4-5',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+    const openRouterCodex = await store.create({
+      id: 'openrouter-codex',
+      name: 'OpenRouter Codex',
+      harnessType: 'codex',
+      modelId: 'openai/gpt-5',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+
+    const tracker = new QuotaHealthTracker(store);
+    const now = new Date('2026-07-15T14:00:00Z');
+
+    // Offline companion report scoped to http://127.0.0.1:11434 for claude
+    const updatedClaude = await tracker.applyRunnerHealthReport(
+      {
+        harness: 'claude',
+        baseUrl: 'http://127.0.0.1:11434',
+        healthState: 'degraded',
+        detail: 'Companion offline',
+        checkedAt: now.toISOString(),
+      },
+      now,
+    );
+    expect(updatedClaude.map((p) => p.id)).toEqual([localClaude.id]);
+
+    // Offline companion report scoped to http://127.0.0.1:11434/ for codex
+    const updatedCodex = await tracker.applyRunnerHealthReport(
+      {
+        harness: 'codex',
+        baseUrl: 'http://127.0.0.1:11434/',
+        healthState: 'degraded',
+        detail: 'Companion offline',
+        checkedAt: now.toISOString(),
+      },
+      now,
+    );
+    expect(updatedCodex.map((p) => p.id)).toEqual([localCodex.id]);
+
+    // Verify local companion providers are degraded while direct/OpenRouter stay healthy
+    expect((await store.getById(localClaude.id))?.healthState).toBe('degraded');
+    expect((await store.getById(localCodex.id))?.healthState).toBe('degraded');
+    expect((await store.getById(directClaude.id))?.healthState).toBe('healthy');
+    expect((await store.getById(openRouterClaude.id))?.healthState).toBe('healthy');
+    expect((await store.getById(openRouterCodex.id))?.healthState).toBe('healthy');
+
+    // Report without baseUrl or accountId still falls back to all providers of that harness
+    const updatedAllClaude = await tracker.applyRunnerHealthReport(
+      {
+        harness: 'claude',
+        healthState: 'degraded',
+        detail: 'claude binary missing',
+        checkedAt: now.toISOString(),
+      },
+      now,
+    );
+    expect(updatedAllClaude.map((p) => p.id).sort()).toEqual(
+      [directClaude.id, localClaude.id, openRouterClaude.id].sort(),
+    );
   });
 });

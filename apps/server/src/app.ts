@@ -364,6 +364,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     usageStore,
     quotaHealth,
     openRouterPoller,
+    runnerHub,
     now: deps.now,
   });
   registerRoutingRoutes(app, {
