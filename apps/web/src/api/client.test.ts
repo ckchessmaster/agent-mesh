@@ -102,6 +102,10 @@ describe('ApiClient', () => {
     expect(att.storageKey).toBe('sess-1/shot.png');
     expect(fetchMock.mock.calls[0]?.[1]?.body).toBeInstanceOf(FormData);
 
+    const preSessionAtt = await client.uploadAttachment(null, file);
+    expect(preSessionAtt.storageKey).toBe('sess-1/shot.png');
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain('sessionId=general');
+
     const run = await client.startShip('sess-1', { mode: 'auto_merge' });
     expect(run.status).toBe('pr_open');
 

@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
-import type { SessionMode, ShipPolicyMode } from '@agentmesh/shared';
+import { useEffect, useRef, useState } from 'react';
+import type { Attachment, SessionMode, ShipPolicyMode } from '@agentmesh/shared';
 import {
   ChevronDown,
   ChevronRight,
   FileText,
+  ImagePlus,
   Loader2,
   MessageSquarePlus,
   Rocket,
@@ -20,7 +21,12 @@ import type {
   RepoDto,
   SessionDto,
 } from '../api/types';
-import { buildRoutingOptions } from '../utils/composer';
+import {
+  ATTACHMENT_FILE_ACCEPT,
+  buildRoutingOptions,
+  extractClipboardFiles,
+  type PendingAttachment,
+} from '../utils/composer';
 
 export interface NewSessionModalProps {
   projects: ProjectDto[];
@@ -51,6 +57,8 @@ export function NewSessionModal({
   const [shipMode, setShipMode] = useState<ShipPolicyMode>('pr_only');
   const [homelabEnabled, setHomelabEnabled] = useState(false);
   const [initialMessage, setInitialMessage] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
   const [projectDetail, setProjectDetail] = useState<ProjectDetailResponse | null>(null);
   const [contextSelection, setContextSelection] = useState<ProjectContextSelection>({
@@ -60,6 +68,17 @@ export function NewSessionModal({
   });
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  pendingAttachmentsRef.current = pendingAttachments;
+
+  useEffect(() => {
+    return () => {
+      for (const item of pendingAttachmentsRef.current) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+    };
+  }, []);
 
   const selectedProject = projects.find((p) => p.id === projectId) ?? null;
 
@@ -118,17 +137,92 @@ export function NewSessionModal({
     contextSelection.artifactIds.length +
     contextSelection.envKeys.length;
 
+  const uploadFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+
+    const staged: PendingAttachment[] = files.map((file) => ({
+      localId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      filename: file.name || `screenshot-${Date.now()}.png`,
+      previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
+      uploading: true,
+    }));
+
+    setPendingAttachments((prev) => [...prev, ...staged]);
+
+    await Promise.all(
+      files.map(async (file, idx) => {
+        const entry = staged[idx];
+        if (!entry) return;
+        try {
+          const uploaded = await apiClient.uploadAttachment('general', file);
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === entry.localId
+                ? { ...item, uploading: false, attachment: uploaded }
+                : item,
+            ),
+          );
+        } catch (err) {
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === entry.localId
+                ? {
+                    ...item,
+                    uploading: false,
+                    error: err instanceof Error ? err.message : 'Upload failed',
+                  }
+                : item,
+            ),
+          );
+        }
+      }),
+    );
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const pastedFiles = extractClipboardFiles(e.clipboardData?.items);
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      void uploadFiles(pastedFiles);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingOver(false);
+    const dropped = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    if (dropped.length > 0) {
+      void uploadFiles(dropped);
+    }
+  };
+
+  const removeAttachment = (localId: string) => {
+    setPendingAttachments((prev) => {
+      const target = prev.find((item) => item.localId === localId);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((item) => item.localId !== localId);
+    });
+  };
+
+  const uploadingAny = pendingAttachments.some((a) => a.uploading);
+  const readyAttachments = pendingAttachments
+    .map((a) => a.attachment)
+    .filter((a): a is Attachment => Boolean(a));
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (uploadingAny) return;
     setCreating(true);
     setError(null);
 
     try {
       const trimmedInitial = initialMessage.trim();
+      const rawPrompt =
+        trimmedInitial || (readyAttachments.length > 0 ? '(Attached screenshot)' : '');
       const formattedInitial =
-        trimmedInitial && mode === 'grill_me' && !trimmedInitial.startsWith('/grill-me')
-          ? `/grill-me ${trimmedInitial}`
-          : trimmedInitial || undefined;
+        rawPrompt && mode === 'grill_me' && !rawPrompt.startsWith('/grill-me')
+          ? `/grill-me ${rawPrompt}`
+          : rawPrompt || undefined;
 
       const res = await apiClient.createSession({
         projectId: projectId || null,
@@ -141,6 +235,7 @@ export function NewSessionModal({
         shipPolicy: repoId ? { mode: shipMode } : null,
         projectContextSelection: projectId ? contextSelection : undefined,
         initialMessage: formattedInitial,
+        attachments: readyAttachments.length > 0 ? readyAttachments : undefined,
       });
       onCreated(res.session);
     } catch (err) {
@@ -484,18 +579,106 @@ export function NewSessionModal({
             <span>Enable Homelab K8s (RO) context</span>
           </label>
 
-          <label className="block">
-            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-              Initial Prompt (optional)
-            </span>
-            <textarea
-              rows={3}
-              value={initialMessage}
-              onChange={(e) => setInitialMessage(e.target.value)}
-              placeholder="Start working right away or leave blank to chat interactively…"
-              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3 text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+          <div>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <label
+                htmlFor="new-session-initial-prompt"
+                className="font-medium text-[var(--text-secondary)]"
+              >
+                Initial Prompt (optional)
+              </label>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-indigo-500/50 hover:text-[var(--text-primary)]"
+                title="Attach screenshot or file (or paste/drop directly)"
+              >
+                <ImagePlus className="h-3.5 w-3.5 text-indigo-400" />
+                <span>Attach File</span>
+              </button>
+            </div>
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept={ATTACHMENT_FILE_ACCEPT}
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                const list = e.target.files ? Array.from(e.target.files) : [];
+                if (list.length > 0) void uploadFiles(list);
+                e.target.value = '';
+              }}
             />
-          </label>
+
+            {pendingAttachments.length > 0 && (
+              <div className="mb-2 flex flex-wrap gap-2">
+                {pendingAttachments.map((item) => (
+                  <div
+                    key={item.localId}
+                    className={`relative flex items-center gap-2 rounded-xl border p-1.5 pr-7 text-xs ${
+                      item.error
+                        ? 'border-rose-500/40 bg-rose-500/10 text-rose-400'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {item.previewUrl ? (
+                      <img
+                        src={item.previewUrl}
+                        alt={item.filename}
+                        className="h-10 w-10 rounded-lg object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[var(--bg-subtle)]">
+                        <FileText className="h-4 w-4 text-indigo-400" />
+                      </div>
+                    )}
+                    <div className="max-w-[140px]">
+                      <div className="truncate text-[11px] font-medium">{item.filename}</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">
+                        {item.uploading ? 'Uploading…' : item.error ? item.error : 'Ready'}
+                      </div>
+                    </div>
+                    {item.uploading && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => removeAttachment(item.localId)}
+                      className="absolute right-1.5 top-1.5 rounded-md p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                      aria-label={`Remove ${item.filename}`}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDraggingOver(true);
+              }}
+              onDragLeave={() => setIsDraggingOver(false)}
+              onDrop={handleDrop}
+              className={`rounded-xl border transition ${
+                isDraggingOver
+                  ? 'border-indigo-500 bg-indigo-500/10'
+                  : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] focus-within:border-indigo-500'
+              }`}
+            >
+              <textarea
+                id="new-session-initial-prompt"
+                rows={3}
+                value={initialMessage}
+                onChange={(e) => setInitialMessage(e.target.value)}
+                onPaste={handlePaste}
+                placeholder="Start working right away, paste screenshots, or leave blank to chat interactively…"
+                className="w-full rounded-xl bg-transparent p-3 text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+              />
+            </div>
+          </div>
 
           <div className="flex justify-end gap-2 pt-2">
             <button
@@ -507,11 +690,11 @@ export function NewSessionModal({
             </button>
             <button
               type="submit"
-              disabled={creating}
+              disabled={creating || uploadingAny}
               className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
             >
-              {creating && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              Create Session
+              {(creating || uploadingAny) && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {uploadingAny ? 'Uploading…' : 'Create Session'}
             </button>
           </div>
         </form>

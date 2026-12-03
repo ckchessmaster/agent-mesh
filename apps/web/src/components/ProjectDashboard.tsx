@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { SessionMode } from '@agentmesh/shared';
+import type { Attachment, SessionMode } from '@agentmesh/shared';
 import {
   Activity,
   Archive,
@@ -15,6 +15,7 @@ import {
   FolderGit2,
   GitBranch,
   GitPullRequest,
+  ImagePlus,
   KeyRound,
   Layers,
   Link2,
@@ -46,7 +47,12 @@ import type {
   SessionDto,
   UpdateProjectInput,
 } from '../api/types';
-import { buildRoutingOptions } from '../utils/composer';
+import {
+  ATTACHMENT_FILE_ACCEPT,
+  buildRoutingOptions,
+  extractClipboardFiles,
+  type PendingAttachment,
+} from '../utils/composer';
 import { formatRelativeTime, formatTokens, formatUsd } from '../utils/format';
 import { MarkdownContent } from './MarkdownContent';
 import { PROJECT_COLORS, PROJECT_ICONS, ProjectIcon } from './ProjectIcon';
@@ -117,7 +123,19 @@ export function ProjectDashboard({
     artifactIds: [],
     envKeys: [],
   });
+  const [quickAttachments, setQuickAttachments] = useState<PendingAttachment[]>([]);
   const [launchingChat, setLaunchingChat] = useState(false);
+  const quickFileInputRef = useRef<HTMLInputElement | null>(null);
+  const quickAttachmentsRef = useRef<PendingAttachment[]>([]);
+  quickAttachmentsRef.current = quickAttachments;
+
+  useEffect(() => {
+    return () => {
+      for (const item of quickAttachmentsRef.current) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+    };
+  }, []);
 
   // Overview filters
   const [repoFilter, setRepoFilter] = useState<string>('all');
@@ -211,17 +229,81 @@ export function ProjectDashboard({
     quickContextSelection.artifactIds.length +
     quickContextSelection.envKeys.length;
 
+  const uploadQuickFiles = async (incoming: File[]) => {
+    if (incoming.length === 0) return;
+
+    const staged: PendingAttachment[] = incoming.map((file) => ({
+      localId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      filename: file.name || `screenshot-${Date.now()}.png`,
+      previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
+      uploading: true,
+    }));
+
+    setQuickAttachments((prev) => [...prev, ...staged]);
+
+    await Promise.all(
+      incoming.map(async (file, idx) => {
+        const entry = staged[idx];
+        if (!entry) return;
+        try {
+          const uploaded = await apiClient.uploadAttachment('general', file);
+          setQuickAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === entry.localId
+                ? { ...item, uploading: false, attachment: uploaded }
+                : item,
+            ),
+          );
+        } catch (err) {
+          setQuickAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === entry.localId
+                ? {
+                    ...item,
+                    uploading: false,
+                    error: err instanceof Error ? err.message : 'Upload failed',
+                  }
+                : item,
+            ),
+          );
+        }
+      }),
+    );
+  };
+
+  const handleQuickPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const pastedFiles = extractClipboardFiles(e.clipboardData?.items);
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      void uploadQuickFiles(pastedFiles);
+    }
+  };
+
+  const removeQuickAttachment = (localId: string) => {
+    setQuickAttachments((prev) => {
+      const target = prev.find((item) => item.localId === localId);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((item) => item.localId !== localId);
+    });
+  };
+
+  const quickUploadingAny = quickAttachments.some((a) => a.uploading);
+  const readyQuickAttachments = quickAttachments
+    .map((a) => a.attachment)
+    .filter((a): a is Attachment => Boolean(a));
+
   const handleQuickLaunch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!quickPrompt.trim()) return;
+    const trimmed = quickPrompt.trim();
+    if ((!trimmed && readyQuickAttachments.length === 0) || quickUploadingAny) return;
     setLaunchingChat(true);
     setTabError(null);
     try {
-      const trimmed = quickPrompt.trim();
+      const rawPrompt = trimmed || '(Attached screenshot)';
       const initialMessage =
-        quickMode === 'grill_me' && !trimmed.startsWith('/grill-me')
-          ? `/grill-me ${trimmed}`
-          : trimmed;
+        quickMode === 'grill_me' && !rawPrompt.startsWith('/grill-me')
+          ? `/grill-me ${rawPrompt}`
+          : rawPrompt;
       await onCreateSession({
         projectId: project.id,
         repoId: quickRepoId || null,
@@ -230,8 +312,15 @@ export function ProjectDashboard({
         routingOverride: quickRouting || null,
         projectContextSelection: quickContextSelection,
         initialMessage,
+        attachments: readyQuickAttachments.length > 0 ? readyQuickAttachments : undefined,
       });
       setQuickPrompt('');
+      setQuickAttachments((prev) => {
+        for (const item of prev) {
+          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+        }
+        return [];
+      });
     } catch (err) {
       setTabError(err instanceof Error ? err.message : 'Failed to start session');
     } finally {
@@ -582,29 +671,100 @@ export function ProjectDashboard({
                 </div>
               </div>
 
+              {quickAttachments.length > 0 && (
+                <div className="mb-2.5 flex flex-wrap gap-2">
+                  {quickAttachments.map((item) => (
+                    <div
+                      key={item.localId}
+                      className={`relative flex items-center gap-2 rounded-xl border p-1.5 pr-7 text-xs ${
+                        item.error
+                          ? 'border-rose-500/40 bg-rose-500/10 text-rose-400'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {item.previewUrl ? (
+                        <img
+                          src={item.previewUrl}
+                          alt={item.filename}
+                          className="h-10 w-10 rounded-lg object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[var(--bg-subtle)]">
+                          <FileText className="h-4 w-4 text-indigo-400" />
+                        </div>
+                      )}
+                      <div className="max-w-[140px]">
+                        <div className="truncate text-[11px] font-medium">{item.filename}</div>
+                        <div className="text-[10px] text-[var(--text-muted)]">
+                          {item.uploading ? 'Uploading…' : item.error ? item.error : 'Ready'}
+                        </div>
+                      </div>
+                      {item.uploading && (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => removeQuickAttachment(item.localId)}
+                        className="absolute right-1.5 top-1.5 rounded-md p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                        aria-label={`Remove ${item.filename}`}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <input
+                ref={quickFileInputRef}
+                type="file"
+                accept={ATTACHMENT_FILE_ACCEPT}
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  const list = e.target.files ? Array.from(e.target.files) : [];
+                  if (list.length > 0) void uploadQuickFiles(list);
+                  e.target.value = '';
+                }}
+              />
+
               <div className="flex flex-col gap-2.5 sm:flex-row">
                 <textarea
                   rows={2}
                   value={quickPrompt}
                   onChange={(e) => setQuickPrompt(e.target.value)}
-                  placeholder="Ask a question, plan a feature, or kick off a task…"
+                  onPaste={handleQuickPaste}
+                  placeholder="Ask a question, plan a feature, paste screenshots, or kick off a task…"
                   className="flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-indigo-500 focus:outline-none"
                 />
                 <button
                   type="submit"
-                  disabled={launchingChat || !quickPrompt.trim()}
+                  disabled={
+                    launchingChat ||
+                    quickUploadingAny ||
+                    (!quickPrompt.trim() && readyQuickAttachments.length === 0)
+                  }
                   className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-45 sm:w-32"
                 >
-                  {launchingChat ? (
+                  {launchingChat || quickUploadingAny ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
                   ) : (
                     <Send className="h-3.5 w-3.5" />
                   )}
-                  Start
+                  {quickUploadingAny ? 'Uploading…' : 'Start'}
                 </button>
               </div>
 
               <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => quickFileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 font-medium text-[var(--text-secondary)] transition hover:border-indigo-500/50 hover:text-[var(--text-primary)]"
+                  title="Attach screenshot or file (or paste directly)"
+                >
+                  <ImagePlus className="h-3.5 w-3.5 text-indigo-400" />
+                  <span>Attach File</span>
+                </button>
                 <select
                   value={quickRepoId}
                   onChange={(e) => setQuickRepoId(e.target.value)}

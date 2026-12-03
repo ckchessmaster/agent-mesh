@@ -1000,4 +1000,51 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
 
     await app.close();
   });
+
+  it('dispatches initial turn when creating a session with attachments even if initialMessage is omitted', async () => {
+    const mockRunner = new MockRunnerDispatcher();
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+      now: () => new Date('2026-07-15T14:00:00Z'),
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const uploaded = await app.ctx.attachmentStorage.uploadAttachment({
+      sessionId: 'general',
+      filename: 'initial-paste.png',
+      contentType: 'image/png',
+      body: pngBytes,
+    });
+
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        attachments: [uploaded],
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const body = createRes.json();
+    expect(body.session.title).toBe('Attached: initial-paste.png');
+    expect(body.initialDispatch).toBeDefined();
+
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(body.session.id);
+
+    expect(mockRunner.dispatches).toHaveLength(1);
+    const dispatched = mockRunner.dispatches[0]!.input;
+    expect(dispatched.prompt).toBe('(Attached screenshot)');
+    expect(dispatched.attachments).toEqual([
+      {
+        filename: 'initial-paste.png',
+        mimeType: 'image/png',
+        contentBase64: pngBytes.toString('base64'),
+      },
+    ]);
+
+    await app.close();
+  });
 });

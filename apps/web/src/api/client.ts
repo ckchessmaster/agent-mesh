@@ -709,12 +709,13 @@ export class ApiClient {
 
   // ---- Attachments ----
 
-  async uploadAttachment(sessionId: string, file: File): Promise<Attachment> {
+  async uploadAttachment(sessionId: string | null | undefined, file: File): Promise<Attachment> {
+    const targetSessionId = sessionId?.trim() || 'general';
     const form = new FormData();
-    form.append('sessionId', sessionId);
+    form.append('sessionId', targetSessionId);
     form.append('file', file, file.name || `screenshot-${Date.now()}.png`);
     const res = await this.request<{ attachment: Attachment }>(
-      `/api/attachments?sessionId=${encodeURIComponent(sessionId)}`,
+      `/api/attachments?sessionId=${encodeURIComponent(targetSessionId)}`,
       {
         method: 'POST',
         body: form,
