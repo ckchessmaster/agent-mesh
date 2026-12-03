@@ -132,5 +132,6 @@ describe('Postgres SQL migration runner', () => {
     }
     expect(projectsDdl).toContain('ALTER COLUMN repo_id DROP NOT NULL');
     expect(projectsDdl).toContain('project_context_selection');
+    expect(projectsDdl).toContain('projects_v2_legacy');
   });
 });
