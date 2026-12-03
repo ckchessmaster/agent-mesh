@@ -445,6 +445,8 @@ describe('ShipRunner durable state machine', () => {
     expect(started.prNumber).toBe(42);
     expect(started.prUrl).toBe('https://github.com/ckingdon/agent-mesh/pull/42');
     expect(h.shipActions.map((a) => a.action)).toEqual(['push', 'create_pr']);
+    expect(h.shipActions[0]?.githubPat).toBe('ghp_test_repo_pat');
+    expect(h.shipActions[1]?.githubPat).toBe('ghp_test_repo_pat');
 
     // Tick 1: CI still pending
     const t1 = await h.shipRunner.tickRun(started);
@@ -468,6 +470,8 @@ describe('ShipRunner durable state machine', () => {
     expect(t4.status).toBe('completed');
     expect(t4.releaseTag).toBe('v1.2.4');
     expect(t4.releaseUrl).toBe('https://github.com/ckingdon/agent-mesh/releases/tag/v1.2.4');
+    expect(h.shipActions.at(-1)?.action).toBe('create_release');
+    expect(h.shipActions.at(-1)?.githubPat).toBe('ghp_test_repo_pat');
 
     // Chat thread gets release + Helm/deploy follow-up message and Web Push is fired
     const messages = await h.sessionStore.listMessages(h.sessionId);
@@ -551,6 +555,8 @@ describe('ShipRunner durable state machine', () => {
     const rewatching1 = await h.shipRunner.tickRun(fixing1);
     expect(rewatching1.status).toBe('ci_running');
     expect(rewatching1.ciStatus).toBe('pending');
+    expect(h.shipActions.at(-1)?.action).toBe('push');
+    expect(h.shipActions.at(-1)?.githubPat).toBe('ghp_test_repo_pat');
 
     // Tick 3: CI fails a second time -> attempt 2 auto-escalates to heavy tier!
     const fixing2 = await h.shipRunner.tickRun(rewatching1);

@@ -256,7 +256,12 @@ async function defaultShipActionHandler(
 ): Promise<ShipActionOutcome> {
   if (req.action === 'push') {
     const commitMsg = req.prTitle?.trim() || `AgentMesh ship push (${req.branchName})`;
-    const res = await worktreeManager.commitAndPush(req.worktreePath, req.branchName, commitMsg);
+    const res = await worktreeManager.commitAndPush(
+      req.worktreePath,
+      req.branchName,
+      commitMsg,
+      req.githubPat,
+    );
     return {
       exitCode: 0,
       stdout: JSON.stringify(res),
@@ -529,7 +534,7 @@ export class RunnerDaemon {
         const cloneSource = message.repoRemoteUrl || message.repoLocalPath;
         if (cloneSource) {
           const repoSlug = deriveRepoSlug(cloneSource);
-          const pat = message.env?.AGENTMESH_GIT_PAT;
+          const pat = message.githubPat ?? message.env?.AGENTMESH_GIT_PAT;
           const wt = await this.worktreeManager.ensureWorktree({
             sessionId: message.sessionId,
             repoSlug,
@@ -559,8 +564,16 @@ export class RunnerDaemon {
         );
       }
 
+      const { githubPat: _omitPat, env: rawEnv, ...turnMessage } = message;
+      let sanitizedEnv: Record<string, string> | undefined;
+      if (rawEnv) {
+        const { AGENTMESH_GIT_PAT: _omitEnvPat, ...restEnv } = rawEnv;
+        sanitizedEnv = restEnv;
+      }
+
       const execReq: TurnExecutionRequest = {
-        ...message,
+        ...turnMessage,
+        ...(sanitizedEnv !== undefined ? { env: sanitizedEnv } : {}),
         worktreePath: resolvedWorktreePath,
         branchName: resolvedBranchName,
         runnerId: this.config.runnerId,

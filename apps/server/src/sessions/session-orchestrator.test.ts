@@ -1000,4 +1000,404 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
 
     await app.close();
   });
+
+  it('filters duplicate runner lifecycle events, suppresses runner turn_failed on failover, separates activity from final content, and propagates repo githubPat', async () => {
+    const mockRunner = new MockRunnerDispatcher(async (input, opts) => {
+      const nowIso = new Date().toISOString();
+      if (input.accountId === 'spence-qwen') {
+        // Runner emits its own turn_started and turn_failed on transient 503 -> must NOT leak to SSE!
+        await opts?.onEvent?.({
+          type: 'turn_started',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          timestamp: nowIso,
+          harness: input.harness,
+          accountId: input.accountId,
+          model: input.model,
+          tier: input.tier,
+          phase: input.phase,
+        });
+        await opts?.onEvent?.({
+          type: 'assistant_delta',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          timestamp: nowIso,
+          delta: 'Partial text from failed attempt',
+        });
+        await opts?.onEvent?.({
+          type: 'turn_failed',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          timestamp: nowIso,
+          error: '503 companion offline',
+          httpStatus: 503,
+        });
+        return {
+          type: 'turn_result',
+          requestId: 'req-fail-503',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'failed',
+          error: '503 companion offline',
+          errorCode: 'companion_offline',
+          httpStatus: 503,
+          durationMs: 90,
+        };
+      }
+
+      // Second provider succeeds after failover: emits runner lifecycle duplicates + thought/narration/tools/final reply
+      await opts?.onEvent?.({
+        type: 'turn_started',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: nowIso,
+        harness: input.harness,
+        accountId: input.accountId,
+        model: input.model,
+        tier: input.tier,
+        phase: input.phase,
+      });
+      await opts?.onEvent?.({
+        type: 'thought_delta',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: nowIso,
+        delta: 'Let me inspect ',
+      });
+      await opts?.onEvent?.({
+        type: 'thought_delta',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: nowIso,
+        delta: 'the files first.',
+      });
+      await opts?.onEvent?.({
+        type: 'assistant_delta',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: nowIso,
+        delta: 'Checking README.md now...',
+      });
+      await opts?.onEvent?.({
+        type: 'tool_call',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: nowIso,
+        toolCallId: 'tool-1',
+        toolName: 'read_file',
+        input: { path: 'README.md' },
+      });
+      await opts?.onEvent?.({
+        type: 'tool_result',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: nowIso,
+        toolCallId: 'tool-1',
+        toolName: 'read_file',
+        status: 'completed',
+        output: '# AgentMesh',
+        durationMs: 18,
+      });
+      await opts?.onEvent?.({
+        type: 'assistant_delta',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: nowIso,
+        delta: 'Here is the clean final answer.',
+      });
+      // Runner emits duplicate assistant_message, usage_recorded, turn_completed -> must be filtered!
+      await opts?.onEvent?.({
+        type: 'usage_recorded',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: nowIso,
+        accountId: input.accountId,
+        harness: input.harness,
+        tier: input.tier,
+        model: input.model,
+        inputTokens: 1,
+        outputTokens: 1,
+      });
+      await opts?.onEvent?.({
+        type: 'assistant_message',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: nowIso,
+        messageId: 'runner-temp-msg-id',
+        content: 'Runner duplicate message',
+        harness: input.harness,
+        accountId: input.accountId,
+        model: input.model,
+      });
+      await opts?.onEvent?.({
+        type: 'turn_completed',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: nowIso,
+        messageId: 'runner-temp-msg-id',
+        durationMs: 333,
+      });
+
+      return {
+        type: 'turn_result',
+        requestId: 'req-ok-2',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'Checking README.md now...\nHere is the clean final answer.',
+        externalSessionId: 'ext-deepseek-2',
+        usage: {
+          inputTokens: 400,
+          outputTokens: 150,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          estimatedCostUsd: 0.002,
+        },
+        durationMs: 333,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+      now: () => new Date('2026-07-15T14:00:00Z'),
+    });
+
+    await seedStandardRepoAndProviders(app, headers);
+    const repoWithPatRes = await app.inject({
+      method: 'POST',
+      url: '/api/repos',
+      headers,
+      payload: {
+        name: 'PrivateRepo',
+        cloneUrl: 'https://github.com/ckingdon/private-repo.git',
+        defaultBranch: 'main',
+        githubPat: 'ghp_turn_dispatch_pat',
+      },
+    });
+    expect(repoWithPatRes.statusCode).toBe(201);
+    const repoWithPat = repoWithPatRes.json().repo;
+
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repoWithPat.id,
+        title: 'Activity & lifecycle test',
+        phase: 'ci_fix',
+      },
+    });
+    const sessionId = createRes.json().session.id;
+
+    const events: RunnerTurnEvent[] = [];
+    const unsub = app.ctx.sessionEventBus.subscribe(sessionId, (env) => events.push(env.event));
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Inspect README and summarize' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    unsub();
+
+    // Both dispatches receive decrypted githubPat
+    expect(mockRunner.dispatches).toHaveLength(2);
+    expect(mockRunner.dispatches[0]!.input.githubPat).toBe('ghp_turn_dispatch_pat');
+    expect(mockRunner.dispatches[1]!.input.githubPat).toBe('ghp_turn_dispatch_pat');
+
+    // Runner-emitted turn_failed was suppressed during auto-failover
+    expect(events.filter((e) => e.type === 'turn_failed')).toHaveLength(0);
+    // Authoritative orchestrator emitted exactly 2 turn_started (1 per attempt, NOT 4),
+    // 1 usage_recorded, 1 assistant_message, 1 turn_completed
+    expect(events.filter((e) => e.type === 'turn_started')).toHaveLength(2);
+    expect(events.filter((e) => e.type === 'usage_recorded')).toHaveLength(1);
+    expect(events.filter((e) => e.type === 'assistant_message')).toHaveLength(1);
+    expect(events.filter((e) => e.type === 'turn_completed')).toHaveLength(1);
+
+    const detail = await app.inject({ method: 'GET', url: `/api/sessions/${sessionId}`, headers });
+    expect(detail.statusCode).toBe(200);
+    const assistantMsg = detail
+      .json()
+      .messages.find((m: { role: string }) => m.role === 'assistant');
+    expect(assistantMsg.content).toBe('Here is the clean final answer.');
+    expect(assistantMsg.turnDurationMs).toBe(333);
+    expect(assistantMsg.activity).toEqual([
+      expect.objectContaining({ kind: 'thought', text: 'Let me inspect the files first.' }),
+      expect.objectContaining({ kind: 'note', text: 'Checking README.md now...' }),
+      expect.objectContaining({
+        kind: 'tool',
+        toolCallId: 'tool-1',
+        toolName: 'read_file',
+        status: 'completed',
+        output: '# AgentMesh',
+        durationMs: 18,
+      }),
+    ]);
+
+    const assistantEvt = events.find((e) => e.type === 'assistant_message');
+    expect(assistantEvt).toBeDefined();
+    if (assistantEvt && assistantEvt.type === 'assistant_message') {
+      expect(assistantEvt.messageId).toBe(assistantMsg.id);
+      expect(assistantEvt.content).toBe('Here is the clean final answer.');
+      expect(assistantEvt.turnDurationMs).toBe(333);
+      expect(assistantEvt.activity).toHaveLength(3);
+      expect(assistantEvt.toolEvents).toHaveLength(1);
+    }
+
+    await app.close();
+  });
+
+  it('replays active-turn SSE events on fresh connect and supports Last-Event-ID catch-up after turn completion', async () => {
+    let releaseTurn!: () => void;
+    const turnGate = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    let firstDeltaSent!: () => void;
+    const firstDeltaReady = new Promise<void>((resolve) => {
+      firstDeltaSent = resolve;
+    });
+
+    const mockRunner = new MockRunnerDispatcher(async (input, opts) => {
+      await opts?.onEvent?.({
+        type: 'assistant_delta',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: new Date().toISOString(),
+        delta: 'Part 1 ',
+      });
+      firstDeltaSent();
+      await turnGate;
+      await opts?.onEvent?.({
+        type: 'assistant_delta',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: new Date().toISOString(),
+        delta: 'Part 2',
+      });
+      return {
+        type: 'turn_result',
+        requestId: 'req-replay',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'Part 1 Part 2',
+        durationMs: 120,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+      sseHeartbeatMs: 60_000,
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: { repoId: repo.id, title: 'SSE Replay Test', phase: 'chat' },
+    });
+    const sessionId = sessRes.json().session.id;
+
+    // Start turn BEFORE connecting to SSE (simulates page refresh / tab switch mid-turn)
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Stream two parts' },
+    });
+    await firstDeltaReady;
+
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    const decoder = new TextDecoder();
+    const controllers: AbortController[] = [];
+
+    try {
+      // 1. Fresh SSE connect mid-turn replays turn_started + Part 1 delta!
+      const c1 = new AbortController();
+      controllers.push(c1);
+      const res1 = await fetch(`${address}/api/sessions/${sessionId}/stream?token=test-api-key`, {
+        signal: c1.signal,
+      });
+      expect(res1.status).toBe(200);
+      const reader1 = res1.body!.getReader();
+      let buf1 = '';
+      while (!buf1.includes('"delta":"Part 1 "')) {
+        const { value, done } = await reader1.read();
+        if (done) break;
+        buf1 += decoder.decode(value, { stream: true });
+      }
+      expect(buf1).toContain('event: turn_started');
+      expect(buf1).toContain('event: assistant_delta');
+      expect(buf1).toContain('"delta":"Part 1 "');
+
+      // Grab the last event id seen before disconnecting
+      const idMatches = [...buf1.matchAll(/^id:\s*(.+)$/gm)];
+      const lastSeenId = idMatches.at(-1)?.[1]?.trim();
+      expect(lastSeenId).toBeTruthy();
+
+      c1.abort();
+      await reader1.cancel().catch(() => {});
+
+      // Complete the turn while disconnected
+      releaseTurn();
+      await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+      // 2. Fresh connect without Last-Event-ID after turn completed -> NO stale replay
+      expect(app.ctx.sessionEventBus.getReplayEvents(sessionId)).toEqual([]);
+
+      // 3. Reconnect WITH Last-Event-ID header -> catches up Part 2, assistant_message, turn_completed!
+      const c2 = new AbortController();
+      controllers.push(c2);
+      const res2 = await fetch(`${address}/api/sessions/${sessionId}/stream?token=test-api-key`, {
+        headers: { 'last-event-id': lastSeenId! },
+        signal: c2.signal,
+      });
+      expect(res2.status).toBe(200);
+      const reader2 = res2.body!.getReader();
+      let buf2 = '';
+      while (!buf2.includes('event: turn_completed')) {
+        const { value, done } = await reader2.read();
+        if (done) break;
+        buf2 += decoder.decode(value, { stream: true });
+      }
+      expect(buf2).not.toContain('"delta":"Part 1 "');
+      expect(buf2).toContain('"delta":"Part 2"');
+      expect(buf2).toContain('event: assistant_message');
+      expect(buf2).toContain('event: turn_completed');
+
+      c2.abort();
+      await reader2.cancel().catch(() => {});
+
+      // 4. Reconnect WITH ?lastEventId= query param -> also catches up cleanly!
+      const c3 = new AbortController();
+      controllers.push(c3);
+      const res3 = await fetch(
+        `${address}/api/sessions/${sessionId}/stream?token=test-api-key&lastEventId=${encodeURIComponent(lastSeenId!)}`,
+        { signal: c3.signal },
+      );
+      expect(res3.status).toBe(200);
+      const reader3 = res3.body!.getReader();
+      let buf3 = '';
+      while (!buf3.includes('event: turn_completed')) {
+        const { value, done } = await reader3.read();
+        if (done) break;
+        buf3 += decoder.decode(value, { stream: true });
+      }
+      expect(buf3).not.toContain('"delta":"Part 1 "');
+      expect(buf3).toContain('"delta":"Part 2"');
+      expect(buf3).toContain('event: turn_completed');
+
+      c3.abort();
+      await reader3.cancel().catch(() => {});
+    } finally {
+      for (const c of controllers) {
+        c.abort();
+      }
+      await app.close();
+    }
+  });
 });

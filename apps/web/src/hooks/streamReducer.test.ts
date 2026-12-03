@@ -105,6 +105,129 @@ describe('streamReducer', () => {
     expect(state.isStreaming).toBe(false);
     expect(state.streamingText).toBe('');
     expect(state.liveToolCalls).toHaveLength(0);
+    expect(state.activity).toHaveLength(0);
+    expect(state.turnStartedAt).toBeNull();
+  });
+
+  it('deduplicates replayed events by eventId across reconnects', () => {
+    let state = createInitialStreamState();
+
+    const startEv: RunnerTurnEvent = {
+      eventId: 'ev-1',
+      type: 'turn_started',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      harness: 'copilot',
+      accountId: 'copilot',
+      model: 'claude-sonnet-4.5',
+      tier: 'workhorse',
+      phase: 'implement',
+    };
+    const deltaEv: RunnerTurnEvent = {
+      eventId: 'ev-2',
+      type: 'assistant_delta',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      delta: 'Hello ',
+    };
+    const toolEv: RunnerTurnEvent = {
+      eventId: 'ev-3',
+      type: 'tool_call',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      toolCallId: 'tc-1',
+      toolName: 'view',
+      input: { path: 'src/App.tsx' },
+    };
+
+    state = applyStreamEvent(state, startEv);
+    state = applyStreamEvent(state, deltaEv);
+    state = applyStreamEvent(state, deltaEv); // duplicate replay
+    expect(state.streamingText).toBe('Hello ');
+
+    state = applyStreamEvent(state, toolEv);
+    state = applyStreamEvent(state, toolEv); // duplicate replay
+    state = applyStreamEvent(state, startEv); // duplicate turn_started replay should NOT wipe state!
+
+    expect(state.liveToolCalls).toHaveLength(1);
+    expect(state.activity).toHaveLength(2); // 1 demoted note + 1 tool
+  });
+
+  it('demotes pre-tool streamingText into activity notes and keeps trailing text clean', () => {
+    let state = createInitialStreamState();
+
+    const events: RunnerTurnEvent[] = [
+      {
+        eventId: 'e-1',
+        type: 'turn_started',
+        sessionId: 's1',
+        turnId: 't1',
+        timestamp: TS,
+        harness: 'copilot',
+        accountId: 'copilot',
+        model: 'claude-sonnet-4.5',
+        tier: 'workhorse',
+        phase: 'implement',
+      },
+      {
+        eventId: 'e-2',
+        type: 'assistant_delta',
+        sessionId: 's1',
+        turnId: 't1',
+        timestamp: TS,
+        delta: 'Let me inspect the hook first.',
+      },
+      {
+        eventId: 'e-3',
+        type: 'tool_call',
+        sessionId: 's1',
+        turnId: 't1',
+        timestamp: TS,
+        toolCallId: 'tc-1',
+        toolName: 'view',
+        input: { path: 'apps/web/src/hooks/useSessionStream.ts' },
+      },
+      {
+        eventId: 'e-4',
+        type: 'tool_result',
+        sessionId: 's1',
+        turnId: 't1',
+        timestamp: TS,
+        toolCallId: 'tc-1',
+        toolName: 'view',
+        status: 'completed',
+        durationMs: 45,
+      },
+      {
+        eventId: 'e-5',
+        type: 'assistant_delta',
+        sessionId: 's1',
+        turnId: 't1',
+        timestamp: TS,
+        delta: 'All done — SSE now preserves state across token refreshes.',
+      },
+    ];
+
+    for (const ev of events) {
+      state = applyStreamEvent(state, ev);
+    }
+
+    expect(state.streamingText).toBe('All done — SSE now preserves state across token refreshes.');
+    expect(state.activity).toHaveLength(2);
+    expect(state.activity[0]).toMatchObject({
+      kind: 'note',
+      text: 'Let me inspect the hook first.',
+    });
+    expect(state.activity[1]).toMatchObject({
+      kind: 'tool',
+      toolCallId: 'tc-1',
+      toolName: 'view',
+      status: 'completed',
+      durationMs: 45,
+    });
   });
 
   it('records inline failover and model_switched notices and error state', () => {

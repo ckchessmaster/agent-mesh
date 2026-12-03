@@ -1,8 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { buildHandoffBriefMarkdown } from '@agentmesh/shared';
+import {
+  appendActivityThought,
+  buildHandoffBriefMarkdown,
+  demotePendingTextToNote,
+  finalizeTurnActivity,
+  upsertActivityToolCall,
+  upsertActivityToolResult,
+} from '@agentmesh/shared';
 import type {
   Attachment,
   HarnessType,
+  MessageActivityItem,
   ProjectContextSelection,
   RoutingTier,
   RunnerTurnEvent,
@@ -808,14 +816,36 @@ export class SessionOrchestrator {
       });
 
       const collectedToolEvents: ToolEvent[] = [];
-      let streamedText = '';
+      let activity: MessageActivityItem[] = [];
+      let pendingText = '';
 
       const onRunnerEvent = async (event: RunnerTurnEvent) => {
-        this.deps.eventBus.publish(sessionId, event);
+        if (
+          event.type === 'assistant_delta' ||
+          event.type === 'thought_delta' ||
+          event.type === 'tool_call' ||
+          event.type === 'tool_result' ||
+          event.type === 'artifact_updated'
+        ) {
+          this.deps.eventBus.publish(sessionId, event);
+        }
 
         if (event.type === 'assistant_delta') {
-          streamedText += event.delta;
+          pendingText += event.delta;
+        } else if (event.type === 'thought_delta') {
+          activity = appendActivityThought(activity, event.delta, event.timestamp);
         } else if (event.type === 'tool_call') {
+          if (pendingText.trim().length > 0) {
+            activity = demotePendingTextToNote(activity, pendingText, event.timestamp);
+            pendingText = '';
+          }
+          activity = upsertActivityToolCall(activity, {
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            input: event.input,
+            timestamp: event.timestamp,
+          });
+
           const existingIdx = collectedToolEvents.findIndex(
             (t) => t.toolCallId === event.toolCallId,
           );
@@ -835,6 +865,16 @@ export class SessionOrchestrator {
             collectedToolEvents.push(nextEvent);
           }
         } else if (event.type === 'tool_result') {
+          activity = upsertActivityToolResult(activity, {
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            status: event.status,
+            output: event.output,
+            error: event.error ?? null,
+            durationMs: event.durationMs ?? null,
+            timestamp: event.timestamp,
+          });
+
           const existingIdx = collectedToolEvents.findIndex(
             (t) => t.toolCallId === event.toolCallId,
           );
@@ -869,6 +909,8 @@ export class SessionOrchestrator {
           });
         }
       };
+
+      const repoPat = repo ? await this.deps.repoStore.getDecryptedGithubPat(repo.id) : null;
 
       let resolvedAttachments: {
         turnAttachments: TurnAttachmentInput[];
@@ -916,6 +958,7 @@ export class SessionOrchestrator {
             externalSessionId,
             cliProfile,
             baseUrl: provider.baseUrl,
+            ...(repoPat ? { githubPat: repoPat } : {}),
             env: mergedEnv,
             attachmentPaths: resolvedAttachments.unresolvedPaths,
             ...(resolvedAttachments.turnAttachments.length > 0
@@ -971,14 +1014,16 @@ export class SessionOrchestrator {
         const completedAt = this.getNow();
         await this.deps.quotaHealth.recordSuccess(provider.id);
 
-        const finalText = result.finalText ?? streamedText;
+        const finalized = finalizeTurnActivity(activity, pendingText, result.finalText);
         const assistantMessage = await this.deps.sessionStore.appendMessage({
           sessionId: session.id,
           role: 'assistant',
-          content: finalText,
+          content: finalized.content,
           providerId: provider.id,
           modelId: provider.modelId,
           toolEvents: collectedToolEvents,
+          activity: finalized.activity,
+          turnDurationMs: result.durationMs,
         });
 
         const nextNativeMap = { ...session.nativeSessionMap };
@@ -1032,7 +1077,10 @@ export class SessionOrchestrator {
           turnId: work.turnId,
           timestamp: completedAt.toISOString(),
           messageId: assistantMessage.id,
-          content: finalText,
+          content: finalized.content,
+          activity: finalized.activity,
+          toolEvents: collectedToolEvents,
+          turnDurationMs: result.durationMs,
           harness: provider.harnessType,
           accountId: provider.id,
           model: provider.modelId,

@@ -392,4 +392,79 @@ describe('createRunnerShipHandler', () => {
       ghReleaseCreated: false,
     });
   });
+
+  it('uses typed req.githubPat directly for push, create_pr, and create_release while stripping COPILOT_GITHUB_TOKEN', async () => {
+    const worktreeManager = makeMockWorktreeManager();
+    const calls: Array<{ cmd: string; args: readonly string[]; env?: NodeJS.ProcessEnv }> = [];
+    const execCommand: ShipCommandRunner = async (cmd, args, opts) => {
+      calls.push({ cmd, args, env: opts?.env });
+      if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+        return { exitCode: 0, signal: null, stdout: '[]', stderr: '', timedOut: false, aborted: false };
+      }
+      if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'create') {
+        return { exitCode: 0, signal: null, stdout: 'https://github.com/o/r/pull/99\n', stderr: '', timedOut: false, aborted: false };
+      }
+      if (cmd === 'git' && args.includes('get-url')) {
+        return { exitCode: 0, signal: null, stdout: 'https://github.com/o/r.git\n', stderr: '', timedOut: false, aborted: false };
+      }
+      if (cmd === 'git' && args.includes('rev-parse')) {
+        return { exitCode: 0, signal: null, stdout: 'cafebabe1234\n', stderr: '', timedOut: false, aborted: false };
+      }
+      if (cmd === 'git') {
+        return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+      }
+      if (cmd === 'gh' && args[0] === 'release') {
+        return { exitCode: 0, signal: null, stdout: 'https://github.com/o/r/releases/tag/v0.0.1\n', stderr: '', timedOut: false, aborted: false };
+      }
+      throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`);
+    };
+
+    const handler = createRunnerShipHandler({
+      execCommand,
+      baseEnv: {
+        PATH: '/usr/bin',
+        COPILOT_GITHUB_TOKEN: 'gho_copilot_must_never_leak',
+      },
+    });
+
+    // 1. push uses req.githubPat
+    const pushOutcome = await handler(
+      makeShipRequest({ action: 'push', githubPat: 'ghp_from_rpc_push' }),
+      worktreeManager,
+      new AbortController().signal,
+    );
+    expect(pushOutcome.exitCode).toBe(0);
+    expect(worktreeManager.commitAndPush.mock.calls[0]?.[3]).toBe('ghp_from_rpc_push');
+
+    // 2. create_pr uses req.githubPat in GH_TOKEN
+    const prOutcome = await handler(
+      makeShipRequest({ action: 'create_pr', githubPat: 'ghp_from_rpc_pr' }),
+      worktreeManager,
+      new AbortController().signal,
+    );
+    expect(prOutcome.exitCode).toBe(0);
+    const prCreateCall = calls.find((c) => c.cmd === 'gh' && c.args[1] === 'create');
+    expect(prCreateCall?.env?.GH_TOKEN).toBe('ghp_from_rpc_pr');
+    expect(prCreateCall?.env?.COPILOT_GITHUB_TOKEN).toBeUndefined();
+
+    // 3. create_release uses req.githubPat in git extraHeader and gh release create
+    const relOutcome = await handler(
+      makeShipRequest({
+        action: 'create_release',
+        githubPat: 'ghp_from_rpc_rel',
+        policy: ShipPolicySchema.parse({ mode: 'merge_and_release', createGithubRelease: true }),
+      }),
+      worktreeManager,
+      new AbortController().signal,
+    );
+    expect(relOutcome.exitCode).toBe(0);
+    const pushTagCall = calls.find((c) => c.cmd === 'git' && c.args.includes('push'));
+    expect(pushTagCall?.env?.GIT_CONFIG_KEY_0).toBe('http.https://github.com/.extraHeader');
+    expect(pushTagCall?.env?.GIT_CONFIG_VALUE_0).toContain(
+      Buffer.from('x-access-token:ghp_from_rpc_rel', 'utf8').toString('base64'),
+    );
+    const ghRelCall = calls.find((c) => c.cmd === 'gh' && c.args[0] === 'release');
+    expect(ghRelCall?.env?.GH_TOKEN).toBe('ghp_from_rpc_rel');
+    expect(ghRelCall?.env?.COPILOT_GITHUB_TOKEN).toBeUndefined();
+  });
 });

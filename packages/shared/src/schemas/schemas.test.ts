@@ -1,11 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
+  appendActivityThought,
   CliHarnessAuthStatusSchema,
   CreateProjectInputSchema,
   CreateProviderAccountInputSchema,
   CreateRepoInputSchema,
   CreateSessionInputSchema,
+  demotePendingTextToNote,
   DiscoveredModelSchema,
+  finalizeTurnActivity,
+  isAutopilotMode,
+  MessageActivityItemSchema,
+  normalizeSessionMode,
   ProjectContextSelectionSchema,
   ProjectSchema,
   ProviderHealthReportItemSchema,
@@ -14,6 +20,8 @@ import {
   ServerToRunnerMessageSchema,
   SessionSchema,
   ShipPolicySchema,
+  upsertActivityToolCall,
+  upsertActivityToolResult,
 } from '../index.js';
 
 describe('shared Zod contracts', () => {
@@ -280,5 +288,83 @@ describe('shared Zod contracts', () => {
       expect(dispatch.projectContext?.files).toHaveLength(1);
       expect(dispatch.repoLocalPath).toBeNull();
     }
+  });
+
+  it('validates MessageActivityItem, githubPat RPC fields, mode normalization, and turn activity accumulation', () => {
+    const now = new Date().toISOString();
+
+    expect(normalizeSessionMode('interactive')).toBe('grill_me');
+    expect(normalizeSessionMode('grill_me')).toBe('grill_me');
+    expect(normalizeSessionMode('autopilot')).toBe('autopilot');
+    expect(isAutopilotMode('autopilot')).toBe(true);
+    expect(isAutopilotMode('interactive')).toBe(false);
+
+    const parsedThought = MessageActivityItemSchema.parse({
+      id: 'thought-1',
+      kind: 'thought',
+      text: 'Inspecting files',
+      timestamp: now,
+    });
+    expect(parsedThought.kind).toBe('thought');
+
+    const shipMsg = ServerToRunnerMessageSchema.parse({
+      type: 'request_ship_action',
+      requestId: 'req_ship_pat',
+      shipRunId: 'ship_1',
+      sessionId: 'sess_1',
+      worktreePath: '/tmp/wt',
+      branchName: 'agentmesh/abc123',
+      baseBranch: 'main',
+      action: 'push',
+      policy: ShipPolicySchema.parse({ mode: 'pr_only' }),
+      githubPat: 'ghp_test_token_123',
+    });
+    expect(shipMsg.type).toBe('request_ship_action');
+    if (shipMsg.type === 'request_ship_action') {
+      expect(shipMsg.githubPat).toBe('ghp_test_token_123');
+    }
+
+    const assistantEvent = RunnerTurnEventSchema.parse({
+      type: 'assistant_message',
+      sessionId: 'sess_1',
+      turnId: 'turn_1',
+      timestamp: now,
+      messageId: 'msg_1',
+      content: 'Final clean answer',
+      activity: [parsedThought],
+      turnDurationMs: 4200,
+      harness: 'copilot',
+      accountId: 'acct_1',
+      model: 'gpt-5',
+    });
+    expect(assistantEvent.type).toBe('assistant_message');
+
+    let activity = appendActivityThought([], 'Thinking...', now);
+    activity = demotePendingTextToNote(activity, 'Checking the codebase first.', now);
+    activity = upsertActivityToolCall(activity, {
+      toolCallId: 'tc_1',
+      toolName: 'view',
+      input: { path: 'README.md' },
+      timestamp: now,
+    });
+    activity = upsertActivityToolResult(activity, {
+      toolCallId: 'tc_1',
+      toolName: 'view',
+      status: 'completed',
+      output: '# Readme',
+      durationMs: 25,
+      timestamp: now,
+    });
+
+    const finalized = finalizeTurnActivity(activity, 'All done! Here is the summary.');
+    expect(finalized.content).toBe('All done! Here is the summary.');
+    expect(finalized.activity).toHaveLength(3);
+    expect(finalized.activity[1]).toMatchObject({ kind: 'note', text: 'Checking the codebase first.' });
+    expect(finalized.activity[2]).toMatchObject({ kind: 'tool', toolName: 'view', status: 'completed' });
+
+    // Fallback when no trailing text follows final tool call does not duplicate the last note
+    const fallbackFinalized = finalizeTurnActivity(activity, '', 'Checking the codebase first.');
+    expect(fallbackFinalized.content).toBe('Checking the codebase first.');
+    expect(fallbackFinalized.activity.filter((i) => i.kind === 'note')).toHaveLength(0);
   });
 });

@@ -13,6 +13,7 @@ export type StreamConnectionState = 'disconnected' | 'connecting' | 'connected' 
 export interface UseSessionStreamCallbacks {
   onArtifactUpdated?: (event: Extract<RunnerTurnEvent, { type: 'artifact_updated' }>) => void;
   onShipUpdated?: (event: Extract<RunnerTurnEvent, { type: 'ship_updated' }>) => void;
+  onAssistantMessage?: (event: Extract<RunnerTurnEvent, { type: 'assistant_message' }>) => void;
   onTurnFinished?: (
     event: Extract<RunnerTurnEvent, { type: 'turn_completed' | 'turn_failed' | 'turn_cancelled' }>,
   ) => void;
@@ -40,9 +41,13 @@ export function useSessionStream(
   const [connectionState, setConnectionState] = useState<StreamConnectionState>('disconnected');
   const callbacksRef = useRef(callbacks);
   callbacksRef.current = callbacks;
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
+  const lastEventIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     dispatch({ type: 'reset' });
+    lastEventIdRef.current = null;
 
     if (!sessionId) {
       setConnectionState('disconnected');
@@ -59,7 +64,15 @@ export function useSessionStream(
       setConnectionState(attempt === 0 ? 'connecting' : 'reconnecting');
 
       const base = apiClient.buildUrl(`/api/sessions/${encodeURIComponent(sessionId)}/stream`);
-      const url = token ? `${base}?token=${encodeURIComponent(token)}` : base;
+      const params = new URLSearchParams();
+      if (tokenRef.current) {
+        params.set('token', tokenRef.current);
+      }
+      if (lastEventIdRef.current) {
+        params.set('lastEventId', lastEventIdRef.current);
+      }
+      const query = params.toString();
+      const url = query ? `${base}?${query}` : base;
 
       source = new EventSource(url);
 
@@ -75,10 +88,16 @@ export function useSessionStream(
         if (!messageEvent.data) return;
         try {
           const parsed = JSON.parse(messageEvent.data) as RunnerTurnEvent;
+          const eventId = messageEvent.lastEventId || parsed.eventId;
+          if (eventId) {
+            lastEventIdRef.current = eventId;
+          }
           dispatch({ type: 'event', event: parsed });
 
           if (parsed.type === 'turn_started') {
             callbacksRef.current.onTurnStarted?.(parsed);
+          } else if (parsed.type === 'assistant_message') {
+            callbacksRef.current.onAssistantMessage?.(parsed);
           } else if (parsed.type === 'artifact_updated') {
             callbacksRef.current.onArtifactUpdated?.(parsed);
           } else if (parsed.type === 'ship_updated') {
@@ -123,7 +142,7 @@ export function useSessionStream(
       source?.close();
       setConnectionState('disconnected');
     };
-  }, [sessionId, token]);
+  }, [sessionId]);
 
   return {
     streamState: state,

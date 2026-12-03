@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { TurnUsageSummary } from '@agentmesh/shared';
+import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
 import {
   sanitizeProfileSegment,
   type CliHarnessAdapter,
@@ -52,12 +52,10 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
       args.push('--model', request.model.trim());
     }
 
-    if (request.mode === 'autopilot') {
+    if (isAutopilotMode(request.mode)) {
       args.push('--mode', 'auto', '--dangerously-skip-permissions');
-    } else if (request.mode === 'grill_me') {
-      args.push('--mode', 'plan');
     } else {
-      args.push('--mode', 'accept-edits', '--dangerously-skip-permissions');
+      args.push('--mode', 'plan');
     }
 
     args.push('--output-format', 'stream-json', '-p', prompt);
@@ -105,7 +103,9 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
 
   createOutputParser(ctx: HarnessParserContext): HarnessOutputParser {
     const { request, emit, messageId } = ctx;
-    const textChunks: string[] = [];
+    let currentStepChunks: string[] = [];
+    const completedSteps: string[] = [];
+    let postToolSteps: string[] = [];
     const thoughtChunks: string[] = [];
     const startedToolCalls = new Set<string>();
     const activeToolIdsByIndex = new Map<number, string>();
@@ -115,7 +115,45 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
     let latestUsage: TurnUsageSummary | undefined;
     let emittedUsage = false;
     let errorMessage: string | null = null;
+    let sawAnyTool = false;
+    let sawToolSinceLastText = false;
     let toolSeq = 0;
+
+    const commitCurrentStep = () => {
+      if (currentStepChunks.length > 0) {
+        const text = currentStepChunks.join('').trim();
+        if (text) {
+          completedSteps.push(text);
+          postToolSteps.push(text);
+        }
+        currentStepChunks = [];
+      }
+    };
+
+    const onToolBoundary = () => {
+      commitCurrentStep();
+      sawAnyTool = true;
+      sawToolSinceLastText = true;
+      postToolSteps = [];
+    };
+
+    const emitTextDelta = (delta: string, isRawLine = false) => {
+      const needsStepSeparator =
+        currentStepChunks.length === 0 &&
+        postToolSteps.length > 0 &&
+        !sawToolSinceLastText;
+      sawToolSinceLastText = false;
+      const emittedDelta = isRawLine ? `${delta}\n` : delta;
+      currentStepChunks.push(emittedDelta);
+      emit({
+        type: 'assistant_delta',
+        sessionId: request.sessionId,
+        turnId: request.turnId,
+        messageId,
+        delta: needsStepSeparator ? `\n\n${emittedDelta}` : emittedDelta,
+        timestamp: new Date().toISOString(),
+      });
+    };
 
     const releaseActiveToolId = (toolCallId: string, toolName: string, stepIndex?: number) => {
       if (stepIndex !== undefined && activeToolIdsByIndex.get(stepIndex) === toolCallId) {
@@ -243,15 +281,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
         }
 
         if (!trimmed.startsWith('{')) {
-          textChunks.push(rawLine);
-          emit({
-            type: 'assistant_delta',
-            sessionId: request.sessionId,
-            turnId: request.turnId,
-            messageId,
-            delta: `${rawLine}\n`,
-            timestamp: new Date().toISOString(),
-          });
+          emitTextDelta(rawLine, true);
           return;
         }
 
@@ -259,15 +289,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
         try {
           parsed = JSON.parse(trimmed);
         } catch {
-          textChunks.push(rawLine);
-          emit({
-            type: 'assistant_delta',
-            sessionId: request.sessionId,
-            turnId: request.turnId,
-            messageId,
-            delta: `${rawLine}\n`,
-            timestamp: new Date().toISOString(),
-          });
+          emitTextDelta(rawLine, true);
           return;
         }
 
@@ -301,15 +323,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
           if (stepType === 'agent_response') {
             const textDelta = asString(step.text_delta) ?? asString(step.textDelta);
             if (textDelta) {
-              textChunks.push(textDelta);
-              emit({
-                type: 'assistant_delta',
-                sessionId: request.sessionId,
-                turnId: request.turnId,
-                messageId,
-                delta: textDelta,
-                timestamp: new Date().toISOString(),
-              });
+              emitTextDelta(textDelta);
             }
 
             const thoughtDelta =
@@ -327,6 +341,11 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
                 delta: thoughtDelta,
                 timestamp: new Date().toISOString(),
               });
+            }
+
+            const normalizedState = state?.toUpperCase() ?? '';
+            if (normalizedState === 'DONE' || normalizedState === 'COMPLETED') {
+              commitCurrentStep();
             }
 
             if (step.usage) {
@@ -387,6 +406,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
               toolInfo?.input;
 
             if (!startedToolCalls.has(toolCallId)) {
+              onToolBoundary();
               startedToolCalls.add(toolCallId);
               emit({
                 type: 'tool_call',
@@ -424,15 +444,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
         if (evName === 'assistant_delta' || evName === 'text_delta') {
           const delta = asString(root.delta) ?? asString(root.content);
           if (delta) {
-            textChunks.push(delta);
-            emit({
-              type: 'assistant_delta',
-              sessionId: request.sessionId,
-              turnId: request.turnId,
-              messageId,
-              delta,
-              timestamp: new Date().toISOString(),
-            });
+            emitTextDelta(delta);
           }
           return;
         }
@@ -453,6 +465,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
         }
 
         if (evName === 'tool_call') {
+          onToolBoundary();
           toolSeq += 1;
           const toolCallId = asString(root.toolCallId) ?? asString(root.id) ?? `agy-tool-${toolSeq}`;
           const toolName = asString(root.toolName) ?? asString(root.name) ?? 'tool';
@@ -493,17 +506,11 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
             recordUsage(root.usage);
             emitUsageOnce();
           }
+          commitCurrentStep();
           const finalContent = asString(root.result) ?? asString(root.content);
-          if (finalContent && textChunks.length === 0) {
-            textChunks.push(finalContent);
-            emit({
-              type: 'assistant_delta',
-              sessionId: request.sessionId,
-              turnId: request.turnId,
-              messageId,
-              delta: finalContent,
-              timestamp: new Date().toISOString(),
-            });
+          if (finalContent && completedSteps.length === 0) {
+            emitTextDelta(finalContent);
+            commitCurrentStep();
           }
           const resultStatus = asString(root.status)?.toLowerCase();
           if (
@@ -536,8 +543,12 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
 
       finalize(): HarnessParseSummary {
         emitUsageOnce();
+        commitCurrentStep();
+        const finalText = sawAnyTool
+          ? postToolSteps.join('\n\n') || completedSteps[completedSteps.length - 1] || ''
+          : completedSteps.join('\n\n');
         return {
-          finalText: textChunks.join('').trim(),
+          finalText,
           thought: thoughtChunks.join('').trim() || null,
           externalSessionId,
           usage: latestUsage,
