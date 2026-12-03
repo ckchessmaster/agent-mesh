@@ -949,4 +949,55 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
       await app.close();
     }
   });
+
+  it('materializes stored attachments into dispatchTurn attachments payload instead of raw S3 storageKeys', async () => {
+    const mockRunner = new MockRunnerDispatcher();
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+      now: () => new Date('2026-07-15T14:00:00Z'),
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: { repoId: repo.id, title: 'Screenshot attachment dispatch' },
+    });
+    const sessionId = sessRes.json().session.id;
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const uploaded = await app.ctx.attachmentStorage.uploadAttachment({
+      sessionId,
+      filename: 'screenshot.png',
+      contentType: 'image/png',
+      body: pngBytes,
+    });
+
+    const msgRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: {
+        content: 'Inspect this screenshot',
+        attachments: [uploaded],
+      },
+    });
+    expect(msgRes.statusCode).toBe(201);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    expect(mockRunner.dispatches).toHaveLength(1);
+    const dispatched = mockRunner.dispatches[0]!.input;
+    expect(dispatched.attachmentPaths).toEqual([]);
+    expect(dispatched.attachments).toEqual([
+      {
+        filename: 'screenshot.png',
+        mimeType: 'image/png',
+        contentBase64: pngBytes.toString('base64'),
+      },
+    ]);
+
+    await app.close();
+  });
 });

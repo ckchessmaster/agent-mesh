@@ -235,6 +235,15 @@ export const TurnProjectFileInputSchema = z.object({
 });
 export type TurnProjectFileInput = z.infer<typeof TurnProjectFileInputSchema>;
 
+export const TurnAttachmentInputSchema = z.object({
+  filename: z.string().min(1),
+  mimeType: z.string().optional(),
+  contentBase64: z.string().optional(),
+  url: z.string().optional(),
+  path: z.string().optional(),
+});
+export type TurnAttachmentInput = z.infer<typeof TurnAttachmentInputSchema>;
+
 export const TurnProjectContextSchema = z.object({
   projectId: z.string().min(1),
   projectName: z.string().min(1),
@@ -266,6 +275,7 @@ export const ServerDispatchTurnMessageSchema = z.object({
   baseUrl: z.string().url().nullable().optional(),
   env: z.record(z.string(), z.string()).optional(),
   attachmentPaths: z.array(z.string()).default([]),
+  attachments: z.array(TurnAttachmentInputSchema).optional(),
   projectContext: TurnProjectContextSchema.nullable().optional(),
   homelabContextEnabled: z.boolean().default(false),
   homelabNamespaces: z.array(z.string()).default([]),

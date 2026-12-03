@@ -793,10 +793,18 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
         binaryOverrides: { codex: stubBin },
       });
 
+      const inlineBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xaa, 0xbb]);
       const req: HarnessTurnRequest = makeTurnRequest(worktreeDir, {
         harness: 'codex' as HarnessType,
         attachmentPaths: [localShot],
-        attachments: [{ url: remoteUrl, filename: 'ui-screenshot.png' }],
+        attachments: [
+          { url: remoteUrl, filename: 'ui-screenshot.png' },
+          {
+            filename: 'pasted-inline.png',
+            mimeType: 'image/png',
+            contentBase64: inlineBytes.toString('base64'),
+          },
+        ],
       });
 
       const res = await executor.executeTurn(
@@ -811,12 +819,18 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       );
       expect(stagedFiles).toContain('local-bug.png');
       expect(stagedFiles).toContain('ui-screenshot.png');
+      expect(stagedFiles).toContain('pasted-inline.png');
+      const stagedInline = await fs.readFile(
+        path.join(worktreeDir, '.agentmesh', 'attachments', 'pasted-inline.png'),
+      );
+      expect(stagedInline.equals(inlineBytes)).toBe(true);
 
       // Codex receives native -i flags for image attachments AND prompt mentions staged paths
       const argv: string[] = JSON.parse(await fs.readFile(promptCapture, 'utf8'));
       expect(argv).toContain('-i');
       expect(argv.some((a) => a.includes('local-bug.png'))).toBe(true);
       expect(argv.some((a) => a.includes('ui-screenshot.png'))).toBe(true);
+      expect(argv.some((a) => a.includes('pasted-inline.png'))).toBe(true);
 
       // Verify git status is completely clean (screenshots excluded via .git/info/exclude)
       const { stdout: gitStatus } = await execFileAsync(
