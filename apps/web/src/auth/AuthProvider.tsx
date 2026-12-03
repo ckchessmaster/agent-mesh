@@ -15,6 +15,33 @@ import type { AuthenticatedUser, PublicAuthConfig } from '../api/types';
 
 const API_KEY_STORAGE = 'agentmesh-static-api-key';
 
+export function buildOidcUserManagerSettings(
+  cfg: Pick<PublicAuthConfig, 'oidcAuthority' | 'oidcClientId'>,
+  origin: string,
+  userStore?: WebStorageStateStore,
+) {
+  const redirectUri = `${origin}/auth/callback`;
+  return {
+    authority: cfg.oidcAuthority!,
+    client_id: cfg.oidcClientId!,
+    redirect_uri: redirectUri,
+    silent_redirect_uri: redirectUri,
+    post_logout_redirect_uri: origin,
+    response_type: 'code',
+    scope: 'openid profile email offline_access',
+    automaticSilentRenew: true,
+    ...(userStore ? { userStore } : {}),
+  };
+}
+
+export function isOidcCallbackLocation(pathname: string, search: string): boolean {
+  const params = new URLSearchParams(search);
+  return (
+    (pathname === '/auth/callback' || params.has('code') || params.has('error')) &&
+    params.has('state')
+  );
+}
+
 export function oidcUserToAuthenticatedUser(oidcUser: {
   profile: Pick<User['profile'], 'sub' | 'name' | 'preferred_username' | 'email'>;
 }): AuthenticatedUser {
@@ -89,6 +116,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!silentRenewInFlightRef.current) {
         silentRenewInFlightRef.current = (async () => {
           try {
+            // If automaticSilentRenew already refreshed the stored user, adopt it without
+            // issuing a competing refresh_token request (which would fail under rotation).
+            const existing = await manager.getUser();
+            if (
+              existing &&
+              !existing.expired &&
+              existing.access_token &&
+              existing.access_token !== tokenRef.current
+            ) {
+              setActiveToken(existing.access_token);
+              const me = await apiClient.getMe({ skipAuthRecovery: true });
+              if (me.user) {
+                setActiveUser(me.user);
+                return true;
+              }
+            }
+
             const renewed = await manager.signinSilent();
             if (!renewed?.access_token) {
               return false;
@@ -174,18 +218,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         // Initialize OIDC PKCE UserManager if configured
         if (cfg.oidcEnabled && cfg.oidcAuthority && cfg.oidcClientId) {
-          const redirectUri = `${window.location.origin}/auth/callback`;
-          const manager = new UserManager({
-            authority: cfg.oidcAuthority,
-            client_id: cfg.oidcClientId,
-            redirect_uri: redirectUri,
-            post_logout_redirect_uri: window.location.origin,
-            response_type: 'code',
-            scope: 'openid profile email',
-            automaticSilentRenew: true,
-            userStore: new WebStorageStateStore({ store: window.localStorage }),
-          });
+          const manager = new UserManager(
+            buildOidcUserManagerSettings(
+              cfg,
+              window.location.origin,
+              new WebStorageStateStore({ store: window.localStorage }),
+            ),
+          );
           userManagerRef.current = manager;
+
+          // When running inside a silent-renew iframe, complete the silent callback immediately.
+          if (
+            isOidcCallbackLocation(window.location.pathname, window.location.search) &&
+            window.self !== window.top
+          ) {
+            await manager.signinSilentCallback().catch(() => {});
+            return;
+          }
 
           const onUserLoaded = (loadedUser: User) => {
             if (!cancelled && loadedUser.access_token) {
@@ -228,25 +277,48 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             }
           };
 
+          const onVisibilityChange = () => {
+            if (
+              cancelled ||
+              document.visibilityState !== 'visible' ||
+              userRef.current?.authMethod !== 'oidc_jwt'
+            ) {
+              return;
+            }
+            void manager.getUser().then((storedUser) => {
+              if (cancelled || !storedUser) return;
+              if (storedUser.expired || (storedUser.expires_in ?? 0) <= 60) {
+                void refreshOidcSession(manager).then((ok) => {
+                  if (
+                    !ok &&
+                    storedUser.expired &&
+                    !cancelled &&
+                    userRef.current?.authMethod === 'oidc_jwt'
+                  ) {
+                    void clearAuthSession('Your session has expired. Please sign in again.');
+                  }
+                });
+              }
+            });
+          };
+
           manager.events.addUserLoaded(onUserLoaded);
           manager.events.addAccessTokenExpired(onAccessTokenExpired);
           manager.events.addSilentRenewError(onSilentRenewError);
           manager.events.addUserSignedOut(onUserSignedOut);
           manager.events.addUserUnloaded(onUserUnloaded);
+          document.addEventListener('visibilitychange', onVisibilityChange);
           detachEvents = () => {
             manager.events.removeUserLoaded(onUserLoaded);
             manager.events.removeAccessTokenExpired(onAccessTokenExpired);
             manager.events.removeSilentRenewError(onSilentRenewError);
             manager.events.removeUserSignedOut(onUserSignedOut);
             manager.events.removeUserUnloaded(onUserUnloaded);
+            document.removeEventListener('visibilitychange', onVisibilityChange);
           };
 
-          // Handle OIDC PKCE callback redirect
-          const params = new URLSearchParams(window.location.search);
-          if (
-            (window.location.pathname === '/auth/callback' || params.has('code')) &&
-            params.has('state')
-          ) {
+          // Handle top-level OIDC PKCE callback redirect
+          if (isOidcCallbackLocation(window.location.pathname, window.location.search)) {
             try {
               const oidcUser = await manager.signinRedirectCallback();
               window.history.replaceState({}, document.title, '/');

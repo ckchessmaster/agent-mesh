@@ -63,7 +63,7 @@ SQL
      - `https://agents.local.chriskingdon.com/auth/callback`
      - `https://agents.local.chriskingdon.com/`
      - *(add `https://agents.local.chriskingdon.com/...` before cutover)*
-   - Scopes: `openid profile email`
+   - Scopes: `openid profile email offline_access`
 
 ### 2.3 Create the `agent-mesh-secrets` Secret
 
