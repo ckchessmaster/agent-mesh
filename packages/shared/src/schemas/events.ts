@@ -3,9 +3,11 @@ import {
   ArtifactKindSchema,
   CiStatusSchema,
   HarnessTypeSchema,
+  MessageActivityItemSchema,
   RoutingTierSchema,
   SessionPhaseSchema,
   ShipRunStatusSchema,
+  ToolEventSchema,
 } from './domain.js';
 
 const BaseTurnEventSchema = z.object({
@@ -38,6 +40,9 @@ export const AssistantMessageEventSchema = BaseTurnEventSchema.extend({
   messageId: z.string().min(1),
   content: z.string(),
   thought: z.string().nullable().optional(),
+  activity: z.array(MessageActivityItemSchema).optional(),
+  toolEvents: z.array(ToolEventSchema).optional(),
+  turnDurationMs: z.number().int().nonnegative().nullable().optional(),
   harness: HarnessTypeSchema,
   accountId: z.string().min(1),
   model: z.string().min(1),

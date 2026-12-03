@@ -1,5 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
-import type { ToolEvent } from '@agentmesh/shared';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  MessageActivityItem,
+  MessageActivityNote,
+  MessageActivityThought,
+  MessageActivityTool,
+  SessionMode,
+} from '@agentmesh/shared';
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -8,20 +14,37 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Eye,
   FolderGit2,
+  FolderSearch,
+  Globe,
   Layers,
   Loader2,
   MessageSquarePlus,
+  Pencil,
+  Search,
   Sparkles,
+  Terminal,
   User,
   Wrench,
   XCircle,
 } from 'lucide-react';
 import type { MessageDto, RepoDto, SessionDto } from '../api/types';
-import type { LiveNotice, LiveStreamState, LiveToolCall } from '../hooks/streamReducer';
+import type { LiveNotice, LiveStreamState } from '../hooks/streamReducer';
+import {
+  consolidateToolEvents,
+  groupActivityForDisplay,
+  resolveMessageActivity,
+  summarizeActivityStats,
+  summarizeToolInput,
+  type DisplayActivityEntry,
+  type DisplayActivityToolGroup,
+} from '../utils/activity';
 import { formatDurationMs, formatRelativeTime } from '../utils/format';
 import { AttachmentPreview, ImageLightbox } from './AttachmentImage';
 import { MarkdownContent } from './MarkdownContent';
+
+export { consolidateToolEvents };
 
 export interface ChatViewProps {
   session: SessionDto | null;
@@ -30,10 +53,25 @@ export interface ChatViewProps {
   messages: MessageDto[];
   streamState: LiveStreamState;
   loading: boolean;
-  onQuickPrompt: (prompt: string, mode?: 'interactive' | 'grill_me') => void;
+  providerNameById?: Record<string, string>;
+  onQuickPrompt: (prompt: string, mode?: SessionMode) => void;
   onOpenNewSession: () => void;
   onOpenNewRepo: () => void;
   onOpenBatchDispatch: () => void;
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function resolveProviderName(
+  providerId: string | null | undefined,
+  providerNameById?: Record<string, string>,
+  fallback = 'Assistant',
+): string {
+  if (!providerId) return fallback;
+  const friendly = providerNameById?.[providerId];
+  if (friendly) return friendly;
+  if (UUID_PATTERN.test(providerId)) return fallback;
+  return providerId;
 }
 
 function formatJsonPreview(val: unknown): string {
@@ -46,109 +84,435 @@ function formatJsonPreview(val: unknown): string {
   }
 }
 
-export function consolidateToolEvents(toolEvents: readonly ToolEvent[]): ToolEvent[] {
-  const byKey = new Map<string, ToolEvent>();
-  const orderedKeys: string[] = [];
-
-  for (const event of toolEvents) {
-    const key = event.toolCallId || event.id;
-    const existing = byKey.get(key);
-    if (!existing) {
-      byKey.set(key, event);
-      orderedKeys.push(key);
-      continue;
-    }
-
-    byKey.set(key, {
-      ...existing,
-      toolName: event.toolName || existing.toolName,
-      status: event.status,
-      input: event.input !== undefined ? event.input : existing.input,
-      output: event.output !== undefined ? event.output : existing.output,
-      error: event.error !== undefined ? event.error : existing.error,
-      durationMs: event.durationMs !== undefined ? event.durationMs : existing.durationMs,
+function deriveLiveActivity(streamState: LiveStreamState): MessageActivityItem[] {
+  if (streamState.activity.length > 0) {
+    return streamState.activity;
+  }
+  const fallback: MessageActivityItem[] = [];
+  if (streamState.streamingThought.trim().length > 0) {
+    fallback.push({
+      id: 'live-thought',
+      kind: 'thought',
+      text: streamState.streamingThought,
+      timestamp: streamState.turnStartedAt ?? new Date().toISOString(),
     });
   }
-
-  return orderedKeys.map((key) => byKey.get(key)!);
+  for (const tc of streamState.liveToolCalls) {
+    fallback.push({
+      id: `tool-${tc.toolCallId}`,
+      kind: 'tool',
+      toolCallId: tc.toolCallId,
+      toolName: tc.toolName,
+      status: tc.status,
+      input: tc.input,
+      output: tc.output,
+      error: tc.error ?? null,
+      durationMs: tc.durationMs ?? null,
+      timestamp: tc.timestamp,
+    });
+  }
+  return fallback;
 }
 
-function ToolCallPill({
-  toolName,
-  status,
-  input,
-  output,
-  error,
-  durationMs,
+function ToolIcon({ toolName }: { toolName: string }) {
+  const n = toolName.trim().toLowerCase();
+  if (
+    n === 'bash' ||
+    n === 'shell' ||
+    n === 'powershell' ||
+    n === 'command_execution' ||
+    n === 'run_command' ||
+    n === 'terminal' ||
+    n === 'exec' ||
+    n === 'sh'
+  ) {
+    return <Terminal className="h-3.5 w-3.5 shrink-0 text-indigo-400" />;
+  }
+  if (n === 'grep' || n === 'grep_search' || n === 'search' || n === 'ripgrep' || n === 'glob' || n === 'find' || n === 'find_files') {
+    return <Search className="h-3.5 w-3.5 shrink-0 text-sky-400" />;
+  }
+  if (n === 'view' || n === 'view_file' || n === 'read' || n === 'read_file' || n === 'list_dir' || n === 'ls') {
+    return <Eye className="h-3.5 w-3.5 shrink-0 text-sky-400" />;
+  }
+  if (
+    n === 'edit' ||
+    n === 'edit_file' ||
+    n === 'create' ||
+    n === 'create_file' ||
+    n === 'write' ||
+    n === 'write_file' ||
+    n === 'apply_patch' ||
+    n === 'file_change'
+  ) {
+    return <Pencil className="h-3.5 w-3.5 shrink-0 text-amber-400" />;
+  }
+  if (n === 'web_fetch' || n === 'webfetch' || n === 'web_search' || n === 'websearch') {
+    return <Globe className="h-3.5 w-3.5 shrink-0 text-emerald-400" />;
+  }
+  return <Wrench className="h-3.5 w-3.5 shrink-0 text-indigo-400" />;
+}
+
+function ToolCallRow({
+  tool,
+  compact = false,
 }: {
-  toolName: string;
-  status: 'started' | 'completed' | 'failed';
-  input?: unknown;
-  output?: unknown;
-  error?: string | null;
-  durationMs?: number | null;
+  tool: Pick<MessageActivityTool, 'toolName' | 'status' | 'input' | 'output' | 'error' | 'durationMs'>;
+  compact?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const summary = useMemo(
+    () => summarizeToolInput(tool.toolName, tool.input),
+    [tool.toolName, tool.input],
+  );
+  const hasDetails =
+    tool.input !== undefined || tool.output !== undefined || Boolean(tool.error);
 
   return (
-    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/80 text-xs">
+    <div
+      className={`rounded-lg border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/70 text-xs ${
+        compact ? 'border-transparent bg-transparent' : ''
+      }`}
+    >
       <button
         type="button"
-        onClick={() => setExpanded((prev) => !prev)}
-        className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left transition hover:bg-[var(--bg-subtle)]/50"
+        onClick={() => hasDetails && setExpanded((prev) => !prev)}
+        className={`flex w-full items-center gap-2 px-2 py-1 text-left transition ${
+          hasDetails ? 'hover:bg-[var(--bg-subtle)]/50' : 'cursor-default'
+        }`}
       >
-        {expanded ? (
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+        {hasDetails ? (
+          expanded ? (
+            <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+          ) : (
+            <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+          )
         ) : (
-          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          <span className="w-3 shrink-0" />
         )}
-        <Wrench className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-        <span className="truncate font-mono text-[11px] font-medium text-[var(--text-primary)]">
-          {toolName}
+        <ToolIcon toolName={tool.toolName} />
+        <span className="shrink-0 font-mono text-[11px] font-medium text-[var(--text-primary)]">
+          {tool.toolName}
         </span>
-        <span className="ml-auto inline-flex items-center gap-1.5">
-          {durationMs != null && (
+        {summary && (
+          <span className="min-w-0 truncate text-[11px] text-[var(--text-secondary)]">
+            {summary}
+          </span>
+        )}
+        <span className="ml-auto inline-flex shrink-0 items-center gap-1.5 pl-2">
+          {tool.durationMs != null && (
             <span className="text-[10px] text-[var(--text-muted)]">
-              {formatDurationMs(durationMs)}
+              {formatDurationMs(tool.durationMs)}
             </span>
           )}
-          {status === 'started' && (
+          {tool.status === 'started' && (
             <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
           )}
-          {status === 'completed' && (
+          {tool.status === 'completed' && (
             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
           )}
-          {status === 'failed' && <XCircle className="h-3.5 w-3.5 text-rose-400" />}
+          {tool.status === 'failed' && <XCircle className="h-3.5 w-3.5 text-rose-400" />}
         </span>
       </button>
 
-      {expanded && (
-        <div className="space-y-2 border-t border-[var(--border-subtle)] px-3 py-2 font-mono text-[11px]">
-          {input !== undefined && (
+      {expanded && hasDetails && (
+        <div className="space-y-2 border-t border-[var(--border-subtle)]/70 px-3 py-2 font-mono text-[11px]">
+          {tool.input !== undefined && (
             <div>
               <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                 Arguments
               </div>
               <pre className="max-h-48 overflow-auto rounded-lg bg-[var(--code-bg)] p-2 text-[var(--code-text)]">
-                {formatJsonPreview(input)}
+                {formatJsonPreview(tool.input)}
               </pre>
             </div>
           )}
-          {output !== undefined && (
+          {tool.output !== undefined && (
             <div>
               <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                 Result
               </div>
               <pre className="max-h-56 overflow-auto rounded-lg bg-[var(--code-bg)] p-2 text-[var(--code-text)]">
-                {formatJsonPreview(output)}
+                {formatJsonPreview(tool.output)}
               </pre>
             </div>
           )}
-          {error && (
+          {tool.error && (
             <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2 text-rose-400">
-              {error}
+              {tool.error}
             </div>
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ToolGroupRow({ group }: { group: DisplayActivityToolGroup }) {
+  const [expanded, setExpanded] = useState(false);
+
+  const previewTargets = useMemo(() => {
+    const labels: string[] = [];
+    for (const tool of group.tools) {
+      const summary = summarizeToolInput(tool.toolName, tool.input);
+      if (summary) labels.push(summary);
+    }
+    if (labels.length === 0) return '';
+    const shown = labels.slice(0, 2);
+    const remaining = labels.length - shown.length;
+    return remaining > 0 ? `${shown.join(', ')}, +${remaining}` : shown.join(', ');
+  }, [group.tools]);
+
+  return (
+    <div className="rounded-lg border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/60 text-xs">
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        className="flex w-full items-center gap-2 px-2 py-1 text-left transition hover:bg-[var(--bg-subtle)]/50"
+      >
+        {expanded ? (
+          <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+        )}
+        <FolderSearch className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+        <span className="shrink-0 text-[11px] font-medium text-[var(--text-primary)]">
+          {group.label}
+        </span>
+        {previewTargets && (
+          <span className="min-w-0 truncate text-[11px] text-[var(--text-muted)]">
+            {previewTargets}
+          </span>
+        )}
+        <CheckCircle2 className="ml-auto h-3.5 w-3.5 shrink-0 text-emerald-400" />
+      </button>
+
+      {expanded && (
+        <div className="space-y-1 border-t border-[var(--border-subtle)]/60 px-2 py-1.5 pl-4">
+          {group.tools.map((tool) => (
+            <ToolCallRow key={tool.id} tool={tool} compact />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ThoughtRow({ thought, streaming }: { thought: MessageActivityThought; streaming: boolean }) {
+  const [open, setOpen] = useState(false);
+  if (!thought.text.trim()) return null;
+
+  const firstLine = thought.text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  const preview =
+    firstLine && firstLine.length > 72 ? `${firstLine.slice(0, 71).trimEnd()}…` : firstLine;
+
+  return (
+    <div className="rounded-lg border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/50 text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((p) => !p)}
+        className="flex w-full items-center gap-2 px-2 py-1 text-left text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]/50 hover:text-[var(--text-primary)]"
+      >
+        {open ? (
+          <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+        )}
+        <Brain className={`h-3.5 w-3.5 shrink-0 text-indigo-400 ${streaming ? 'animate-pulse' : ''}`} />
+        <span className="shrink-0 font-medium">Reasoning</span>
+        {!open && preview && (
+          <span className="min-w-0 truncate text-[var(--text-muted)]">{preview}</span>
+        )}
+      </button>
+      {open && (
+        <div className="max-h-56 overflow-auto border-t border-[var(--border-subtle)]/70 px-3 py-2 text-xs whitespace-pre-wrap text-[var(--text-secondary)]">
+          {thought.text}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function NoteRow({ note }: { note: MessageActivityNote }) {
+  if (!note.text.trim()) return null;
+  return (
+    <div className="border-l-2 border-[var(--border-strong)] py-0.5 pl-2.5 text-[11px] leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)]">
+      {note.text}
+    </div>
+  );
+}
+
+function ActivityEntryRow({ entry, streaming }: { entry: DisplayActivityEntry; streaming: boolean }) {
+  if (entry.kind === 'note') return <NoteRow note={entry} />;
+  if (entry.kind === 'thought') return <ThoughtRow thought={entry} streaming={streaming} />;
+  if (entry.kind === 'tool_group') return <ToolGroupRow group={entry} />;
+  return <ToolCallRow tool={entry} />;
+}
+
+export interface ActivityBlockProps {
+  items: readonly MessageActivityItem[];
+  streaming: boolean;
+  durationMs?: number | null;
+  turnStartedAt?: string | null;
+  defaultExpanded?: boolean;
+}
+
+const STREAMING_PREVIEW_LIMIT = 4;
+
+export function ActivityBlock({
+  items,
+  streaming,
+  durationMs,
+  turnStartedAt,
+  defaultExpanded = false,
+}: ActivityBlockProps) {
+  const [viewMode, setViewMode] = useState<'collapsed' | 'preview' | 'expanded'>(() => {
+    if (defaultExpanded) return 'expanded';
+    return streaming ? 'preview' : 'collapsed';
+  });
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const previewContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!streaming || !turnStartedAt) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [streaming, turnStartedAt]);
+
+  const entries = useMemo(() => groupActivityForDisplay(items), [items]);
+  const stats = useMemo(() => summarizeActivityStats(items), [items]);
+
+  useEffect(() => {
+    if (streaming && viewMode === 'preview' && previewContainerRef.current) {
+      previewContainerRef.current.scrollTop = previewContainerRef.current.scrollHeight;
+    }
+  }, [streaming, viewMode, entries.length]);
+
+  if (items.length === 0) return null;
+
+  const liveElapsedMs =
+    streaming && turnStartedAt
+      ? Math.max(0, nowMs - new Date(turnStartedAt).getTime())
+      : null;
+
+  const effectiveDurationMs = streaming ? liveElapsedMs : durationMs ?? null;
+
+  const runningSummary = stats.runningTool
+    ? summarizeToolInput(stats.runningTool.toolName, stats.runningTool.input)
+    : null;
+
+  const summaryParts: string[] = [];
+  if (streaming) {
+    if (stats.toolCount === 0 && stats.thoughtCount > 0 && stats.noteCount === 0) {
+      summaryParts.push('Thinking…');
+    } else {
+      const elapsedStr =
+        effectiveDurationMs != null && effectiveDurationMs >= 1000
+          ? ` ${formatDurationMs(effectiveDurationMs)}`
+          : '';
+      summaryParts.push(`Working…${elapsedStr}`);
+    }
+    if (stats.toolCount > 0) {
+      summaryParts.push(`${stats.toolCount} tool ${stats.toolCount === 1 ? 'call' : 'calls'}`);
+    }
+    if (stats.runningTool) {
+      summaryParts.push(
+        runningSummary
+          ? `${stats.runningTool.toolName}: ${runningSummary}`
+          : stats.runningTool.toolName,
+      );
+    }
+  } else {
+    if (effectiveDurationMs != null && effectiveDurationMs > 0) {
+      summaryParts.push(`Worked ${formatDurationMs(effectiveDurationMs)}`);
+    }
+    if (stats.toolCount > 0) {
+      summaryParts.push(`${stats.toolCount} tool ${stats.toolCount === 1 ? 'call' : 'calls'}`);
+    } else if (stats.thoughtCount > 0) {
+      summaryParts.push('Reasoning');
+    } else if (stats.noteCount > 0) {
+      summaryParts.push(`${stats.noteCount} ${stats.noteCount === 1 ? 'step' : 'steps'}`);
+    }
+  }
+
+  const isCollapsed = viewMode === 'collapsed';
+  const isPreview = streaming && viewMode === 'preview';
+  const visibleEntries = isPreview ? entries.slice(-STREAMING_PREVIEW_LIMIT) : entries;
+  const hiddenCount = isPreview ? Math.max(0, entries.length - visibleEntries.length) : 0;
+
+  const handleHeaderToggle = () => {
+    if (streaming) {
+      setViewMode((prev) => {
+        if (prev === 'collapsed') return 'preview';
+        if (prev === 'preview') return entries.length > STREAMING_PREVIEW_LIMIT ? 'expanded' : 'collapsed';
+        return 'collapsed';
+      });
+    } else {
+      setViewMode((prev) => (prev === 'collapsed' ? 'expanded' : 'collapsed'));
+    }
+  };
+
+  return (
+    <div className="mb-2.5 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70">
+      <button
+        type="button"
+        onClick={handleHeaderToggle}
+        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11px] transition hover:bg-[var(--bg-subtle)]/40"
+      >
+        {isCollapsed ? (
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+        ) : (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+        )}
+
+        {streaming ? (
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-400" />
+        ) : stats.failedToolCount > 0 ? (
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+        ) : stats.toolCount > 0 ? (
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+        ) : (
+          <Brain className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+        )}
+
+        <span className="min-w-0 truncate font-medium text-[var(--text-secondary)]">
+          {summaryParts.join(' · ')}
+        </span>
+
+        {stats.failedToolCount > 0 && (
+          <span className="shrink-0 rounded-full bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-400">
+            · {stats.failedToolCount} failed
+          </span>
+        )}
+
+        {streaming && !isCollapsed && entries.length > STREAMING_PREVIEW_LIMIT && (
+          <span className="ml-auto shrink-0 text-[10px] text-indigo-400">
+            {isPreview ? 'Expand all' : 'Collapse'}
+          </span>
+        )}
+      </button>
+
+      {!isCollapsed && (
+        <div
+          ref={previewContainerRef}
+          className={`space-y-1.5 border-t border-[var(--border-subtle)]/70 px-2.5 py-2 ${
+            isPreview ? 'max-h-[200px] overflow-y-auto' : ''
+          }`}
+        >
+          {hiddenCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setViewMode('expanded')}
+              className="w-full rounded-md py-0.5 text-center text-[10px] font-medium text-indigo-400 transition hover:bg-indigo-500/10"
+            >
+              Show {hiddenCount} earlier {hiddenCount === 1 ? 'item' : 'items'}
+            </button>
+          )}
+          {visibleEntries.map((entry) => (
+            <ActivityEntryRow key={entry.id} entry={entry} streaming={streaming} />
+          ))}
         </div>
       )}
     </div>
@@ -183,34 +547,6 @@ function NoticePill({ notice }: { notice: LiveNotice }) {
   );
 }
 
-function ThoughtAccordion({ thought, streaming }: { thought: string; streaming: boolean }) {
-  const [open, setOpen] = useState(false);
-  if (!thought.trim()) return null;
-
-  return (
-    <div className="mb-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60">
-      <button
-        type="button"
-        onClick={() => setOpen((p) => !p)}
-        className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-      >
-        <Brain className={`h-3.5 w-3.5 text-indigo-400 ${streaming ? 'animate-pulse' : ''}`} />
-        <span>{streaming ? 'Thinking…' : 'Reasoning trace'}</span>
-        {open ? (
-          <ChevronDown className="ml-auto h-3.5 w-3.5" />
-        ) : (
-          <ChevronRight className="ml-auto h-3.5 w-3.5" />
-        )}
-      </button>
-      {open && (
-        <div className="max-h-56 overflow-auto border-t border-[var(--border-subtle)] px-3 py-2 text-xs whitespace-pre-wrap text-[var(--text-secondary)]">
-          {thought}
-        </div>
-      )}
-    </div>
-  );
-}
-
 export function ChatView({
   session,
   repo,
@@ -218,6 +554,7 @@ export function ChatView({
   messages,
   streamState,
   loading,
+  providerNameById,
   onQuickPrompt,
   onOpenNewSession,
   onOpenNewRepo,
@@ -234,6 +571,7 @@ export function ChatView({
     messages.length,
     streamState.streamingText.length,
     streamState.liveToolCalls.length,
+    streamState.activity.length,
     streamState.notices.length,
   ]);
 
@@ -250,9 +588,9 @@ export function ChatView({
             Zero-ceremony AI coding, everywhere
           </h2>
           <p className="mt-2 text-sm text-[var(--text-secondary)]">
-            Plan with <code className="font-mono text-indigo-400">/grill-me</code>, dispatch
-            parallel worktrees, fail over automatically across Antigravity, Copilot, Qwen &amp;
-            OpenRouter, and ship to green CI.
+            Think in <span className="font-medium text-amber-400">Plan</span> mode, execute in{' '}
+            <span className="font-medium text-emerald-400">Autopilot</span>, fail over
+            automatically across Antigravity, Copilot, Qwen &amp; OpenRouter, and ship to green CI.
           </p>
 
           <div className="mt-6 grid gap-3 sm:grid-cols-2">
@@ -269,7 +607,7 @@ export function ChatView({
                   New Session
                 </div>
                 <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                  Start a chat, /grill-me discovery, or autopilot build (with or without a repo).
+                  Start a read-only Plan session or an Autopilot build (with or without a repo).
                 </div>
               </div>
             </button>
@@ -318,6 +656,11 @@ export function ChatView({
   }
 
   const isRunning = session.status === 'running' || streamState.isStreaming;
+  const completedAlreadyRendered =
+    Boolean(streamState.completedMessageId) &&
+    messages.some((m) => m.id === streamState.completedMessageId);
+  const showLiveStreamingBubble = isRunning && !completedAlreadyRendered;
+  const liveActivity = deriveLiveActivity(streamState);
 
   return (
     <div className="flex-1 overflow-y-auto px-3 py-4 sm:px-6">
@@ -336,21 +679,24 @@ export function ChatView({
               Ready on {repo?.name ?? 'repository'}
             </div>
             <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
-              Paste screenshots directly into the box below, switch models on the fly, or pick a
-              quick starter:
+              Start in <span className="font-medium text-amber-400">Plan</span> mode to explore and
+              design safely, or switch to{' '}
+              <span className="font-medium text-emerald-400">Autopilot</span> to edit and run
+              builds:
             </p>
             <div className="mt-4 grid gap-2 sm:grid-cols-2">
               {[
                 {
-                  label: '/grill-me a new feature',
+                  label: 'Plan & /grill-me a feature',
                   prompt:
                     '/grill-me Let us design a new feature together and write a clean spec.md before writing code.',
                   mode: 'grill_me' as const,
                 },
                 {
                   label: 'Audit & explain this repo',
-                  prompt: 'Give me a concise architecture overview of this repository and highlight any rough edges.',
-                  mode: 'interactive' as const,
+                  prompt:
+                    'Give me a concise architecture overview of this repository and highlight any rough edges.',
+                  mode: 'grill_me' as const,
                 },
               ].map((starter) => (
                 <button
@@ -412,8 +758,9 @@ export function ChatView({
             );
           }
 
-          const consolidatedTools = consolidateToolEvents(msg.toolEvents);
+          const messageActivity = resolveMessageActivity(msg);
           const hasBubbleContent = msg.content.trim().length > 0 || msg.attachments.length > 0;
+          const providerLabel = resolveProviderName(msg.providerId, providerNameById, 'Assistant');
 
           return (
             <div key={msg.id} className="flex items-start gap-2.5 sm:gap-3">
@@ -423,7 +770,7 @@ export function ChatView({
               <div className="min-w-0 flex-1">
                 <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
                   <span className="font-medium text-[var(--text-secondary)]">
-                    {msg.providerId ?? 'Assistant'}
+                    {providerLabel}
                   </span>
                   {msg.modelId && (
                     <span className="rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px]">
@@ -433,21 +780,11 @@ export function ChatView({
                   <span>{formatRelativeTime(msg.createdAt)}</span>
                 </div>
 
-                {consolidatedTools.length > 0 && (
-                  <div className="mb-2.5 space-y-1.5">
-                    {consolidatedTools.map((tool: ToolEvent) => (
-                      <ToolCallPill
-                        key={tool.toolCallId || tool.id}
-                        toolName={tool.toolName}
-                        status={tool.status}
-                        input={tool.input}
-                        output={tool.output}
-                        error={tool.error}
-                        durationMs={tool.durationMs}
-                      />
-                    ))}
-                  </div>
-                )}
+                <ActivityBlock
+                  items={messageActivity}
+                  streaming={false}
+                  durationMs={msg.turnDurationMs}
+                />
 
                 {hasBubbleContent && (
                   <div className="rounded-2xl rounded-tl-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-[var(--text-primary)] shadow-xs">
@@ -478,7 +815,7 @@ export function ChatView({
         ))}
 
         {/* Live Streaming Assistant Turn */}
-        {isRunning && (
+        {showLiveStreamingBubble && (
           <div className="flex items-start gap-2.5 sm:gap-3">
             <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-indigo-500/40 bg-indigo-500/15 text-indigo-400">
               <Loader2 className="h-4 w-4 animate-spin" />
@@ -486,7 +823,11 @@ export function ChatView({
             <div className="min-w-0 flex-1">
               <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
                 <span className="font-medium text-indigo-400">
-                  {streamState.activeAccountId ?? session.activeProviderId ?? 'Routing turn…'}
+                  {resolveProviderName(
+                    streamState.activeAccountId ?? session.activeProviderId,
+                    providerNameById,
+                    'Routing turn…',
+                  )}
                 </span>
                 {streamState.activeModel && (
                   <span className="rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px]">
@@ -500,23 +841,11 @@ export function ChatView({
                 )}
               </div>
 
-              <ThoughtAccordion thought={streamState.streamingThought} streaming={true} />
-
-              {streamState.liveToolCalls.length > 0 && (
-                <div className="mb-2.5 space-y-1.5">
-                  {streamState.liveToolCalls.map((tool: LiveToolCall) => (
-                    <ToolCallPill
-                      key={tool.toolCallId}
-                      toolName={tool.toolName}
-                      status={tool.status}
-                      input={tool.input}
-                      output={tool.output}
-                      error={tool.error}
-                      durationMs={tool.durationMs}
-                    />
-                  ))}
-                </div>
-              )}
+              <ActivityBlock
+                items={liveActivity}
+                streaming={true}
+                turnStartedAt={streamState.turnStartedAt}
+              />
 
               <div className="rounded-2xl rounded-tl-md border border-indigo-500/30 bg-[var(--bg-surface)] px-4 py-3 text-[var(--text-primary)]">
                 {streamState.streamingText ? (

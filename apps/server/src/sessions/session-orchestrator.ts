@@ -1,8 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { buildHandoffBriefMarkdown } from '@agentmesh/shared';
+import {
+  appendActivityThought,
+  buildHandoffBriefMarkdown,
+  demotePendingTextToNote,
+  finalizeTurnActivity,
+  upsertActivityToolCall,
+  upsertActivityToolResult,
+} from '@agentmesh/shared';
 import type {
   Attachment,
   HarnessType,
+  MessageActivityItem,
   ProjectContextSelection,
   RoutingTier,
   RunnerTurnEvent,
@@ -256,7 +264,7 @@ export class SessionOrchestrator {
           : `Session ${shortId}`);
     const branchName = repo ? (input.branchName ?? `agentmesh/${shortId}`) : null;
     const worktreePath = repo
-      ? (input.worktreePath ?? `/worktrees/${repo.slug}/${sessionId}`)
+      ? (input.worktreePath ?? `/workspaces/sessions/${sessionId}`)
       : (input.worktreePath ?? `/scratch/${sessionId}`);
 
     const session = await this.deps.sessionStore.create({
@@ -591,10 +599,15 @@ export class SessionOrchestrator {
       throw new RepoNotFoundError(session.repoId);
     }
 
+    const repoPat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
+
     return this.deps.runnerDispatcher.requestDiff({
       sessionId: session.id,
-      worktreePath: session.worktreePath ?? `/worktrees/${repo.slug}/${session.id}`,
+      worktreePath: session.worktreePath ?? `/workspaces/sessions/${session.id}`,
+      repoRemoteUrl: repo.cloneUrl,
+      ...(session.branchName ? { branchName: session.branchName } : {}),
       baseBranch: repo.defaultBranch,
+      ...(repoPat ? { githubPat: repoPat } : {}),
       includeUntracked: options.includeUntracked ?? true,
       maxBytes: options.maxBytes,
     });
@@ -653,8 +666,10 @@ export class SessionOrchestrator {
     const finalStatus = latest.mode === 'grill_me' ? 'waiting_user' : 'idle';
     await this.deps.sessionStore.update(sessionId, { status: finalStatus });
 
-    // Send Web Push ONLY on meaningful events (autopilot finished, waiting for user input)
-    if (this.deps.webPushService) {
+    // Send Web Push ONLY on meaningful events (autopilot finished, waiting for user input),
+    // skipping intermediate ship/ci_fix turns where ShipRunner owns completion notifications.
+    const ownedByShipLoop = latest.phase === 'ci_fix' || latest.phase === 'ship';
+    if (this.deps.webPushService && !ownedByShipLoop) {
       if (latest.mode === 'autopilot') {
         await this.deps.webPushService.sendNotification({
           title: `Autopilot finished: ${latest.title}`,
@@ -820,14 +835,36 @@ export class SessionOrchestrator {
       });
 
       const collectedToolEvents: ToolEvent[] = [];
-      let streamedText = '';
+      let activity: MessageActivityItem[] = [];
+      let pendingText = '';
 
       const onRunnerEvent = async (event: RunnerTurnEvent) => {
-        this.deps.eventBus.publish(sessionId, event);
+        if (
+          event.type === 'assistant_delta' ||
+          event.type === 'thought_delta' ||
+          event.type === 'tool_call' ||
+          event.type === 'tool_result' ||
+          event.type === 'artifact_updated'
+        ) {
+          this.deps.eventBus.publish(sessionId, event);
+        }
 
         if (event.type === 'assistant_delta') {
-          streamedText += event.delta;
+          pendingText += event.delta;
+        } else if (event.type === 'thought_delta') {
+          activity = appendActivityThought(activity, event.delta, event.timestamp);
         } else if (event.type === 'tool_call') {
+          if (pendingText.trim().length > 0) {
+            activity = demotePendingTextToNote(activity, pendingText, event.timestamp);
+            pendingText = '';
+          }
+          activity = upsertActivityToolCall(activity, {
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            input: event.input,
+            timestamp: event.timestamp,
+          });
+
           const existingIdx = collectedToolEvents.findIndex(
             (t) => t.toolCallId === event.toolCallId,
           );
@@ -847,6 +884,16 @@ export class SessionOrchestrator {
             collectedToolEvents.push(nextEvent);
           }
         } else if (event.type === 'tool_result') {
+          activity = upsertActivityToolResult(activity, {
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            status: event.status,
+            output: event.output,
+            error: event.error ?? null,
+            durationMs: event.durationMs ?? null,
+            timestamp: event.timestamp,
+          });
+
           const existingIdx = collectedToolEvents.findIndex(
             (t) => t.toolCallId === event.toolCallId,
           );
@@ -882,6 +929,8 @@ export class SessionOrchestrator {
         }
       };
 
+      const repoPat = repo ? await this.deps.repoStore.getDecryptedGithubPat(repo.id) : null;
+
       let resolvedAttachments: {
         turnAttachments: TurnAttachmentInput[];
         unresolvedPaths: string[];
@@ -914,7 +963,7 @@ export class SessionOrchestrator {
             repoRemoteUrl: repo ? repo.cloneUrl : null,
             worktreePath:
               session.worktreePath ??
-              (repo ? `/worktrees/${repo.slug}/${session.id}` : `/scratch/${session.id}`),
+              (repo ? `/workspaces/sessions/${session.id}` : `/scratch/${session.id}`),
             branchName: repo ? (session.branchName ?? `agentmesh/${session.id.slice(0, 8)}`) : null,
             baseBranch: repo ? repo.defaultBranch : null,
             harness: provider.harnessType,
@@ -928,6 +977,7 @@ export class SessionOrchestrator {
             externalSessionId,
             cliProfile,
             baseUrl: provider.baseUrl,
+            ...(repoPat ? { githubPat: repoPat } : {}),
             env: mergedEnv,
             attachmentPaths: resolvedAttachments.unresolvedPaths,
             ...(resolvedAttachments.turnAttachments.length > 0
@@ -983,14 +1033,16 @@ export class SessionOrchestrator {
         const completedAt = this.getNow();
         await this.deps.quotaHealth.recordSuccess(provider.id);
 
-        const finalText = result.finalText ?? streamedText;
+        const finalized = finalizeTurnActivity(activity, pendingText, result.finalText);
         const assistantMessage = await this.deps.sessionStore.appendMessage({
           sessionId: session.id,
           role: 'assistant',
-          content: finalText,
+          content: finalized.content,
           providerId: provider.id,
           modelId: provider.modelId,
           toolEvents: collectedToolEvents,
+          activity: finalized.activity,
+          turnDurationMs: result.durationMs,
         });
 
         const nextNativeMap = { ...session.nativeSessionMap };
@@ -1044,7 +1096,10 @@ export class SessionOrchestrator {
           turnId: work.turnId,
           timestamp: completedAt.toISOString(),
           messageId: assistantMessage.id,
-          content: finalText,
+          content: finalized.content,
+          activity: finalized.activity,
+          toolEvents: collectedToolEvents,
+          turnDurationMs: result.durationMs,
           harness: provider.harnessType,
           accountId: provider.id,
           model: provider.modelId,

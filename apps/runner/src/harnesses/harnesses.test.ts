@@ -479,7 +479,7 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(invocation.env.XDG_CONFIG_HOME).toBe('/root/.config');
   });
 
-  it('agy adapter: passes --dangerously-skip-permissions in interactive mode, correlates tool updates without step_id, and fails empty turn after tool failure', async () => {
+  it('agy adapter: enforces read-only plan mode for interactive/grill_me, correlates tool updates without step_id, and fails empty turn after tool failure', async () => {
     const adapter = new HarnessTurnExecutor({ stateRoot: stateDir }).getAdapter('agy');
     const interactiveInv = await adapter.buildInvocation({
       request: makeTurnRequest(worktreeDir, {
@@ -493,8 +493,9 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       baseEnv: {},
     });
     expect(interactiveInv.args).toContain('--mode');
-    expect(interactiveInv.args).toContain('accept-edits');
-    expect(interactiveInv.args).toContain('--dangerously-skip-permissions');
+    expect(interactiveInv.args).toContain('plan');
+    expect(interactiveInv.args).not.toContain('accept-edits');
+    expect(interactiveInv.args).not.toContain('--dangerously-skip-permissions');
 
     const grillInv = await adapter.buildInvocation({
       request: makeTurnRequest(worktreeDir, {
@@ -507,8 +508,24 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       stateRoot: stateDir,
       baseEnv: {},
     });
+    expect(grillInv.args).toContain('--mode');
     expect(grillInv.args).toContain('plan');
     expect(grillInv.args).not.toContain('--dangerously-skip-permissions');
+
+    const autopilotInv = await adapter.buildInvocation({
+      request: makeTurnRequest(worktreeDir, {
+        harness: 'agy',
+        mode: 'autopilot',
+        model: 'gemini-pro-orchestrator-neon',
+      }),
+      prompt: 'Apply k8s',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+    expect(autopilotInv.args).toContain('--mode');
+    expect(autopilotInv.args).toContain('auto');
+    expect(autopilotInv.args).toContain('--dangerously-skip-permissions');
 
     const stubAgy = await writeStubCli(
       binDir,
@@ -917,5 +934,202 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     } as Partial<TurnExecutionRequest>);
     await executor.executeTurn(req2, () => {}, new AbortController().signal);
     await expect(fs.access(projFilesDir)).rejects.toThrow();
+  });
+
+  it('enforces consistent Plan (read-only) vs Autopilot CLI flags across all 4 harnesses', async () => {
+    const executor = new HarnessTurnExecutor({ stateRoot: stateDir });
+
+    for (const planMode of ['grill_me', 'interactive'] as const) {
+      const copilotPlan = await executor.getAdapter('copilot').buildInvocation({
+        request: makeTurnRequest(worktreeDir, { harness: 'copilot', mode: planMode }),
+        prompt: 'Inspect repo',
+        stagedAttachments: [],
+        stateRoot: stateDir,
+        baseEnv: {},
+      });
+      expect(copilotPlan.args).toContain('--mode');
+      expect(copilotPlan.args).toContain('plan');
+      expect(copilotPlan.args).not.toContain('--allow-all-tools');
+      expect(copilotPlan.args).not.toContain('--autopilot');
+
+      const claudePlan = await executor.getAdapter('claude').buildInvocation({
+        request: makeTurnRequest(worktreeDir, { harness: 'claude', mode: planMode }),
+        prompt: 'Inspect repo',
+        stagedAttachments: [],
+        stateRoot: stateDir,
+        baseEnv: {},
+      });
+      expect(claudePlan.args).toContain('--permission-mode');
+      expect(claudePlan.args).toContain('plan');
+      expect(claudePlan.args).not.toContain('--dangerously-skip-permissions');
+
+      const codexPlan = await executor.getAdapter('codex').buildInvocation({
+        request: makeTurnRequest(worktreeDir, { harness: 'codex', mode: planMode }),
+        prompt: 'Inspect repo',
+        stagedAttachments: [],
+        stateRoot: stateDir,
+        baseEnv: {},
+      });
+      expect(codexPlan.args).toContain('--sandbox');
+      expect(codexPlan.args).toContain('read-only');
+      expect(codexPlan.args).not.toContain('--full-auto');
+      expect(codexPlan.args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
+
+      const agyPlan = await executor.getAdapter('agy').buildInvocation({
+        request: makeTurnRequest(worktreeDir, { harness: 'agy', mode: planMode }),
+        prompt: 'Inspect repo',
+        stagedAttachments: [],
+        stateRoot: stateDir,
+        baseEnv: {},
+      });
+      expect(agyPlan.args).toContain('--mode');
+      expect(agyPlan.args).toContain('plan');
+      expect(agyPlan.args).not.toContain('accept-edits');
+      expect(agyPlan.args).not.toContain('--dangerously-skip-permissions');
+    }
+
+    const codexAutopilotBypass = await executor.getAdapter('codex').buildInvocation({
+      request: makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        mode: 'autopilot',
+        env: { CODEX_BYPASS_SANDBOX: 'true' },
+      }),
+      prompt: 'Implement',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+    expect(codexAutopilotBypass.args).toContain('--dangerously-bypass-approvals-and-sandbox');
+    expect(codexAutopilotBypass.args).not.toContain('--sandbox');
+  });
+
+  it('separates multi-step turns cleanly and returns only the clean post-tool final reply across all 4 harnesses', async () => {
+    const executor = new HarnessTurnExecutor({ stateRoot: stateDir });
+
+    // 1. Copilot: delta narration -> tool -> delta narration -> tool -> non-delta assistant.message + consecutive step
+    {
+      const events: RunnerTurnEvent[] = [];
+      const parser = executor.getAdapter('copilot').createOutputParser({
+        request: makeTurnRequest(worktreeDir, { harness: 'copilot' }),
+        emit: (e) => events.push(e),
+        messageId: 'msg-cop-1',
+      });
+      const lines = [
+        { type: 'assistant.message_delta', data: { deltaContent: 'Checking the API.' } },
+        { type: 'assistant.message', data: { content: 'Checking the API.' } },
+        { type: 'tool.execution_start', data: { toolCallId: 't1', toolName: 'view', arguments: { path: 'a.ts' } } },
+        { type: 'tool.execution_complete', data: { toolCallId: 't1', toolName: 'view', success: true, result: 'ok' } },
+        { type: 'assistant.message_delta', data: { deltaContent: 'Now checking tests.' } },
+        { type: 'tool.execution_start', data: { toolCallId: 't2', toolName: 'bash', arguments: { cmd: 'npm test' } } },
+        { type: 'tool.execution_complete', data: { toolCallId: 't2', toolName: 'bash', success: true, result: 'pass' } },
+        { type: 'assistant.message', data: { content: 'Got it, tests pass.' } },
+        { type: 'assistant.message_delta', data: { deltaContent: 'Ready to ship.' } },
+        { type: 'assistant.message', data: { content: 'Ready to ship.' } },
+      ];
+      for (const l of lines) parser.feedStdoutLine(JSON.stringify(l));
+      const summary = parser.finalize(0, null);
+
+      expect(summary.finalText).toBe('Got it, tests pass.\n\nReady to ship.');
+      const streamed = events
+        .filter((e) => e.type === 'assistant_delta')
+        .map((e) => e.delta)
+        .join('');
+      expect(streamed).toContain('Got it, tests pass.\n\nReady to ship.');
+      expect(streamed).not.toContain('pass.Ready');
+    }
+
+    // 2. Claude: streamed narration -> tool_use -> non-streamed narration -> tool_use -> final reply
+    {
+      const events: RunnerTurnEvent[] = [];
+      const parser = executor.getAdapter('claude').createOutputParser({
+        request: makeTurnRequest(worktreeDir, { harness: 'claude' }),
+        emit: (e) => events.push(e),
+        messageId: 'msg-claude-1',
+      });
+      const lines = [
+        { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Inspecting files.' } } },
+        {
+          type: 'assistant',
+          message: {
+            content: [
+              { type: 'text', text: 'Inspecting files.' },
+              { type: 'tool_use', id: 'tu1', name: 'Read', input: { path: 'x.ts' } },
+            ],
+          },
+        },
+        { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'ok' }] } },
+        {
+          type: 'assistant',
+          message: {
+            content: [
+              { type: 'text', text: 'Running build now.' },
+              { type: 'tool_use', id: 'tu2', name: 'Bash', input: { command: 'npm run build' } },
+            ],
+          },
+        },
+        { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu2', content: 'built' }] } },
+        {
+          type: 'assistant',
+          message: {
+            content: [{ type: 'text', text: 'Build succeeded cleanly.' }],
+          },
+        },
+      ];
+      for (const l of lines) parser.feedStdoutLine(JSON.stringify(l));
+      const summary = parser.finalize(0, null);
+      expect(summary.finalText).toBe('Build succeeded cleanly.');
+    }
+
+    // 3. Codex: narration -> tool -> narration -> tool -> two consecutive final messages
+    {
+      const events: RunnerTurnEvent[] = [];
+      const parser = executor.getAdapter('codex').createOutputParser({
+        request: makeTurnRequest(worktreeDir, { harness: 'codex' }),
+        emit: (e) => events.push(e),
+        messageId: 'msg-codex-1',
+      });
+      const lines = [
+        { type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Checking git diff.' } },
+        { type: 'item.started', item: { id: 'c1', type: 'command_execution', command: 'git diff' } },
+        { type: 'item.completed', item: { id: 'c1', type: 'command_execution', command: 'git diff', exit_code: 0, status: 'completed' } },
+        { type: 'item.completed', item: { id: 'm2', type: 'agent_message', text: 'Running unit tests.' } },
+        { type: 'item.started', item: { id: 'c2', type: 'command_execution', command: 'npm test' } },
+        { type: 'item.completed', item: { id: 'c2', type: 'command_execution', command: 'npm test', exit_code: 0, status: 'completed' } },
+        { type: 'item.completed', item: { id: 'm3', type: 'agent_message', text: 'All tests passed.' } },
+        { type: 'item.completed', item: { id: 'm4', type: 'agent_message', text: 'No regressions found.' } },
+      ];
+      for (const l of lines) parser.feedStdoutLine(JSON.stringify(l));
+      const summary = parser.finalize(0, null);
+      expect(summary.finalText).toBe('All tests passed.\n\nNo regressions found.');
+    }
+
+    // 4. Agy: narration -> tool -> narration -> tool -> final reply + fallback when no text follows final tool
+    {
+      const parser = executor.getAdapter('agy').createOutputParser({
+        request: makeTurnRequest(worktreeDir, { harness: 'agy' }),
+        emit: () => {},
+        messageId: 'msg-agy-1',
+      });
+      const lines = [
+        { event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'Opening file.', state: 'DONE' } },
+        { event: 'step_update', step_update: { step_type: 'tool', step_id: 's1', tool_name: 'read_file', state: 'RUNNING', tool_info: {} } },
+        { event: 'step_update', step_update: { step_type: 'tool', step_id: 's1', tool_name: 'read_file', state: 'DONE', tool_info: { output: 'ok' } } },
+        { event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'Editing config.', state: 'DONE' } },
+        { event: 'step_update', step_update: { step_type: 'tool', step_id: 's2', tool_name: 'edit_file', state: 'RUNNING', tool_info: {} } },
+        { event: 'step_update', step_update: { step_type: 'tool', step_id: 's2', tool_name: 'edit_file', state: 'DONE', tool_info: { output: 'ok' } } },
+        { event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'Config updated.', state: 'DONE' } },
+      ];
+      for (const l of lines) parser.feedStdoutLine(JSON.stringify(l));
+      expect(parser.finalize(0, null).finalText).toBe('Config updated.');
+
+      // Fallback to last non-empty step when no text follows the final tool
+      const fallbackParser = executor.getAdapter('agy').createOutputParser({
+        request: makeTurnRequest(worktreeDir, { harness: 'agy' }),
+        emit: () => {},
+        messageId: 'msg-agy-2',
+      });
+      for (const l of lines.slice(0, 6)) fallbackParser.feedStdoutLine(JSON.stringify(l));
+      expect(fallbackParser.finalize(0, null).finalText).toBe('Editing config.');
+    }
   });
 });

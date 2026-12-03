@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Attachment, SessionMode } from '@agentmesh/shared';
+import { normalizeSessionMode, type Attachment, type SessionMode } from '@agentmesh/shared';
 import {
   ChevronDown,
   Cpu,
@@ -38,9 +38,8 @@ export interface ComposerProps {
   onCancel: () => Promise<void>;
 }
 
-const MODE_CHIPS: Array<{ value: SessionMode; label: string; icon: 'chat' | 'grill' | 'auto' }> = [
-  { value: 'interactive', label: 'Chat', icon: 'chat' },
-  { value: 'grill_me', label: '/grill-me', icon: 'grill' },
+const MODE_CHIPS: Array<{ value: 'grill_me' | 'autopilot'; label: string; icon: 'plan' | 'auto' }> = [
+  { value: 'grill_me', label: 'Plan', icon: 'plan' },
   { value: 'autopilot', label: 'Autopilot', icon: 'auto' },
 ];
 
@@ -172,24 +171,20 @@ export function Composer({
     .map((a) => a.attachment)
     .filter((a): a is Attachment => Boolean(a));
 
+  const normalizedMode = normalizeSessionMode(session.mode);
+
   const canSend = (text.trim().length > 0 || readyAttachments.length > 0) && !uploadingAny && !sending;
 
   const handleSubmit = async () => {
     if (!canSend) return;
-    const rawContent = text.trim() || '(Attached screenshot)';
-    const content =
-      session.mode === 'grill_me' &&
-      !rawContent.startsWith('/grill-me') &&
-      !rawContent.startsWith('/ship')
-        ? `/grill-me ${rawContent}`
-        : rawContent;
+    const content = text.trim() || '(Attached screenshot)';
 
     setSending(true);
     try {
       await onSend({
         content,
         attachments: readyAttachments,
-        mode: session.mode,
+        mode: normalizedMode,
         routingOverride: session.routingOverride,
       });
       setText('');
@@ -222,23 +217,21 @@ export function Composer({
           {/* Mode Chips */}
           <div className="inline-flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
             {MODE_CHIPS.map((chip) => {
-              const active = session.mode === chip.value;
+              const active = normalizedMode === chip.value;
               return (
                 <button
                   key={chip.value}
                   type="button"
                   onClick={() => void onChangeMode(chip.value)}
-                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
                     active
                       ? chip.value === 'grill_me'
                         ? 'bg-amber-500/20 text-amber-400'
-                        : chip.value === 'autopilot'
-                          ? 'bg-emerald-500/20 text-emerald-400'
-                          : 'bg-indigo-500/20 text-indigo-400'
+                        : 'bg-emerald-500/20 text-emerald-400'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  {chip.icon === 'grill' && <Sparkles className="h-3 w-3" />}
+                  {chip.icon === 'plan' && <Sparkles className="h-3 w-3" />}
                   {chip.icon === 'auto' && <Rocket className="h-3 w-3" />}
                   <span>{chip.label}</span>
                 </button>
@@ -446,9 +439,9 @@ export function Composer({
             placeholder={
               isRunning
                 ? 'Steer or queue follow-up while agent runs… (paste screenshots anytime)'
-                : session.mode === 'grill_me'
-                  ? 'Describe what to design — agent will grill you & draft spec.md…'
-                  : 'Message AgentMesh… (paste screenshots, /grill-me, or /ship)'
+                : normalizedMode === 'grill_me'
+                  ? 'Plan, discuss, or ask questions (read-only — use /grill-me for deep discovery)…'
+                  : 'Message AgentMesh in Autopilot… (paste screenshots, /grill-me, or /ship)'
             }
             className="max-h-44 min-h-[40px] flex-1 resize-none bg-transparent py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />

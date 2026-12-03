@@ -60,6 +60,7 @@ describe('Postgres SQL migration runner', () => {
       '0000_init.sql',
       '0001_global_github_pats.sql',
       '0002_projects.sql',
+      '0003_message_activity.sql',
     ]);
     expect(first.skipped).toEqual([]);
     expect(fake.isReleased()).toBe(true);
@@ -74,6 +75,9 @@ describe('Postgres SQL migration runner', () => {
     expect(
       fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS push_subscriptions')),
     ).toBe(true);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS activity'))).toBe(
+      true,
+    );
 
     const second = await runMigrations(fake.pool);
     expect(second.applied).toEqual([]);
@@ -81,11 +85,12 @@ describe('Postgres SQL migration runner', () => {
       '0000_init.sql',
       '0001_global_github_pats.sql',
       '0002_projects.sql',
+      '0003_message_activity.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
   });
 
-  it('contains all 9 required tables in drizzle/0000_init.sql, global PAT DDL in 0001, and projects DDL in 0002', async () => {
+  it('contains all 9 required tables in drizzle/0000_init.sql, global PAT DDL in 0001, projects DDL in 0002, and activity DDL in 0003', async () => {
     const sqlPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../drizzle/0000_init.sql');
     const ddl = await readFile(sqlPath, 'utf8');
 
@@ -133,5 +138,13 @@ describe('Postgres SQL migration runner', () => {
     expect(projectsDdl).toContain('ALTER COLUMN repo_id DROP NOT NULL');
     expect(projectsDdl).toContain('project_context_selection');
     expect(projectsDdl).toContain('projects_v2_legacy');
+
+    const activityMigrationPath = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      '../../drizzle/0003_message_activity.sql',
+    );
+    const activityDdl = await readFile(activityMigrationPath, 'utf8');
+    expect(activityDdl).toContain('ALTER TABLE messages ADD COLUMN IF NOT EXISTS activity');
+    expect(activityDdl).toContain('ALTER TABLE messages ADD COLUMN IF NOT EXISTS turn_duration_ms');
   });
 });

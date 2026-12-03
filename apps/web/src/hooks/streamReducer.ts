@@ -1,9 +1,14 @@
-import type {
-  HarnessType,
-  RoutingTier,
-  RunnerTurnEvent,
-  RunnerTurnEventType,
-  SessionPhase,
+import {
+  appendActivityThought,
+  demotePendingTextToNote,
+  upsertActivityToolCall,
+  upsertActivityToolResult,
+  type HarnessType,
+  type MessageActivityItem,
+  type RoutingTier,
+  type RunnerTurnEvent,
+  type RunnerTurnEventType,
+  type SessionPhase,
 } from '@agentmesh/shared';
 
 export interface LiveToolCall {
@@ -30,6 +35,8 @@ export interface LiveNotice {
 export interface LiveStreamState {
   isStreaming: boolean;
   activeTurnId: string | null;
+  turnStartedAt: string | null;
+  completedMessageId: string | null;
   activeHarness: HarnessType | null;
   activeAccountId: string | null;
   activeModel: string | null;
@@ -38,6 +45,8 @@ export interface LiveStreamState {
   streamingText: string;
   streamingThought: string;
   liveToolCalls: LiveToolCall[];
+  activity: MessageActivityItem[];
+  seenEventIds: string[];
   notices: LiveNotice[];
   lastError: string | null;
   lastUsage: {
@@ -47,6 +56,14 @@ export interface LiveStreamState {
     model: string;
     accountId: string;
   } | null;
+}
+
+const MAX_SEEN_EVENT_IDS = 500;
+
+function recordEventId(seen: readonly string[], eventId?: string): string[] {
+  if (!eventId) return [...seen];
+  const next = [...seen, eventId];
+  return next.length > MAX_SEEN_EVENT_IDS ? next.slice(-MAX_SEEN_EVENT_IDS) : next;
 }
 
 export const SSE_EVENT_TYPES: readonly RunnerTurnEventType[] = [
@@ -70,6 +87,8 @@ export function createInitialStreamState(): LiveStreamState {
   return {
     isStreaming: false,
     activeTurnId: null,
+    turnStartedAt: null,
+    completedMessageId: null,
     activeHarness: null,
     activeAccountId: null,
     activeModel: null,
@@ -78,6 +97,8 @@ export function createInitialStreamState(): LiveStreamState {
     streamingText: '',
     streamingThought: '',
     liveToolCalls: [],
+    activity: [],
+    seenEventIds: [],
     notices: [],
     lastError: null,
     lastUsage: null,
@@ -85,12 +106,20 @@ export function createInitialStreamState(): LiveStreamState {
 }
 
 export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent): LiveStreamState {
+  if (event.eventId && state.seenEventIds.includes(event.eventId)) {
+    return state;
+  }
+
+  const seenEventIds = recordEventId(state.seenEventIds, event.eventId);
+
   switch (event.type) {
     case 'turn_started':
       return {
         ...state,
         isStreaming: true,
         activeTurnId: event.turnId,
+        turnStartedAt: event.timestamp,
+        completedMessageId: null,
         activeHarness: event.harness,
         activeAccountId: event.accountId,
         activeModel: event.model,
@@ -99,6 +128,8 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         streamingText: '',
         streamingThought: '',
         liveToolCalls: [],
+        activity: [],
+        seenEventIds: event.eventId ? [event.eventId] : [],
         lastError: null,
       };
 
@@ -107,7 +138,9 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         ...state,
         isStreaming: true,
         activeTurnId: state.activeTurnId ?? event.turnId,
+        turnStartedAt: state.turnStartedAt ?? event.timestamp,
         streamingText: state.streamingText + event.delta,
+        seenEventIds,
       };
 
     case 'thought_delta':
@@ -115,17 +148,23 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         ...state,
         isStreaming: true,
         activeTurnId: state.activeTurnId ?? event.turnId,
+        turnStartedAt: state.turnStartedAt ?? event.timestamp,
         streamingThought: state.streamingThought + event.delta,
+        activity: appendActivityThought(state.activity, event.delta, event.timestamp),
+        seenEventIds,
       };
 
     case 'assistant_message':
       return {
         ...state,
+        completedMessageId: event.messageId,
         activeHarness: event.harness,
         activeAccountId: event.accountId,
         activeModel: event.model,
         streamingText: event.content,
         streamingThought: event.thought ?? state.streamingThought,
+        activity: event.activity ?? state.activity,
+        seenEventIds,
       };
 
     case 'tool_call': {
@@ -141,10 +180,27 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         existingIdx >= 0
           ? state.liveToolCalls.map((t, idx) => (idx === existingIdx ? { ...t, ...nextCall } : t))
           : [...state.liveToolCalls, nextCall];
+
+      const hasPendingText = state.streamingText.trim().length > 0;
+      const activityAfterNote = hasPendingText
+        ? demotePendingTextToNote(state.activity, state.streamingText, event.timestamp)
+        : state.activity;
+      const activity = upsertActivityToolCall(activityAfterNote, {
+        toolCallId: event.toolCallId,
+        toolName: event.toolName,
+        input: event.input,
+        timestamp: event.timestamp,
+      });
+
       return {
         ...state,
         isStreaming: true,
+        activeTurnId: state.activeTurnId ?? event.turnId,
+        turnStartedAt: state.turnStartedAt ?? event.timestamp,
+        streamingText: hasPendingText ? '' : state.streamingText,
         liveToolCalls,
+        activity,
+        seenEventIds,
       };
     }
 
@@ -175,9 +231,22 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
                 timestamp: event.timestamp,
               },
             ];
+
+      const activity = upsertActivityToolResult(state.activity, {
+        toolCallId: event.toolCallId,
+        toolName: event.toolName,
+        status: event.status,
+        output: event.output,
+        error: event.error ?? null,
+        durationMs: event.durationMs ?? null,
+        timestamp: event.timestamp,
+      });
+
       return {
         ...state,
         liveToolCalls,
+        activity,
+        seenEventIds,
       };
     }
 
@@ -200,6 +269,7 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
       return {
         ...state,
         notices: [...state.notices.slice(-19), notice],
+        seenEventIds,
       };
     }
 
@@ -218,6 +288,7 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         activeHarness: event.toHarness,
         activeModel: event.toModel,
         notices: [...state.notices.slice(-19), notice],
+        seenEventIds,
       };
     }
 
@@ -231,6 +302,7 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
           model: event.model,
           accountId: event.accountId,
         },
+        seenEventIds,
       };
 
     case 'turn_completed':
@@ -238,10 +310,14 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         ...state,
         isStreaming: false,
         activeTurnId: null,
+        turnStartedAt: null,
+        completedMessageId: null,
         streamingText: '',
         streamingThought: '',
         liveToolCalls: [],
+        activity: [],
         lastError: null,
+        seenEventIds,
       };
 
     case 'turn_failed':
@@ -249,7 +325,10 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         ...state,
         isStreaming: false,
         activeTurnId: null,
+        turnStartedAt: null,
+        completedMessageId: null,
         lastError: event.error,
+        seenEventIds,
       };
 
     case 'turn_cancelled':
@@ -257,12 +336,18 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         ...state,
         isStreaming: false,
         activeTurnId: null,
+        turnStartedAt: null,
+        completedMessageId: null,
         lastError: event.reason ? `Cancelled: ${event.reason}` : null,
+        seenEventIds,
       };
 
     case 'artifact_updated':
     case 'ship_updated':
-      return state;
+      return {
+        ...state,
+        seenEventIds,
+      };
 
     default:
       return state;

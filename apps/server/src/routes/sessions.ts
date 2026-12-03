@@ -14,7 +14,7 @@ import { z } from 'zod';
 import type { ProjectStore } from '../projects/project-store.js';
 import type { RepoStore } from '../repos/repo-service.js';
 import { RunnerRpcTimeoutError, RunnerUnavailableError } from '../runner/runner-hub.js';
-import type { SessionEventBus } from '../sessions/event-bus.js';
+import type { SessionEventBus, SessionEventEnvelope } from '../sessions/event-bus.js';
 import {
   ProjectNotFoundError,
   RepoNotFoundError,
@@ -267,12 +267,51 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
 
     reply.raw.write(`: connected ${session.id}\n\n`);
 
-    const unsubscribe = deps.eventBus.subscribe(session.id, (envelope) => {
+    const headerLastEventId = request.headers['last-event-id'];
+    const queryLastEventId = (request.query as { lastEventId?: unknown } | undefined)?.lastEventId;
+    const lastEventId =
+      (typeof headerLastEventId === 'string' && headerLastEventId.trim().length > 0
+        ? headerLastEventId.trim()
+        : Array.isArray(headerLastEventId) && headerLastEventId[0]?.trim()
+          ? headerLastEventId[0].trim()
+          : undefined) ??
+      (typeof queryLastEventId === 'string' && queryLastEventId.trim().length > 0
+        ? queryLastEventId.trim()
+        : undefined);
+
+    const writeEnvelope = (envelope: SessionEventEnvelope) => {
       if (reply.raw.writableEnded) return;
       reply.raw.write(
         `id: ${envelope.id}\nevent: ${envelope.event.type}\ndata: ${JSON.stringify(envelope.event)}\n\n`,
       );
+    };
+
+    let replaying = true;
+    const queuedDuringReplay: SessionEventEnvelope[] = [];
+    const sentEventIds = new Set<string>();
+
+    const unsubscribe = deps.eventBus.subscribe(session.id, (envelope) => {
+      if (replaying) {
+        queuedDuringReplay.push(envelope);
+        return;
+      }
+      writeEnvelope(envelope);
     });
+
+    const replayEvents = deps.eventBus.getReplayEvents(session.id, lastEventId);
+    for (const envelope of replayEvents) {
+      sentEventIds.add(envelope.id);
+      writeEnvelope(envelope);
+    }
+
+    for (const envelope of queuedDuringReplay) {
+      if (sentEventIds.has(envelope.id)) continue;
+      sentEventIds.add(envelope.id);
+      writeEnvelope(envelope);
+    }
+    queuedDuringReplay.length = 0;
+    sentEventIds.clear();
+    replaying = false;
 
     const heartbeat = setInterval(() => {
       if (reply.raw.writableEnded) return;

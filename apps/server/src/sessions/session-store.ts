@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type {
   ArtifactKind,
   Attachment,
+  MessageActivityItem,
   MessageRole,
   ProjectContextSelection,
   SessionMode,
@@ -54,6 +55,8 @@ export interface MessageDto {
   providerId: string | null;
   modelId: string | null;
   toolEvents: ToolEvent[];
+  activity: MessageActivityItem[];
+  turnDurationMs: number | null;
   createdAt: string;
 }
 
@@ -115,6 +118,8 @@ export interface AppendMessageInput {
   providerId?: string | null;
   modelId?: string | null;
   toolEvents?: ToolEvent[];
+  activity?: MessageActivityItem[];
+  turnDurationMs?: number | null;
 }
 
 export interface UpsertArtifactInput {
@@ -208,6 +213,8 @@ function messageRowToDto(row: MessageRow): MessageDto {
     providerId: row.providerId ?? null,
     modelId: row.modelId ?? null,
     toolEvents: row.toolEvents ?? [],
+    activity: row.activity ?? [],
+    turnDurationMs: row.turnDurationMs ?? null,
     createdAt: row.createdAt.toISOString(),
   };
 }
@@ -404,6 +411,8 @@ export class DrizzleSessionStore implements SessionStore {
         providerId: input.providerId ?? null,
         modelId: input.modelId ?? null,
         toolEvents: input.toolEvents ?? [],
+        activity: input.activity ?? [],
+        turnDurationMs: input.turnDurationMs ?? null,
         createdAt: new Date(),
       })
       .returning();
@@ -647,6 +656,8 @@ export class InMemorySessionStore implements SessionStore {
       providerId: input.providerId ?? null,
       modelId: input.modelId ?? null,
       toolEvents: input.toolEvents ? [...input.toolEvents] : [],
+      activity: input.activity ? structuredClone(input.activity) : [],
+      turnDurationMs: input.turnDurationMs ?? null,
       createdAt: new Date().toISOString(),
     };
     const list = this.messageRows.get(input.sessionId) ?? [];

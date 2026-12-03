@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { TurnUsageSummary } from '@agentmesh/shared';
+import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
 import {
   sanitizeProfileSegment,
   type CliHarnessAdapter,
@@ -198,12 +198,10 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
       args.push('--model', request.model.trim());
     }
 
-    if (request.mode === 'autopilot') {
+    if (isAutopilotMode(request.mode)) {
       args.push('--allow-all-tools', '--autopilot');
-    } else if (request.mode === 'grill_me') {
-      args.push('--mode', 'plan');
     } else {
-      args.push('--allow-all-tools');
+      args.push('--mode', 'plan');
     }
 
     args.push('--no-color', '--output-format', 'json', '--stream', 'on', '-p', prompt);
@@ -230,7 +228,9 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
 
   createOutputParser(ctx: HarnessParserContext): HarnessOutputParser {
     const { request, emit, messageId } = ctx;
-    const textChunks: string[] = [];
+    let currentStepChunks: string[] = [];
+    const completedSteps: string[] = [];
+    let postToolSteps: string[] = [];
     const thoughtChunks: string[] = [];
     const toolNamesById = new Map<string, string>();
 
@@ -238,8 +238,47 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
     let latestUsage: TurnUsageSummary | undefined;
     let emittedUsage = false;
     let errorMessage: string | null = null;
-    let sawDeltas = false;
+    let sawStepDeltas = false;
+    let sawAnyTool = false;
+    let sawToolSinceLastText = false;
     let toolSeq = 0;
+
+    const commitCurrentStep = () => {
+      if (currentStepChunks.length > 0) {
+        const text = currentStepChunks.join('').trim();
+        if (text) {
+          completedSteps.push(text);
+          postToolSteps.push(text);
+        }
+        currentStepChunks = [];
+      }
+      sawStepDeltas = false;
+    };
+
+    const onToolBoundary = () => {
+      commitCurrentStep();
+      sawAnyTool = true;
+      sawToolSinceLastText = true;
+      postToolSteps = [];
+    };
+
+    const emitTextDelta = (delta: string, isRawLine = false) => {
+      const needsStepSeparator =
+        currentStepChunks.length === 0 &&
+        postToolSteps.length > 0 &&
+        !sawToolSinceLastText;
+      sawToolSinceLastText = false;
+      const emittedDelta = isRawLine ? `${delta}\n` : delta;
+      currentStepChunks.push(emittedDelta);
+      emit({
+        type: 'assistant_delta',
+        sessionId: request.sessionId,
+        turnId: request.turnId,
+        messageId,
+        delta: needsStepSeparator ? `\n\n${emittedDelta}` : emittedDelta,
+        timestamp: new Date().toISOString(),
+      });
+    };
 
     const recordUsage = (raw: unknown) => {
       const rec = asRecord(raw);
@@ -293,15 +332,7 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
         }
 
         if (!looksLikeRawJsonBlob(trimmed)) {
-          textChunks.push(rawLine);
-          emit({
-            type: 'assistant_delta',
-            sessionId: request.sessionId,
-            turnId: request.turnId,
-            messageId,
-            delta: `${rawLine}\n`,
-            timestamp: new Date().toISOString(),
-          });
+          emitTextDelta(rawLine, true);
           return;
         }
 
@@ -344,16 +375,8 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
             asString(data.content) ??
             asString(root.delta);
           if (delta) {
-            sawDeltas = true;
-            textChunks.push(delta);
-            emit({
-              type: 'assistant_delta',
-              sessionId: request.sessionId,
-              turnId: request.turnId,
-              messageId,
-              delta,
-              timestamp: new Date().toISOString(),
-            });
+            sawStepDeltas = true;
+            emitTextDelta(delta);
           }
           return;
         }
@@ -385,17 +408,10 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
 
         if (type === 'assistant.message' || type === 'message' || type === 'assistant') {
           const content = asString(data.content) ?? asString(root.content);
-          if (content && !sawDeltas) {
-            textChunks.push(content);
-            emit({
-              type: 'assistant_delta',
-              sessionId: request.sessionId,
-              turnId: request.turnId,
-              messageId,
-              delta: content,
-              timestamp: new Date().toISOString(),
-            });
+          if (content && !sawStepDeltas) {
+            emitTextDelta(content);
           }
+          commitCurrentStep();
           if (data.usage ?? root.usage) {
             recordUsage(data.usage ?? root.usage);
           }
@@ -403,6 +419,7 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
         }
 
         if (type === 'tool.execution_start' || type === 'tool_call') {
+          onToolBoundary();
           toolSeq += 1;
           const toolCallId =
             asString(data.toolCallId) ??
@@ -469,16 +486,9 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
           }
           const content =
             asString(data.content) ?? asString(data.result) ?? asString(root.result);
-          if (content && textChunks.length === 0) {
-            textChunks.push(content);
-            emit({
-              type: 'assistant_delta',
-              sessionId: request.sessionId,
-              turnId: request.turnId,
-              messageId,
-              delta: content,
-              timestamp: new Date().toISOString(),
-            });
+          if (content && currentStepChunks.length === 0 && completedSteps.length === 0) {
+            emitTextDelta(content);
+            commitCurrentStep();
           }
           return;
         }
@@ -495,8 +505,12 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
       },
 
       finalize(): HarnessParseSummary {
+        commitCurrentStep();
+        const finalText = sawAnyTool
+          ? postToolSteps.join('\n\n') || completedSteps[completedSteps.length - 1] || ''
+          : completedSteps.join('\n\n');
         return {
-          finalText: textChunks.join('').trim(),
+          finalText,
           thought: thoughtChunks.join('').trim() || null,
           externalSessionId,
           usage: latestUsage,

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type {
-  Attachment,
-  ProjectContextSelection,
-  RoutingTier,
-  SessionMode,
-  ShipPolicyMode,
+import {
+  normalizeSessionMode,
+  type Attachment,
+  type ProjectContextSelection,
+  type RoutingTier,
+  type SessionMode,
+  type ShipPolicyMode,
 } from '@agentmesh/shared';
 import { AlertCircle, X } from 'lucide-react';
 import { apiClient } from './api/client';
@@ -421,7 +422,10 @@ function WorkspaceShell() {
   }, [rightDrawerOpen, rightDrawerTab, activeSessionId, refreshDiff, refreshShip]);
 
   // Live SSE Stream
-  const { streamState, connectionState } = useSessionStream(activeSessionId, token, {
+  const { streamState, connectionState } = useSessionStream(
+    authenticated ? activeSessionId : null,
+    token,
+    {
     onTurnStarted: (ev) => {
       setSessions((prev) =>
         prev.map((s) =>
@@ -430,6 +434,28 @@ function WorkspaceShell() {
             : s,
         ),
       );
+    },
+    onAssistantMessage: (ev) => {
+      setMessages((prev) => {
+        const nextMsg: MessageDto = {
+          id: ev.messageId,
+          sessionId: ev.sessionId,
+          role: 'assistant',
+          content: ev.content,
+          attachments: [],
+          providerId: ev.accountId,
+          modelId: ev.model,
+          toolEvents: ev.toolEvents ?? [],
+          activity: ev.activity ?? [],
+          turnDurationMs: ev.turnDurationMs ?? null,
+          createdAt: ev.timestamp,
+        };
+        const idx = prev.findIndex((m) => m.id === ev.messageId);
+        if (idx >= 0) {
+          return prev.map((m, i) => (i === idx ? { ...m, ...nextMsg } : m));
+        }
+        return [...prev, nextMsg];
+      });
     },
     onArtifactUpdated: (ev) => {
       setArtifacts((prev) => {
@@ -525,6 +551,14 @@ function WorkspaceShell() {
       (p.effectiveHealthState === 'cooldown' || p.effectiveHealthState === 'degraded'),
   ).length;
 
+  const providerNameById = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const item of providerStatuses) {
+      map[item.provider.id] = item.provider.name;
+    }
+    return map;
+  }, [providerStatuses]);
+
   // Actions
   const handleChangeWorkHours = async (override: WorkHoursOverride) => {
     setWorkHoursBusy(true);
@@ -569,9 +603,10 @@ function WorkspaceShell() {
   const handleChangeMode = async (mode: SessionMode) => {
     if (!activeSession) return;
     try {
+      const normalized = normalizeSessionMode(mode);
       const updated = await apiClient.updateSession(activeSession.id, {
-        mode,
-        phase: mode === 'grill_me' ? 'grill_me' : mode === 'autopilot' ? 'implement' : 'chat',
+        mode: normalized,
+        phase: normalized === 'autopilot' ? 'implement' : 'grill_me',
       });
       setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
     } catch (err) {
@@ -905,6 +940,7 @@ function WorkspaceShell() {
                 messages={messages}
                 streamState={streamState}
                 loading={sessionLoading}
+                providerNameById={providerNameById}
                 onQuickPrompt={(prompt, mode) => {
                   if (!activeSession) return;
                   void handleSendMessage({

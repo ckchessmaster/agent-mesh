@@ -445,6 +445,8 @@ describe('ShipRunner durable state machine', () => {
     expect(started.prNumber).toBe(42);
     expect(started.prUrl).toBe('https://github.com/ckingdon/agent-mesh/pull/42');
     expect(h.shipActions.map((a) => a.action)).toEqual(['push', 'create_pr']);
+    expect(h.shipActions[0]?.githubPat).toBe('ghp_test_repo_pat');
+    expect(h.shipActions[1]?.githubPat).toBe('ghp_test_repo_pat');
 
     // Tick 1: CI still pending
     const t1 = await h.shipRunner.tickRun(started);
@@ -468,6 +470,11 @@ describe('ShipRunner durable state machine', () => {
     expect(t4.status).toBe('completed');
     expect(t4.releaseTag).toBe('v1.2.4');
     expect(t4.releaseUrl).toBe('https://github.com/ckingdon/agent-mesh/releases/tag/v1.2.4');
+    expect(h.shipActions.at(-1)?.action).toBe('create_release');
+    expect(h.shipActions.at(-1)?.githubPat).toBe('ghp_test_repo_pat');
+    expect(h.shipActions.at(-1)?.repoRemoteUrl).toBe(
+      'https://github.com/ckingdon/agent-mesh.git',
+    );
 
     // Chat thread gets release + Helm/deploy follow-up message and Web Push is fired
     const messages = await h.sessionStore.listMessages(h.sessionId);
@@ -551,6 +558,8 @@ describe('ShipRunner durable state machine', () => {
     const rewatching1 = await h.shipRunner.tickRun(fixing1);
     expect(rewatching1.status).toBe('ci_running');
     expect(rewatching1.ciStatus).toBe('pending');
+    expect(h.shipActions.at(-1)?.action).toBe('push');
+    expect(h.shipActions.at(-1)?.githubPat).toBe('ghp_test_repo_pat');
 
     // Tick 3: CI fails a second time -> attempt 2 auto-escalates to heavy tier!
     const fixing2 = await h.shipRunner.tickRun(rewatching1);
@@ -576,6 +585,79 @@ describe('ShipRunner durable state machine', () => {
     expect(completed.status).toBe('completed');
     expect(completed.mergedAt).not.toBeNull();
     expect(h.pushSendFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('detects merge conflicts during ci_running when GitHub withholds checks and switches Plan sessions to autopilot', async () => {
+    const h = await createTestHarness();
+    await h.sessionStore.update(h.sessionId, { mode: 'grill_me', phase: 'grill_me' });
+
+    h.githubMock.getPullRequestStatus
+      .mockResolvedValueOnce({
+        state: 'open',
+        merged: false,
+        mergeable: false,
+        mergeableState: 'dirty',
+        headSha: 'head-sha-dirty',
+        headRef: 'agentmesh/ship-loop',
+        baseRef: 'main',
+        title: 'Implement durable ship loop',
+        htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+      })
+      .mockResolvedValue({
+        state: 'open',
+        merged: false,
+        mergeable: true,
+        mergeableState: 'clean',
+        headSha: 'head-sha-clean',
+        headRef: 'agentmesh/ship-loop',
+        baseRef: 'main',
+        title: 'Implement durable ship loop',
+        htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+      });
+
+    h.githubMock.getCheckRunsRollup.mockResolvedValue({
+      rollup: 'pending',
+      checks: [],
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, {
+      mode: 'auto_merge',
+      maxCiFixAttempts: 3,
+    });
+    expect(started.status).toBe('ci_running');
+
+    // Even with 0 checks (pending), dirty/conflicting PR triggers conflict resolution immediately
+    const resolving = await h.shipRunner.tickRun(started);
+    expect(resolving.status).toBe('ci_fixing');
+    expect(resolving.ciFixAttempts).toBe(1);
+
+    await h.orchestrator.waitForSessionIdle(h.sessionId);
+    expect(h.dispatchedTurns).toHaveLength(1);
+    expect(h.dispatchedTurns[0]?.mode).toBe('autopilot');
+    expect(h.dispatchedTurns[0]?.phase).toBe('ci_fix');
+    expect(h.dispatchedTurns[0]?.prompt).toContain('git merge origin/main');
+
+    // After push, CI runs and passes -> merges cleanly
+    h.githubMock.getCheckRunsRollup.mockResolvedValueOnce({
+      rollup: 'success',
+      checks: [
+        {
+          name: 'ci / test',
+          status: 'completed',
+          conclusion: 'success',
+          detailsUrl: null,
+        },
+      ],
+    });
+
+    const rewatching = await h.shipRunner.tickRun(resolving);
+    expect(rewatching.status).toBe('ci_running');
+
+    const merging = await h.shipRunner.tickRun(rewatching);
+    expect(merging.status).toBe('merging');
+
+    const completed = await h.shipRunner.tickRun(merging);
+    expect(completed.status).toBe('completed');
   });
 
   it('retries cleanly on HTTP 405 checks_in_progress during merge', async () => {

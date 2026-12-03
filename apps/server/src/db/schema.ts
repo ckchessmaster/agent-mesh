@@ -16,6 +16,7 @@ import type {
   Attachment,
   CiStatus,
   HarnessType,
+  MessageActivityItem,
   MessageRole,
   ProjectContextSelection,
   ProjectLink,
@@ -267,6 +268,8 @@ export const messages = pgTable(
     providerId: text('provider_id'),
     modelId: text('model_id'),
     toolEvents: jsonb('tool_events').$type<ToolEvent[]>().notNull().default([]),
+    activity: jsonb('activity').$type<MessageActivityItem[]>().notNull().default([]),
+    turnDurationMs: integer('turn_duration_ms'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [

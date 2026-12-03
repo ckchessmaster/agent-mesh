@@ -111,7 +111,7 @@ export function ProjectDashboard({
 
   // Overview quick-start state
   const [quickPrompt, setQuickPrompt] = useState('');
-  const [quickMode, setQuickMode] = useState<SessionMode>('interactive');
+  const [quickMode, setQuickMode] = useState<SessionMode>('grill_me');
   const [quickRepoId, setQuickRepoId] = useState<string>(() => {
     const primary = repos.find((r) => r.isPrimary) ?? repos[0];
     return repos.length === 1 && primary ? primary.id : primary?.id ?? '';
@@ -299,16 +299,12 @@ export function ProjectDashboard({
     setLaunchingChat(true);
     setTabError(null);
     try {
-      const rawPrompt = trimmed || '(Attached screenshot)';
-      const initialMessage =
-        quickMode === 'grill_me' && !rawPrompt.startsWith('/grill-me')
-          ? `/grill-me ${rawPrompt}`
-          : rawPrompt;
+      const initialMessage = trimmed || '(Attached screenshot)';
       await onCreateSession({
         projectId: project.id,
         repoId: quickRepoId || null,
         mode: quickMode,
-        phase: quickMode === 'grill_me' ? 'grill_me' : quickMode === 'autopilot' ? 'implement' : 'chat',
+        phase: quickMode === 'autopilot' ? 'implement' : 'grill_me',
         routingOverride: quickRouting || null,
         projectContextSelection: quickContextSelection,
         initialMessage,
@@ -652,20 +648,22 @@ export function ProjectDashboard({
                   <span>Start a session in {project.name}</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  {(['interactive', 'grill_me', 'autopilot'] as const).map((m) => (
+                  {(['grill_me', 'autopilot'] as const).map((m) => (
                     <button
                       key={m}
                       type="button"
                       onClick={() => setQuickMode(m)}
-                      className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition ${
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
                         quickMode === m
-                          ? 'bg-indigo-500/20 text-indigo-400'
+                          ? m === 'grill_me'
+                            ? 'bg-amber-500/20 text-amber-400'
+                            : 'bg-emerald-500/20 text-emerald-400'
                           : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
                       }`}
                     >
                       {m === 'grill_me' && <Sparkles className="h-3 w-3" />}
                       {m === 'autopilot' && <Rocket className="h-3 w-3" />}
-                      {m === 'interactive' ? 'Chat' : m === 'grill_me' ? '/grill-me' : 'Autopilot'}
+                      {m === 'grill_me' ? 'Plan' : 'Autopilot'}
                     </button>
                   ))}
                 </div>

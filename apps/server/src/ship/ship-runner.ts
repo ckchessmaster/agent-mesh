@@ -243,7 +243,7 @@ function formatConflictPrompt(params: {
     `Automated resolution attempt ${params.attempt}/${params.maxAttempts}.`,
     '',
     '### Instructions',
-    `1. Run \`git fetch origin ${params.baseBranch}\` and merge \`origin/${params.baseBranch}\` into \`${params.branchName}\` (\`git merge origin/${params.baseBranch}\`).`,
+    `1. The runner has already fetched the latest \`origin/${params.baseBranch}\` into this worktree's git mirror. Merge it into \`${params.branchName}\` with \`git merge origin/${params.baseBranch}\` (do not fail if \`git fetch\` prompts for credentials on a private repo).`,
     '2. Resolve all merge conflicts cleanly while preserving the PR intent.',
     '3. Run the relevant build/tests to verify the merged branch is green.',
     '4. Commit the merge resolution so the Ship Loop can push and re-watch CI.',
@@ -413,7 +413,7 @@ export class ShipRunner {
 
     this.emitShipUpdated(created, 'Committing, pushing branch, and opening pull request...');
 
-    const worktreePath = session.worktreePath?.trim() || `/worktrees/${repo.slug}/${session.id}`;
+    const worktreePath = session.worktreePath?.trim() || `/workspaces/sessions/${session.id}`;
     return this.executePushAndOpenPr(created, session, repo, effectivePolicy, worktreePath, opts);
   }
 
@@ -467,7 +467,7 @@ export class ShipRunner {
       }
 
       const policy = resolveEffectiveShipPolicy(repo, session);
-      const worktreePath = session.worktreePath?.trim() || `/worktrees/${repo.slug}/${session.id}`;
+      const worktreePath = session.worktreePath?.trim() || `/workspaces/sessions/${session.id}`;
 
       switch (current.status) {
         case 'pending':
@@ -542,6 +542,7 @@ export class ShipRunner {
     const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
     const prTitle = opts.prTitle?.trim() || session.title || `Ship ${run.branchName}`;
     const commitMsg = opts.commitMessage?.trim() || prTitle;
+    const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
 
     try {
       // 1. Commit & push branch on runner
@@ -549,10 +550,12 @@ export class ShipRunner {
         shipRunId: run.id,
         sessionId: session.id,
         worktreePath,
+        repoRemoteUrl: repo.cloneUrl,
         branchName: run.branchName,
         baseBranch,
         action: 'push',
         policy,
+        ...(pat ? { githubPat: pat } : {}),
         prTitle: commitMsg,
       });
 
@@ -567,10 +570,12 @@ export class ShipRunner {
         shipRunId: run.id,
         sessionId: session.id,
         worktreePath,
+        repoRemoteUrl: repo.cloneUrl,
         branchName: run.branchName,
         baseBranch,
         action: 'create_pr',
         policy,
+        ...(pat ? { githubPat: pat } : {}),
         prTitle,
         ...(opts.prBody ? { prBody: opts.prBody } : {}),
       });
@@ -695,6 +700,18 @@ export class ShipRunner {
       return this.failRun(run, session, `PR #${run.prNumber} was closed without being merged`);
     }
 
+    // GitHub refuses to run PR CI checks while a branch has merge conflicts;
+    // detect dirty/conflicting PRs before waiting forever on empty check_runs.
+    if (pr.mergeable === false || pr.mergeableState === 'dirty') {
+      return this.dispatchConflictResolution(
+        run,
+        session,
+        repo,
+        policy,
+        `Pull Request has merge conflicts (mergeable_state=${pr.mergeableState})`,
+      );
+    }
+
     const rollupRes = await github.getCheckRunsRollup(owner, repoName, pr.headSha);
 
     if (rollupRes.rollup === 'pending') {
@@ -782,7 +799,9 @@ export class ShipRunner {
 
     // Attempt 1 uses consecutiveFailures=0 -> routes to local-fast (Qwen).
     // Repeat failures (attempt >= 2) set consecutiveFailures >= 2 -> auto-escalates to heavy tier!
+    // Always switch to autopilot so read-only Plan sessions can actually edit and fix CI.
     await this.deps.sessionStore.update(session.id, {
+      mode: 'autopilot',
       phase: 'ci_fix',
       consecutiveFailures: nextAttempts === 1 ? 0 : nextAttempts,
     });
@@ -835,14 +854,17 @@ export class ShipRunner {
     }
 
     const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
+    const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
     const pushRes = await this.deps.runnerDispatcher.requestShipAction({
       shipRunId: run.id,
       sessionId: session.id,
       worktreePath,
+      repoRemoteUrl: repo.cloneUrl,
       branchName: run.branchName,
       baseBranch,
       action: 'push',
       policy,
+      ...(pat ? { githubPat: pat } : {}),
       prTitle: `fix: automated ship fix attempt ${run.ciFixAttempts}`,
     });
 
@@ -907,45 +929,7 @@ export class ShipRunner {
     }
 
     if (mergeRes.outcome === 'merge_conflict') {
-      if (run.ciFixAttempts >= policy.maxCiFixAttempts) {
-        return this.failRun(
-          run,
-          session,
-          `Merge conflict on PR #${run.prNumber} could not be resolved after ${policy.maxCiFixAttempts} attempt(s): ${mergeRes.message}`,
-        );
-      }
-
-      const nextAttempts = run.ciFixAttempts + 1;
-      const fixing =
-        (await this.deps.shipStore.update(run.id, {
-          status: 'ci_fixing',
-          ciFixAttempts: nextAttempts,
-          lastError: `Merge conflict detected (${mergeRes.message}); dispatching conflict resolution`,
-        })) ?? run;
-
-      this.emitShipUpdated(
-        fixing,
-        `Merge conflict on PR #${run.prNumber}; dispatching conflict resolution attempt ${nextAttempts}/${policy.maxCiFixAttempts}.`,
-      );
-
-      await this.deps.sessionStore.update(session.id, {
-        phase: 'ci_fix',
-        consecutiveFailures: nextAttempts === 1 ? 0 : nextAttempts,
-      });
-
-      const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
-      const conflictPrompt = formatConflictPrompt({
-        prNumber: run.prNumber,
-        prUrl: run.prUrl,
-        branchName: run.branchName,
-        baseBranch,
-        attempt: nextAttempts,
-        maxAttempts: policy.maxCiFixAttempts,
-        reason: mergeRes.message,
-      });
-
-      await this.deps.sessionOrchestrator.sendMessage(session.id, { content: conflictPrompt });
-      return fixing;
+      return this.dispatchConflictResolution(run, session, repo, policy, mergeRes.message);
     }
 
     if (mergeRes.outcome === 'failed') {
@@ -962,6 +946,67 @@ export class ShipRunner {
     }
 
     return this.handleAlreadyMerged(run, session, repo, policy);
+  }
+
+  private async dispatchConflictResolution(
+    run: ShipRunDto,
+    session: SessionDto,
+    repo: RepoDto,
+    policy: ShipPolicy,
+    reason: string,
+  ): Promise<ShipRunDto> {
+    if (!run.prNumber) {
+      return this.failRun(run, session, `Missing PR number while resolving conflict: ${reason}`);
+    }
+
+    if (!policy.autoFixCi) {
+      return this.failRun(
+        run,
+        session,
+        `Merge conflict on PR #${run.prNumber} and autoFixCi is disabled: ${reason}`,
+      );
+    }
+
+    if (run.ciFixAttempts >= policy.maxCiFixAttempts) {
+      return this.failRun(
+        run,
+        session,
+        `Merge conflict on PR #${run.prNumber} could not be resolved after ${policy.maxCiFixAttempts} attempt(s): ${reason}`,
+      );
+    }
+
+    const nextAttempts = run.ciFixAttempts + 1;
+    const fixing =
+      (await this.deps.shipStore.update(run.id, {
+        status: 'ci_fixing',
+        ciFixAttempts: nextAttempts,
+        lastError: `Merge conflict detected (${reason}); dispatching conflict resolution`,
+      })) ?? run;
+
+    this.emitShipUpdated(
+      fixing,
+      `Merge conflict on PR #${run.prNumber}; dispatching conflict resolution attempt ${nextAttempts}/${policy.maxCiFixAttempts}.`,
+    );
+
+    await this.deps.sessionStore.update(session.id, {
+      mode: 'autopilot',
+      phase: 'ci_fix',
+      consecutiveFailures: nextAttempts === 1 ? 0 : nextAttempts,
+    });
+
+    const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
+    const conflictPrompt = formatConflictPrompt({
+      prNumber: run.prNumber,
+      prUrl: run.prUrl,
+      branchName: run.branchName,
+      baseBranch,
+      attempt: nextAttempts,
+      maxAttempts: policy.maxCiFixAttempts,
+      reason,
+    });
+
+    await this.deps.sessionOrchestrator.sendMessage(session.id, { content: conflictPrompt });
+    return fixing;
   }
 
   private async handleAlreadyMerged(
@@ -1011,15 +1056,18 @@ export class ShipRunner {
     worktreePath: string,
   ): Promise<ShipRunDto> {
     const baseBranch = policy.releaseBranch || policy.defaultBaseBranch || repo.defaultBranch || 'main';
+    const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
 
     const releaseRes = await this.deps.runnerDispatcher.requestShipAction({
       shipRunId: run.id,
       sessionId: session.id,
       worktreePath,
+      repoRemoteUrl: repo.cloneUrl,
       branchName: run.branchName,
       baseBranch,
       action: 'create_release',
       policy,
+      ...(pat ? { githubPat: pat } : {}),
       ...(run.prNumber ? { prNumber: run.prNumber } : {}),
     });
 
