@@ -8,12 +8,23 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { UserManager, WebStorageStateStore } from 'oidc-client-ts';
+import { User, UserManager, WebStorageStateStore } from 'oidc-client-ts';
 import { KeyRound, LogIn, ShieldCheck, AlertCircle } from 'lucide-react';
 import { apiClient, ApiError } from '../api/client';
 import type { AuthenticatedUser, PublicAuthConfig } from '../api/types';
 
 const API_KEY_STORAGE = 'agentmesh-static-api-key';
+
+export function oidcUserToAuthenticatedUser(oidcUser: {
+  profile: Pick<User['profile'], 'sub' | 'name' | 'preferred_username' | 'email'>;
+}): AuthenticatedUser {
+  return {
+    subject: oidcUser.profile.sub,
+    authMethod: 'oidc_jwt',
+    name: oidcUser.profile.name ?? oidcUser.profile.preferred_username,
+    email: oidcUser.profile.email,
+  };
+}
 
 export interface AuthContextValue {
   ready: boolean;
@@ -44,7 +55,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [token, setToken] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const tokenRef = useRef<string | null>(null);
+  const userRef = useRef<AuthenticatedUser | null>(null);
   const userManagerRef = useRef<UserManager | null>(null);
+  const silentRenewInFlightRef = useRef<Promise<boolean> | null>(null);
 
   const setActiveToken = useCallback((nextToken: string | null) => {
     tokenRef.current = nextToken;
@@ -52,12 +65,94 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     apiClient.setTokenProvider(() => tokenRef.current);
   }, []);
 
+  const setActiveUser = useCallback((nextUser: AuthenticatedUser | null) => {
+    userRef.current = nextUser;
+    setUser(nextUser);
+  }, []);
+
+  const clearAuthSession = useCallback(
+    async (errorMessage: string | null) => {
+      window.localStorage.removeItem(API_KEY_STORAGE);
+      const manager = userManagerRef.current;
+      setActiveToken(null);
+      setActiveUser(null);
+      setAuthError(errorMessage);
+      if (manager) {
+        await manager.removeUser().catch(() => {});
+      }
+    },
+    [setActiveToken, setActiveUser],
+  );
+
+  const refreshOidcSession = useCallback(
+    async (manager: UserManager): Promise<boolean> => {
+      if (!silentRenewInFlightRef.current) {
+        silentRenewInFlightRef.current = (async () => {
+          try {
+            const renewed = await manager.signinSilent();
+            if (!renewed?.access_token) {
+              return false;
+            }
+            setActiveToken(renewed.access_token);
+            const me = await apiClient.getMe({ skipAuthRecovery: true });
+            if (!me.user) {
+              return false;
+            }
+            setActiveUser(me.user);
+            return true;
+          } catch {
+            return false;
+          } finally {
+            silentRenewInFlightRef.current = null;
+          }
+        })();
+      }
+      return silentRenewInFlightRef.current;
+    },
+    [setActiveToken, setActiveUser],
+  );
+
   useEffect(() => {
     apiClient.setTokenProvider(() => tokenRef.current);
   }, []);
 
   useEffect(() => {
+    apiClient.setUnauthorizedHandler(async () => {
+      const currentUser = userRef.current;
+      if (!currentUser) {
+        return false;
+      }
+
+      if (currentUser.authMethod === 'oidc_jwt' && userManagerRef.current) {
+        const renewed = await refreshOidcSession(userManagerRef.current);
+        if (renewed) {
+          return true;
+        }
+        await clearAuthSession('Your session has expired. Please sign in again.');
+        return false;
+      }
+
+      if (currentUser.authMethod === 'static_api_key') {
+        await clearAuthSession('Your API key is no longer valid. Please sign in again.');
+        return false;
+      }
+
+      const latestCfg = await apiClient.getAuthConfig().catch(() => null);
+      if (latestCfg) {
+        setConfig(latestCfg);
+      }
+      await clearAuthSession('Authentication is required. Please sign in.');
+      return false;
+    });
+
+    return () => {
+      apiClient.setUnauthorizedHandler(null);
+    };
+  }, [clearAuthSession, refreshOidcSession]);
+
+  useEffect(() => {
     let cancelled = false;
+    let detachEvents: (() => void) | null = null;
 
     const bootstrap = async () => {
       try {
@@ -68,7 +163,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // Seamless dev bypass when auth is disabled
         if (cfg.devBypass || !cfg.authEnabled) {
           setActiveToken(null);
-          setUser({
+          setActiveUser({
             subject: 'dev-local',
             authMethod: 'dev_bypass',
             name: 'Local Developer',
@@ -92,6 +187,60 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           });
           userManagerRef.current = manager;
 
+          const onUserLoaded = (loadedUser: User) => {
+            if (!cancelled && loadedUser.access_token) {
+              setActiveToken(loadedUser.access_token);
+            }
+          };
+
+          const onAccessTokenExpired = () => {
+            if (cancelled) return;
+            void refreshOidcSession(manager).then((ok) => {
+              if (!ok && !cancelled && userRef.current?.authMethod === 'oidc_jwt') {
+                void clearAuthSession('Your session has expired. Please sign in again.');
+              }
+            });
+          };
+
+          const onSilentRenewError = () => {
+            if (cancelled) return;
+            void manager.getUser().then((storedUser) => {
+              if (
+                !cancelled &&
+                (!storedUser || storedUser.expired) &&
+                userRef.current?.authMethod === 'oidc_jwt'
+              ) {
+                void clearAuthSession('Your session has expired. Please sign in again.');
+              }
+            });
+          };
+
+          const onUserSignedOut = () => {
+            if (!cancelled && userRef.current?.authMethod === 'oidc_jwt') {
+              void clearAuthSession('You were signed out. Please sign in again.');
+            }
+          };
+
+          const onUserUnloaded = () => {
+            if (!cancelled && userRef.current?.authMethod === 'oidc_jwt') {
+              setActiveToken(null);
+              setActiveUser(null);
+            }
+          };
+
+          manager.events.addUserLoaded(onUserLoaded);
+          manager.events.addAccessTokenExpired(onAccessTokenExpired);
+          manager.events.addSilentRenewError(onSilentRenewError);
+          manager.events.addUserSignedOut(onUserSignedOut);
+          manager.events.addUserUnloaded(onUserUnloaded);
+          detachEvents = () => {
+            manager.events.removeUserLoaded(onUserLoaded);
+            manager.events.removeAccessTokenExpired(onAccessTokenExpired);
+            manager.events.removeSilentRenewError(onSilentRenewError);
+            manager.events.removeUserSignedOut(onUserSignedOut);
+            manager.events.removeUserUnloaded(onUserUnloaded);
+          };
+
           // Handle OIDC PKCE callback redirect
           const params = new URLSearchParams(window.location.search);
           if (
@@ -103,25 +252,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               window.history.replaceState({}, document.title, '/');
               if (!cancelled && oidcUser?.access_token) {
                 setActiveToken(oidcUser.access_token);
-                const me = await apiClient.getMe().catch(() => ({ user: null }));
-                if (!cancelled) {
-                  setUser(
-                    me.user ?? {
-                      subject: oidcUser.profile.sub,
-                      authMethod: 'oidc_jwt',
-                      name: oidcUser.profile.name ?? oidcUser.profile.preferred_username,
-                      email: oidcUser.profile.email,
-                    },
-                  );
+                const me = await apiClient.getMe({ skipAuthRecovery: true });
+                if (!cancelled && me.user) {
+                  setActiveUser(me.user);
                   setReady(true);
                   return;
                 }
+                throw new ApiError(
+                  401,
+                  'Sign-in succeeded with the identity provider, but the server rejected the access token.',
+                );
               }
             } catch (err) {
+              setActiveToken(null);
+              await manager.removeUser().catch(() => {});
               if (!cancelled) {
-                setAuthError(
-                  err instanceof Error ? err.message : 'OIDC sign-in callback failed',
-                );
+                const detail =
+                  err instanceof ApiError && err.status === 401
+                    ? 'Sign-in succeeded with the identity provider, but the server rejected the access token. Check OIDC_ISSUER and OIDC_AUDIENCE.'
+                    : err instanceof Error
+                      ? err.message
+                      : 'OIDC sign-in callback failed';
+                setAuthError(detail);
               }
             }
           }
@@ -129,12 +281,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           const existingOidcUser = await manager.getUser();
           if (!cancelled && existingOidcUser && !existingOidcUser.expired && existingOidcUser.access_token) {
             setActiveToken(existingOidcUser.access_token);
-            const me = await apiClient.getMe().catch(() => ({ user: null }));
-            if (!cancelled && me.user) {
-              setUser(me.user);
+            try {
+              const me = await apiClient.getMe({ skipAuthRecovery: true });
+              if (!cancelled && me.user) {
+                setActiveUser(me.user);
+                setReady(true);
+                return;
+              }
+            } catch (err) {
+              if (err instanceof ApiError && err.status === 401) {
+                const renewed = await refreshOidcSession(manager);
+                if (!cancelled && renewed) {
+                  setReady(true);
+                  return;
+                }
+                await clearAuthSession(
+                  'Your session expired or was rejected by the server. Please sign in again.',
+                );
+              }
+            }
+          } else if (!cancelled && existingOidcUser?.expired) {
+            const renewed = await refreshOidcSession(manager);
+            if (!cancelled && renewed) {
               setReady(true);
               return;
             }
+            setActiveToken(null);
+            await manager.removeUser().catch(() => {});
           }
         }
 
@@ -144,9 +317,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           if (savedKey) {
             setActiveToken(savedKey);
             try {
-              const me = await apiClient.getMe();
+              const me = await apiClient.getMe({ skipAuthRecovery: true });
               if (!cancelled && me.user) {
-                setUser(me.user);
+                setActiveUser(me.user);
                 setReady(true);
                 return;
               }
@@ -175,8 +348,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void bootstrap();
     return () => {
       cancelled = true;
+      detachEvents?.();
     };
-  }, [setActiveToken]);
+  }, [clearAuthSession, refreshOidcSession, setActiveToken, setActiveUser]);
 
   const signInOidc = useCallback(async () => {
     setAuthError(null);
@@ -202,26 +376,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setAuthError(null);
       setActiveToken(trimmed);
       try {
-        const me = await apiClient.getMe();
+        const me = await apiClient.getMe({ skipAuthRecovery: true });
         if (!me.user) {
           throw new ApiError(401, 'Invalid API key');
         }
         window.localStorage.setItem(API_KEY_STORAGE, trimmed);
-        setUser(me.user);
+        setActiveUser(me.user);
       } catch (err) {
         setActiveToken(null);
         window.localStorage.removeItem(API_KEY_STORAGE);
         setAuthError(err instanceof Error ? err.message : 'API key rejected');
       }
     },
-    [setActiveToken],
+    [setActiveToken, setActiveUser],
   );
 
   const signOut = useCallback(async () => {
     window.localStorage.removeItem(API_KEY_STORAGE);
-    const wasOidc = user?.authMethod === 'oidc_jwt';
+    const wasOidc = userRef.current?.authMethod === 'oidc_jwt';
     setActiveToken(null);
-    setUser(null);
+    setActiveUser(null);
+    setAuthError(null);
     if (wasOidc && userManagerRef.current) {
       try {
         await userManagerRef.current.removeUser();
@@ -229,7 +404,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // ignore cleanup error
       }
     }
-  }, [setActiveToken, user?.authMethod]);
+  }, [setActiveToken, setActiveUser]);
 
   const authenticated = Boolean(user);
 
@@ -271,7 +446,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 }
 
-function AuthSignInScreen({
+export function AuthSignInScreen({
   config,
   authError,
   onOidcSignIn,

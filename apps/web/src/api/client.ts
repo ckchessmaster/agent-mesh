@@ -55,24 +55,33 @@ export class ApiError extends Error {
 }
 
 export type TokenProvider = () => string | null;
+export type UnauthorizedHandler = () => Promise<boolean> | boolean;
 
 export class ApiClient {
   private readonly baseUrl: string;
   private getToken: TokenProvider;
+  private onUnauthorized: UnauthorizedHandler | null = null;
+  private inFlightUnauthorized: Promise<boolean> | null = null;
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: {
     baseUrl?: string;
     getToken?: TokenProvider;
+    onUnauthorized?: UnauthorizedHandler | null;
     fetchImpl?: typeof fetch;
   } = {}) {
     this.baseUrl = (options.baseUrl ?? '').replace(/\/+$/, '');
     this.getToken = options.getToken ?? (() => null);
+    this.onUnauthorized = options.onUnauthorized ?? null;
     this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
   }
 
   setTokenProvider(provider: TokenProvider): void {
     this.getToken = provider;
+  }
+
+  setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+    this.onUnauthorized = handler;
   }
 
   getAuthToken(): string | null {
@@ -84,25 +93,46 @@ export class ApiClient {
     return `${this.baseUrl}${normalized}`;
   }
 
+  private async triggerUnauthorized(): Promise<boolean> {
+    if (!this.onUnauthorized) return false;
+    if (!this.inFlightUnauthorized) {
+      this.inFlightUnauthorized = Promise.resolve()
+        .then(() => this.onUnauthorized!())
+        .catch(() => false)
+        .finally(() => {
+          this.inFlightUnauthorized = null;
+        });
+    }
+    return this.inFlightUnauthorized;
+  }
+
   private async request<T>(
     path: string,
-    init: RequestInit & { skipAuth?: boolean } = {},
+    init: RequestInit & { skipAuth?: boolean; skipAuthRecovery?: boolean } = {},
   ): Promise<T> {
-    const headers = new Headers(init.headers);
-    if (!init.skipAuth) {
+    const { skipAuth, skipAuthRecovery, ...fetchInit } = init;
+    const headers = new Headers(fetchInit.headers);
+    if (!skipAuth) {
       const token = this.getToken();
       if (token) {
         headers.set('Authorization', `Bearer ${token}`);
       }
     }
-    if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
+    if (fetchInit.body && !(fetchInit.body instanceof FormData) && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
 
     const response = await this.fetchImpl(this.buildUrl(path), {
-      ...init,
+      ...fetchInit,
       headers,
     });
+
+    if (response.status === 401 && !skipAuth && !skipAuthRecovery && this.onUnauthorized) {
+      const recovered = await this.triggerUnauthorized();
+      if (recovered) {
+        return this.request<T>(path, { ...init, skipAuthRecovery: true });
+      }
+    }
 
     if (response.status === 204) {
       return undefined as T;
@@ -164,8 +194,10 @@ export class ApiClient {
     };
   }
 
-  async getMe(): Promise<{ user: AuthenticatedUser | null }> {
-    return this.request<{ user: AuthenticatedUser | null }>('/api/auth/me');
+  async getMe(options?: { skipAuthRecovery?: boolean }): Promise<{ user: AuthenticatedUser | null }> {
+    return this.request<{ user: AuthenticatedUser | null }>('/api/auth/me', {
+      skipAuthRecovery: options?.skipAuthRecovery,
+    });
   }
 
   // ---- Repos ----
