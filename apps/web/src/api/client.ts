@@ -40,6 +40,7 @@ import type {
   SessionDto,
   ShipRunDto,
   ShipStatusResponse,
+  SkillsListResponse,
   StartShipInput,
   UpdateGitHubPatInput,
   UpdateProjectInput,
@@ -705,6 +706,12 @@ export class ApiClient {
       `/api/sessions/${encodeURIComponent(id)}/diff`,
     );
     return res.diff;
+  }
+
+  // ---- Skills ----
+
+  listSkills(): Promise<SkillsListResponse> {
+    return this.request<SkillsListResponse>('/api/skills');
   }
 
   // ---- Attachments ----

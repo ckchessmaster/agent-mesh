@@ -1,5 +1,14 @@
 import crypto from 'node:crypto';
-import type { HarnessType, RunnerTurnEvent } from '@agentmesh/shared';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  buildPlanModePrompt,
+  extractAgentMeshArtifactsFromText,
+  isAutopilotMode,
+  type HarnessType,
+  type RunnerTurnEvent,
+} from '@agentmesh/shared';
 import { killProcessTree, spawnInProcessGroup } from '../process/kill-tree.js';
 import type {
   TurnEventCallback,
@@ -40,6 +49,7 @@ export * from './copilot-adapter.js';
 export * from './claude-adapter.js';
 export * from './codex-adapter.js';
 export * from './cli-discovery.js';
+export * from './skill-discovery.js';
 
 export function createHarnessAdapter(harness: HarnessType): CliHarnessAdapter {
   switch (harness) {
@@ -293,8 +303,11 @@ export class HarnessTurnExecutor implements TurnExecutor {
         })
       : '';
     const promptWithHomelab = homelabNote ? `${homelabNote}\n\n${req.prompt}` : req.prompt;
+    const modeWrappedPrompt = !isAutopilotMode(req.mode)
+      ? buildPlanModePrompt(promptWithHomelab)
+      : promptWithHomelab;
     const composedPrompt = formatPromptWithContext(
-      promptWithHomelab,
+      modeWrappedPrompt,
       req.handoffBrief,
       stagedAttachments,
       {
@@ -430,12 +443,14 @@ export class HarnessTurnExecutor implements TurnExecutor {
     const durationMs = Math.max(0, Date.now() - startedAt);
 
     // Emit artifact_updated events for any newly created or modified living artifacts
+    const emittedArtifactNames = new Set<string>();
     const changedArtifacts = await detectChangedArtifacts(
       req.worktreePath,
       beforeArtifacts,
       this.artifactFiles,
     );
     for (const artifact of changedArtifacts) {
+      emittedArtifactNames.add(path.basename(artifact.relativePath).toLowerCase());
       const versionKey = `${req.sessionId}:${artifact.kind}`;
       const nextVersion = (this.artifactVersions.get(versionKey) ?? 0) + 1;
       this.artifactVersions.set(versionKey, nextVersion);
@@ -450,6 +465,67 @@ export class HarnessTurnExecutor implements TurnExecutor {
         version: nextVersion,
         timestamp: new Date().toISOString(),
       });
+    }
+
+    // Extract inline <agentmesh_artifact name="..."> blocks (used by read-only Plan mode)
+    const extracted = extractAgentMeshArtifactsFromText(summary.finalText ?? '');
+    for (const inlineArt of extracted.artifacts) {
+      emittedArtifactNames.add(inlineArt.name.toLowerCase());
+      const versionKey = `${req.sessionId}:${inlineArt.name}`;
+      const nextVersion = (this.artifactVersions.get(versionKey) ?? 0) + 1;
+      this.artifactVersions.set(versionKey, nextVersion);
+      emit({
+        type: 'artifact_updated',
+        sessionId: req.sessionId,
+        turnId: req.turnId,
+        artifactId: `${req.sessionId}:${inlineArt.name}`,
+        kind: inlineArt.kind,
+        title: inlineArt.name,
+        content: inlineArt.content,
+        version: nextVersion,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    // Sync Copilot CLI's internal session-state plan.md if created/updated during this turn
+    if (
+      req.harness === 'copilot' &&
+      summary.externalSessionId &&
+      !emittedArtifactNames.has('plan.md')
+    ) {
+      const copilotHome =
+        invocation.env.COPILOT_HOME ||
+        path.join(this.baseEnv.HOME || os.homedir(), '.copilot');
+      const sessionPlanPath = path.join(
+        copilotHome,
+        'session-state',
+        summary.externalSessionId,
+        'plan.md',
+      );
+      try {
+        const stat = await fs.stat(sessionPlanPath);
+        if (stat.isFile() && stat.mtimeMs >= startedAt - 1_000) {
+          const planContent = (await fs.readFile(sessionPlanPath, 'utf8')).trim();
+          if (planContent) {
+            const versionKey = `${req.sessionId}:plan`;
+            const nextVersion = (this.artifactVersions.get(versionKey) ?? 0) + 1;
+            this.artifactVersions.set(versionKey, nextVersion);
+            emit({
+              type: 'artifact_updated',
+              sessionId: req.sessionId,
+              turnId: req.turnId,
+              artifactId: `${req.sessionId}:plan`,
+              kind: 'plan',
+              title: 'plan.md',
+              content: planContent,
+              version: nextVersion,
+              timestamp: new Date().toISOString(),
+            });
+          }
+        }
+      } catch {
+        // No Copilot session-state plan.md created this turn
+      }
     }
 
     if (signal.aborted) {
@@ -529,7 +605,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
       };
     }
 
-    const finalText = summary.finalText ?? '';
+    const finalText = extracted.cleanedText;
     if (!summary.emittedAssistantMessage) {
       emit({
         type: 'assistant_message',

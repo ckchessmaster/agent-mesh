@@ -29,6 +29,7 @@ import { ReposView } from './ReposView';
 import { GitHubPatFormModal, ProviderFormModal, RoutingConsole } from './RoutingConsole';
 import { SideDrawer } from './SideDrawer';
 import { Sidebar } from './Sidebar';
+import { SkillsView } from './SkillsView';
 import { TopBar } from './TopBar';
 
 const sampleRepo: RepoDto = {
@@ -177,6 +178,7 @@ describe('UI component render checks', () => {
 
     expect(html).toContain('Build v3 Chat PWA');
     expect(html).toContain('Auto');
+    expect(html).toContain('Skills');
     expect(html).toContain('Routing');
   });
 
@@ -329,8 +331,8 @@ describe('UI component render checks', () => {
     expect(expandedHtml).toContain('npm run typecheck');
   });
 
-  it('renders Composer with 2-mode Plan / Autopilot chips, Homelab K8s toggle, Stop and Queue / Steer when running', () => {
-    const html = renderToStaticMarkup(
+  it('renders Composer with 2-mode Plan / Chat chips, read-only Plan escape bar, Homelab K8s toggle, Stop and Queue / Steer when running', () => {
+    const runningHtml = renderToStaticMarkup(
       <Composer
         session={{ ...sampleSession, mode: 'interactive' }}
         providerStatuses={[sampleProviderStatus]}
@@ -343,13 +345,31 @@ describe('UI component render checks', () => {
       />,
     );
 
-    expect(html).toContain('Plan');
-    expect(html).toContain('Autopilot');
-    expect(html).not.toContain('>Chat<');
-    expect(html).toContain('bg-amber-500/20 text-amber-400');
-    expect(html).toContain('Homelab K8s (RO)');
-    expect(html).toContain('Queue / Steer');
-    expect(html).toContain('Stop');
+    expect(runningHtml).toContain('Plan');
+    expect(runningHtml).toContain('Chat');
+    expect(runningHtml).not.toContain('>Autopilot<');
+    expect(runningHtml).toContain('bg-amber-500/20 text-amber-400');
+    expect(runningHtml).toContain('Homelab K8s (RO)');
+    expect(runningHtml).toContain('Queue / Steer');
+    expect(runningHtml).toContain('Stop');
+
+    const idlePlanHtml = renderToStaticMarkup(
+      <Composer
+        session={{ ...sampleSession, mode: 'grill_me', status: 'waiting_user' }}
+        providerStatuses={[sampleProviderStatus]}
+        isRunning={false}
+        canExecutePlan={true}
+        onExecutePlan={vi.fn(async () => {})}
+        onSend={vi.fn(async () => {})}
+        onChangeMode={vi.fn(async () => {})}
+        onChangeRouting={vi.fn(async () => {})}
+        onToggleHomelab={vi.fn(async () => {})}
+        onCancel={vi.fn(async () => {})}
+      />,
+    );
+    expect(idlePlanHtml).toContain('Plan mode (read-only · grill-me)');
+    expect(idlePlanHtml).toContain('Switch to Chat');
+    expect(idlePlanHtml).toContain('Approve &amp; Execute');
 
     const modalHtml = renderToStaticMarkup(
       <NewSessionModal
@@ -364,11 +384,11 @@ describe('UI component render checks', () => {
       />,
     );
     expect(modalHtml).toContain('Plan');
-    expect(modalHtml).toContain('Autopilot');
-    expect(modalHtml).not.toContain('>Chat<');
+    expect(modalHtml).toContain('Chat');
+    expect(modalHtml).not.toContain('>Autopilot<');
   });
 
-  it('renders SideDrawer Ship stepper and Spec Execute in Autopilot card', () => {
+  it('renders SideDrawer Ship stepper and Spec Approve & Execute Plan card', () => {
     const shipStatus: ShipStatusResponse = {
       shipRun: {
         id: 'ship-1',
@@ -434,8 +454,8 @@ describe('UI component render checks', () => {
       />,
     );
 
-    expect(specHtml).toContain('Execute in Autopilot');
-    expect(specHtml).toContain('Start Autopilot Execution');
+    expect(specHtml).toContain('Approve &amp; Execute Plan');
+    expect(specHtml).toContain('Start Plan Execution');
   });
 
   it('renders RoutingConsole with provider schedule window, CLI auth badges, and Reset Health', () => {
@@ -1001,6 +1021,47 @@ describe('UI component render checks', () => {
       />,
     );
     expect(drawerPromoteHtml).toContain('Promote to Project');
+
+    const skillsHtml = renderToStaticMarkup(
+      <SkillsView
+        initialData={{
+          runnerOnline: true,
+          runnerError: null,
+          skills: [
+            {
+              id: 'agentmesh:grill-me',
+              name: 'grill-me',
+              description: 'Design-tree interview workflow for Plan mode.',
+              source: 'agentmesh',
+              sourceLabel: 'AgentMesh',
+              scope: 'builtin',
+              filePath: null,
+              slashCommand: '/grill-me',
+              content: '# Plan Mode Interview\nWork in rounds.',
+            },
+            {
+              id: 'agy:swarm',
+              name: 'swarm',
+              description: 'Parallel swarm coordinator',
+              source: 'agy',
+              sourceLabel: 'Antigravity (agy)',
+              scope: 'builtin',
+              filePath: '/root/.gemini/antigravity-cli/builtin/skills/native_swarm/SKILL.md',
+              slashCommand: null,
+              content: '# Swarm',
+            },
+          ],
+        }}
+        onStartWithSkill={vi.fn()}
+      />,
+    );
+    expect(skillsHtml).toContain('Skills &amp; Workflows');
+    expect(skillsHtml).toContain('Runner online');
+    expect(skillsHtml).toContain('grill-me');
+    expect(skillsHtml).toContain('/grill-me');
+    expect(skillsHtml).toContain('Antigravity (agy)');
+    expect(skillsHtml).toContain('Plan Mode Interview');
+    expect(skillsHtml).toContain('Run in Active Session');
   });
 
   it('renders NewSessionModal with file upload button and clipboard paste support', () => {

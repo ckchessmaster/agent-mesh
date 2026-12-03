@@ -568,3 +568,33 @@ export const ShipRunSchema = z.object({
   updatedAt: z.string().datetime(),
 });
 export type ShipRun = z.infer<typeof ShipRunSchema>;
+
+// ---------------------------------------------------------------------------
+// Skills
+// ---------------------------------------------------------------------------
+
+export const SkillSourceSchema = z.enum([
+  'agentmesh',
+  'agy',
+  'copilot',
+  'claude',
+  'codex',
+  'agents',
+]);
+export type SkillSource = z.infer<typeof SkillSourceSchema>;
+
+export const SkillScopeSchema = z.enum(['builtin', 'user', 'plugin']);
+export type SkillScope = z.infer<typeof SkillScopeSchema>;
+
+export const SkillInfoSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().default(''),
+  source: SkillSourceSchema,
+  sourceLabel: z.string().min(1),
+  scope: SkillScopeSchema.default('builtin'),
+  filePath: z.string().nullable().optional(),
+  slashCommand: z.string().nullable().optional(),
+  content: z.string(),
+});
+export type SkillInfo = z.infer<typeof SkillInfoSchema>;

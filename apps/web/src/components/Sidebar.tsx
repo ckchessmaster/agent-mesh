@@ -3,6 +3,7 @@ import { isAutopilotMode } from '@agentmesh/shared';
 import {
   Archive,
   ArchiveRestore,
+  BookOpen,
   ChevronDown,
   ChevronRight,
   FolderGit2,
@@ -16,7 +17,6 @@ import {
   Pin,
   PinOff,
   Plus,
-  Rocket,
   Search,
   SlidersHorizontal,
   Sparkles,
@@ -46,8 +46,9 @@ export interface SidebarProps {
   ) => void;
   onDeleteSession: (sessionId: string) => void;
   onOpenReposView: () => void;
+  onOpenSkillsView?: () => void;
   onOpenRoutingConsole: () => void;
-  activeView?: 'chat' | 'project' | 'repos' | 'routing';
+  activeView?: 'chat' | 'project' | 'repos' | 'routing' | 'skills';
   showSignOut: boolean;
   userName?: string;
   onSignOut: () => void;
@@ -95,6 +96,7 @@ export function Sidebar({
   onUpdateSession,
   onDeleteSession,
   onOpenReposView,
+  onOpenSkillsView,
   onOpenRoutingConsole,
   activeView = 'chat',
   showSignOut,
@@ -180,8 +182,8 @@ export function Sidebar({
               {repo && <span className="max-w-[85px] truncate">{repo.name}</span>}
               {isAutopilotMode(session.mode) ? (
                 <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1 text-emerald-400">
-                  <Rocket className="h-2.5 w-2.5" />
-                  Autopilot
+                  <MessageSquare className="h-2.5 w-2.5" />
+                  Chat
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1 text-amber-400">
@@ -596,6 +598,26 @@ export function Sidebar({
           </span>
           <span className="text-[10px] text-[var(--text-muted)]">{repos.length}</span>
         </button>
+
+        {onOpenSkillsView && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenSkillsView();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium transition ${
+              activeView === 'skills'
+                ? 'bg-indigo-500/15 text-indigo-400'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
+              <span>Skills</span>
+            </span>
+          </button>
+        )}
 
         <div className="flex items-center justify-between gap-2">
           <button
