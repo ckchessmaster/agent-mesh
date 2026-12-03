@@ -140,7 +140,16 @@ export class HarnessTurnExecutor implements TurnExecutor {
     const startedAt = Date.now();
     const messageId = `msg_${crypto.randomUUID()}`;
 
+    let toolErrorCount = 0;
+    let firstToolError: string | null = null;
+
     const emit = (event: RunnerTurnEvent) => {
+      if (event.type === 'tool_result' && event.status === 'failed') {
+        toolErrorCount += 1;
+        if (!firstToolError) {
+          firstToolError = event.error?.trim() || `Tool "${event.toolName}" failed`;
+        }
+      }
       onEvent(event);
     };
 
@@ -457,11 +466,19 @@ export class HarnessTurnExecutor implements TurnExecutor {
       };
     }
 
+    const emptyAfterToolFailureError =
+      !summary.errorMessage &&
+      !(summary.finalText ?? '').trim() &&
+      toolErrorCount > 0
+        ? `Turn ended without a response after tool failure: ${firstToolError}`
+        : null;
+
     const failed =
       spawnError !== null ||
       exitSignal !== null ||
       (exitCode !== null && exitCode !== 0) ||
-      Boolean(summary.errorMessage);
+      Boolean(summary.errorMessage) ||
+      Boolean(emptyAfterToolFailureError);
 
     if (failed) {
       const classified = classifyHarnessError({
@@ -470,7 +487,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
         aborted: false,
         stderr: capturedStderr,
         stdout: capturedStdout,
-        parsedError: summary.errorMessage,
+        parsedError: summary.errorMessage ?? emptyAfterToolFailureError,
         baseUrl: req.baseUrl,
         spawnError,
       });

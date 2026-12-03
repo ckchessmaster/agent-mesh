@@ -326,6 +326,26 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     expect(artRes.statusCode).toBe(200);
     expect(artRes.json().artifact.content).toContain('Build feature X');
 
+    // Persisted tool_events consolidate tool_call + tool_result by toolCallId
+    const detailRes = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    expect(detailRes.statusCode).toBe(200);
+    const assistantMsg = detailRes
+      .json()
+      .messages.find((m: { role: string }) => m.role === 'assistant');
+    expect(assistantMsg.toolEvents).toHaveLength(1);
+    expect(assistantMsg.toolEvents[0]).toMatchObject({
+      toolCallId: 'tc-1',
+      toolName: 'read_file',
+      status: 'completed',
+      input: { path: 'README.md' },
+      output: 'ok',
+      durationMs: 12,
+    });
+
     // Second turn on same provider -> zero-overhead native resume!
     const msg2Res = await app.inject({
       method: 'POST',

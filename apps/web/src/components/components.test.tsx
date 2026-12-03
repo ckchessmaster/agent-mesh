@@ -224,6 +224,59 @@ describe('UI component render checks', () => {
     expect(html).toContain('<strong>PWA</strong>');
   });
 
+  it('consolidates duplicate started/completed persisted toolEvents in ChatView', () => {
+    const html = renderToStaticMarkup(
+      <ChatView
+        session={{ ...sampleSession, status: 'idle' }}
+        repo={sampleRepo}
+        reposCount={1}
+        messages={[
+          {
+            id: 'm1',
+            sessionId: 'sess-1',
+            role: 'assistant',
+            content: '',
+            attachments: [],
+            providerId: 'agy-1',
+            modelId: 'gemini-pro-orchestrator-neon',
+            createdAt: '2026-12-01T15:00:00.000Z',
+            toolEvents: [
+              {
+                id: 'e1',
+                sessionId: 'sess-1',
+                turnId: 't1',
+                toolCallId: 'tc-99',
+                toolName: 'run_command',
+                status: 'started',
+                input: { CommandLine: 'kubectl get pods' },
+                createdAt: '2026-12-01T15:00:00.000Z',
+              },
+              {
+                id: 'e2',
+                sessionId: 'sess-1',
+                turnId: 't1',
+                toolCallId: 'tc-99',
+                toolName: 'run_command',
+                status: 'failed',
+                error: 'permission check failed',
+                createdAt: '2026-12-01T15:00:01.000Z',
+              },
+            ],
+          },
+        ]}
+        streamState={createInitialStreamState()}
+        loading={false}
+        onQuickPrompt={vi.fn()}
+        onOpenNewSession={vi.fn()}
+        onOpenNewRepo={vi.fn()}
+        onOpenBatchDispatch={vi.fn()}
+      />,
+    );
+
+    expect(html.match(/run_command/g)).toHaveLength(1);
+    expect(html).not.toContain('animate-spin');
+  });
+
   it('renders Composer with mode chips, Homelab K8s toggle, Stop and Queue / Steer when running', () => {
     const html = renderToStaticMarkup(
       <Composer

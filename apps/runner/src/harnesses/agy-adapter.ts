@@ -57,7 +57,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
     } else if (request.mode === 'grill_me') {
       args.push('--mode', 'plan');
     } else {
-      args.push('--mode', 'accept-edits');
+      args.push('--mode', 'accept-edits', '--dangerously-skip-permissions');
     }
 
     args.push('--output-format', 'stream-json', '-p', prompt);
@@ -108,12 +108,84 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
     const textChunks: string[] = [];
     const thoughtChunks: string[] = [];
     const startedToolCalls = new Set<string>();
+    const activeToolIdsByIndex = new Map<number, string>();
+    const activeToolIdsByName = new Map<string, string[]>();
 
     let externalSessionId: string | null = request.externalSessionId ?? null;
     let latestUsage: TurnUsageSummary | undefined;
     let emittedUsage = false;
     let errorMessage: string | null = null;
     let toolSeq = 0;
+
+    const releaseActiveToolId = (toolCallId: string, toolName: string, stepIndex?: number) => {
+      if (stepIndex !== undefined && activeToolIdsByIndex.get(stepIndex) === toolCallId) {
+        activeToolIdsByIndex.delete(stepIndex);
+      }
+      const queue = activeToolIdsByName.get(toolName);
+      if (queue) {
+        const idx = queue.indexOf(toolCallId);
+        if (idx >= 0) {
+          queue.splice(idx, 1);
+        }
+        if (queue.length === 0) {
+          activeToolIdsByName.delete(toolName);
+        }
+      }
+    };
+
+    const resolveToolCallId = (
+      explicitId: string | undefined,
+      toolName: string,
+      stepIndex: number | undefined,
+      isTerminal: boolean,
+    ): string => {
+      if (explicitId?.trim()) {
+        const trimmedId = explicitId.trim();
+        if (stepIndex !== undefined && !isTerminal) {
+          activeToolIdsByIndex.set(stepIndex, trimmedId);
+        }
+        if (isTerminal) {
+          releaseActiveToolId(trimmedId, toolName, stepIndex);
+        }
+        return trimmedId;
+      }
+
+      if (stepIndex !== undefined) {
+        const existingByIndex = activeToolIdsByIndex.get(stepIndex);
+        if (existingByIndex) {
+          if (isTerminal) {
+            releaseActiveToolId(existingByIndex, toolName, stepIndex);
+          }
+          return existingByIndex;
+        }
+      }
+
+      if (isTerminal) {
+        const queue = activeToolIdsByName.get(toolName);
+        if (queue && queue.length > 0) {
+          const matched = queue.shift()!;
+          if (queue.length === 0) {
+            activeToolIdsByName.delete(toolName);
+          }
+          if (stepIndex !== undefined && activeToolIdsByIndex.get(stepIndex) === matched) {
+            activeToolIdsByIndex.delete(stepIndex);
+          }
+          return matched;
+        }
+      }
+
+      toolSeq += 1;
+      const generatedId = `agy-tool-${toolSeq}`;
+      if (!isTerminal) {
+        if (stepIndex !== undefined) {
+          activeToolIdsByIndex.set(stepIndex, generatedId);
+        }
+        const queue = activeToolIdsByName.get(toolName) ?? [];
+        queue.push(generatedId);
+        activeToolIdsByName.set(toolName, queue);
+      }
+      return generatedId;
+    };
 
     const recordUsage = (raw: unknown) => {
       const rec = asRecord(raw);
@@ -264,11 +336,50 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
           }
 
           if (stepType === 'tool') {
-            toolSeq += 1;
-            const toolCallId =
-              asString(step.step_id) ?? asString(step.id) ?? `agy-tool-${toolSeq}`;
             const toolName = asString(step.tool_name) ?? 'tool';
             const toolInfo = asRecord(step.tool_info);
+            const stepErrorRec = asRecord(step.error);
+            const extractedError =
+              asString(toolInfo?.error) ??
+              asString(toolInfo?.error_message) ??
+              asString(step.error_message) ??
+              asString(stepErrorRec?.message) ??
+              asString(step.error);
+
+            const normalizedState = state?.toUpperCase() ?? '';
+            const isCanceled =
+              normalizedState === 'CANCELED' || normalizedState === 'CANCELLED';
+            const isFailed =
+              normalizedState === 'FAILED' ||
+              normalizedState === 'ERROR' ||
+              normalizedState === 'INVALID' ||
+              isCanceled ||
+              Boolean(extractedError);
+            const isCompleted =
+              !isFailed &&
+              (normalizedState === 'DONE' || normalizedState === 'COMPLETED');
+            const isTerminal = isCompleted || isFailed;
+
+            const rawExplicitId =
+              asString(step.step_id) ??
+              asString(step.id) ??
+              asString(step.tool_call_id) ??
+              asString(step.call_id) ??
+              asString(toolInfo?.tool_call_id) ??
+              asString(toolInfo?.call_id);
+            const stepIndex =
+              typeof step.step_index === 'number' && Number.isInteger(step.step_index)
+                ? step.step_index
+                : typeof root.step_index === 'number' && Number.isInteger(root.step_index)
+                  ? root.step_index
+                  : undefined;
+
+            const toolCallId = resolveToolCallId(
+              rawExplicitId,
+              toolName,
+              stepIndex,
+              isTerminal,
+            );
             const input =
               toolInfo?.parameters ??
               toolInfo?.arguments ??
@@ -288,18 +399,18 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
               });
             }
 
-            if (state === 'DONE' || state === 'FAILED' || state === 'ERROR') {
-              const failed = state === 'FAILED' || state === 'ERROR' || Boolean(toolInfo?.error);
+            if (isTerminal) {
               emit({
                 type: 'tool_result',
                 sessionId: request.sessionId,
                 turnId: request.turnId,
                 toolCallId,
                 toolName,
-                status: failed ? 'failed' : 'completed',
+                status: isFailed ? 'failed' : 'completed',
                 output: toolInfo?.output,
-                error: failed
-                  ? asString(toolInfo?.error) ?? 'Agy tool execution failed'
+                error: isFailed
+                  ? extractedError ??
+                    (isCanceled ? 'Tool execution canceled' : 'Agy tool execution failed')
                   : null,
                 timestamp: new Date().toISOString(),
               });
@@ -393,6 +504,22 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
               delta: finalContent,
               timestamp: new Date().toISOString(),
             });
+          }
+          const resultStatus = asString(root.status)?.toLowerCase();
+          if (
+            root.is_error === true ||
+            resultStatus === 'error' ||
+            resultStatus === 'failed' ||
+            Boolean(root.error)
+          ) {
+            const errRec = asRecord(root.error);
+            errorMessage =
+              asString(errRec?.message) ??
+              asString(root.error) ??
+              asString(root.error_message) ??
+              asString(root.message) ??
+              errorMessage ??
+              'Agy CLI error';
           }
           return;
         }

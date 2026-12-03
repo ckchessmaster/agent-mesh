@@ -815,8 +815,11 @@ export class SessionOrchestrator {
         if (event.type === 'assistant_delta') {
           streamedText += event.delta;
         } else if (event.type === 'tool_call') {
-          collectedToolEvents.push({
-            id: randomUUID(),
+          const existingIdx = collectedToolEvents.findIndex(
+            (t) => t.toolCallId === event.toolCallId,
+          );
+          const nextEvent: ToolEvent = {
+            id: existingIdx >= 0 ? collectedToolEvents[existingIdx]!.id : randomUUID(),
             sessionId,
             turnId: work.turnId,
             toolCallId: event.toolCallId,
@@ -824,20 +827,40 @@ export class SessionOrchestrator {
             status: 'started',
             input: event.input,
             createdAt: event.timestamp,
-          });
+          };
+          if (existingIdx >= 0) {
+            collectedToolEvents[existingIdx] = nextEvent;
+          } else {
+            collectedToolEvents.push(nextEvent);
+          }
         } else if (event.type === 'tool_result') {
-          collectedToolEvents.push({
-            id: randomUUID(),
-            sessionId,
-            turnId: work.turnId,
-            toolCallId: event.toolCallId,
-            toolName: event.toolName,
-            status: event.status,
-            output: event.output,
-            error: event.error ?? null,
-            durationMs: event.durationMs ?? null,
-            createdAt: event.timestamp,
-          });
+          const existingIdx = collectedToolEvents.findIndex(
+            (t) => t.toolCallId === event.toolCallId,
+          );
+          if (existingIdx >= 0) {
+            const existing = collectedToolEvents[existingIdx]!;
+            collectedToolEvents[existingIdx] = {
+              ...existing,
+              toolName: event.toolName || existing.toolName,
+              status: event.status,
+              output: event.output,
+              error: event.error ?? null,
+              durationMs: event.durationMs ?? null,
+            };
+          } else {
+            collectedToolEvents.push({
+              id: randomUUID(),
+              sessionId,
+              turnId: work.turnId,
+              toolCallId: event.toolCallId,
+              toolName: event.toolName,
+              status: event.status,
+              output: event.output,
+              error: event.error ?? null,
+              durationMs: event.durationMs ?? null,
+              createdAt: event.timestamp,
+            });
+          }
         } else if (event.type === 'artifact_updated') {
           await this.deps.sessionStore.upsertArtifact(sessionId, event.title, {
             kind: event.kind,
