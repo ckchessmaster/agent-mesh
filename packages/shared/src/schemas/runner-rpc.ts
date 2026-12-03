@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   HarnessTypeSchema,
   ProviderHealthStateSchema,
+  ProviderQuotaSnapshotSchema,
   RoutingTierSchema,
   SessionModeSchema,
   SessionPhaseSchema,
@@ -70,6 +71,15 @@ export const DiscoveredModelSchema = z.object({
   source: z.enum(['cli', 'api', 'alias']).default('cli'),
 });
 export type DiscoveredModel = z.infer<typeof DiscoveredModelSchema>;
+
+export const ProviderQuotaProbeTargetSchema = z.object({
+  providerId: z.string().min(1),
+  harness: HarnessTypeSchema,
+  modelId: z.string().min(1).nullable().optional(),
+  cliProfile: z.string().min(1).nullable().optional(),
+  baseUrl: z.string().url().nullable().optional(),
+});
+export type ProviderQuotaProbeTarget = z.infer<typeof ProviderQuotaProbeTargetSchema>;
 
 export const ShipActionTypeSchema = z.enum([
   'push',
@@ -204,6 +214,13 @@ export const RunnerDiscoverModelsResultMessageSchema = z.object({
   error: z.string().nullable().optional(),
 });
 
+export const RunnerProviderQuotaResultMessageSchema = z.object({
+  type: z.literal('provider_quota_result'),
+  requestId: z.string().min(1),
+  snapshots: z.array(ProviderQuotaSnapshotSchema).default([]),
+  error: z.string().nullable().optional(),
+});
+
 export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHelloMessageSchema,
   RunnerHeartbeatMessageSchema,
@@ -217,6 +234,7 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerTerminalExitMessageSchema,
   RunnerCliAuthStatusResultMessageSchema,
   RunnerDiscoverModelsResultMessageSchema,
+  RunnerProviderQuotaResultMessageSchema,
 ]);
 
 export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
@@ -377,6 +395,12 @@ export const ServerDiscoverModelsRequestMessageSchema = z.object({
   apiKey: z.string().min(1).optional(),
 });
 
+export const ServerProviderQuotaRequestMessageSchema = z.object({
+  type: z.literal('provider_quota_request'),
+  requestId: z.string().min(1),
+  targets: z.array(ProviderQuotaProbeTargetSchema).default([]),
+});
+
 export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerDispatchTurnMessageSchema,
   ServerCancelTurnMessageSchema,
@@ -388,6 +412,7 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerTerminalCloseMessageSchema,
   ServerCliAuthStatusRequestMessageSchema,
   ServerDiscoverModelsRequestMessageSchema,
+  ServerProviderQuotaRequestMessageSchema,
 ]);
 
 export type ServerToRunnerMessage = z.infer<typeof ServerToRunnerMessageSchema>;

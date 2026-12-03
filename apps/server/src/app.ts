@@ -59,6 +59,7 @@ import {
   OpenRouterBalancePoller,
   QuotaHealthTracker,
 } from './routing/quota-health.js';
+import { ProviderQuotaService } from './routing/provider-quota.js';
 import {
   DrizzleUsageLedgerStore,
   InMemoryUsageLedgerStore,
@@ -95,6 +96,7 @@ export interface AppContext {
   usageStore: UsageLedgerStore;
   quotaHealth: QuotaHealthTracker;
   openRouterPoller: OpenRouterBalancePoller;
+  providerQuotaService: ProviderQuotaService;
   runnerHub: RunnerHub;
   sessionStore: SessionStore;
   sessionEventBus: SessionEventBus;
@@ -123,6 +125,7 @@ export interface AppDependencies {
   usageStore?: UsageLedgerStore;
   quotaHealth?: QuotaHealthTracker;
   openRouterPoller?: OpenRouterBalancePoller;
+  providerQuotaService?: ProviderQuotaService;
   runnerHub?: RunnerHub;
   runnerDispatcher?: RunnerDispatcher;
   sessionStore?: SessionStore;
@@ -221,6 +224,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
 
   const quotaHealth = deps.quotaHealth ?? new QuotaHealthTracker(providerStore);
   const openRouterPoller = deps.openRouterPoller ?? new OpenRouterBalancePoller();
+  const providerQuotaService = deps.providerQuotaService ?? new ProviderQuotaService();
   const sessionEventBus = deps.sessionEventBus ?? new SessionEventBus();
 
   const runnerHub =
@@ -311,6 +315,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     usageStore,
     quotaHealth,
     openRouterPoller,
+    providerQuotaService,
     runnerHub,
     sessionStore,
     sessionEventBus,
@@ -407,6 +412,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     usageStore,
     quotaHealth,
     openRouterPoller,
+    providerQuotaService,
     runnerHub,
     now: deps.now,
   });

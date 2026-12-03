@@ -20,6 +20,7 @@ import {
   buildCliLoginLaunchSpec,
   checkCliAuthStatus,
   discoverCliModels,
+  probeProviderQuotas,
   syncCliAuthState,
 } from './harnesses/index.js';
 import { execInProcessGroup } from './process/kill-tree.js';
@@ -65,6 +66,10 @@ export type ServerCliAuthStatusRequestMessage = Extract<
 export type ServerDiscoverModelsRequestMessage = Extract<
   ServerToRunnerMessage,
   { type: 'discover_models_request' }
+>;
+export type ServerProviderQuotaRequestMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'provider_quota_request' }
 >;
 
 export interface TurnExecutionRequest extends ServerDispatchTurnMessage {
@@ -123,6 +128,7 @@ export interface RunnerDaemonOptions {
   detectCapabilities?: CapabilityDetector;
   checkCliAuthStatusImpl?: typeof checkCliAuthStatus;
   discoverCliModelsImpl?: typeof discoverCliModels;
+  probeProviderQuotasImpl?: typeof probeProviderQuotas;
   buildCliLoginLaunchSpecImpl?: typeof buildCliLoginLaunchSpec;
   syncCliAuthStateImpl?: typeof syncCliAuthState;
   /** Automatically ensure bare mirror + session worktree before running a turn (default true). */
@@ -308,6 +314,7 @@ export class RunnerDaemon {
   private readonly detectCapabilities: CapabilityDetector;
   private readonly checkCliAuthStatusImpl: typeof checkCliAuthStatus;
   private readonly discoverCliModelsImpl: typeof discoverCliModels;
+  private readonly probeProviderQuotasImpl: typeof probeProviderQuotas;
   private readonly buildCliLoginLaunchSpecImpl: typeof buildCliLoginLaunchSpec;
   private readonly syncCliAuthStateImpl: typeof syncCliAuthState;
   private readonly autoPrepareWorktree: boolean;
@@ -336,6 +343,7 @@ export class RunnerDaemon {
     this.detectCapabilities = options.detectCapabilities ?? detectRunnerCapabilities;
     this.checkCliAuthStatusImpl = options.checkCliAuthStatusImpl ?? checkCliAuthStatus;
     this.discoverCliModelsImpl = options.discoverCliModelsImpl ?? discoverCliModels;
+    this.probeProviderQuotasImpl = options.probeProviderQuotasImpl ?? probeProviderQuotas;
     this.buildCliLoginLaunchSpecImpl =
       options.buildCliLoginLaunchSpecImpl ?? buildCliLoginLaunchSpec;
     this.syncCliAuthStateImpl = options.syncCliAuthStateImpl ?? syncCliAuthState;
@@ -463,6 +471,9 @@ export class RunnerDaemon {
         break;
       case 'discover_models_request':
         void this.handleDiscoverModelsRequest(message);
+        break;
+      case 'provider_quota_request':
+        void this.handleProviderQuotaRequest(message);
         break;
     }
   }
@@ -946,6 +957,29 @@ export class RunnerDaemon {
         harness: message.harness,
         models: [],
         requiresAuth: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleProviderQuotaRequest(
+    message: ServerProviderQuotaRequestMessage,
+  ): Promise<void> {
+    try {
+      const snapshots = await this.probeProviderQuotasImpl({
+        targets: message.targets,
+        stateRoot: this.config.stateRoot,
+      });
+      this.wsClient.send({
+        type: 'provider_quota_result',
+        requestId: message.requestId,
+        snapshots,
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'provider_quota_result',
+        requestId: message.requestId,
+        snapshots: [],
         error: err instanceof Error ? err.message : String(err),
       });
     }

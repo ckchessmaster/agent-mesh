@@ -813,7 +813,39 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     );
     await new Promise((r) => setTimeout(r, 30));
 
-    // Check /api/providers/status shows spence-qwen cooldown + OpenRouter live balance!
+    // Respond to provider_quota_request over /ws/runner
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as ServerToRunnerMessage;
+      if (msg.type === 'provider_quota_request') {
+        ws.send(
+          JSON.stringify({
+            type: 'provider_quota_result',
+            requestId: msg.requestId,
+            snapshots: msg.targets.map((target) => ({
+              providerId: target.providerId,
+              source: target.harness,
+              supported: target.harness === 'claude',
+              plan: target.harness === 'claude' ? 'max' : null,
+              windows:
+                target.harness === 'claude'
+                  ? [
+                      {
+                        id: 'five_hour',
+                        label: '5h session',
+                        remainingPct: 72,
+                        unit: 'percent',
+                        unlimited: false,
+                      },
+                    ]
+                  : [],
+              checkedAt: new Date().toISOString(),
+            })),
+          }),
+        );
+      }
+    });
+
+    // Check /api/providers/status shows spence-qwen cooldown + OpenRouter live balance + runner quota!
     const statusRes = await app.inject({
       method: 'GET',
       url: '/api/providers/status',
@@ -824,11 +856,19 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
       provider: { id: string; healthState: string };
       inCooldown: boolean;
       openRouterBalance: { remainingUsd: number | null } | null;
+      providerQuota: { source: string; windows: Array<{ remainingPct?: number }> } | null;
     }>;
     const qwenStatus = statuses.find((s) => s.provider.id === 'spence-qwen');
     expect(qwenStatus?.inCooldown).toBe(true);
+    expect(qwenStatus?.providerQuota).toBeNull();
     const orStatus = statuses.find((s) => s.provider.id === 'openrouter-deepseek');
     expect(orStatus?.openRouterBalance?.remainingUsd).toBe(18.5);
+    expect(orStatus?.providerQuota?.source).toBe('openrouter');
+    const claudeStatus = statuses.find((s) => s.provider.id === 'claude-work');
+    if (claudeStatus) {
+      expect(claudeStatus.providerQuota?.source).toBe('claude');
+      expect(claudeStatus.providerQuota?.windows[0]?.remainingPct).toBe(72);
+    }
 
     // Test routing work-hours override endpoint
     const whRes = await app.inject({

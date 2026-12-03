@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   formatCooldownRemaining,
+  formatQuotaReset,
   formatScheduleWindow,
   formatTokens,
   formatUsd,
@@ -31,6 +32,15 @@ describe('format utils', () => {
     const now = Date.parse('2026-12-01T15:00:00.000Z');
     expect(formatCooldownRemaining('2026-12-01T15:02:15.000Z', now)).toBe('2m 15s');
     expect(formatCooldownRemaining('2026-12-01T14:59:00.000Z', now)).toBeNull();
+  });
+
+  it('formats quota reset countdowns cleanly', () => {
+    const now = Date.parse('2026-12-01T15:00:00.000Z');
+    expect(formatQuotaReset('2026-12-01T15:25:00.000Z', now)).toBe('resets in 25m');
+    expect(formatQuotaReset('2026-12-01T18:15:00.000Z', now)).toBe('resets in 3h 15m');
+    expect(formatQuotaReset('2026-12-04T15:00:00.000Z', now)).toBe('resets in 3d');
+    expect(formatQuotaReset('2026-12-01T14:59:00.000Z', now)).toBe('resets soon');
+    expect(formatQuotaReset(null, now)).toBeNull();
   });
 
   it('formats tokens and USD values', () => {

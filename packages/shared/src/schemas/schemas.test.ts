@@ -15,6 +15,7 @@ import {
   ProjectContextSelectionSchema,
   ProjectSchema,
   ProviderHealthReportItemSchema,
+  ProviderQuotaSnapshotSchema,
   RunnerToServerMessageSchema,
   RunnerTurnEventSchema,
   ServerToRunnerMessageSchema,
@@ -366,5 +367,59 @@ describe('shared Zod contracts', () => {
     const fallbackFinalized = finalizeTurnActivity(activity, '', 'Checking the codebase first.');
     expect(fallbackFinalized.content).toBe('Checking the codebase first.');
     expect(fallbackFinalized.activity.filter((i) => i.kind === 'note')).toHaveLength(0);
+  });
+
+  it('validates ProviderQuotaSnapshot and provider_quota_request/result RPC messages', () => {
+    const now = new Date().toISOString();
+
+    const snapshot = ProviderQuotaSnapshotSchema.parse({
+      providerId: 'copilot-pro',
+      source: 'copilot',
+      supported: true,
+      plan: 'individual',
+      windows: [
+        {
+          id: 'premium_interactions',
+          label: 'Premium requests',
+          remainingPct: 74,
+          used: 78,
+          remaining: 222,
+          limit: 300,
+          unit: 'requests',
+          resetsAt: now,
+        },
+      ],
+      checkedAt: now,
+    });
+    expect(snapshot.windows[0]?.unlimited).toBe(false);
+
+    const req = ServerToRunnerMessageSchema.parse({
+      type: 'provider_quota_request',
+      requestId: 'req_quota_1',
+      targets: [
+        {
+          providerId: 'agy-1',
+          harness: 'agy',
+          modelId: 'gemini-3-pro',
+        },
+        {
+          providerId: 'copilot-pro',
+          harness: 'copilot',
+          cliProfile: 'personal',
+        },
+      ],
+    });
+    expect(req.type).toBe('provider_quota_request');
+
+    const res = RunnerToServerMessageSchema.parse({
+      type: 'provider_quota_result',
+      requestId: 'req_quota_1',
+      snapshots: [snapshot],
+    });
+    expect(res.type).toBe('provider_quota_result');
+    if (res.type === 'provider_quota_result') {
+      expect(res.snapshots).toHaveLength(1);
+      expect(res.snapshots[0]?.source).toBe('copilot');
+    }
   });
 });

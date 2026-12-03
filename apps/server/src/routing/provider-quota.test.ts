@@ -1,0 +1,245 @@
+import type { ProviderQuotaProbeTarget, ProviderQuotaSnapshot } from '@agentmesh/shared';
+import { describe, expect, it, vi } from 'vitest';
+import { buildApp } from '../app.js';
+import type { RunnerDispatcher } from '../runner/runner-hub.js';
+import {
+  ProviderQuotaService,
+  openRouterBalanceToQuotaSnapshot,
+} from './provider-quota.js';
+import { InMemoryProviderAccountStore } from './provider-store.js';
+import { OpenRouterBalancePoller } from './quota-health.js';
+
+describe('ProviderQuotaService', () => {
+  it('converts OpenRouter balance snapshots into normalized quota snapshots', () => {
+    const limited = openRouterBalanceToQuotaSnapshot('or-1', {
+      label: 'personal',
+      usageUsd: 7.5,
+      limitUsd: 20,
+      remainingUsd: 12.5,
+      isFreeTier: false,
+      checkedAt: '2026-12-03T12:00:00.000Z',
+    });
+
+    expect(limited).toEqual({
+      providerId: 'or-1',
+      source: 'openrouter',
+      supported: true,
+      plan: 'Pay-as-you-go',
+      windows: [
+        {
+          id: 'credits',
+          label: 'Credits',
+          remainingPct: 62.5,
+          used: 7.5,
+          remaining: 12.5,
+          limit: 20,
+          unit: 'usd',
+          unlimited: false,
+          resetsAt: null,
+        },
+      ],
+      checkedAt: '2026-12-03T12:00:00.000Z',
+      error: null,
+    });
+
+    const unlimited = openRouterBalanceToQuotaSnapshot('or-2', {
+      label: null,
+      usageUsd: 3.1,
+      limitUsd: null,
+      remainingUsd: null,
+      isFreeTier: true,
+      checkedAt: '2026-12-03T12:00:00.000Z',
+    });
+
+    expect(unlimited.plan).toBe('Free tier');
+    expect(unlimited.windows[0]).toMatchObject({
+      label: 'Spend',
+      used: 3.1,
+      unit: 'usd',
+      unlimited: true,
+    });
+  });
+
+  it('batches runner quota probes, respects TTL cache, handles custom baseUrl & manual fallback', async () => {
+    const store = new InMemoryProviderAccountStore('0'.repeat(64));
+    const agyProvider = await store.create({
+      id: 'agy-1',
+      name: 'Antigravity Gemini',
+      harnessType: 'agy',
+      modelId: 'gemini-3-pro',
+      credentials: { cliProfile: 'work' },
+    });
+    const localProvider = await store.create({
+      id: 'local-1',
+      name: 'Local Ollama',
+      harnessType: 'codex',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      modelId: 'qwen3-coder',
+    });
+    const manualProvider = await store.create({
+      id: 'manual-1',
+      name: 'Custom Proxy',
+      harnessType: 'claude',
+      baseUrl: 'https://proxy.example.local/v1',
+      modelId: 'claude-sonnet',
+      quotaConfigJson: { manualRemainingPct: 55 },
+    });
+
+    const capturedTargets: ProviderQuotaProbeTarget[][] = [];
+    const requestProviderQuotas = vi.fn(
+      async (params: { targets: ProviderQuotaProbeTarget[] }) => {
+        capturedTargets.push(params.targets);
+        const snapshots: ProviderQuotaSnapshot[] = params.targets.map((t) => ({
+          providerId: t.providerId,
+          source: t.harness,
+          supported: true,
+          plan: 'Google AI Pro',
+          windows: [
+            {
+              id: 'gemini-5h',
+              label: 'Gemini · 5h',
+              remainingPct: 88,
+              unit: 'percent',
+              unlimited: false,
+              resetsAt: '2026-12-03T16:00:00.000Z',
+            },
+          ],
+          checkedAt: '2026-12-03T12:00:00.000Z',
+        }));
+        return { snapshots, error: null };
+      },
+    );
+
+    const mockRunnerHub = {
+      hasOnlineRunner: () => true,
+      requestProviderQuotas,
+    } as unknown as RunnerDispatcher;
+
+    const service = new ProviderQuotaService({ cacheTtlMs: 60_000 });
+    const t0 = new Date('2026-12-03T12:00:00.000Z');
+    const providers = [agyProvider, localProvider, manualProvider];
+
+    const first = await service.resolveQuotas({
+      providers,
+      openRouterBalances: new Map(),
+      providerStore: store,
+      runnerHub: mockRunnerHub,
+      now: t0,
+    });
+
+    expect(requestProviderQuotas).toHaveBeenCalledTimes(1);
+    expect(capturedTargets[0]).toEqual([
+      {
+        providerId: 'agy-1',
+        harness: 'agy',
+        cliProfile: 'work',
+        modelId: 'gemini-3-pro',
+      },
+    ]);
+    expect(first.get('agy-1')?.plan).toBe('Google AI Pro');
+    expect(first.get('local-1')).toBeNull();
+    expect(first.get('manual-1')).toMatchObject({
+      source: 'manual',
+      supported: true,
+      windows: [{ id: 'manual', remainingPct: 55, unit: 'percent' }],
+    });
+
+    // Within TTL -> no additional runner RPC
+    await service.resolveQuotas({
+      providers,
+      openRouterBalances: new Map(),
+      providerStore: store,
+      runnerHub: mockRunnerHub,
+      now: new Date(t0.getTime() + 10_000),
+    });
+    expect(requestProviderQuotas).toHaveBeenCalledTimes(1);
+
+    // forceRefresh bypasses cache
+    await service.resolveQuotas({
+      providers,
+      openRouterBalances: new Map(),
+      providerStore: store,
+      runnerHub: mockRunnerHub,
+      now: new Date(t0.getTime() + 15_000),
+      forceRefresh: true,
+    });
+    expect(requestProviderQuotas).toHaveBeenCalledTimes(2);
+  });
+
+  it('exposes providerQuota in GET /api/providers/status for OpenRouter and runner-probed providers', async () => {
+    const openRouterPoller = new OpenRouterBalancePoller({
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            data: {
+              label: 'main-key',
+              usage: 4,
+              limit: 25,
+              limit_remaining: 21,
+              is_free_tier: false,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )) as unknown as typeof fetch,
+    });
+
+    const app = await buildApp({
+      config: {
+        port: 0,
+        host: '127.0.0.1',
+        nodeEnv: 'test',
+        staticApiKey: 'test-key',
+        masterEncryptionKey: '0'.repeat(64),
+        maxAttachmentBytes: 1024 * 1024,
+      },
+      openRouterPoller,
+      startShipPoller: false,
+    });
+
+    try {
+      await app.ctx.providerStore.create({
+        id: 'or-main',
+        name: 'OpenRouter Claude',
+        harnessType: 'claude',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        modelId: 'anthropic/claude-sonnet-4',
+        credentials: { apiKey: 'sk-or-test' },
+      });
+
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/providers/status?refreshQuota=true',
+        headers: { authorization: 'Bearer test-key' },
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as {
+        providers: Array<{
+          provider: { id: string };
+          openRouterBalance: { remainingUsd: number | null } | null;
+          providerQuota: ProviderQuotaSnapshot | null;
+        }>;
+      };
+
+      const item = body.providers.find((p) => p.provider.id === 'or-main');
+      expect(item?.openRouterBalance?.remainingUsd).toBe(21);
+      expect(item?.providerQuota).toMatchObject({
+        providerId: 'or-main',
+        source: 'openrouter',
+        supported: true,
+        plan: 'Pay-as-you-go',
+        windows: [
+          {
+            id: 'credits',
+            remainingPct: 84,
+            used: 4,
+            remaining: 21,
+            limit: 25,
+            unit: 'usd',
+          },
+        ],
+      });
+    } finally {
+      await app.close();
+    }
+  });
+});
