@@ -682,6 +682,51 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     expect(eventsOrder).toEqual(['cleanup', `sync:${config.stateRoot}`]);
   });
 
+  it('handles list_skills_request RPC using runner skill discovery', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-skills-rpc',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      STATE_ROOT: path.join(testWorkspaceRoot, '.state'),
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      discoverRunnerSkillsImpl: async () => [
+        {
+          id: 'agy:swarm',
+          name: 'swarm',
+          description: 'Run a swarm',
+          source: 'agy',
+          sourceLabel: 'Antigravity (agy)',
+          scope: 'builtin',
+          filePath: '/root/.gemini/antigravity-cli/builtin/skills/native_swarm/SKILL.md',
+          slashCommand: null,
+          content: '# Swarm',
+        },
+      ],
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest({
+      type: 'list_skills_request',
+      requestId: 'skills-req-1',
+    });
+
+    const skillsRes = await server.waitForMessage(
+      'list_skills_result',
+      (m) => m.requestId === 'skills-req-1',
+    );
+    expect(skillsRes.skills).toHaveLength(1);
+    expect(skillsRes.skills[0]?.id).toBe('agy:swarm');
+  });
+
   it('creates an isolated scratch directory when autoPrepareWorktree=true and repo is null', async () => {
     const config = loadRunnerConfig({
       SERVER_WS_URL: server.url,

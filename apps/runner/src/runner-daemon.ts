@@ -21,6 +21,7 @@ import {
   checkCliAuthStatus,
   discoverCliModels,
   probeProviderQuotas,
+  discoverRunnerSkills,
   syncCliAuthState,
 } from './harnesses/index.js';
 import { execInProcessGroup } from './process/kill-tree.js';
@@ -70,6 +71,10 @@ export type ServerDiscoverModelsRequestMessage = Extract<
 export type ServerProviderQuotaRequestMessage = Extract<
   ServerToRunnerMessage,
   { type: 'provider_quota_request' }
+>;
+export type ServerListSkillsRequestMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'list_skills_request' }
 >;
 
 export interface TurnExecutionRequest extends ServerDispatchTurnMessage {
@@ -131,6 +136,7 @@ export interface RunnerDaemonOptions {
   probeProviderQuotasImpl?: typeof probeProviderQuotas;
   buildCliLoginLaunchSpecImpl?: typeof buildCliLoginLaunchSpec;
   syncCliAuthStateImpl?: typeof syncCliAuthState;
+  discoverRunnerSkillsImpl?: typeof discoverRunnerSkills;
   /** Automatically ensure bare mirror + session worktree before running a turn (default true). */
   autoPrepareWorktree?: boolean;
   /** Restrict terminal cwds to `config.workspacesRoot` (default true). */
@@ -317,6 +323,7 @@ export class RunnerDaemon {
   private readonly probeProviderQuotasImpl: typeof probeProviderQuotas;
   private readonly buildCliLoginLaunchSpecImpl: typeof buildCliLoginLaunchSpec;
   private readonly syncCliAuthStateImpl: typeof syncCliAuthState;
+  private readonly discoverRunnerSkillsImpl: typeof discoverRunnerSkills;
   private readonly autoPrepareWorktree: boolean;
   private readonly runnerVersion: string;
   private readonly activeTurns = new Map<string, ActiveTurnRecord>();
@@ -347,6 +354,8 @@ export class RunnerDaemon {
     this.buildCliLoginLaunchSpecImpl =
       options.buildCliLoginLaunchSpecImpl ?? buildCliLoginLaunchSpec;
     this.syncCliAuthStateImpl = options.syncCliAuthStateImpl ?? syncCliAuthState;
+    this.discoverRunnerSkillsImpl =
+      options.discoverRunnerSkillsImpl ?? discoverRunnerSkills;
     this.autoPrepareWorktree = options.autoPrepareWorktree ?? true;
     this.runnerVersion = options.runnerVersion ?? DEFAULT_RUNNER_VERSION;
 
@@ -474,6 +483,9 @@ export class RunnerDaemon {
         break;
       case 'provider_quota_request':
         void this.handleProviderQuotaRequest(message);
+        break;
+      case 'list_skills_request':
+        void this.handleListSkillsRequest(message);
         break;
     }
   }
@@ -980,6 +992,28 @@ export class RunnerDaemon {
         type: 'provider_quota_result',
         requestId: message.requestId,
         snapshots: [],
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleListSkillsRequest(
+    message: ServerListSkillsRequestMessage,
+  ): Promise<void> {
+    try {
+      const skills = await this.discoverRunnerSkillsImpl({
+        stateRoot: this.config.stateRoot,
+      });
+      this.wsClient.send({
+        type: 'list_skills_result',
+        requestId: message.requestId,
+        skills,
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'list_skills_result',
+        requestId: message.requestId,
+        skills: [],
         error: err instanceof Error ? err.message : String(err),
       });
     }

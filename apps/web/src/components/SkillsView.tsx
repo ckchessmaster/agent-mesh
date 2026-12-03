@@ -1,0 +1,389 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  BookOpen,
+  Check,
+  Copy,
+  FileCode2,
+  Loader2,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Terminal,
+} from 'lucide-react';
+import { apiClient } from '../api/client';
+import type { SkillInfo, SkillSource, SkillsListResponse } from '../api/types';
+import { MarkdownContent } from './MarkdownContent';
+
+export interface SkillsViewProps {
+  initialData?: SkillsListResponse | null;
+  onStartWithSkill?: (skill: SkillInfo) => void;
+}
+
+const SOURCE_ORDER: readonly SkillSource[] = [
+  'agentmesh',
+  'agy',
+  'copilot',
+  'claude',
+  'codex',
+  'agents',
+];
+
+const SOURCE_LABELS: Record<SkillSource, string> = {
+  agentmesh: 'AgentMesh',
+  agy: 'Antigravity (agy)',
+  copilot: 'Copilot CLI',
+  claude: 'Claude Code',
+  codex: 'OpenAI Codex',
+  agents: 'Shared (.agents)',
+};
+
+function sourceBadgeClass(source: SkillSource): string {
+  switch (source) {
+    case 'agentmesh':
+      return 'border-indigo-500/35 bg-indigo-500/15 text-indigo-400';
+    case 'agy':
+      return 'border-amber-500/35 bg-amber-500/15 text-amber-400';
+    case 'copilot':
+      return 'border-sky-500/35 bg-sky-500/15 text-sky-400';
+    case 'claude':
+      return 'border-orange-500/35 bg-orange-500/15 text-orange-400';
+    case 'codex':
+      return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400';
+    case 'agents':
+      return 'border-zinc-500/35 bg-zinc-500/15 text-zinc-300';
+  }
+}
+
+export function SkillsView({ initialData = null, onStartWithSkill }: SkillsViewProps) {
+  const [data, setData] = useState<SkillsListResponse | null>(initialData);
+  const [loading, setLoading] = useState(!initialData);
+  const [error, setError] = useState<string | null>(null);
+  const [search, setSearch] = useState('');
+  const [sourceFilter, setSourceFilter] = useState<SkillSource | 'all'>('all');
+  const [selectedId, setSelectedId] = useState<string | null>(
+    initialData?.skills[0]?.id ?? null,
+  );
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const loadSkills = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiClient.listSkills();
+      setData(res);
+      setSelectedId((prev) => {
+        if (prev && res.skills.some((s) => s.id === prev)) return prev;
+        return res.skills[0]?.id ?? null;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load skills');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!initialData) {
+      void loadSkills();
+    }
+  }, [initialData]);
+
+  const skills = data?.skills ?? [];
+
+  const availableSources = useMemo(() => {
+    const present = new Set(skills.map((s) => s.source));
+    return SOURCE_ORDER.filter((s) => present.has(s));
+  }, [skills]);
+
+  const filteredSkills = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return skills.filter((s) => {
+      if (sourceFilter !== 'all' && s.source !== sourceFilter) return false;
+      if (!q) return true;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        s.description.toLowerCase().includes(q) ||
+        s.sourceLabel.toLowerCase().includes(q) ||
+        (s.slashCommand?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [skills, sourceFilter, search]);
+
+  const selectedSkill =
+    filteredSkills.find((s) => s.id === selectedId) ?? filteredSkills[0] ?? null;
+
+  const handleCopy = async (text: string, id: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((curr) => (curr === id ? null : curr)), 1800);
+    } catch {
+      // Clipboard unavailable in non-secure/SSR context
+    }
+  };
+
+  return (
+    <div className="flex flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      {/* Header & Filters */}
+      <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.5 sm:px-6">
+        <div className="mx-auto max-w-6xl space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <BookOpen className="h-4 w-4 text-indigo-400" />
+                <h2 className="text-base font-semibold text-[var(--text-primary)]">
+                  Skills &amp; Workflows
+                </h2>
+                <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                  {skills.length}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                Built-in AgentMesh workflows and <code className="font-mono">SKILL.md</code>{' '}
+                definitions discovered across your runner CLIs.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {data && (
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+                    data.runnerOnline
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-400'
+                      : 'border-amber-500/35 bg-amber-500/10 text-amber-400'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      data.runnerOnline ? 'bg-emerald-400' : 'bg-amber-400'
+                    }`}
+                  />
+                  {data.runnerOnline ? 'Runner online' : 'Runner offline (built-ins only)'}
+                </span>
+              )}
+
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void loadSkills()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+              >
+                {loading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                Refresh
+              </button>
+            </div>
+          </div>
+
+          {error && (
+            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
+              {error}
+            </div>
+          )}
+
+          {data?.runnerError && data.runnerOnline && (
+            <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-400">
+              Runner skill scan warning: {data.runnerError}
+            </div>
+          )}
+
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search skills by name, description, or /command…"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] py-1.5 pl-9 pr-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setSourceFilter('all')}
+                className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                  sourceFilter === 'all'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                All ({skills.length})
+              </button>
+              {availableSources.map((src) => {
+                const count = skills.filter((s) => s.source === src).length;
+                return (
+                  <button
+                    key={src}
+                    type="button"
+                    onClick={() => setSourceFilter(src)}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                      sourceFilter === src
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {SOURCE_LABELS[src]} ({count})
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Master-Detail Body */}
+      <div className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col md:flex-row">
+        {/* Skill List */}
+        <div className="max-h-64 shrink-0 overflow-y-auto border-b border-[var(--border-subtle)] p-3 md:max-h-none md:w-80 md:border-b-0 md:border-r lg:w-96">
+          {loading && skills.length === 0 ? (
+            <div className="flex items-center justify-center py-12 text-xs text-[var(--text-muted)]">
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              Discovering skills…
+            </div>
+          ) : filteredSkills.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-6 text-center text-xs text-[var(--text-muted)]">
+              No matching skills found.
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {filteredSkills.map((skill) => {
+                const active = selectedSkill?.id === skill.id;
+                return (
+                  <button
+                    key={skill.id}
+                    type="button"
+                    onClick={() => setSelectedId(skill.id)}
+                    className={`w-full rounded-xl border p-3 text-left transition ${
+                      active
+                        ? 'border-indigo-500/50 bg-[var(--accent-soft)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-elevated)]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                          {skill.name}
+                        </span>
+                        {skill.slashCommand && (
+                          <code className="shrink-0 rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-400">
+                            {skill.slashCommand}
+                          </code>
+                        )}
+                      </div>
+                      <span
+                        className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${sourceBadgeClass(
+                          skill.source,
+                        )}`}
+                      >
+                        {skill.sourceLabel}
+                      </span>
+                    </div>
+                    {skill.description && (
+                      <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                        {skill.description}
+                      </p>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Skill Detail */}
+        <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+          {!selectedSkill ? (
+            <div className="flex h-full items-center justify-center text-xs text-[var(--text-muted)]">
+              Select a skill to view its documentation.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-lg font-semibold text-[var(--text-primary)]">
+                      {selectedSkill.name}
+                    </h3>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${sourceBadgeClass(
+                        selectedSkill.source,
+                      )}`}
+                    >
+                      {selectedSkill.sourceLabel}
+                    </span>
+                    <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]">
+                      {selectedSkill.scope}
+                    </span>
+                  </div>
+                  {selectedSkill.description && (
+                    <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+                      {selectedSkill.description}
+                    </p>
+                  )}
+                  {selectedSkill.filePath && (
+                    <div className="mt-2 flex items-center gap-1.5 font-mono text-[11px] text-[var(--text-muted)]">
+                      <FileCode2 className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{selectedSkill.filePath}</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {selectedSkill.slashCommand && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopy(selectedSkill.slashCommand!, `${selectedSkill.id}:cmd`)
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                    >
+                      {copiedId === `${selectedSkill.id}:cmd` ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      ) : (
+                        <Terminal className="h-3.5 w-3.5 text-indigo-400" />
+                      )}
+                      {selectedSkill.slashCommand}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy(selectedSkill.content, selectedSkill.id)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                  >
+                    {copiedId === selectedSkill.id ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    {copiedId === selectedSkill.id ? 'Copied' : 'Copy Markdown'}
+                  </button>
+
+                  {onStartWithSkill && selectedSkill.slashCommand && (
+                    <button
+                      type="button"
+                      onClick={() => onStartWithSkill(selectedSkill)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Run in Active Session
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
+                <MarkdownContent content={selectedSkill.content} />
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

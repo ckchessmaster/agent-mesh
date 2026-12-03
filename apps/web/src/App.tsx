@@ -39,6 +39,7 @@ import { ReposView } from './components/ReposView';
 import { RoutingConsole } from './components/RoutingConsole';
 import { SideDrawer, type DrawerTab } from './components/SideDrawer';
 import { Sidebar } from './components/Sidebar';
+import { SkillsView } from './components/SkillsView';
 import { TopBar, type WorkspaceView } from './components/TopBar';
 import { usePushNotifications } from './hooks/usePushNotifications';
 import { useSessionStream } from './hooks/useSessionStream';
@@ -103,7 +104,7 @@ function readInitialUrlState(): {
   const params = new URLSearchParams(window.location.search);
   const rawView = params.get('view');
   const view: WorkspaceView =
-    rawView === 'routing' || rawView === 'project' || rawView === 'repos'
+    rawView === 'routing' || rawView === 'project' || rawView === 'repos' || rawView === 'skills'
       ? rawView
       : 'chat';
   const sessionId = params.get('session');
@@ -605,9 +606,15 @@ function WorkspaceShell() {
     if (!activeSession) return;
     try {
       const normalized = normalizeSessionMode(mode);
+      const nextPhase =
+        normalized === 'autopilot'
+          ? artifacts.length > 0
+            ? 'implement'
+            : 'chat'
+          : 'grill_me';
       const updated = await apiClient.updateSession(activeSession.id, {
         mode: normalized,
-        phase: normalized === 'autopilot' ? 'implement' : 'grill_me',
+        phase: nextPhase,
       });
       setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
     } catch (err) {
@@ -823,6 +830,7 @@ function WorkspaceShell() {
         onUpdateSession={(id, patch) => void handleUpdateSessionFields(id, patch)}
         onDeleteSession={(id) => void handleDeleteSession(id)}
         onOpenReposView={() => setActiveView('repos')}
+        onOpenSkillsView={() => setActiveView('skills')}
         onOpenRoutingConsole={() => setActiveView('routing')}
         showSignOut={Boolean(config?.authEnabled)}
         userName={user?.name ?? user?.email}
@@ -883,6 +891,23 @@ function WorkspaceShell() {
             onRefreshAll={refreshRoutingAndProviders}
             githubPats={githubPats}
             onRefreshGitHubPats={refreshGitHubPats}
+          />
+        ) : activeView === 'skills' ? (
+          <SkillsView
+            onStartWithSkill={
+              activeSession
+                ? (skill) => {
+                    if (!skill.slashCommand) return;
+                    setActiveView('chat');
+                    void handleSendMessage({
+                      content: skill.slashCommand,
+                      attachments: [],
+                      mode: activeSession.mode,
+                      routingOverride: activeSession.routingOverride,
+                    });
+                  }
+                : undefined
+            }
           />
         ) : activeView === 'repos' ? (
           <ReposView
@@ -970,6 +995,14 @@ function WorkspaceShell() {
                 session={activeSession}
                 providerStatuses={providerStatuses}
                 isRunning={isRunning}
+                canExecutePlan={
+                  artifacts.length > 0 || messages.some((m) => m.role === 'assistant')
+                }
+                onExecutePlan={() =>
+                  handleExecuteAutopilot({
+                    shipMode: activeSession?.shipPolicy?.mode ?? 'pr_only',
+                  })
+                }
                 onSend={handleSendMessage}
                 onChangeMode={handleChangeMode}
                 onChangeRouting={handleChangeRouting}

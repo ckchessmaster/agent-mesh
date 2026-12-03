@@ -23,10 +23,28 @@ import type {
   ShipPolicy,
   ShipPolicyMode,
   ShipRunStatus,
+  SkillInfo,
+  SkillScope,
+  SkillSource,
   ToolEvent,
 } from '@agentmesh/shared';
 
-export type { CliHarnessAuthStatus, DiscoveredModel, HarnessType, ProjectContextSelection, ProjectLink };
+export type {
+  CliHarnessAuthStatus,
+  DiscoveredModel,
+  HarnessType,
+  ProjectContextSelection,
+  ProjectLink,
+  SkillInfo,
+  SkillScope,
+  SkillSource,
+};
+
+export interface SkillsListResponse {
+  runnerOnline: boolean;
+  runnerError?: string | null;
+  skills: SkillInfo[];
+}
 
 export type WorkHoursOverride = 'auto' | 'force_on' | 'force_off';
 

@@ -588,8 +588,8 @@ export function ChatView({
             Zero-ceremony AI coding, everywhere
           </h2>
           <p className="mt-2 text-sm text-[var(--text-secondary)]">
-            Think in <span className="font-medium text-amber-400">Plan</span> mode, execute in{' '}
-            <span className="font-medium text-emerald-400">Autopilot</span>, fail over
+            Design in <span className="font-medium text-amber-400">Plan</span> (grill-me) mode,
+            run quick tasks in <span className="font-medium text-emerald-400">Chat</span>, fail over
             automatically across Antigravity, Copilot, Qwen &amp; OpenRouter, and ship to green CI.
           </p>
 
@@ -607,7 +607,7 @@ export function ChatView({
                   New Session
                 </div>
                 <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                  Start a read-only Plan session or an Autopilot build (with or without a repo).
+                  Start a read-only Plan interview or a quick Chat session (with or without a repo).
                 </div>
               </div>
             </button>
@@ -679,9 +679,9 @@ export function ChatView({
               Ready on {repo?.name ?? 'repository'}
             </div>
             <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
-              Start in <span className="font-medium text-amber-400">Plan</span> mode to explore and
-              design safely, or switch to{' '}
-              <span className="font-medium text-emerald-400">Autopilot</span> to edit and run
+              Start in <span className="font-medium text-amber-400">Plan</span> mode to grill
+              requirements and design safely, or switch to{' '}
+              <span className="font-medium text-emerald-400">Chat</span> for quick edits and
               builds:
             </p>
             <div className="mt-4 grid gap-2 sm:grid-cols-2">

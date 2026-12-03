@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   appendActivityThought,
+  BUILTIN_AGENTMESH_SKILLS,
+  buildPlanModePrompt,
   CliHarnessAuthStatusSchema,
   CreateProjectInputSchema,
   CreateProviderAccountInputSchema,
@@ -8,6 +10,7 @@ import {
   CreateSessionInputSchema,
   demotePendingTextToNote,
   DiscoveredModelSchema,
+  extractAgentMeshArtifactsFromText,
   finalizeTurnActivity,
   isAutopilotMode,
   MessageActivityItemSchema,
@@ -21,6 +24,7 @@ import {
   ServerToRunnerMessageSchema,
   SessionSchema,
   ShipPolicySchema,
+  SkillInfoSchema,
   upsertActivityToolCall,
   upsertActivityToolResult,
 } from '../index.js';
@@ -421,5 +425,44 @@ describe('shared Zod contracts', () => {
       expect(res.snapshots).toHaveLength(1);
       expect(res.snapshots[0]?.source).toBe('copilot');
     }
+  });
+
+  it('validates SkillInfo, list_skills RPC messages, Plan mode prompt, and artifact tag extraction', () => {
+    for (const skill of BUILTIN_AGENTMESH_SKILLS) {
+      expect(SkillInfoSchema.parse(skill).name).toBe(skill.name);
+    }
+
+    const req = ServerToRunnerMessageSchema.parse({
+      type: 'list_skills_request',
+      requestId: 'req_skills_1',
+    });
+    expect(req.type).toBe('list_skills_request');
+
+    const res = RunnerToServerMessageSchema.parse({
+      type: 'list_skills_result',
+      requestId: 'req_skills_1',
+      skills: BUILTIN_AGENTMESH_SKILLS,
+    });
+    expect(res.type).toBe('list_skills_result');
+
+    const wrapped = buildPlanModePrompt('Show remaining quota');
+    expect(wrapped).toContain('AgentMesh Plan Mode (grill-me)');
+    expect(wrapped).toContain('Do NOT call ask_user');
+    expect(wrapped).toContain('Show remaining quota');
+
+    const extracted = extractAgentMeshArtifactsFromText(
+      'Here is the agreed plan.\n\n<agentmesh_artifact name="plan.md">\n# Plan\n- Step 1\n</agentmesh_artifact>',
+    );
+    expect(extracted.cleanedText).toBe('Here is the agreed plan.');
+    expect(extracted.artifacts).toEqual([
+      { name: 'plan.md', kind: 'plan', content: '# Plan\n- Step 1' },
+    ]);
+
+    const onlyTag = extractAgentMeshArtifactsFromText(
+      '<agentmesh_artifact name="spec.md">\n# Spec\nDetails\n</agentmesh_artifact>',
+    );
+    expect(onlyTag.artifacts).toHaveLength(1);
+    expect(onlyTag.cleanedText).toContain('Saved **spec.md** to the Spec tab.');
+    expect(onlyTag.cleanedText).toContain('# Spec');
   });
 });

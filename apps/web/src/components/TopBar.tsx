@@ -2,6 +2,7 @@ import {
   Activity,
   Bell,
   BellOff,
+  BookOpen,
   Clock,
   GitBranch,
   Menu,
@@ -16,7 +17,7 @@ import type { StreamConnectionState } from '../hooks/useSessionStream';
 import type { ThemeMode } from '../hooks/useTheme';
 import { ProjectIcon } from './ProjectIcon';
 
-export type WorkspaceView = 'chat' | 'project' | 'repos' | 'routing';
+export type WorkspaceView = 'chat' | 'project' | 'repos' | 'routing' | 'skills';
 
 export interface TopBarProps {
   activeView: WorkspaceView;
@@ -75,13 +76,15 @@ export function TopBar({
   const headerTitle =
     activeView === 'routing'
       ? 'Routing & Quota Console'
-      : activeView === 'repos'
-        ? 'Shared Repository Registry'
-        : activeView === 'project' && project
-          ? project.name
-          : session
-            ? session.title
-            : 'AgentMesh v3';
+      : activeView === 'skills'
+        ? 'Skills & Workflows'
+        : activeView === 'repos'
+          ? 'Shared Repository Registry'
+          : activeView === 'project' && project
+            ? project.name
+            : session
+              ? session.title
+              : 'AgentMesh v3';
 
   return (
     <header className="safe-top sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-2.5 backdrop-blur sm:px-4">
@@ -189,6 +192,21 @@ export function TopBar({
             );
           })}
         </div>
+
+        {/* Skills Viewer Toggle */}
+        <button
+          type="button"
+          onClick={() => onChangeView(activeView === 'skills' ? 'chat' : 'skills')}
+          className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
+            activeView === 'skills'
+              ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
+              : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          }`}
+          title="Skills & Workflows"
+        >
+          <BookOpen className="h-3.5 w-3.5" />
+          <span className="hidden sm:inline">Skills</span>
+        </button>
 
         {/* Routing & Quota Console Toggle */}
         <button

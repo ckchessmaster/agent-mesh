@@ -1132,4 +1132,73 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       expect(fallbackParser.finalize(0, null).finalText).toBe('Editing config.');
     }
   });
+
+  it('wraps Plan (grill_me) prompts with design-tree interview instructions and captures inline <agentmesh_artifact> & Copilot session-state plan.md', async () => {
+    const capturedArgvPath = path.join(rootDir, 'plan-argv.json');
+    const stubPlanCli = await writeStubCli(
+      binDir,
+      'plan-cli',
+      `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(capturedArgvPath)}, JSON.stringify(process.argv.slice(2)));
+      process.stdout.write(JSON.stringify({
+        type: 'assistant.message',
+        sessionId: 'cop-sess-plan-1',
+        data: {
+          content: 'Plan ready.\\n\\n<agentmesh_artifact name="plan.md">\\n# Quota Plan\\nStep 1\\n</agentmesh_artifact>'
+        }
+      }) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { copilot: stubPlanCli },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const res = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'copilot',
+        mode: 'grill_me',
+        phase: 'grill_me',
+        prompt: 'Show remaining quota',
+      }),
+      (e) => events.push(e),
+      new AbortController().signal,
+    );
+
+    expect(res.status).toBe('completed');
+    expect(res.finalText).toBe('Plan ready.');
+
+    const argv: string[] = JSON.parse(await fs.readFile(capturedArgvPath, 'utf8'));
+    const sentPrompt = argv[argv.indexOf('-p') + 1] ?? '';
+    expect(sentPrompt).toContain('AgentMesh Plan Mode (grill-me)');
+    expect(sentPrompt).toContain('Do NOT call ask_user');
+    expect(sentPrompt).toContain('Show remaining quota');
+
+    const artifactEv = events.find((e) => e.type === 'artifact_updated');
+    expect(artifactEv).toMatchObject({
+      type: 'artifact_updated',
+      kind: 'plan',
+      title: 'plan.md',
+      content: '# Quota Plan\nStep 1',
+    });
+
+    // Verify Chat/Autopilot mode does NOT prepend grill-me prompt
+    await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'copilot',
+        mode: 'autopilot',
+        phase: 'chat',
+        prompt: 'Quick question',
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    const chatArgv: string[] = JSON.parse(await fs.readFile(capturedArgvPath, 'utf8'));
+    const chatPrompt = chatArgv[chatArgv.indexOf('-p') + 1] ?? '';
+    expect(chatPrompt).not.toContain('AgentMesh Plan Mode (grill-me)');
+    expect(chatPrompt).toBe('Quick question');
+  });
 });

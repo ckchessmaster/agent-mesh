@@ -5,6 +5,8 @@ import {
   Cpu,
   ImagePlus,
   Loader2,
+  Lock,
+  MessageSquare,
   Rocket,
   Send,
   Server,
@@ -26,6 +28,8 @@ export interface ComposerProps {
   session: SessionDto | null;
   providerStatuses: ProviderStatusItem[];
   isRunning: boolean;
+  canExecutePlan?: boolean;
+  onExecutePlan?: () => Promise<void>;
   onSend: (payload: {
     content: string;
     attachments: Attachment[];
@@ -38,9 +42,24 @@ export interface ComposerProps {
   onCancel: () => Promise<void>;
 }
 
-const MODE_CHIPS: Array<{ value: 'grill_me' | 'autopilot'; label: string; icon: 'plan' | 'auto' }> = [
-  { value: 'grill_me', label: 'Plan', icon: 'plan' },
-  { value: 'autopilot', label: 'Autopilot', icon: 'auto' },
+const MODE_CHIPS: Array<{
+  value: 'grill_me' | 'autopilot';
+  label: string;
+  title: string;
+  icon: 'plan' | 'chat';
+}> = [
+  {
+    value: 'grill_me',
+    label: 'Plan',
+    title: 'Read-only grill-me interview & planning',
+    icon: 'plan',
+  },
+  {
+    value: 'autopilot',
+    label: 'Chat',
+    title: 'Quick one-off chat with file edits & tool execution',
+    icon: 'chat',
+  },
 ];
 
 function healthDotClass(
@@ -60,6 +79,8 @@ export function Composer({
   session,
   providerStatuses,
   isRunning,
+  canExecutePlan = false,
+  onExecutePlan,
   onSend,
   onChangeMode,
   onChangeRouting,
@@ -69,6 +90,7 @@ export function Composer({
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [executingPlan, setExecutingPlan] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -212,6 +234,50 @@ export function Composer({
   return (
     <div className="safe-bottom shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-2.5 pt-2 backdrop-blur sm:px-4">
       <div className="mx-auto w-full max-w-3xl">
+        {/* Read-Only Plan Mode Escape Bar */}
+        {normalizedMode === 'grill_me' && !isRunning && (
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-amber-400">
+              <Lock className="h-3 w-3 shrink-0" />
+              <span>Plan mode (read-only · grill-me)</span>
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void onChangeMode('autopilot')}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-elevated)]"
+                title="Exit read-only Plan mode and switch to Chat (edits enabled)"
+              >
+                <MessageSquare className="h-3 w-3 text-emerald-400" />
+                <span>Switch to Chat</span>
+              </button>
+              {canExecutePlan && onExecutePlan && (
+                <button
+                  type="button"
+                  disabled={executingPlan}
+                  onClick={async () => {
+                    setExecutingPlan(true);
+                    try {
+                      await onExecutePlan();
+                    } finally {
+                      setExecutingPlan(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                  title="Approve plan, exit read-only mode, and start implementation"
+                >
+                  {executingPlan ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Rocket className="h-3 w-3" />
+                  )}
+                  <span>Approve &amp; Execute</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Control Chips Row */}
         <div className="mb-2 flex flex-wrap items-center gap-1.5">
           {/* Mode Chips */}
@@ -222,6 +288,7 @@ export function Composer({
                 <button
                   key={chip.value}
                   type="button"
+                  title={chip.title}
                   onClick={() => void onChangeMode(chip.value)}
                   className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
                     active
@@ -232,7 +299,7 @@ export function Composer({
                   }`}
                 >
                   {chip.icon === 'plan' && <Sparkles className="h-3 w-3" />}
-                  {chip.icon === 'auto' && <Rocket className="h-3 w-3" />}
+                  {chip.icon === 'chat' && <MessageSquare className="h-3 w-3" />}
                   <span>{chip.label}</span>
                 </button>
               );
@@ -440,8 +507,8 @@ export function Composer({
               isRunning
                 ? 'Steer or queue follow-up while agent runs… (paste screenshots anytime)'
                 : normalizedMode === 'grill_me'
-                  ? 'Plan, discuss, or ask questions (read-only — use /grill-me for deep discovery)…'
-                  : 'Message AgentMesh in Autopilot… (paste screenshots, /grill-me, or /ship)'
+                  ? 'Describe what to build — Plan mode will grill you & draft spec.md (read-only)…'
+                  : 'Quick one-off Chat (edits & tools enabled — use /grill-me for Plan mode)…'
             }
             className="max-h-44 min-h-[40px] flex-1 resize-none bg-transparent py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />

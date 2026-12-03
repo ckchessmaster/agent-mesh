@@ -7,6 +7,7 @@ import {
   SessionModeSchema,
   SessionPhaseSchema,
   ShipPolicySchema,
+  SkillInfoSchema,
 } from './domain.js';
 import { RunnerTurnEventSchema } from './events.js';
 
@@ -221,6 +222,13 @@ export const RunnerProviderQuotaResultMessageSchema = z.object({
   error: z.string().nullable().optional(),
 });
 
+export const RunnerListSkillsResultMessageSchema = z.object({
+  type: z.literal('list_skills_result'),
+  requestId: z.string().min(1),
+  skills: z.array(SkillInfoSchema).default([]),
+  error: z.string().nullable().optional(),
+});
+
 export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHelloMessageSchema,
   RunnerHeartbeatMessageSchema,
@@ -235,6 +243,7 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerCliAuthStatusResultMessageSchema,
   RunnerDiscoverModelsResultMessageSchema,
   RunnerProviderQuotaResultMessageSchema,
+  RunnerListSkillsResultMessageSchema,
 ]);
 
 export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
@@ -401,6 +410,11 @@ export const ServerProviderQuotaRequestMessageSchema = z.object({
   targets: z.array(ProviderQuotaProbeTargetSchema).default([]),
 });
 
+export const ServerListSkillsRequestMessageSchema = z.object({
+  type: z.literal('list_skills_request'),
+  requestId: z.string().min(1),
+});
+
 export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerDispatchTurnMessageSchema,
   ServerCancelTurnMessageSchema,
@@ -413,6 +427,7 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerCliAuthStatusRequestMessageSchema,
   ServerDiscoverModelsRequestMessageSchema,
   ServerProviderQuotaRequestMessageSchema,
+  ServerListSkillsRequestMessageSchema,
 ]);
 
 export type ServerToRunnerMessage = z.infer<typeof ServerToRunnerMessageSchema>;
