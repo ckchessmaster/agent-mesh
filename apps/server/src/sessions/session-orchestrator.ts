@@ -3,15 +3,20 @@ import { buildHandoffBriefMarkdown } from '@agentmesh/shared';
 import type {
   Attachment,
   HarnessType,
+  ProjectContextSelection,
   RoutingTier,
   RunnerTurnEvent,
   SessionMode,
   SessionPhase,
   ShipPolicy,
   ToolEvent,
+  TurnProjectContext,
+  TurnProjectFileInput,
 } from '@agentmesh/shared';
 import type { WebPushService } from '../notifications/webpush.js';
-import type { RepoStore } from '../repos/repo-service.js';
+import type { ProjectDto, ProjectStore } from '../projects/project-store.js';
+import type { RepoDto, RepoStore } from '../repos/repo-service.js';
+import type { AttachmentStorage } from '../storage/s3.js';
 import { selectProvider } from '../routing/model-router.js';
 import type { RoutingPolicyStore } from '../routing/policy-store.js';
 import type {
@@ -35,16 +40,19 @@ import type { SessionEventBus } from './event-bus.js';
 import type { MessageDto, SessionArtifactDto, SessionDto, SessionStore } from './session-store.js';
 
 export interface CreateSessionInput {
-  repoId: string;
+  projectId?: string | null;
+  repoId?: string | null;
   parentSessionId?: string | null;
   title?: string;
   mode?: SessionMode;
   phase?: SessionPhase;
+  pinned?: boolean;
   routingOverride?: string | null;
   branchName?: string | null;
   worktreePath?: string | null;
   homelabContextEnabled?: boolean;
   shipPolicy?: Partial<ShipPolicy> | null;
+  projectContextSelection?: Partial<ProjectContextSelection> | null;
   initialMessage?: string;
   attachments?: Attachment[];
 }
@@ -77,6 +85,8 @@ export interface SwitchModelInput {
 export interface SessionOrchestratorOptions {
   sessionStore: SessionStore;
   repoStore: RepoStore;
+  projectStore?: ProjectStore;
+  attachmentStorage?: AttachmentStorage;
   providerStore: ProviderAccountStore;
   policyStore: RoutingPolicyStore;
   usageStore: UsageLedgerStore;
@@ -102,6 +112,22 @@ export class RepoNotFoundError extends Error {
   constructor(repoId: string) {
     super(`Repository "${repoId}" not found`);
     this.name = 'RepoNotFoundError';
+  }
+}
+
+export class ProjectNotFoundError extends Error {
+  readonly statusCode = 404;
+  constructor(projectId: string) {
+    super(`Project "${projectId}" not found`);
+    this.name = 'ProjectNotFoundError';
+  }
+}
+
+export class RepoRequiredError extends Error {
+  readonly statusCode = 400;
+  constructor(message = 'Session does not have an associated repository') {
+    super(message);
+    this.name = 'RepoRequiredError';
   }
 }
 
@@ -190,9 +216,23 @@ export class SessionOrchestrator {
     session: SessionDto;
     initialDispatch?: SendMessageResult;
   }> {
-    const repo = await this.deps.repoStore.getById(input.repoId);
-    if (!repo) {
-      throw new RepoNotFoundError(input.repoId);
+    let project: ProjectDto | null = null;
+    if (input.projectId) {
+      if (!this.deps.projectStore) {
+        throw new ProjectNotFoundError(input.projectId);
+      }
+      project = await this.deps.projectStore.getById(input.projectId);
+      if (!project) {
+        throw new ProjectNotFoundError(input.projectId);
+      }
+    }
+
+    let repo: RepoDto | null = null;
+    if (input.repoId) {
+      repo = await this.deps.repoStore.getById(input.repoId);
+      if (!repo) {
+        throw new RepoNotFoundError(input.repoId);
+      }
     }
 
     const sessionId = randomUUID();
@@ -202,22 +242,31 @@ export class SessionOrchestrator {
     const title =
       input.title?.trim() ||
       (input.initialMessage ? input.initialMessage.trim().slice(0, 80) : `Session ${shortId}`);
-    const branchName = input.branchName ?? `agentmesh/${shortId}`;
-    const worktreePath = input.worktreePath ?? `/worktrees/${repo.slug}/${sessionId}`;
+    const branchName = repo ? (input.branchName ?? `agentmesh/${shortId}`) : null;
+    const worktreePath = repo
+      ? (input.worktreePath ?? `/worktrees/${repo.slug}/${sessionId}`)
+      : (input.worktreePath ?? `/scratch/${sessionId}`);
 
     const session = await this.deps.sessionStore.create({
       id: sessionId,
-      repoId: repo.id,
+      projectId: project?.id ?? null,
+      repoId: repo?.id ?? null,
       parentSessionId: input.parentSessionId ?? null,
       title,
       mode,
       phase,
       status: 'idle',
-      routingOverride: input.routingOverride ?? repo.defaultRoutingPreset ?? null,
+      pinned: input.pinned ?? false,
+      routingOverride:
+        input.routingOverride ??
+        project?.defaultRoutingPreset ??
+        repo?.defaultRoutingPreset ??
+        null,
       branchName,
       worktreePath,
       homelabContextEnabled: input.homelabContextEnabled ?? false,
       shipPolicy: input.shipPolicy ?? null,
+      projectContextSelection: input.projectContextSelection ?? null,
     });
 
     if (input.initialMessage && input.initialMessage.trim().length > 0) {
@@ -521,6 +570,9 @@ export class SessionOrchestrator {
     if (!session) {
       throw new SessionNotFoundError(sessionId);
     }
+    if (!session.repoId) {
+      throw new RepoRequiredError('Git diff is not available for sessions without a repository');
+    }
     const repo = await this.deps.repoStore.getById(session.repoId);
     if (!repo) {
       throw new RepoNotFoundError(session.repoId);
@@ -639,8 +691,15 @@ export class SessionOrchestrator {
 
       if (!session) return 'failed';
 
-      const repo = await this.deps.repoStore.getById(session.repoId);
-      if (!repo) return 'failed';
+      const repo = session.repoId
+        ? await this.deps.repoStore.getById(session.repoId)
+        : null;
+      if (session.repoId && !repo) return 'failed';
+
+      const project =
+        session.projectId && this.deps.projectStore
+          ? await this.deps.projectStore.getById(session.projectId)
+          : null;
 
       const selection = selectProvider({
         policy: currentPolicy,
@@ -695,7 +754,7 @@ export class SessionOrchestrator {
 
         handoffBrief = await this.buildSessionHandoffBrief(
           session,
-          repo.defaultBranch,
+          repo?.defaultBranch ?? 'main',
           previousProvider.harnessType,
           provider.harnessType,
           reason,
@@ -717,7 +776,20 @@ export class SessionOrchestrator {
       }
 
       const creds = await this.deps.providerStore.getDecryptedCredentials(provider.id);
-      const { env, cliProfile } = buildProviderEnv(provider, creds);
+      const { env: providerEnv, cliProfile } = buildProviderEnv(provider, creds);
+
+      const { projectContext, projectEnv } = await this.resolveSessionProjectContext(
+        session,
+        project,
+      );
+      const mergedEnv =
+        projectEnv || providerEnv
+          ? { ...(projectEnv ?? {}), ...(providerEnv ?? {}) }
+          : undefined;
+
+      const mergedHomelabNamespaces = Array.from(
+        new Set([...(project?.homelabNamespaces ?? []), ...(repo?.homelabNamespaces ?? [])]),
+      );
 
       // Emit turn_started
       this.deps.eventBus.publish(sessionId, {
@@ -782,11 +854,13 @@ export class SessionOrchestrator {
           {
             sessionId: session.id,
             turnId: work.turnId,
-            repoLocalPath: `/repos/${repo.slug}`,
-            repoRemoteUrl: repo.cloneUrl,
-            worktreePath: session.worktreePath ?? `/worktrees/${repo.slug}/${session.id}`,
-            branchName: session.branchName ?? `agentmesh/${session.id.slice(0, 8)}`,
-            baseBranch: repo.defaultBranch,
+            repoLocalPath: repo ? `/repos/${repo.slug}` : null,
+            repoRemoteUrl: repo ? repo.cloneUrl : null,
+            worktreePath:
+              session.worktreePath ??
+              (repo ? `/worktrees/${repo.slug}/${session.id}` : `/scratch/${session.id}`),
+            branchName: repo ? (session.branchName ?? `agentmesh/${session.id.slice(0, 8)}`) : null,
+            baseBranch: repo ? repo.defaultBranch : null,
             harness: provider.harnessType,
             accountId: provider.id,
             model: provider.modelId,
@@ -798,10 +872,11 @@ export class SessionOrchestrator {
             externalSessionId,
             cliProfile,
             baseUrl: provider.baseUrl,
-            env,
+            env: mergedEnv,
             attachmentPaths: work.attachments.map((a) => a.storageKey),
+            projectContext,
             homelabContextEnabled: session.homelabContextEnabled,
-            homelabNamespaces: repo.homelabNamespaces,
+            homelabNamespaces: mergedHomelabNamespaces,
           },
           { onEvent: onRunnerEvent },
         );
@@ -1046,6 +1121,97 @@ export class SessionOrchestrator {
         timestamp: m.createdAt,
       })),
     });
+  }
+
+  private async resolveSessionProjectContext(
+    session: SessionDto,
+    project: ProjectDto | null,
+  ): Promise<{
+    projectContext: TurnProjectContext | null;
+    projectEnv: Record<string, string> | undefined;
+  }> {
+    if (!project || !this.deps.projectStore) {
+      return { projectContext: null, projectEnv: undefined };
+    }
+
+    const selection = session.projectContextSelection ?? {
+      fileIds: [],
+      artifactIds: [],
+      envKeys: [],
+    };
+    const stagedFiles: TurnProjectFileInput[] = [];
+    const maxFileBytes = 5 * 1024 * 1024;
+
+    if (selection.fileIds.length > 0 && this.deps.attachmentStorage) {
+      const files = await this.deps.projectStore.listFiles(project.id);
+      const selectedFileSet = new Set(selection.fileIds);
+      for (const file of files) {
+        if (!selectedFileSet.has(file.id)) continue;
+        if (file.sizeBytes > maxFileBytes) continue;
+        try {
+          const streamResult = await this.deps.attachmentStorage.getAttachmentStream(file.storageKey);
+          if (!streamResult) continue;
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          for await (const chunk of streamResult.stream) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+            totalBytes += buf.byteLength;
+            if (totalBytes > maxFileBytes) {
+              chunks.length = 0;
+              break;
+            }
+            chunks.push(buf);
+          }
+          if (chunks.length > 0 || file.sizeBytes === 0) {
+            stagedFiles.push({
+              filename: file.filename,
+              mimeType: file.mimeType,
+              contentBase64: Buffer.concat(chunks).toString('base64'),
+            });
+          }
+        } catch {
+          // Best-effort: skip unreadable project file
+        }
+      }
+    }
+
+    if (selection.artifactIds.length > 0) {
+      const artifacts = await this.deps.projectStore.listArtifacts(project.id);
+      const selectedArtifactSet = new Set(selection.artifactIds);
+      for (const artifact of artifacts) {
+        if (!selectedArtifactSet.has(artifact.id)) continue;
+        const filename = artifact.name.endsWith('.md') ? artifact.name : `${artifact.name}.md`;
+        stagedFiles.push({
+          filename,
+          mimeType: 'text/markdown',
+          contentUtf8: artifact.content,
+        });
+      }
+    }
+
+    let projectEnv: Record<string, string> | undefined;
+    if (selection.envKeys.length > 0) {
+      const decrypted = await this.deps.projectStore.getDecryptedEnvVars(
+        project.id,
+        selection.envKeys,
+      );
+      if (Object.keys(decrypted).length > 0) {
+        projectEnv = decrypted;
+      }
+    }
+
+    const trimmedInstructions = project.instructions.trim();
+    const projectContext: TurnProjectContext | null =
+      trimmedInstructions.length > 0 || stagedFiles.length > 0
+        ? {
+            projectId: project.id,
+            projectName: project.name,
+            instructions: trimmedInstructions || null,
+            files: stagedFiles,
+          }
+        : null;
+
+    return { projectContext, projectEnv };
   }
 
   private async handleUnrecoverableFailure(

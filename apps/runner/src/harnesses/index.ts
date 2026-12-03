@@ -13,7 +13,11 @@ import {
   detectChangedArtifacts,
   snapshotArtifacts,
 } from './artifacts.js';
-import { formatPromptWithContext, stageTurnAttachments } from './attachments.js';
+import {
+  formatPromptWithContext,
+  stageProjectFiles,
+  stageTurnAttachments,
+} from './attachments.js';
 import { ClaudeHarnessAdapter } from './claude-adapter.js';
 import { CodexHarnessAdapter } from './codex-adapter.js';
 import { CopilotHarnessAdapter } from './copilot-adapter.js';
@@ -249,6 +253,16 @@ export class HarnessTurnExecutor implements TurnExecutor {
       }
     }
 
+    const stagedProjectFiles = await stageProjectFiles(
+      req.worktreePath,
+      req.projectContext?.files ?? [],
+      {
+        signal,
+        headers: Object.keys(downloadHeaders).length > 0 ? downloadHeaders : undefined,
+        fetchImpl: this.fetchImpl,
+      },
+    );
+
     const beforeArtifacts = await snapshotArtifacts(req.worktreePath, this.artifactFiles);
     const homelabNote = req.homelabContextEnabled
       ? buildHomelabContextPrompt({
@@ -263,6 +277,11 @@ export class HarnessTurnExecutor implements TurnExecutor {
       promptWithHomelab,
       req.handoffBrief,
       stagedAttachments,
+      {
+        projectName: req.projectContext?.projectName,
+        projectInstructions: req.projectContext?.instructions,
+        stagedProjectFiles,
+      },
     );
 
     const invocation = await adapter.buildInvocation({

@@ -1,0 +1,420 @@
+import { randomBytes } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import { OpenRouterBalancePoller } from '../routing/quota-health.js';
+import type {
+  DispatchTurnOptions,
+  RunnerCommandResultMessage,
+  RunnerDiffResultMessage,
+  RunnerDispatcher,
+  RunnerTurnResultMessage,
+  RunnerWorktreeGcResultMessage,
+  ServerDispatchTurnInput,
+} from '../runner/runner-hub.js';
+
+class MockProjectRunnerDispatcher implements RunnerDispatcher {
+  readonly dispatches: ServerDispatchTurnInput[] = [];
+
+  listRunners() {
+    return [];
+  }
+  hasOnlineRunner() {
+    return true;
+  }
+  async dispatchTurn(
+    input: ServerDispatchTurnInput,
+    _options?: DispatchTurnOptions,
+  ): Promise<RunnerTurnResultMessage> {
+    this.dispatches.push(input);
+    return {
+      type: 'turn_result',
+      requestId: 'req-mock',
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      status: 'completed',
+      finalText: 'Done',
+      externalSessionId: null,
+      usage: {
+        inputTokens: 100,
+        outputTokens: 50,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        estimatedCostUsd: 0.01,
+      },
+      durationMs: 120,
+    };
+  }
+  async cancelTurn() {
+    return true;
+  }
+  async requestDiff(input: { sessionId: string; baseBranch: string }): Promise<RunnerDiffResultMessage> {
+    return {
+      type: 'diff_result',
+      requestId: 'diff-mock',
+      sessionId: input.sessionId,
+      baseBranch: input.baseBranch,
+      files: [],
+      patch: '',
+      truncated: false,
+    };
+  }
+  async requestShipAction(): Promise<RunnerCommandResultMessage> {
+    return {
+      type: 'command_result',
+      requestId: 'ship-mock',
+      command: 'ship',
+      exitCode: 0,
+      stdout: '{}',
+      stderr: '',
+      durationMs: 10,
+    };
+  }
+  async requestWorktreeCleanup(): Promise<RunnerWorktreeGcResultMessage> {
+    return {
+      type: 'worktree_gc_result',
+      requestId: 'gc-mock',
+      removedPaths: [],
+      keptPaths: [],
+      errors: [],
+    };
+  }
+}
+
+async function createTestApp() {
+  const runner = new MockProjectRunnerDispatcher();
+  const config = loadConfig({
+    NODE_ENV: 'test',
+    STATIC_API_KEY: 'test-key',
+    MASTER_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
+  });
+  const app = await buildApp({
+    config,
+    runnerDispatcher: runner,
+    openRouterPoller: new OpenRouterBalancePoller({ fetchFn: async () => new Response('{}') }),
+    startShipPoller: false,
+    logger: false,
+  });
+
+  await app.ctx.providerStore.create({
+    id: 'provider-1',
+    name: 'Test Claude',
+    harnessType: 'claude',
+    modelId: 'claude-sonnet-4-5',
+    credentials: { apiKey: 'provider-secret-key' },
+    enabled: true,
+  });
+
+  return { app, runner, headers: { authorization: 'Bearer test-key' } };
+}
+
+describe('Projects API, context delivery, and repo-less sessions', () => {
+  it('supports project CRUD, many-to-many repo linking, and delete session handling', async () => {
+    const { app, headers } = await createTestApp();
+    try {
+      const repo1Res = await app.inject({
+        method: 'POST',
+        url: '/api/repos',
+        headers,
+        payload: {
+          name: 'Frontend Repo',
+          cloneUrl: 'https://github.com/org/frontend.git',
+          defaultRoutingPreset: 'workhorse',
+          homelabNamespaces: ['web-ns'],
+        },
+      });
+      expect(repo1Res.statusCode).toBe(201);
+      const repo1 = repo1Res.json().repo;
+
+      const repo2Res = await app.inject({
+        method: 'POST',
+        url: '/api/repos',
+        headers,
+        payload: {
+          name: 'Backend Repo',
+          cloneUrl: 'https://github.com/org/backend.git',
+        },
+      });
+      const repo2 = repo2Res.json().repo;
+
+      // Create Project 1 linking repo1
+      const proj1Res = await app.inject({
+        method: 'POST',
+        url: '/api/projects',
+        headers,
+        payload: {
+          name: 'Platform Core',
+          description: 'Shared platform work',
+          icon: 'cpu',
+          color: '#10b981',
+          instructions: 'Always run unit tests before committing.',
+          homelabNamespaces: ['platform-ns'],
+          defaultRoutingPreset: 'heavy',
+          repoIds: [repo1.id],
+        },
+      });
+      expect(proj1Res.statusCode).toBe(201);
+      const proj1 = proj1Res.json().project;
+      expect(proj1.repoIds).toEqual([repo1.id]);
+
+      // Link repo1 to a second project too (many-to-many) & link repo2 to proj1
+      const proj2Res = await app.inject({
+        method: 'POST',
+        url: '/api/projects',
+        headers,
+        payload: { name: 'Mobile App', repoIds: [repo1.id] },
+      });
+      expect(proj2Res.statusCode).toBe(201);
+      const proj2 = proj2Res.json().project;
+
+      const linkRes = await app.inject({
+        method: 'POST',
+        url: `/api/projects/${proj1.id}/repos`,
+        headers,
+        payload: { repoId: repo2.id, isPrimary: false },
+      });
+      expect(linkRes.statusCode).toBe(201);
+      expect(linkRes.json().repoIds).toEqual([repo1.id, repo2.id]);
+
+      // Create two sessions in proj1 and one in proj2
+      const sess1Res = await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: { projectId: proj1.id, repoId: repo1.id, title: 'Session A' },
+      });
+      expect(sess1Res.statusCode).toBe(201);
+      const sess1 = sess1Res.json().session;
+      // Routing preset inherits Project default over Repo default
+      expect(sess1.routingOverride).toBe('heavy');
+
+      // Delete proj1 with default deleteSessions=false -> moves sessions to Chats (projectId = null)
+      const del1Res = await app.inject({
+        method: 'DELETE',
+        url: `/api/projects/${proj1.id}`,
+        headers,
+      });
+      expect(del1Res.statusCode).toBe(204);
+
+      const sess1After = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${sess1.id}`,
+        headers,
+      });
+      expect(sess1After.statusCode).toBe(200);
+      expect(sess1After.json().session.projectId).toBeNull();
+
+      // Create session in proj2 and delete proj2 with deleteSessions=true
+      const sess2Res = await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: { projectId: proj2.id, title: 'Session B' },
+      });
+      const sess2 = sess2Res.json().session;
+
+      const del2Res = await app.inject({
+        method: 'DELETE',
+        url: `/api/projects/${proj2.id}?deleteSessions=true`,
+        headers,
+      });
+      expect(del2Res.statusCode).toBe(204);
+
+      const sess2After = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${sess2.id}`,
+        headers,
+      });
+      expect(sess2After.statusCode).toBe(404);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('delivers auto instructions, manual opt-in files/artifacts/env, and handles repo-less sessions', async () => {
+    const { app, runner, headers } = await createTestApp();
+    try {
+      const projRes = await app.inject({
+        method: 'POST',
+        url: '/api/projects',
+        headers,
+        payload: {
+          name: 'Home Server',
+          instructions: 'Use kustomize overlays for prod.',
+          homelabNamespaces: ['kube-system'],
+          links: [{ id: 'lnk-1', title: 'Grafana', url: 'https://grafana.local' }],
+        },
+      });
+      const proj = projRes.json().project;
+
+      // Upload a project file via multipart
+      const boundary = '----AgentMeshTestBoundary';
+      const multipartBody = [
+        `--${boundary}`,
+        'Content-Disposition: form-data; name="file"; filename="cluster-notes.txt"',
+        'Content-Type: text/plain',
+        '',
+        'Node 1 has 64GB RAM',
+        `--${boundary}--`,
+        '',
+      ].join('\r\n');
+
+      const uploadRes = await app.inject({
+        method: 'POST',
+        url: `/api/projects/${proj.id}/files`,
+        headers: {
+          ...headers,
+          'content-type': `multipart/form-data; boundary=${boundary}`,
+        },
+        payload: multipartBody,
+      });
+      expect(uploadRes.statusCode).toBe(201);
+      const uploadedFile = uploadRes.json().file;
+      expect(uploadedFile.filename).toBe('cluster-notes.txt');
+
+      // Download file back
+      const downloadRes = await app.inject({
+        method: 'GET',
+        url: `/api/projects/${proj.id}/files/${uploadedFile.id}/download`,
+        headers,
+      });
+      expect(downloadRes.statusCode).toBe(200);
+      expect(downloadRes.body).toBe('Node 1 has 64GB RAM');
+
+      // Create a standalone project artifact
+      const artRes = await app.inject({
+        method: 'PUT',
+        url: `/api/projects/${proj.id}/artifacts/architecture.md`,
+        headers,
+        payload: { kind: 'spec', content: '# Cluster Architecture\n3 nodes' },
+      });
+      expect(artRes.statusCode).toBe(200);
+      const projArtifact = artRes.json().artifact;
+
+      // Add a secret and a non-secret env var
+      const secretEnvRes = await app.inject({
+        method: 'PUT',
+        url: `/api/projects/${proj.id}/env`,
+        headers,
+        payload: {
+          key: 'CLOUDFLARE_TOKEN',
+          value: 'super-secret-cf-token',
+          isSecret: true,
+          description: 'DNS API token',
+        },
+      });
+      expect(secretEnvRes.statusCode).toBe(200);
+      // Secret value must NEVER be returned in API response
+      expect(secretEnvRes.json().envVar.valuePreview).toBeNull();
+      expect(secretEnvRes.json().envVar.hasValue).toBe(true);
+
+      const plainEnvRes = await app.inject({
+        method: 'PUT',
+        url: `/api/projects/${proj.id}/env`,
+        headers,
+        payload: {
+          key: 'CLUSTER_NAME',
+          value: 'homelab-prod',
+          isSecret: false,
+        },
+      });
+      expect(plainEnvRes.statusCode).toBe(200);
+      expect(plainEnvRes.json().envVar.valuePreview).toBe('homelab-prod');
+
+      // Create a repo-less session opting into ONLY the file and CLUSTER_NAME (NOT CLOUDFLARE_TOKEN)
+      const sessRes = await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: {
+          projectId: proj.id,
+          repoId: null,
+          title: 'Plan DNS migration',
+          homelabContextEnabled: true,
+          projectContextSelection: {
+            fileIds: [uploadedFile.id],
+            artifactIds: [projArtifact.id],
+            envKeys: ['CLUSTER_NAME'],
+          },
+          initialMessage: 'Inspect cluster notes and architecture',
+        },
+      });
+      expect(sessRes.statusCode).toBe(201);
+      const session = sessRes.json().session;
+      expect(session.repoId).toBeNull();
+      expect(session.worktreePath).toBe(`/scratch/${session.id}`);
+
+      await app.ctx.sessionOrchestrator.waitForSessionIdle(session.id);
+
+      expect(runner.dispatches).toHaveLength(1);
+      const dispatched = runner.dispatches[0]!;
+      expect(dispatched.repoLocalPath).toBeNull();
+      expect(dispatched.repoRemoteUrl).toBeNull();
+      expect(dispatched.branchName).toBeNull();
+      expect(dispatched.homelabNamespaces).toEqual(['kube-system']);
+      expect(dispatched.projectContext?.instructions).toBe('Use kustomize overlays for prod.');
+      expect(dispatched.projectContext?.files.map((f) => f.filename)).toEqual([
+        'cluster-notes.txt',
+        'architecture.md',
+      ]);
+      expect(dispatched.env?.CLUSTER_NAME).toBe('homelab-prod');
+      // CLOUDFLARE_TOKEN was not opted-in so it must not be passed
+      expect(dispatched.env?.CLOUDFLARE_TOKEN).toBeUndefined();
+      // Provider creds must remain intact
+      expect(dispatched.env?.ANTHROPIC_API_KEY).toBe('provider-secret-key');
+
+      // Diff and Ship on repo-less session return 400
+      const diffRes = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${session.id}/diff`,
+        headers,
+      });
+      expect(diffRes.statusCode).toBe(400);
+
+      const shipRes = await app.inject({
+        method: 'POST',
+        url: `/api/sessions/${session.id}/ship`,
+        headers,
+        payload: {},
+      });
+      expect(shipRes.statusCode).toBe(400);
+
+      // Promote a session artifact into the project
+      await app.inject({
+        method: 'PUT',
+        url: `/api/sessions/${session.id}/artifacts/spec.md`,
+        headers,
+        payload: { kind: 'spec', content: '# DNS Migration Spec\nStep 1' },
+      });
+
+      const promoteRes = await app.inject({
+        method: 'POST',
+        url: `/api/projects/${proj.id}/artifacts/promote`,
+        headers,
+        payload: {
+          sessionId: session.id,
+          artifactName: 'spec.md',
+          targetName: 'dns-spec.md',
+        },
+      });
+      expect(promoteRes.statusCode).toBe(201);
+      expect(promoteRes.json().artifact.sourceSessionId).toBe(session.id);
+
+      // Project detail includes usage rollup from the completed turn
+      const detailRes = await app.inject({
+        method: 'GET',
+        url: `/api/projects/${proj.id}`,
+        headers,
+      });
+      expect(detailRes.statusCode).toBe(200);
+      const detail = detailRes.json();
+      expect(detail.usage.totals.turns).toBe(1);
+      expect(detail.usage.totals.costUsd).toBeCloseTo(0.01);
+      expect(detail.envVars).toHaveLength(2);
+      const secretItem = detail.envVars.find((v: { key: string }) => v.key === 'CLOUDFLARE_TOKEN');
+      expect(secretItem.valuePreview).toBeNull();
+    } finally {
+      await app.close();
+    }
+  });
+});

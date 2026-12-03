@@ -10,15 +10,20 @@ import {
   SlidersHorizontal,
   Sun,
 } from 'lucide-react';
-import type { RepoDto, SessionDto, WorkHoursOverride } from '../api/types';
+import type { ProjectDto, RepoDto, SessionDto, WorkHoursOverride } from '../api/types';
 import type { PushState } from '../hooks/usePushNotifications';
 import type { StreamConnectionState } from '../hooks/useSessionStream';
 import type { ThemeMode } from '../hooks/useTheme';
+import { ProjectIcon } from './ProjectIcon';
+
+export type WorkspaceView = 'chat' | 'project' | 'repos' | 'routing';
 
 export interface TopBarProps {
-  activeView: 'chat' | 'routing';
-  onChangeView: (view: 'chat' | 'routing') => void;
+  activeView: WorkspaceView;
+  onChangeView: (view: WorkspaceView) => void;
   session: SessionDto | null;
+  project?: ProjectDto | null;
+  onOpenProject?: (projectId: string) => void;
   repo: RepoDto | null;
   serverHealthy: boolean;
   streamConnection: StreamConnectionState;
@@ -46,6 +51,8 @@ export function TopBar({
   activeView,
   onChangeView,
   session,
+  project = null,
+  onOpenProject,
   repo,
   serverHealthy,
   streamConnection,
@@ -62,7 +69,19 @@ export function TopBar({
   rightDrawerOpen,
   onToggleRightDrawer,
 }: TopBarProps) {
-  const isLive = streamConnection === 'connected' || (activeView === 'routing' && serverHealthy);
+  const isLive =
+    streamConnection === 'connected' || (activeView !== 'chat' && serverHealthy);
+
+  const headerTitle =
+    activeView === 'routing'
+      ? 'Routing & Quota Console'
+      : activeView === 'repos'
+        ? 'Shared Repository Registry'
+        : activeView === 'project' && project
+          ? project.name
+          : session
+            ? session.title
+            : 'AgentMesh v3';
 
   return (
     <header className="safe-top sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-2.5 backdrop-blur sm:px-4">
@@ -73,7 +92,7 @@ export function TopBar({
           onClick={onToggleSidebar}
           className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
           aria-label="Toggle sessions sidebar"
-          title="Sessions & Repos"
+          title="Projects & Sessions"
         >
           <Menu className="h-5 w-5" />
         </button>
@@ -99,18 +118,28 @@ export function TopBar({
               }
             />
             <h1 className="truncate text-sm font-semibold text-[var(--text-primary)]">
-              {activeView === 'routing'
-                ? 'Routing & Quota Console'
-                : session
-                  ? session.title
-                  : 'AgentMesh v3'}
+              {headerTitle}
             </h1>
           </div>
 
-          {activeView === 'chat' && (repo || session?.branchName) && (
+          {activeView === 'chat' && session && (
             <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
-              {repo && <span className="truncate font-medium">{repo.name}</span>}
-              {session?.branchName && (
+              {project && onOpenProject && (
+                <button
+                  type="button"
+                  onClick={() => onOpenProject(project.id)}
+                  className="inline-flex items-center gap-1 rounded px-1 py-0.2 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                >
+                  <ProjectIcon icon={project.icon} color={project.color} className="h-3 w-3" />
+                  <span className="max-w-[110px] truncate">{project.name}</span>
+                </button>
+              )}
+              {repo ? (
+                <span className="truncate font-medium">{repo.name}</span>
+              ) : (
+                <span className="truncate italic">Scratch workspace</span>
+              )}
+              {session.branchName && (
                 <span className="hidden items-center gap-1 truncate font-mono sm:inline-flex">
                   <GitBranch className="h-3 w-3" />
                   {session.branchName}

@@ -5,6 +5,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -16,6 +17,8 @@ import type {
   CiStatus,
   HarnessType,
   MessageRole,
+  ProjectContextSelection,
+  ProjectLink,
   ProviderHealthState,
   QuotaConfig,
   ScheduleWindow,
@@ -117,13 +120,81 @@ export const routingPolicies = pgTable('routing_policies', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const projects = pgTable('projects', {
+  id: text('id').primaryKey(),
+  slug: text('slug').notNull().unique(),
+  name: text('name').notNull(),
+  description: text('description').notNull().default(''),
+  icon: text('icon').notNull().default('folder'),
+  color: text('color').notNull().default('#6366f1'),
+  instructions: text('instructions').notNull().default(''),
+  links: jsonb('links').$type<ProjectLink[]>().notNull().default([]),
+  defaultRoutingPreset: text('default_routing_preset'),
+  homelabNamespaces: jsonb('homelab_namespaces').$type<string[]>().notNull().default([]),
+  pinned: boolean('pinned').notNull().default(false),
+  archivedAt: timestamp('archived_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const projectRepos = pgTable(
+  'project_repos',
+  {
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    repoId: text('repo_id')
+      .notNull()
+      .references(() => repos.id, { onDelete: 'cascade' }),
+    isPrimary: boolean('is_primary').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.projectId, table.repoId] }),
+    index('idx_project_repos_repo_id').on(table.repoId),
+  ],
+);
+
+export const projectFiles = pgTable(
+  'project_files',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    filename: text('filename').notNull(),
+    mimeType: text('mime_type').notNull(),
+    sizeBytes: integer('size_bytes').notNull().default(0),
+    storageKey: text('storage_key').notNull(),
+    sha256: text('sha256'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_project_files_project_id').on(table.projectId)],
+);
+
+export const projectEnvVars = pgTable(
+  'project_env_vars',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    key: text('key').notNull(),
+    encryptedValue: text('encrypted_value').notNull(),
+    isSecret: boolean('is_secret').notNull().default(true),
+    description: text('description'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('uq_project_env_vars_project_id_key').on(table.projectId, table.key)],
+);
+
 export const sessions = pgTable(
   'sessions',
   {
     id: text('id').primaryKey(),
-    repoId: text('repo_id')
-      .notNull()
-      .references(() => repos.id, { onDelete: 'cascade' }),
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    repoId: text('repo_id').references(() => repos.id, { onDelete: 'set null' }),
     parentSessionId: text('parent_session_id').references((): AnyPgColumn => sessions.id, {
       onDelete: 'set null',
     }),
@@ -131,6 +202,7 @@ export const sessions = pgTable(
     mode: text('mode').$type<SessionMode>().notNull().default('interactive'),
     phase: text('phase').$type<SessionPhase>().notNull().default('chat'),
     status: text('status').$type<SessionStatus>().notNull().default('idle'),
+    pinned: boolean('pinned').notNull().default(false),
     routingOverride: text('routing_override'),
     activeProviderId: text('active_provider_id').references(() => providerAccounts.id, {
       onDelete: 'set null',
@@ -143,16 +215,43 @@ export const sessions = pgTable(
     worktreePath: text('worktree_path'),
     homelabContextEnabled: boolean('homelab_context_enabled').notNull().default(false),
     shipPolicy: jsonb('ship_policy').$type<Partial<ShipPolicy>>(),
+    projectContextSelection: jsonb('project_context_selection')
+      .$type<ProjectContextSelection>()
+      .notNull()
+      .default({ fileIds: [], artifactIds: [], envKeys: [] }),
     queuedPrompts: jsonb('queued_prompts').$type<QueuedPromptItem[]>().notNull().default([]),
     consecutiveFailures: integer('consecutive_failures').notNull().default(0),
+    archivedAt: timestamp('archived_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
+    index('idx_sessions_project_id').on(table.projectId),
     index('idx_sessions_repo_id').on(table.repoId),
     index('idx_sessions_parent_session_id').on(table.parentSessionId),
     index('idx_sessions_status').on(table.status),
+    index('idx_sessions_archived_at').on(table.archivedAt),
   ],
+);
+
+export const projectArtifacts = pgTable(
+  'project_artifacts',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    kind: text('kind').$type<ArtifactKind>().notNull().default('custom'),
+    content: text('content').notNull(),
+    version: integer('version').notNull().default(1),
+    sourceSessionId: text('source_session_id').references(() => sessions.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('uq_project_artifacts_project_id_name').on(table.projectId, table.name)],
 );
 
 export const messages = pgTable(
@@ -249,6 +348,11 @@ export const pushSubscriptions = pgTable('push_subscriptions', {
 export const schema = {
   githubPats,
   repos,
+  projects,
+  projectRepos,
+  projectFiles,
+  projectArtifacts,
+  projectEnvVars,
   providerAccounts,
   routingPolicies,
   sessions,
@@ -263,6 +367,16 @@ export type GitHubPatRow = typeof githubPats.$inferSelect;
 export type NewGitHubPatRow = typeof githubPats.$inferInsert;
 export type RepoRow = typeof repos.$inferSelect;
 export type NewRepoRow = typeof repos.$inferInsert;
+export type ProjectRow = typeof projects.$inferSelect;
+export type NewProjectRow = typeof projects.$inferInsert;
+export type ProjectRepoRow = typeof projectRepos.$inferSelect;
+export type NewProjectRepoRow = typeof projectRepos.$inferInsert;
+export type ProjectFileRow = typeof projectFiles.$inferSelect;
+export type NewProjectFileRow = typeof projectFiles.$inferInsert;
+export type ProjectArtifactRow = typeof projectArtifacts.$inferSelect;
+export type NewProjectArtifactRow = typeof projectArtifacts.$inferInsert;
+export type ProjectEnvVarRow = typeof projectEnvVars.$inferSelect;
+export type NewProjectEnvVarRow = typeof projectEnvVars.$inferInsert;
 export type ProviderAccountRow = typeof providerAccounts.$inferSelect;
 export type NewProviderAccountRow = typeof providerAccounts.$inferInsert;
 export type RoutingPolicyRow = typeof routingPolicies.$inferSelect;

@@ -1,11 +1,20 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { Attachment, RoutingTier, SessionMode, ShipPolicyMode } from '@agentmesh/shared';
+import type {
+  Attachment,
+  ProjectContextSelection,
+  RoutingTier,
+  SessionMode,
+  ShipPolicyMode,
+} from '@agentmesh/shared';
 import { AlertCircle, X } from 'lucide-react';
 import { apiClient } from './api/client';
 import type {
+  CreateSessionInput,
   DiffResultDto,
   GitHubPatDto,
   MessageDto,
+  ProjectDetailResponse,
+  ProjectDto,
   ProviderAccountDto,
   ProviderStatusItem,
   RepoDto,
@@ -14,6 +23,7 @@ import type {
   SessionDto,
   ShipStatusResponse,
   StartShipInput,
+  UpdateProjectInput,
   WorkHoursOverride,
 } from './api/types';
 import { AuthProvider, useAuth } from './auth/AuthProvider';
@@ -21,11 +31,14 @@ import { BatchDispatchModal } from './components/BatchDispatchModal';
 import { ChatView } from './components/ChatView';
 import { Composer } from './components/Composer';
 import { NewSessionModal } from './components/NewSessionModal';
+import { ProjectDashboard } from './components/ProjectDashboard';
+import { ProjectModal } from './components/ProjectModal';
 import { RepoModal } from './components/RepoModal';
+import { ReposView } from './components/ReposView';
 import { RoutingConsole } from './components/RoutingConsole';
 import { SideDrawer, type DrawerTab } from './components/SideDrawer';
 import { Sidebar } from './components/Sidebar';
-import { TopBar } from './components/TopBar';
+import { TopBar, type WorkspaceView } from './components/TopBar';
 import { usePushNotifications } from './hooks/usePushNotifications';
 import { useSessionStream } from './hooks/useSessionStream';
 import { useTheme } from './hooks/useTheme';
@@ -77,12 +90,23 @@ export function providerToFallbackStatus(provider: ProviderAccountDto): Provider
   };
 }
 
-function readInitialUrlState(): { sessionId: string | null; view: 'chat' | 'routing' } {
-  if (typeof window === 'undefined') return { sessionId: null, view: 'chat' };
+function readInitialUrlState(): {
+  sessionId: string | null;
+  projectId: string | null;
+  view: WorkspaceView;
+} {
+  if (typeof window === 'undefined') {
+    return { sessionId: null, projectId: null, view: 'chat' };
+  }
   const params = new URLSearchParams(window.location.search);
-  const view = params.get('view') === 'routing' ? 'routing' : 'chat';
+  const rawView = params.get('view');
+  const view: WorkspaceView =
+    rawView === 'routing' || rawView === 'project' || rawView === 'repos'
+      ? rawView
+      : 'chat';
   const sessionId = params.get('session');
-  return { sessionId, view };
+  const projectId = params.get('project');
+  return { sessionId, projectId, view };
 }
 
 function WorkspaceShell() {
@@ -92,7 +116,7 @@ function WorkspaceShell() {
     usePushNotifications(authenticated);
 
   const initialUrl = useMemo(readInitialUrlState, []);
-  const [activeView, setActiveView] = useState<'chat' | 'routing'>(initialUrl.view);
+  const [activeView, setActiveView] = useState<WorkspaceView>(initialUrl.view);
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
@@ -101,9 +125,14 @@ function WorkspaceShell() {
 
   // Global server data
   const [serverHealthy, setServerHealthy] = useState(true);
+  const [projects, setProjects] = useState<ProjectDto[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(initialUrl.projectId);
+  const [activeProjectDetail, setActiveProjectDetail] = useState<ProjectDetailResponse | null>(
+    null,
+  );
+  const [projectLoading, setProjectLoading] = useState(false);
   const [repos, setRepos] = useState<RepoDto[]>([]);
   const [githubPats, setGithubPats] = useState<GitHubPatDto[]>([]);
-  const [selectedRepoFilter, setSelectedRepoFilter] = useState<string | null>(null);
   const [sessions, setSessions] = useState<SessionDto[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(initialUrl.sessionId);
 
@@ -128,12 +157,25 @@ function WorkspaceShell() {
   const [workHoursBusy, setWorkHoursBusy] = useState(false);
 
   // Modals & notifications
-  const [repoModalState, setRepoModalState] = useState<{ open: boolean; repo: RepoDto | null }>({
+  const [repoModalState, setRepoModalState] = useState<{
+    open: boolean;
+    repo: RepoDto | null;
+    linkToProjectId?: string | null;
+  }>({
     open: false,
     repo: null,
+    linkToProjectId: null,
   });
-  const [newSessionOpen, setNewSessionOpen] = useState(false);
-  const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [newSessionState, setNewSessionState] = useState<{
+    open: boolean;
+    defaultProjectId: string | null;
+  }>({ open: false, defaultProjectId: null });
+  const [batchModalState, setBatchModalState] = useState<{
+    open: boolean;
+    defaultProjectId: string | null;
+    defaultRepoId: string | null;
+  }>({ open: false, defaultProjectId: null, defaultRepoId: null });
   const [bannerError, setBannerError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -144,10 +186,15 @@ function WorkspaceShell() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const url = new URL(window.location.href);
-    if (activeView === 'routing') {
-      url.searchParams.set('view', 'routing');
+    if (activeView !== 'chat') {
+      url.searchParams.set('view', activeView);
     } else {
       url.searchParams.delete('view');
+    }
+    if (activeProjectId) {
+      url.searchParams.set('project', activeProjectId);
+    } else {
+      url.searchParams.delete('project');
     }
     if (activeSessionId) {
       url.searchParams.set('session', activeSessionId);
@@ -155,7 +202,7 @@ function WorkspaceShell() {
       url.searchParams.delete('session');
     }
     window.history.replaceState({}, '', url.toString());
-  }, [activeView, activeSessionId]);
+  }, [activeView, activeProjectId, activeSessionId]);
 
   // Listen for Service Worker notification navigation messages
   useEffect(() => {
@@ -227,6 +274,24 @@ function WorkspaceShell() {
     return list;
   }, []);
 
+  const refreshProjectsList = useCallback(async () => {
+    const list = await apiClient.listProjects();
+    setProjects(list);
+    return list;
+  }, []);
+
+  const loadProjectDetail = useCallback(async (projectId: string) => {
+    setProjectLoading(true);
+    try {
+      const detail = await apiClient.getProject(projectId);
+      setActiveProjectDetail(detail);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to load project');
+    } finally {
+      setProjectLoading(false);
+    }
+  }, []);
+
   // Bootstrap initial workspace data
   useEffect(() => {
     if (!authenticated) return;
@@ -234,23 +299,29 @@ function WorkspaceShell() {
 
     const loadAll = async () => {
       try {
-        const [healthOk, repoList, patList, sessionList] = await Promise.all([
+        const [healthOk, projectList, repoList, patList, sessionList] = await Promise.all([
           apiClient
             .getHealth()
             .then(() => true)
             .catch(() => false),
+          apiClient.listProjects(),
           apiClient.listRepos(),
           apiClient.listGitHubPats().catch(() => [] as GitHubPatDto[]),
           apiClient.listSessions(),
         ]);
         if (!active) return;
         setServerHealthy(healthOk);
+        setProjects(projectList);
         setRepos(repoList);
         setGithubPats(patList);
         setSessions(sessionList);
         setActiveSessionId((prev) => {
           if (prev && sessionList.some((s) => s.id === prev)) return prev;
           return sessionList[0]?.id ?? null;
+        });
+        setActiveProjectId((prev) => {
+          if (prev && projectList.some((p) => p.id === prev)) return prev;
+          return projectList[0]?.id ?? null;
         });
 
         await refreshRoutingAndProviders(false).catch(() => {});
@@ -423,9 +494,30 @@ function WorkspaceShell() {
   });
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
-  const activeRepo = activeSession
-    ? repos.find((r) => r.id === activeSession.repoId) ?? null
-    : null;
+  const activeRepo =
+    activeSession && activeSession.repoId
+      ? repos.find((r) => r.id === activeSession.repoId) ?? null
+      : null;
+  const activeSessionProject =
+    activeSession && activeSession.projectId
+      ? projects.find((p) => p.id === activeSession.projectId) ?? null
+      : null;
+  const dashboardProject =
+    activeProjectId ? projects.find((p) => p.id === activeProjectId) ?? null : null;
+
+  const targetContextProjectId =
+    activeView === 'project'
+      ? activeProjectId
+      : activeSession?.projectId ?? null;
+
+  // Keep activeProjectDetail loaded whenever viewing a project or chatting in a project
+  useEffect(() => {
+    if (!authenticated || !targetContextProjectId) {
+      setActiveProjectDetail(null);
+      return;
+    }
+    void loadProjectDetail(targetContextProjectId);
+  }, [authenticated, targetContextProjectId, loadProjectDetail]);
 
   const degradedProviderCount = providerStatuses.filter(
     (p) =>
@@ -534,6 +626,67 @@ function WorkspaceShell() {
     }
   };
 
+  const handleUpdateSessionFields = async (
+    sessionId: string,
+    patch: {
+      pinned?: boolean;
+      archivedAt?: string | null;
+      projectId?: string | null;
+      projectContextSelection?: ProjectContextSelection;
+    },
+  ) => {
+    try {
+      const updated = await apiClient.updateSession(sessionId, patch);
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to update session');
+    }
+  };
+
+  const handleCreateSessionFromDashboard = async (input: CreateSessionInput) => {
+    const res = await apiClient.createSession(input);
+    setSessions((prev) => [res.session, ...prev]);
+    setActiveSessionId(res.session.id);
+    setActiveView('chat');
+  };
+
+  const handleUpdateProject = async (projectId: string, patch: UpdateProjectInput) => {
+    const updated = await apiClient.updateProject(projectId, patch);
+    setProjects((prev) => prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p)));
+    if (activeProjectDetail?.project.id === projectId) {
+      await loadProjectDetail(projectId);
+    }
+  };
+
+  const handleDeleteProject = async (projectId: string, deleteSessions: boolean) => {
+    await apiClient.deleteProject(projectId, { deleteSessions });
+    setProjects((prev) => prev.filter((p) => p.id !== projectId));
+    if (deleteSessions) {
+      setSessions((prev) => prev.filter((s) => s.projectId !== projectId));
+      if (activeSession?.projectId === projectId) {
+        setActiveSessionId(null);
+      }
+    } else {
+      setSessions((prev) =>
+        prev.map((s) => (s.projectId === projectId ? { ...s, projectId: null } : s)),
+      );
+    }
+    if (activeProjectId === projectId) {
+      setActiveProjectId(null);
+      setActiveProjectDetail(null);
+      setActiveView('chat');
+    }
+  };
+
+  const handlePromoteArtifactToProject = async (artifactName: string) => {
+    if (!activeSession || !activeSession.projectId) return;
+    await apiClient.promoteSessionArtifactToProject(activeSession.projectId, {
+      sessionId: activeSession.id,
+      artifactName,
+    });
+    await loadProjectDetail(activeSession.projectId);
+  };
+
   const handleSaveArtifact = async (
     name: string,
     kind: SessionArtifactDto['kind'],
@@ -610,20 +763,30 @@ function WorkspaceShell() {
             setSidebarOpen(false);
           }
         }}
+        projects={projects}
+        activeProjectId={activeProjectId}
         repos={repos}
-        selectedRepoId={selectedRepoFilter}
-        onSelectRepoFilter={setSelectedRepoFilter}
         sessions={sessions}
         activeSessionId={activeSessionId}
+        activeView={activeView}
         onSelectSession={(id) => {
           setActiveSessionId(id);
           setActiveView('chat');
         }}
+        onSelectProject={(projectId) => {
+          setActiveProjectId(projectId);
+          setActiveView('project');
+        }}
+        onOpenNewProject={() => setNewProjectOpen(true)}
+        onOpenNewSession={(defaultProjectId = null) =>
+          setNewSessionState({ open: true, defaultProjectId })
+        }
+        onOpenBatchDispatch={(defaultProjectId = null) =>
+          setBatchModalState({ open: true, defaultProjectId, defaultRepoId: null })
+        }
+        onUpdateSession={(id, patch) => void handleUpdateSessionFields(id, patch)}
         onDeleteSession={(id) => void handleDeleteSession(id)}
-        onOpenNewSession={() => setNewSessionOpen(true)}
-        onOpenNewRepo={() => setRepoModalState({ open: true, repo: null })}
-        onOpenEditRepo={(repo) => setRepoModalState({ open: true, repo })}
-        onOpenBatchDispatch={() => setBatchModalOpen(true)}
+        onOpenReposView={() => setActiveView('repos')}
         onOpenRoutingConsole={() => setActiveView('routing')}
         showSignOut={Boolean(config?.authEnabled)}
         userName={user?.name ?? user?.email}
@@ -636,6 +799,11 @@ function WorkspaceShell() {
           activeView={activeView}
           onChangeView={setActiveView}
           session={activeSession}
+          project={activeView === 'project' ? dashboardProject : activeSessionProject}
+          onOpenProject={(projectId) => {
+            setActiveProjectId(projectId);
+            setActiveView('project');
+          }}
           repo={activeRepo}
           serverHealthy={serverHealthy}
           streamConnection={connectionState}
@@ -680,6 +848,52 @@ function WorkspaceShell() {
             githubPats={githubPats}
             onRefreshGitHubPats={refreshGitHubPats}
           />
+        ) : activeView === 'repos' ? (
+          <ReposView
+            repos={repos}
+            projects={projects}
+            onOpenNewRepo={() => setRepoModalState({ open: true, repo: null, linkToProjectId: null })}
+            onOpenEditRepo={(repo) => setRepoModalState({ open: true, repo, linkToProjectId: null })}
+            onOpenProject={(projectId) => {
+              setActiveProjectId(projectId);
+              setActiveView('project');
+            }}
+          />
+        ) : activeView === 'project' && activeProjectDetail ? (
+          <ProjectDashboard
+            detail={activeProjectDetail}
+            allRepos={repos}
+            sessions={sessions}
+            providerStatuses={providerStatuses}
+            loading={projectLoading}
+            onSelectSession={(id) => {
+              setActiveSessionId(id);
+              setActiveView('chat');
+            }}
+            onCreateSession={handleCreateSessionFromDashboard}
+            onUpdateSession={handleUpdateSessionFields}
+            onDeleteSession={handleDeleteSession}
+            onOpenBatchDispatch={(projectId, defaultRepoId) =>
+              setBatchModalState({
+                open: true,
+                defaultProjectId: projectId,
+                defaultRepoId: defaultRepoId ?? null,
+              })
+            }
+            onOpenNewRepoAndLink={(projectId) =>
+              setRepoModalState({ open: true, repo: null, linkToProjectId: projectId })
+            }
+            onOpenEditRepo={(repo) =>
+              setRepoModalState({ open: true, repo, linkToProjectId: null })
+            }
+            onUpdateProject={handleUpdateProject}
+            onDeleteProject={handleDeleteProject}
+            onRefreshDetail={async () => {
+              if (activeProjectId) {
+                await Promise.all([loadProjectDetail(activeProjectId), refreshProjectsList()]);
+              }
+            }}
+          />
         ) : (
           <div className="flex min-h-0 flex-1">
             {/* Center Chat Column */}
@@ -700,9 +914,19 @@ function WorkspaceShell() {
                     routingOverride: activeSession.routingOverride,
                   });
                 }}
-                onOpenNewSession={() => setNewSessionOpen(true)}
-                onOpenNewRepo={() => setRepoModalState({ open: true, repo: null })}
-                onOpenBatchDispatch={() => setBatchModalOpen(true)}
+                onOpenNewSession={() =>
+                  setNewSessionState({ open: true, defaultProjectId: activeSession?.projectId ?? null })
+                }
+                onOpenNewRepo={() =>
+                  setRepoModalState({ open: true, repo: null, linkToProjectId: null })
+                }
+                onOpenBatchDispatch={() =>
+                  setBatchModalState({
+                    open: true,
+                    defaultProjectId: activeSession?.projectId ?? null,
+                    defaultRepoId: activeSession?.repoId ?? null,
+                  })
+                }
               />
 
               <Composer
@@ -717,13 +941,26 @@ function WorkspaceShell() {
               />
             </div>
 
-            {/* Right Inspector Drawer (Spec / Changes / Ship) */}
+            {/* Right Inspector Drawer (Spec / Changes / Ship / Context) */}
             <SideDrawer
               open={rightDrawerOpen}
               onClose={() => setRightDrawerOpen(false)}
               activeTab={rightDrawerTab}
               onChangeTab={setRightDrawerTab}
               session={activeSession}
+              projectDetail={
+                activeSession?.projectId &&
+                activeProjectDetail?.project.id === activeSession.projectId
+                  ? activeProjectDetail
+                  : null
+              }
+              onUpdateProjectContextSelection={async (selection) => {
+                if (!activeSession) return;
+                await handleUpdateSessionFields(activeSession.id, {
+                  projectContextSelection: selection,
+                });
+              }}
+              onPromoteArtifactToProject={handlePromoteArtifactToProject}
               artifacts={artifacts}
               onSaveArtifact={handleSaveArtifact}
               onExecuteAutopilot={handleExecuteAutopilot}
@@ -747,61 +984,97 @@ function WorkspaceShell() {
       </div>
 
       {/* Modals */}
+      {newProjectOpen && (
+        <ProjectModal
+          repos={repos}
+          onClose={() => setNewProjectOpen(false)}
+          onCreated={(created) => {
+            setProjects((prev) => [...prev, created]);
+            setActiveProjectId(created.id);
+            setActiveView('project');
+            setNewProjectOpen(false);
+          }}
+        />
+      )}
+
       {repoModalState.open && (
         <RepoModal
           repo={repoModalState.repo}
           githubPats={githubPats}
           onManageGitHubPats={() => {
-            setRepoModalState({ open: false, repo: null });
+            setRepoModalState({ open: false, repo: null, linkToProjectId: null });
             setActiveView('routing');
           }}
-          onClose={() => setRepoModalState({ open: false, repo: null })}
-          onSaved={(saved) => {
+          onClose={() => setRepoModalState({ open: false, repo: null, linkToProjectId: null })}
+          onSaved={async (saved) => {
             setRepos((prev) => {
               const exists = prev.some((r) => r.id === saved.id);
               return exists
                 ? prev.map((r) => (r.id === saved.id ? saved : r))
                 : [...prev, saved].sort((a, b) => a.name.localeCompare(b.name));
             });
-            setRepoModalState({ open: false, repo: null });
+            const linkTarget = repoModalState.linkToProjectId;
+            setRepoModalState({ open: false, repo: null, linkToProjectId: null });
+            if (linkTarget) {
+              await apiClient.linkRepoToProject(linkTarget, saved.id).catch(() => {});
+              await Promise.all([loadProjectDetail(linkTarget), refreshProjectsList()]);
+            }
           }}
-          onDeleted={(repoId) => {
+          onDeleted={async (repoId) => {
             setRepos((prev) => prev.filter((r) => r.id !== repoId));
-            setSessions((prev) => prev.filter((s) => s.repoId !== repoId));
-            if (selectedRepoFilter === repoId) setSelectedRepoFilter(null);
+            setSessions((prev) =>
+              prev.map((s) => (s.repoId === repoId ? { ...s, repoId: null } : s)),
+            );
+            setProjects((prev) =>
+              prev.map((p) => ({
+                ...p,
+                repoIds: p.repoIds.filter((id) => id !== repoId),
+              })),
+            );
+            if (activeProjectId && activeView === 'project') {
+              await loadProjectDetail(activeProjectId).catch(() => {});
+            }
           }}
         />
       )}
 
-      {newSessionOpen && (
+      {newSessionState.open && (
         <NewSessionModal
+          projects={projects}
+          defaultProjectId={newSessionState.defaultProjectId}
           repos={repos}
-          defaultRepoId={selectedRepoFilter ?? activeSession?.repoId ?? null}
+          defaultRepoId={activeSession?.repoId ?? null}
           providerStatuses={providerStatuses}
-          onClose={() => setNewSessionOpen(false)}
+          onClose={() => setNewSessionState({ open: false, defaultProjectId: null })}
           onCreated={(session) => {
             setSessions((prev) => [session, ...prev]);
             setActiveSessionId(session.id);
             setActiveView('chat');
-            setNewSessionOpen(false);
+            setNewSessionState({ open: false, defaultProjectId: null });
           }}
-          onRequestAddRepo={() => setRepoModalState({ open: true, repo: null })}
+          onRequestAddRepo={() =>
+            setRepoModalState({ open: true, repo: null, linkToProjectId: null })
+          }
         />
       )}
 
-      {batchModalOpen && (
+      {batchModalState.open && (
         <BatchDispatchModal
+          projects={projects}
+          defaultProjectId={batchModalState.defaultProjectId}
           repos={repos}
-          defaultRepoId={selectedRepoFilter ?? activeSession?.repoId ?? null}
+          defaultRepoId={batchModalState.defaultRepoId ?? activeSession?.repoId ?? null}
           providerStatuses={providerStatuses}
-          onClose={() => setBatchModalOpen(false)}
+          onClose={() =>
+            setBatchModalState({ open: false, defaultProjectId: null, defaultRepoId: null })
+          }
           onDispatched={(createdSessions) => {
             setSessions((prev) => [...createdSessions, ...prev]);
             if (createdSessions[0]) {
               setActiveSessionId(createdSessions[0].id);
               setActiveView('chat');
             }
-            setBatchModalOpen(false);
+            setBatchModalState({ open: false, defaultProjectId: null, defaultRepoId: null });
           }}
         />
       )}

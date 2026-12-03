@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ShipPolicy } from '@agentmesh/shared';
+import type { ProjectStore } from '../projects/project-store.js';
 import type { RepoStore } from '../repos/repo-service.js';
 import {
   RepoNotFoundError,
@@ -23,6 +24,7 @@ export interface BatchIssueInput {
 }
 
 export interface BatchCommonOptions {
+  projectId?: string | null;
   parentSessionId?: string | null;
   batchTitle?: string;
   routingOverride?: string | null;
@@ -64,6 +66,7 @@ export interface BatchSessionOrchestrator {
 export interface BatchDispatcherOptions {
   sessionStore: SessionStore;
   repoStore: RepoStore;
+  projectStore?: ProjectStore;
   sessionOrchestrator: BatchSessionOrchestrator;
   defaultMaxConcurrency?: number;
 }
@@ -175,6 +178,11 @@ export class BatchDispatcher {
       );
     }
 
+    const project =
+      input.projectId && this.deps.projectStore
+        ? await this.deps.projectStore.getById(input.projectId)
+        : null;
+
     const batchId = `batch-${randomUUID().slice(0, 8)}`;
     const autoStart = input.autoStart ?? true;
     const maxConcurrency = Math.max(
@@ -184,7 +192,7 @@ export class BatchDispatcher {
     const effectiveRoutingOverride =
       input.routingOverride !== undefined
         ? input.routingOverride
-        : repo.defaultRoutingPreset ?? null;
+        : project?.defaultRoutingPreset ?? repo.defaultRoutingPreset ?? null;
     const homelabContextEnabled = input.homelabContextEnabled ?? false;
     const shipPolicy = input.shipPolicy ?? null;
 
@@ -202,6 +210,7 @@ export class BatchDispatcher {
           ? `Batch: ${workItems.length} GitHub issue${workItems.length === 1 ? '' : 's'}`
           : `Batch: ${workItems.length} milestone task${workItems.length === 1 ? '' : 's'}`;
       parentSession = await this.deps.sessionStore.create({
+        projectId: input.projectId ?? null,
         repoId: repo.id,
         parentSessionId: null,
         title: input.batchTitle?.trim() || defaultTitle,
@@ -232,6 +241,7 @@ export class BatchDispatcher {
 
       const childSession = await this.deps.sessionStore.create({
         id: childId,
+        projectId: input.projectId ?? parentSession.projectId ?? null,
         repoId: repo.id,
         parentSessionId: parentSession.id,
         title: childTitle.slice(0, 200),

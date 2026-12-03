@@ -407,4 +407,60 @@ describe('ApiClient', () => {
     expect(onUnauthorized).toHaveBeenCalledTimes(2);
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
+
+  it('calls Project CRUD, repo linking, artifact promote, and env endpoints', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/projects') && (!init?.method || init.method === 'GET')) {
+        return mockJsonResponse({ projects: [] });
+      }
+      if (url.endsWith('/api/projects') && init?.method === 'POST') {
+        return mockJsonResponse(
+          {
+            project: {
+              id: 'proj-1',
+              slug: 'home',
+              name: 'Home',
+              description: '',
+              icon: 'folder',
+              color: '#6366f1',
+              instructions: '',
+              links: [],
+              defaultRoutingPreset: null,
+              homelabNamespaces: [],
+              pinned: false,
+              archivedAt: null,
+              repoIds: [],
+              createdAt: '2026-12-01T00:00:00.000Z',
+              updatedAt: '2026-12-01T00:00:00.000Z',
+            },
+          },
+          201,
+        );
+      }
+      if (url.endsWith('/api/projects/proj-1/repos')) {
+        return mockJsonResponse({ repoIds: ['repo-1'] }, 201);
+      }
+      if (url.endsWith('/api/projects/proj-1/artifacts/promote')) {
+        return mockJsonResponse({ artifact: { id: 'art-1', name: 'spec.md' } }, 201);
+      }
+      if (url.endsWith('/api/projects/proj-1/env')) {
+        return mockJsonResponse({ envVar: { id: 'env-1', key: 'TOKEN', isSecret: true } });
+      }
+      return new Response(null, { status: 204 });
+    });
+
+    const client = new ApiClient({ fetchImpl: fetchMock });
+    expect(await client.listProjects()).toEqual([]);
+    const created = await client.createProject({ name: 'Home' });
+    expect(created.id).toBe('proj-1');
+    expect((await client.linkRepoToProject('proj-1', 'repo-1', true)).repoIds).toEqual(['repo-1']);
+    await client.promoteSessionArtifactToProject('proj-1', {
+      sessionId: 'sess-1',
+      artifactName: 'spec.md',
+    });
+    await client.upsertProjectEnvVar('proj-1', { key: 'TOKEN', value: 'xyz', isSecret: true });
+    await client.deleteProject('proj-1', { deleteSessions: true });
+    expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('/api/projects/proj-1?deleteSessions=true');
+  });
 });

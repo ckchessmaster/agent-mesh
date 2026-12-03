@@ -72,6 +72,7 @@ export interface ShipRunStore {
   getById(id: string): Promise<ShipRunDto | null>;
   getLatestBySession(sessionId: string): Promise<ShipRunDto | null>;
   listBySession(sessionId: string): Promise<ShipRunDto[]>;
+  listBySessionIds(sessionIds: string[]): Promise<ShipRunDto[]>;
   listActive(): Promise<ShipRunDto[]>;
   update(id: string, input: UpdateShipRunInput): Promise<ShipRunDto | null>;
 }
@@ -158,6 +159,16 @@ export class DrizzleShipRunStore implements ShipRunStore {
     return rows.map(rowToDto);
   }
 
+  async listBySessionIds(sessionIds: string[]): Promise<ShipRunDto[]> {
+    if (sessionIds.length === 0) return [];
+    const rows = await this.db
+      .select()
+      .from(shipRuns)
+      .where(inArray(shipRuns.sessionId, sessionIds))
+      .orderBy(desc(shipRuns.createdAt));
+    return rows.map(rowToDto);
+  }
+
   async listActive(): Promise<ShipRunDto[]> {
     const rows = await this.db
       .select()
@@ -238,6 +249,18 @@ export class InMemoryShipRunStore implements ShipRunStore {
   async listBySession(sessionId: string): Promise<ShipRunDto[]> {
     return Array.from(this.entries.values())
       .filter((e) => e.row.sessionId === sessionId)
+      .sort((a, b) => {
+        const timeDiff = b.row.createdAt.getTime() - a.row.createdAt.getTime();
+        return timeDiff !== 0 ? timeDiff : b.seq - a.seq;
+      })
+      .map((e) => rowToDto(e.row));
+  }
+
+  async listBySessionIds(sessionIds: string[]): Promise<ShipRunDto[]> {
+    if (sessionIds.length === 0) return [];
+    const set = new Set(sessionIds);
+    return Array.from(this.entries.values())
+      .filter((e) => set.has(e.row.sessionId))
       .sort((a, b) => {
         const timeDiff = b.row.createdAt.getTime() - a.row.createdAt.getTime();
         return timeDiff !== 0 ? timeDiff : b.seq - a.seq;

@@ -359,6 +359,10 @@ export class ShipRunner {
       throw new SessionNotFoundError(sessionId);
     }
 
+    if (!session.repoId) {
+      throw new ShipValidationError('Cannot ship a session without an associated repository');
+    }
+
     const repo = await this.deps.repoStore.getById(session.repoId);
     if (!repo) {
       throw new RepoNotFoundError(session.repoId);
@@ -451,6 +455,10 @@ export class ShipRunner {
       const session = await this.deps.sessionStore.getById(current.sessionId);
       if (!session) {
         return this.failRun(current, null, `Session "${current.sessionId}" no longer exists`);
+      }
+
+      if (!session.repoId) {
+        return this.failRun(current, session, 'Session has no associated repository');
       }
 
       const repo = await this.deps.repoStore.getById(session.repoId);

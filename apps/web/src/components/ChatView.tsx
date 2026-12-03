@@ -229,62 +229,60 @@ export function ChatView({
           </p>
 
           <div className="mt-6 grid gap-3 sm:grid-cols-2">
+            <button
+              type="button"
+              onClick={onOpenNewSession}
+              className="flex items-start gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-left transition hover:border-indigo-500/50 hover:bg-[var(--bg-elevated)]"
+            >
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-400">
+                <MessageSquarePlus className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="text-sm font-semibold text-[var(--text-primary)]">
+                  New Session
+                </div>
+                <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                  Start a chat, /grill-me discovery, or autopilot build (with or without a repo).
+                </div>
+              </div>
+            </button>
+
             {reposCount === 0 ? (
               <button
                 type="button"
                 onClick={onOpenNewRepo}
-                className="flex items-center gap-3 rounded-2xl border border-indigo-500/40 bg-indigo-500/10 p-4 text-left transition hover:bg-indigo-500/15 sm:col-span-2"
+                className="flex items-start gap-3 rounded-2xl border border-indigo-500/40 bg-indigo-500/10 p-4 text-left transition hover:bg-indigo-500/15"
               >
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white">
-                  <FolderGit2 className="h-5 w-5" />
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white">
+                  <FolderGit2 className="h-4 w-4" />
                 </div>
                 <div>
                   <div className="text-sm font-semibold text-[var(--text-primary)]">
-                    Register your first repository
+                    Register a repository
                   </div>
-                  <div className="text-xs text-[var(--text-secondary)]">
-                    Add a git clone URL, default branch, GitHub PAT, and optional K8s namespaces.
+                  <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                    Add a git clone URL, default branch, GitHub PAT, and K8s namespaces.
                   </div>
                 </div>
               </button>
             ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={onOpenNewSession}
-                  className="flex items-start gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-left transition hover:border-indigo-500/50 hover:bg-[var(--bg-elevated)]"
-                >
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-400">
-                    <MessageSquarePlus className="h-4 w-4" />
+              <button
+                type="button"
+                onClick={onOpenBatchDispatch}
+                className="flex items-start gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-left transition hover:border-indigo-500/50 hover:bg-[var(--bg-elevated)]"
+              >
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
+                  <Layers className="h-4 w-4" />
+                </div>
+                <div>
+                  <div className="text-sm font-semibold text-[var(--text-primary)]">
+                    Batch Dispatch
                   </div>
-                  <div>
-                    <div className="text-sm font-semibold text-[var(--text-primary)]">
-                      New Session
-                    </div>
-                    <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                      Start a chat, /grill-me discovery, or autopilot build.
-                    </div>
+                  <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                    Select GitHub issues or paste a Milestone spec to launch parallel sessions.
                   </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onOpenBatchDispatch}
-                  className="flex items-start gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-left transition hover:border-indigo-500/50 hover:bg-[var(--bg-elevated)]"
-                >
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
-                    <Layers className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <div className="text-sm font-semibold text-[var(--text-primary)]">
-                      Batch Dispatch
-                    </div>
-                    <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                      Select GitHub issues or paste a Milestone spec to launch parallel sessions.
-                    </div>
-                  </div>
-                </button>
-              </>
+                </div>
+              </button>
             )}
           </div>
         </div>

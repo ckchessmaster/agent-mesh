@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   ArtifactKindSchema,
   AttachmentSchema,
+  ProjectContextSelectionSchema,
   RoutingTierSchema,
   SessionModeSchema,
   SessionPhaseSchema,
@@ -10,40 +11,52 @@ import {
 } from '@agentmesh/shared';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import type { ProjectStore } from '../projects/project-store.js';
+import type { RepoStore } from '../repos/repo-service.js';
 import { RunnerRpcTimeoutError, RunnerUnavailableError } from '../runner/runner-hub.js';
 import type { SessionEventBus } from '../sessions/event-bus.js';
 import {
+  ProjectNotFoundError,
   RepoNotFoundError,
+  RepoRequiredError,
   SessionNotFoundError,
 } from '../sessions/session-orchestrator.js';
 import type { SessionOrchestrator } from '../sessions/session-orchestrator.js';
 import type { SessionStore } from '../sessions/session-store.js';
 
 const CreateSessionBodySchema = z.object({
-  repoId: z.string().min(1),
+  projectId: z.string().min(1).nullable().optional(),
+  repoId: z.string().min(1).nullable().optional(),
   parentSessionId: z.string().min(1).nullable().optional(),
   title: z.string().min(1).max(200).optional(),
   mode: SessionModeSchema.optional(),
   phase: SessionPhaseSchema.optional(),
+  pinned: z.boolean().optional(),
   routingOverride: z.string().min(1).nullable().optional(),
   branchName: z.string().min(1).nullable().optional(),
   worktreePath: z.string().min(1).nullable().optional(),
   homelabContextEnabled: z.boolean().optional(),
   shipPolicy: ShipPolicySchema.partial().nullable().optional(),
+  projectContextSelection: ProjectContextSelectionSchema.partial().nullable().optional(),
   initialMessage: z.string().min(1).optional(),
   attachments: z.array(AttachmentSchema).optional(),
 });
 
 const PatchSessionBodySchema = z.object({
+  projectId: z.string().min(1).nullable().optional(),
+  repoId: z.string().min(1).nullable().optional(),
   title: z.string().min(1).max(200).optional(),
   mode: SessionModeSchema.optional(),
   phase: SessionPhaseSchema.optional(),
   status: SessionStatusSchema.optional(),
+  pinned: z.boolean().optional(),
+  archivedAt: z.string().datetime().nullable().optional(),
   routingOverride: z.string().min(1).nullable().optional(),
   branchName: z.string().min(1).nullable().optional(),
   worktreePath: z.string().min(1).nullable().optional(),
   homelabContextEnabled: z.boolean().optional(),
   shipPolicy: ShipPolicySchema.partial().nullable().optional(),
+  projectContextSelection: ProjectContextSelectionSchema.partial().nullable().optional(),
 });
 
 const SendMessageBodySchema = z.object({
@@ -77,12 +90,17 @@ const PutArtifactBodySchema = z.object({
 });
 
 const ListSessionsQuerySchema = z.object({
+  projectId: z.string().min(1).optional(),
+  unassigned: z.enum(['true', 'false']).optional(),
+  includeArchived: z.enum(['true', 'false']).optional(),
   repoId: z.string().min(1).optional(),
   status: SessionStatusSchema.optional(),
 });
 
 export interface SessionRoutesDeps {
   sessionStore: SessionStore;
+  projectStore?: ProjectStore;
+  repoStore?: RepoStore;
   orchestrator: SessionOrchestrator;
   eventBus: SessionEventBus;
   sseHeartbeatMs?: number;
@@ -102,6 +120,9 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
   app.get('/api/sessions', async (request) => {
     const query = ListSessionsQuerySchema.parse(request.query ?? {});
     const sessions = await deps.sessionStore.list({
+      projectId: query.projectId,
+      unassignedOnly: query.unassigned === 'true',
+      includeArchived: query.includeArchived === 'false' ? false : true,
       repoId: query.repoId,
       status: query.status,
     });
@@ -114,7 +135,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
       const result = await deps.orchestrator.createSession(parsed);
       return reply.code(201).send(result);
     } catch (err) {
-      if (err instanceof RepoNotFoundError) {
+      if (err instanceof RepoNotFoundError || err instanceof ProjectNotFoundError) {
         return reply.code(404).send({ error: 'not_found', message: err.message });
       }
       throw err;
@@ -135,6 +156,22 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
 
   app.patch<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
     const parsed = PatchSessionBodySchema.parse(request.body);
+    if (parsed.projectId && deps.projectStore) {
+      const proj = await deps.projectStore.getById(parsed.projectId);
+      if (!proj) {
+        return reply
+          .code(404)
+          .send({ error: 'not_found', message: `Project "${parsed.projectId}" not found` });
+      }
+    }
+    if (parsed.repoId && deps.repoStore) {
+      const repo = await deps.repoStore.getById(parsed.repoId);
+      if (!repo) {
+        return reply
+          .code(404)
+          .send({ error: 'not_found', message: `Repository "${parsed.repoId}" not found` });
+      }
+    }
     const session = await deps.sessionStore.update(request.params.id, parsed);
     if (!session) {
       return reply.code(404).send({ error: 'not_found', message: 'Session not found' });
@@ -315,6 +352,9 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
       const diff = await deps.orchestrator.getDiff(request.params.id);
       return { diff };
     } catch (err) {
+      if (err instanceof RepoRequiredError) {
+        return reply.code(400).send({ error: 'repo_required', message: err.message });
+      }
       if (err instanceof SessionNotFoundError || err instanceof RepoNotFoundError) {
         return reply.code(404).send({ error: 'not_found', message: err.message });
       }

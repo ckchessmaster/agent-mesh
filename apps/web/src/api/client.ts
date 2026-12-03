@@ -1,6 +1,7 @@
 import type {
   Attachment,
   HarnessType,
+  ProjectContextSelection,
   RoutingTier,
   SessionMode,
   SessionPhase,
@@ -13,6 +14,7 @@ import type {
   CliAuthStatusResponse,
   CliLoginWsParams,
   CreateGitHubPatInput,
+  CreateProjectInput,
   CreateProviderInput,
   CreateRepoInput,
   CreateSessionInput,
@@ -22,6 +24,11 @@ import type {
   GitHubIssueDto,
   GitHubPatDto,
   HealthResponse,
+  ProjectArtifactDto,
+  ProjectDetailResponse,
+  ProjectDto,
+  ProjectEnvVarDto,
+  ProjectFileDto,
   ProviderAccountDto,
   ProviderStatusResponse,
   PublicAuthConfig,
@@ -35,6 +42,7 @@ import type {
   ShipStatusResponse,
   StartShipInput,
   UpdateGitHubPatInput,
+  UpdateProjectInput,
   UpdateProviderInput,
   UpdateRoutingPolicyInput,
   UsageRollupResult,
@@ -229,6 +237,162 @@ export class ApiClient {
     });
   }
 
+  // ---- Projects ----
+
+  async listProjects(): Promise<ProjectDto[]> {
+    const res = await this.request<{ projects: ProjectDto[] }>('/api/projects');
+    return res.projects;
+  }
+
+  async createProject(input: CreateProjectInput): Promise<ProjectDto> {
+    const res = await this.request<{ project: ProjectDto }>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return res.project;
+  }
+
+  getProject(id: string): Promise<ProjectDetailResponse> {
+    return this.request<ProjectDetailResponse>(`/api/projects/${encodeURIComponent(id)}`);
+  }
+
+  async updateProject(id: string, input: UpdateProjectInput): Promise<ProjectDto> {
+    const res = await this.request<{ project: ProjectDto }>(
+      `/api/projects/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.project;
+  }
+
+  deleteProject(id: string, options?: { deleteSessions?: boolean }): Promise<void> {
+    const qs = options?.deleteSessions ? '?deleteSessions=true' : '';
+    return this.request<void>(`/api/projects/${encodeURIComponent(id)}${qs}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async linkRepoToProject(
+    projectId: string,
+    repoId: string,
+    isPrimary = false,
+  ): Promise<{ repoIds: string[] }> {
+    return this.request<{ repoIds: string[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/repos`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ repoId, isPrimary }),
+      },
+    );
+  }
+
+  unlinkRepoFromProject(projectId: string, repoId: string): Promise<void> {
+    return this.request<void>(
+      `/api/projects/${encodeURIComponent(projectId)}/repos/${encodeURIComponent(repoId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async uploadProjectFile(projectId: string, file: File): Promise<ProjectFileDto> {
+    const form = new FormData();
+    form.append('file', file, file.name || 'file');
+    const res = await this.request<{ file: ProjectFileDto }>(
+      `/api/projects/${encodeURIComponent(projectId)}/files`,
+      {
+        method: 'POST',
+        body: form,
+      },
+    );
+    return res.file;
+  }
+
+  getProjectFileDownloadUrl(projectId: string, fileId: string): string {
+    return this.buildUrl(
+      `/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/download`,
+    );
+  }
+
+  async fetchProjectFileBlob(projectId: string, fileId: string): Promise<Blob> {
+    const headers = new Headers();
+    const token = this.getToken();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    const response = await this.fetchImpl(this.getProjectFileDownloadUrl(projectId, fileId), {
+      headers,
+    });
+    if (!response.ok) {
+      throw new ApiError(response.status, 'Failed to download project file');
+    }
+    return response.blob();
+  }
+
+  deleteProjectFile(projectId: string, fileId: string): Promise<void> {
+    return this.request<void>(
+      `/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async putProjectArtifact(
+    projectId: string,
+    name: string,
+    input: { kind?: ProjectArtifactDto['kind']; content: string },
+  ): Promise<ProjectArtifactDto> {
+    const res = await this.request<{ artifact: ProjectArtifactDto }>(
+      `/api/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(name)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.artifact;
+  }
+
+  async promoteSessionArtifactToProject(
+    projectId: string,
+    input: { sessionId: string; artifactName: string; targetName?: string },
+  ): Promise<ProjectArtifactDto> {
+    const res = await this.request<{ artifact: ProjectArtifactDto }>(
+      `/api/projects/${encodeURIComponent(projectId)}/artifacts/promote`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.artifact;
+  }
+
+  deleteProjectArtifact(projectId: string, artifactId: string): Promise<void> {
+    return this.request<void>(
+      `/api/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async upsertProjectEnvVar(
+    projectId: string,
+    input: { key: string; value: string; isSecret?: boolean; description?: string | null },
+  ): Promise<ProjectEnvVarDto> {
+    const res = await this.request<{ envVar: ProjectEnvVarDto }>(
+      `/api/projects/${encodeURIComponent(projectId)}/env`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.envVar;
+  }
+
+  deleteProjectEnvVar(projectId: string, key: string): Promise<void> {
+    return this.request<void>(
+      `/api/projects/${encodeURIComponent(projectId)}/env/${encodeURIComponent(key)}`,
+      { method: 'DELETE' },
+    );
+  }
+
   // ---- GitHub PATs ----
 
   async listGitHubPats(): Promise<GitHubPatDto[]> {
@@ -390,8 +554,18 @@ export class ApiClient {
 
   // ---- Sessions ----
 
-  async listSessions(filter?: { repoId?: string }): Promise<SessionDto[]> {
-    const qs = filter?.repoId ? `?repoId=${encodeURIComponent(filter.repoId)}` : '';
+  async listSessions(filter?: {
+    repoId?: string;
+    projectId?: string;
+    unassigned?: boolean;
+    includeArchived?: boolean;
+  }): Promise<SessionDto[]> {
+    const params = new URLSearchParams();
+    if (filter?.repoId) params.set('repoId', filter.repoId);
+    if (filter?.projectId) params.set('projectId', filter.projectId);
+    if (filter?.unassigned) params.set('unassigned', 'true');
+    if (filter?.includeArchived === false) params.set('includeArchived', 'false');
+    const qs = params.toString() ? `?${params.toString()}` : '';
     const res = await this.request<{ sessions: SessionDto[] }>(`/api/sessions${qs}`);
     return res.sessions;
   }
@@ -415,12 +589,17 @@ export class ApiClient {
   async updateSession(
     id: string,
     patch: {
+      projectId?: string | null;
+      repoId?: string | null;
       title?: string;
       mode?: SessionMode;
       phase?: SessionPhase;
+      pinned?: boolean;
+      archivedAt?: string | null;
       routingOverride?: string | null;
       homelabContextEnabled?: boolean;
       shipPolicy?: Partial<ShipPolicy> | null;
+      projectContextSelection?: Partial<ProjectContextSelection> | null;
     },
   ): Promise<SessionDto> {
     const res = await this.request<{ session: SessionDto }>(

@@ -16,6 +16,11 @@ import {
 import type { PushSubscriptionStore } from './notifications/webpush.js';
 import { BatchDispatcher } from './batch/index.js';
 import {
+  DrizzleProjectStore,
+  InMemoryProjectStore,
+} from './projects/project-store.js';
+import type { ProjectStore } from './projects/project-store.js';
+import {
   DrizzleGitHubPatStore,
   InMemoryGitHubPatStore,
 } from './repos/github-pat-store.js';
@@ -27,6 +32,7 @@ import { registerAuthRoutes } from './routes/auth.js';
 import { registerBatchRoutes } from './routes/batch.js';
 import { registerGitHubPatRoutes } from './routes/github-pats.js';
 import { registerHealthRoutes } from './routes/health.js';
+import { registerProjectRoutes } from './routes/projects.js';
 import { registerProviderRoutes } from './routes/providers.js';
 import { registerPushRoutes } from './routes/push.js';
 import { registerRepoRoutes } from './routes/repos.js';
@@ -79,6 +85,7 @@ export interface AppContext {
   pool?: Pool;
   githubPatStore: GitHubPatStore;
   repoStore: RepoStore;
+  projectStore: ProjectStore;
   attachmentStorage: AttachmentStorage;
   pushSubscriptionStore: PushSubscriptionStore;
   webPushService: WebPushService;
@@ -105,6 +112,7 @@ export interface AppDependencies {
   pool?: Pool;
   githubPatStore?: GitHubPatStore;
   repoStore?: RepoStore;
+  projectStore?: ProjectStore;
   attachmentStorage?: AttachmentStorage;
   pushSubscriptionStore?: PushSubscriptionStore;
   webPushService?: WebPushService;
@@ -158,6 +166,12 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     (deps.db
       ? new DrizzleRepoStore(deps.db, config.masterEncryptionKey, githubPatStore)
       : new InMemoryRepoStore(config.masterEncryptionKey, githubPatStore));
+
+  const projectStore =
+    deps.projectStore ??
+    (deps.db
+      ? new DrizzleProjectStore(deps.db, config.masterEncryptionKey)
+      : new InMemoryProjectStore(config.masterEncryptionKey));
 
   const pushSubscriptionStore =
     deps.pushSubscriptionStore ??
@@ -237,6 +251,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     new SessionOrchestrator({
       sessionStore,
       repoStore,
+      projectStore,
+      attachmentStorage,
       providerStore,
       policyStore,
       usageStore,
@@ -275,6 +291,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     new BatchDispatcher({
       sessionStore,
       repoStore,
+      projectStore,
       sessionOrchestrator,
     });
 
@@ -284,6 +301,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     pool: deps.pool,
     githubPatStore,
     repoStore,
+    projectStore,
     attachmentStorage,
     pushSubscriptionStore,
     webPushService,
@@ -367,6 +385,15 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   registerAuthRoutes(app, authVerifier);
   registerGitHubPatRoutes(app, githubPatStore);
   registerRepoRoutes(app, repoStore);
+  registerProjectRoutes(app, {
+    projectStore,
+    repoStore,
+    sessionStore,
+    usageStore,
+    shipStore,
+    attachmentStorage,
+    maxAttachmentBytes: config.maxAttachmentBytes,
+  });
   registerAttachmentRoutes(app, attachmentStorage, {
     maxAttachmentBytes: config.maxAttachmentBytes,
   });
@@ -390,6 +417,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   });
   registerSessionRoutes(app, {
     sessionStore,
+    projectStore,
+    repoStore,
     orchestrator: sessionOrchestrator,
     eventBus: sessionEventBus,
     sseHeartbeatMs: deps.sseHeartbeatMs,

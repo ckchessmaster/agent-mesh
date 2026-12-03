@@ -8,19 +8,24 @@ import {
   Eye,
   FileCode2,
   FileText,
+  FolderKanban,
   GitBranch,
   GitMerge,
   GitPullRequest,
   Loader2,
+  Lock,
   RefreshCw,
   Rocket,
   Save,
   Tag,
+  UploadCloud,
   X,
   XCircle,
 } from 'lucide-react';
 import type {
   DiffResultDto,
+  ProjectContextSelection,
+  ProjectDetailResponse,
   SessionArtifactDto,
   SessionDto,
   ShipRunDto,
@@ -31,7 +36,7 @@ import { parseUnifiedDiff } from '../utils/diff';
 import { formatRelativeTime } from '../utils/format';
 import { MarkdownContent } from './MarkdownContent';
 
-export type DrawerTab = 'spec' | 'changes' | 'ship';
+export type DrawerTab = 'spec' | 'changes' | 'ship' | 'context';
 
 export interface SideDrawerProps {
   open: boolean;
@@ -39,6 +44,9 @@ export interface SideDrawerProps {
   activeTab: DrawerTab;
   onChangeTab: (tab: DrawerTab) => void;
   session: SessionDto | null;
+  projectDetail?: ProjectDetailResponse | null;
+  onUpdateProjectContextSelection?: (selection: ProjectContextSelection) => Promise<void>;
+  onPromoteArtifactToProject?: (artifactName: string) => Promise<void>;
   artifacts: SessionArtifactDto[];
   onSaveArtifact: (name: string, kind: SessionArtifactDto['kind'], content: string) => Promise<void>;
   onExecuteAutopilot: (options: {
@@ -104,6 +112,9 @@ export function SideDrawer({
   activeTab,
   onChangeTab,
   session,
+  projectDetail = null,
+  onUpdateProjectContextSelection,
+  onPromoteArtifactToProject,
   artifacts,
   onSaveArtifact,
   onExecuteAutopilot,
@@ -123,9 +134,12 @@ export function SideDrawer({
   const [editingArtifact, setEditingArtifact] = useState(false);
   const [draftContent, setDraftContent] = useState('');
   const [savingArtifact, setSavingArtifact] = useState(false);
+  const [promotingArtifact, setPromotingArtifact] = useState(false);
+  const [promotedNotice, setPromotedNotice] = useState<string | null>(null);
   const [autopilotTier, setAutopilotTier] = useState<string>('auto');
   const [autopilotShipMode, setAutopilotShipMode] = useState<ShipPolicyMode>('pr_only');
   const [launchingAutopilot, setLaunchingAutopilot] = useState(false);
+  const [savingContextSelection, setSavingContextSelection] = useState(false);
 
   // Changes tab state
   const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
@@ -222,6 +236,9 @@ export function SideDrawer({
             { id: 'spec' as const, label: 'Spec', icon: FileText },
             { id: 'changes' as const, label: 'Changes', icon: FileCode2 },
             { id: 'ship' as const, label: 'Ship', icon: Rocket },
+            ...(session.projectId
+              ? [{ id: 'context' as const, label: 'Context', icon: FolderKanban }]
+              : []),
           ].map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
@@ -403,13 +420,40 @@ export function SideDrawer({
               />
             ) : activeArtifact ? (
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5">
-                <div className="mb-2 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
                   <span className="inline-flex items-center gap-1">
                     <Eye className="h-3 w-3" />
                     v{activeArtifact.version}
                   </span>
-                  <span>Updated {formatRelativeTime(activeArtifact.updatedAt)}</span>
+                  <div className="flex items-center gap-2">
+                    {session.projectId && onPromoteArtifactToProject && (
+                      <button
+                        type="button"
+                        disabled={promotingArtifact}
+                        onClick={async () => {
+                          setPromotingArtifact(true);
+                          setPromotedNotice(null);
+                          try {
+                            await onPromoteArtifactToProject(activeArtifact.name);
+                            setPromotedNotice(`Promoted ${activeArtifact.name} to project`);
+                          } finally {
+                            setPromotingArtifact(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-medium text-indigo-400 hover:bg-indigo-500/20 disabled:opacity-50"
+                      >
+                        <UploadCloud className="h-3 w-3" />
+                        {promotingArtifact ? 'Promoting…' : 'Promote to Project'}
+                      </button>
+                    )}
+                    <span>Updated {formatRelativeTime(activeArtifact.updatedAt)}</span>
+                  </div>
                 </div>
+                {promotedNotice && (
+                  <div className="mb-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-400">
+                    {promotedNotice}
+                  </div>
+                )}
                 <MarkdownContent content={activeArtifact.content} />
               </div>
             ) : (
@@ -423,7 +467,13 @@ export function SideDrawer({
         )}
 
         {/* ================= CHANGES TAB ================= */}
-        {activeTab === 'changes' && (
+        {activeTab === 'changes' && !session.repoId && (
+          <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] p-6 text-center text-xs text-[var(--text-muted)]">
+            This session is running in an isolated scratch workspace without a linked git repository, so git diffs are unavailable.
+          </div>
+        )}
+
+        {activeTab === 'changes' && session.repoId && (
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
@@ -562,7 +612,13 @@ export function SideDrawer({
         )}
 
         {/* ================= SHIP TAB ================= */}
-        {activeTab === 'ship' && (
+        {activeTab === 'ship' && !session.repoId && (
+          <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] p-6 text-center text-xs text-[var(--text-muted)]">
+            Shipping PRs and releases requires a session linked to a git repository.
+          </div>
+        )}
+
+        {activeTab === 'ship' && session.repoId && (
           <div className="space-y-4">
             <div className="flex items-center justify-between">
               <div className="text-xs font-semibold text-[var(--text-primary)]">
@@ -826,6 +882,271 @@ export function SideDrawer({
                   ))}
                 </div>
               </div>
+            )}
+          </div>
+        )}
+
+        {/* ================= PROJECT CONTEXT TAB ================= */}
+        {activeTab === 'context' && session.projectId && (
+          <div className="space-y-4 text-xs">
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3.5">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-[var(--text-primary)]">
+                  Custom Instructions
+                </span>
+                <span className="text-[10px] text-emerald-400">Auto-applied</span>
+              </div>
+              {projectDetail?.project.instructions.trim() ? (
+                <div className="mt-2 max-h-40 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-[11px]">
+                  <MarkdownContent content={projectDetail.project.instructions} />
+                </div>
+              ) : (
+                <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
+                  No custom instructions configured for this project.
+                </p>
+              )}
+            </div>
+
+            {projectDetail && onUpdateProjectContextSelection && (
+              <>
+                {/* Project Files Opt-In */}
+                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      Project Files ({projectDetail.files.length})
+                    </span>
+                    {projectDetail.files.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={savingContextSelection}
+                        onClick={async () => {
+                          setSavingContextSelection(true);
+                          try {
+                            const current = session.projectContextSelection;
+                            const allSelected =
+                              current.fileIds.length === projectDetail.files.length;
+                            await onUpdateProjectContextSelection({
+                              ...current,
+                              fileIds: allSelected ? [] : projectDetail.files.map((f) => f.id),
+                            });
+                          } finally {
+                            setSavingContextSelection(false);
+                          }
+                        }}
+                        className="text-[11px] text-indigo-400 hover:underline"
+                      >
+                        {session.projectContextSelection.fileIds.length ===
+                        projectDetail.files.length
+                          ? 'Clear all'
+                          : 'Select all'}
+                      </button>
+                    )}
+                  </div>
+                  {projectDetail.files.length === 0 ? (
+                    <p className="text-[11px] text-[var(--text-muted)]">No project files uploaded.</p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {projectDetail.files.map((file) => {
+                        const checked = session.projectContextSelection.fileIds.includes(file.id);
+                        return (
+                          <label
+                            key={file.id}
+                            className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 hover:bg-[var(--bg-elevated)]"
+                          >
+                            <input
+                              type="checkbox"
+                              disabled={savingContextSelection}
+                              checked={checked}
+                              onChange={async () => {
+                                setSavingContextSelection(true);
+                                try {
+                                  const current = session.projectContextSelection;
+                                  const nextFileIds = checked
+                                    ? current.fileIds.filter((id) => id !== file.id)
+                                    : [...current.fileIds, file.id];
+                                  await onUpdateProjectContextSelection({
+                                    ...current,
+                                    fileIds: nextFileIds,
+                                  });
+                                } finally {
+                                  setSavingContextSelection(false);
+                                }
+                              }}
+                              className="accent-indigo-600"
+                            />
+                            <span className="truncate text-[var(--text-primary)]">
+                              {file.filename}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Shared Artifacts Opt-In */}
+                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      Shared Artifacts ({projectDetail.artifacts.length})
+                    </span>
+                    {projectDetail.artifacts.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={savingContextSelection}
+                        onClick={async () => {
+                          setSavingContextSelection(true);
+                          try {
+                            const current = session.projectContextSelection;
+                            const allSelected =
+                              current.artifactIds.length === projectDetail.artifacts.length;
+                            await onUpdateProjectContextSelection({
+                              ...current,
+                              artifactIds: allSelected
+                                ? []
+                                : projectDetail.artifacts.map((a) => a.id),
+                            });
+                          } finally {
+                            setSavingContextSelection(false);
+                          }
+                        }}
+                        className="text-[11px] text-indigo-400 hover:underline"
+                      >
+                        {session.projectContextSelection.artifactIds.length ===
+                        projectDetail.artifacts.length
+                          ? 'Clear all'
+                          : 'Select all'}
+                      </button>
+                    )}
+                  </div>
+                  {projectDetail.artifacts.length === 0 ? (
+                    <p className="text-[11px] text-[var(--text-muted)]">No shared artifacts yet.</p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {projectDetail.artifacts.map((art) => {
+                        const checked =
+                          session.projectContextSelection.artifactIds.includes(art.id);
+                        return (
+                          <label
+                            key={art.id}
+                            className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 hover:bg-[var(--bg-elevated)]"
+                          >
+                            <input
+                              type="checkbox"
+                              disabled={savingContextSelection}
+                              checked={checked}
+                              onChange={async () => {
+                                setSavingContextSelection(true);
+                                try {
+                                  const current = session.projectContextSelection;
+                                  const nextArtifactIds = checked
+                                    ? current.artifactIds.filter((id) => id !== art.id)
+                                    : [...current.artifactIds, art.id];
+                                  await onUpdateProjectContextSelection({
+                                    ...current,
+                                    artifactIds: nextArtifactIds,
+                                  });
+                                } finally {
+                                  setSavingContextSelection(false);
+                                }
+                              }}
+                              className="accent-indigo-600"
+                            />
+                            <span className="truncate font-mono text-[var(--text-primary)]">
+                              {art.name}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Env Vars Opt-In */}
+                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                      <Lock className="h-3.5 w-3.5 text-emerald-400" />
+                      Env Vars &amp; Secrets ({projectDetail.envVars.length})
+                    </span>
+                    {projectDetail.envVars.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={savingContextSelection}
+                        onClick={async () => {
+                          setSavingContextSelection(true);
+                          try {
+                            const current = session.projectContextSelection;
+                            const allSelected =
+                              current.envKeys.length === projectDetail.envVars.length;
+                            await onUpdateProjectContextSelection({
+                              ...current,
+                              envKeys: allSelected
+                                ? []
+                                : projectDetail.envVars.map((v) => v.key),
+                            });
+                          } finally {
+                            setSavingContextSelection(false);
+                          }
+                        }}
+                        className="text-[11px] text-indigo-400 hover:underline"
+                      >
+                        {session.projectContextSelection.envKeys.length ===
+                        projectDetail.envVars.length
+                          ? 'Clear all'
+                          : 'Select all'}
+                      </button>
+                    )}
+                  </div>
+                  {projectDetail.envVars.length === 0 ? (
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      No project environment variables configured.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {projectDetail.envVars.map((envVar) => {
+                        const checked = session.projectContextSelection.envKeys.includes(
+                          envVar.key,
+                        );
+                        return (
+                          <label
+                            key={envVar.id}
+                            className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 hover:bg-[var(--bg-elevated)]"
+                          >
+                            <input
+                              type="checkbox"
+                              disabled={savingContextSelection}
+                              checked={checked}
+                              onChange={async () => {
+                                setSavingContextSelection(true);
+                                try {
+                                  const current = session.projectContextSelection;
+                                  const nextKeys = checked
+                                    ? current.envKeys.filter((k) => k !== envVar.key)
+                                    : [...current.envKeys, envVar.key];
+                                  await onUpdateProjectContextSelection({
+                                    ...current,
+                                    envKeys: nextKeys,
+                                  });
+                                } finally {
+                                  setSavingContextSelection(false);
+                                }
+                              }}
+                              className="accent-indigo-600"
+                            />
+                            <span className="truncate font-mono text-[var(--text-primary)]">
+                              {envVar.key}
+                            </span>
+                            {envVar.isSecret && (
+                              <span className="ml-auto text-[10px] text-emerald-400">secret</span>
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </>
             )}
           </div>
         )}
