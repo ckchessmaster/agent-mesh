@@ -472,6 +472,9 @@ describe('ShipRunner durable state machine', () => {
     expect(t4.releaseUrl).toBe('https://github.com/ckingdon/agent-mesh/releases/tag/v1.2.4');
     expect(h.shipActions.at(-1)?.action).toBe('create_release');
     expect(h.shipActions.at(-1)?.githubPat).toBe('ghp_test_repo_pat');
+    expect(h.shipActions.at(-1)?.repoRemoteUrl).toBe(
+      'https://github.com/ckingdon/agent-mesh.git',
+    );
 
     // Chat thread gets release + Helm/deploy follow-up message and Web Push is fired
     const messages = await h.sessionStore.listMessages(h.sessionId);

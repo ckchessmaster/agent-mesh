@@ -253,7 +253,7 @@ export class SessionOrchestrator {
       (input.initialMessage ? input.initialMessage.trim().slice(0, 80) : `Session ${shortId}`);
     const branchName = repo ? (input.branchName ?? `agentmesh/${shortId}`) : null;
     const worktreePath = repo
-      ? (input.worktreePath ?? `/worktrees/${repo.slug}/${sessionId}`)
+      ? (input.worktreePath ?? `/workspaces/sessions/${sessionId}`)
       : (input.worktreePath ?? `/scratch/${sessionId}`);
 
     const session = await this.deps.sessionStore.create({
@@ -587,10 +587,15 @@ export class SessionOrchestrator {
       throw new RepoNotFoundError(session.repoId);
     }
 
+    const repoPat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
+
     return this.deps.runnerDispatcher.requestDiff({
       sessionId: session.id,
-      worktreePath: session.worktreePath ?? `/worktrees/${repo.slug}/${session.id}`,
+      worktreePath: session.worktreePath ?? `/workspaces/sessions/${session.id}`,
+      repoRemoteUrl: repo.cloneUrl,
+      ...(session.branchName ? { branchName: session.branchName } : {}),
       baseBranch: repo.defaultBranch,
+      ...(repoPat ? { githubPat: repoPat } : {}),
       includeUntracked: options.includeUntracked ?? true,
       maxBytes: options.maxBytes,
     });
@@ -944,7 +949,7 @@ export class SessionOrchestrator {
             repoRemoteUrl: repo ? repo.cloneUrl : null,
             worktreePath:
               session.worktreePath ??
-              (repo ? `/worktrees/${repo.slug}/${session.id}` : `/scratch/${session.id}`),
+              (repo ? `/workspaces/sessions/${session.id}` : `/scratch/${session.id}`),
             branchName: repo ? (session.branchName ?? `agentmesh/${session.id.slice(0, 8)}`) : null,
             baseBranch: repo ? repo.defaultBranch : null,
             harness: provider.harnessType,
