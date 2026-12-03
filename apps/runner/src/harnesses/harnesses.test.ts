@@ -479,6 +479,90 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(invocation.env.XDG_CONFIG_HOME).toBe('/root/.config');
   });
 
+  it('agy adapter: passes --dangerously-skip-permissions in interactive mode, correlates tool updates without step_id, and fails empty turn after tool failure', async () => {
+    const adapter = new HarnessTurnExecutor({ stateRoot: stateDir }).getAdapter('agy');
+    const interactiveInv = await adapter.buildInvocation({
+      request: makeTurnRequest(worktreeDir, {
+        harness: 'agy',
+        mode: 'interactive',
+        model: 'gemini-pro-orchestrator-neon',
+      }),
+      prompt: 'Check k8s',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+    expect(interactiveInv.args).toContain('--mode');
+    expect(interactiveInv.args).toContain('accept-edits');
+    expect(interactiveInv.args).toContain('--dangerously-skip-permissions');
+
+    const grillInv = await adapter.buildInvocation({
+      request: makeTurnRequest(worktreeDir, {
+        harness: 'agy',
+        mode: 'grill_me',
+        model: 'gemini-pro-orchestrator-neon',
+      }),
+      prompt: 'Plan k8s',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+    expect(grillInv.args).toContain('plan');
+    expect(grillInv.args).not.toContain('--dangerously-skip-permissions');
+
+    const stubAgy = await writeStubCli(
+      binDir,
+      'fake-agy-no-step-id',
+      `
+      const lines = [
+        { event: 'init', conversation_id: 'agy-conv-err' },
+        { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'RUNNING', tool_info: { parameters: { CommandLine: 'kubectl get pods' } } } },
+        { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'RUNNING', tool_info: { parameters: { CommandLine: 'ls -la' } } } },
+        { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'FAILED', error_message: 'permission check failed', tool_info: {} } },
+        { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command', state: 'CANCELED', tool_info: {} } },
+      ];
+      for (const l of lines) process.stdout.write(JSON.stringify(l) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { agy: stubAgy },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const res = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'agy',
+        mode: 'interactive',
+        model: 'gemini-pro-orchestrator-neon',
+      }),
+      (e) => {
+        RunnerTurnEventSchema.parse(e);
+        events.push(e);
+      },
+      new AbortController().signal,
+    );
+
+    const toolCalls = events.filter((e) => e.type === 'tool_call');
+    const toolResults = events.filter((e) => e.type === 'tool_result');
+    expect(toolCalls).toHaveLength(2);
+    expect(toolResults).toHaveLength(2);
+    expect(toolResults[0]).toMatchObject({
+      toolCallId: toolCalls[0]?.type === 'tool_call' ? toolCalls[0].toolCallId : '',
+      status: 'failed',
+      error: 'permission check failed',
+    });
+    expect(toolResults[1]).toMatchObject({
+      toolCallId: toolCalls[1]?.type === 'tool_call' ? toolCalls[1].toolCallId : '',
+      status: 'failed',
+      error: 'Tool execution canceled',
+    });
+    expect(res.status).toBe('failed');
+    expect(res.error).toContain('Turn ended without a response after tool failure');
+    expect(res.error).toContain('permission check failed');
+  });
+
   it('classifies HTTP 503, 429, quota_exhausted, companion_offline, and 401 auth_failed errors accurately', async () => {
     const stub503 = await writeStubCli(
       binDir,

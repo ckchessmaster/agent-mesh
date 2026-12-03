@@ -46,6 +46,33 @@ function formatJsonPreview(val: unknown): string {
   }
 }
 
+export function consolidateToolEvents(toolEvents: readonly ToolEvent[]): ToolEvent[] {
+  const byKey = new Map<string, ToolEvent>();
+  const orderedKeys: string[] = [];
+
+  for (const event of toolEvents) {
+    const key = event.toolCallId || event.id;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, event);
+      orderedKeys.push(key);
+      continue;
+    }
+
+    byKey.set(key, {
+      ...existing,
+      toolName: event.toolName || existing.toolName,
+      status: event.status,
+      input: event.input !== undefined ? event.input : existing.input,
+      output: event.output !== undefined ? event.output : existing.output,
+      error: event.error !== undefined ? event.error : existing.error,
+      durationMs: event.durationMs !== undefined ? event.durationMs : existing.durationMs,
+    });
+  }
+
+  return orderedKeys.map((key) => byKey.get(key)!);
+}
+
 function ToolCallPill({
   toolName,
   status,
@@ -385,6 +412,9 @@ export function ChatView({
             );
           }
 
+          const consolidatedTools = consolidateToolEvents(msg.toolEvents);
+          const hasBubbleContent = msg.content.trim().length > 0 || msg.attachments.length > 0;
+
           return (
             <div key={msg.id} className="flex items-start gap-2.5 sm:gap-3">
               <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-indigo-400">
@@ -403,11 +433,11 @@ export function ChatView({
                   <span>{formatRelativeTime(msg.createdAt)}</span>
                 </div>
 
-                {msg.toolEvents.length > 0 && (
+                {consolidatedTools.length > 0 && (
                   <div className="mb-2.5 space-y-1.5">
-                    {msg.toolEvents.map((tool: ToolEvent) => (
+                    {consolidatedTools.map((tool: ToolEvent) => (
                       <ToolCallPill
-                        key={tool.id || tool.toolCallId}
+                        key={tool.toolCallId || tool.id}
                         toolName={tool.toolName}
                         status={tool.status}
                         input={tool.input}
@@ -419,22 +449,24 @@ export function ChatView({
                   </div>
                 )}
 
-                <div className="rounded-2xl rounded-tl-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-[var(--text-primary)] shadow-xs">
-                  <MarkdownContent content={msg.content} />
-                  {msg.attachments.length > 0 && (
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      {msg.attachments.map((att) => (
-                        <AttachmentPreview
-                          key={att.id}
-                          attachment={att}
-                          onOpenLightbox={(src, filename) =>
-                            setLightboxImage({ src, filename })
-                          }
-                        />
-                      ))}
-                    </div>
-                  )}
-                </div>
+                {hasBubbleContent && (
+                  <div className="rounded-2xl rounded-tl-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-[var(--text-primary)] shadow-xs">
+                    <MarkdownContent content={msg.content} />
+                    {msg.attachments.length > 0 && (
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {msg.attachments.map((att) => (
+                          <AttachmentPreview
+                            key={att.id}
+                            attachment={att}
+                            onOpenLightbox={(src, filename) =>
+                              setLightboxImage({ src, filename })
+                            }
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           );
