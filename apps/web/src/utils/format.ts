@@ -55,6 +55,29 @@ export function formatCooldownRemaining(cooldownUntil: string | null | undefined
   return `${secs}s`;
 }
 
+export function formatQuotaReset(
+  resetsAt: string | null | undefined,
+  nowMs = Date.now(),
+): string | null {
+  if (!resetsAt) return null;
+  const target = new Date(resetsAt).getTime();
+  if (Number.isNaN(target)) return null;
+  const diffSec = Math.ceil((target - nowMs) / 1000);
+  if (diffSec <= 0) return 'resets soon';
+  const diffMin = Math.ceil(diffSec / 60);
+  if (diffMin < 60) return `resets in ${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  const remMin = diffMin % 60;
+  if (diffHr < 48) {
+    return remMin > 0 ? `resets in ${diffHr}h ${remMin}m` : `resets in ${diffHr}h`;
+  }
+  const diffDays = Math.floor(diffHr / 24);
+  if (diffDays <= 7) {
+    return `resets in ${diffDays}d`;
+  }
+  return `resets ${new Date(target).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
+}
+
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }

@@ -89,6 +89,7 @@ export function providerToFallbackStatus(provider: ProviderAccountDto): Provider
       weeklyFailovers: 0,
     },
     openRouterBalance: null,
+    providerQuota: null,
   };
 }
 

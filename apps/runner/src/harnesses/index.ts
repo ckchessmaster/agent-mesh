@@ -49,6 +49,7 @@ export * from './copilot-adapter.js';
 export * from './claude-adapter.js';
 export * from './codex-adapter.js';
 export * from './cli-discovery.js';
+export * from './quota-probe.js';
 export * from './skill-discovery.js';
 
 export function createHarnessAdapter(harness: HarnessType): CliHarnessAdapter {

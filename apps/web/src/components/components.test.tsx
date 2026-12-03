@@ -491,6 +491,51 @@ describe('UI component render checks', () => {
     expect(html).toContain('Mon–Fri 08:00–17:00 America/Toronto');
     expect(html).toContain('Reset Health');
     expect(html).toContain('Routing Policy &amp; Failover Order');
+    expect(html).toContain('Refresh Status &amp; Quotas');
+    // Unsupported provider omits Remaining Quota block cleanly
+    expect(html).not.toContain('Remaining Quota');
+  });
+
+  it('renders Remaining Quota windows for supported providers in RoutingConsole', () => {
+    const withQuota: ProviderStatusItem = {
+      ...sampleProviderStatus,
+      providerQuota: {
+        providerId: sampleProviderStatus.provider.id,
+        source: 'copilot',
+        supported: true,
+        plan: 'individual',
+        windows: [
+          {
+            id: 'premium_interactions',
+            label: 'Premium requests',
+            remainingPct: 70,
+            used: 90,
+            remaining: 210,
+            limit: 300,
+            unit: 'requests',
+            unlimited: false,
+            resetsAt: '2099-01-01T00:00:00.000Z',
+          },
+        ],
+        checkedAt: '2026-12-03T12:00:00.000Z',
+      },
+    };
+
+    const html = renderToStaticMarkup(
+      <RoutingConsole
+        providerStatuses={[withQuota]}
+        policy={samplePolicy}
+        workHoursOverride="auto"
+        onChangeWorkHours={vi.fn(async () => {})}
+        onRefreshAll={vi.fn(async () => {})}
+      />,
+    );
+
+    expect(html).toContain('Remaining Quota');
+    expect(html).toContain('individual');
+    expect(html).toContain('Premium requests');
+    expect(html).toContain('210/300 left');
+    expect(html).toContain('width:70%');
   });
 
   it('renders Runner offline state in RoutingConsole CLI Authentication strip', () => {

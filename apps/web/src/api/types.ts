@@ -11,6 +11,8 @@ import type {
   ProjectContextSelection,
   ProjectLink,
   ProviderHealthState,
+  ProviderQuotaSnapshot,
+  ProviderQuotaWindow,
   QuotaConfig,
   ReleaseBump,
   RoutingTier,
@@ -329,7 +331,10 @@ export interface ProviderStatusItem {
   quota: QuotaEvaluationResult;
   usage: ProviderUsageStats;
   openRouterBalance: OpenRouterBalanceInfo | null;
+  providerQuota?: ProviderQuotaSnapshot | null;
 }
+
+export type { ProviderQuotaSnapshot, ProviderQuotaWindow };
 
 export interface ProviderStatusResponse {
   evaluatedAt: string;

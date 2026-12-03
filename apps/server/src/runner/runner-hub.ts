@@ -5,6 +5,8 @@ import type {
   DiscoveredModel,
   HarnessType,
   ProviderHealthReportItem,
+  ProviderQuotaProbeTarget,
+  ProviderQuotaSnapshot,
   RunnerCapability,
   RunnerToServerMessage,
   RunnerTurnEvent,
@@ -36,6 +38,10 @@ export type RunnerCliAuthStatusResultMessage = Extract<
 export type RunnerDiscoverModelsResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'discover_models_result' }
+>;
+export type RunnerProviderQuotaResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'provider_quota_result' }
 >;
 export type RunnerListSkillsResultMessage = Extract<
   RunnerToServerMessage,
@@ -134,6 +140,11 @@ export interface RunnerDispatcher {
     detail?: string | null;
     error?: string | null;
   }>;
+  requestProviderQuotas?(params: {
+    targets: ProviderQuotaProbeTarget[];
+    runnerId?: string;
+    timeoutMs?: number;
+  }): Promise<{ snapshots: ProviderQuotaSnapshot[]; error?: string | null }>;
   listSkills?(params?: {
     runnerId?: string;
     timeoutMs?: number;
@@ -230,6 +241,10 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly pendingDiscoverModels = new Map<
     string,
     PendingRpc<RunnerDiscoverModelsResultMessage>
+  >();
+  private readonly pendingProviderQuotas = new Map<
+    string,
+    PendingRpc<RunnerProviderQuotaResultMessage>
   >();
   private readonly pendingListSkills = new Map<
     string,
@@ -475,6 +490,16 @@ export class RunnerHub implements RunnerDispatcher {
         break;
       }
 
+      case 'provider_quota_result': {
+        const pending = this.pendingProviderQuotas.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingProviderQuotas.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
+
       case 'list_skills_result': {
         const pending = this.pendingListSkills.get(message.requestId);
         if (pending) {
@@ -516,6 +541,7 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingWorktreeGcResults);
     rejectMap(this.pendingCliAuthStatus);
     rejectMap(this.pendingDiscoverModels);
+    rejectMap(this.pendingProviderQuotas);
     rejectMap(this.pendingListSkills);
 
     for (const [terminalId, mappedRunnerId] of this.terminalRunnerMap.entries()) {
@@ -886,6 +912,55 @@ export class RunnerHub implements RunnerDispatcher {
       models: result.models,
       requiresAuth: result.requiresAuth,
       detail: result.detail ?? null,
+      error: result.error ?? null,
+    };
+  }
+
+  async requestProviderQuotas(params: {
+    targets: ProviderQuotaProbeTarget[];
+    runnerId?: string;
+    timeoutMs?: number;
+  }): Promise<{ snapshots: ProviderQuotaSnapshot[]; error?: string | null }> {
+    if (params.targets.length === 0) {
+      return { snapshots: [], error: null };
+    }
+
+    const runner = this.resolveRunner(params.runnerId);
+    if (!runner) {
+      throw new RunnerUnavailableError('No online runner available for provider quota probe');
+    }
+
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? this.defaultRpcTimeoutMs;
+
+    const result = await new Promise<RunnerProviderQuotaResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingProviderQuotas.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`Provider quota request timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingProviderQuotas.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner, {
+          type: 'provider_quota_request',
+          requestId,
+          targets: params.targets,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingProviderQuotas.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    return {
+      snapshots: result.snapshots,
       error: result.error ?? null,
     };
   }

@@ -581,6 +581,23 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       syncCliAuthStateImpl: async (stateRoot) => {
         eventsOrder.push(`sync:${stateRoot}`);
       },
+      probeProviderQuotasImpl: async (opts) =>
+        opts.targets.map((target) => ({
+          providerId: target.providerId,
+          source: target.harness,
+          supported: true,
+          plan: 'Pro',
+          windows: [
+            {
+              id: '5h',
+              label: '5h',
+              remainingPct: 80,
+              unit: 'percent' as const,
+              unlimited: false,
+            },
+          ],
+          checkedAt: '2026-12-03T12:00:00.000Z',
+        })),
     });
     daemon.start();
     await server.waitForMessage('runner_hello');
@@ -620,6 +637,24 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     expect(modelsRes.harness).toBe('codex');
     expect(modelsRes.requiresAuth).toBe(false);
     expect(modelsRes.models[0]?.id).toBe('codex-model-1');
+
+    // 2b. provider_quota_request
+    server.sendToLatest({
+      type: 'provider_quota_request',
+      requestId: 'quota-req-1',
+      targets: [{ providerId: 'agy-1', harness: 'agy', modelId: 'gemini-3-pro' }],
+    });
+    const quotaRes = await server.waitForMessage(
+      'provider_quota_result',
+      (m) => m.requestId === 'quota-req-1',
+    );
+    expect(quotaRes.snapshots).toHaveLength(1);
+    expect(quotaRes.snapshots[0]).toMatchObject({
+      providerId: 'agy-1',
+      source: 'agy',
+      supported: true,
+      plan: 'Pro',
+    });
 
     // 3. terminal_open with cliLoginHarness and omitted cwd
     server.sendToLatest({

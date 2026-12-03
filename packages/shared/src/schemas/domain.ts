@@ -140,6 +140,48 @@ export const QuotaConfigSchema = z.object({
 });
 export type QuotaConfig = z.infer<typeof QuotaConfigSchema>;
 
+export const ProviderQuotaSourceSchema = z.enum([
+  'agy',
+  'copilot',
+  'claude',
+  'codex',
+  'openrouter',
+  'manual',
+]);
+export type ProviderQuotaSource = z.infer<typeof ProviderQuotaSourceSchema>;
+
+export const ProviderQuotaUnitSchema = z.enum([
+  'percent',
+  'requests',
+  'usd',
+  'credits',
+]);
+export type ProviderQuotaUnit = z.infer<typeof ProviderQuotaUnitSchema>;
+
+export const ProviderQuotaWindowSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  remainingPct: z.number().min(0).max(100).nullable().optional(),
+  used: z.number().nonnegative().nullable().optional(),
+  remaining: z.number().nonnegative().nullable().optional(),
+  limit: z.number().nonnegative().nullable().optional(),
+  unit: ProviderQuotaUnitSchema.default('percent'),
+  unlimited: z.boolean().default(false),
+  resetsAt: z.string().datetime().nullable().optional(),
+});
+export type ProviderQuotaWindow = z.infer<typeof ProviderQuotaWindowSchema>;
+
+export const ProviderQuotaSnapshotSchema = z.object({
+  providerId: z.string().min(1).optional(),
+  source: ProviderQuotaSourceSchema,
+  supported: z.boolean(),
+  plan: z.string().nullable().optional(),
+  windows: z.array(ProviderQuotaWindowSchema).default([]),
+  checkedAt: z.string().datetime(),
+  error: z.string().nullable().optional(),
+});
+export type ProviderQuotaSnapshot = z.infer<typeof ProviderQuotaSnapshotSchema>;
+
 export const ShipPolicySchema = z.object({
   mode: ShipPolicyModeSchema.default('pr_only'),
   defaultBaseBranch: z.string().min(1).default('main'),

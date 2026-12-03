@@ -41,6 +41,7 @@ import type {
   DiscoverModelsResponse,
   GitHubPatDto,
   ProviderAccountDto,
+  ProviderQuotaWindow,
   ProviderStatusItem,
   RoutingPolicyDto,
   UpdateProviderInput,
@@ -49,6 +50,7 @@ import type {
 } from '../api/types';
 import {
   formatCooldownRemaining,
+  formatQuotaReset,
   formatScheduleWindow,
   formatTokens,
   formatUsd,
@@ -479,7 +481,7 @@ export function RoutingConsole({
               className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-elevated)] disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-              Refresh Status &amp; Balances
+              Refresh Status &amp; Quotas
             </button>
             <button
               type="button"
@@ -806,21 +808,129 @@ export function RoutingConsole({
                         </div>
                       )}
 
-                      {/* OpenRouter Balance */}
-                      {item.openRouterBalance && (
-                        <div className="flex items-center justify-between rounded-xl border border-indigo-500/25 bg-indigo-500/10 px-2.5 py-1.5 text-[11px]">
-                          <span className="inline-flex items-center gap-1.5 font-medium text-indigo-400">
-                            <Coins className="h-3.5 w-3.5" />
-                            OpenRouter Balance
-                          </span>
-                          <span className="font-mono font-semibold text-[var(--text-primary)]">
-                            {item.openRouterBalance.error
-                              ? 'Check failed'
-                              : item.openRouterBalance.remainingUsd != null
-                                ? `${formatUsd(item.openRouterBalance.remainingUsd)} left`
-                                : `${formatUsd(item.openRouterBalance.usageUsd)} used`}
-                          </span>
+                      {/* Remaining Quota (unified for agy, Copilot, Claude, Codex, OpenRouter, manual) */}
+                      {item.providerQuota && item.providerQuota.supported ? (
+                        <div className="space-y-1.5 rounded-xl border border-indigo-500/25 bg-indigo-500/10 px-2.5 py-2 text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 font-medium text-indigo-400">
+                              {item.providerQuota.source === 'openrouter' ? (
+                                <Coins className="h-3.5 w-3.5" />
+                              ) : (
+                                <BarChart3 className="h-3.5 w-3.5" />
+                              )}
+                              Remaining Quota
+                            </span>
+                            {item.providerQuota.plan && (
+                              <span className="truncate rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
+                                {item.providerQuota.plan}
+                              </span>
+                            )}
+                          </div>
+
+                          {item.providerQuota.error && item.providerQuota.windows.length === 0 ? (
+                            <div
+                              className="truncate text-[10px] text-amber-400"
+                              title={item.providerQuota.error}
+                            >
+                              Quota check failed: {item.providerQuota.error}
+                            </div>
+                          ) : (
+                            <div className="space-y-1.5">
+                              {item.providerQuota.windows.map((win: ProviderQuotaWindow) => {
+                                const resetLabel = formatQuotaReset(win.resetsAt, nowMs);
+                                let valueLabel: string;
+                                if (win.unlimited && win.unit === 'usd' && win.used != null) {
+                                  valueLabel = `${formatUsd(win.used)} used`;
+                                } else if (win.unlimited) {
+                                  valueLabel = 'Unlimited';
+                                } else if (win.unit === 'usd') {
+                                  valueLabel =
+                                    win.remaining != null
+                                      ? `${formatUsd(win.remaining)} left${win.limit != null ? ` / ${formatUsd(win.limit)}` : ''}`
+                                      : win.used != null
+                                        ? `${formatUsd(win.used)} used`
+                                        : win.remainingPct != null
+                                          ? `${Math.round(win.remainingPct)}% left`
+                                          : '—';
+                                } else if (win.unit === 'requests') {
+                                  valueLabel =
+                                    win.remaining != null && win.limit != null
+                                      ? `${win.remaining}/${win.limit} left`
+                                      : win.remainingPct != null
+                                        ? `${Math.round(win.remainingPct)}% left`
+                                        : '—';
+                                } else if (win.unit === 'credits') {
+                                  valueLabel =
+                                    win.remaining != null
+                                      ? `${win.remaining} credits left`
+                                      : win.remainingPct != null
+                                        ? `${Math.round(win.remainingPct)}% left`
+                                        : '—';
+                                } else {
+                                  valueLabel =
+                                    win.remainingPct != null
+                                      ? `${Math.round(win.remainingPct)}% left`
+                                      : '—';
+                                }
+
+                                const barPct =
+                                  !win.unlimited && typeof win.remainingPct === 'number'
+                                    ? Math.max(0, Math.min(100, win.remainingPct))
+                                    : null;
+                                const barColor =
+                                  barPct === null
+                                    ? 'bg-emerald-500'
+                                    : barPct <= 10
+                                      ? 'bg-rose-500'
+                                      : barPct <= 25
+                                        ? 'bg-amber-500'
+                                        : 'bg-emerald-500';
+
+                                return (
+                                  <div key={win.id} className="space-y-1">
+                                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                                      <span className="truncate text-[var(--text-secondary)]">
+                                        {win.label}
+                                      </span>
+                                      <span className="shrink-0 font-mono font-semibold text-[var(--text-primary)]">
+                                        {valueLabel}
+                                      </span>
+                                    </div>
+                                    {barPct !== null && (
+                                      <div className="h-1.5 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                                        <div
+                                          className={`h-full rounded-full ${barColor}`}
+                                          style={{ width: `${barPct}%` }}
+                                        />
+                                      </div>
+                                    )}
+                                    {resetLabel && (
+                                      <div className="text-[10px] text-[var(--text-muted)]">
+                                        {resetLabel}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
+                      ) : (
+                        item.openRouterBalance && (
+                          <div className="flex items-center justify-between rounded-xl border border-indigo-500/25 bg-indigo-500/10 px-2.5 py-1.5 text-[11px]">
+                            <span className="inline-flex items-center gap-1.5 font-medium text-indigo-400">
+                              <Coins className="h-3.5 w-3.5" />
+                              OpenRouter Balance
+                            </span>
+                            <span className="font-mono font-semibold text-[var(--text-primary)]">
+                              {item.openRouterBalance.error
+                                ? 'Check failed'
+                                : item.openRouterBalance.remainingUsd != null
+                                  ? `${formatUsd(item.openRouterBalance.remainingUsd)} left`
+                                  : `${formatUsd(item.openRouterBalance.usageUsd)} used`}
+                            </span>
+                          </div>
+                        )
                       )}
 
                       {/* Daily & Weekly Quota Stats */}
@@ -1471,6 +1581,15 @@ export function ProviderFormModal({
       : [];
 
     const quotaConfigJson = {
+      ...(provider?.quotaConfigJson?.manualRemainingPct !== undefined
+        ? { manualRemainingPct: provider.quotaConfigJson.manualRemainingPct }
+        : {}),
+      ...(provider?.quotaConfigJson?.cooldownSecondsOn429 !== undefined
+        ? { cooldownSecondsOn429: provider.quotaConfigJson.cooldownSecondsOn429 }
+        : {}),
+      ...(provider?.quotaConfigJson?.cooldownSecondsOn503 !== undefined
+        ? { cooldownSecondsOn503: provider.quotaConfigJson.cooldownSecondsOn503 }
+        : {}),
       ...(dailyCap ? { dailyTurnSoftCap: Number(dailyCap) } : {}),
       ...(weeklyCap ? { weeklyTurnSoftCap: Number(weeklyCap) } : {}),
       ...(openRouterKeyCheck ? { openRouterKeyCheck: true } : {}),

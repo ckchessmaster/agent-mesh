@@ -439,30 +439,36 @@ function tryParseJson(text: string): unknown | null {
   }
 }
 
-function containsSupportedCopilotTokenInObject(value: unknown, insideTokenKey = false): boolean {
+function findSupportedCopilotTokenInObject(
+  value: unknown,
+  insideTokenKey = false,
+): string | null {
   if (typeof value === 'string') {
-    return insideTokenKey && isSupportedCopilotToken(value);
+    return insideTokenKey && isSupportedCopilotToken(value) ? value.trim() : null;
   }
   if (Array.isArray(value)) {
-    return value.some((item) => containsSupportedCopilotTokenInObject(item, insideTokenKey));
+    for (const item of value) {
+      const found = findSupportedCopilotTokenInObject(item, insideTokenKey);
+      if (found) return found;
+    }
+    return null;
   }
   const rec = asRecord(value);
   if (!rec) {
-    return false;
+    return null;
   }
   for (const [key, val] of Object.entries(rec)) {
     const keyLooksLikeToken = /token/i.test(key);
     if (typeof val === 'string') {
       if ((insideTokenKey || keyLooksLikeToken) && isSupportedCopilotToken(val)) {
-        return true;
+        return val.trim();
       }
     } else if (val && typeof val === 'object') {
-      if (containsSupportedCopilotTokenInObject(val, insideTokenKey || keyLooksLikeToken)) {
-        return true;
-      }
+      const found = findSupportedCopilotTokenInObject(val, insideTokenKey || keyLooksLikeToken);
+      if (found) return found;
     }
   }
-  return false;
+  return null;
 }
 
 function stripJsoncLineComments(raw: string): string {
@@ -471,6 +477,7 @@ function stripJsoncLineComments(raw: string): string {
 
 interface StoredCopilotAuthInfo {
   source: string;
+  token: string;
   login?: string;
 }
 
@@ -479,7 +486,7 @@ async function findStoredCopilotOAuth(copilotHome: string): Promise<StoredCopilo
   try {
     const raw = (await fs.readFile(tokenPath, 'utf8')).trim();
     if (isSupportedCopilotToken(raw)) {
-      return { source: 'oauth.token' };
+      return { source: 'oauth.token', token: raw };
     }
   } catch {
     // Not present
@@ -490,11 +497,12 @@ async function findStoredCopilotOAuth(copilotHome: string): Promise<StoredCopilo
     try {
       const raw = await fs.readFile(filePath, 'utf8');
       const parsed = JSON.parse(stripJsoncLineComments(raw));
-      if (containsSupportedCopilotTokenInObject(parsed)) {
+      const token = findSupportedCopilotTokenInObject(parsed);
+      if (token) {
         const rec = asRecord(parsed);
         const lastUser = asRecord(rec?.lastLoggedInUser);
         const login = asNonEmptyString(lastUser?.login);
-        return { source: filename, ...(login ? { login } : {}) };
+        return { source: filename, token, ...(login ? { login } : {}) };
       }
     } catch {
       // Missing or unparseable
@@ -502,6 +510,11 @@ async function findStoredCopilotOAuth(copilotHome: string): Promise<StoredCopilo
   }
 
   return null;
+}
+
+export async function findStoredCopilotToken(copilotHome: string): Promise<string | null> {
+  const info = await findStoredCopilotOAuth(copilotHome);
+  return info?.token ?? null;
 }
 
 function mentionsSignInRequired(text: string): boolean {
