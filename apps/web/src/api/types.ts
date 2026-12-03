@@ -7,6 +7,8 @@ import type {
   GitFileChange,
   HarnessType,
   MessageRole,
+  ProjectContextSelection,
+  ProjectLink,
   ProviderHealthState,
   QuotaConfig,
   ReleaseBump,
@@ -21,7 +23,7 @@ import type {
   ToolEvent,
 } from '@agentmesh/shared';
 
-export type { CliHarnessAuthStatus, DiscoveredModel, HarnessType };
+export type { CliHarnessAuthStatus, DiscoveredModel, HarnessType, ProjectContextSelection, ProjectLink };
 
 export type WorkHoursOverride = 'auto' | 'force_on' | 'force_off';
 
@@ -97,6 +99,104 @@ export interface RepoDto {
   releaseConfig: ReleaseConfig;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ProjectDto {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  icon: string;
+  color: string;
+  instructions: string;
+  links: ProjectLink[];
+  defaultRoutingPreset: string | null;
+  homelabNamespaces: string[];
+  pinned: boolean;
+  archivedAt: string | null;
+  repoIds: string[];
+  sessionCount?: number;
+  activeSessionCount?: number;
+  openPrCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectRepoDto extends RepoDto {
+  isPrimary: boolean;
+}
+
+export interface ProjectFileDto {
+  id: string;
+  projectId: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  storageKey: string;
+  url: string;
+  sha256: string | null;
+  createdAt: string;
+}
+
+export interface ProjectArtifactDto {
+  id: string;
+  projectId: string;
+  name: string;
+  kind: ArtifactKind;
+  content: string;
+  version: number;
+  sourceSessionId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectEnvVarDto {
+  id: string;
+  projectId: string;
+  key: string;
+  isSecret: boolean;
+  description: string | null;
+  hasValue: boolean;
+  valuePreview: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectDetailResponse {
+  project: ProjectDto;
+  repos: ProjectRepoDto[];
+  files: ProjectFileDto[];
+  artifacts: ProjectArtifactDto[];
+  envVars: ProjectEnvVarDto[];
+  usage: UsageRollupResult;
+  shipRuns: ShipRunDto[];
+}
+
+export interface CreateProjectInput {
+  name: string;
+  slug?: string;
+  description?: string;
+  icon?: string;
+  color?: string;
+  instructions?: string;
+  links?: ProjectLink[];
+  defaultRoutingPreset?: string | null;
+  homelabNamespaces?: string[];
+  repoIds?: string[];
+}
+
+export interface UpdateProjectInput {
+  name?: string;
+  slug?: string;
+  description?: string;
+  icon?: string;
+  color?: string;
+  instructions?: string;
+  links?: ProjectLink[];
+  defaultRoutingPreset?: string | null;
+  homelabNamespaces?: string[];
+  pinned?: boolean;
+  archivedAt?: string | null;
 }
 
 export interface CreateRepoInput {
@@ -309,12 +409,14 @@ export interface QueuedPromptItem {
 
 export interface SessionDto {
   id: string;
-  repoId: string;
+  projectId: string | null;
+  repoId: string | null;
   parentSessionId: string | null;
   title: string;
   mode: SessionMode;
   phase: SessionPhase;
   status: SessionStatus;
+  pinned: boolean;
   routingOverride: string | null;
   activeProviderId: string | null;
   nativeSessionMap: Record<string, string>;
@@ -322,8 +424,10 @@ export interface SessionDto {
   worktreePath: string | null;
   homelabContextEnabled: boolean;
   shipPolicy: Partial<ShipPolicy> | null;
+  projectContextSelection: ProjectContextSelection;
   queuedPrompts: QueuedPromptItem[];
   consecutiveFailures: number;
+  archivedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -357,15 +461,18 @@ export interface SessionDetailResponse {
 }
 
 export interface CreateSessionInput {
-  repoId: string;
+  projectId?: string | null;
+  repoId?: string | null;
   parentSessionId?: string | null;
   title?: string;
   mode?: SessionMode;
   phase?: SessionPhase;
+  pinned?: boolean;
   routingOverride?: string | null;
   branchName?: string | null;
   homelabContextEnabled?: boolean;
   shipPolicy?: Partial<ShipPolicy> | null;
+  projectContextSelection?: Partial<ProjectContextSelection> | null;
   initialMessage?: string;
   attachments?: Attachment[];
 }
@@ -431,6 +538,7 @@ export interface GitHubIssueDto {
 }
 
 export interface BatchDispatchInput {
+  projectId?: string | null;
   mode: 'issues' | 'milestone_markdown';
   issues?: Array<{ number: number; title: string; body?: string | null; url?: string }>;
   milestoneMarkdown?: string;

@@ -4,6 +4,8 @@ import type {
   CliAuthStatusResponse,
   DiscoverModelsResponse,
   GitHubPatDto,
+  ProjectDetailResponse,
+  ProjectDto,
   ProviderStatusItem,
   RepoDto,
   RoutingPolicyDto,
@@ -19,9 +21,12 @@ import {
   stripAnsi,
 } from './CliLoginModal';
 import { Composer } from './Composer';
+import { ProjectDashboard } from './ProjectDashboard';
 import { RepoModal } from './RepoModal';
+import { ReposView } from './ReposView';
 import { GitHubPatFormModal, ProviderFormModal, RoutingConsole } from './RoutingConsole';
 import { SideDrawer } from './SideDrawer';
+import { Sidebar } from './Sidebar';
 import { TopBar } from './TopBar';
 
 const sampleRepo: RepoDto = {
@@ -42,12 +47,14 @@ const sampleRepo: RepoDto = {
 
 const sampleSession: SessionDto = {
   id: 'sess-1',
+  projectId: null,
   repoId: 'repo-1',
   parentSessionId: null,
   title: 'Build v3 Chat PWA',
   mode: 'grill_me',
   phase: 'grill_me',
   status: 'running',
+  pinned: false,
   routingOverride: null,
   activeProviderId: 'copilot',
   nativeSessionMap: {},
@@ -55,8 +62,10 @@ const sampleSession: SessionDto = {
   worktreePath: '/worktrees/agent-mesh/sess-1',
   homelabContextEnabled: true,
   shipPolicy: { mode: 'auto_merge' },
+  projectContextSelection: { fileIds: [], artifactIds: [], envKeys: [] },
   queuedPrompts: [],
   consecutiveFailures: 0,
+  archivedAt: null,
   createdAt: '2026-12-01T00:00:00.000Z',
   updatedAt: '2026-12-01T00:00:00.000Z',
 };
@@ -568,5 +577,306 @@ describe('UI component render checks', () => {
     expect(repoModalHtml).toContain('None (no GitHub PAT)');
     expect(repoModalHtml).toContain('Manage global PATs');
     expect(repoModalHtml).not.toContain('type="password"');
+  });
+
+  it('renders Sidebar hybrid Chats + Projects tree, ProjectDashboard tabs, ReposView, and SideDrawer Context/Promote/Scratch states', () => {
+    const sampleProject: ProjectDto = {
+      id: 'proj-1',
+      slug: 'home-server',
+      name: 'Home Server',
+      description: 'K8s and homelab automation',
+      icon: 'server',
+      color: '#10b981',
+      instructions: 'Always verify K8s namespace before deploying.',
+      links: [{ id: 'lnk-1', title: 'Grafana', url: 'https://grafana.local' }],
+      defaultRoutingPreset: 'workhorse',
+      homelabNamespaces: ['kube-system'],
+      pinned: true,
+      archivedAt: null,
+      repoIds: ['repo-1'],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const projectSession: SessionDto = {
+      ...sampleSession,
+      id: 'sess-proj-1',
+      projectId: 'proj-1',
+      repoId: null,
+      branchName: null,
+      worktreePath: '/scratch/sess-proj-1',
+      title: 'Cluster Upgrade Plan',
+      projectContextSelection: {
+        fileIds: ['file-1'],
+        artifactIds: [],
+        envKeys: ['CF_API_TOKEN'],
+      },
+    };
+
+    const sidebarHtml = renderToStaticMarkup(
+      <Sidebar
+        open={true}
+        onCloseMobile={vi.fn()}
+        projects={[sampleProject]}
+        activeProjectId="proj-1"
+        repos={[sampleRepo]}
+        sessions={[sampleSession, projectSession]}
+        activeSessionId={sampleSession.id}
+        activeView="project"
+        onSelectSession={vi.fn()}
+        onSelectProject={vi.fn()}
+        onOpenNewProject={vi.fn()}
+        onOpenNewSession={vi.fn()}
+        onOpenBatchDispatch={vi.fn()}
+        onUpdateSession={vi.fn()}
+        onDeleteSession={vi.fn()}
+        onOpenReposView={vi.fn()}
+        onOpenRoutingConsole={vi.fn()}
+        showSignOut={false}
+        onSignOut={vi.fn()}
+      />,
+    );
+
+    expect(sidebarHtml).toContain('Chats (1)');
+    expect(sidebarHtml).toContain('Projects (1)');
+    expect(sidebarHtml).toContain('Home Server');
+    expect(sidebarHtml).toContain('Cluster Upgrade Plan');
+    expect(sidebarHtml).toContain('New Project');
+    expect(sidebarHtml).toContain('Repositories');
+
+    const projectDetail: ProjectDetailResponse = {
+      project: sampleProject,
+      repos: [{ ...sampleRepo, isPrimary: true }],
+      files: [
+        {
+          id: 'file-1',
+          projectId: 'proj-1',
+          filename: 'cluster-topology.pdf',
+          mimeType: 'application/pdf',
+          sizeBytes: 2048,
+          storageKey: 'sessions/project-proj-1/cluster-topology.pdf',
+          url: '/api/attachments/sessions/project-proj-1/cluster-topology.pdf',
+          sha256: null,
+          createdAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+      artifacts: [
+        {
+          id: 'art-1',
+          projectId: 'proj-1',
+          name: 'architecture.md',
+          kind: 'spec',
+          content: '# Architecture\n3 control-plane nodes',
+          version: 1,
+          sourceSessionId: 'sess-proj-1',
+          createdAt: '2026-12-01T00:00:00.000Z',
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+      envVars: [
+        {
+          id: 'env-1',
+          projectId: 'proj-1',
+          key: 'CF_API_TOKEN',
+          isSecret: true,
+          description: 'Cloudflare API token',
+          hasValue: true,
+          valuePreview: null,
+          createdAt: '2026-12-01T00:00:00.000Z',
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+      usage: {
+        since: null,
+        until: null,
+        totals: {
+          turns: 4,
+          successTurns: 4,
+          failoverTurns: 0,
+          errorTurns: 0,
+          inputTokens: 1200,
+          outputTokens: 600,
+          costUsd: 0.04,
+          durationMs: 1200,
+        },
+        byProvider: [],
+        byDay: [],
+        byPhase: [],
+      },
+      shipRuns: [],
+    };
+
+    const overviewHtml = renderToStaticMarkup(
+      <ProjectDashboard
+        detail={projectDetail}
+        allRepos={[sampleRepo]}
+        sessions={[sampleSession, projectSession]}
+        providerStatuses={[sampleProviderStatus]}
+        initialTab="overview"
+        onSelectSession={vi.fn()}
+        onCreateSession={vi.fn(async () => {})}
+        onUpdateSession={vi.fn(async () => {})}
+        onDeleteSession={vi.fn(async () => {})}
+        onOpenBatchDispatch={vi.fn()}
+        onOpenNewRepoAndLink={vi.fn()}
+        onOpenEditRepo={vi.fn()}
+        onUpdateProject={vi.fn(async () => {})}
+        onDeleteProject={vi.fn(async () => {})}
+        onRefreshDetail={vi.fn(async () => {})}
+      />,
+    );
+    expect(overviewHtml).toContain('Start a session in Home Server');
+    expect(overviewHtml).toContain('Estimated Spend');
+    expect(overviewHtml).toContain('$0.04');
+    expect(overviewHtml).toContain('Linked Repos (1)');
+    expect(overviewHtml).toContain('Grafana');
+
+    const filesHtml = renderToStaticMarkup(
+      <ProjectDashboard
+        detail={projectDetail}
+        allRepos={[sampleRepo]}
+        sessions={[sampleSession, projectSession]}
+        providerStatuses={[sampleProviderStatus]}
+        initialTab="files"
+        onSelectSession={vi.fn()}
+        onCreateSession={vi.fn(async () => {})}
+        onUpdateSession={vi.fn(async () => {})}
+        onDeleteSession={vi.fn(async () => {})}
+        onOpenBatchDispatch={vi.fn()}
+        onOpenNewRepoAndLink={vi.fn()}
+        onOpenEditRepo={vi.fn()}
+        onUpdateProject={vi.fn(async () => {})}
+        onDeleteProject={vi.fn(async () => {})}
+        onRefreshDetail={vi.fn(async () => {})}
+      />,
+    );
+    expect(filesHtml).toContain('cluster-topology.pdf');
+    expect(filesHtml).toContain('architecture.md');
+
+    const settingsHtml = renderToStaticMarkup(
+      <ProjectDashboard
+        detail={projectDetail}
+        allRepos={[sampleRepo]}
+        sessions={[sampleSession, projectSession]}
+        providerStatuses={[sampleProviderStatus]}
+        initialTab="settings"
+        onSelectSession={vi.fn()}
+        onCreateSession={vi.fn(async () => {})}
+        onUpdateSession={vi.fn(async () => {})}
+        onDeleteSession={vi.fn(async () => {})}
+        onOpenBatchDispatch={vi.fn()}
+        onOpenNewRepoAndLink={vi.fn()}
+        onOpenEditRepo={vi.fn()}
+        onUpdateProject={vi.fn(async () => {})}
+        onDeleteProject={vi.fn(async () => {})}
+        onRefreshDetail={vi.fn(async () => {})}
+      />,
+    );
+    expect(settingsHtml).toContain('Custom Instructions');
+    expect(settingsHtml).toContain('CF_API_TOKEN');
+    expect(settingsHtml).toContain('secret ••••••');
+    expect(settingsHtml).toContain('Delete Project');
+
+    const reposViewHtml = renderToStaticMarkup(
+      <ReposView
+        repos={[sampleRepo]}
+        projects={[sampleProject]}
+        onOpenNewRepo={vi.fn()}
+        onOpenEditRepo={vi.fn()}
+        onOpenProject={vi.fn()}
+      />,
+    );
+    expect(reposViewHtml).toContain('Shared Repository Registry');
+    expect(reposViewHtml).toContain('agent-mesh');
+    expect(reposViewHtml).toContain('Home Server');
+
+    const drawerContextHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="context"
+        onChangeTab={vi.fn()}
+        session={projectSession}
+        projectDetail={projectDetail}
+        onUpdateProjectContextSelection={vi.fn(async () => {})}
+        onPromoteArtifactToProject={vi.fn(async () => {})}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={null}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(drawerContextHtml).toContain('Always verify K8s namespace before deploying.');
+    expect(drawerContextHtml).toContain('cluster-topology.pdf');
+    expect(drawerContextHtml).toContain('CF_API_TOKEN');
+
+    const drawerScratchChangesHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="changes"
+        onChangeTab={vi.fn()}
+        session={projectSession}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={null}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(drawerScratchChangesHtml).toContain('isolated scratch workspace');
+
+    const drawerPromoteHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="spec"
+        onChangeTab={vi.fn()}
+        session={projectSession}
+        projectDetail={projectDetail}
+        onPromoteArtifactToProject={vi.fn(async () => {})}
+        artifacts={[
+          {
+            id: 'sa-1',
+            sessionId: projectSession.id,
+            name: 'spec.md',
+            kind: 'spec',
+            content: '# Spec',
+            version: 1,
+            updatedAt: '2026-12-01T00:00:00.000Z',
+          },
+        ]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={null}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(drawerPromoteHtml).toContain('Promote to Project');
   });
 });

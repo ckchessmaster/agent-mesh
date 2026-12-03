@@ -523,23 +523,32 @@ export class RunnerDaemon {
 
     try {
       let resolvedWorktreePath = message.worktreePath;
-      let resolvedBranchName = message.branchName;
+      let resolvedBranchName = message.branchName ?? '';
 
       if (this.autoPrepareWorktree) {
         const cloneSource = message.repoRemoteUrl || message.repoLocalPath;
-        const repoSlug = deriveRepoSlug(cloneSource);
-        const pat = message.env?.AGENTMESH_GIT_PAT;
-        const wt = await this.worktreeManager.ensureWorktree({
-          sessionId: message.sessionId,
-          repoSlug,
-          cloneUrl: cloneSource,
-          baseBranch: message.baseBranch,
-          branchName: message.branchName,
-          worktreePath: message.worktreePath,
-          pat,
-        });
-        resolvedWorktreePath = wt.worktreePath;
-        resolvedBranchName = wt.branchName;
+        if (cloneSource) {
+          const repoSlug = deriveRepoSlug(cloneSource);
+          const pat = message.env?.AGENTMESH_GIT_PAT;
+          const wt = await this.worktreeManager.ensureWorktree({
+            sessionId: message.sessionId,
+            repoSlug,
+            cloneUrl: cloneSource,
+            baseBranch: message.baseBranch ?? 'main',
+            branchName: message.branchName ?? `agentmesh/${message.sessionId.slice(0, 8)}`,
+            worktreePath: message.worktreePath,
+            pat,
+          });
+          resolvedWorktreePath = wt.worktreePath;
+          resolvedBranchName = wt.branchName;
+        } else {
+          // Repo-less session: prepare isolated scratch directory under workspacesRoot/scratch/<sessionId>
+          const safeSessionId = message.sessionId.replace(/[^a-zA-Z0-9._-]+/g, '_');
+          const scratchDir = path.join(this.config.workspacesRoot, 'scratch', safeSessionId);
+          await fs.mkdir(scratchDir, { recursive: true });
+          resolvedWorktreePath = scratchDir;
+          resolvedBranchName = '';
+        }
       }
 
       if (controller.signal.aborted) {

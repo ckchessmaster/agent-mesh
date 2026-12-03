@@ -1,8 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import type { TurnProjectFileInput } from '@agentmesh/shared';
 import type { HarnessAttachmentInput } from './types.js';
 
-const DEFAULT_EXCLUDE_PATTERNS = ['.agentmesh/attachments/'];
+const DEFAULT_EXCLUDE_PATTERNS = ['.agentmesh/attachments/', '.agentmesh/project-files/'];
 
 function sanitizeFilename(raw: string, fallbackIndex: number): string {
   const base = path.basename(raw.trim().split('?')[0] ?? '');
@@ -213,18 +214,97 @@ export function isImageFilePath(filePath: string): boolean {
 }
 
 /**
- * Combines optional handoff brief, staged attachment paths, and the user prompt
- * into a clean prompt string for any CLI harness.
+ * Stages opted-in project files & artifacts under `<worktreePath>/.agentmesh/project-files/`
+ * (cleaning stale files from previous turns) and excludes the folder in `.git/info/exclude`.
+ */
+export async function stageProjectFiles(
+  worktreePath: string,
+  files: readonly TurnProjectFileInput[],
+  options: StageAttachmentsOptions = {},
+): Promise<string[]> {
+  const projectFilesDir = path.join(worktreePath, '.agentmesh', 'project-files');
+  await fs.rm(projectFilesDir, { recursive: true, force: true });
+
+  if (files.length === 0) {
+    return [];
+  }
+
+  await fs.mkdir(projectFilesDir, { recursive: true });
+  await ensureGitExclude(worktreePath);
+
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  const staged: string[] = [];
+
+  for (let i = 0; i < files.length; i += 1) {
+    const file = files[i]!;
+    const safeName = sanitizeFilename(file.filename, i);
+    const destPath = await resolveUniqueDestPath(projectFilesDir, safeName);
+
+    if (file.contentBase64 !== undefined) {
+      await fs.writeFile(destPath, Buffer.from(file.contentBase64, 'base64'));
+      staged.push(destPath);
+      continue;
+    }
+
+    if (file.contentUtf8 !== undefined) {
+      await fs.writeFile(destPath, file.contentUtf8, 'utf8');
+      staged.push(destPath);
+      continue;
+    }
+
+    if (file.url && isHttpUrl(file.url)) {
+      const response = await fetchFn(file.url, {
+        headers: options.headers,
+        signal: options.signal,
+      });
+      if (!response.ok) {
+        throw new Error(`Failed to download project file "${file.filename}": HTTP ${response.status}`);
+      }
+      const arrayBuf = await response.arrayBuffer();
+      await fs.writeFile(destPath, Buffer.from(arrayBuf));
+      staged.push(destPath);
+    }
+  }
+
+  return staged;
+}
+
+export interface FormatPromptContextOptions {
+  projectName?: string | null;
+  projectInstructions?: string | null;
+  stagedProjectFiles?: readonly string[];
+}
+
+/**
+ * Combines optional handoff brief, project instructions, staged project files,
+ * staged attachment paths, and the user prompt into a clean prompt string for any CLI harness.
  */
 export function formatPromptWithContext(
   prompt: string,
   handoffBrief: string | null | undefined,
   stagedAttachments: readonly string[],
+  projectOptions?: FormatPromptContextOptions,
 ): string {
   const sections: string[] = [];
 
   if (handoffBrief && handoffBrief.trim().length > 0) {
     sections.push(handoffBrief.trim());
+  }
+
+  const instructions = projectOptions?.projectInstructions?.trim();
+  if (instructions) {
+    const label = projectOptions?.projectName?.trim()
+      ? `Project Instructions (${projectOptions.projectName.trim()})`
+      : 'Project Instructions';
+    sections.push(`[${label}:\n${instructions}\n]`);
+  }
+
+  const projectFiles = projectOptions?.stagedProjectFiles ?? [];
+  if (projectFiles.length > 0) {
+    const lines = projectFiles.map((p) => `- ${p}`);
+    sections.push(
+      `[Project knowledge files staged on disk — inspect directly as needed:\n${lines.join('\n')}\n]`,
+    );
   }
 
   if (stagedAttachments.length > 0) {

@@ -249,17 +249,123 @@ export const RoutingPolicySchema = z.object({
 export type RoutingPolicy = z.infer<typeof RoutingPolicySchema>;
 
 // ---------------------------------------------------------------------------
+// Projects & Context
+// ---------------------------------------------------------------------------
+
+export const ProjectLinkSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  url: z.string().url(),
+});
+export type ProjectLink = z.infer<typeof ProjectLinkSchema>;
+
+export const ProjectContextSelectionSchema = z.object({
+  fileIds: z.array(z.string().min(1)).default([]),
+  artifactIds: z.array(z.string().min(1)).default([]),
+  envKeys: z.array(z.string().min(1)).default([]),
+});
+export type ProjectContextSelection = z.infer<typeof ProjectContextSelectionSchema>;
+
+export const ProjectFileSchema = z.object({
+  id: z.string().min(1),
+  projectId: z.string().min(1),
+  filename: z.string().min(1),
+  mimeType: z.string().min(1),
+  sizeBytes: z.number().int().nonnegative(),
+  storageKey: z.string().min(1),
+  url: z.string().optional(),
+  sha256: z.string().nullable().optional(),
+  createdAt: z.string().datetime(),
+});
+export type ProjectFile = z.infer<typeof ProjectFileSchema>;
+
+export const ProjectArtifactSchema = z.object({
+  id: z.string().min(1),
+  projectId: z.string().min(1),
+  name: z.string().min(1),
+  kind: ArtifactKindSchema.default('custom'),
+  content: z.string(),
+  version: z.number().int().positive().default(1),
+  sourceSessionId: z.string().min(1).nullable().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type ProjectArtifact = z.infer<typeof ProjectArtifactSchema>;
+
+export const ProjectEnvVarSchema = z.object({
+  id: z.string().min(1),
+  projectId: z.string().min(1),
+  key: z.string().min(1),
+  isSecret: z.boolean().default(true),
+  description: z.string().nullable().optional(),
+  hasValue: z.boolean().default(true),
+  valuePreview: z.string().nullable().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type ProjectEnvVar = z.infer<typeof ProjectEnvVarSchema>;
+
+export const ProjectSchema = z.object({
+  id: z.string().min(1),
+  slug: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().default(''),
+  icon: z.string().default('folder'),
+  color: z.string().default('#6366f1'),
+  instructions: z.string().default(''),
+  links: z.array(ProjectLinkSchema).default([]),
+  defaultRoutingPreset: z.string().min(1).nullable().optional(),
+  homelabNamespaces: z.array(z.string()).default([]),
+  pinned: z.boolean().default(false),
+  archivedAt: z.string().datetime().nullable().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type Project = z.infer<typeof ProjectSchema>;
+
+export const CreateProjectInputSchema = z.object({
+  name: z.string().min(1).max(120),
+  slug: z.string().min(1).max(120).optional(),
+  description: z.string().max(2000).optional(),
+  icon: z.string().min(1).max(40).optional(),
+  color: z.string().min(1).max(32).optional(),
+  instructions: z.string().optional(),
+  links: z.array(ProjectLinkSchema).optional(),
+  defaultRoutingPreset: z.string().min(1).nullable().optional(),
+  homelabNamespaces: z.array(z.string()).optional(),
+  repoIds: z.array(z.string().min(1)).optional(),
+});
+export type CreateProjectInput = z.infer<typeof CreateProjectInputSchema>;
+
+export const UpdateProjectInputSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  slug: z.string().min(1).max(120).optional(),
+  description: z.string().max(2000).optional(),
+  icon: z.string().min(1).max(40).optional(),
+  color: z.string().min(1).max(32).optional(),
+  instructions: z.string().optional(),
+  links: z.array(ProjectLinkSchema).optional(),
+  defaultRoutingPreset: z.string().min(1).nullable().optional(),
+  homelabNamespaces: z.array(z.string()).optional(),
+  pinned: z.boolean().optional(),
+  archivedAt: z.string().datetime().nullable().optional(),
+});
+export type UpdateProjectInput = z.infer<typeof UpdateProjectInputSchema>;
+
+// ---------------------------------------------------------------------------
 // Sessions, Messages, Attachments, Tool Events, Artifacts
 // ---------------------------------------------------------------------------
 
 export const SessionSchema = z.object({
   id: z.string().min(1),
-  repoId: z.string().min(1),
+  projectId: z.string().min(1).nullable().optional(),
+  repoId: z.string().min(1).nullable().optional(),
   title: z.string().min(1),
   goal: z.string().default(''),
   mode: SessionModeSchema.default('interactive'),
   phase: SessionPhaseSchema.default('chat'),
   status: SessionStatusSchema.default('idle'),
+  pinned: z.boolean().default(false),
   branchName: z.string().nullable().optional(),
   baseBranch: z.string().min(1).default('main'),
   worktreePath: z.string().nullable().optional(),
@@ -271,6 +377,11 @@ export const SessionSchema = z.object({
   /** Maps accountId or harness -> native CLI session id for native resume */
   externalSessionIds: z.record(z.string(), z.string()).default({}),
   shipPolicyOverride: ShipPolicySchema.partial().nullable().optional(),
+  projectContextSelection: ProjectContextSelectionSchema.default({
+    fileIds: [],
+    artifactIds: [],
+    envKeys: [],
+  }),
   prNumber: z.number().int().positive().nullable().optional(),
   prUrl: z.string().url().nullable().optional(),
   lastError: z.string().nullable().optional(),
@@ -283,7 +394,8 @@ export const SessionSchema = z.object({
 export type Session = z.infer<typeof SessionSchema>;
 
 export const CreateSessionInputSchema = z.object({
-  repoId: z.string().min(1),
+  projectId: z.string().min(1).nullable().optional(),
+  repoId: z.string().min(1).nullable().optional(),
   title: z.string().min(1).optional(),
   goal: z.string().default(''),
   mode: SessionModeSchema.default('interactive'),
@@ -294,6 +406,8 @@ export const CreateSessionInputSchema = z.object({
   preferredAccountId: z.string().min(1).nullable().optional(),
   preferredTier: RoutingTierSchema.nullable().optional(),
   shipPolicyOverride: ShipPolicySchema.partial().nullable().optional(),
+  projectContextSelection: ProjectContextSelectionSchema.partial().optional(),
+  pinned: z.boolean().optional(),
   initialMessage: z.string().min(1).optional(),
 });
 export type CreateSessionInput = z.infer<typeof CreateSessionInputSchema>;

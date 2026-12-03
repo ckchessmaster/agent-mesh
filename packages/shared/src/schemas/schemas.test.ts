@@ -1,14 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
   CliHarnessAuthStatusSchema,
+  CreateProjectInputSchema,
   CreateProviderAccountInputSchema,
   CreateRepoInputSchema,
   CreateSessionInputSchema,
   DiscoveredModelSchema,
+  ProjectContextSelectionSchema,
+  ProjectSchema,
   ProviderHealthReportItemSchema,
   RunnerToServerMessageSchema,
   RunnerTurnEventSchema,
   ServerToRunnerMessageSchema,
+  SessionSchema,
   ShipPolicySchema,
 } from '../index.js';
 
@@ -199,6 +203,82 @@ describe('shared Zod contracts', () => {
       expect(loginTerminalOpen.cwd).toBeUndefined();
       expect(loginTerminalOpen.pty).toBe(true);
       expect(loginTerminalOpen.cliLoginHarness).toBe('copilot');
+    }
+  });
+
+  it('validates Project schemas, nullable repoId sessions, and projectContext dispatch turns', () => {
+    const now = new Date().toISOString();
+    const createProject = CreateProjectInputSchema.parse({
+      name: 'Home Server',
+      description: 'K8s and homelab automation',
+      repoIds: ['repo_1', 'repo_2'],
+    });
+    expect(createProject.name).toBe('Home Server');
+
+    const project = ProjectSchema.parse({
+      id: 'proj_1',
+      slug: 'home-server',
+      name: 'Home Server',
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(project.icon).toBe('folder');
+    expect(project.color).toBe('#6366f1');
+    expect(project.links).toEqual([]);
+
+    const selection = ProjectContextSelectionSchema.parse({});
+    expect(selection).toEqual({ fileIds: [], artifactIds: [], envKeys: [] });
+
+    const repoLessInput = CreateSessionInputSchema.parse({
+      projectId: 'proj_1',
+      repoId: null,
+      title: 'Cluster planning',
+    });
+    expect(repoLessInput.repoId).toBeNull();
+
+    const repoLessSession = SessionSchema.parse({
+      id: 'sess_repoless',
+      projectId: null,
+      repoId: null,
+      title: 'Quick chat',
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(repoLessSession.pinned).toBe(false);
+    expect(repoLessSession.projectContextSelection).toEqual({
+      fileIds: [],
+      artifactIds: [],
+      envKeys: [],
+    });
+
+    const dispatch = ServerToRunnerMessageSchema.parse({
+      type: 'dispatch_turn',
+      requestId: 'req_proj_1',
+      sessionId: 'sess_repoless',
+      turnId: 'turn_proj_1',
+      repoLocalPath: null,
+      repoRemoteUrl: null,
+      worktreePath: '/workspaces/scratch/sess_repoless',
+      branchName: null,
+      baseBranch: null,
+      harness: 'claude',
+      accountId: 'acct_1',
+      model: 'claude-sonnet-4-5',
+      tier: 'workhorse',
+      phase: 'chat',
+      mode: 'interactive',
+      prompt: 'Hello world',
+      projectContext: {
+        projectId: 'proj_1',
+        projectName: 'Home Server',
+        instructions: 'Always check k8s namespace before editing manifests.',
+        files: [{ filename: 'architecture.md', contentUtf8: '# Arch' }],
+      },
+    });
+    expect(dispatch.type).toBe('dispatch_turn');
+    if (dispatch.type === 'dispatch_turn') {
+      expect(dispatch.projectContext?.files).toHaveLength(1);
+      expect(dispatch.repoLocalPath).toBeNull();
     }
   });
 });

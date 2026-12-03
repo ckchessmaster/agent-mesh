@@ -226,16 +226,33 @@ export type RunnerToServerMessageType = RunnerToServerMessage['type'];
 // Server -> Runner WebSocket RPC Messages
 // ---------------------------------------------------------------------------
 
+export const TurnProjectFileInputSchema = z.object({
+  filename: z.string().min(1),
+  contentBase64: z.string().optional(),
+  contentUtf8: z.string().optional(),
+  url: z.string().optional(),
+  mimeType: z.string().optional(),
+});
+export type TurnProjectFileInput = z.infer<typeof TurnProjectFileInputSchema>;
+
+export const TurnProjectContextSchema = z.object({
+  projectId: z.string().min(1),
+  projectName: z.string().min(1),
+  instructions: z.string().nullable().optional(),
+  files: z.array(TurnProjectFileInputSchema).default([]),
+});
+export type TurnProjectContext = z.infer<typeof TurnProjectContextSchema>;
+
 export const ServerDispatchTurnMessageSchema = z.object({
   type: z.literal('dispatch_turn'),
   requestId: z.string().min(1),
   sessionId: z.string().min(1),
   turnId: z.string().min(1),
-  repoLocalPath: z.string().min(1),
-  repoRemoteUrl: z.string().min(1),
+  repoLocalPath: z.string().min(1).nullable().optional(),
+  repoRemoteUrl: z.string().min(1).nullable().optional(),
   worktreePath: z.string().min(1),
-  branchName: z.string().min(1),
-  baseBranch: z.string().min(1),
+  branchName: z.string().min(1).nullable().optional(),
+  baseBranch: z.string().min(1).nullable().optional(),
   harness: HarnessTypeSchema,
   accountId: z.string().min(1),
   model: z.string().min(1),
@@ -249,6 +266,7 @@ export const ServerDispatchTurnMessageSchema = z.object({
   baseUrl: z.string().url().nullable().optional(),
   env: z.record(z.string(), z.string()).optional(),
   attachmentPaths: z.array(z.string()).default([]),
+  projectContext: TurnProjectContextSchema.nullable().optional(),
   homelabContextEnabled: z.boolean().default(false),
   homelabNamespaces: z.array(z.string()).default([]),
   timeoutMs: z.number().int().positive().optional(),

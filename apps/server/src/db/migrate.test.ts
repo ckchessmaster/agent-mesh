@@ -56,12 +56,19 @@ describe('Postgres SQL migration runner', () => {
     const fake = createFakePgPool();
 
     const first = await runMigrations(fake.pool);
-    expect(first.applied).toEqual(['0000_init.sql', '0001_global_github_pats.sql']);
+    expect(first.applied).toEqual([
+      '0000_init.sql',
+      '0001_global_github_pats.sql',
+      '0002_projects.sql',
+    ]);
     expect(first.skipped).toEqual([]);
     expect(fake.isReleased()).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('pg_advisory_lock'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS repos'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS github_pats'))).toBe(
+      true,
+    );
+    expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS projects'))).toBe(
       true,
     );
     expect(
@@ -70,11 +77,15 @@ describe('Postgres SQL migration runner', () => {
 
     const second = await runMigrations(fake.pool);
     expect(second.applied).toEqual([]);
-    expect(second.skipped).toEqual(['0000_init.sql', '0001_global_github_pats.sql']);
+    expect(second.skipped).toEqual([
+      '0000_init.sql',
+      '0001_global_github_pats.sql',
+      '0002_projects.sql',
+    ]);
     expect(fake.isReleased()).toBe(true);
   });
 
-  it('contains all 9 required tables in drizzle/0000_init.sql and global PAT DDL in 0001_global_github_pats.sql', async () => {
+  it('contains all 9 required tables in drizzle/0000_init.sql, global PAT DDL in 0001, and projects DDL in 0002', async () => {
     const sqlPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../drizzle/0000_init.sql');
     const ddl = await readFile(sqlPath, 'utf8');
 
@@ -104,5 +115,22 @@ describe('Postgres SQL migration runner', () => {
     expect(patDdl).toContain('uq_github_pats_single_default');
     expect(patDdl).toContain('github_pat_id');
     expect(patDdl).toContain('github_pat_mode');
+
+    const projectsMigrationPath = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      '../../drizzle/0002_projects.sql',
+    );
+    const projectsDdl = await readFile(projectsMigrationPath, 'utf8');
+    for (const table of [
+      'projects',
+      'project_repos',
+      'project_files',
+      'project_artifacts',
+      'project_env_vars',
+    ]) {
+      expect(projectsDdl).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
+    }
+    expect(projectsDdl).toContain('ALTER COLUMN repo_id DROP NOT NULL');
+    expect(projectsDdl).toContain('project_context_selection');
   });
 });

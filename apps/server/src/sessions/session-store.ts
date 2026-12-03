@@ -3,13 +3,14 @@ import type {
   ArtifactKind,
   Attachment,
   MessageRole,
+  ProjectContextSelection,
   SessionMode,
   SessionPhase,
   SessionStatus,
   ShipPolicy,
   ToolEvent,
 } from '@agentmesh/shared';
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull } from 'drizzle-orm';
 import type { Database } from '../db/index.js';
 import { messages, sessionArtifacts, sessions } from '../db/schema.js';
 import type {
@@ -21,12 +22,14 @@ import type {
 
 export interface SessionDto {
   id: string;
-  repoId: string;
+  projectId: string | null;
+  repoId: string | null;
   parentSessionId: string | null;
   title: string;
   mode: SessionMode;
   phase: SessionPhase;
   status: SessionStatus;
+  pinned: boolean;
   routingOverride: string | null;
   activeProviderId: string | null;
   nativeSessionMap: Record<string, string>;
@@ -34,8 +37,10 @@ export interface SessionDto {
   worktreePath: string | null;
   homelabContextEnabled: boolean;
   shipPolicy: Partial<ShipPolicy> | null;
+  projectContextSelection: ProjectContextSelection;
   queuedPrompts: QueuedPromptItem[];
   consecutiveFailures: number;
+  archivedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -64,24 +69,31 @@ export interface SessionArtifactDto {
 
 export interface CreateSessionRecordInput {
   id?: string;
-  repoId: string;
+  projectId?: string | null;
+  repoId?: string | null;
   parentSessionId?: string | null;
   title: string;
   mode?: SessionMode;
   phase?: SessionPhase;
   status?: SessionStatus;
+  pinned?: boolean;
   routingOverride?: string | null;
   branchName?: string | null;
   worktreePath?: string | null;
   homelabContextEnabled?: boolean;
   shipPolicy?: Partial<ShipPolicy> | null;
+  projectContextSelection?: Partial<ProjectContextSelection> | null;
 }
 
 export interface UpdateSessionRecordInput {
+  projectId?: string | null;
+  repoId?: string | null;
   title?: string;
   mode?: SessionMode;
   phase?: SessionPhase;
   status?: SessionStatus;
+  pinned?: boolean;
+  archivedAt?: string | null;
   routingOverride?: string | null;
   activeProviderId?: string | null;
   nativeSessionMap?: Record<string, string>;
@@ -89,6 +101,7 @@ export interface UpdateSessionRecordInput {
   worktreePath?: string | null;
   homelabContextEnabled?: boolean;
   shipPolicy?: Partial<ShipPolicy> | null;
+  projectContextSelection?: Partial<ProjectContextSelection> | null;
   queuedPrompts?: QueuedPromptItem[];
   consecutiveFailures?: number;
 }
@@ -110,8 +123,11 @@ export interface UpsertArtifactInput {
 }
 
 export interface ListSessionsFilter {
+  projectId?: string | null;
+  unassignedOnly?: boolean;
   repoId?: string;
   status?: SessionStatus;
+  includeArchived?: boolean;
 }
 
 export interface SessionStore {
@@ -120,6 +136,8 @@ export interface SessionStore {
   create(input: CreateSessionRecordInput): Promise<SessionDto>;
   update(id: string, input: UpdateSessionRecordInput): Promise<SessionDto | null>;
   delete(id: string): Promise<boolean>;
+  clearProjectFromSessions(projectId: string): Promise<number>;
+  deleteByProject(projectId: string): Promise<number>;
 
   listMessages(sessionId: string): Promise<MessageDto[]>;
   appendMessage(input: AppendMessageInput): Promise<MessageDto>;
@@ -136,15 +154,34 @@ export interface SessionStore {
   dequeuePrompt(sessionId: string): Promise<{ item: QueuedPromptItem | null; session: SessionDto | null }>;
 }
 
+const DEFAULT_CONTEXT_SELECTION: ProjectContextSelection = {
+  fileIds: [],
+  artifactIds: [],
+  envKeys: [],
+};
+
+function normalizeContextSelection(
+  input?: Partial<ProjectContextSelection> | null,
+  fallback: ProjectContextSelection = DEFAULT_CONTEXT_SELECTION,
+): ProjectContextSelection {
+  return {
+    fileIds: input?.fileIds ? [...input.fileIds] : [...fallback.fileIds],
+    artifactIds: input?.artifactIds ? [...input.artifactIds] : [...fallback.artifactIds],
+    envKeys: input?.envKeys ? [...input.envKeys] : [...fallback.envKeys],
+  };
+}
+
 function sessionRowToDto(row: SessionRow): SessionDto {
   return {
     id: row.id,
-    repoId: row.repoId,
+    projectId: row.projectId ?? null,
+    repoId: row.repoId ?? null,
     parentSessionId: row.parentSessionId ?? null,
     title: row.title,
     mode: row.mode,
     phase: row.phase,
     status: row.status,
+    pinned: row.pinned ?? false,
     routingOverride: row.routingOverride ?? null,
     activeProviderId: row.activeProviderId ?? null,
     nativeSessionMap: row.nativeSessionMap ?? {},
@@ -152,8 +189,10 @@ function sessionRowToDto(row: SessionRow): SessionDto {
     worktreePath: row.worktreePath ?? null,
     homelabContextEnabled: row.homelabContextEnabled,
     shipPolicy: row.shipPolicy ?? null,
+    projectContextSelection: normalizeContextSelection(row.projectContextSelection),
     queuedPrompts: row.queuedPrompts ?? [],
     consecutiveFailures: row.consecutiveFailures,
+    archivedAt: row.archivedAt ? row.archivedAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -201,8 +240,20 @@ export class DrizzleSessionStore implements SessionStore {
 
   async list(filter: ListSessionsFilter = {}): Promise<SessionDto[]> {
     const conditions = [];
+    if (filter.unassignedOnly) {
+      conditions.push(isNull(sessions.projectId));
+    } else if (filter.projectId !== undefined) {
+      if (filter.projectId === null) {
+        conditions.push(isNull(sessions.projectId));
+      } else {
+        conditions.push(eq(sessions.projectId, filter.projectId));
+      }
+    }
     if (filter.repoId) conditions.push(eq(sessions.repoId, filter.repoId));
     if (filter.status) conditions.push(eq(sessions.status, filter.status));
+    if (filter.includeArchived === false) {
+      conditions.push(isNull(sessions.archivedAt));
+    }
 
     const rows =
       conditions.length > 0
@@ -210,8 +261,11 @@ export class DrizzleSessionStore implements SessionStore {
             .select()
             .from(sessions)
             .where(and(...conditions))
-            .orderBy(desc(sessions.updatedAt))
-        : await this.db.select().from(sessions).orderBy(desc(sessions.updatedAt));
+            .orderBy(desc(sessions.pinned), desc(sessions.updatedAt))
+        : await this.db
+            .select()
+            .from(sessions)
+            .orderBy(desc(sessions.pinned), desc(sessions.updatedAt));
 
     return rows.map(sessionRowToDto);
   }
@@ -228,12 +282,14 @@ export class DrizzleSessionStore implements SessionStore {
       .insert(sessions)
       .values({
         id,
-        repoId: input.repoId,
+        projectId: input.projectId ?? null,
+        repoId: input.repoId ?? null,
         parentSessionId: input.parentSessionId ?? null,
         title: input.title,
         mode: input.mode ?? 'interactive',
         phase: input.phase ?? 'chat',
         status: input.status ?? 'idle',
+        pinned: input.pinned ?? false,
         routingOverride: input.routingOverride ?? null,
         activeProviderId: null,
         nativeSessionMap: {},
@@ -241,8 +297,10 @@ export class DrizzleSessionStore implements SessionStore {
         worktreePath: input.worktreePath ?? null,
         homelabContextEnabled: input.homelabContextEnabled ?? false,
         shipPolicy: input.shipPolicy ?? null,
+        projectContextSelection: normalizeContextSelection(input.projectContextSelection),
         queuedPrompts: [],
         consecutiveFailures: 0,
+        archivedAt: null,
         createdAt: now,
         updatedAt: now,
       })
@@ -256,14 +314,21 @@ export class DrizzleSessionStore implements SessionStore {
   }
 
   async update(id: string, input: UpdateSessionRecordInput): Promise<SessionDto | null> {
+    const existing = input.projectContextSelection ? await this.getById(id) : null;
     const patch: Partial<typeof sessions.$inferInsert> = {
       updatedAt: new Date(),
     };
 
+    if (input.projectId !== undefined) patch.projectId = input.projectId;
+    if (input.repoId !== undefined) patch.repoId = input.repoId;
     if (input.title !== undefined) patch.title = input.title;
     if (input.mode !== undefined) patch.mode = input.mode;
     if (input.phase !== undefined) patch.phase = input.phase;
     if (input.status !== undefined) patch.status = input.status;
+    if (input.pinned !== undefined) patch.pinned = input.pinned;
+    if (input.archivedAt !== undefined) {
+      patch.archivedAt = input.archivedAt ? new Date(input.archivedAt) : null;
+    }
     if (input.routingOverride !== undefined) patch.routingOverride = input.routingOverride;
     if (input.activeProviderId !== undefined) patch.activeProviderId = input.activeProviderId;
     if (input.nativeSessionMap !== undefined) patch.nativeSessionMap = input.nativeSessionMap;
@@ -273,6 +338,12 @@ export class DrizzleSessionStore implements SessionStore {
       patch.homelabContextEnabled = input.homelabContextEnabled;
     }
     if (input.shipPolicy !== undefined) patch.shipPolicy = input.shipPolicy;
+    if (input.projectContextSelection !== undefined) {
+      patch.projectContextSelection = normalizeContextSelection(
+        input.projectContextSelection,
+        existing?.projectContextSelection ?? DEFAULT_CONTEXT_SELECTION,
+      );
+    }
     if (input.queuedPrompts !== undefined) patch.queuedPrompts = input.queuedPrompts;
     if (input.consecutiveFailures !== undefined) {
       patch.consecutiveFailures = input.consecutiveFailures;
@@ -293,6 +364,23 @@ export class DrizzleSessionStore implements SessionStore {
       .where(eq(sessions.id, id))
       .returning({ id: sessions.id });
     return deleted.length > 0;
+  }
+
+  async clearProjectFromSessions(projectId: string): Promise<number> {
+    const updated = await this.db
+      .update(sessions)
+      .set({ projectId: null, updatedAt: new Date() })
+      .where(eq(sessions.projectId, projectId))
+      .returning({ id: sessions.id });
+    return updated.length;
+  }
+
+  async deleteByProject(projectId: string): Promise<number> {
+    const deleted = await this.db
+      .delete(sessions)
+      .where(eq(sessions.projectId, projectId))
+      .returning({ id: sessions.id });
+    return deleted.length;
   }
 
   async listMessages(sessionId: string): Promise<MessageDto[]> {
@@ -414,11 +502,20 @@ export class InMemorySessionStore implements SessionStore {
   async list(filter: ListSessionsFilter = {}): Promise<SessionDto[]> {
     return Array.from(this.sessionRows.values())
       .filter((s) => {
+        if (filter.unassignedOnly) {
+          if (s.projectId !== null) return false;
+        } else if (filter.projectId !== undefined) {
+          if (s.projectId !== filter.projectId) return false;
+        }
         if (filter.repoId && s.repoId !== filter.repoId) return false;
         if (filter.status && s.status !== filter.status) return false;
+        if (filter.includeArchived === false && s.archivedAt !== null) return false;
         return true;
       })
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      })
       .map((s) => structuredClone(s));
   }
 
@@ -432,12 +529,14 @@ export class InMemorySessionStore implements SessionStore {
     const now = new Date().toISOString();
     const dto: SessionDto = {
       id,
-      repoId: input.repoId,
+      projectId: input.projectId ?? null,
+      repoId: input.repoId ?? null,
       parentSessionId: input.parentSessionId ?? null,
       title: input.title,
       mode: input.mode ?? 'interactive',
       phase: input.phase ?? 'chat',
       status: input.status ?? 'idle',
+      pinned: input.pinned ?? false,
       routingOverride: input.routingOverride ?? null,
       activeProviderId: null,
       nativeSessionMap: {},
@@ -445,8 +544,10 @@ export class InMemorySessionStore implements SessionStore {
       worktreePath: input.worktreePath ?? null,
       homelabContextEnabled: input.homelabContextEnabled ?? false,
       shipPolicy: input.shipPolicy ?? null,
+      projectContextSelection: normalizeContextSelection(input.projectContextSelection),
       queuedPrompts: [],
       consecutiveFailures: 0,
+      archivedAt: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -462,10 +563,14 @@ export class InMemorySessionStore implements SessionStore {
 
     const updated: SessionDto = {
       ...existing,
+      projectId: input.projectId !== undefined ? input.projectId : existing.projectId,
+      repoId: input.repoId !== undefined ? input.repoId : existing.repoId,
       title: input.title ?? existing.title,
       mode: input.mode ?? existing.mode,
       phase: input.phase ?? existing.phase,
       status: input.status ?? existing.status,
+      pinned: input.pinned ?? existing.pinned,
+      archivedAt: input.archivedAt !== undefined ? input.archivedAt : existing.archivedAt,
       routingOverride:
         input.routingOverride !== undefined ? input.routingOverride : existing.routingOverride,
       activeProviderId:
@@ -478,6 +583,13 @@ export class InMemorySessionStore implements SessionStore {
       worktreePath: input.worktreePath !== undefined ? input.worktreePath : existing.worktreePath,
       homelabContextEnabled: input.homelabContextEnabled ?? existing.homelabContextEnabled,
       shipPolicy: input.shipPolicy !== undefined ? input.shipPolicy : existing.shipPolicy,
+      projectContextSelection:
+        input.projectContextSelection !== undefined
+          ? normalizeContextSelection(
+              input.projectContextSelection,
+              existing.projectContextSelection,
+            )
+          : existing.projectContextSelection,
       queuedPrompts:
         input.queuedPrompts !== undefined ? [...input.queuedPrompts] : existing.queuedPrompts,
       consecutiveFailures:
@@ -496,6 +608,29 @@ export class InMemorySessionStore implements SessionStore {
     this.messageRows.delete(id);
     this.artifactRows.delete(id);
     return existed;
+  }
+
+  async clearProjectFromSessions(projectId: string): Promise<number> {
+    let count = 0;
+    const now = new Date().toISOString();
+    for (const [id, session] of this.sessionRows.entries()) {
+      if (session.projectId === projectId) {
+        this.sessionRows.set(id, { ...session, projectId: null, updatedAt: now });
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  async deleteByProject(projectId: string): Promise<number> {
+    let count = 0;
+    for (const [id, session] of Array.from(this.sessionRows.entries())) {
+      if (session.projectId === projectId) {
+        await this.delete(id);
+        count += 1;
+      }
+    }
+    return count;
   }
 
   async listMessages(sessionId: string): Promise<MessageDto[]> {

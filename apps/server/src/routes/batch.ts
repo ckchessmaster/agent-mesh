@@ -38,6 +38,7 @@ const ParsedMilestoneTaskSchema = z.object({
 });
 
 const BatchCommonFieldsSchema = z.object({
+  projectId: z.string().min(1).nullable().optional(),
   parentSessionId: z.string().min(1).nullable().optional(),
   batchTitle: z.string().min(1).max(200).optional(),
   routingOverride: z.string().min(1).nullable().optional(),

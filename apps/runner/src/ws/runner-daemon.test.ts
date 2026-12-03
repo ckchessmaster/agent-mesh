@@ -645,4 +645,65 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     // Cleanup & syncCliAuthState must have run BEFORE terminal_exit was emitted
     expect(eventsOrder).toEqual(['cleanup', `sync:${config.stateRoot}`]);
   });
+
+  it('creates an isolated scratch directory when autoPrepareWorktree=true and repo is null', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-scratch',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    let capturedWorktree = '';
+    let capturedBranch = '';
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: true,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      turnExecutor: {
+        async executeTurn(req) {
+          capturedWorktree = req.worktreePath;
+          capturedBranch = req.branchName;
+          return { status: 'completed', finalText: 'Scratch done' };
+        },
+      },
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest({
+      type: 'dispatch_turn',
+      requestId: 'req-scratch-1',
+      sessionId: 'sess-scratch-1',
+      turnId: 'turn-scratch-1',
+      repoLocalPath: null,
+      repoRemoteUrl: null,
+      worktreePath: '/scratch/sess-scratch-1',
+      branchName: null,
+      baseBranch: null,
+      harness: 'claude',
+      accountId: 'acct-1',
+      model: 'claude-sonnet-4-5',
+      tier: 'workhorse',
+      phase: 'chat',
+      mode: 'interactive',
+      prompt: 'Plan project architecture',
+      attachmentPaths: [],
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+    });
+
+    const result = await server.waitForMessage(
+      'turn_result',
+      (m) => m.turnId === 'turn-scratch-1',
+    );
+    expect(result.status).toBe('completed');
+    expect(result.finalText).toBe('Scratch done');
+    expect(capturedBranch).toBe('');
+    expect(capturedWorktree).toBe(path.join(testWorkspaceRoot, 'scratch', 'sess-scratch-1'));
+    const stat = await fs.stat(capturedWorktree);
+    expect(stat.isDirectory()).toBe(true);
+  });
 });

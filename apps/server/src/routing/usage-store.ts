@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { SessionPhase } from '@agentmesh/shared';
-import { and, desc, eq, gte, lte } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lte } from 'drizzle-orm';
 import type { Database } from '../db/index.js';
 import { usageLedger } from '../db/schema.js';
 import type { UsageLedgerRow } from '../db/schema.js';
@@ -64,6 +64,7 @@ export interface UsageRollupFilter {
   since?: Date;
   until?: Date;
   providerId?: string;
+  sessionIds?: string[];
 }
 
 export interface UsageRollupResult {
@@ -270,10 +271,16 @@ export class DrizzleUsageLedgerStore implements UsageLedgerStore {
   }
 
   async list(filter: UsageRollupFilter = {}): Promise<UsageLedgerEntryDto[]> {
+    if (filter.sessionIds && filter.sessionIds.length === 0) {
+      return [];
+    }
     const conditions = [];
     if (filter.since) conditions.push(gte(usageLedger.createdAt, filter.since));
     if (filter.until) conditions.push(lte(usageLedger.createdAt, filter.until));
     if (filter.providerId) conditions.push(eq(usageLedger.providerId, filter.providerId));
+    if (filter.sessionIds && filter.sessionIds.length > 0) {
+      conditions.push(inArray(usageLedger.sessionId, filter.sessionIds));
+    }
 
     const rows =
       conditions.length > 0
@@ -321,8 +328,12 @@ export class InMemoryUsageLedgerStore implements UsageLedgerStore {
   }
 
   async list(filter: UsageRollupFilter = {}): Promise<UsageLedgerEntryDto[]> {
+    if (filter.sessionIds && filter.sessionIds.length === 0) {
+      return [];
+    }
     const sinceMs = filter.since?.getTime();
     const untilMs = filter.until?.getTime();
+    const sessionSet = filter.sessionIds ? new Set(filter.sessionIds) : null;
 
     return this.entries
       .filter((e) => {
@@ -330,6 +341,7 @@ export class InMemoryUsageLedgerStore implements UsageLedgerStore {
         if (sinceMs !== undefined && ts < sinceMs) return false;
         if (untilMs !== undefined && ts > untilMs) return false;
         if (filter.providerId && e.providerId !== filter.providerId) return false;
+        if (sessionSet && (!e.sessionId || !sessionSet.has(e.sessionId))) return false;
         return true;
       })
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));

@@ -745,4 +745,79 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('stages projectContext files under .agentmesh/project-files/, injects instructions, and clears stale files', async () => {
+    await execFileAsync('git', ['init'], { cwd: worktreeDir });
+
+    const promptCapture = path.join(rootDir, 'proj-prompt.txt');
+    const stubBin = await writeStubCli(
+      binDir,
+      'proj-cli',
+      `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(promptCapture)}, JSON.stringify(process.argv.slice(2)));
+      process.stdout.write(JSON.stringify({ type: 'result', session_id: 'proj-s1', result: 'ok' }) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stubBin },
+    });
+
+    const req1 = makeTurnRequest(worktreeDir, {
+      harness: 'claude',
+      projectContext: {
+        projectId: 'proj-1',
+        projectName: 'Home Server',
+        instructions: 'Always use namespace homelab.',
+        files: [
+          {
+            filename: 'notes.md',
+            contentUtf8: '# Notes\nHello',
+          },
+          {
+            filename: 'data.bin',
+            contentBase64: Buffer.from('hello-bytes').toString('base64'),
+          },
+        ],
+      },
+    } as Partial<TurnExecutionRequest>);
+
+    const res1 = await executor.executeTurn(req1, () => {}, new AbortController().signal);
+    expect(res1.status).toBe('completed');
+
+    const projFilesDir = path.join(worktreeDir, '.agentmesh', 'project-files');
+    const staged = await fs.readdir(projFilesDir);
+    expect(staged.sort()).toEqual(['data.bin', 'notes.md']);
+    expect(await fs.readFile(path.join(projFilesDir, 'notes.md'), 'utf8')).toBe('# Notes\nHello');
+    expect(await fs.readFile(path.join(projFilesDir, 'data.bin'), 'utf8')).toBe('hello-bytes');
+
+    const argv: string[] = JSON.parse(await fs.readFile(promptCapture, 'utf8'));
+    const joinedArgv = argv.join(' ');
+    expect(joinedArgv).toContain('Project Instructions (Home Server)');
+    expect(joinedArgv).toContain('Always use namespace homelab.');
+    expect(joinedArgv).toContain('notes.md');
+
+    const { stdout: gitStatus } = await execFileAsync(
+      'git',
+      ['status', '--porcelain'],
+      { cwd: worktreeDir },
+    );
+    expect(gitStatus.trim()).toBe('');
+
+    // Next turn without project files removes stale .agentmesh/project-files/
+    const req2 = makeTurnRequest(worktreeDir, {
+      harness: 'claude',
+      turnId: 'turn-proj-2',
+      projectContext: {
+        projectId: 'proj-1',
+        projectName: 'Home Server',
+        instructions: 'Always use namespace homelab.',
+        files: [],
+      },
+    } as Partial<TurnExecutionRequest>);
+    await executor.executeTurn(req2, () => {}, new AbortController().signal);
+    await expect(fs.access(projFilesDir)).rejects.toThrow();
+  });
 });

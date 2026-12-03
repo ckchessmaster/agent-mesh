@@ -14,11 +14,19 @@ import {
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
-import type { GitHubIssueDto, ProviderStatusItem, RepoDto, SessionDto } from '../api/types';
+import type {
+  GitHubIssueDto,
+  ProjectDto,
+  ProviderStatusItem,
+  RepoDto,
+  SessionDto,
+} from '../api/types';
 import { buildRoutingOptions } from '../utils/composer';
 import { parseMilestoneTasksPreview } from '../utils/format';
 
 export interface BatchDispatchModalProps {
+  projects?: ProjectDto[];
+  defaultProjectId?: string | null;
   repos: RepoDto[];
   defaultRepoId: string | null;
   providerStatuses: ProviderStatusItem[];
@@ -27,13 +35,23 @@ export interface BatchDispatchModalProps {
 }
 
 export function BatchDispatchModal({
+  projects = [],
+  defaultProjectId = null,
   repos,
   defaultRepoId,
   providerStatuses,
   onClose,
   onDispatched,
 }: BatchDispatchModalProps) {
-  const [repoId, setRepoId] = useState(defaultRepoId ?? repos[0]?.id ?? '');
+  const [projectId, setProjectId] = useState<string>(defaultProjectId ?? '');
+  const selectedProject = projects.find((p) => p.id === projectId) ?? null;
+  const scopedRepos =
+    selectedProject && selectedProject.repoIds.length > 0
+      ? repos.filter((r) => selectedProject.repoIds.includes(r.id))
+      : repos;
+  const [repoId, setRepoId] = useState(
+    defaultRepoId ?? scopedRepos[0]?.id ?? repos[0]?.id ?? '',
+  );
   const [mode, setMode] = useState<'issues' | 'milestone_markdown'>('issues');
 
   // GitHub issues tab state
@@ -120,6 +138,7 @@ export function BatchDispatchModal({
         }));
 
       const res = await apiClient.createBatchSessions(repoId, {
+        projectId: projectId || null,
         mode,
         ...(mode === 'issues'
           ? { issues: selectedIssues }
@@ -165,7 +184,34 @@ export function BatchDispatchModal({
 
         {/* Body */}
         <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
-          {/* Repo + Mode Switcher */}
+          {/* Project + Repo + Mode Switcher */}
+          {projects.length > 0 && (
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Project (optional)
+              </span>
+              <select
+                value={projectId}
+                onChange={(e) => {
+                  const nextProjId = e.target.value;
+                  setProjectId(nextProjId);
+                  const proj = projects.find((p) => p.id === nextProjId);
+                  if (proj && proj.repoIds.length > 0 && !proj.repoIds.includes(repoId)) {
+                    setRepoId(proj.repoIds[0]!);
+                  }
+                }}
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+              >
+                <option value="">No Project (ungrouped)</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="block">
               <span className="mb-1 block font-medium text-[var(--text-secondary)]">
@@ -176,7 +222,7 @@ export function BatchDispatchModal({
                 onChange={(e) => setRepoId(e.target.value)}
                 className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
               >
-                {repos.map((r) => (
+                {scopedRepos.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.name}
                   </option>
