@@ -67,15 +67,30 @@ export function registerAttachmentRoutes(
         request.query.messageId?.trim() ??
         null;
 
-      const attachment = await storage.uploadAttachment({
-        sessionId,
-        messageId,
-        filename: filePart.filename || 'attachment',
-        contentType: filePart.mimetype || 'application/octet-stream',
-        body: buffer,
-      });
+      try {
+        const attachment = await storage.uploadAttachment({
+          sessionId,
+          messageId,
+          filename: filePart.filename || 'attachment',
+          contentType: filePart.mimetype || 'application/octet-stream',
+          body: buffer,
+        });
 
-      return reply.code(201).send({ attachment });
+        return reply.code(201).send({ attachment });
+      } catch (err) {
+        request.log.error(
+          {
+            err,
+            storageMode: storage.mode,
+            sessionId,
+            filename: filePart.filename || 'attachment',
+            contentType: filePart.mimetype || 'application/octet-stream',
+            sizeBytes: buffer.byteLength,
+          },
+          'Failed to store uploaded attachment',
+        );
+        throw err;
+      }
     },
   );
 
