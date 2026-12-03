@@ -338,4 +338,73 @@ describe('ApiClient', () => {
     await client.deleteGitHubPat('pat-2');
     expect(fetchMock.mock.calls[3]?.[1]?.method).toBe('DELETE');
   });
+
+  it('coalesces concurrent 401 responses into one onUnauthorized call and retries with refreshed token', async () => {
+    let activeToken = 'expired-token';
+    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+      const authHeader = new Headers(init?.headers).get('Authorization');
+      if (authHeader === 'Bearer fresh-token') {
+        return mockJsonResponse({ repos: [] });
+      }
+      return mockJsonResponse(
+        { error: 'unauthorized', message: 'Valid authentication credentials are required.' },
+        401,
+      );
+    });
+
+    const onUnauthorized = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      activeToken = 'fresh-token';
+      return true;
+    });
+
+    const client = new ApiClient({
+      baseUrl: 'http://localhost:3000',
+      getToken: () => activeToken,
+      onUnauthorized,
+      fetchImpl: fetchMock,
+    });
+
+    const [r1, r2] = await Promise.all([client.listRepos(), client.listRepos()]);
+    expect(r1).toEqual([]);
+    expect(r2).toEqual([]);
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('does not loop or invoke onUnauthorized when recovery fails or skipAuthRecovery is set', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      mockJsonResponse(
+        { error: 'unauthorized', message: 'Valid authentication credentials are required.' },
+        401,
+      ),
+    );
+    const onUnauthorized = vi.fn(async () => false);
+
+    const client = new ApiClient({
+      baseUrl: 'http://localhost:3000',
+      getToken: () => 'bad-token',
+      onUnauthorized,
+      fetchImpl: fetchMock,
+    });
+
+    await expect(client.getMe({ skipAuthRecovery: true })).rejects.toMatchObject({
+      status: 401,
+      message: 'Valid authentication credentials are required.',
+    });
+    expect(onUnauthorized).not.toHaveBeenCalled();
+
+    await expect(client.listRepos()).rejects.toMatchObject({
+      status: 401,
+      message: 'Valid authentication credentials are required.',
+    });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Even if onUnauthorized returns true, a second 401 on the retry stops after one retry
+    onUnauthorized.mockResolvedValueOnce(true);
+    await expect(client.listRepos()).rejects.toMatchObject({ status: 401 });
+    expect(onUnauthorized).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
 });
