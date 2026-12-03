@@ -152,6 +152,17 @@ export async function stageTurnAttachments(
 
   for (let i = 0; i < inputs.length; i += 1) {
     const item = inputs[i]!;
+
+    if (typeof item === 'object' && item.contentBase64 !== undefined) {
+      const preferredFilename = item.filename?.trim()
+        ? sanitizeFilename(item.filename, i)
+        : `attachment-${i + 1}.bin`;
+      const destPath = await resolveUniqueDestPath(attachmentsDir, preferredFilename);
+      await fs.writeFile(destPath, Buffer.from(item.contentBase64, 'base64'));
+      staged.push(destPath);
+      continue;
+    }
+
     const rawRef =
       typeof item === 'string'
         ? item.trim()

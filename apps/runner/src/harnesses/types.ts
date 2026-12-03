@@ -27,6 +27,7 @@ export interface ClassifiedHarnessError {
 export interface HarnessAttachmentObject {
   url?: string;
   path?: string;
+  contentBase64?: string;
   filename?: string;
   mimeType?: string;
 }
@@ -37,7 +38,7 @@ export type HarnessAttachmentInput = string | HarnessAttachmentObject;
  * Extended turn request allowing optional structured attachments in addition to
  * `attachmentPaths` from `ServerDispatchTurnMessage`.
  */
-export interface HarnessTurnRequest extends TurnExecutionRequest {
+export interface HarnessTurnRequest extends Omit<TurnExecutionRequest, 'attachments'> {
   attachments?: HarnessAttachmentInput[];
 }
 

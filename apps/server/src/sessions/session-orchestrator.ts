@@ -10,6 +10,7 @@ import type {
   SessionPhase,
   ShipPolicy,
   ToolEvent,
+  TurnAttachmentInput,
   TurnProjectContext,
   TurnProjectFileInput,
 } from '@agentmesh/shared';
@@ -869,6 +870,26 @@ export class SessionOrchestrator {
         }
       };
 
+      let resolvedAttachments: {
+        turnAttachments: TurnAttachmentInput[];
+        unresolvedPaths: string[];
+      };
+      try {
+        resolvedAttachments = await this.resolveTurnAttachments(work.attachments);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.handleUnrecoverableFailure(
+          session,
+          work.turnId,
+          msg,
+          'attachment_load_failed',
+          null,
+          provider.id,
+          provider.harnessType,
+        );
+        return 'failed';
+      }
+
       let result: RunnerTurnResultMessage;
       const attemptStartMs = this.getNow().getTime();
 
@@ -896,7 +917,10 @@ export class SessionOrchestrator {
             cliProfile,
             baseUrl: provider.baseUrl,
             env: mergedEnv,
-            attachmentPaths: work.attachments.map((a) => a.storageKey),
+            attachmentPaths: resolvedAttachments.unresolvedPaths,
+            ...(resolvedAttachments.turnAttachments.length > 0
+              ? { attachments: resolvedAttachments.turnAttachments }
+              : {}),
             projectContext,
             homelabContextEnabled: session.homelabContextEnabled,
             homelabNamespaces: mergedHomelabNamespaces,
@@ -1144,6 +1168,63 @@ export class SessionOrchestrator {
         timestamp: m.createdAt,
       })),
     });
+  }
+
+  private async resolveTurnAttachments(attachments: Attachment[]): Promise<{
+    turnAttachments: TurnAttachmentInput[];
+    unresolvedPaths: string[];
+  }> {
+    if (attachments.length === 0) {
+      return { turnAttachments: [], unresolvedPaths: [] };
+    }
+
+    if (!this.deps.attachmentStorage) {
+      return {
+        turnAttachments: [],
+        unresolvedPaths: attachments.map((a) => a.storageKey),
+      };
+    }
+
+    const maxAttachmentBytes = 25 * 1024 * 1024;
+    const turnAttachments: TurnAttachmentInput[] = [];
+
+    for (const attachment of attachments) {
+      if (attachment.sizeBytes > maxAttachmentBytes) {
+        throw new Error(
+          `Attachment "${attachment.filename}" exceeds ${maxAttachmentBytes} bytes limit for runner dispatch`,
+        );
+      }
+
+      const streamResult = await this.deps.attachmentStorage.getAttachmentStream(
+        attachment.storageKey,
+      );
+      if (!streamResult) {
+        throw new Error(
+          `Attachment "${attachment.filename}" (${attachment.storageKey}) was not found in storage`,
+        );
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      for await (const chunk of streamResult.stream) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+        totalBytes += buf.byteLength;
+        if (totalBytes > maxAttachmentBytes) {
+          throw new Error(
+            `Attachment "${attachment.filename}" exceeds ${maxAttachmentBytes} bytes limit for runner dispatch`,
+          );
+        }
+        chunks.push(buf);
+      }
+
+      turnAttachments.push({
+        filename: attachment.filename,
+        mimeType: attachment.mimeType,
+        contentBase64: Buffer.concat(chunks).toString('base64'),
+      });
+    }
+
+    return { turnAttachments, unresolvedPaths: [] };
   }
 
   private async resolveSessionProjectContext(

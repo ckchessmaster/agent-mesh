@@ -76,10 +76,21 @@ function collectAttachments(req: HarnessTurnRequest): HarnessAttachmentInput[] {
   }
 
   for (const item of req.attachments ?? []) {
-    const key =
-      typeof item === 'string'
-        ? item.trim()
-        : (item.path?.trim() || item.url?.trim() || '');
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        result.push(item);
+      }
+      continue;
+    }
+
+    if (item.contentBase64 !== undefined) {
+      result.push(item);
+      continue;
+    }
+
+    const key = item.path?.trim() || item.url?.trim() || '';
     if (key && !seen.has(key)) {
       seen.add(key);
       result.push(item);
