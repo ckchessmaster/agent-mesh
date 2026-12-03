@@ -587,6 +587,79 @@ describe('ShipRunner durable state machine', () => {
     expect(h.pushSendFn).toHaveBeenCalledTimes(1);
   });
 
+  it('detects merge conflicts during ci_running when GitHub withholds checks and switches Plan sessions to autopilot', async () => {
+    const h = await createTestHarness();
+    await h.sessionStore.update(h.sessionId, { mode: 'grill_me', phase: 'grill_me' });
+
+    h.githubMock.getPullRequestStatus
+      .mockResolvedValueOnce({
+        state: 'open',
+        merged: false,
+        mergeable: false,
+        mergeableState: 'dirty',
+        headSha: 'head-sha-dirty',
+        headRef: 'agentmesh/ship-loop',
+        baseRef: 'main',
+        title: 'Implement durable ship loop',
+        htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+      })
+      .mockResolvedValue({
+        state: 'open',
+        merged: false,
+        mergeable: true,
+        mergeableState: 'clean',
+        headSha: 'head-sha-clean',
+        headRef: 'agentmesh/ship-loop',
+        baseRef: 'main',
+        title: 'Implement durable ship loop',
+        htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+      });
+
+    h.githubMock.getCheckRunsRollup.mockResolvedValue({
+      rollup: 'pending',
+      checks: [],
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, {
+      mode: 'auto_merge',
+      maxCiFixAttempts: 3,
+    });
+    expect(started.status).toBe('ci_running');
+
+    // Even with 0 checks (pending), dirty/conflicting PR triggers conflict resolution immediately
+    const resolving = await h.shipRunner.tickRun(started);
+    expect(resolving.status).toBe('ci_fixing');
+    expect(resolving.ciFixAttempts).toBe(1);
+
+    await h.orchestrator.waitForSessionIdle(h.sessionId);
+    expect(h.dispatchedTurns).toHaveLength(1);
+    expect(h.dispatchedTurns[0]?.mode).toBe('autopilot');
+    expect(h.dispatchedTurns[0]?.phase).toBe('ci_fix');
+    expect(h.dispatchedTurns[0]?.prompt).toContain('git merge origin/main');
+
+    // After push, CI runs and passes -> merges cleanly
+    h.githubMock.getCheckRunsRollup.mockResolvedValueOnce({
+      rollup: 'success',
+      checks: [
+        {
+          name: 'ci / test',
+          status: 'completed',
+          conclusion: 'success',
+          detailsUrl: null,
+        },
+      ],
+    });
+
+    const rewatching = await h.shipRunner.tickRun(resolving);
+    expect(rewatching.status).toBe('ci_running');
+
+    const merging = await h.shipRunner.tickRun(rewatching);
+    expect(merging.status).toBe('merging');
+
+    const completed = await h.shipRunner.tickRun(merging);
+    expect(completed.status).toBe('completed');
+  });
+
   it('retries cleanly on HTTP 405 checks_in_progress during merge', async () => {
     const h = await createTestHarness();
 
