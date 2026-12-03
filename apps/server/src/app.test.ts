@@ -378,6 +378,28 @@ describe('Config & Fastify App Factory', () => {
     expect(downloadRes.headers['content-type']).toBe('image/png');
     expect(downloadRes.rawPayload.equals(pngBytes)).toBe(true);
 
+    // Verify FormData upload matching browser ApiClient.uploadAttachment (query + field + File)
+    const addr = await app.listen({ port: 0, host: '127.0.0.1' });
+    const form = new FormData();
+    form.append('sessionId', 'sess-browser-1');
+    form.append('file', new File([pngBytes], 'image.png', { type: 'image/png' }), 'image.png');
+    const browserRes = await fetch(
+      `${addr}/api/attachments?sessionId=${encodeURIComponent('sess-browser-1')}`,
+      {
+        method: 'POST',
+        headers,
+        body: form,
+      },
+    );
+    expect(browserRes.status).toBe(201);
+    const browserJson = (await browserRes.json()) as {
+      attachment: { sessionId: string; filename: string; mimeType: string; sizeBytes: number };
+    };
+    expect(browserJson.attachment.sessionId).toBe('sess-browser-1');
+    expect(browserJson.attachment.filename).toBe('image.png');
+    expect(browserJson.attachment.mimeType).toBe('image/png');
+    expect(browserJson.attachment.sizeBytes).toBe(pngBytes.byteLength);
+
     await app.close();
   });
 

@@ -4,6 +4,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import {
+  CreateBucketCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   HeadBucketCommand,
@@ -111,9 +112,39 @@ function isS3NotFoundError(err: unknown): boolean {
   const candidate = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
   return (
     candidate.name === 'NoSuchKey' ||
+    candidate.name === 'NoSuchBucket' ||
     candidate.name === 'NotFound' ||
     candidate.Code === 'NoSuchKey' ||
+    candidate.Code === 'NoSuchBucket' ||
     candidate.$metadata?.httpStatusCode === 404
+  );
+}
+
+function isS3NoSuchBucketError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { name?: string; Code?: string };
+  return candidate.name === 'NoSuchBucket' || candidate.Code === 'NoSuchBucket';
+}
+
+function isS3BucketAlreadyExistsError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+  return (
+    candidate.name === 'BucketAlreadyOwnedByYou' ||
+    candidate.name === 'BucketAlreadyExists' ||
+    candidate.Code === 'BucketAlreadyOwnedByYou' ||
+    candidate.Code === 'BucketAlreadyExists' ||
+    candidate.$metadata?.httpStatusCode === 409
+  );
+}
+
+function hasAwsEnvCredentials(): boolean {
+  return Boolean(
+    process.env.AWS_ACCESS_KEY_ID ||
+      process.env.AWS_SECRET_ACCESS_KEY ||
+      process.env.AWS_WEB_IDENTITY_TOKEN_FILE ||
+      process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI ||
+      process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI,
   );
 }
 
@@ -134,6 +165,19 @@ export class S3AttachmentStorage implements AttachmentStorage {
 
   constructor(options: S3AttachmentStorageOptions) {
     this.bucket = options.bucket;
+    const credentials =
+      options.accessKey && options.secretKey
+        ? {
+            accessKeyId: options.accessKey,
+            secretAccessKey: options.secretKey,
+          }
+        : options.endpoint && !hasAwsEnvCredentials()
+          ? {
+              accessKeyId: 'anonymous',
+              secretAccessKey: 'anonymous',
+            }
+          : undefined;
+
     this.client =
       options.client ??
       new S3Client({
@@ -141,14 +185,21 @@ export class S3AttachmentStorage implements AttachmentStorage {
         region: options.region ?? 'us-east-1',
         // Required for SeaweedFS S3 gateway compatibility
         forcePathStyle: true,
-        credentials:
-          options.accessKey && options.secretKey
-            ? {
-                accessKeyId: options.accessKey,
-                secretAccessKey: options.secretKey,
-              }
-            : undefined,
+        // Disable automatic CRC32 flexible checksum headers that break SeaweedFS PutObject/GetObject
+        requestChecksumCalculation: 'WHEN_REQUIRED',
+        responseChecksumValidation: 'WHEN_REQUIRED',
+        credentials,
       });
+  }
+
+  private async ensureBucketExists(): Promise<void> {
+    try {
+      await this.client.send(new CreateBucketCommand({ Bucket: this.bucket }));
+    } catch (err) {
+      if (!isS3BucketAlreadyExistsError(err)) {
+        throw err;
+      }
+    }
   }
 
   async uploadAttachment(input: UploadAttachmentInput): Promise<Attachment> {
@@ -158,7 +209,7 @@ export class S3AttachmentStorage implements AttachmentStorage {
     const storageKey = buildAttachmentStorageKey(input.sessionId, input.filename, id);
     const contentType = input.contentType || 'application/octet-stream';
 
-    await this.client.send(
+    const putCommand = () =>
       new PutObjectCommand({
         Bucket: this.bucket,
         Key: storageKey,
@@ -166,12 +217,22 @@ export class S3AttachmentStorage implements AttachmentStorage {
         ContentType: contentType,
         ContentLength: buffer.byteLength,
         Metadata: {
-          'session-id': input.sessionId,
+          'session-id': sanitizeStorageSegment(input.sessionId, 'general'),
           'original-filename': sanitizeStorageSegment(input.filename, 'attachment'),
           sha256,
         },
-      }),
-    );
+      });
+
+    try {
+      await this.client.send(putCommand());
+    } catch (err) {
+      if (isS3NoSuchBucketError(err)) {
+        await this.ensureBucketExists();
+        await this.client.send(putCommand());
+      } else {
+        throw err;
+      }
+    }
 
     return {
       id,
@@ -243,6 +304,19 @@ export class S3AttachmentStorage implements AttachmentStorage {
       await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }));
       return { ok: true, mode: 's3' };
     } catch (err) {
+      if (isS3NotFoundError(err)) {
+        try {
+          await this.ensureBucketExists();
+          await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }));
+          return { ok: true, mode: 's3' };
+        } catch (createErr) {
+          return {
+            ok: false,
+            mode: 's3',
+            detail: createErr instanceof Error ? createErr.message : String(createErr),
+          };
+        }
+      }
       return {
         ok: false,
         mode: 's3',

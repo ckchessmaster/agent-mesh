@@ -1,5 +1,12 @@
+import http from 'node:http';
 import { Readable } from 'node:stream';
-import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  CreateBucketCommand,
+  GetObjectCommand,
+  HeadBucketCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 import { AttachmentSchema } from '@agentmesh/shared';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -118,5 +125,102 @@ describe('SeaweedFS S3 attachment storage', () => {
     // Verify 404 / NoSuchKey maps to null
     sendMock.mockRejectedValueOnce({ name: 'NoSuchKey', $metadata: { httpStatusCode: 404 } });
     expect(await storage.getAttachmentStream('sessions/sess-99/missing')).toBeNull();
+  });
+
+  it('disables automatic CRC32 flexible checksum headers and falls back to anonymous credentials for SeaweedFS', async () => {
+    const capturedHeaders: Array<Record<string, string | string[] | undefined>> = [];
+    const server = http.createServer((req, res) => {
+      capturedHeaders.push(req.headers);
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+
+    const prevEnv = {
+      AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID,
+      AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY,
+      AWS_WEB_IDENTITY_TOKEN_FILE: process.env.AWS_WEB_IDENTITY_TOKEN_FILE,
+      AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI,
+      AWS_CONTAINER_CREDENTIALS_FULL_URI: process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI,
+    };
+    delete process.env.AWS_ACCESS_KEY_ID;
+    delete process.env.AWS_SECRET_ACCESS_KEY;
+    delete process.env.AWS_WEB_IDENTITY_TOKEN_FILE;
+    delete process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI;
+    delete process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI;
+
+    try {
+      const storage = new S3AttachmentStorage({
+        endpoint: `http://127.0.0.1:${port}`,
+        bucket: 'agent-mesh-artifacts',
+        region: 'us-east-1',
+      });
+
+      const attachment = await storage.uploadAttachment({
+        sessionId: 'sess-seaweed',
+        filename: 'image.png',
+        contentType: 'image/png',
+        body: Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+      });
+
+      expect(attachment.filename).toBe('image.png');
+      expect(capturedHeaders).toHaveLength(1);
+      expect(capturedHeaders[0]?.['x-amz-sdk-checksum-algorithm']).toBeUndefined();
+      expect(capturedHeaders[0]?.['x-amz-checksum-crc32']).toBeUndefined();
+      expect(String(capturedHeaders[0]?.authorization ?? '')).toContain('Credential=anonymous/');
+    } finally {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v !== undefined) process.env[k] = v;
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('auto-creates missing bucket on NoSuchBucket during upload and healthCheck', async () => {
+    const sendMock = vi.fn();
+    const mockClient = { send: sendMock } as unknown as S3Client;
+    const storage = new S3AttachmentStorage({
+      endpoint: 'http://seaweedfs-s3.storage.svc:8333',
+      bucket: 'agent-mesh-artifacts',
+      client: mockClient,
+    });
+
+    // PutObject fails with NoSuchBucket -> CreateBucket -> retry PutObject succeeds
+    sendMock
+      .mockRejectedValueOnce({ name: 'NoSuchBucket', $metadata: { httpStatusCode: 404 } })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({});
+
+    const uploaded = await storage.uploadAttachment({
+      sessionId: 'sess-bucket',
+      filename: 'screenshot.png',
+      contentType: 'image/png',
+      body: Buffer.from('png-bytes'),
+    });
+    expect(uploaded.filename).toBe('screenshot.png');
+    expect(sendMock).toHaveBeenCalledTimes(3);
+    expect(sendMock.mock.calls[0]?.[0]).toBeInstanceOf(PutObjectCommand);
+    expect(sendMock.mock.calls[1]?.[0]).toBeInstanceOf(CreateBucketCommand);
+    expect(sendMock.mock.calls[2]?.[0]).toBeInstanceOf(PutObjectCommand);
+
+    // HeadBucket fails with 404 -> CreateBucket -> retry HeadBucket succeeds
+    sendMock.mockReset();
+    sendMock
+      .mockRejectedValueOnce({ name: 'NotFound', $metadata: { httpStatusCode: 404 } })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({});
+
+    const health = await storage.healthCheck();
+    expect(health).toEqual({ ok: true, mode: 's3' });
+    expect(sendMock).toHaveBeenCalledTimes(3);
+    expect(sendMock.mock.calls[0]?.[0]).toBeInstanceOf(HeadBucketCommand);
+    expect(sendMock.mock.calls[1]?.[0]).toBeInstanceOf(CreateBucketCommand);
+    expect(sendMock.mock.calls[2]?.[0]).toBeInstanceOf(HeadBucketCommand);
   });
 });
