@@ -2,5 +2,5 @@ apiVersion: v2
 name: agent-mesh
 description: AgentMesh v3 — Lean Multi-Harness AI Workspace, Smart Model Router & Ship Loop
 type: application
-version: 3.2.0
-appVersion: "3.2.0"
+version: 3.2.1
+appVersion: "3.2.1"

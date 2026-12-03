@@ -1,6 +1,44 @@
 -- AgentMesh v3 Projects Migration
 -- Idempotent DDL for K8s startup safety.
 
+-- Preserve any leftover AgentMesh v2 `projects` table (which lacks v3's `slug` column)
+-- by renaming it out of the way before creating the v3 `projects` table.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.tables
+    WHERE table_schema = current_schema()
+      AND table_name = 'projects'
+  ) AND NOT EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = current_schema()
+      AND table_name = 'projects'
+      AND column_name = 'slug'
+  ) THEN
+    IF EXISTS (
+      SELECT 1
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = current_schema()
+        AND c.relname = 'projects_pkey'
+    ) THEN
+      ALTER INDEX projects_pkey RENAME TO projects_v2_legacy_pkey;
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1
+      FROM information_schema.tables
+      WHERE table_schema = current_schema()
+        AND table_name = 'projects_v2_legacy'
+    ) THEN
+      ALTER TABLE projects RENAME TO projects_v2_legacy;
+    ELSE
+      ALTER TABLE projects RENAME TO projects_v2_legacy_dup;
+    END IF;
+  END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   slug TEXT NOT NULL UNIQUE,
