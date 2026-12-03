@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { TurnUsageSummary } from '@agentmesh/shared';
+import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
 import { isImageFilePath } from './attachments.js';
 import {
   sanitizeProfileSegment,
@@ -70,12 +70,14 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
       args.push('-m', request.model.trim());
     }
 
-    if (request.mode === 'autopilot') {
+    if (isAutopilotMode(request.mode)) {
       if (request.env?.CODEX_BYPASS_SANDBOX === 'true') {
         args.push('--dangerously-bypass-approvals-and-sandbox');
       } else {
         args.push('--full-auto');
       }
+    } else {
+      args.push('--sandbox', 'read-only');
     }
 
     for (const attachmentPath of stagedAttachments) {
@@ -132,7 +134,9 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
   createOutputParser(ctx: HarnessParserContext): HarnessOutputParser {
     const { request, emit, messageId } = ctx;
     const harness = this.harness;
-    const textChunks: string[] = [];
+    let currentRawChunks: string[] = [];
+    const completedSteps: string[] = [];
+    let postToolSteps: string[] = [];
     const thoughtChunks: string[] = [];
     const startedToolCalls = new Set<string>();
 
@@ -140,7 +144,65 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
     let latestUsage: TurnUsageSummary | undefined;
     let emittedUsage = false;
     let errorMessage: string | null = null;
+    let sawAnyTool = false;
+    let sawToolSinceLastText = false;
     let toolSeq = 0;
+
+    const commitRawChunks = () => {
+      if (currentRawChunks.length > 0) {
+        const text = currentRawChunks.join('').trim();
+        if (text) {
+          completedSteps.push(text);
+          postToolSteps.push(text);
+        }
+        currentRawChunks = [];
+      }
+    };
+
+    const onToolBoundary = () => {
+      commitRawChunks();
+      sawAnyTool = true;
+      sawToolSinceLastText = true;
+      postToolSteps = [];
+    };
+
+    const emitRawLine = (rawLine: string) => {
+      const needsStepSeparator =
+        currentRawChunks.length === 0 &&
+        postToolSteps.length > 0 &&
+        !sawToolSinceLastText;
+      sawToolSinceLastText = false;
+      const chunk = `${rawLine}\n`;
+      currentRawChunks.push(chunk);
+      emit({
+        type: 'assistant_delta',
+        sessionId: request.sessionId,
+        turnId: request.turnId,
+        messageId,
+        delta: needsStepSeparator ? `\n\n${chunk}` : chunk,
+        timestamp: new Date().toISOString(),
+      });
+    };
+
+    const recordMessageStep = (text: string) => {
+      commitRawChunks();
+      const trimmed = text.trim();
+      if (!trimmed) {
+        return;
+      }
+      const needsStepSeparator = postToolSteps.length > 0 && !sawToolSinceLastText;
+      sawToolSinceLastText = false;
+      completedSteps.push(trimmed);
+      postToolSteps.push(trimmed);
+      emit({
+        type: 'assistant_delta',
+        sessionId: request.sessionId,
+        turnId: request.turnId,
+        messageId,
+        delta: needsStepSeparator ? `\n\n${text}` : text,
+        timestamp: new Date().toISOString(),
+      });
+    };
 
     const emitToolStartIfNeeded = (
       toolCallId: string,
@@ -150,6 +212,7 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
       if (startedToolCalls.has(toolCallId)) {
         return;
       }
+      onToolBoundary();
       startedToolCalls.add(toolCallId);
       emit({
         type: 'tool_call',
@@ -169,15 +232,7 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
       if (itemType === 'agent_message' || itemType === 'message') {
         const text = extractItemText(item);
         if (text && isCompleted) {
-          textChunks.push(text);
-          emit({
-            type: 'assistant_delta',
-            sessionId: request.sessionId,
-            turnId: request.turnId,
-            messageId,
-            delta: text,
-            timestamp: new Date().toISOString(),
-          });
+          recordMessageStep(text);
         }
         return;
       }
@@ -269,15 +324,7 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
         }
 
         if (!trimmed.startsWith('{')) {
-          textChunks.push(rawLine);
-          emit({
-            type: 'assistant_delta',
-            sessionId: request.sessionId,
-            turnId: request.turnId,
-            messageId,
-            delta: `${rawLine}\n`,
-            timestamp: new Date().toISOString(),
-          });
+          emitRawLine(rawLine);
           return;
         }
 
@@ -285,15 +332,7 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
         try {
           parsed = JSON.parse(trimmed);
         } catch {
-          textChunks.push(rawLine);
-          emit({
-            type: 'assistant_delta',
-            sessionId: request.sessionId,
-            turnId: request.turnId,
-            messageId,
-            delta: `${rawLine}\n`,
-            timestamp: new Date().toISOString(),
-          });
+          emitRawLine(rawLine);
           return;
         }
 
@@ -371,8 +410,12 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
       },
 
       finalize(): HarnessParseSummary {
+        commitRawChunks();
+        const finalText = sawAnyTool
+          ? postToolSteps.join('\n\n') || completedSteps[completedSteps.length - 1] || ''
+          : completedSteps.join('\n\n');
         return {
-          finalText: textChunks.join('').trim(),
+          finalText,
           thought: thoughtChunks.join('').trim() || null,
           externalSessionId,
           usage: latestUsage,

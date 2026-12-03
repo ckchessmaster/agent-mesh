@@ -2,7 +2,7 @@ import type { IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
   RunnerToServerMessageSchema,
@@ -10,6 +10,7 @@ import {
   type ServerToRunnerMessage,
 } from '@agentmesh/shared';
 import { loadRunnerConfig } from '../config.js';
+import type { GitWorktreeManager } from '../git/worktree-manager.js';
 import {
   RunnerDaemon,
   type TurnExecutor,
@@ -705,5 +706,111 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     expect(capturedWorktree).toBe(path.join(testWorkspaceRoot, 'scratch', 'sess-scratch-1'));
     const stat = await fs.stat(capturedWorktree);
     expect(stat.isDirectory()).toBe(true);
+  });
+
+  it('passes githubPat to worktreeManager.ensureWorktree and default ship push, and strips PATs before TurnExecutor', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-pat-isolation',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    const mockWorktreeManager = {
+      ensureWorktree: vi.fn(async (opts: { worktreePath?: string; branchName: string; pat?: string }) => ({
+        worktreePath: opts.worktreePath ?? path.join(testWorkspaceRoot, 'sessions', 'sess-pat'),
+        branchName: opts.branchName,
+      })),
+      commitAndPush: vi.fn(async (worktreePath: string, branchName: string) => ({
+        committed: true,
+        pushed: true,
+        headCommit: 'abc1234',
+        branchName,
+        worktreePath,
+      })),
+      listSessionWorktrees: vi.fn(async () => []),
+    } as unknown as GitWorktreeManager & {
+      ensureWorktree: ReturnType<typeof vi.fn>;
+      commitAndPush: ReturnType<typeof vi.fn>;
+    };
+
+    let capturedExecReq: TurnExecutionRequest | null = null;
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: true,
+      worktreeManager: mockWorktreeManager,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      turnExecutor: {
+        async executeTurn(req) {
+          capturedExecReq = req;
+          return { status: 'completed', finalText: 'PAT isolated' };
+        },
+      },
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest(
+      makeDispatchTurn({
+        requestId: 'req-pat-1',
+        sessionId: 'sess-pat',
+        turnId: 'turn-pat-1',
+        githubPat: 'ghp_worktree_secret_pat',
+        env: {
+          AGENTMESH_GIT_PAT: 'ghp_env_fallback_pat',
+          SAFE_VAR: 'keep-me',
+        },
+      }),
+    );
+
+    const turnRes = await server.waitForMessage(
+      'turn_result',
+      (m) => m.turnId === 'turn-pat-1',
+    );
+    expect(turnRes.status).toBe('completed');
+    expect(mockWorktreeManager.ensureWorktree).toHaveBeenCalledTimes(1);
+    expect(mockWorktreeManager.ensureWorktree.mock.calls[0]?.[0]).toMatchObject({
+      pat: 'ghp_worktree_secret_pat',
+    });
+    expect(capturedExecReq).not.toBeNull();
+    expect('githubPat' in (capturedExecReq as object)).toBe(false);
+    expect((capturedExecReq as TurnExecutionRequest).githubPat).toBeUndefined();
+    expect((capturedExecReq as TurnExecutionRequest).env?.AGENTMESH_GIT_PAT).toBeUndefined();
+    expect((capturedExecReq as TurnExecutionRequest).env?.SAFE_VAR).toBe('keep-me');
+
+    // Default shipActionHandler forwards req.githubPat to commitAndPush
+    server.sendToLatest({
+      type: 'request_ship_action',
+      requestId: 'ship-pat-push-1',
+      shipRunId: 'ship-run-pat',
+      sessionId: 'sess-pat',
+      worktreePath: path.join(testWorkspaceRoot, 'sessions', 'sess-pat'),
+      branchName: 'mesh/sess-pat',
+      baseBranch: 'main',
+      action: 'push',
+      githubPat: 'ghp_ship_push_pat',
+      policy: {
+        mode: 'pr_only',
+        defaultBaseBranch: 'main',
+        requireCiPass: true,
+        autoFixCi: true,
+        maxCiFixAttempts: 3,
+        squashMerge: true,
+        deleteBranchOnMerge: true,
+        releaseBump: 'patch',
+        tagPrefix: 'v',
+        createGithubRelease: false,
+      },
+    });
+
+    const shipRes = await server.waitForMessage(
+      'command_result',
+      (m) => m.requestId === 'ship-pat-push-1',
+    );
+    expect(shipRes.exitCode).toBe(0);
+    expect(mockWorktreeManager.commitAndPush).toHaveBeenCalledTimes(1);
+    expect(mockWorktreeManager.commitAndPush.mock.calls[0]?.[3]).toBe('ghp_ship_push_pat');
   });
 });

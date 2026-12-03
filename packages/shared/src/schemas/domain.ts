@@ -13,6 +13,17 @@ export type RoutingTier = z.infer<typeof RoutingTierSchema>;
 export const SessionModeSchema = z.enum(['interactive', 'grill_me', 'autopilot']);
 export type SessionMode = z.infer<typeof SessionModeSchema>;
 
+/**
+ * Normalizes legacy `'interactive'` sessions to Plan mode (`'grill_me'`).
+ */
+export function normalizeSessionMode(mode: SessionMode | null | undefined): 'grill_me' | 'autopilot' {
+  return mode === 'autopilot' ? 'autopilot' : 'grill_me';
+}
+
+export function isAutopilotMode(mode: SessionMode | null | undefined): boolean {
+  return mode === 'autopilot';
+}
+
 export const SessionPhaseSchema = z.enum([
   'chat',
   'grill_me',
@@ -426,6 +437,43 @@ export const AttachmentSchema = z.object({
 });
 export type Attachment = z.infer<typeof AttachmentSchema>;
 
+export const MessageActivityThoughtSchema = z.object({
+  id: z.string().min(1),
+  kind: z.literal('thought'),
+  text: z.string(),
+  timestamp: z.string().datetime(),
+});
+export type MessageActivityThought = z.infer<typeof MessageActivityThoughtSchema>;
+
+export const MessageActivityNoteSchema = z.object({
+  id: z.string().min(1),
+  kind: z.literal('note'),
+  text: z.string(),
+  timestamp: z.string().datetime(),
+});
+export type MessageActivityNote = z.infer<typeof MessageActivityNoteSchema>;
+
+export const MessageActivityToolSchema = z.object({
+  id: z.string().min(1),
+  kind: z.literal('tool'),
+  toolCallId: z.string().min(1),
+  toolName: z.string().min(1),
+  status: ToolEventStatusSchema,
+  input: z.unknown().optional(),
+  output: z.unknown().optional(),
+  error: z.string().nullable().optional(),
+  durationMs: z.number().int().nonnegative().nullable().optional(),
+  timestamp: z.string().datetime(),
+});
+export type MessageActivityTool = z.infer<typeof MessageActivityToolSchema>;
+
+export const MessageActivityItemSchema = z.discriminatedUnion('kind', [
+  MessageActivityThoughtSchema,
+  MessageActivityNoteSchema,
+  MessageActivityToolSchema,
+]);
+export type MessageActivityItem = z.infer<typeof MessageActivityItemSchema>;
+
 export const MessageSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
@@ -437,6 +485,8 @@ export const MessageSchema = z.object({
   accountId: z.string().nullable().optional(),
   model: z.string().nullable().optional(),
   attachments: z.array(AttachmentSchema).default([]),
+  activity: z.array(MessageActivityItemSchema).default([]),
+  turnDurationMs: z.number().int().nonnegative().nullable().optional(),
   metadata: z.record(z.string(), z.unknown()).default({}),
   createdAt: z.string().datetime(),
 });

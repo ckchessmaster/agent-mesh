@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { TurnUsageSummary } from '@agentmesh/shared';
+import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
 import {
   sanitizeProfileSegment,
   type CliHarnessAdapter,
@@ -89,12 +89,10 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       args.push('--model', request.model.trim());
     }
 
-    if (request.mode === 'autopilot') {
+    if (isAutopilotMode(request.mode)) {
       args.push('--dangerously-skip-permissions');
-    } else if (request.mode === 'grill_me') {
-      args.push('--permission-mode', 'plan');
     } else {
-      args.push('--permission-mode', 'default');
+      args.push('--permission-mode', 'plan');
     }
 
     if (prompt.startsWith('-')) {
@@ -148,7 +146,9 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
 
   createOutputParser(ctx: HarnessParserContext): HarnessOutputParser {
     const { request, emit, messageId } = ctx;
-    const textChunks: string[] = [];
+    let currentStepChunks: string[] = [];
+    const completedSteps: string[] = [];
+    let postToolSteps: string[] = [];
     const thoughtChunks: string[] = [];
     const toolNamesById = new Map<string, string>();
 
@@ -158,7 +158,46 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
     let resultText: string | undefined;
     let errorMessage: string | null = null;
     let sawStreamDeltas = false;
+    let sawAnyTool = false;
+    let sawToolSinceLastText = false;
     let toolSeq = 0;
+
+    const commitCurrentStep = () => {
+      if (currentStepChunks.length > 0) {
+        const text = currentStepChunks.join('').trim();
+        if (text) {
+          completedSteps.push(text);
+          postToolSteps.push(text);
+        }
+        currentStepChunks = [];
+      }
+      sawStreamDeltas = false;
+    };
+
+    const onToolBoundary = () => {
+      commitCurrentStep();
+      sawAnyTool = true;
+      sawToolSinceLastText = true;
+      postToolSteps = [];
+    };
+
+    const emitTextDelta = (delta: string, isRawLine = false) => {
+      const needsStepSeparator =
+        currentStepChunks.length === 0 &&
+        postToolSteps.length > 0 &&
+        !sawToolSinceLastText;
+      sawToolSinceLastText = false;
+      const emittedDelta = isRawLine ? `${delta}\n` : delta;
+      currentStepChunks.push(emittedDelta);
+      emit({
+        type: 'assistant_delta',
+        sessionId: request.sessionId,
+        turnId: request.turnId,
+        messageId,
+        delta: needsStepSeparator ? `\n\n${emittedDelta}` : emittedDelta,
+        timestamp: new Date().toISOString(),
+      });
+    };
 
     const emitUsageOnce = (usage: TurnUsageSummary, durationMs?: number) => {
       latestUsage = usage;
@@ -185,6 +224,7 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
     };
 
     const handleToolUseBlock = (block: JsonRecord) => {
+      onToolBoundary();
       toolSeq += 1;
       const toolCallId =
         asString(block.id) ?? asString(block.tool_use_id) ?? `claude-tool-${toolSeq}`;
@@ -238,15 +278,7 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
         }
 
         if (!trimmed.startsWith('{')) {
-          textChunks.push(rawLine);
-          emit({
-            type: 'assistant_delta',
-            sessionId: request.sessionId,
-            turnId: request.turnId,
-            messageId,
-            delta: `${rawLine}\n`,
-            timestamp: new Date().toISOString(),
-          });
+          emitTextDelta(rawLine, true);
           return;
         }
 
@@ -254,15 +286,7 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
         try {
           parsed = JSON.parse(trimmed);
         } catch {
-          textChunks.push(rawLine);
-          emit({
-            type: 'assistant_delta',
-            sessionId: request.sessionId,
-            turnId: request.turnId,
-            messageId,
-            delta: `${rawLine}\n`,
-            timestamp: new Date().toISOString(),
-          });
+          emitTextDelta(rawLine, true);
           return;
         }
 
@@ -294,15 +318,7 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
               const text = asString(delta.text);
               if (text) {
                 sawStreamDeltas = true;
-                textChunks.push(text);
-                emit({
-                  type: 'assistant_delta',
-                  sessionId: request.sessionId,
-                  turnId: request.turnId,
-                  messageId,
-                  delta: text,
-                  timestamp: new Date().toISOString(),
-                });
+                emitTextDelta(text);
               }
             } else if (delta && deltaType === 'thinking_delta') {
               const thinking = asString(delta.thinking);
@@ -333,15 +349,11 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
               if (blockType === 'text') {
                 const text = asString(block.text);
                 if (text && !sawStreamDeltas) {
-                  textChunks.push(text);
-                  emit({
-                    type: 'assistant_delta',
-                    sessionId: request.sessionId,
-                    turnId: request.turnId,
-                    messageId,
-                    delta: text,
-                    timestamp: new Date().toISOString(),
-                  });
+                  if (currentStepChunks.length > 0) {
+                    commitCurrentStep();
+                  }
+                  emitTextDelta(text);
+                  commitCurrentStep();
                 }
               } else if (blockType === 'thinking') {
                 const thinking = asString(block.thinking) ?? asString(block.text);
@@ -360,16 +372,10 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
               }
             }
           } else if (typeof content === 'string' && content && !sawStreamDeltas) {
-            textChunks.push(content);
-            emit({
-              type: 'assistant_delta',
-              sessionId: request.sessionId,
-              turnId: request.turnId,
-              messageId,
-              delta: content,
-              timestamp: new Date().toISOString(),
-            });
+            emitTextDelta(content);
           }
+
+          commitCurrentStep();
 
           const usage = parseUsageRecord(message.usage ?? root.usage);
           if (usage) {
@@ -422,16 +428,9 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
             errorMessage = resStr ?? asString(root.error) ?? 'Claude CLI reported an error';
           } else if (resStr && resStr.trim().length > 0) {
             resultText = resStr;
-            if (textChunks.length === 0) {
-              textChunks.push(resStr);
-              emit({
-                type: 'assistant_delta',
-                sessionId: request.sessionId,
-                turnId: request.turnId,
-                messageId,
-                delta: resStr,
-                timestamp: new Date().toISOString(),
-              });
+            if (currentStepChunks.length === 0 && completedSteps.length === 0) {
+              emitTextDelta(resStr);
+              commitCurrentStep();
             }
           }
           return;
@@ -448,8 +447,13 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       },
 
       finalize(): HarnessParseSummary {
-        const combinedText = textChunks.join('').trim();
-        const finalText = combinedText || resultText?.trim() || '';
+        commitCurrentStep();
+        const finalText = sawAnyTool
+          ? postToolSteps.join('\n\n') ||
+            resultText?.trim() ||
+            completedSteps[completedSteps.length - 1] ||
+            ''
+          : completedSteps.join('\n\n') || resultText?.trim() || '';
         const thought = thoughtChunks.join('').trim() || null;
 
         if (latestUsage && !emittedUsage) {

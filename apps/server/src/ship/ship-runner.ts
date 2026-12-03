@@ -542,6 +542,7 @@ export class ShipRunner {
     const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
     const prTitle = opts.prTitle?.trim() || session.title || `Ship ${run.branchName}`;
     const commitMsg = opts.commitMessage?.trim() || prTitle;
+    const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
 
     try {
       // 1. Commit & push branch on runner
@@ -553,6 +554,7 @@ export class ShipRunner {
         baseBranch,
         action: 'push',
         policy,
+        ...(pat ? { githubPat: pat } : {}),
         prTitle: commitMsg,
       });
 
@@ -571,6 +573,7 @@ export class ShipRunner {
         baseBranch,
         action: 'create_pr',
         policy,
+        ...(pat ? { githubPat: pat } : {}),
         prTitle,
         ...(opts.prBody ? { prBody: opts.prBody } : {}),
       });
@@ -835,6 +838,7 @@ export class ShipRunner {
     }
 
     const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
+    const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
     const pushRes = await this.deps.runnerDispatcher.requestShipAction({
       shipRunId: run.id,
       sessionId: session.id,
@@ -843,6 +847,7 @@ export class ShipRunner {
       baseBranch,
       action: 'push',
       policy,
+      ...(pat ? { githubPat: pat } : {}),
       prTitle: `fix: automated ship fix attempt ${run.ciFixAttempts}`,
     });
 
@@ -1011,6 +1016,7 @@ export class ShipRunner {
     worktreePath: string,
   ): Promise<ShipRunDto> {
     const baseBranch = policy.releaseBranch || policy.defaultBaseBranch || repo.defaultBranch || 'main';
+    const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
 
     const releaseRes = await this.deps.runnerDispatcher.requestShipAction({
       shipRunId: run.id,
@@ -1020,6 +1026,7 @@ export class ShipRunner {
       baseBranch,
       action: 'create_release',
       policy,
+      ...(pat ? { githubPat: pat } : {}),
       ...(run.prNumber ? { prNumber: run.prNumber } : {}),
     });
 

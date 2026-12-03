@@ -210,10 +210,8 @@ async function resolvePat(
     }
   }
 
-  // Optional direct extension field (e.g. direct tests or future RPC extension)
-  const maybeDirectPat = (req as ServerRequestShipActionMessage & { githubPat?: string }).githubPat;
-  if (typeof maybeDirectPat === 'string' && maybeDirectPat.trim().length > 0) {
-    return maybeDirectPat.trim();
+  if (typeof req.githubPat === 'string' && req.githubPat.trim().length > 0) {
+    return req.githubPat.trim();
   }
 
   // Dedicated repo PAT environment fallbacks — intentionally NEVER reads COPILOT_GITHUB_TOKEN

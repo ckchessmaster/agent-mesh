@@ -7,11 +7,21 @@ export interface SessionEventEnvelope {
 
 export type SessionEventListener = (envelope: SessionEventEnvelope) => void;
 
+interface SessionReplayBuffer {
+  turnId: string;
+  events: SessionEventEnvelope[];
+  active: boolean;
+}
+
+const MAX_REPLAY_EVENTS_PER_SESSION = 1000;
+
 /**
- * In-process pub/sub event bus for live SSE streaming of session turn events.
+ * In-process pub/sub event bus for live SSE streaming of session turn events,
+ * with a bounded per-session replay buffer for active turns and Last-Event-ID catch-up.
  */
 export class SessionEventBus {
   private readonly listeners = new Map<string, Set<SessionEventListener>>();
+  private readonly buffers = new Map<string, SessionReplayBuffer>();
   private seq = 0;
 
   publish(sessionId: string, event: RunnerTurnEvent): SessionEventEnvelope {
@@ -26,6 +36,8 @@ export class SessionEventBus {
       },
     };
 
+    this.recordInBuffer(sessionId, envelope);
+
     const set = this.listeners.get(sessionId);
     if (set) {
       for (const listener of set) {
@@ -38,6 +50,24 @@ export class SessionEventBus {
     }
 
     return envelope;
+  }
+
+  getReplayEvents(sessionId: string, afterEventId?: string | null): SessionEventEnvelope[] {
+    const buffer = this.buffers.get(sessionId);
+    if (!buffer || buffer.events.length === 0) {
+      return [];
+    }
+
+    const trimmedAfterId = afterEventId?.trim();
+    if (trimmedAfterId) {
+      const idx = buffer.events.findIndex((env) => env.id === trimmedAfterId);
+      if (idx >= 0) {
+        return buffer.events.slice(idx + 1);
+      }
+      return buffer.active ? [...buffer.events] : [];
+    }
+
+    return buffer.active ? [...buffer.events] : [];
   }
 
   subscribe(sessionId: string, listener: SessionEventListener): () => void {
@@ -71,5 +101,59 @@ export class SessionEventBus {
 
   clear(): void {
     this.listeners.clear();
+    this.buffers.clear();
+  }
+
+  private recordInBuffer(sessionId: string, envelope: SessionEventEnvelope): void {
+    const { event } = envelope;
+    let buffer = this.buffers.get(sessionId);
+
+    if (event.type === 'turn_started') {
+      if (!buffer || buffer.turnId !== event.turnId || !buffer.active) {
+        buffer = {
+          turnId: event.turnId,
+          events: [],
+          active: true,
+        };
+        this.buffers.set(sessionId, buffer);
+      }
+      this.pushBounded(buffer, envelope);
+      return;
+    }
+
+    if (
+      event.type === 'turn_completed' ||
+      event.type === 'turn_failed' ||
+      event.type === 'turn_cancelled'
+    ) {
+      if (!buffer) {
+        buffer = {
+          turnId: event.turnId,
+          events: [],
+          active: false,
+        };
+        this.buffers.set(sessionId, buffer);
+      }
+      this.pushBounded(buffer, envelope);
+      buffer.active = false;
+      return;
+    }
+
+    if (!buffer) {
+      buffer = {
+        turnId: event.turnId,
+        events: [],
+        active: false,
+      };
+      this.buffers.set(sessionId, buffer);
+    }
+    this.pushBounded(buffer, envelope);
+  }
+
+  private pushBounded(buffer: SessionReplayBuffer, envelope: SessionEventEnvelope): void {
+    buffer.events.push(envelope);
+    if (buffer.events.length > MAX_REPLAY_EVENTS_PER_SESSION) {
+      buffer.events.splice(0, buffer.events.length - MAX_REPLAY_EVENTS_PER_SESSION);
+    }
   }
 }

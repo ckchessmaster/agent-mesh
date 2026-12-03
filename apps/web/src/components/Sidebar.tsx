@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { isAutopilotMode } from '@agentmesh/shared';
 import {
   Archive,
   ArchiveRestore,
@@ -177,16 +178,15 @@ export function Sidebar({
             </div>
             <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
               {repo && <span className="max-w-[85px] truncate">{repo.name}</span>}
-              {session.mode === 'grill_me' && (
-                <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1 text-amber-400">
-                  <Sparkles className="h-2.5 w-2.5" />
-                  grill
-                </span>
-              )}
-              {session.mode === 'autopilot' && (
+              {isAutopilotMode(session.mode) ? (
                 <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1 text-emerald-400">
                   <Rocket className="h-2.5 w-2.5" />
-                  auto
+                  Autopilot
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1 text-amber-400">
+                  <Sparkles className="h-2.5 w-2.5" />
+                  Plan
                 </span>
               )}
               {session.branchName && (

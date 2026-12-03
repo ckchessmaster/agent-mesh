@@ -13,7 +13,7 @@ import type {
   ShipStatusResponse,
 } from '../api/types';
 import { createInitialStreamState } from '../hooks/streamReducer';
-import { ChatView } from './ChatView';
+import { ActivityBlock, ChatView } from './ChatView';
 import {
   appendTerminalOutput,
   CliLoginModal,
@@ -21,6 +21,7 @@ import {
   stripAnsi,
 } from './CliLoginModal';
 import { Composer } from './Composer';
+import { NewSessionModal } from './NewSessionModal';
 import { ProjectDashboard } from './ProjectDashboard';
 import { RepoModal } from './RepoModal';
 import { ReposView } from './ReposView';
@@ -224,21 +225,24 @@ describe('UI component render checks', () => {
     expect(html).toContain('<strong>PWA</strong>');
   });
 
-  it('consolidates duplicate started/completed persisted toolEvents in ChatView', () => {
+  it('consolidates duplicate started/completed persisted toolEvents into collapsible ActivityBlock and resolves friendly provider names', () => {
+    const uuidProviderId = '55d4f105-9826-4c3b-a09d-1234567890ab';
     const html = renderToStaticMarkup(
       <ChatView
         session={{ ...sampleSession, status: 'idle' }}
         repo={sampleRepo}
         reposCount={1}
+        providerNameById={{ [uuidProviderId]: 'Copilot Pro' }}
         messages={[
           {
             id: 'm1',
             sessionId: 'sess-1',
             role: 'assistant',
-            content: '',
+            content: 'Finished checking pods.',
             attachments: [],
-            providerId: 'agy-1',
+            providerId: uuidProviderId,
             modelId: 'gemini-pro-orchestrator-neon',
+            turnDurationMs: 134_000,
             createdAt: '2026-12-01T15:00:00.000Z',
             toolEvents: [
               {
@@ -273,14 +277,61 @@ describe('UI component render checks', () => {
       />,
     );
 
-    expect(html.match(/run_command/g)).toHaveLength(1);
+    expect(html).toContain('Copilot Pro');
+    expect(html).not.toContain(uuidProviderId);
+    expect(html).toContain('Worked 2m 14s · 1 tool call');
+    expect(html).toContain('· 1 failed');
+    expect(html).toContain('Finished checking pods.');
     expect(html).not.toContain('animate-spin');
+
+    const expandedHtml = renderToStaticMarkup(
+      <ActivityBlock
+        streaming={false}
+        durationMs={12_000}
+        defaultExpanded={true}
+        items={[
+          { id: 'n1', kind: 'note', text: 'Inspecting components first', timestamp: '2026-12-01T15:00:00.000Z' },
+          {
+            id: 't1',
+            kind: 'tool',
+            toolCallId: 'tc1',
+            toolName: 'view',
+            status: 'completed',
+            input: { path: 'apps/web/src/App.tsx' },
+            timestamp: '2026-12-01T15:00:00.000Z',
+          },
+          {
+            id: 't2',
+            kind: 'tool',
+            toolCallId: 'tc2',
+            toolName: 'view',
+            status: 'completed',
+            input: { path: 'apps/web/src/components/ChatView.tsx' },
+            timestamp: '2026-12-01T15:00:01.000Z',
+          },
+          {
+            id: 't3',
+            kind: 'tool',
+            toolCallId: 'tc3',
+            toolName: 'bash',
+            status: 'completed',
+            input: { command: 'npm run typecheck' },
+            timestamp: '2026-12-01T15:00:02.000Z',
+          },
+        ]}
+      />,
+    );
+
+    expect(expandedHtml).toContain('Worked 12.0s · 3 tool calls');
+    expect(expandedHtml).toContain('Inspecting components first');
+    expect(expandedHtml).toContain('Explored 2 files');
+    expect(expandedHtml).toContain('npm run typecheck');
   });
 
-  it('renders Composer with mode chips, Homelab K8s toggle, Stop and Queue / Steer when running', () => {
+  it('renders Composer with 2-mode Plan / Autopilot chips, Homelab K8s toggle, Stop and Queue / Steer when running', () => {
     const html = renderToStaticMarkup(
       <Composer
-        session={sampleSession}
+        session={{ ...sampleSession, mode: 'interactive' }}
         providerStatuses={[sampleProviderStatus]}
         isRunning={true}
         onSend={vi.fn(async () => {})}
@@ -291,11 +342,29 @@ describe('UI component render checks', () => {
       />,
     );
 
-    expect(html).toContain('/grill-me');
+    expect(html).toContain('Plan');
     expect(html).toContain('Autopilot');
+    expect(html).not.toContain('>Chat<');
+    expect(html).toContain('bg-amber-500/20 text-amber-400');
     expect(html).toContain('Homelab K8s (RO)');
     expect(html).toContain('Queue / Steer');
     expect(html).toContain('Stop');
+
+    const modalHtml = renderToStaticMarkup(
+      <NewSessionModal
+        projects={[]}
+        defaultProjectId={null}
+        repos={[sampleRepo]}
+        defaultRepoId={sampleRepo.id}
+        providerStatuses={[sampleProviderStatus]}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onRequestAddRepo={vi.fn()}
+      />,
+    );
+    expect(modalHtml).toContain('Plan');
+    expect(modalHtml).toContain('Autopilot');
+    expect(modalHtml).not.toContain('>Chat<');
   });
 
   it('renders SideDrawer Ship stepper and Spec Execute in Autopilot card', () => {

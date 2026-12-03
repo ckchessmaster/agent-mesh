@@ -6,6 +6,7 @@ import type {
   DiscoveredModel,
   GitFileChange,
   HarnessType,
+  MessageActivityItem,
   MessageRole,
   ProjectContextSelection,
   ProjectLink,
@@ -441,6 +442,8 @@ export interface MessageDto {
   providerId: string | null;
   modelId: string | null;
   toolEvents: ToolEvent[];
+  activity?: MessageActivityItem[];
+  turnDurationMs?: number | null;
   createdAt: string;
 }
 

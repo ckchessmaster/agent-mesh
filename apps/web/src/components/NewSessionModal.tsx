@@ -46,7 +46,7 @@ export function NewSessionModal({
   const [projectId, setProjectId] = useState<string>(defaultProjectId ?? '');
   const [repoId, setRepoId] = useState<string>(defaultRepoId ?? '');
   const [title, setTitle] = useState('');
-  const [mode, setMode] = useState<SessionMode>('interactive');
+  const [mode, setMode] = useState<SessionMode>('grill_me');
   const [routingOverride, setRoutingOverride] = useState<string>('');
   const [shipMode, setShipMode] = useState<ShipPolicyMode>('pr_only');
   const [homelabEnabled, setHomelabEnabled] = useState(false);
@@ -125,22 +125,18 @@ export function NewSessionModal({
 
     try {
       const trimmedInitial = initialMessage.trim();
-      const formattedInitial =
-        trimmedInitial && mode === 'grill_me' && !trimmedInitial.startsWith('/grill-me')
-          ? `/grill-me ${trimmedInitial}`
-          : trimmedInitial || undefined;
 
       const res = await apiClient.createSession({
         projectId: projectId || null,
         repoId: repoId || null,
         title: title.trim() || undefined,
         mode,
-        phase: mode === 'grill_me' ? 'grill_me' : mode === 'autopilot' ? 'implement' : 'chat',
+        phase: mode === 'autopilot' ? 'implement' : 'grill_me',
         routingOverride: routingOverride || null,
         homelabContextEnabled: homelabEnabled,
         shipPolicy: repoId ? { mode: shipMode } : null,
         projectContextSelection: projectId ? contextSelection : undefined,
-        initialMessage: formattedInitial,
+        initialMessage: trimmedInitial || undefined,
       });
       onCreated(res.session);
     } catch (err) {
@@ -252,11 +248,20 @@ export function NewSessionModal({
 
           <div>
             <span className="mb-1.5 block font-medium text-[var(--text-secondary)]">Mode</span>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 gap-2">
               {[
-                { value: 'interactive' as const, label: 'Chat', icon: MessageSquarePlus },
-                { value: 'grill_me' as const, label: '/grill-me', icon: Sparkles },
-                { value: 'autopilot' as const, label: 'Autopilot', icon: Rocket },
+                {
+                  value: 'grill_me' as const,
+                  label: 'Plan',
+                  subtitle: 'Read-only planning & discussion',
+                  icon: Sparkles,
+                },
+                {
+                  value: 'autopilot' as const,
+                  label: 'Autopilot',
+                  subtitle: 'Edits, commands & builds',
+                  icon: Rocket,
+                },
               ].map((opt) => {
                 const Icon = opt.icon;
                 const active = mode === opt.value;
@@ -265,14 +270,19 @@ export function NewSessionModal({
                     key={opt.value}
                     type="button"
                     onClick={() => setMode(opt.value)}
-                    className={`flex items-center justify-center gap-1.5 rounded-xl border py-2 font-medium transition ${
+                    className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border px-3 py-2 font-medium transition ${
                       active
-                        ? 'border-indigo-500 bg-indigo-500/15 text-indigo-400'
+                        ? opt.value === 'grill_me'
+                          ? 'border-amber-500/60 bg-amber-500/15 text-amber-400'
+                          : 'border-emerald-500/60 bg-emerald-500/15 text-emerald-400'
                         : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
                     }`}
                   >
-                    <Icon className="h-3.5 w-3.5" />
-                    {opt.label}
+                    <span className="inline-flex items-center gap-1.5">
+                      <Icon className="h-3.5 w-3.5" />
+                      {opt.label}
+                    </span>
+                    <span className="text-[10px] font-normal opacity-80">{opt.subtitle}</span>
                   </button>
                 );
               })}
@@ -492,7 +502,7 @@ export function NewSessionModal({
               rows={3}
               value={initialMessage}
               onChange={(e) => setInitialMessage(e.target.value)}
-              placeholder="Start working right away or leave blank to chat interactively…"
+              placeholder="Start working right away or leave blank to plan first…"
               className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3 text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
             />
           </label>
