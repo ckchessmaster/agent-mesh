@@ -15,9 +15,11 @@ import {
 import { apiClient } from '../api/client';
 import type { ProviderStatusItem, SessionDto } from '../api/types';
 import {
+  ATTACHMENT_FILE_ACCEPT,
   buildRoutingOptions,
-  extractClipboardImageFiles,
+  extractClipboardFiles,
   resolveRoutingLabel,
+  type PendingAttachment,
 } from '../utils/composer';
 
 export interface ComposerProps {
@@ -34,15 +36,6 @@ export interface ComposerProps {
   onChangeRouting: (routingOverride: string | null) => Promise<void>;
   onToggleHomelab: (enabled: boolean) => Promise<void>;
   onCancel: () => Promise<void>;
-}
-
-interface PendingAttachment {
-  localId: string;
-  filename: string;
-  previewUrl: string | null;
-  uploading: boolean;
-  attachment?: Attachment;
-  error?: string;
 }
 
 const MODE_CHIPS: Array<{ value: 'grill_me' | 'autopilot'; label: string; icon: 'plan' | 'auto' }> = [
@@ -103,13 +96,15 @@ export function Composer({
   }, [modelMenuOpen]);
 
   // Cleanup preview object URLs on unmount
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  pendingAttachmentsRef.current = pendingAttachments;
   useEffect(() => {
     return () => {
-      for (const item of pendingAttachments) {
+      for (const item of pendingAttachmentsRef.current) {
         if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       }
     };
-  }, [pendingAttachments]);
+  }, []);
 
   if (!session) return null;
 
@@ -156,10 +151,10 @@ export function Composer({
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const imageFiles = extractClipboardImageFiles(e.clipboardData?.items);
-    if (imageFiles.length > 0) {
+    const pastedFiles = extractClipboardFiles(e.clipboardData?.items);
+    if (pastedFiles.length > 0) {
       e.preventDefault();
-      void uploadFiles(imageFiles);
+      void uploadFiles(pastedFiles);
     }
   };
 
@@ -414,7 +409,7 @@ export function Composer({
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*,.txt,.md,.json,.yaml,.yml,.log"
+            accept={ATTACHMENT_FILE_ACCEPT}
             multiple
             className="hidden"
             onChange={(e) => {

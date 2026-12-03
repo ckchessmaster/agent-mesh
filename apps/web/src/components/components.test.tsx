@@ -13,6 +13,7 @@ import type {
   ShipStatusResponse,
 } from '../api/types';
 import { createInitialStreamState } from '../hooks/streamReducer';
+import { extractClipboardFiles, extractClipboardImageFiles } from '../utils/composer';
 import { ActivityBlock, ChatView } from './ChatView';
 import {
   appendTerminalOutput,
@@ -1000,5 +1001,36 @@ describe('UI component render checks', () => {
       />,
     );
     expect(drawerPromoteHtml).toContain('Promote to Project');
+  });
+
+  it('renders NewSessionModal with file upload button and clipboard paste support', () => {
+    const modalHtml = renderToStaticMarkup(
+      <NewSessionModal
+        projects={[]}
+        defaultProjectId={null}
+        repos={[sampleRepo]}
+        defaultRepoId={sampleRepo.id}
+        providerStatuses={[sampleProviderStatus]}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onRequestAddRepo={vi.fn()}
+      />,
+    );
+
+    expect(modalHtml).toContain('Initial Prompt (optional)');
+    expect(modalHtml).toContain('Attach File');
+    expect(modalHtml).toContain('paste screenshots');
+    expect(modalHtml).toContain('type="file"');
+
+    const imgFile = new File(['png'], 'screenshot.png', { type: 'image/png' });
+    const txtFile = new File(['hello'], 'notes.txt', { type: 'text/plain' });
+    const fakeItems = [
+      { kind: 'string', type: 'text/plain', getAsFile: () => null },
+      { kind: 'file', type: 'image/png', getAsFile: () => imgFile },
+      { kind: 'file', type: 'text/plain', getAsFile: () => txtFile },
+    ];
+
+    expect(extractClipboardFiles(fakeItems)).toEqual([imgFile, txtFile]);
+    expect(extractClipboardImageFiles(fakeItems)).toEqual([imgFile]);
   });
 });

@@ -52,14 +52,29 @@ export function resolveRoutingLabel(
   return routingOverride;
 }
 
-export function extractClipboardImageFiles(
-  items: DataTransferItemList | ArrayLike<{ kind: string; type: string; getAsFile(): File | null }> | null | undefined,
+export const ATTACHMENT_FILE_ACCEPT = 'image/*,.txt,.md,.json,.yaml,.yml,.log,.pdf,.csv,.xml';
+
+export interface PendingAttachment {
+  localId: string;
+  filename: string;
+  previewUrl: string | null;
+  uploading: boolean;
+  attachment?: import('@agentmesh/shared').Attachment;
+  error?: string;
+}
+
+export function extractClipboardFiles(
+  items:
+    | DataTransferItemList
+    | ArrayLike<{ kind: string; type: string; getAsFile(): File | null }>
+    | null
+    | undefined,
 ): File[] {
   if (!items) return [];
   const files: File[] = [];
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
-    if (!item || item.kind !== 'file' || !item.type.startsWith('image/')) {
+    if (!item || item.kind !== 'file') {
       continue;
     }
     const file = item.getAsFile();
@@ -68,4 +83,10 @@ export function extractClipboardImageFiles(
     }
   }
   return files;
+}
+
+export function extractClipboardImageFiles(
+  items: DataTransferItemList | ArrayLike<{ kind: string; type: string; getAsFile(): File | null }> | null | undefined,
+): File[] {
+  return extractClipboardFiles(items).filter((file) => file.type.startsWith('image/'));
 }

@@ -248,9 +248,20 @@ export class SessionOrchestrator {
     const shortId = sessionId.slice(0, 8);
     const mode: SessionMode = input.mode ?? 'interactive';
     const phase: SessionPhase = input.phase ?? (mode === 'grill_me' ? 'grill_me' : 'chat');
+    const trimmedInitial = input.initialMessage?.trim() ?? '';
+    const initialAttachments = input.attachments ?? [];
+    const hasInitialDispatch = trimmedInitial.length > 0 || initialAttachments.length > 0;
+    const defaultAttachmentTitle =
+      initialAttachments.length === 1
+        ? `Attached: ${initialAttachments[0]!.filename}`.slice(0, 80)
+        : `Attached ${initialAttachments.length} files`;
     const title =
       input.title?.trim() ||
-      (input.initialMessage ? input.initialMessage.trim().slice(0, 80) : `Session ${shortId}`);
+      (trimmedInitial
+        ? trimmedInitial.slice(0, 80)
+        : initialAttachments.length > 0
+          ? defaultAttachmentTitle
+          : `Session ${shortId}`);
     const branchName = repo ? (input.branchName ?? `agentmesh/${shortId}`) : null;
     const worktreePath = repo
       ? (input.worktreePath ?? `/workspaces/sessions/${sessionId}`)
@@ -278,10 +289,11 @@ export class SessionOrchestrator {
       projectContextSelection: input.projectContextSelection ?? null,
     });
 
-    if (input.initialMessage && input.initialMessage.trim().length > 0) {
+    if (hasInitialDispatch) {
+      const dispatchContent = trimmedInitial || '(Attached screenshot)';
       const initialDispatch = await this.sendMessage(session.id, {
-        content: input.initialMessage,
-        attachments: input.attachments,
+        content: dispatchContent,
+        attachments: initialAttachments,
       });
       return { session: initialDispatch.session, initialDispatch };
     }
