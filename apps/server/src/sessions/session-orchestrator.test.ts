@@ -5,6 +5,7 @@ import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { InMemoryPushSubscriptionStore, WebPushService } from '../notifications/webpush.js';
 import { OpenRouterBalancePoller } from '../routing/quota-health.js';
+import { stripNullBytes } from './session-store.js';
 import type {
   DispatchTurnOptions,
   RunnerCommandResultMessage,
@@ -1444,6 +1445,84 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
         contentBase64: pngBytes.toString('base64'),
       },
     ]);
+
+    await app.close();
+  });
+
+  it('strips PostgreSQL-incompatible NUL bytes recursively from nested JSONB payloads', () => {
+    const cleaned = stripNullBytes({
+      content: 'build output\u0000done',
+      toolEvents: [
+        {
+          id: 't1',
+          output: 'transforming (11) \u0000react.production.js',
+          nested: { key: 'a\u0000b' },
+        },
+      ],
+      createdAt: new Date('2026-12-03T22:40:53.000Z'),
+    });
+
+    expect(cleaned.content).toBe('build outputdone');
+    expect(cleaned.toolEvents[0]?.output).toBe('transforming (11) react.production.js');
+    expect(cleaned.toolEvents[0]?.nested.key).toBe('ab');
+    expect(cleaned.createdAt).toBeInstanceOf(Date);
+  });
+
+  it('reconciles orphaned running/queued sessions on startup and catches background loop persistence errors', async () => {
+    const mockRunner = new MockRunnerDispatcher();
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+    const s1 = await app.ctx.sessionStore.create({
+      repoId: repo.id,
+      title: 'Orphaned running session',
+      phase: 'ci_fix',
+      status: 'running',
+    });
+    const s2 = await app.ctx.sessionStore.create({
+      repoId: repo.id,
+      title: 'Orphaned queued session',
+      status: 'queued',
+    });
+
+    const reconciled = await app.ctx.sessionOrchestrator.reconcileOrphanedSessions();
+    expect(reconciled).toBe(2);
+    expect((await app.ctx.sessionStore.getById(s1.id))?.status).toBe('idle');
+    expect((await app.ctx.sessionStore.getById(s2.id))?.status).toBe('idle');
+
+    // Simulate an unexpected DB failure during assistant message persistence
+    const origAppend = app.ctx.sessionStore.appendMessage.bind(app.ctx.sessionStore);
+    const appendSpy = vi
+      .spyOn(app.ctx.sessionStore, 'appendMessage')
+      .mockImplementation(async (input) => {
+        if (input.role === 'assistant') {
+          throw new Error('simulated db error');
+        }
+        return origAppend(input);
+      });
+
+    const events: RunnerTurnEvent[] = [];
+    const unsub = app.ctx.sessionEventBus.subscribe(s1.id, (env) => events.push(env.event));
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${s1.id}/messages`,
+      headers,
+      payload: { content: 'Trigger assistant persistence error' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(s1.id);
+    unsub();
+    appendSpy.mockRestore();
+
+    expect((await app.ctx.sessionStore.getById(s1.id))?.status).toBe('error');
+    const failedEvt = events.find((e) => e.type === 'turn_failed');
+    expect(failedEvt).toBeDefined();
+    if (failedEvt && failedEvt.type === 'turn_failed') {
+      expect(failedEvt.error).toContain('simulated db error');
+    }
 
     await app.close();
   });

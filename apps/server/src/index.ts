@@ -210,6 +210,7 @@ export {
   DrizzleSessionStore,
   inferArtifactKind,
   InMemorySessionStore,
+  stripNullBytes,
 } from './sessions/session-store.js';
 export type {
   AppendMessageInput,

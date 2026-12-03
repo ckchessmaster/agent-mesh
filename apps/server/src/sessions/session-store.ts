@@ -165,6 +165,35 @@ const DEFAULT_CONTEXT_SELECTION: ProjectContextSelection = {
   envKeys: [],
 };
 
+/**
+ * PostgreSQL rejects NUL bytes (`\u0000`) inside both `text` and `jsonb` columns
+ * with SQLSTATE `22P05`. Recursively strip `\u0000` before persistence.
+ */
+export function stripNullBytes<T>(value: T, seen = new WeakSet<object>()): T {
+  if (typeof value === 'string') {
+    return (value.includes('\u0000') ? value.replace(/\u0000/g, '') : value) as T;
+  }
+  if (value === null || typeof value !== 'object' || value instanceof Date) {
+    return value;
+  }
+  if (seen.has(value)) {
+    return value;
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => stripNullBytes(item, seen)) as T;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    return value;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k.includes('\u0000') ? k.replace(/\u0000/g, '') : k] = stripNullBytes(v, seen);
+  }
+  return out as T;
+}
+
 function normalizeContextSelection(
   input?: Partial<ProjectContextSelection> | null,
   fallback: ProjectContextSelection = DEFAULT_CONTEXT_SELECTION,
@@ -292,7 +321,7 @@ export class DrizzleSessionStore implements SessionStore {
         projectId: input.projectId ?? null,
         repoId: input.repoId ?? null,
         parentSessionId: input.parentSessionId ?? null,
-        title: input.title,
+        title: stripNullBytes(input.title),
         mode: input.mode ?? 'interactive',
         phase: input.phase ?? 'chat',
         status: input.status ?? 'idle',
@@ -328,7 +357,7 @@ export class DrizzleSessionStore implements SessionStore {
 
     if (input.projectId !== undefined) patch.projectId = input.projectId;
     if (input.repoId !== undefined) patch.repoId = input.repoId;
-    if (input.title !== undefined) patch.title = input.title;
+    if (input.title !== undefined) patch.title = stripNullBytes(input.title);
     if (input.mode !== undefined) patch.mode = input.mode;
     if (input.phase !== undefined) patch.phase = input.phase;
     if (input.status !== undefined) patch.status = input.status;
@@ -351,7 +380,7 @@ export class DrizzleSessionStore implements SessionStore {
         existing?.projectContextSelection ?? DEFAULT_CONTEXT_SELECTION,
       );
     }
-    if (input.queuedPrompts !== undefined) patch.queuedPrompts = input.queuedPrompts;
+    if (input.queuedPrompts !== undefined) patch.queuedPrompts = stripNullBytes(input.queuedPrompts);
     if (input.consecutiveFailures !== undefined) {
       patch.consecutiveFailures = input.consecutiveFailures;
     }
@@ -406,12 +435,12 @@ export class DrizzleSessionStore implements SessionStore {
         id: input.id ?? randomUUID(),
         sessionId: input.sessionId,
         role: input.role,
-        content: input.content,
-        attachments: input.attachments ?? [],
+        content: stripNullBytes(input.content),
+        attachments: stripNullBytes(input.attachments ?? []),
         providerId: input.providerId ?? null,
         modelId: input.modelId ?? null,
-        toolEvents: input.toolEvents ?? [],
-        activity: input.activity ?? [],
+        toolEvents: stripNullBytes(input.toolEvents ?? []),
+        activity: stripNullBytes(input.activity ?? []),
         turnDurationMs: input.turnDurationMs ?? null,
         createdAt: new Date(),
       })
@@ -447,9 +476,11 @@ export class DrizzleSessionStore implements SessionStore {
     name: string,
     input: UpsertArtifactInput,
   ): Promise<SessionArtifactDto> {
-    const existing = await this.getArtifact(sessionId, name);
+    const cleanName = stripNullBytes(name);
+    const cleanContent = stripNullBytes(input.content);
+    const existing = await this.getArtifact(sessionId, cleanName);
     const nextVersion = existing ? existing.version + 1 : 1;
-    const kind = input.kind ?? existing?.kind ?? inferArtifactKind(name);
+    const kind = input.kind ?? existing?.kind ?? inferArtifactKind(cleanName);
     const now = new Date();
 
     const rows = await this.db
@@ -457,9 +488,9 @@ export class DrizzleSessionStore implements SessionStore {
       .values({
         id: existing?.id ?? randomUUID(),
         sessionId,
-        name,
+        name: cleanName,
         kind,
-        content: input.content,
+        content: cleanContent,
         version: nextVersion,
         updatedAt: now,
       })
@@ -467,7 +498,7 @@ export class DrizzleSessionStore implements SessionStore {
         target: [sessionArtifacts.sessionId, sessionArtifacts.name],
         set: {
           kind,
-          content: input.content,
+          content: cleanContent,
           version: nextVersion,
           updatedAt: now,
         },
