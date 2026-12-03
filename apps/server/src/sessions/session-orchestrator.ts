@@ -654,8 +654,10 @@ export class SessionOrchestrator {
     const finalStatus = latest.mode === 'grill_me' ? 'waiting_user' : 'idle';
     await this.deps.sessionStore.update(sessionId, { status: finalStatus });
 
-    // Send Web Push ONLY on meaningful events (autopilot finished, waiting for user input)
-    if (this.deps.webPushService) {
+    // Send Web Push ONLY on meaningful events (autopilot finished, waiting for user input),
+    // skipping intermediate ship/ci_fix turns where ShipRunner owns completion notifications.
+    const ownedByShipLoop = latest.phase === 'ci_fix' || latest.phase === 'ship';
+    if (this.deps.webPushService && !ownedByShipLoop) {
       if (latest.mode === 'autopilot') {
         await this.deps.webPushService.sendNotification({
           title: `Autopilot finished: ${latest.title}`,
