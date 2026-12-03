@@ -324,6 +324,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   app.decorate('ctx', ctx);
 
   if (deps.startShipPoller ?? config.nodeEnv !== 'test') {
+    await sessionOrchestrator.reconcileOrphanedSessions();
     shipRunner.start();
   }
 

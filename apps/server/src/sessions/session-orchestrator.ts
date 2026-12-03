@@ -623,14 +623,57 @@ export class SessionOrchestrator {
     }
   }
 
+  /**
+   * Reconciles sessions left in `running` or `queued` after an unexpected server restart
+   * so they and any waiting `ship_runs` do not stay permanently wedged.
+   */
+  async reconcileOrphanedSessions(): Promise<number> {
+    const [runningSessions, queuedSessions] = await Promise.all([
+      this.deps.sessionStore.list({ status: 'running' }),
+      this.deps.sessionStore.list({ status: 'queued' }),
+    ]);
+
+    const seen = new Set<string>();
+    let reconciled = 0;
+
+    for (const session of [...runningSessions, ...queuedSessions]) {
+      if (seen.has(session.id) || this.activeRuns.has(session.id)) {
+        continue;
+      }
+      seen.add(session.id);
+      await this.deps.sessionStore.update(session.id, { status: 'idle' });
+      reconciled += 1;
+    }
+
+    return reconciled;
+  }
+
   private startBackgroundLoop(sessionId: string, initialWork: TurnWorkItem): void {
     this.cancelledSessions.delete(sessionId);
-    const runPromise = this.runSessionLoop(sessionId, initialWork).finally(() => {
-      if (this.activeRuns.get(sessionId) === runPromise) {
-        this.activeRuns.delete(sessionId);
-      }
-      this.activeTurnIds.delete(sessionId);
-    });
+    const runPromise = this.runSessionLoop(sessionId, initialWork)
+      .catch(async (err) => {
+        const errorMessage = err instanceof Error ? err.message : String(err);
+        const currentTurnId = this.activeTurnIds.get(sessionId) ?? initialWork.turnId;
+        try {
+          const latest = await this.deps.sessionStore.getById(sessionId);
+          if (latest) {
+            await this.handleUnrecoverableFailure(
+              latest,
+              currentTurnId,
+              `Turn execution failed unexpectedly: ${errorMessage}`,
+              'internal_error',
+            );
+          }
+        } catch {
+          // Best-effort failure recording; never crash the server process
+        }
+      })
+      .finally(() => {
+        if (this.activeRuns.get(sessionId) === runPromise) {
+          this.activeRuns.delete(sessionId);
+        }
+        this.activeTurnIds.delete(sessionId);
+      });
     this.activeRuns.set(sessionId, runPromise);
   }
 

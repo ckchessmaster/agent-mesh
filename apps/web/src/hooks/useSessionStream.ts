@@ -11,6 +11,8 @@ import {
 export type StreamConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 
 export interface UseSessionStreamCallbacks {
+  onOpen?: (info: { isReconnect: boolean }) => void;
+  onAuthCheck?: () => void;
   onArtifactUpdated?: (event: Extract<RunnerTurnEvent, { type: 'artifact_updated' }>) => void;
   onShipUpdated?: (event: Extract<RunnerTurnEvent, { type: 'ship_updated' }>) => void;
   onAssistantMessage?: (event: Extract<RunnerTurnEvent, { type: 'assistant_message' }>) => void;
@@ -44,10 +46,16 @@ export function useSessionStream(
   const tokenRef = useRef(token);
   tokenRef.current = token;
   const lastEventIdRef = useRef<string | null>(null);
+  const prevSessionIdRef = useRef<string | null>(null);
+  const hasConnectedRef = useRef(false);
 
   useEffect(() => {
-    dispatch({ type: 'reset' });
-    lastEventIdRef.current = null;
+    if (prevSessionIdRef.current !== sessionId) {
+      prevSessionIdRef.current = sessionId;
+      dispatch({ type: 'reset' });
+      lastEventIdRef.current = null;
+      hasConnectedRef.current = false;
+    }
 
     if (!sessionId) {
       setConnectionState('disconnected');
@@ -61,6 +69,11 @@ export function useSessionStream(
 
     const connect = () => {
       if (cancelled) return;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      source?.close();
       setConnectionState(attempt === 0 ? 'connecting' : 'reconnecting');
 
       const base = apiClient.buildUrl(`/api/sessions/${encodeURIComponent(sessionId)}/stream`);
@@ -78,8 +91,11 @@ export function useSessionStream(
 
       source.onopen = () => {
         if (cancelled) return;
+        const isReconnect = hasConnectedRef.current;
+        hasConnectedRef.current = true;
         attempt = 0;
         setConnectionState('connected');
+        callbacksRef.current.onOpen?.({ isReconnect });
       };
 
       const handleRawEvent = (ev: Event) => {
@@ -127,22 +143,49 @@ export function useSessionStream(
         source = null;
         attempt += 1;
         setConnectionState('reconnecting');
+        if (attempt === 1) {
+          callbacksRef.current.onAuthCheck?.();
+        }
         const delayMs = Math.min(15_000, 1000 * Math.pow(2, Math.min(attempt - 1, 4)));
         reconnectTimer = window.setTimeout(connect, delayMs);
       };
     };
 
+    const handleWakeOrOnline = () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      if (!source || source.readyState !== EventSource.OPEN) {
+        attempt = 0;
+        connect();
+      }
+    };
+
     connect();
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleWakeOrOnline);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleWakeOrOnline);
+    }
 
     return () => {
       cancelled = true;
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleWakeOrOnline);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleWakeOrOnline);
+      }
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
       }
       source?.close();
       setConnectionState('disconnected');
     };
-  }, [sessionId]);
+  }, [sessionId, token]);
 
   return {
     streamState: state,

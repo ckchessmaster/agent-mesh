@@ -427,6 +427,15 @@ function WorkspaceShell() {
     authenticated ? activeSessionId : null,
     token,
     {
+    onOpen: ({ isReconnect }) => {
+      if (isReconnect && activeSessionId) {
+        void loadSessionDetail(activeSessionId);
+        void refreshSessionsList();
+      }
+    },
+    onAuthCheck: () => {
+      void apiClient.getMe().catch(() => {});
+    },
     onTurnStarted: (ev) => {
       setSessions((prev) =>
         prev.map((s) =>
@@ -521,6 +530,51 @@ function WorkspaceShell() {
   });
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+
+  // Resync session detail & status when mobile tabs wake from background or reconnect online
+  useEffect(() => {
+    if (!authenticated || !activeSessionId) return;
+
+    const resync = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void loadSessionDetail(activeSessionId);
+      void refreshSessionsList();
+      if (rightDrawerOpen && rightDrawerTab === 'ship') {
+        void refreshShip(activeSessionId);
+      }
+    };
+
+    document.addEventListener('visibilitychange', resync);
+    window.addEventListener('online', resync);
+    return () => {
+      document.removeEventListener('visibilitychange', resync);
+      window.removeEventListener('online', resync);
+    };
+  }, [
+    authenticated,
+    activeSessionId,
+    rightDrawerOpen,
+    rightDrawerTab,
+    loadSessionDetail,
+    refreshSessionsList,
+    refreshShip,
+  ]);
+
+  // Fallback poll while a turn is active and SSE is not connected
+  useEffect(() => {
+    if (
+      !authenticated ||
+      !activeSessionId ||
+      activeSession?.status !== 'running' ||
+      connectionState === 'connected'
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void loadSessionDetail(activeSessionId);
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [authenticated, activeSessionId, activeSession?.status, connectionState, loadSessionDetail]);
   const activeRepo =
     activeSession && activeSession.repoId
       ? repos.find((r) => r.id === activeSession.repoId) ?? null
