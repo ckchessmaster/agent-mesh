@@ -535,13 +535,17 @@ export class RunnerDaemon {
         if (cloneSource) {
           const repoSlug = deriveRepoSlug(cloneSource);
           const pat = message.githubPat ?? message.env?.AGENTMESH_GIT_PAT;
+          const targetWorktreePath = await this.resolveExistingOrPersistentWorktreePath(
+            message.sessionId,
+            message.worktreePath,
+          );
           const wt = await this.worktreeManager.ensureWorktree({
             sessionId: message.sessionId,
             repoSlug,
             cloneUrl: cloneSource,
             baseBranch: message.baseBranch ?? 'main',
             branchName: message.branchName ?? `agentmesh/${message.sessionId.slice(0, 8)}`,
-            worktreePath: message.worktreePath,
+            worktreePath: targetWorktreePath,
             pat,
           });
           resolvedWorktreePath = wt.worktreePath;
@@ -654,6 +658,85 @@ export class RunnerDaemon {
     }
   }
 
+  private resolvePersistentWorktreePath(
+    sessionId: string,
+    requestedPath?: string | null,
+  ): string {
+    const trimmed = requestedPath?.trim();
+    if (!trimmed) {
+      return this.worktreeManager.getSessionWorktreePath(sessionId);
+    }
+    if (trimmed.startsWith('/worktrees/') || trimmed.startsWith('/workspaces/sessions/')) {
+      return this.worktreeManager.getSessionWorktreePath(sessionId);
+    }
+    return path.resolve(trimmed);
+  }
+
+  private async resolveExistingOrPersistentWorktreePath(
+    sessionId: string,
+    requestedPath?: string | null,
+  ): Promise<string> {
+    const persistentPath = this.resolvePersistentWorktreePath(sessionId, requestedPath);
+    try {
+      await fs.access(persistentPath);
+      return persistentPath;
+    } catch {
+      // Not yet present under workspacesRoot
+    }
+
+    const trimmed = requestedPath?.trim();
+    if (trimmed) {
+      const resolvedRaw = path.resolve(trimmed);
+      if (resolvedRaw !== persistentPath) {
+        try {
+          await fs.access(resolvedRaw);
+          return resolvedRaw;
+        } catch {
+          // Legacy ephemeral path also missing (e.g. after pod restart)
+        }
+      }
+    }
+
+    return persistentPath;
+  }
+
+  private async resolveWorktreeForOperation(options: {
+    sessionId: string;
+    requestedPath?: string | null;
+    repoRemoteUrl?: string | null;
+    baseBranch: string;
+    branchName?: string | null;
+    pat?: string;
+  }): Promise<string> {
+    const targetPath = await this.resolveExistingOrPersistentWorktreePath(
+      options.sessionId,
+      options.requestedPath,
+    );
+
+    try {
+      await fs.access(targetPath);
+      return targetPath;
+    } catch {
+      // Worktree directory does not exist on disk yet (e.g. after runner pod restart)
+    }
+
+    if (this.autoPrepareWorktree && options.repoRemoteUrl) {
+      const wt = await this.worktreeManager.ensureWorktree({
+        sessionId: options.sessionId,
+        repoSlug: deriveRepoSlug(options.repoRemoteUrl),
+        cloneUrl: options.repoRemoteUrl,
+        baseBranch: options.baseBranch,
+        branchName:
+          options.branchName?.trim() || `agentmesh/${options.sessionId.slice(0, 8)}`,
+        worktreePath: targetPath,
+        pat: options.pat,
+      });
+      return wt.worktreePath;
+    }
+
+    return targetPath;
+  }
+
   private handleCancelTurn(message: ServerCancelTurnMessage): void {
     const active = this.activeTurns.get(message.turnId);
     if (!active) {
@@ -664,8 +747,16 @@ export class RunnerDaemon {
 
   private async handleRequestDiff(message: ServerRequestDiffMessage): Promise<void> {
     try {
+      const worktreePath = await this.resolveWorktreeForOperation({
+        sessionId: message.sessionId,
+        requestedPath: message.worktreePath,
+        repoRemoteUrl: message.repoRemoteUrl,
+        baseBranch: message.baseBranch,
+        branchName: message.branchName,
+        pat: message.githubPat,
+      });
       const diff = await this.worktreeManager.getWorktreeDiff(
-        message.worktreePath,
+        worktreePath,
         message.baseBranch,
         {
           includeUntracked: message.includeUntracked,
@@ -761,8 +852,19 @@ export class RunnerDaemon {
     this.activeShipControllers.set(message.requestId, controller);
 
     try {
+      const resolvedWorktreePath = await this.resolveWorktreeForOperation({
+        sessionId: message.sessionId,
+        requestedPath: message.worktreePath,
+        repoRemoteUrl: message.repoRemoteUrl,
+        baseBranch: message.baseBranch,
+        branchName: message.branchName,
+        pat: message.githubPat,
+      });
       const outcome = await this.shipActionHandler(
-        message,
+        {
+          ...message,
+          worktreePath: resolvedWorktreePath,
+        },
         this.worktreeManager,
         controller.signal,
       );
@@ -851,8 +953,11 @@ export class RunnerDaemon {
 
   private async handleTerminalOpen(message: ServerTerminalOpenMessage): Promise<void> {
     try {
-      const cwd = message.cwd?.trim() || this.config.workspacesRoot;
-      if (!message.cwd?.trim()) {
+      const rawCwd = message.cwd?.trim();
+      const cwd = rawCwd
+        ? await this.resolveExistingOrPersistentWorktreePath(message.sessionId, rawCwd)
+        : this.config.workspacesRoot;
+      if (!rawCwd) {
         await fs.mkdir(cwd, { recursive: true });
       }
 

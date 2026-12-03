@@ -296,7 +296,10 @@ export const ServerRequestDiffMessageSchema = z.object({
   requestId: z.string().min(1),
   sessionId: z.string().min(1),
   worktreePath: z.string().min(1),
+  repoRemoteUrl: z.string().min(1).optional(),
+  branchName: z.string().min(1).optional(),
   baseBranch: z.string().min(1),
+  githubPat: z.string().min(1).optional(),
   includeUntracked: z.boolean().default(true),
   maxBytes: z.number().int().positive().optional(),
 });
@@ -316,6 +319,7 @@ export const ServerRequestShipActionMessageSchema = z.object({
   shipRunId: z.string().min(1),
   sessionId: z.string().min(1),
   worktreePath: z.string().min(1),
+  repoRemoteUrl: z.string().min(1).optional(),
   branchName: z.string().min(1),
   baseBranch: z.string().min(1),
   action: ShipActionTypeSchema,

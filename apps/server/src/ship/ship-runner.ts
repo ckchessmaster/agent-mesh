@@ -413,7 +413,7 @@ export class ShipRunner {
 
     this.emitShipUpdated(created, 'Committing, pushing branch, and opening pull request...');
 
-    const worktreePath = session.worktreePath?.trim() || `/worktrees/${repo.slug}/${session.id}`;
+    const worktreePath = session.worktreePath?.trim() || `/workspaces/sessions/${session.id}`;
     return this.executePushAndOpenPr(created, session, repo, effectivePolicy, worktreePath, opts);
   }
 
@@ -467,7 +467,7 @@ export class ShipRunner {
       }
 
       const policy = resolveEffectiveShipPolicy(repo, session);
-      const worktreePath = session.worktreePath?.trim() || `/worktrees/${repo.slug}/${session.id}`;
+      const worktreePath = session.worktreePath?.trim() || `/workspaces/sessions/${session.id}`;
 
       switch (current.status) {
         case 'pending':
@@ -550,6 +550,7 @@ export class ShipRunner {
         shipRunId: run.id,
         sessionId: session.id,
         worktreePath,
+        repoRemoteUrl: repo.cloneUrl,
         branchName: run.branchName,
         baseBranch,
         action: 'push',
@@ -569,6 +570,7 @@ export class ShipRunner {
         shipRunId: run.id,
         sessionId: session.id,
         worktreePath,
+        repoRemoteUrl: repo.cloneUrl,
         branchName: run.branchName,
         baseBranch,
         action: 'create_pr',
@@ -843,6 +845,7 @@ export class ShipRunner {
       shipRunId: run.id,
       sessionId: session.id,
       worktreePath,
+      repoRemoteUrl: repo.cloneUrl,
       branchName: run.branchName,
       baseBranch,
       action: 'push',
@@ -1022,6 +1025,7 @@ export class ShipRunner {
       shipRunId: run.id,
       sessionId: session.id,
       worktreePath,
+      repoRemoteUrl: repo.cloneUrl,
       branchName: run.branchName,
       baseBranch,
       action: 'create_release',

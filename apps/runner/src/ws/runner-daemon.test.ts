@@ -718,6 +718,9 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     });
 
     const mockWorktreeManager = {
+      getSessionWorktreePath: vi.fn((sessionId: string) =>
+        path.join(testWorkspaceRoot, 'sessions', sessionId),
+      ),
       ensureWorktree: vi.fn(async (opts: { worktreePath?: string; branchName: string; pat?: string }) => ({
         worktreePath: opts.worktreePath ?? path.join(testWorkspaceRoot, 'sessions', 'sess-pat'),
         branchName: opts.branchName,
@@ -812,5 +815,93 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     expect(shipRes.exitCode).toBe(0);
     expect(mockWorktreeManager.commitAndPush).toHaveBeenCalledTimes(1);
     expect(mockWorktreeManager.commitAndPush.mock.calls[0]?.[3]).toBe('ghp_ship_push_pat');
+  });
+
+  it('maps legacy /worktrees/* paths into WORKSPACES_ROOT and auto-recreates missing worktree on ship action', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-legacy-worktree',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    const expectedPersistentPath = path.join(testWorkspaceRoot, 'sessions', 'sess-legacy-1');
+    const mockWorktreeManager = {
+      getSessionWorktreePath: vi.fn((sessionId: string) =>
+        path.join(testWorkspaceRoot, 'sessions', sessionId),
+      ),
+      ensureWorktree: vi.fn(async (opts: { worktreePath?: string; branchName: string; pat?: string }) => ({
+        worktreePath: opts.worktreePath ?? expectedPersistentPath,
+        branchName: opts.branchName,
+      })),
+      commitAndPush: vi.fn(async (worktreePath: string, branchName: string) => ({
+        committed: false,
+        pushed: true,
+        headCommit: 'def5678',
+        branchName,
+        worktreePath,
+      })),
+      listSessionWorktrees: vi.fn(async () => []),
+    } as unknown as GitWorktreeManager & {
+      ensureWorktree: ReturnType<typeof vi.fn>;
+      commitAndPush: ReturnType<typeof vi.fn>;
+    };
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: true,
+      worktreeManager: mockWorktreeManager,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest({
+      type: 'request_ship_action',
+      requestId: 'ship-legacy-1',
+      shipRunId: 'ship-run-legacy',
+      sessionId: 'sess-legacy-1',
+      worktreePath: '/worktrees/agentmesh/sess-legacy-1',
+      repoRemoteUrl: 'https://github.com/ckingdon/agent-mesh.git',
+      branchName: 'agentmesh/legacy01',
+      baseBranch: 'main',
+      action: 'push',
+      githubPat: 'ghp_legacy_ship_pat',
+      policy: {
+        mode: 'pr_only',
+        defaultBaseBranch: 'main',
+        requireCiPass: true,
+        autoFixCi: true,
+        maxCiFixAttempts: 3,
+        squashMerge: true,
+        deleteBranchOnMerge: true,
+        releaseBump: 'patch',
+        tagPrefix: 'v',
+        createGithubRelease: false,
+      },
+    });
+
+    const shipRes = await server.waitForMessage(
+      'command_result',
+      (m) => m.requestId === 'ship-legacy-1',
+    );
+    expect(shipRes.exitCode).toBe(0);
+    expect(mockWorktreeManager.ensureWorktree).toHaveBeenCalledTimes(1);
+    expect(mockWorktreeManager.ensureWorktree.mock.calls[0]?.[0]).toMatchObject({
+      sessionId: 'sess-legacy-1',
+      cloneUrl: 'https://github.com/ckingdon/agent-mesh.git',
+      branchName: 'agentmesh/legacy01',
+      baseBranch: 'main',
+      worktreePath: expectedPersistentPath,
+      pat: 'ghp_legacy_ship_pat',
+    });
+    expect(mockWorktreeManager.commitAndPush).toHaveBeenCalledWith(
+      expectedPersistentPath,
+      'agentmesh/legacy01',
+      expect.any(String),
+      'ghp_legacy_ship_pat',
+    );
   });
 });

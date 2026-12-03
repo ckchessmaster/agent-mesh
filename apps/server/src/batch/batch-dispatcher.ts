@@ -233,7 +233,7 @@ export class BatchDispatcher {
       const childId = randomUUID();
       const shortId = childId.slice(0, 8);
       const branchName = this.allocateUniqueBranchName(item, shortId, usedBranches);
-      const worktreePath = `/worktrees/${repo.slug}/${childId}`;
+      const worktreePath = `/workspaces/sessions/${childId}`;
       const childTitle =
         item.kind === 'issue'
           ? `#${item.issueNumber} ${item.title}`
