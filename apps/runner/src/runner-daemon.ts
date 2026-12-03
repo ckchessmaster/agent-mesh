@@ -20,6 +20,7 @@ import {
   buildCliLoginLaunchSpec,
   checkCliAuthStatus,
   discoverCliModels,
+  discoverRunnerSkills,
   syncCliAuthState,
 } from './harnesses/index.js';
 import { execInProcessGroup } from './process/kill-tree.js';
@@ -65,6 +66,10 @@ export type ServerCliAuthStatusRequestMessage = Extract<
 export type ServerDiscoverModelsRequestMessage = Extract<
   ServerToRunnerMessage,
   { type: 'discover_models_request' }
+>;
+export type ServerListSkillsRequestMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'list_skills_request' }
 >;
 
 export interface TurnExecutionRequest extends ServerDispatchTurnMessage {
@@ -125,6 +130,7 @@ export interface RunnerDaemonOptions {
   discoverCliModelsImpl?: typeof discoverCliModels;
   buildCliLoginLaunchSpecImpl?: typeof buildCliLoginLaunchSpec;
   syncCliAuthStateImpl?: typeof syncCliAuthState;
+  discoverRunnerSkillsImpl?: typeof discoverRunnerSkills;
   /** Automatically ensure bare mirror + session worktree before running a turn (default true). */
   autoPrepareWorktree?: boolean;
   /** Restrict terminal cwds to `config.workspacesRoot` (default true). */
@@ -310,6 +316,7 @@ export class RunnerDaemon {
   private readonly discoverCliModelsImpl: typeof discoverCliModels;
   private readonly buildCliLoginLaunchSpecImpl: typeof buildCliLoginLaunchSpec;
   private readonly syncCliAuthStateImpl: typeof syncCliAuthState;
+  private readonly discoverRunnerSkillsImpl: typeof discoverRunnerSkills;
   private readonly autoPrepareWorktree: boolean;
   private readonly runnerVersion: string;
   private readonly activeTurns = new Map<string, ActiveTurnRecord>();
@@ -339,6 +346,8 @@ export class RunnerDaemon {
     this.buildCliLoginLaunchSpecImpl =
       options.buildCliLoginLaunchSpecImpl ?? buildCliLoginLaunchSpec;
     this.syncCliAuthStateImpl = options.syncCliAuthStateImpl ?? syncCliAuthState;
+    this.discoverRunnerSkillsImpl =
+      options.discoverRunnerSkillsImpl ?? discoverRunnerSkills;
     this.autoPrepareWorktree = options.autoPrepareWorktree ?? true;
     this.runnerVersion = options.runnerVersion ?? DEFAULT_RUNNER_VERSION;
 
@@ -463,6 +472,9 @@ export class RunnerDaemon {
         break;
       case 'discover_models_request':
         void this.handleDiscoverModelsRequest(message);
+        break;
+      case 'list_skills_request':
+        void this.handleListSkillsRequest(message);
         break;
     }
   }
@@ -946,6 +958,28 @@ export class RunnerDaemon {
         harness: message.harness,
         models: [],
         requiresAuth: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleListSkillsRequest(
+    message: ServerListSkillsRequestMessage,
+  ): Promise<void> {
+    try {
+      const skills = await this.discoverRunnerSkillsImpl({
+        stateRoot: this.config.stateRoot,
+      });
+      this.wsClient.send({
+        type: 'list_skills_result',
+        requestId: message.requestId,
+        skills,
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'list_skills_result',
+        requestId: message.requestId,
+        skills: [],
         error: err instanceof Error ? err.message : String(err),
       });
     }

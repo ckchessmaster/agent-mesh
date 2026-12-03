@@ -6,8 +6,8 @@ import {
   FileText,
   ImagePlus,
   Loader2,
+  MessageSquare,
   MessageSquarePlus,
-  Rocket,
   Server,
   Sparkles,
   X,
@@ -225,7 +225,7 @@ export function NewSessionModal({
         repoId: repoId || null,
         title: title.trim() || undefined,
         mode,
-        phase: mode === 'autopilot' ? 'implement' : 'grill_me',
+        phase: mode === 'autopilot' ? 'chat' : 'grill_me',
         routingOverride: routingOverride || null,
         homelabContextEnabled: homelabEnabled,
         shipPolicy: repoId ? { mode: shipMode } : null,
@@ -348,14 +348,14 @@ export function NewSessionModal({
                 {
                   value: 'grill_me' as const,
                   label: 'Plan',
-                  subtitle: 'Read-only planning & discussion',
+                  subtitle: 'Read-only grill-me interview',
                   icon: Sparkles,
                 },
                 {
                   value: 'autopilot' as const,
-                  label: 'Autopilot',
-                  subtitle: 'Edits, commands & builds',
-                  icon: Rocket,
+                  label: 'Chat',
+                  subtitle: 'Quick tasks (edits & tools enabled)',
+                  icon: MessageSquare,
                 },
               ].map((opt) => {
                 const Icon = opt.icon;

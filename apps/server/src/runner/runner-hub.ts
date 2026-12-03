@@ -9,6 +9,7 @@ import type {
   RunnerToServerMessage,
   RunnerTurnEvent,
   ServerToRunnerMessage,
+  SkillInfo,
 } from '@agentmesh/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
@@ -35,6 +36,10 @@ export type RunnerCliAuthStatusResultMessage = Extract<
 export type RunnerDiscoverModelsResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'discover_models_result' }
+>;
+export type RunnerListSkillsResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'list_skills_result' }
 >;
 
 export type ServerDispatchTurnInput = Omit<
@@ -129,6 +134,13 @@ export interface RunnerDispatcher {
     detail?: string | null;
     error?: string | null;
   }>;
+  listSkills?(params?: {
+    runnerId?: string;
+    timeoutMs?: number;
+  }): Promise<{
+    skills: SkillInfo[];
+    error?: string | null;
+  }>;
 }
 
 export class RunnerUnavailableError extends Error {
@@ -218,6 +230,10 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly pendingDiscoverModels = new Map<
     string,
     PendingRpc<RunnerDiscoverModelsResultMessage>
+  >();
+  private readonly pendingListSkills = new Map<
+    string,
+    PendingRpc<RunnerListSkillsResultMessage>
   >();
   private readonly turnEventListeners = new Map<
     string,
@@ -458,6 +474,16 @@ export class RunnerHub implements RunnerDispatcher {
         }
         break;
       }
+
+      case 'list_skills_result': {
+        const pending = this.pendingListSkills.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingListSkills.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
     }
   }
 
@@ -490,6 +516,7 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingWorktreeGcResults);
     rejectMap(this.pendingCliAuthStatus);
     rejectMap(this.pendingDiscoverModels);
+    rejectMap(this.pendingListSkills);
 
     for (const [terminalId, mappedRunnerId] of this.terminalRunnerMap.entries()) {
       if (mappedRunnerId === runnerId) {
@@ -859,6 +886,54 @@ export class RunnerHub implements RunnerDispatcher {
       models: result.models,
       requiresAuth: result.requiresAuth,
       detail: result.detail ?? null,
+      error: result.error ?? null,
+    };
+  }
+
+  async listSkills(
+    params: {
+      runnerId?: string;
+      timeoutMs?: number;
+    } = {},
+  ): Promise<{
+    skills: SkillInfo[];
+    error?: string | null;
+  }> {
+    const runner = this.resolveRunner(params.runnerId);
+    if (!runner) {
+      throw new RunnerUnavailableError('No online runner available for skill discovery');
+    }
+
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? this.defaultRpcTimeoutMs;
+
+    const result = await new Promise<RunnerListSkillsResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingListSkills.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`List skills timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingListSkills.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner, {
+          type: 'list_skills_request',
+          requestId,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingListSkills.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    return {
+      skills: result.skills,
       error: result.error ?? null,
     };
   }

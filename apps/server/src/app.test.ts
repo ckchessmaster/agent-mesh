@@ -813,4 +813,70 @@ describe('Config & Fastify App Factory', () => {
 
     await app.close();
   });
+
+  it('serves /api/skills combining AgentMesh built-ins and runner-discovered CLI skills', async () => {
+    const app = await buildApp({ config: createTestConfig() });
+    const headers = { authorization: 'Bearer test-api-key' };
+
+    // 1. Offline runner still returns AgentMesh built-in skills gracefully
+    const offlineRes = await app.inject({
+      method: 'GET',
+      url: '/api/skills',
+      headers,
+    });
+    expect(offlineRes.statusCode).toBe(200);
+    const offlineBody = offlineRes.json();
+    expect(offlineBody.runnerOnline).toBe(false);
+    expect(offlineBody.skills.some((s: any) => s.id === 'agentmesh:grill-me')).toBe(true);
+    expect(offlineBody.skills.some((s: any) => s.id === 'agentmesh:ship')).toBe(true);
+
+    // 2. Online runner appends discovered CLI skills
+    const mockRunner = new MockRunnerSocket((msg, sock) => {
+      if (msg.type === 'list_skills_request') {
+        sock.emitFromRunner({
+          type: 'list_skills_result',
+          requestId: msg.requestId,
+          skills: [
+            {
+              id: 'copilot:pr-stack',
+              name: 'pr-stack',
+              description: 'Manage stacked PRs',
+              source: 'copilot',
+              sourceLabel: 'Copilot CLI',
+              scope: 'builtin',
+              filePath: '/root/.cache/copilot/pr-stack/SKILL.md',
+              slashCommand: null,
+              content: '# PR Stack',
+            },
+          ],
+          error: null,
+        });
+      }
+    });
+
+    app.ctx.runnerHub.attachSocket(mockRunner as unknown as WebSocket);
+    mockRunner.emitFromRunner({
+      type: 'runner_hello',
+      runnerId: 'runner-skills-1',
+      hostname: 'test-host',
+      platform: 'linux',
+      version: '3.0.0',
+      capabilities: [{ harness: 'copilot', available: true }],
+      activeTurnIds: [],
+      timestamp: new Date().toISOString(),
+    });
+
+    const onlineRes = await app.inject({
+      method: 'GET',
+      url: '/api/skills',
+      headers,
+    });
+    expect(onlineRes.statusCode).toBe(200);
+    const onlineBody = onlineRes.json();
+    expect(onlineBody.runnerOnline).toBe(true);
+    expect(onlineBody.skills.some((s: any) => s.id === 'agentmesh:grill-me')).toBe(true);
+    expect(onlineBody.skills.some((s: any) => s.id === 'copilot:pr-stack')).toBe(true);
+
+    await app.close();
+  });
 });

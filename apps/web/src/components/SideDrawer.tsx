@@ -275,15 +275,16 @@ export function SideDrawer({
         {/* ================= SPEC / PLAN TAB ================= */}
         {activeTab === 'spec' && (
           <div className="space-y-4">
-            {/* Execute in Autopilot Action Card */}
+            {/* Approve & Execute Plan Action Card */}
             <div className="rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-3.5">
               <div className="flex items-center gap-2 text-xs font-semibold text-emerald-400">
                 <Rocket className="h-4 w-4" />
-                <span>Execute in Autopilot</span>
+                <span>Approve &amp; Execute Plan</span>
               </div>
               <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
-                Hand off living <code className="font-mono">spec.md</code> /{' '}
-                <code className="font-mono">plan.md</code> to autonomous implementation.
+                Exit read-only Plan mode and hand off living{' '}
+                <code className="font-mono">spec.md</code> /{' '}
+                <code className="font-mono">plan.md</code> to implementation.
               </p>
 
               <div className="mt-3 grid grid-cols-2 gap-2">
@@ -331,7 +332,7 @@ export function SideDrawer({
                 ) : (
                   <Rocket className="h-3.5 w-3.5" />
                 )}
-                <span>Start Autopilot Execution</span>
+                <span>Start Plan Execution</span>
               </button>
             </div>
 

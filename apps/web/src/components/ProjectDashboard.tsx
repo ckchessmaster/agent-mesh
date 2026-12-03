@@ -21,11 +21,11 @@ import {
   Link2,
   Loader2,
   Lock,
+  MessageSquare,
   MessageSquarePlus,
   Pin,
   PinOff,
   Plus,
-  Rocket,
   Save,
   Send,
   Server,
@@ -304,7 +304,7 @@ export function ProjectDashboard({
         projectId: project.id,
         repoId: quickRepoId || null,
         mode: quickMode,
-        phase: quickMode === 'autopilot' ? 'implement' : 'grill_me',
+        phase: quickMode === 'autopilot' ? 'chat' : 'grill_me',
         routingOverride: quickRouting || null,
         projectContextSelection: quickContextSelection,
         initialMessage,
@@ -662,8 +662,8 @@ export function ProjectDashboard({
                       }`}
                     >
                       {m === 'grill_me' && <Sparkles className="h-3 w-3" />}
-                      {m === 'autopilot' && <Rocket className="h-3 w-3" />}
-                      {m === 'grill_me' ? 'Plan' : 'Autopilot'}
+                      {m === 'autopilot' && <MessageSquare className="h-3 w-3" />}
+                      {m === 'grill_me' ? 'Plan' : 'Chat'}
                     </button>
                   ))}
                 </div>

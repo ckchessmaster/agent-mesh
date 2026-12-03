@@ -39,6 +39,7 @@ import { registerRepoRoutes } from './routes/repos.js';
 import { registerRoutingRoutes } from './routes/routing.js';
 import { registerSessionRoutes } from './routes/sessions.js';
 import { registerShipRoutes } from './routes/ship.js';
+import { registerSkillRoutes } from './routes/skills.js';
 import {
   createShipRunner,
   DrizzleShipRunStore,
@@ -426,6 +427,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   registerShipRoutes(app, {
     shipRunner,
     shipStore,
+  });
+  registerSkillRoutes(app, {
+    runnerDispatcher: resolvedRunnerDispatcher,
   });
   registerBatchRoutes(app, {
     batchDispatcher,
