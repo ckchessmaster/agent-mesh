@@ -840,6 +840,9 @@ export function RoutingConsole({
                           </div>
                           <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]">
                             {p.id} · {p.modelId}
+                            {p.harnessType === 'copilot' && p.maxAutopilotContinues != null
+                              ? ` · max continues: ${p.maxAutopilotContinues}`
+                              : ''}
                           </div>
                         </div>
 
@@ -1627,6 +1630,9 @@ export function ProviderFormModal({
   const [commandPrefixText, setCommandPrefixText] = useState(
     (provider?.commandPrefix ?? []).join(' '),
   );
+  const [maxAutopilotContinues, setMaxAutopilotContinues] = useState(
+    provider?.maxAutopilotContinues != null ? String(provider.maxAutopilotContinues) : '',
+  );
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? '');
   const [apiKey, setApiKey] = useState('');
   const [cliProfile, setCliProfile] = useState('');
@@ -1769,6 +1775,11 @@ export function ProviderFormModal({
     const hasCreateEnv = Object.keys(createEnv).length > 0;
     const hasUpdateEnv = Object.keys(updateEnv).length > 0;
 
+    const parsedMaxAutopilotContinues =
+      harnessType === 'copilot' && maxAutopilotContinues.trim() !== ''
+        ? Number(maxAutopilotContinues.trim())
+        : null;
+
     try {
       if (isEdit && provider) {
         const updateCredentials =
@@ -1784,6 +1795,7 @@ export function ProviderFormModal({
           harnessType,
           modelId: modelId.trim(),
           commandPrefix: parsedCommandPrefix,
+          maxAutopilotContinues: parsedMaxAutopilotContinues,
           baseUrl: baseUrl.trim() || null,
           scheduleJson,
           quotaConfigJson,
@@ -1805,6 +1817,9 @@ export function ProviderFormModal({
           harnessType,
           modelId: modelId.trim(),
           ...(parsedCommandPrefix.length > 0 ? { commandPrefix: parsedCommandPrefix } : {}),
+          ...(parsedMaxAutopilotContinues != null
+            ? { maxAutopilotContinues: parsedMaxAutopilotContinues }
+            : {}),
           baseUrl: baseUrl.trim() || null,
           scheduleJson,
           quotaConfigJson,
@@ -2056,6 +2071,27 @@ export function ProviderFormModal({
               <code className="font-mono">aip claude ...</code>).
             </span>
           </label>
+
+          {harnessType === 'copilot' && (
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Max Autopilot Continues (optional)
+              </span>
+              <input
+                type="number"
+                min={1}
+                max={200}
+                value={maxAutopilotContinues}
+                onChange={(e) => setMaxAutopilotContinues(e.target.value)}
+                placeholder="5 (Copilot CLI default)"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+              />
+              <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+                Passed as <code className="font-mono">--max-autopilot-continues</code> in Autopilot
+                mode. Leave blank to use Copilot CLI&apos;s default (5).
+              </span>
+            </label>
+          )}
 
           <label className="block">
             <span className="mb-1 block font-medium text-[var(--text-secondary)]">

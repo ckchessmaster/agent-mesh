@@ -160,8 +160,11 @@ export function finalizeTurnActivity(
     }
     if (lastNoteIdx >= 0) {
       const lastNote = next[lastNoteIdx]!;
-      if (lastNote.kind === 'note' && lastNote.text.trim() === fallback) {
-        next.splice(lastNoteIdx, 1);
+      if (lastNote.kind === 'note') {
+        const lastNoteText = lastNote.text.trim();
+        if (lastNoteText === fallback || fallback.startsWith(`${lastNoteText}\n`)) {
+          next.splice(lastNoteIdx, 1);
+        }
       }
     }
     return {

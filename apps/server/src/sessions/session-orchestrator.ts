@@ -1379,6 +1379,9 @@ export class SessionOrchestrator {
             ...(provider.commandPrefix.length > 0
               ? { commandPrefix: provider.commandPrefix }
               : {}),
+            ...(provider.maxAutopilotContinues != null
+              ? { maxAutopilotContinues: provider.maxAutopilotContinues }
+              : {}),
             baseUrl: provider.baseUrl,
             ...(repoPat ? { githubPat: repoPat } : {}),
             env: mergedEnv,

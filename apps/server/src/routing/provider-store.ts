@@ -37,6 +37,8 @@ export const CommandPrefixTokenSchema = z
 
 export const CommandPrefixSchema = z.array(CommandPrefixTokenSchema).max(8);
 
+export const MaxAutopilotContinuesSchema = z.number().int().min(1).max(200);
+
 export const ProviderCredentialsSchema = z
   .object({
     apiKey: z.string().min(1).optional(),
@@ -68,6 +70,7 @@ export const CreateProviderBodySchema = z.object({
   baseUrl: z.string().url().nullable().optional(),
   modelId: z.string().min(1).max(200),
   commandPrefix: CommandPrefixSchema.default([]),
+  maxAutopilotContinues: MaxAutopilotContinuesSchema.nullable().optional(),
   credentials: ProviderCredentialsSchema.nullable().optional(),
   scheduleJson: z.array(ScheduleWindowSchema).default([]),
   quotaConfigJson: QuotaConfigSchema.default({}),
@@ -82,6 +85,7 @@ export const UpdateProviderBodySchema = z.object({
   baseUrl: z.string().url().nullable().optional(),
   modelId: z.string().min(1).max(200).optional(),
   commandPrefix: CommandPrefixSchema.optional(),
+  maxAutopilotContinues: MaxAutopilotContinuesSchema.nullable().optional(),
   credentials: ProviderCredentialsUpdateSchema.nullable().optional(),
   scheduleJson: z.array(ScheduleWindowSchema).optional(),
   quotaConfigJson: QuotaConfigSchema.optional(),
@@ -109,6 +113,7 @@ export interface ProviderAccountDto {
   baseUrl: string | null;
   modelId: string;
   commandPrefix: string[];
+  maxAutopilotContinues: number | null;
   hasCredentials: boolean;
   envKeys: string[];
   scheduleJson: ScheduleWindow[];
@@ -233,6 +238,10 @@ function rowToDto(row: ProviderAccountRow, encryptionKey: Buffer): ProviderAccou
     baseUrl: row.baseUrl ?? null,
     modelId: row.modelId,
     commandPrefix: Array.isArray(row.commandPrefix) ? row.commandPrefix : [],
+    maxAutopilotContinues:
+      typeof row.maxAutopilotContinues === 'number' && Number.isInteger(row.maxAutopilotContinues)
+        ? row.maxAutopilotContinues
+        : null,
     hasCredentials: Boolean(row.encryptedCreds),
     envKeys: extractEnvKeys(row.encryptedCreds, encryptionKey),
     scheduleJson: Array.isArray(row.scheduleJson) ? row.scheduleJson : [],
@@ -298,6 +307,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
           baseUrl: input.baseUrl ?? null,
           modelId: input.modelId,
           commandPrefix: input.commandPrefix ?? [],
+          maxAutopilotContinues: input.maxAutopilotContinues ?? null,
           encryptedCreds,
           scheduleJson: input.scheduleJson ?? [],
           quotaConfigJson: input.quotaConfigJson ?? {},
@@ -333,6 +343,9 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
     if (input.baseUrl !== undefined) patch.baseUrl = input.baseUrl;
     if (input.modelId !== undefined) patch.modelId = input.modelId;
     if (input.commandPrefix !== undefined) patch.commandPrefix = input.commandPrefix;
+    if (input.maxAutopilotContinues !== undefined) {
+      patch.maxAutopilotContinues = input.maxAutopilotContinues;
+    }
     if (input.scheduleJson !== undefined) patch.scheduleJson = input.scheduleJson;
     if (input.quotaConfigJson !== undefined) patch.quotaConfigJson = input.quotaConfigJson;
     if (input.healthState !== undefined) patch.healthState = input.healthState;
@@ -434,6 +447,7 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
       baseUrl: input.baseUrl ?? null,
       modelId: input.modelId,
       commandPrefix: input.commandPrefix ?? [],
+      maxAutopilotContinues: input.maxAutopilotContinues ?? null,
       encryptedCreds: input.credentials
         ? encryptJson(input.credentials, this.encryptionKey)
         : null,
@@ -475,6 +489,10 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
       baseUrl: input.baseUrl !== undefined ? input.baseUrl : existing.baseUrl,
       modelId: input.modelId ?? existing.modelId,
       commandPrefix: input.commandPrefix ?? existing.commandPrefix,
+      maxAutopilotContinues:
+        input.maxAutopilotContinues !== undefined
+          ? input.maxAutopilotContinues
+          : existing.maxAutopilotContinues,
       scheduleJson: input.scheduleJson ?? existing.scheduleJson,
       quotaConfigJson: input.quotaConfigJson ?? existing.quotaConfigJson,
       healthState: input.healthState ?? existing.healthState,

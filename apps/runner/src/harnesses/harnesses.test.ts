@@ -1398,4 +1398,87 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(wildcardDenied.status).toBe('failed');
     expect(wildcardDenied.error).toContain('ALLOWED_WRAPPER_BINARIES');
   });
+
+  it('copilot adapter: surfaces task_complete summary and passes --max-autopilot-continues in autopilot mode', async () => {
+    const argvLogPath = path.join(rootDir, 'copilot-autopilot-argv.json');
+    const stubCopilot = await writeStubCli(
+      binDir,
+      'stub-copilot-tc',
+      `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(argvLogPath)}, JSON.stringify(process.argv.slice(2)));
+      const events = [
+        { type: 'assistant.message', sessionId: 'cop-tc-1', data: { content: 'Re-running tests across workspaces.' } },
+        { type: 'tool.execution_start', data: { toolCallId: 'tc-bash', toolName: 'bash', arguments: { command: 'npm test' } } },
+        { type: 'tool.execution_complete', data: { toolCallId: 'tc-bash', toolName: 'bash', success: true, result: 'ok' } },
+        { type: 'tool.execution_start', data: { toolCallId: 'tc-done', toolName: 'task_complete', arguments: { summary: 'All 42 tests and helm lint passed.' } } },
+        { type: 'tool.execution_complete', data: { toolCallId: 'tc-done', toolName: 'task_complete', success: true, result: 'All 42 tests and helm lint passed.' } },
+      ];
+      for (const ev of events) process.stdout.write(JSON.stringify(ev) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { copilot: stubCopilot },
+    });
+
+    // Case A: task_complete called right after tool calls with no trailing text
+    const emitted: RunnerTurnEvent[] = [];
+    const res = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'copilot',
+        model: 'gpt-5',
+        mode: 'autopilot',
+        maxAutopilotContinues: 25,
+      }),
+      (ev) => emitted.push(ev),
+      new AbortController().signal,
+    );
+
+    expect(res.status).toBe('completed');
+    expect(res.finalText).toBe('All 42 tests and helm lint passed.');
+    const deltas = emitted
+      .filter((e): e is Extract<RunnerTurnEvent, { type: 'assistant_delta' }> => e.type === 'assistant_delta')
+      .map((e) => e.delta);
+    expect(deltas).toContain('All 42 tests and helm lint passed.');
+
+    const argv: string[] = JSON.parse(await fs.readFile(argvLogPath, 'utf8'));
+    const flagIdx = argv.indexOf('--max-autopilot-continues');
+    expect(flagIdx).toBeGreaterThan(-1);
+    expect(argv[flagIdx + 1]).toBe('25');
+
+    // Plan mode must NOT pass --max-autopilot-continues
+    const planInv = await executor.getAdapter('copilot').buildInvocation({
+      request: makeTurnRequest(worktreeDir, {
+        harness: 'copilot',
+        mode: 'grill_me',
+        maxAutopilotContinues: 25,
+      }),
+      prompt: 'Plan it',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv: process.env,
+    });
+    expect(planInv.args).not.toContain('--max-autopilot-continues');
+
+    // Case B: visible post-tool response followed by complementary task_complete summary
+    const parser = executor.getAdapter('copilot').createOutputParser({
+      request: makeTurnRequest(worktreeDir, { harness: 'copilot' }),
+      emit: () => {},
+      messageId: 'msg-cop-case-b',
+    });
+    const caseBLines = [
+      { type: 'tool.execution_start', data: { toolCallId: 't1', toolName: 'view', arguments: { path: 'a.ts' } } },
+      { type: 'tool.execution_complete', data: { toolCallId: 't1', toolName: 'view', success: true, result: 'ok' } },
+      { type: 'assistant.message', data: { content: 'Root cause is in copilot-adapter.ts.' } },
+      { type: 'tool.execution_start', data: { toolCallId: 't2', toolName: 'task_complete', arguments: { summary: 'Analysis complete.' } } },
+      { type: 'tool.execution_complete', data: { toolCallId: 't2', toolName: 'task_complete', success: true, result: 'Analysis complete.' } },
+    ];
+    for (const line of caseBLines) {
+      parser.feedStdoutLine(JSON.stringify(line));
+    }
+    const summaryB = parser.finalize(0, null);
+    expect(summaryB.finalText).toBe('Root cause is in copilot-adapter.ts.\n\nAnalysis complete.');
+  });
 });

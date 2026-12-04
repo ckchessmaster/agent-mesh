@@ -1397,4 +1397,37 @@ describe('UI component render checks', () => {
     expect(drawerHtml).toContain('Start Follow-up Patch');
     expect(drawerHtml).toContain('Start follow-up patch first');
   });
+
+  it('renders Max Autopilot Continues field in ProviderFormModal for copilot providers', () => {
+    const copilotModalHtml = renderToStaticMarkup(
+      <ProviderFormModal
+        provider={{
+          ...sampleProviderStatus.provider,
+          harnessType: 'copilot',
+          maxAutopilotContinues: 20,
+        }}
+        cliAuthStatus={null}
+        onOpenCliLogin={vi.fn()}
+        onClose={vi.fn()}
+        onSaved={vi.fn(async () => {})}
+      />,
+    );
+    expect(copilotModalHtml).toContain('Max Autopilot Continues (optional)');
+    expect(copilotModalHtml).toContain('value="20"');
+    expect(copilotModalHtml).toContain('--max-autopilot-continues');
+
+    const claudeModalHtml = renderToStaticMarkup(
+      <ProviderFormModal
+        provider={{
+          ...sampleProviderStatus.provider,
+          harnessType: 'claude',
+        }}
+        cliAuthStatus={null}
+        onOpenCliLogin={vi.fn()}
+        onClose={vi.fn()}
+        onSaved={vi.fn(async () => {})}
+      />,
+    );
+    expect(claudeModalHtml).not.toContain('Max Autopilot Continues');
+  });
 });

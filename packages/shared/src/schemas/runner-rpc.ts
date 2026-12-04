@@ -322,6 +322,7 @@ export const ServerDispatchTurnMessageSchema = z.object({
   externalSessionId: z.string().nullable().optional(),
   cliProfile: z.string().nullable().optional(),
   commandPrefix: z.array(z.string().min(1)).max(8).optional(),
+  maxAutopilotContinues: z.number().int().min(1).max(200).nullable().optional(),
   baseUrl: z.string().url().nullable().optional(),
   githubPat: z.string().min(1).optional(),
   env: z.record(z.string(), z.string()).optional(),

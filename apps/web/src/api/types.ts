@@ -255,6 +255,7 @@ export interface ProviderAccountDto {
   baseUrl: string | null;
   modelId: string;
   commandPrefix?: string[];
+  maxAutopilotContinues?: number | null;
   hasCredentials: boolean;
   envKeys?: string[];
   scheduleJson: ScheduleWindow[];
@@ -274,6 +275,7 @@ export interface CreateProviderInput {
   baseUrl?: string | null;
   modelId: string;
   commandPrefix?: string[];
+  maxAutopilotContinues?: number | null;
   credentials?: ProviderCredentialsInput | null;
   scheduleJson?: ScheduleWindow[];
   quotaConfigJson?: QuotaConfig;
@@ -286,6 +288,7 @@ export interface UpdateProviderInput {
   baseUrl?: string | null;
   modelId?: string;
   commandPrefix?: string[];
+  maxAutopilotContinues?: number | null;
   credentials?: ProviderCredentialsUpdateInput | null;
   scheduleJson?: ScheduleWindow[];
   quotaConfigJson?: QuotaConfig;
