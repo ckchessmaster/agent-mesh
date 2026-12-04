@@ -30,15 +30,16 @@ export function createRunnerRuntime(
   config: RunnerConfig,
   options: Omit<RunnerDaemonOptions, 'config'> = {},
 ): RunnerRuntime {
+  let daemonRef: RunnerDaemon | null = null;
   const turnExecutor =
     options.turnExecutor instanceof HarnessTurnExecutor
       ? options.turnExecutor
       : new HarnessTurnExecutor({
           stateRoot: config.stateRoot,
           allowedWrapperBinaries: config.allowedWrapperBinaries,
+          getAllowedWrapperBinaries: () =>
+            daemonRef?.getEffectiveAllowedWrapperBinaries() ?? config.allowedWrapperBinaries,
         });
-
-  let daemonRef: RunnerDaemon | null = null;
   const companionMonitor = new CompanionMonitor({
     runnerId: config.runnerId,
     aipCompanionUrl: config.aipCompanionUrl,

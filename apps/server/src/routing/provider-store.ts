@@ -68,6 +68,7 @@ export const CreateProviderBodySchema = z.object({
   baseUrl: z.string().url().nullable().optional(),
   modelId: z.string().min(1).max(200),
   commandPrefix: CommandPrefixSchema.default([]),
+  companionId: z.string().min(1).max(100).nullable().optional(),
   credentials: ProviderCredentialsSchema.nullable().optional(),
   scheduleJson: z.array(ScheduleWindowSchema).default([]),
   quotaConfigJson: QuotaConfigSchema.default({}),
@@ -82,6 +83,7 @@ export const UpdateProviderBodySchema = z.object({
   baseUrl: z.string().url().nullable().optional(),
   modelId: z.string().min(1).max(200).optional(),
   commandPrefix: CommandPrefixSchema.optional(),
+  companionId: z.string().min(1).max(100).nullable().optional(),
   credentials: ProviderCredentialsUpdateSchema.nullable().optional(),
   scheduleJson: z.array(ScheduleWindowSchema).optional(),
   quotaConfigJson: QuotaConfigSchema.optional(),
@@ -109,6 +111,7 @@ export interface ProviderAccountDto {
   baseUrl: string | null;
   modelId: string;
   commandPrefix: string[];
+  companionId: string | null;
   hasCredentials: boolean;
   envKeys: string[];
   scheduleJson: ScheduleWindow[];
@@ -233,6 +236,7 @@ function rowToDto(row: ProviderAccountRow, encryptionKey: Buffer): ProviderAccou
     baseUrl: row.baseUrl ?? null,
     modelId: row.modelId,
     commandPrefix: Array.isArray(row.commandPrefix) ? row.commandPrefix : [],
+    companionId: row.companionId ?? null,
     hasCredentials: Boolean(row.encryptedCreds),
     envKeys: extractEnvKeys(row.encryptedCreds, encryptionKey),
     scheduleJson: Array.isArray(row.scheduleJson) ? row.scheduleJson : [],
@@ -298,6 +302,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
           baseUrl: input.baseUrl ?? null,
           modelId: input.modelId,
           commandPrefix: input.commandPrefix ?? [],
+          companionId: input.companionId ?? null,
           encryptedCreds,
           scheduleJson: input.scheduleJson ?? [],
           quotaConfigJson: input.quotaConfigJson ?? {},
@@ -333,6 +338,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
     if (input.baseUrl !== undefined) patch.baseUrl = input.baseUrl;
     if (input.modelId !== undefined) patch.modelId = input.modelId;
     if (input.commandPrefix !== undefined) patch.commandPrefix = input.commandPrefix;
+    if (input.companionId !== undefined) patch.companionId = input.companionId;
     if (input.scheduleJson !== undefined) patch.scheduleJson = input.scheduleJson;
     if (input.quotaConfigJson !== undefined) patch.quotaConfigJson = input.quotaConfigJson;
     if (input.healthState !== undefined) patch.healthState = input.healthState;
@@ -434,6 +440,7 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
       baseUrl: input.baseUrl ?? null,
       modelId: input.modelId,
       commandPrefix: input.commandPrefix ?? [],
+      companionId: input.companionId ?? null,
       encryptedCreds: input.credentials
         ? encryptJson(input.credentials, this.encryptionKey)
         : null,
@@ -475,6 +482,7 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
       baseUrl: input.baseUrl !== undefined ? input.baseUrl : existing.baseUrl,
       modelId: input.modelId ?? existing.modelId,
       commandPrefix: input.commandPrefix ?? existing.commandPrefix,
+      companionId: input.companionId !== undefined ? input.companionId : existing.companionId,
       scheduleJson: input.scheduleJson ?? existing.scheduleJson,
       quotaConfigJson: input.quotaConfigJson ?? existing.quotaConfigJson,
       healthState: input.healthState ?? existing.healthState,

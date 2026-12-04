@@ -21,6 +21,7 @@ import type {
   ProjectContextSelection,
   ProjectLink,
   ProviderHealthState,
+  ProviderQuotaUnit,
   QuotaConfig,
   ScheduleWindow,
   SessionMode,
@@ -80,6 +81,30 @@ export const repos = pgTable('repos', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const cliCompanions = pgTable(
+  'cli_companions',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    binary: text('binary').notNull(),
+    installCommand: text('install_command'),
+    loginCommand: text('login_command'),
+    authCheckCommand: text('auth_check_command'),
+    quotaCommand: text('quota_command'),
+    quotaRegex: text('quota_regex'),
+    quotaLabel: text('quota_label'),
+    quotaUnit: text('quota_unit').$type<ProviderQuotaUnit>(),
+    stateDirs: jsonb('state_dirs').$type<string[]>().notNull().default([]),
+    enabled: boolean('enabled').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_cli_companions_name').on(table.name),
+    index('idx_cli_companions_enabled').on(table.enabled),
+  ],
+);
+
 export const providerAccounts = pgTable(
   'provider_accounts',
   {
@@ -89,6 +114,9 @@ export const providerAccounts = pgTable(
     baseUrl: text('base_url'),
     modelId: text('model_id').notNull(),
     commandPrefix: jsonb('command_prefix').$type<string[]>().notNull().default([]),
+    companionId: text('companion_id').references(() => cliCompanions.id, {
+      onDelete: 'set null',
+    }),
     encryptedCreds: text('encrypted_creds'),
     scheduleJson: jsonb('schedule_json').$type<ScheduleWindow[]>().notNull().default([]),
     quotaConfigJson: jsonb('quota_config_json').$type<QuotaConfig>().notNull().default({}),
@@ -101,6 +129,7 @@ export const providerAccounts = pgTable(
   },
   (table) => [
     index('idx_provider_accounts_harness_enabled').on(table.harnessType, table.enabled),
+    index('idx_provider_accounts_companion_id').on(table.companionId),
   ],
 );
 
@@ -357,6 +386,7 @@ export const schema = {
   projectFiles,
   projectArtifacts,
   projectEnvVars,
+  cliCompanions,
   providerAccounts,
   routingPolicies,
   sessions,
@@ -381,6 +411,8 @@ export type ProjectArtifactRow = typeof projectArtifacts.$inferSelect;
 export type NewProjectArtifactRow = typeof projectArtifacts.$inferInsert;
 export type ProjectEnvVarRow = typeof projectEnvVars.$inferSelect;
 export type NewProjectEnvVarRow = typeof projectEnvVars.$inferInsert;
+export type CliCompanionRow = typeof cliCompanions.$inferSelect;
+export type NewCliCompanionRow = typeof cliCompanions.$inferInsert;
 export type ProviderAccountRow = typeof providerAccounts.$inferSelect;
 export type NewProviderAccountRow = typeof providerAccounts.$inferInsert;
 export type RoutingPolicyRow = typeof routingPolicies.$inferSelect;

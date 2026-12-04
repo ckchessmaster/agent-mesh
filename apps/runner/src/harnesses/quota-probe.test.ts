@@ -8,6 +8,7 @@ import {
   DEFAULT_CLAUDE_USAGE_URL,
   DEFAULT_CODEX_USAGE_URL,
   DEFAULT_COPILOT_USER_URL,
+  parseGenericQuotaOutput,
   probeProviderQuotas,
 } from './quota-probe.js';
 
@@ -485,5 +486,106 @@ describe('probeProviderQuotas', () => {
       windows: [],
       error: 'GitHub Copilot API returned HTTP 403',
     });
+  });
+
+  it('parses generic companion quota output (aip status text, JSON, and custom named-group regex)', () => {
+    const aipWindows = parseGenericQuotaOutput(
+      'signed in as ckchessmaster\npolicy accepted: yes\ntokens used today: 0 of 100000000\n',
+    );
+    expect(aipWindows).toEqual([
+      {
+        id: 'companion_usage',
+        label: 'Daily tokens',
+        remainingPct: 100,
+        used: 0,
+        remaining: 100_000_000,
+        limit: 100_000_000,
+        unit: 'tokens',
+        unlimited: false,
+        resetsAt: null,
+      },
+    ]);
+
+    const jsonWindows = parseGenericQuotaOutput(
+      JSON.stringify({ used: 250, limit: 1000, unit: 'requests', label: 'Hourly' }),
+    );
+    expect(jsonWindows[0]).toMatchObject({
+      label: 'Hourly',
+      unit: 'requests',
+      used: 250,
+      remaining: 750,
+      limit: 1000,
+      remainingPct: 75,
+    });
+
+    const regexWindows = parseGenericQuotaOutput('Quota status -> consumed=25M max=100M', {
+      quotaRegex: 'consumed=(?<used>[\\d.]+[kmb]?)\\s+max=(?<limit>[\\d.]+[kmb]?)',
+      quotaLabel: 'Custom tokens',
+      quotaUnit: 'tokens',
+    });
+    expect(regexWindows[0]).toMatchObject({
+      label: 'Custom tokens',
+      unit: 'tokens',
+      used: 25_000_000,
+      remaining: 75_000_000,
+      limit: 100_000_000,
+      remainingPct: 75,
+    });
+  });
+
+  it('probes companion quotaCommand via execFile and enforces allowedWrapperBinaries', async () => {
+    const execMock: ExecFileFn = async (cmd, args) => {
+      expect(cmd).toBe('aip');
+      expect(args).toEqual(['status']);
+      return {
+        exitCode: 0,
+        stdout: 'signed in as ckchessmaster\ntokens used today: 25000000 of 100000000\n',
+        stderr: '',
+      };
+    };
+
+    const [allowedSnap, blockedSnap] = await probeProviderQuotas({
+      targets: [
+        {
+          providerId: 'aip-codex',
+          harness: 'codex',
+          quotaCommand: ['aip', 'status'],
+        },
+        {
+          providerId: 'disallowed-cli',
+          harness: 'codex',
+          quotaCommand: ['evil-cli', 'status'],
+        },
+      ],
+      stateRoot: stateDir,
+      allowedWrapperBinaries: ['aip'],
+      execFileImpl: execMock,
+      now: () => fixedNow,
+    });
+
+    expect(allowedSnap).toMatchObject({
+      providerId: 'aip-codex',
+      source: 'companion',
+      supported: true,
+      plan: 'aip',
+      windows: [
+        {
+          label: 'Daily tokens',
+          unit: 'tokens',
+          used: 25_000_000,
+          remaining: 75_000_000,
+          limit: 100_000_000,
+          remainingPct: 75,
+        },
+      ],
+    });
+
+    expect(blockedSnap).toMatchObject({
+      providerId: 'disallowed-cli',
+      source: 'companion',
+      supported: true,
+      windows: [],
+    });
+    expect(blockedSnap?.error).toContain('not allowed');
   });
 });

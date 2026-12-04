@@ -2,6 +2,7 @@ import type {
   ArtifactKind,
   Attachment,
   CiStatus,
+  CliCompanion,
   CliHarnessAuthStatus,
   CompanionAuthStatus,
   DiscoveredModel,
@@ -13,6 +14,7 @@ import type {
   ProjectLink,
   ProviderHealthState,
   ProviderQuotaSnapshot,
+  ProviderQuotaUnit,
   ProviderQuotaWindow,
   QuotaConfig,
   ReleaseBump,
@@ -255,6 +257,7 @@ export interface ProviderAccountDto {
   baseUrl: string | null;
   modelId: string;
   commandPrefix?: string[];
+  companionId?: string | null;
   hasCredentials: boolean;
   envKeys?: string[];
   scheduleJson: ScheduleWindow[];
@@ -274,6 +277,7 @@ export interface CreateProviderInput {
   baseUrl?: string | null;
   modelId: string;
   commandPrefix?: string[];
+  companionId?: string | null;
   credentials?: ProviderCredentialsInput | null;
   scheduleJson?: ScheduleWindow[];
   quotaConfigJson?: QuotaConfig;
@@ -286,6 +290,7 @@ export interface UpdateProviderInput {
   baseUrl?: string | null;
   modelId?: string;
   commandPrefix?: string[];
+  companionId?: string | null;
   credentials?: ProviderCredentialsUpdateInput | null;
   scheduleJson?: ScheduleWindow[];
   quotaConfigJson?: QuotaConfig;
@@ -293,6 +298,44 @@ export interface UpdateProviderInput {
   cooldownUntil?: string | null;
   lastError?: string | null;
   enabled?: boolean;
+}
+
+export type CliCompanionDto = CliCompanion;
+
+export interface CreateCliCompanionInput {
+  name: string;
+  binary: string;
+  installCommand?: string | null;
+  loginCommand?: string | null;
+  authCheckCommand?: string | null;
+  quotaCommand?: string | null;
+  quotaRegex?: string | null;
+  quotaLabel?: string | null;
+  quotaUnit?: ProviderQuotaUnit | null;
+  stateDirs?: string[];
+  enabled?: boolean;
+}
+
+export interface UpdateCliCompanionInput {
+  name?: string;
+  binary?: string;
+  installCommand?: string | null;
+  loginCommand?: string | null;
+  authCheckCommand?: string | null;
+  quotaCommand?: string | null;
+  quotaRegex?: string | null;
+  quotaLabel?: string | null;
+  quotaUnit?: ProviderQuotaUnit | null;
+  stateDirs?: string[];
+  enabled?: boolean;
+}
+
+export interface InstallCompanionResult {
+  companionId: string;
+  ok: boolean;
+  exitCode: number;
+  output: string;
+  error?: string | null;
 }
 
 export interface ProviderUsageStats {
@@ -359,6 +402,7 @@ export interface CliAuthStatusResponse {
   runnerOnline: boolean;
   statuses: CliHarnessAuthStatus[];
   companion?: CompanionAuthStatus | null;
+  companions?: CompanionAuthStatus[];
   error: string | null;
 }
 
@@ -382,6 +426,7 @@ export interface DiscoverModelsResponse {
 export interface CliLoginWsParams {
   harness?: HarnessType;
   target?: 'companion';
+  companionId?: string;
   cliProfile?: string;
   reauthenticate?: boolean;
   cols?: number;

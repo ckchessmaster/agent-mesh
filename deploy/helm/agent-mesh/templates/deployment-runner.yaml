@@ -71,6 +71,8 @@ spec:
                   name: {{ include "agent-mesh.secretName" . }}
                   key: ANTIGRAVITY_OAUTH_TOKEN
                   optional: true
+            - name: ALLOW_DB_COMPANIONS
+              value: {{ if eq (toString .Values.runner.allowDbCompanions) "false" }}"false"{{ else }}"true"{{ end }}
             {{- if .Values.runner.allowedWrapperBinaries }}
             - name: ALLOWED_WRAPPER_BINARIES
               value: {{ .Values.runner.allowedWrapperBinaries | quote }}

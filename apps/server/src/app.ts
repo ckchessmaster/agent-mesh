@@ -30,6 +30,7 @@ import type { RepoStore } from './repos/repo-service.js';
 import { registerAttachmentRoutes } from './routes/attachments.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerBatchRoutes } from './routes/batch.js';
+import { registerCompanionRoutes } from './routes/companions.js';
 import { registerGitHubPatRoutes } from './routes/github-pats.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerProjectRoutes } from './routes/projects.js';
@@ -46,6 +47,12 @@ import {
   InMemoryShipRunStore,
 } from './ship/index.js';
 import type { ShipRunner, ShipRunStore } from './ship/index.js';
+import {
+  companionDtoToProbeSpec,
+  DrizzleCliCompanionStore,
+  InMemoryCliCompanionStore,
+} from './routing/companion-store.js';
+import type { CliCompanionStore } from './routing/companion-store.js';
 import {
   DrizzleRoutingPolicyStore,
   InMemoryRoutingPolicyStore,
@@ -92,6 +99,7 @@ export interface AppContext {
   pushSubscriptionStore: PushSubscriptionStore;
   webPushService: WebPushService;
   authVerifier: AuthVerifier;
+  companionStore: CliCompanionStore;
   providerStore: ProviderAccountStore;
   policyStore: RoutingPolicyStore;
   usageStore: UsageLedgerStore;
@@ -121,6 +129,7 @@ export interface AppDependencies {
   webPushService?: WebPushService;
   authVerifier?: AuthVerifier;
   authOptions?: CreateAuthVerifierOptions;
+  companionStore?: CliCompanionStore;
   providerStore?: ProviderAccountStore;
   policyStore?: RoutingPolicyStore;
   usageStore?: UsageLedgerStore;
@@ -205,6 +214,12 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       deps.authOptions,
     );
 
+  const companionStore =
+    deps.companionStore ??
+    (deps.db
+      ? new DrizzleCliCompanionStore(deps.db)
+      : new InMemoryCliCompanionStore());
+
   const providerStore =
     deps.providerStore ??
     (deps.db
@@ -236,6 +251,14 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       quotaHealth,
     });
 
+  runnerHub.setOnRunnerConnected(async (runnerId) => {
+    const all = await companionStore.list();
+    const specs = all.filter((c) => c.enabled).map(companionDtoToProbeSpec);
+    if (specs.length > 0) {
+      runnerHub.syncCompanions(specs, runnerId);
+    }
+  });
+
   const sessionStore =
     deps.sessionStore ??
     (deps.db
@@ -259,6 +282,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       projectStore,
       shipStore,
       attachmentStorage,
+      companionStore,
       providerStore,
       policyStore,
       usageStore,
@@ -312,6 +336,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     pushSubscriptionStore,
     webPushService,
     authVerifier,
+    companionStore,
     providerStore,
     policyStore,
     usageStore,
@@ -409,8 +434,13 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
 
   // Runner WebSocket hub + Model Router + Session Orchestrator routes
   runnerHub.registerRoutes(app);
+  registerCompanionRoutes(app, {
+    companionStore,
+    runnerHub,
+  });
   registerProviderRoutes(app, {
     providerStore,
+    companionStore,
     policyStore,
     usageStore,
     quotaHealth,

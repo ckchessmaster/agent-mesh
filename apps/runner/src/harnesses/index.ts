@@ -183,6 +183,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
   private readonly adapters: Record<HarnessType, CliHarnessAdapter>;
   private readonly binaryOverrides: Partial<Record<HarnessType, string>>;
   private readonly allowedWrapperBinaries: readonly string[];
+  private readonly getAllowedWrapperBinaries?: () => readonly string[];
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly killGraceMs: number;
   private readonly artifactFiles: readonly ArtifactWatchEntry[];
@@ -197,6 +198,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
     };
     this.binaryOverrides = options.binaryOverrides ?? {};
     this.allowedWrapperBinaries = options.allowedWrapperBinaries ?? [];
+    this.getAllowedWrapperBinaries = options.getAllowedWrapperBinaries;
     this.baseEnv = options.baseEnv ?? process.env;
     this.killGraceMs = options.killGraceMs ?? 1_500;
     this.artifactFiles = options.artifactFiles ?? DEFAULT_WATCHED_ARTIFACTS;
@@ -386,7 +388,9 @@ export class HarnessTurnExecutor implements TurnExecutor {
       invocation = applyCommandPrefix(
         rawInvocation,
         req.commandPrefix,
-        this.allowedWrapperBinaries,
+        this.getAllowedWrapperBinaries
+          ? this.getAllowedWrapperBinaries()
+          : this.allowedWrapperBinaries,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

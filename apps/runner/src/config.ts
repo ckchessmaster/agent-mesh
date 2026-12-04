@@ -37,6 +37,17 @@ export function isValidCommandToken(token: string): boolean {
   return true;
 }
 
+const optionalBooleanTrueDefault = z.preprocess((value) => {
+  if (value === undefined || value === null || value === '') return true;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'false' || normalized === '0' || normalized === 'no') return false;
+    if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true;
+  }
+  return value;
+}, z.boolean().default(true));
+
 export const RunnerEnvSchema = z.object({
   SERVER_WS_URL: wsUrlSchema.default('ws://127.0.0.1:3001/ws/runner'),
   RUNNER_SHARED_SECRET: z.string().min(1).default('dev-runner-secret'),
@@ -52,6 +63,7 @@ export const RunnerEnvSchema = z.object({
   COMPANION_LOGIN_COMMAND: optionalNonEmptyString,
   COMPANION_AUTH_CHECK_COMMAND: optionalNonEmptyString,
   ALLOWED_WRAPPER_BINARIES: optionalNonEmptyString,
+  ALLOW_DB_COMPANIONS: optionalBooleanTrueDefault,
 });
 
 export type RunnerEnv = z.infer<typeof RunnerEnvSchema>;
@@ -70,6 +82,8 @@ export interface RunnerConfig {
   companionLoginCommand?: string[];
   companionAuthCheckCommand?: string[];
   allowedWrapperBinaries: string[];
+  allowDbCompanions: boolean;
+  hasExplicitWrapperAllowlist: boolean;
 }
 
 export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
@@ -94,6 +108,7 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
 
   const companionName = parsed.COMPANION_NAME ?? inferredBinary;
 
+  const hasExplicitWrapperAllowlist = Boolean(parsed.ALLOWED_WRAPPER_BINARIES);
   const allowSet = new Set<string>();
   if (parsed.ALLOWED_WRAPPER_BINARIES) {
     for (const entry of parsed.ALLOWED_WRAPPER_BINARIES.split(',')) {
@@ -121,5 +136,7 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
     ...(companionLoginCommand ? { companionLoginCommand } : {}),
     ...(companionAuthCheckCommand ? { companionAuthCheckCommand } : {}),
     allowedWrapperBinaries: Array.from(allowSet),
+    allowDbCompanions: parsed.ALLOW_DB_COMPANIONS,
+    hasExplicitWrapperAllowlist,
   };
 }
