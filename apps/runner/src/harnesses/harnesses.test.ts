@@ -4,7 +4,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   RunnerTurnEventSchema,
   type HarnessType,
@@ -1531,5 +1531,219 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     }
     const summaryB = parser.finalize(0, null);
     expect(summaryB.finalText).toBe('Root cause is in copilot-adapter.ts.\n\nAnalysis complete.');
+  });
+
+  it('codex adapter: places -- after -i image flags on fresh and resume turns so prompt is not swallowed', async () => {
+    const executor = new HarnessTurnExecutor({ stateRoot: stateDir });
+    const adapter = executor.getAdapter('codex');
+
+    const freshInv = await adapter.buildInvocation({
+      request: makeTurnRequest(worktreeDir, { harness: 'codex', model: 'gpt-5', mode: 'grill_me' }),
+      prompt: 'Inspect screenshot',
+      stagedAttachments: ['/tmp/shot1.png', '/tmp/notes.txt', '/tmp/shot2.jpg'],
+      stateRoot: stateDir,
+      baseEnv: process.env,
+    });
+    expect(freshInv.args).toEqual([
+      'exec',
+      '--json',
+      '-m',
+      'gpt-5',
+      '--sandbox',
+      'read-only',
+      '-i',
+      '/tmp/shot1.png',
+      '-i',
+      '/tmp/shot2.jpg',
+      '--',
+      'Inspect screenshot',
+    ]);
+
+    const resumeInv = await adapter.buildInvocation({
+      request: makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        model: 'gpt-5',
+        mode: 'grill_me',
+        externalSessionId: 'thr_abc_123',
+      }),
+      prompt: 'Follow-up screenshot',
+      stagedAttachments: ['/tmp/shot1.png'],
+      stateRoot: stateDir,
+      baseEnv: process.env,
+    });
+    expect(resumeInv.args).toEqual([
+      'exec',
+      '--json',
+      '-m',
+      'gpt-5',
+      '--sandbox',
+      'read-only',
+      'resume',
+      '-i',
+      '/tmp/shot1.png',
+      '--',
+      'thr_abc_123',
+      'Follow-up screenshot',
+    ]);
+  });
+
+  it('classifies Codex Reconnecting/Connection failed and transport errors as 503 while preserving 401 auth_failed', () => {
+    const customReconnect = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: '',
+      stdout: '',
+      parsedError: 'Reconnecting... waiting for network (Connection failed: error sending request)',
+      baseUrl: 'http://spence.tail123.ts.net:8080/v1',
+    });
+    expect(customReconnect).toMatchObject({
+      errorCode: 'companion_offline',
+      httpStatus: 503,
+      retryable: true,
+    });
+
+    for (const msg of ['connect ETIMEDOUT 100.64.0.1:8080', 'getaddrinfo ENOTFOUND spence', 'socket hang up']) {
+      const noBase = classifyHarnessError({
+        exitCode: 1,
+        signal: null,
+        aborted: false,
+        stderr: msg,
+        stdout: '',
+      });
+      expect(noBase).toMatchObject({
+        errorCode: 'service_unavailable',
+        httpStatus: 503,
+        retryable: true,
+      });
+
+      const withBase = classifyHarnessError({
+        exitCode: 1,
+        signal: null,
+        aborted: false,
+        stderr: msg,
+        stdout: '',
+        baseUrl: 'http://spence:8080/v1',
+      });
+      expect(withBase).toMatchObject({
+        errorCode: 'companion_offline',
+        httpStatus: 503,
+        retryable: true,
+      });
+    }
+
+    const authReconnect = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: 'Reconnecting... 3/5 (unexpected status 401 Unauthorized: Missing bearer)',
+      stdout: '',
+      baseUrl: 'http://spence:8080/v1',
+    });
+    expect(authReconnect).toMatchObject({
+      errorCode: 'auth_failed',
+      httpStatus: 401,
+      retryable: false,
+    });
+  });
+
+  it('pre-flight check fails fast on unreachable or 503 custom baseUrl, proceeds on 200/401/403/404, and skips cloud hosts', async () => {
+    const markerFile = path.join(rootDir, 'cli-ran.txt');
+    const stubBin = await writeStubCli(
+      binDir,
+      'preflight-codex',
+      `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(markerFile)}, 'ran');
+      process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'ok' } }) + '\\n');
+      `,
+    );
+
+    // 1. Network error -> fails fast without spawning CLI
+    const rejectFetch = vi.fn().mockRejectedValue(new Error('connect ECONNREFUSED'));
+    const failExec = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { codex: stubBin },
+      enableBaseUrlPreflight: true,
+      preflightTimeoutMs: 500,
+      fetchImpl: rejectFetch as unknown as typeof fetch,
+    });
+    const offlineRes = await failExec.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        baseUrl: 'http://spence.tail123.ts.net:8080/v1',
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(offlineRes).toMatchObject({
+      status: 'failed',
+      errorCode: 'companion_offline',
+      httpStatus: 503,
+    });
+    await expect(fs.access(markerFile)).rejects.toThrow();
+
+    // 2. HTTP 503 -> fails fast without spawning CLI
+    const fetch503 = vi.fn().mockResolvedValue(new Response('overloaded', { status: 503 }));
+    const exec503 = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { codex: stubBin },
+      enableBaseUrlPreflight: true,
+      fetchImpl: fetch503 as unknown as typeof fetch,
+    });
+    const res503 = await exec503.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        baseUrl: 'http://spence.tail123.ts.net:8080/v1',
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(res503).toMatchObject({
+      status: 'failed',
+      errorCode: 'companion_offline',
+      httpStatus: 503,
+    });
+
+    // 3. HTTP 401/403/404/200 -> proceeds to spawn CLI
+    for (const status of [401, 403, 404, 200]) {
+      await fs.rm(markerFile, { force: true });
+      const fetchOk = vi.fn().mockResolvedValue(new Response('', { status }));
+      const execOk = new HarnessTurnExecutor({
+        stateRoot: stateDir,
+        binaryOverrides: { codex: stubBin },
+        enableBaseUrlPreflight: true,
+        fetchImpl: fetchOk as unknown as typeof fetch,
+      });
+      const resOk = await execOk.executeTurn(
+        makeTurnRequest(worktreeDir, {
+          harness: 'codex',
+          baseUrl: 'http://spence.tail123.ts.net:8080/v1',
+        }),
+        () => {},
+        new AbortController().signal,
+      );
+      expect(resOk.status).toBe('completed');
+      await expect(fs.access(markerFile)).resolves.toBeUndefined();
+    }
+
+    // 4. Cloud host (openrouter.ai) -> skips pre-flight check entirely
+    const cloudFetch = vi.fn();
+    const execCloud = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { codex: stubBin },
+      enableBaseUrlPreflight: true,
+      fetchImpl: cloudFetch as unknown as typeof fetch,
+    });
+    const cloudRes = await execCloud.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        baseUrl: 'https://openrouter.ai/api/v1',
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(cloudRes.status).toBe('completed');
+    expect(cloudFetch).not.toHaveBeenCalled();
   });
 });

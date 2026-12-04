@@ -5,6 +5,7 @@ import {
   HarnessTypeSchema,
   type CompanionProbeSpec,
   type HarnessType,
+  type ProviderHealthProbeTarget,
   type RunnerCapability,
   type RunnerToServerMessage,
   type RunnerTurnEvent,
@@ -90,6 +91,10 @@ export type ServerSyncCompanionsMessage = Extract<
   ServerToRunnerMessage,
   { type: 'sync_companions' }
 >;
+export type ServerSyncProviderProbesMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'sync_provider_probes' }
+>;
 export type ServerInstallCompanionMessage = Extract<
   ServerToRunnerMessage,
   { type: 'install_companion' }
@@ -174,6 +179,7 @@ export interface RunnerDaemonOptions {
   runnerVersion?: string;
   onConnected?: () => void;
   onDisconnected?: (code: number, reason: string) => void;
+  onSyncProviderProbes?: (targets: ProviderHealthProbeTarget[]) => void;
   logger?: RunnerWsClientLogger;
 }
 
@@ -354,6 +360,7 @@ export class RunnerDaemon {
   private readonly discoverRunnerSkillsImpl: typeof discoverRunnerSkills;
   private readonly autoPrepareWorktree: boolean;
   private readonly runnerVersion: string;
+  private readonly onSyncProviderProbes?: (targets: ProviderHealthProbeTarget[]) => void;
   private readonly activeTurns = new Map<string, ActiveTurnRecord>();
   private readonly activeTurnPromises = new Set<Promise<void>>();
   private readonly activeShipControllers = new Map<string, AbortController>();
@@ -402,6 +409,7 @@ export class RunnerDaemon {
       options.discoverRunnerSkillsImpl ?? discoverRunnerSkills;
     this.autoPrepareWorktree = options.autoPrepareWorktree ?? true;
     this.runnerVersion = options.runnerVersion ?? DEFAULT_RUNNER_VERSION;
+    this.onSyncProviderProbes = options.onSyncProviderProbes;
 
     this.wsClient = new RunnerWsClient({
       serverWsUrl: this.config.serverWsUrl,
@@ -602,6 +610,9 @@ export class RunnerDaemon {
         break;
       case 'sync_companions':
         void this.handleSyncCompanions(message);
+        break;
+      case 'sync_provider_probes':
+        this.onSyncProviderProbes?.(message.targets);
         break;
       case 'install_companion':
         void this.handleInstallCompanion(message);

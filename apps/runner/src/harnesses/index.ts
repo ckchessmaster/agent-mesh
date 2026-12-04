@@ -6,10 +6,12 @@ import {
   buildPlanModePrompt,
   extractAgentMeshArtifactsFromText,
   isAutopilotMode,
+  isCustomEndpointBaseUrl,
   type HarnessType,
   type RunnerTurnEvent,
 } from '@agentmesh/shared';
 import { isValidCommandToken } from '../config.js';
+import { probeCustomEndpoint } from '../health/endpoint-probe.js';
 import { killProcessTree, spawnInProcessGroup } from '../process/kill-tree.js';
 import type {
   TurnEventCallback,
@@ -37,10 +39,29 @@ import type {
   ArtifactWatchEntry,
   CliHarnessAdapter,
   HarnessAttachmentInput,
+  HarnessExecutorLogger,
   HarnessExecutorOptions,
   HarnessInvocation,
   HarnessTurnRequest,
 } from './types.js';
+
+const NOOP_LOGGER: HarnessExecutorLogger = {
+  info() {},
+  warn() {},
+  error() {},
+};
+
+const DEFAULT_RUNNER_LOGGER: HarnessExecutorLogger = {
+  info(message) {
+    console.log(message);
+  },
+  warn(message) {
+    console.warn(message);
+  },
+  error(message) {
+    console.error(message);
+  },
+};
 
 export * from './types.js';
 export * from './error-classifier.js';
@@ -188,6 +209,9 @@ export class HarnessTurnExecutor implements TurnExecutor {
   private readonly killGraceMs: number;
   private readonly artifactFiles: readonly ArtifactWatchEntry[];
   private readonly fetchImpl?: typeof fetch;
+  private readonly enableBaseUrlPreflight: boolean;
+  private readonly preflightTimeoutMs: number;
+  private readonly logger: HarnessExecutorLogger;
   private readonly artifactVersions = new Map<string, number>();
 
   constructor(options: HarnessExecutorOptions) {
@@ -203,6 +227,10 @@ export class HarnessTurnExecutor implements TurnExecutor {
     this.killGraceMs = options.killGraceMs ?? 1_500;
     this.artifactFiles = options.artifactFiles ?? DEFAULT_WATCHED_ARTIFACTS;
     this.fetchImpl = options.fetchImpl;
+    this.enableBaseUrlPreflight = options.enableBaseUrlPreflight ?? false;
+    this.preflightTimeoutMs = options.preflightTimeoutMs ?? 3_000;
+    const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+    this.logger = options.logger ?? (isTestEnv ? NOOP_LOGGER : DEFAULT_RUNNER_LOGGER);
   }
 
   getAdapter(harness: HarnessType): CliHarnessAdapter {
@@ -254,6 +282,10 @@ export class HarnessTurnExecutor implements TurnExecutor {
     const adapter = this.adapters[req.harness];
     if (!adapter) {
       const msg = `Unsupported harness "${String(req.harness)}"`;
+      this.logger.warn(
+        `[runner] turn failed session=${req.sessionId} turn=${req.turnId} harness=${req.harness} account=${req.accountId} error=${msg}`,
+      );
+
       emit({
         type: 'turn_failed',
         sessionId: req.sessionId,
@@ -288,6 +320,64 @@ export class HarnessTurnExecutor implements TurnExecutor {
       timestamp: new Date().toISOString(),
     });
 
+    const attachmentInputs = collectAttachments(req);
+    this.logger.info(
+      `[runner] turn start session=${req.sessionId} turn=${req.turnId} harness=${req.harness} account=${req.accountId} model=${req.model} baseUrl=${req.baseUrl ?? 'default'} images=${attachmentInputs.length} resume=${Boolean(req.externalSessionId?.trim())}`,
+    );
+
+    if (this.enableBaseUrlPreflight && isCustomEndpointBaseUrl(req.baseUrl)) {
+      const probe = await probeCustomEndpoint(req.baseUrl!, {
+        timeoutMs: this.preflightTimeoutMs,
+        signal,
+        fetchImpl: this.fetchImpl,
+      });
+
+      if (signal.aborted) {
+        const reason =
+          typeof signal.reason === 'string' && signal.reason.trim()
+            ? signal.reason.trim()
+            : 'Turn cancelled during endpoint preflight';
+        emit({
+          type: 'turn_cancelled',
+          sessionId: req.sessionId,
+          turnId: req.turnId,
+          reason,
+          timestamp: new Date().toISOString(),
+        });
+        return {
+          status: 'cancelled',
+          error: reason,
+          errorCode: 'cancelled',
+          httpStatus: null,
+        };
+      }
+
+      if (!probe.reachable) {
+        const httpStatus = probe.httpStatus ?? 503;
+        this.logger.warn(
+          `[runner] preflight failed session=${req.sessionId} turn=${req.turnId} account=${req.accountId} baseUrl=${req.baseUrl} status=${httpStatus} detail=${probe.detail}`,
+        );
+        emit({
+          type: 'turn_failed',
+          sessionId: req.sessionId,
+          turnId: req.turnId,
+          error: probe.detail,
+          errorCode: 'companion_offline',
+          httpStatus,
+          retryable: true,
+          accountId: req.accountId,
+          harness: req.harness,
+          timestamp: new Date().toISOString(),
+        });
+        return {
+          status: 'failed',
+          error: probe.detail,
+          errorCode: 'companion_offline',
+          httpStatus,
+        };
+      }
+    }
+
     const downloadHeaders: Record<string, string> = {};
     const downloadToken =
       req.env?.AGENTMESH_DOWNLOAD_TOKEN?.trim() ||
@@ -297,7 +387,6 @@ export class HarnessTurnExecutor implements TurnExecutor {
     }
 
     let stagedAttachments: string[] = [];
-    const attachmentInputs = collectAttachments(req);
     if (attachmentInputs.length > 0) {
       try {
         stagedAttachments = await stageTurnAttachments(
@@ -394,6 +483,10 @@ export class HarnessTurnExecutor implements TurnExecutor {
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(
+        `[runner] turn failed session=${req.sessionId} turn=${req.turnId} harness=${req.harness} account=${req.accountId} errorCode=process_error error=${msg.slice(0, 300)}`,
+      );
+
       emit({
         type: 'turn_failed',
         sessionId: req.sessionId,
@@ -668,6 +761,10 @@ export class HarnessTurnExecutor implements TurnExecutor {
         resumingSessionId: req.externalSessionId,
       });
 
+      this.logger.warn(
+        `[runner] turn failed session=${req.sessionId} turn=${req.turnId} harness=${req.harness} account=${req.accountId} exitCode=${String(exitCode)} errorCode=${classified.errorCode} httpStatus=${String(classified.httpStatus)} durationMs=${durationMs} error=${classified.message.slice(0, 300)}`,
+      );
+
       emit({
         type: 'turn_failed',
         sessionId: req.sessionId,
@@ -728,6 +825,10 @@ export class HarnessTurnExecutor implements TurnExecutor {
         timestamp: new Date().toISOString(),
       });
     }
+
+    this.logger.info(
+      `[runner] turn completed session=${req.sessionId} turn=${req.turnId} harness=${req.harness} account=${req.accountId} durationMs=${durationMs}`,
+    );
 
     emit({
       type: 'turn_completed',

@@ -1,6 +1,33 @@
-import type { ProviderHealthReportItem, ProviderHealthState } from '@agentmesh/shared';
+import {
+  isCustomEndpointBaseUrl,
+  type ProviderHealthProbeTarget,
+  type ProviderHealthReportItem,
+  type ProviderHealthState,
+} from '@agentmesh/shared';
 import type { ProviderAccountDto, ProviderAccountStore } from './provider-store.js';
 import type { ProviderUsageStats, UsageOutcome } from './usage-store.js';
+
+export function buildProviderHealthProbeTargets(
+  providers: readonly ProviderAccountDto[],
+): ProviderHealthProbeTarget[] {
+  const targets: ProviderHealthProbeTarget[] = [];
+  for (const provider of providers) {
+    if (!provider.enabled || !provider.baseUrl) {
+      continue;
+    }
+    const baseUrl = provider.baseUrl.trim();
+    if (!isCustomEndpointBaseUrl(baseUrl)) {
+      continue;
+    }
+    targets.push({
+      accountId: provider.id,
+      name: provider.name,
+      harness: provider.harnessType,
+      baseUrl,
+    });
+  }
+  return targets;
+}
 
 export const BACKOFF_503_SECONDS = [30, 120, 300] as const;
 export const DEFAULT_COOLDOWN_429_SECONDS = 900; // 15 minutes
@@ -62,6 +89,16 @@ const UNAVAILABLE_CODES = new Set([
   'runner_disconnected',
   'upstream_unavailable',
   'econnrefused',
+  'etimedout',
+  'esockettimedout',
+  'enotfound',
+  'econnreset',
+  'ehostunreach',
+  'enetunreach',
+  'eai_again',
+  'network_error',
+  'connection_failed',
+  'preflight_unreachable',
 ]);
 
 export function normalizeBaseUrl(url: string): string {
@@ -89,11 +126,15 @@ export function classifyProviderFailure(input: ProviderFailureInput): ProviderFa
   }
 
   if (
-    input.httpStatus === 502 ||
-    input.httpStatus === 503 ||
-    input.httpStatus === 504 ||
-    UNAVAILABLE_CODES.has(code) ||
-    /\b503\b|service[\s_-]?unavailable|companion[\s_-]?offline|econnrefused/i.test(msg)
+    input.httpStatus !== 401 &&
+    input.httpStatus !== 403 &&
+    (input.httpStatus === 502 ||
+      input.httpStatus === 503 ||
+      input.httpStatus === 504 ||
+      UNAVAILABLE_CODES.has(code) ||
+      /(?:\b(?:502|503|504|service[\s_-]?unavailable|bad\s+gateway|gateway\s+timeout|companion[\s_-]?offline|econnrefused|etimedout|esockettimedout|enotfound|ehostunreach|enetunreach|econnreset|eai_again|connection\s+(?:failed|refused|reset|closed|timed\s+out|error)|error\s+sending\s+request|socket\s+hang\s+up|stream\s+disconnected)\b|waiting\s+for\s+network)/i.test(
+        msg,
+      ))
   ) {
     return 'service_unavailable';
   }
@@ -328,17 +369,56 @@ export class QuotaHealthTracker {
     }
 
     const updated: ProviderAccountDto[] = [];
+    const isHarnessWideCapabilityReport = !report.accountId && !report.baseUrl;
 
     for (const provider of targets) {
       if (report.healthState === 'healthy') {
-        this.consecutive503Counts.delete(provider.id);
-        const res = await this.providerStore.updateHealth(provider.id, {
-          healthState: 'healthy',
-          cooldownUntil: null,
-          lastError: null,
-        });
-        if (res) updated.push(res);
+        if (isHarnessWideCapabilityReport) {
+          // Harness-wide CLI availability reports must never wipe active cooldowns,
+          // degraded errors, or 503 backoff counts — only restore previously disabled providers.
+          if (provider.healthState !== 'disabled') {
+            continue;
+          }
+          this.consecutive503Counts.delete(provider.id);
+          const res = await this.providerStore.updateHealth(provider.id, {
+            healthState: 'healthy',
+            cooldownUntil: null,
+            lastError: null,
+          });
+          if (res) updated.push(res);
+          continue;
+        }
+
+        // Scoped probe reports (by accountId or baseUrl) recover 503/connectivity outages,
+        // while preserving active 429 rate-limit cooldowns.
+        if (
+          isProviderInCooldown(provider, now) &&
+          classifyProviderFailure({ errorMessage: provider.lastError }) === 'rate_limit'
+        ) {
+          continue;
+        }
+
+        if (
+          provider.healthState !== 'healthy' ||
+          provider.cooldownUntil !== null ||
+          provider.lastError !== null ||
+          this.consecutive503Counts.has(provider.id)
+        ) {
+          this.consecutive503Counts.delete(provider.id);
+          const res = await this.providerStore.updateHealth(provider.id, {
+            healthState: 'healthy',
+            cooldownUntil: null,
+            lastError: null,
+          });
+          if (res) updated.push(res);
+        }
       } else if (report.healthState === 'disabled') {
+        if (
+          provider.healthState === 'disabled' &&
+          provider.lastError === (report.detail ?? 'Disabled by runner health report')
+        ) {
+          continue;
+        }
         const res = await this.providerStore.updateHealth(provider.id, {
           healthState: 'disabled',
           cooldownUntil: null,

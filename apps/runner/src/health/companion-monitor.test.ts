@@ -3,8 +3,10 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { RunnerToServerMessageSchema } from '@agentmesh/shared';
 import {
+  buildProbeUrls,
   CompanionMonitor,
   probeCompanionEndpoint,
+  probeCustomEndpoint,
   type ProviderHealthReportMessage,
 } from './companion-monitor.js';
 
@@ -191,5 +193,126 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
     expect(codexReport?.baseUrl).toBe(mock.url);
     expect(copilotReport?.baseUrl).toBeUndefined();
     expect(agyReport?.baseUrl).toBeUndefined();
+  });
+
+  it('buildProbeUrls avoids /v1/v1/models and probeCustomEndpoint handles 200/401/403/404/429/503/unreachable', async () => {
+    expect(buildProbeUrls('http://spence:8080/v1')).toEqual([
+      'http://spence:8080/v1/models',
+      'http://spence:8080/health',
+    ]);
+    expect(buildProbeUrls('http://spence:8080')).toEqual([
+      'http://spence:8080/v1/models',
+      'http://spence:8080/health',
+    ]);
+
+    let statusByPath: Record<string, number> = { '/v1/models': 200 };
+    const mock = await startMockServer((req, res) => {
+      const code = statusByPath[req.url ?? '/'] ?? 404;
+      res.writeHead(code);
+      res.end();
+    });
+
+    for (const status of [200, 401, 403]) {
+      statusByPath = { '/v1/models': status };
+      const res = await probeCustomEndpoint(`${mock.url}/v1`, { timeoutMs: 1_000 });
+      expect(res.reachable).toBe(true);
+      expect(res.healthState).toBe('healthy');
+      expect(res.httpStatus).toBe(status);
+    }
+
+    // 404 on /v1/models falls back to /health (200) or stays reachable if both 404
+    statusByPath = { '/v1/models': 404, '/health': 200 };
+    const fallbackOk = await probeCustomEndpoint(`${mock.url}/v1`, { timeoutMs: 1_000 });
+    expect(fallbackOk.reachable).toBe(true);
+    expect(fallbackOk.probedUrl).toBe(`${mock.url}/health`);
+
+    statusByPath = { '/v1/models': 404, '/health': 404 };
+    const both404 = await probeCustomEndpoint(`${mock.url}/v1`, { timeoutMs: 1_000 });
+    expect(both404.reachable).toBe(true);
+    expect(both404.healthState).toBe('healthy');
+
+    statusByPath = { '/v1/models': 429 };
+    const rateLimited = await probeCustomEndpoint(`${mock.url}/v1`, { timeoutMs: 1_000 });
+    expect(rateLimited.reachable).toBe(true);
+    expect(rateLimited.healthState).toBe('cooldown');
+    expect(rateLimited.httpStatus).toBe(429);
+
+    statusByPath = { '/v1/models': 503 };
+    const srv503 = await probeCustomEndpoint(`${mock.url}/v1`, { timeoutMs: 1_000 });
+    expect(srv503.reachable).toBe(false);
+    expect(srv503.healthState).toBe('cooldown');
+    expect(srv503.httpStatus).toBe(503);
+
+    await mock.close();
+    const offline = await probeCustomEndpoint(`${mock.url}/v1`, { timeoutMs: 1_000 });
+    expect(offline.reachable).toBe(false);
+    expect(offline.healthState).toBe('cooldown');
+    expect(offline.httpStatus).toBe(503);
+  });
+
+  it('CompanionMonitor.setProviderTargets dedupes probes by baseUrl, emits per-accountId reports, and probes on target change', async () => {
+    let requestCount = 0;
+    let endpointUp = true;
+    const mock = await startMockServer((req, res) => {
+      requestCount += 1;
+      if (!endpointUp) {
+        res.writeHead(503);
+        res.end();
+        return;
+      }
+      res.writeHead(req.url === '/v1/models' ? 200 : 404);
+      res.end();
+    });
+
+    const sent: ProviderHealthReportMessage[] = [];
+    const monitor = new CompanionMonitor({
+      runnerId: 'runner-targets-1',
+      intervalMs: 60_000,
+      probeTimeoutMs: 1_000,
+      probeOnStart: false,
+      detectCapabilities: async () => [],
+      sendReport: (msg) => {
+        RunnerToServerMessageSchema.parse(msg);
+        sent.push(msg);
+        return true;
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    monitor.start();
+    try {
+      monitor.setProviderTargets([
+        {
+          accountId: 'spence-codex',
+          name: 'Spence Codex',
+          harness: 'codex',
+          baseUrl: `${mock.url}/v1`,
+        },
+        {
+          accountId: 'spence-claude',
+          name: 'Spence Claude',
+          harness: 'claude',
+          baseUrl: `${mock.url}/v1/`,
+        },
+      ]);
+
+      // Immediate probe triggered on setProviderTargets while running
+      await new Promise((r) => setTimeout(r, 150));
+      expect(sent.length).toBeGreaterThanOrEqual(1);
+      expect(requestCount).toBe(1); // deduplicated across both accounts!
+
+      const firstBatch = sent.at(-1)!.reports;
+      expect(firstBatch).toHaveLength(2);
+      expect(firstBatch.every((r) => r.healthState === 'healthy')).toBe(true);
+
+      endpointUp = false;
+      const downReports = await monitor.probeOnce();
+      expect(downReports).toHaveLength(2);
+      expect(downReports[0]?.healthState).toBe('cooldown');
+      expect(downReports[1]?.healthState).toBe('cooldown');
+      expect(downReports[0]?.cooldownSeconds).toBeGreaterThanOrEqual(75);
+    } finally {
+      monitor.stop();
+    }
   });
 });

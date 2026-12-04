@@ -1868,4 +1868,209 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
 
     await app.close();
   });
+
+  it('auto-fails over tier-routed sessions on Codex Reconnecting network errors, fails fast when pinned, and syncs custom provider probes on connect and CRUD', async () => {
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      if (input.accountId === 'spence-qwen') {
+        return {
+          type: 'turn_result',
+          requestId: 'req-spence-down',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'failed',
+          error: 'Reconnecting... waiting for network (Connection failed: error sending request)',
+          errorCode: 'companion_offline',
+          httpStatus: 503,
+          durationMs: 120,
+        };
+      }
+      return {
+        type: 'turn_result',
+        requestId: 'req-ok',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: `Handled by ${input.accountId}`,
+        externalSessionId: `ext-${input.accountId}`,
+        durationMs: 40,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    await app.ready();
+    const repo = await seedStandardRepoAndProviders(app, headers);
+    const repoId = repo.id as string;
+
+    // Update spence-qwen to use a friendly name
+    await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/spence-qwen',
+      headers,
+      payload: { name: 'Spence Local Qwen' },
+    });
+
+    // 1. Tier-routed session (local-fast -> spence-qwen first, openrouter-deepseek fallback)
+    const tierSessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: { repoId, title: 'Tier failover test', phase: 'chat' },
+    });
+    const tierSessId = tierSessRes.json().session.id as string;
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${tierSessId}/messages`,
+      headers,
+      payload: { content: 'Run check' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(tierSessId);
+
+    // Failed over from spence-qwen to openrouter-deepseek automatically
+    expect(mockRunner.dispatches.map((d) => d.input.accountId)).toEqual([
+      'spence-qwen',
+      'openrouter-deepseek',
+    ]);
+    const tierDetail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${tierSessId}`,
+      headers,
+    });
+    expect(
+      tierDetail.json().messages.some((m: { content: string }) =>
+        m.content.includes('Handled by openrouter-deepseek'),
+      ),
+    ).toBe(true);
+
+    // 2. Pinned session to spence-qwen while in cooldown -> fails fast with friendly name, NO failover dispatch!
+    const dispatchesBeforePinned = mockRunner.dispatches.length;
+    const pinnedSessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId,
+        title: 'Pinned custom provider test',
+        routingOverride: 'spence-qwen',
+      },
+    });
+    const pinnedSessId = pinnedSessRes.json().session.id as string;
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${pinnedSessId}/messages`,
+      headers,
+      payload: { content: 'Hello pinned provider' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(pinnedSessId);
+
+    expect(mockRunner.dispatches).toHaveLength(dispatchesBeforePinned);
+    const pinnedDetail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${pinnedSessId}`,
+      headers,
+    });
+    expect(pinnedDetail.json().session.status).toBe('error');
+    const sysMsg = pinnedDetail
+      .json()
+      .messages.find((m: { role: string }) => m.role === 'system');
+    expect(sysMsg?.content).toContain('Spence Local Qwen');
+    expect(sysMsg?.content).toContain('unavailable');
+
+    // Reset health -> pinned session tries spence-qwen once and fails fast without falling over to openrouter-deepseek
+    await app.inject({
+      method: 'POST',
+      url: '/api/providers/spence-qwen/reset-health',
+      headers,
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${pinnedSessId}/messages`,
+      headers,
+      payload: { content: 'Retry pinned provider' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(pinnedSessId);
+    expect(
+      mockRunner.dispatches.slice(dispatchesBeforePinned).map((d) => d.input.accountId),
+    ).toEqual(['spence-qwen']);
+
+    // 3. Provider CRUD & runner connect sync_provider_probes filtering (excludes openrouter.ai & disabled)
+    const ws = await app.injectWS('/ws/runner?secret=runner-secret-123');
+    const wsReceived: ServerToRunnerMessage[] = [];
+    ws.on('message', (raw) => {
+      wsReceived.push(JSON.parse(raw.toString('utf8')) as ServerToRunnerMessage);
+    });
+    ws.send(
+      JSON.stringify({
+        type: 'runner_hello',
+        runnerId: 'runner-probe-test',
+        hostname: 'runner',
+        platform: 'linux',
+        version: '3.0.0',
+        capabilities: [{ harness: 'codex', available: true }],
+        activeTurnIds: [],
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    const connectSync = wsReceived.find((m) => m.type === 'sync_provider_probes');
+    expect(connectSync).toBeDefined();
+    if (connectSync && connectSync.type === 'sync_provider_probes') {
+      expect(connectSync.targets.map((t) => t.accountId)).toEqual(['spence-qwen']);
+    }
+
+    // Create a second custom provider via POST /api/providers -> synced immediately
+    await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'tailscale-codex',
+        name: 'Tailscale Codex',
+        harnessType: 'codex',
+        modelId: 'gpt-5',
+        baseUrl: 'http://spence.tail123.ts.net:8080/v1',
+        enabled: true,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const afterCreateSync = wsReceived
+      .filter((m) => m.type === 'sync_provider_probes')
+      .at(-1);
+    if (afterCreateSync && afterCreateSync.type === 'sync_provider_probes') {
+      expect(afterCreateSync.targets.map((t) => t.accountId).sort()).toEqual([
+        'spence-qwen',
+        'tailscale-codex',
+      ]);
+    }
+
+    // Disable it via PATCH -> removed from targets
+    await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/tailscale-codex',
+      headers,
+      payload: { enabled: false },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const afterDisableSync = wsReceived
+      .filter((m) => m.type === 'sync_provider_probes')
+      .at(-1);
+    if (afterDisableSync && afterDisableSync.type === 'sync_provider_probes') {
+      expect(afterDisableSync.targets.map((t) => t.accountId)).toEqual(['spence-qwen']);
+    }
+
+    // Delete it -> still clean
+    await app.inject({
+      method: 'DELETE',
+      url: '/api/providers/tailscale-codex',
+      headers,
+    });
+
+    ws.close();
+    await app.close();
+  });
 });

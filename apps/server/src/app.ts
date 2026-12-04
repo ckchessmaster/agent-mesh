@@ -64,6 +64,7 @@ import {
 } from './routing/provider-store.js';
 import type { ProviderAccountStore } from './routing/provider-store.js';
 import {
+  buildProviderHealthProbeTargets,
   OpenRouterBalancePoller,
   QuotaHealthTracker,
 } from './routing/quota-health.js';
@@ -249,14 +250,19 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       runnerSharedSecret: config.runnerSharedSecret,
       eventBus: sessionEventBus,
       quotaHealth,
+      logger: app.log,
     });
 
   runnerHub.setOnRunnerConnected(async (runnerId) => {
-    const all = await companionStore.list();
-    const specs = all.filter((c) => c.enabled).map(companionDtoToProbeSpec);
+    const [allCompanions, allProviders] = await Promise.all([
+      companionStore.list(),
+      providerStore.list(),
+    ]);
+    const specs = allCompanions.filter((c) => c.enabled).map(companionDtoToProbeSpec);
     if (specs.length > 0) {
       runnerHub.syncCompanions(specs, runnerId);
     }
+    runnerHub.syncProviderProbes(buildProviderHealthProbeTargets(allProviders), runnerId);
   });
 
   const sessionStore =
@@ -300,6 +306,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
           return true;
         }),
       now: deps.now,
+      logger: app.log,
     });
 
   const shipRunner =

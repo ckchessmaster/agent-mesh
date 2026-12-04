@@ -14,6 +14,7 @@ import {
   extractAgentMeshArtifactsFromText,
   finalizeTurnActivity,
   isAutopilotMode,
+  isCustomEndpointBaseUrl,
   MessageActivityItemSchema,
   normalizeSessionMode,
   ProjectContextSelectionSchema,
@@ -534,5 +535,37 @@ describe('shared Zod contracts', () => {
     expect(onlyTag.artifacts).toHaveLength(1);
     expect(onlyTag.cleanedText).toContain('Saved **spec.md** to the Spec tab.');
     expect(onlyTag.cleanedText).toContain('# Spec');
+  });
+
+  it('parses sync_provider_probes RPC message and classifies custom endpoint baseUrls', () => {
+    const syncProbes = ServerToRunnerMessageSchema.parse({
+      type: 'sync_provider_probes',
+      targets: [
+        {
+          accountId: 'spence-codex',
+          name: 'Spence Qwen',
+          harness: 'codex',
+          baseUrl: 'http://spence.tail123.ts.net:8080/v1',
+        },
+      ],
+    });
+    expect(syncProbes.type).toBe('sync_provider_probes');
+    if (syncProbes.type === 'sync_provider_probes') {
+      expect(syncProbes.targets).toHaveLength(1);
+      expect(syncProbes.targets[0]?.accountId).toBe('spence-codex');
+    }
+
+    expect(isCustomEndpointBaseUrl('http://127.0.0.1:11434/v1')).toBe(true);
+    expect(isCustomEndpointBaseUrl('http://spence.tail123.ts.net:8080/v1')).toBe(true);
+    expect(isCustomEndpointBaseUrl('https://my-proxy.local/v1')).toBe(true);
+
+    expect(isCustomEndpointBaseUrl(null)).toBe(false);
+    expect(isCustomEndpointBaseUrl('')).toBe(false);
+    expect(isCustomEndpointBaseUrl('not-a-url')).toBe(false);
+    expect(isCustomEndpointBaseUrl('https://openrouter.ai/api/v1')).toBe(false);
+    expect(isCustomEndpointBaseUrl('https://api.openai.com/v1')).toBe(false);
+    expect(isCustomEndpointBaseUrl('https://api.anthropic.com')).toBe(false);
+    expect(isCustomEndpointBaseUrl('https://api.githubcopilot.com')).toBe(false);
+    expect(isCustomEndpointBaseUrl('https://generativelanguage.googleapis.com/v1beta')).toBe(false);
   });
 });

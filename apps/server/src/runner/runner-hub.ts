@@ -6,6 +6,7 @@ import type {
   CompanionProbeSpec,
   DiscoveredModel,
   HarnessType,
+  ProviderHealthProbeTarget,
   ProviderHealthReportItem,
   ProviderQuotaProbeTarget,
   ProviderQuotaSnapshot,
@@ -147,6 +148,7 @@ export interface RunnerDispatcher {
     error?: string | null;
   }>;
   syncCompanions?(companions: CompanionProbeSpec[], runnerId?: string): void;
+  syncProviderProbes?(targets: ProviderHealthProbeTarget[], runnerId?: string): void;
   installCompanion?(params: {
     companionId: string;
     name: string;
@@ -228,6 +230,12 @@ interface PendingRpc<T> {
   turnId?: string;
 }
 
+export interface ServerStructuredLogger {
+  info(obj: Record<string, unknown>, msg: string): void;
+  warn(obj: Record<string, unknown>, msg: string): void;
+  error(obj: Record<string, unknown>, msg: string): void;
+}
+
 export interface RunnerHubOptions {
   runnerSharedSecret?: string;
   eventBus?: SessionEventBus;
@@ -239,6 +247,7 @@ export interface RunnerHubOptions {
   onRunnerConnected?: (runnerId: string) => Promise<void> | void;
   defaultTurnTimeoutMs?: number;
   defaultRpcTimeoutMs?: number;
+  logger?: ServerStructuredLogger;
 }
 
 const WS_OPEN = 1;
@@ -314,6 +323,8 @@ export class RunnerHub implements RunnerDispatcher {
   private onRunnerConnected?: RunnerHubOptions['onRunnerConnected'];
   private readonly defaultTurnTimeoutMs: number;
   private readonly defaultRpcTimeoutMs: number;
+  private readonly logger?: ServerStructuredLogger;
+  private readonly lastLoggedProviderStates = new Map<string, string>();
 
   constructor(options: RunnerHubOptions = {}) {
     this.runnerSharedSecret = options.runnerSharedSecret;
@@ -323,6 +334,7 @@ export class RunnerHub implements RunnerDispatcher {
     this.onRunnerConnected = options.onRunnerConnected;
     this.defaultTurnTimeoutMs = options.defaultTurnTimeoutMs ?? 30 * 60 * 1000;
     this.defaultRpcTimeoutMs = options.defaultRpcTimeoutMs ?? 30_000;
+    this.logger = options.logger;
   }
 
   setOnRunnerConnected(handler: RunnerHubOptions['onRunnerConnected']): void {
@@ -498,7 +510,30 @@ export class RunnerHub implements RunnerDispatcher {
         if (this.quotaHealth) {
           void (async () => {
             for (const report of message.reports) {
-              await this.quotaHealth!.applyRunnerHealthReport(report);
+              const updated = await this.quotaHealth!.applyRunnerHealthReport(report);
+              for (const provider of updated) {
+                const stateKey = `${provider.healthState}:${provider.lastError ?? ''}`;
+                const prevKey = this.lastLoggedProviderStates.get(provider.id);
+                if (prevKey !== stateKey) {
+                  this.lastLoggedProviderStates.set(provider.id, stateKey);
+                  const payload = {
+                    event: 'provider_health_transition',
+                    runnerId,
+                    providerId: provider.id,
+                    providerName: provider.name,
+                    harness: provider.harnessType,
+                    baseUrl: provider.baseUrl,
+                    healthState: provider.healthState,
+                    cooldownUntil: provider.cooldownUntil,
+                    lastError: provider.lastError,
+                  };
+                  if (provider.healthState === 'healthy') {
+                    this.logger?.info(payload, 'provider_health_transition');
+                  } else {
+                    this.logger?.warn(payload, 'provider_health_transition');
+                  }
+                }
+              }
             }
           })();
         }
@@ -965,6 +1000,26 @@ export class RunnerHub implements RunnerDispatcher {
         this.sendToRunner(runner, {
           type: 'sync_companions',
           companions,
+        });
+      } catch {
+        // ignore send errors to closing sockets
+      }
+    }
+  }
+
+  syncProviderProbes(probeTargets: ProviderHealthProbeTarget[], runnerId?: string): void {
+    const runners = runnerId
+      ? (() => {
+          const single = this.resolveRunner(runnerId);
+          return single ? [single] : [];
+        })()
+      : Array.from(this.runners.values()).filter((r) => r.socket.readyState === WS_OPEN);
+
+    for (const runner of runners) {
+      try {
+        this.sendToRunner(runner, {
+          type: 'sync_provider_probes',
+          targets: probeTargets,
         });
       } catch {
         // ignore send errors to closing sockets

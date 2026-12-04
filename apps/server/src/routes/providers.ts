@@ -15,6 +15,7 @@ import {
 } from '../routing/provider-store.js';
 import type { ProviderAccountStore } from '../routing/provider-store.js';
 import {
+  buildProviderHealthProbeTargets,
   evaluateQuotaStatus,
   getEffectiveHealthState,
   isProviderInCooldown,
@@ -65,6 +66,15 @@ function parseNonEmptyString(value: unknown): string | undefined {
 export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoutesDeps): void {
   const getNow = deps.now ?? (() => new Date());
   const providerQuotaService = deps.providerQuotaService ?? new ProviderQuotaService();
+  const syncProviderProbesBestEffort = async () => {
+    if (!deps.runnerHub) return;
+    try {
+      const all = await deps.providerStore.list();
+      deps.runnerHub.syncProviderProbes(buildProviderHealthProbeTargets(all));
+    } catch {
+      // Best-effort sync to connected runners
+    }
+  };
 
   app.get('/api/providers', async () => {
     const providers = await deps.providerStore.list();
@@ -513,6 +523,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
     const parsed = CreateProviderBodySchema.parse(request.body);
     try {
       const provider = await deps.providerStore.create(parsed);
+      await syncProviderProbesBestEffort();
       return reply.code(201).send({ provider });
     } catch (err) {
       if (err instanceof ProviderConflictError) {
@@ -532,6 +543,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
       deps.openRouterPoller.clearCache(provider.id);
     }
     providerQuotaService.clearCache(provider.id);
+    await syncProviderProbesBestEffort();
     return { provider };
   });
 
@@ -542,6 +554,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
     }
     deps.openRouterPoller.clearCache(request.params.id);
     providerQuotaService.clearCache(request.params.id);
+    await syncProviderProbesBestEffort();
     return reply.code(204).send();
   });
 

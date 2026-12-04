@@ -140,15 +140,17 @@ export function classifyHarnessError(
   }
 
   // 3. Companion / local proxy offline (ECONNREFUSED / unreachable local/custom endpoint)
-  const isConnectionRefused =
-    /\b(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ECONNRESET|connection\s+refused|failed\s+to\s+connect|could\s+not\s+connect|companion\s+offline|unable\s+to\s+connect|fetch\s+failed)\b/i.test(
+  const isExplicitAuthStatus = detectedStatus === 401 || detectedStatus === 403;
+  const isConnectionFailure =
+    !isExplicitAuthStatus &&
+    /(?:\b(?:ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ETIMEDOUT|ESOCKETTIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|connection\s+(?:refused|failed|reset|closed|timed\s+out|error)|error\s+(?:sending\s+request|trying\s+to\s+connect|connecting)|stream\s+disconnected|socket\s+hang\s+up|network\s+(?:error|unreachable|is\s+unreachable|timeout)|dns\s+(?:error|lookup\s+failed|resolution\s+failed)|failed\s+to\s+connect|could\s+not\s+connect|unable\s+to\s+connect|companion\s+offline|fetch\s+failed|request\s+timed\s+out|connect\s+timeout|timed\s+out\s+waiting)\b|reconnecting\.{0,3}\s+waiting\s+for\s+network)/i.test(
       combined,
     );
   const referencesLocalOrCompanion =
     Boolean(input.baseUrl) ||
     /\b(127\.0\.0\.1|localhost|11434|spence-ai|aip[_\s-]?companion|ollama)\b/i.test(combined);
 
-  if (isConnectionRefused && referencesLocalOrCompanion) {
+  if (isConnectionFailure && referencesLocalOrCompanion) {
     return {
       errorCode: 'companion_offline',
       httpStatus: 503,
@@ -166,7 +168,7 @@ export function classifyHarnessError(
     /\b(service\s+unavailable|overloaded(?:_error)?|bad\s+gateway|gateway\s+timeout|temporarily\s+unavailable|upstream\s+(?:unavailable|error|timeout)|model\s+is\s+overloaded|server\s+is\s+busy)\b/i.test(
       combined,
     ) ||
-    isConnectionRefused
+    isConnectionFailure
   ) {
     return {
       errorCode: 'service_unavailable',
