@@ -4,8 +4,10 @@ import {
   RoutingTierSchema,
   SessionPhaseSchema,
   type CliHarnessAuthStatus,
+  type CompanionAuthStatus,
   type DiscoveredModel,
   type HarnessType,
+  type ProviderQuotaUnit,
   type RoutingTier,
   type ScheduleWindow,
   type SessionPhase,
@@ -19,6 +21,7 @@ import {
   Check,
   Clock,
   Coins,
+  Download,
   Edit3,
   KeyRound,
   Loader2,
@@ -37,6 +40,8 @@ import {
 import { apiClient } from '../api/client';
 import type {
   CliAuthStatusResponse,
+  CliCompanionDto,
+  CreateCliCompanionInput,
   CreateProviderInput,
   DiscoverModelsResponse,
   GitHubPatDto,
@@ -44,6 +49,7 @@ import type {
   ProviderQuotaWindow,
   ProviderStatusItem,
   RoutingPolicyDto,
+  UpdateCliCompanionInput,
   UpdateProviderInput,
   UsageRollupResult,
   WorkHoursOverride,
@@ -69,6 +75,8 @@ export interface RoutingConsoleProps {
   onRefreshGitHubPats?: () => Promise<void>;
   /** Optional initial CLI auth snapshot (useful for SSR/tests). */
   initialCliAuthStatus?: CliAuthStatusResponse | null;
+  /** Optional initial DB companions list (useful for SSR/tests). */
+  initialCompanions?: CliCompanionDto[];
 }
 
 const HARNESS_LABELS: Record<HarnessType, string> = {
@@ -191,6 +199,7 @@ export function RoutingConsole({
   githubPats = [],
   onRefreshGitHubPats,
   initialCliAuthStatus = null,
+  initialCompanions = [],
 }: RoutingConsoleProps) {
   const [usageDays, setUsageDays] = useState<number>(7);
   const [usage, setUsage] = useState<UsageRollupResult | null>(null);
@@ -208,11 +217,23 @@ export function RoutingConsole({
   const [cliLoginTarget, setCliLoginTarget] = useState<{
     target?: 'harness' | 'companion';
     harness?: HarnessType;
+    companionId?: string;
     companionName?: string;
     cliProfile?: string;
     reauthenticate?: boolean;
   } | null>(null);
   const [cliAuthRevision, setCliAuthRevision] = useState(0);
+
+  // DB-managed CLI companions state
+  const [companions, setCompanions] = useState<CliCompanionDto[]>(initialCompanions);
+  const [companionModalOpen, setCompanionModalOpen] = useState(false);
+  const [editingCompanion, setEditingCompanion] = useState<CliCompanionDto | null>(null);
+  const [installingCompanionId, setInstallingCompanionId] = useState<string | null>(null);
+  const [deletingCompanionId, setDeletingCompanionId] = useState<string | null>(null);
+  const [companionInstallNotice, setCompanionInstallNotice] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   // Editable policy draft
   const [policyDraft, setPolicyDraft] = useState<RoutingPolicyDto | null>(policy);
@@ -231,6 +252,15 @@ export function RoutingConsole({
   useEffect(() => {
     setPolicyDraft(policy);
   }, [policy]);
+
+  const loadCompanions = useCallback(async () => {
+    try {
+      const list = await apiClient.listCompanions();
+      setCompanions(list);
+    } catch {
+      // Non-fatal; older servers may not expose /api/companions
+    }
+  }, []);
 
   const loadCliAuthStatus = useCallback(async () => {
     setCliAuthLoading(true);
@@ -253,8 +283,14 @@ export function RoutingConsole({
     const initCliAuth = async () => {
       setCliAuthLoading(true);
       try {
-        const res = await apiClient.getCliAuthStatus();
-        if (active) setCliAuthStatus(res);
+        const [authRes, compList] = await Promise.all([
+          apiClient.getCliAuthStatus(),
+          apiClient.listCompanions().catch(() => null),
+        ]);
+        if (active) {
+          setCliAuthStatus(authRes);
+          if (compList) setCompanions(compList);
+        }
       } catch (err) {
         if (active) {
           setCliAuthStatus({
@@ -311,12 +347,50 @@ export function RoutingConsole({
         onRefreshAll(refreshBalance),
         apiClient.getRoutingUsage(usageDays).then(setUsage),
         loadCliAuthStatus(),
+        loadCompanions(),
         onRefreshGitHubPats?.(),
       ]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Refresh failed');
     } finally {
       setRefreshing(false);
+    }
+  };
+
+  const handleInstallCompanion = async (companion: CliCompanionDto) => {
+    setInstallingCompanionId(companion.id);
+    setCompanionInstallNotice(null);
+    setError(null);
+    try {
+      const res = await apiClient.installCompanion(companion.id);
+      setCompanionInstallNotice({
+        ok: res.ok,
+        message: res.ok
+          ? `Installed ${companion.name}${res.output ? `: ${res.output.trim().split('\n').slice(-1)[0]}` : ''}`
+          : `Install failed for ${companion.name}: ${res.error || res.output || `exit code ${res.exitCode}`}`,
+      });
+      await loadCliAuthStatus();
+    } catch (err) {
+      setCompanionInstallNotice({
+        ok: false,
+        message: `Install failed for ${companion.name}: ${err instanceof Error ? err.message : 'Unknown error'}`,
+      });
+    } finally {
+      setInstallingCompanionId(null);
+    }
+  };
+
+  const handleDeleteCompanion = async (companion: CliCompanionDto) => {
+    if (!window.confirm(`Delete CLI companion "${companion.name}"?`)) return;
+    setDeletingCompanionId(companion.id);
+    setError(null);
+    try {
+      await apiClient.deleteCompanion(companion.id);
+      await Promise.all([loadCompanions(), loadCliAuthStatus()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete companion');
+    } finally {
+      setDeletingCompanionId(null);
     }
   };
 
@@ -531,8 +605,40 @@ export function RoutingConsole({
                   Checking…
                 </span>
               )}
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingCompanion(null);
+                  setCompanionModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add Companion
+              </button>
             </div>
           </div>
+
+          {companionInstallNotice && (
+            <div
+              className={`mb-3 flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                companionInstallNotice.ok
+                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                  : 'border-rose-500/35 bg-rose-500/10 text-rose-400'
+              }`}
+            >
+              <span className="min-w-0 break-words font-mono text-[11px]">
+                {companionInstallNotice.message}
+              </span>
+              <button
+                type="button"
+                onClick={() => setCompanionInstallNotice(null)}
+                className="shrink-0 rounded p-0.5 opacity-75 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
             {HarnessTypeSchema.options.map((harness) => {
@@ -588,76 +694,180 @@ export function RoutingConsole({
               );
             })}
 
-            {cliAuthStatus?.companion?.configured && (() => {
-              const companion = cliAuthStatus.companion;
-              const isAuthed = companion.authenticated === true;
-              const isUnauthed = companion.authenticated === false;
-              const badgeLabel = !cliAuthStatus.runnerOnline
-                ? 'Runner offline'
-                : !companion.available
-                  ? 'Not installed'
+            {(() => {
+              const statusList: CompanionAuthStatus[] =
+                cliAuthStatus?.companions && cliAuthStatus.companions.length > 0
+                  ? cliAuthStatus.companions
+                  : cliAuthStatus?.companion?.configured
+                    ? [cliAuthStatus.companion]
+                    : [];
+
+              const dbMap = new Map(companions.map((c) => [c.id, c]));
+              const seenIds = new Set<string>();
+              const entries: Array<{
+                key: string;
+                status: CompanionAuthStatus | null;
+                db: CliCompanionDto | null;
+              }> = [];
+
+              for (const st of statusList) {
+                if (!st.configured) continue;
+                const matchedDb = st.id ? dbMap.get(st.id) ?? null : null;
+                if (matchedDb) seenIds.add(matchedDb.id);
+                entries.push({
+                  key: st.id ? `companion-${st.id}` : `companion-${st.name}`,
+                  status: st,
+                  db: matchedDb,
+                });
+              }
+
+              for (const c of companions) {
+                if (!seenIds.has(c.id)) {
+                  entries.push({
+                    key: `companion-${c.id}`,
+                    status: null,
+                    db: c,
+                  });
+                }
+              }
+
+              return entries.map(({ key, status: st, db }) => {
+                const displayName = db?.name ?? st?.name ?? 'Companion';
+                const isAuthed = st?.authenticated === true;
+                const isUnauthed = st?.authenticated === false;
+                const runnerOnline = Boolean(cliAuthStatus?.runnerOnline);
+                const available = st?.available ?? false;
+                const isDb = Boolean(db);
+                const hasInstall = Boolean(db?.installCommand?.trim() || st?.installConfigured);
+                const hasLogin = Boolean(
+                  db ? db.loginCommand?.trim() : st?.configured,
+                );
+                const isInstalling = Boolean(db && installingCompanionId === db.id);
+                const isDeleting = Boolean(db && deletingCompanionId === db.id);
+
+                const badgeLabel = !runnerOnline
+                  ? 'Runner offline'
+                  : !available
+                    ? 'Not installed'
+                    : isAuthed
+                      ? 'Signed in'
+                      : isUnauthed
+                        ? 'Sign in needed'
+                        : 'Configured';
+                const badgeClass = !runnerOnline || !available
+                  ? 'border-rose-500/35 bg-rose-500/15 text-rose-400'
                   : isAuthed
-                    ? 'Signed in'
+                    ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400'
                     : isUnauthed
-                      ? 'Sign in needed'
-                      : 'Configured';
-              const badgeClass = !cliAuthStatus.runnerOnline || !companion.available
-                ? 'border-rose-500/35 bg-rose-500/15 text-rose-400'
-                : isAuthed
-                  ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400'
-                  : isUnauthed
-                    ? 'border-amber-500/35 bg-amber-500/15 text-amber-400'
-                    : 'border-indigo-500/35 bg-indigo-500/15 text-indigo-300';
-              const canSignIn = Boolean(cliAuthStatus.runnerOnline && companion.available);
-              return (
-                <div
-                  key={`companion-${companion.name}`}
-                  className="flex min-w-0 flex-col justify-between gap-2.5 rounded-xl border border-indigo-500/30 bg-[var(--bg-elevated)]/60 p-3"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-semibold text-[var(--text-primary)]">
-                          {companion.name}
-                        </span>
-                        <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
-                          companion
-                        </span>
-                      </div>
-                      {companion.detail && (
-                        <div className="mt-1 truncate text-[10px] text-[var(--text-muted)]" title={companion.detail}>
-                          {companion.detail}
+                      ? 'border-amber-500/35 bg-amber-500/15 text-amber-400'
+                      : 'border-indigo-500/35 bg-indigo-500/15 text-indigo-300';
+                const canSignIn = Boolean(runnerOnline && available && hasLogin);
+
+                return (
+                  <div
+                    key={key}
+                    className="flex min-w-0 flex-col justify-between gap-2.5 rounded-xl border border-indigo-500/30 bg-[var(--bg-elevated)]/60 p-3"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                            {displayName}
+                          </span>
+                          <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                            {db?.binary ?? st?.binary ?? 'companion'}
+                          </span>
+                          {st?.source === 'helm' && (
+                            <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--text-muted)]">
+                              helm
+                            </span>
+                          )}
                         </div>
+                        {st?.detail && (
+                          <div
+                            className="mt-1 whitespace-pre-line break-words text-[10px] leading-relaxed text-[var(--text-muted)]"
+                            title={st.detail}
+                          >
+                            {st.detail}
+                          </div>
+                        )}
+                      </div>
+                      <span
+                        className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badgeClass}`}
+                      >
+                        {badgeLabel}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {hasLogin && (
+                        <button
+                          type="button"
+                          disabled={!canSignIn}
+                          onClick={() =>
+                            setCliLoginTarget({
+                              target: 'companion',
+                              companionId: db?.id ?? st?.id,
+                              companionName: displayName,
+                              reauthenticate: isAuthed,
+                            })
+                          }
+                          className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                            isAuthed
+                              ? 'border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                              : 'bg-indigo-600 text-white hover:bg-indigo-500'
+                          }`}
+                        >
+                          <LogIn className="h-3 w-3" />
+                          {isAuthed ? 'Re-authenticate' : `Sign in to ${displayName}`}
+                        </button>
+                      )}
+
+                      {isDb && db && hasInstall && (
+                        <button
+                          type="button"
+                          disabled={!runnerOnline || isInstalling}
+                          onClick={() => void handleInstallCompanion(db)}
+                          title={available ? `Update ${displayName}` : `Install ${displayName}`}
+                          className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          {isInstalling ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Download className="h-3 w-3" />
+                          )}
+                          {available ? 'Update' : 'Install'}
+                        </button>
+                      )}
+
+                      {isDb && db && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingCompanion(db);
+                              setCompanionModalOpen(true);
+                            }}
+                            title={`Edit ${displayName}`}
+                            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            onClick={() => void handleDeleteCompanion(db)}
+                            title={`Delete ${displayName}`}
+                            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-45"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </>
                       )}
                     </div>
-                    <span
-                      className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badgeClass}`}
-                    >
-                      {badgeLabel}
-                    </span>
                   </div>
-
-                  <button
-                    type="button"
-                    disabled={!canSignIn}
-                    onClick={() =>
-                      setCliLoginTarget({
-                        target: 'companion',
-                        companionName: companion.name,
-                        reauthenticate: isAuthed,
-                      })
-                    }
-                    className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
-                      isAuthed
-                        ? 'border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                        : 'bg-indigo-600 text-white hover:bg-indigo-500'
-                    }`}
-                  >
-                    <LogIn className="h-3 w-3" />
-                    {isAuthed ? 'Re-authenticate' : `Sign in to ${companion.name}`}
-                  </button>
-                </div>
-              );
+                );
+              });
             })()}
           </div>
         </section>
@@ -928,6 +1138,15 @@ export function RoutingConsole({
                                       ? `${formatUsd(win.remaining)} left${win.limit != null ? ` / ${formatUsd(win.limit)}` : ''}`
                                       : win.used != null
                                         ? `${formatUsd(win.used)} used`
+                                        : win.remainingPct != null
+                                          ? `${Math.round(win.remainingPct)}% left`
+                                          : '—';
+                                } else if (win.unit === 'tokens') {
+                                  valueLabel =
+                                    win.used != null && win.limit != null
+                                      ? `${formatTokens(win.used)} / ${formatTokens(win.limit)}`
+                                      : win.remaining != null && win.limit != null
+                                        ? `${formatTokens(win.remaining)} / ${formatTokens(win.limit)} left`
                                         : win.remainingPct != null
                                           ? `${Math.round(win.remainingPct)}% left`
                                           : '—';
@@ -1549,6 +1768,7 @@ export function RoutingConsole({
       {providerModalOpen && (
         <ProviderFormModal
           provider={editingProvider}
+          companions={companions}
           cliAuthStatus={cliAuthStatus}
           cliAuthLoading={cliAuthLoading}
           cliAuthRevision={cliAuthRevision}
@@ -1561,11 +1781,24 @@ export function RoutingConsole({
         />
       )}
 
+      {/* Add / Edit CLI Companion Modal */}
+      {companionModalOpen && (
+        <CompanionFormModal
+          companion={editingCompanion}
+          onClose={() => setCompanionModalOpen(false)}
+          onSaved={async () => {
+            setCompanionModalOpen(false);
+            await Promise.all([loadCompanions(), loadCliAuthStatus()]);
+          }}
+        />
+      )}
+
       {/* Interactive CLI Login Modal */}
       {cliLoginTarget && (
         <CliLoginModal
           target={cliLoginTarget.target ?? 'harness'}
           harness={cliLoginTarget.harness}
+          companionId={cliLoginTarget.companionId}
           companionName={cliLoginTarget.companionName}
           cliProfile={cliLoginTarget.cliProfile}
           reauthenticate={cliLoginTarget.reauthenticate}
@@ -1602,6 +1835,7 @@ function sourceBadgeStyle(source: DiscoveredModel['source']): string {
 
 export interface ProviderFormModalProps {
   provider: ProviderAccountDto | null;
+  companions?: CliCompanionDto[];
   cliAuthStatus: CliAuthStatusResponse | null;
   cliAuthLoading?: boolean;
   cliAuthRevision?: number;
@@ -1614,6 +1848,7 @@ export interface ProviderFormModalProps {
 
 export function ProviderFormModal({
   provider,
+  companions = [],
   cliAuthStatus,
   cliAuthLoading = false,
   cliAuthRevision = 0,
@@ -1627,12 +1862,15 @@ export function ProviderFormModal({
   const [name, setName] = useState(provider?.name ?? '');
   const [harnessType, setHarnessType] = useState<HarnessType>(provider?.harnessType ?? 'copilot');
   const [modelId, setModelId] = useState(provider?.modelId ?? '');
+  const [companionId, setCompanionId] = useState<string>(provider?.companionId ?? '');
   const [commandPrefixText, setCommandPrefixText] = useState(
     (provider?.commandPrefix ?? []).join(' '),
   );
   const [maxAutopilotContinues, setMaxAutopilotContinues] = useState(
     provider?.maxAutopilotContinues != null ? String(provider.maxAutopilotContinues) : '',
   );
+  const [quotaCommand, setQuotaCommand] = useState(provider?.quotaConfigJson?.quotaCommand ?? '');
+  const [quotaRegex, setQuotaRegex] = useState(provider?.quotaConfigJson?.quotaRegex ?? '');
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? '');
   const [apiKey, setApiKey] = useState('');
   const [cliProfile, setCliProfile] = useState('');
@@ -1713,10 +1951,12 @@ export function ProviderFormModal({
   }, [harnessType, cliAuthRevision, runDiscoverModels]);
 
   const harnessAuthBadge = resolveCliAuthBadge(cliAuthStatus, harnessType, cliAuthLoading);
+  const selectedCompanion = companions.find((c) => c.id === companionId) ?? null;
   const parsedCommandPrefix = commandPrefixText
     .trim()
     .split(/\s+/)
     .filter((token) => token.length > 0);
+  const effectiveWrapperLabel = parsedCommandPrefix[0] ?? selectedCompanion?.binary ?? null;
   const discoveredModels = discovery?.models ?? [];
   const requiresAuth = Boolean(discovery?.requiresAuth);
 
@@ -1751,6 +1991,8 @@ export function ProviderFormModal({
       ...(dailyCap ? { dailyTurnSoftCap: Number(dailyCap) } : {}),
       ...(weeklyCap ? { weeklyTurnSoftCap: Number(weeklyCap) } : {}),
       ...(openRouterKeyCheck ? { openRouterKeyCheck: true } : {}),
+      ...(quotaCommand.trim() ? { quotaCommand: quotaCommand.trim() } : {}),
+      ...(quotaRegex.trim() ? { quotaRegex: quotaRegex.trim() } : {}),
     };
 
     const createEnv: Record<string, string> = {};
@@ -1794,6 +2036,7 @@ export function ProviderFormModal({
           name: name.trim(),
           harnessType,
           modelId: modelId.trim(),
+          companionId: companionId.trim() || null,
           commandPrefix: parsedCommandPrefix,
           maxAutopilotContinues: parsedMaxAutopilotContinues,
           baseUrl: baseUrl.trim() || null,
@@ -1816,6 +2059,7 @@ export function ProviderFormModal({
           name: name.trim(),
           harnessType,
           modelId: modelId.trim(),
+          ...(companionId.trim() ? { companionId: companionId.trim() } : {}),
           ...(parsedCommandPrefix.length > 0 ? { commandPrefix: parsedCommandPrefix } : {}),
           ...(parsedMaxAutopilotContinues != null
             ? { maxAutopilotContinues: parsedMaxAutopilotContinues }
@@ -1904,11 +2148,11 @@ export function ProviderFormModal({
             </label>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-              {parsedCommandPrefix.length > 0 ? (
+              {effectiveWrapperLabel ? (
                 <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
                   <span>CLI Auth:</span>
                   <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-                    Handled by wrapper ({parsedCommandPrefix[0]})
+                    Handled by wrapper ({effectiveWrapperLabel})
                   </span>
                 </div>
               ) : (
@@ -2054,23 +2298,44 @@ export function ProviderFormModal({
             )}
           </div>
 
-          <label className="block">
-            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-              CLI Wrapper Command (optional)
-            </span>
-            <input
-              type="text"
-              value={commandPrefixText}
-              onChange={(e) => setCommandPrefixText(e.target.value)}
-              placeholder="e.g. aip"
-              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-[var(--text-primary)]"
-            />
-            <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
-              Prefixes the harness CLI (e.g. <code className="font-mono">aip</code> runs{' '}
-              <code className="font-mono">aip codex ...</code> or{' '}
-              <code className="font-mono">aip claude ...</code>).
-            </span>
-          </label>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                CLI Companion (optional)
+              </span>
+              <select
+                value={companionId}
+                onChange={(e) => setCompanionId(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+              >
+                <option value="">None</option>
+                {companions.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.binary})
+                  </option>
+                ))}
+              </select>
+              <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+                Auto-wraps CLI &amp; inherits quota command.
+              </span>
+            </label>
+
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                CLI Wrapper Override (optional)
+              </span>
+              <input
+                type="text"
+                value={commandPrefixText}
+                onChange={(e) => setCommandPrefixText(e.target.value)}
+                placeholder={selectedCompanion ? selectedCompanion.binary : 'e.g. aip'}
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-[var(--text-primary)]"
+              />
+              <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+                Overrides companion binary (e.g. <code className="font-mono">aip --profile work</code>).
+              </span>
+            </label>
+          </div>
 
           {harnessType === 'copilot' && (
             <label className="block">
@@ -2249,6 +2514,37 @@ export function ProviderFormModal({
                 </div>
               )}
             </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Quota Command Override (optional)
+              </span>
+              <input
+                type="text"
+                value={quotaCommand}
+                onChange={(e) => setQuotaCommand(e.target.value)}
+                placeholder={
+                  selectedCompanion?.quotaCommand ??
+                  selectedCompanion?.authCheckCommand ??
+                  'e.g. aip status'
+                }
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Quota Regex Override (optional)
+              </span>
+              <input
+                type="text"
+                value={quotaRegex}
+                onChange={(e) => setQuotaRegex(e.target.value)}
+                placeholder="(?<used>\d+) of (?<limit>\d+)"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+              />
+            </label>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -2480,6 +2776,267 @@ export function GitHubPatFormModal({ pat, onClose, onSaved }: GitHubPatFormModal
             >
               {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               {isEdit ? 'Save PAT' : 'Add PAT'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+export interface CompanionFormModalProps {
+  companion: CliCompanionDto | null;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}
+
+export function CompanionFormModal({
+  companion,
+  onClose,
+  onSaved,
+}: CompanionFormModalProps) {
+  const isEdit = Boolean(companion);
+  const [name, setName] = useState(companion?.name ?? '');
+  const [binary, setBinary] = useState(companion?.binary ?? '');
+  const [installCommand, setInstallCommand] = useState(companion?.installCommand ?? '');
+  const [loginCommand, setLoginCommand] = useState(companion?.loginCommand ?? '');
+  const [authCheckCommand, setAuthCheckCommand] = useState(companion?.authCheckCommand ?? '');
+  const [quotaCommand, setQuotaCommand] = useState(companion?.quotaCommand ?? '');
+  const [quotaRegex, setQuotaRegex] = useState(companion?.quotaRegex ?? '');
+  const [quotaLabel, setQuotaLabel] = useState(companion?.quotaLabel ?? '');
+  const [quotaUnit, setQuotaUnit] = useState<ProviderQuotaUnit | ''>(companion?.quotaUnit ?? '');
+  const [stateDirsText, setStateDirsText] = useState((companion?.stateDirs ?? []).join(', '));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+
+    const stateDirs = stateDirsText
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+    try {
+      if (isEdit && companion) {
+        const patch: UpdateCliCompanionInput = {
+          name: name.trim(),
+          binary: binary.trim(),
+          installCommand: installCommand.trim() || null,
+          loginCommand: loginCommand.trim() || null,
+          authCheckCommand: authCheckCommand.trim() || null,
+          quotaCommand: quotaCommand.trim() || null,
+          quotaRegex: quotaRegex.trim() || null,
+          quotaLabel: quotaLabel.trim() || null,
+          quotaUnit: quotaUnit || null,
+          stateDirs,
+        };
+        await apiClient.updateCompanion(companion.id, patch);
+      } else {
+        const payload: CreateCliCompanionInput = {
+          name: name.trim(),
+          binary: binary.trim(),
+          installCommand: installCommand.trim() || null,
+          loginCommand: loginCommand.trim() || null,
+          authCheckCommand: authCheckCommand.trim() || null,
+          quotaCommand: quotaCommand.trim() || null,
+          quotaRegex: quotaRegex.trim() || null,
+          quotaLabel: quotaLabel.trim() || null,
+          quotaUnit: quotaUnit || null,
+          stateDirs,
+        };
+        await apiClient.createCompanion(payload);
+      }
+      await onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save CLI companion');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-xs sm:items-center sm:p-4">
+      <div className="safe-bottom max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 shadow-2xl sm:rounded-2xl sm:p-5">
+        <div className="mb-4 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Terminal className="h-5 w-5 text-indigo-400" />
+            <h3 className="text-base font-semibold text-[var(--text-primary)]">
+              {isEdit ? `Edit CLI Companion: ${companion?.name}` : 'Add CLI Companion'}
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {error && (
+          <div className="mb-3 rounded-xl border border-rose-500/35 bg-rose-500/10 p-2.5 text-xs text-rose-400">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3 text-xs">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">Name *</span>
+              <input
+                type="text"
+                required
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="e.g. aip"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">Binary *</span>
+              <input
+                type="text"
+                required
+                value={binary}
+                onChange={(e) => setBinary(e.target.value)}
+                placeholder="e.g. aip"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+              />
+            </label>
+          </div>
+
+          <label className="block">
+            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+              Install / Update Shell Command (optional)
+            </span>
+            <input
+              type="text"
+              value={installCommand}
+              onChange={(e) => setInstallCommand(e.target.value)}
+              placeholder="e.g. curl -fsSL https://... | sh"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+            />
+            <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+              Auto-runs when the binary is missing on the runner, or on-demand via Install / Update.
+            </span>
+          </label>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Login Command (optional)
+              </span>
+              <input
+                type="text"
+                value={loginCommand}
+                onChange={(e) => setLoginCommand(e.target.value)}
+                placeholder="e.g. aip login"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Auth Check Command (optional)
+              </span>
+              <input
+                type="text"
+                value={authCheckCommand}
+                onChange={(e) => setAuthCheckCommand(e.target.value)}
+                placeholder="e.g. aip status"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Quota Command (optional)
+              </span>
+              <input
+                type="text"
+                value={quotaCommand}
+                onChange={(e) => setQuotaCommand(e.target.value)}
+                placeholder="Defaults to Auth Check Command"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Quota Regex (optional)
+              </span>
+              <input
+                type="text"
+                value={quotaRegex}
+                onChange={(e) => setQuotaRegex(e.target.value)}
+                placeholder="(?<used>\d+) of (?<limit>\d+)"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Quota Label
+              </span>
+              <input
+                type="text"
+                value={quotaLabel}
+                onChange={(e) => setQuotaLabel(e.target.value)}
+                placeholder="e.g. Daily tokens"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Quota Unit
+              </span>
+              <select
+                value={quotaUnit}
+                onChange={(e) => setQuotaUnit(e.target.value as ProviderQuotaUnit | '')}
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+              >
+                <option value="">Auto-detect</option>
+                <option value="tokens">tokens</option>
+                <option value="requests">requests</option>
+                <option value="credits">credits</option>
+                <option value="usd">usd</option>
+                <option value="percent">percent</option>
+              </select>
+            </label>
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                State Dotdirs
+              </span>
+              <input
+                type="text"
+                value={stateDirsText}
+                onChange={(e) => setStateDirsText(e.target.value)}
+                placeholder=".aip"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+              />
+            </label>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-xl border border-[var(--border-strong)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {isEdit ? 'Save Companion' : 'Add Companion'}
             </button>
           </div>
         </form>

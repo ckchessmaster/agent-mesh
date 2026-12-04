@@ -2,6 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { HarnessTypeSchema } from '@agentmesh/shared';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import {
+  companionDtoToProbeSpec,
+  parseSafeCommandTokens,
+  type CliCompanionStore,
+} from '../routing/companion-store.js';
 import type { RoutingPolicyStore } from '../routing/policy-store.js';
 import {
   CreateProviderBodySchema,
@@ -22,6 +27,7 @@ import type { RunnerHub } from '../runner/runner-hub.js';
 
 export interface ProviderRoutesDeps {
   providerStore: ProviderAccountStore;
+  companionStore?: CliCompanionStore;
   policyStore: RoutingPolicyStore;
   usageStore: UsageLedgerStore;
   quotaHealth: QuotaHealthTracker;
@@ -105,6 +111,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
         providers,
         openRouterBalances,
         providerStore: deps.providerStore,
+        companionStore: deps.companionStore,
         runnerHub: deps.runnerHub,
         now,
         forceRefresh,
@@ -208,16 +215,26 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
       return {
         runnerOnline: false,
         statuses: [],
+        companions: [],
         error: 'No online runner connected',
       };
     }
 
     try {
-      const result = await deps.runnerHub.requestCliAuthStatus({ cliProfile });
+      const dbCompanions = deps.companionStore
+        ? (await deps.companionStore.list())
+            .filter((c) => c.enabled)
+            .map(companionDtoToProbeSpec)
+        : undefined;
+      const result = await deps.runnerHub.requestCliAuthStatus({
+        cliProfile,
+        ...(dbCompanions ? { companions: dbCompanions } : {}),
+      });
       return {
         runnerOnline: true,
         statuses: result.statuses,
         ...(result.companion ? { companion: result.companion } : {}),
+        companions: result.companions,
         error: result.error ?? null,
       };
     } catch (err) {
@@ -225,6 +242,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
       return {
         runnerOnline: deps.runnerHub.hasOnlineRunner(),
         statuses: [],
+        companions: [],
         error: message,
       };
     }
@@ -333,6 +351,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
     }
 
     const harness = harnessParsed?.success ? harnessParsed.data : undefined;
+    const companionId = isCompanionTarget ? parseNonEmptyString(query?.['companionId']) : undefined;
     const cliProfile = isCompanionTarget ? undefined : parseNonEmptyString(query?.['cliProfile']);
     const reauthenticate =
       query?.['reauthenticate'] === 'true' || query?.['reauthenticate'] === '1';
@@ -352,42 +371,91 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
       }
     };
 
-    unsubscribe = runnerHub.subscribeTerminal(terminalId, (event) => {
-      if (event.type === 'output') {
-        sendJson({ type: 'output', data: event.data });
-      } else {
-        sendJson({
-          type: 'exit',
-          exitCode: event.exitCode ?? null,
-          signal: event.signal ?? null,
-        });
-        cleanup(false);
-        if (socket.readyState === WS_OPEN) {
-          socket.close(1000, 'Terminal exited');
-        }
-      }
-    });
+    const startTerminal = async () => {
+      let companionLoginCommand: string[] | undefined;
+      let companionStateDirs: string[] | undefined;
+      let resolvedCompanionId: string | undefined;
 
-    try {
-      runnerHub.openTerminal({
-        terminalId,
-        sessionId: terminalId,
-        pty: true,
-        ...(isCompanionTarget ? { cliLoginCompanion: true } : { cliLoginHarness: harness }),
-        ...(cliProfile ? { cliProfile } : {}),
-        ...(reauthenticate ? { reauthenticate: true } : {}),
-        ...(cols ? { cols } : {}),
-        ...(rows ? { rows } : {}),
+      if (isCompanionTarget && companionId && companionId !== 'helm') {
+        if (!deps.companionStore) {
+          sendJson({ type: 'error', message: 'Companion store is not configured on server' });
+          socket.close(1011, 'Companion store unavailable');
+          return;
+        }
+        const companion = await deps.companionStore.getById(companionId);
+        if (!companion) {
+          sendJson({ type: 'error', message: `CLI companion "${companionId}" not found` });
+          socket.close(1008, 'Companion not found');
+          return;
+        }
+        const loginTokens = parseSafeCommandTokens(companion.loginCommand);
+        if (!loginTokens || loginTokens.length === 0) {
+          sendJson({
+            type: 'error',
+            message: `CLI companion "${companion.name}" has no login command configured`,
+          });
+          socket.close(1008, 'Companion loginCommand missing');
+          return;
+        }
+        resolvedCompanionId = companion.id;
+        companionLoginCommand = loginTokens;
+        companionStateDirs = companion.stateDirs;
+      }
+
+      if (cleanedUp || socket.readyState !== WS_OPEN) return;
+
+      unsubscribe = runnerHub.subscribeTerminal(terminalId, (event) => {
+        if (event.type === 'output') {
+          sendJson({ type: 'output', data: event.data });
+        } else {
+          sendJson({
+            type: 'exit',
+            exitCode: event.exitCode ?? null,
+            signal: event.signal ?? null,
+          });
+          cleanup(false);
+          if (socket.readyState === WS_OPEN) {
+            socket.close(1000, 'Terminal exited');
+          }
+        }
       });
-    } catch (err) {
+
+      try {
+        runnerHub.openTerminal({
+          terminalId,
+          sessionId: terminalId,
+          pty: true,
+          ...(isCompanionTarget ? { cliLoginCompanion: true } : { cliLoginHarness: harness }),
+          ...(resolvedCompanionId ? { cliLoginCompanionId: resolvedCompanionId } : {}),
+          ...(companionLoginCommand ? { cliLoginCommand: companionLoginCommand } : {}),
+          ...(companionStateDirs && companionStateDirs.length > 0
+            ? { companionStateDirs }
+            : {}),
+          ...(cliProfile ? { cliProfile } : {}),
+          ...(reauthenticate ? { reauthenticate: true } : {}),
+          ...(cols ? { cols } : {}),
+          ...(rows ? { rows } : {}),
+        });
+      } catch (err) {
+        cleanup(false);
+        sendJson({
+          type: 'error',
+          message: err instanceof Error ? err.message : 'Failed to start CLI login terminal',
+        });
+        socket.close(1013, 'Runner unavailable');
+      }
+    };
+
+    void startTerminal().catch((err) => {
       cleanup(false);
       sendJson({
         type: 'error',
         message: err instanceof Error ? err.message : 'Failed to start CLI login terminal',
       });
-      socket.close(1013, 'Runner unavailable');
-      return;
-    }
+      if (socket.readyState === WS_OPEN) {
+        socket.close(1011, 'Terminal start error');
+      }
+    });
 
     socket.on('message', (rawData) => {
       let frame: unknown;

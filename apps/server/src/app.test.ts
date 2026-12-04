@@ -498,6 +498,7 @@ describe('Config & Fastify App Factory', () => {
     expect(offlineAuth.json()).toEqual({
       runnerOnline: false,
       statuses: [],
+      companions: [],
       error: 'No online runner connected',
     });
 
@@ -597,6 +598,7 @@ describe('Config & Fastify App Factory', () => {
           cliProfile: 'personal',
         },
       ],
+      companions: [],
       error: null,
     });
 
@@ -810,6 +812,120 @@ describe('Config & Fastify App Factory', () => {
     });
     expect(isolatedRes.statusCode).toBe(200);
     expect(isolatedRes.json().providers).toHaveLength(2);
+
+    await app.close();
+  });
+
+  it('supports /api/companions CRUD, runner sync, install RPC, and provider companionId linkage', async () => {
+    const app = await buildApp({ config: createTestConfig() });
+    const headers = { authorization: 'Bearer test-api-key' };
+
+    const mockRunner = new MockRunnerSocket((msg, sock) => {
+      if (msg.type === 'install_companion') {
+        sock.emitFromRunner({
+          type: 'install_companion_result',
+          requestId: msg.requestId,
+          companionId: msg.companionId,
+          ok: true,
+          exitCode: 0,
+          output: `installed ${msg.binary}`,
+        });
+      }
+    });
+    app.ctx.runnerHub.attachSocket(mockRunner as unknown as WebSocket);
+    mockRunner.emitFromRunner({
+      type: 'runner_hello',
+      runnerId: 'runner-comp-1',
+      hostname: 'test-host',
+      platform: 'linux',
+      version: '3.0.0',
+      capabilities: [],
+      activeTurnIds: [],
+      timestamp: new Date().toISOString(),
+    });
+
+    // Create companion
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/companions',
+      headers,
+      payload: {
+        name: 'AIP',
+        binary: 'aip',
+        installCommand: 'curl -fsSL https://example.com/install.sh | sh',
+        loginCommand: 'aip login',
+        authCheckCommand: 'aip status',
+        stateDirs: ['.aip'],
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = createRes.json().companion;
+    expect(created).toMatchObject({
+      name: 'AIP',
+      binary: 'aip',
+      loginCommand: 'aip login',
+      authCheckCommand: 'aip status',
+      stateDirs: ['.aip'],
+      enabled: true,
+    });
+
+    // Reject unsafe binary / stateDirs / duplicate name
+    const badBinaryRes = await app.inject({
+      method: 'POST',
+      url: '/api/companions',
+      headers,
+      payload: { name: 'Bad', binary: 'aip;rm' },
+    });
+    expect(badBinaryRes.statusCode).toBe(400);
+
+    const dupRes = await app.inject({
+      method: 'POST',
+      url: '/api/companions',
+      headers,
+      payload: { name: 'AIP', binary: 'aip' },
+    });
+    expect(dupRes.statusCode).toBe(409);
+
+    // Runner received sync_companions
+    expect(mockRunner.sent.some((m) => m.type === 'sync_companions')).toBe(true);
+
+    // Install companion via runner RPC
+    const installRes = await app.inject({
+      method: 'POST',
+      url: `/api/companions/${created.id}/install`,
+      headers,
+    });
+    expect(installRes.statusCode).toBe(200);
+    expect(installRes.json()).toMatchObject({
+      companionId: created.id,
+      ok: true,
+      exitCode: 0,
+      output: 'installed aip',
+    });
+
+    // Link provider to companion
+    const providerRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'aip-codex',
+        name: 'AIP Codex',
+        harnessType: 'codex',
+        modelId: 'gpt-5.3-codex',
+        companionId: created.id,
+      },
+    });
+    expect(providerRes.statusCode).toBe(201);
+    expect(providerRes.json().provider.companionId).toBe(created.id);
+
+    // Delete companion
+    const delRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/companions/${created.id}`,
+      headers,
+    });
+    expect(delRes.statusCode).toBe(204);
 
     await app.close();
   });

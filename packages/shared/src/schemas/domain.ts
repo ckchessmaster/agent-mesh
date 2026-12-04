@@ -137,6 +137,10 @@ export const QuotaConfigSchema = z.object({
   cooldownSecondsOn429: z.number().int().positive().optional(),
   cooldownSecondsOn503: z.number().int().positive().optional(),
   openRouterKeyCheck: z.boolean().optional(),
+  quotaCommand: z.string().min(1).optional(),
+  quotaRegex: z.string().min(1).optional(),
+  quotaLabel: z.string().min(1).optional(),
+  quotaUnit: z.enum(['percent', 'requests', 'usd', 'credits', 'tokens']).optional(),
 });
 export type QuotaConfig = z.infer<typeof QuotaConfigSchema>;
 
@@ -146,6 +150,7 @@ export const ProviderQuotaSourceSchema = z.enum([
   'claude',
   'codex',
   'openrouter',
+  'companion',
   'manual',
 ]);
 export type ProviderQuotaSource = z.infer<typeof ProviderQuotaSourceSchema>;
@@ -155,8 +160,27 @@ export const ProviderQuotaUnitSchema = z.enum([
   'requests',
   'usd',
   'credits',
+  'tokens',
 ]);
 export type ProviderQuotaUnit = z.infer<typeof ProviderQuotaUnitSchema>;
+
+export const CliCompanionSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  binary: z.string().min(1),
+  installCommand: z.string().nullable().optional(),
+  loginCommand: z.string().nullable().optional(),
+  authCheckCommand: z.string().nullable().optional(),
+  quotaCommand: z.string().nullable().optional(),
+  quotaRegex: z.string().nullable().optional(),
+  quotaLabel: z.string().nullable().optional(),
+  quotaUnit: ProviderQuotaUnitSchema.nullable().optional(),
+  stateDirs: z.array(z.string().min(1)).default([]),
+  enabled: z.boolean().default(true),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type CliCompanion = z.infer<typeof CliCompanionSchema>;
 
 export const ProviderQuotaWindowSchema = z.object({
   id: z.string().min(1),

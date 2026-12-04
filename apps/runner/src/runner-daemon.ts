@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   HarnessTypeSchema,
+  type CompanionProbeSpec,
   type HarnessType,
   type RunnerCapability,
   type RunnerToServerMessage,
@@ -21,8 +22,12 @@ import {
   buildCompanionLoginLaunchSpec,
   checkCliAuthStatus,
   checkCompanionAuthStatus,
+  checkCompanionsAuthStatus,
   discoverCliModels,
+  installCompanion,
+  isCompanionBinaryAvailable,
   probeProviderQuotas,
+  restoreExtraStateDirs,
   discoverRunnerSkills,
   syncCliAuthState,
 } from './harnesses/index.js';
@@ -82,6 +87,14 @@ export type ServerPrepareBranchMessage = Extract<
   ServerToRunnerMessage,
   { type: 'prepare_branch' }
 >;
+export type ServerSyncCompanionsMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'sync_companions' }
+>;
+export type ServerInstallCompanionMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'install_companion' }
+>;
 
 export interface TurnExecutionRequest extends ServerDispatchTurnMessage {
   /** Resolved worktree directory guaranteed to exist on disk when autoPrepareWorktree is enabled. */
@@ -139,6 +152,10 @@ export interface RunnerDaemonOptions {
   detectCapabilities?: CapabilityDetector;
   checkCliAuthStatusImpl?: typeof checkCliAuthStatus;
   checkCompanionAuthStatusImpl?: typeof checkCompanionAuthStatus;
+  checkCompanionsAuthStatusImpl?: typeof checkCompanionsAuthStatus;
+  installCompanionImpl?: typeof installCompanion;
+  isCompanionBinaryAvailableImpl?: typeof isCompanionBinaryAvailable;
+  restoreExtraStateDirsImpl?: typeof restoreExtraStateDirs;
   discoverCliModelsImpl?: typeof discoverCliModels;
   probeProviderQuotasImpl?: typeof probeProviderQuotas;
   buildCliLoginLaunchSpecImpl?: typeof buildCliLoginLaunchSpec;
@@ -328,6 +345,10 @@ export class RunnerDaemon {
   private readonly detectCapabilities: CapabilityDetector;
   private readonly checkCliAuthStatusImpl: typeof checkCliAuthStatus;
   private readonly checkCompanionAuthStatusImpl: typeof checkCompanionAuthStatus;
+  private readonly checkCompanionsAuthStatusImpl: typeof checkCompanionsAuthStatus;
+  private readonly installCompanionImpl: typeof installCompanion;
+  private readonly isCompanionBinaryAvailableImpl: typeof isCompanionBinaryAvailable;
+  private readonly restoreExtraStateDirsImpl: typeof restoreExtraStateDirs;
   private readonly discoverCliModelsImpl: typeof discoverCliModels;
   private readonly probeProviderQuotasImpl: typeof probeProviderQuotas;
   private readonly buildCliLoginLaunchSpecImpl: typeof buildCliLoginLaunchSpec;
@@ -339,6 +360,8 @@ export class RunnerDaemon {
   private readonly activeTurns = new Map<string, ActiveTurnRecord>();
   private readonly activeTurnPromises = new Set<Promise<void>>();
   private readonly activeShipControllers = new Map<string, AbortController>();
+  private readonly installingCompanions = new Set<string>();
+  private syncedCompanions: CompanionProbeSpec[] = [];
   private cachedCapabilities: RunnerCapability[] | null = null;
 
   constructor(options: RunnerDaemonOptions) {
@@ -356,12 +379,23 @@ export class RunnerDaemon {
       });
     this.turnExecutor =
       options.turnExecutor ??
-      new HarnessTurnExecutor({ stateRoot: this.config.stateRoot });
+      new HarnessTurnExecutor({
+        stateRoot: this.config.stateRoot,
+        allowedWrapperBinaries: this.config.allowedWrapperBinaries,
+        getAllowedWrapperBinaries: () => this.getEffectiveAllowedWrapperBinaries(),
+      });
     this.shipActionHandler = options.shipActionHandler ?? defaultShipActionHandler;
     this.detectCapabilities = options.detectCapabilities ?? detectRunnerCapabilities;
     this.checkCliAuthStatusImpl = options.checkCliAuthStatusImpl ?? checkCliAuthStatus;
     this.checkCompanionAuthStatusImpl =
       options.checkCompanionAuthStatusImpl ?? checkCompanionAuthStatus;
+    this.checkCompanionsAuthStatusImpl =
+      options.checkCompanionsAuthStatusImpl ?? checkCompanionsAuthStatus;
+    this.installCompanionImpl = options.installCompanionImpl ?? installCompanion;
+    this.isCompanionBinaryAvailableImpl =
+      options.isCompanionBinaryAvailableImpl ?? isCompanionBinaryAvailable;
+    this.restoreExtraStateDirsImpl =
+      options.restoreExtraStateDirsImpl ?? restoreExtraStateDirs;
     this.discoverCliModelsImpl = options.discoverCliModelsImpl ?? discoverCliModels;
     this.probeProviderQuotasImpl = options.probeProviderQuotasImpl ?? probeProviderQuotas;
     this.buildCliLoginLaunchSpecImpl =
@@ -397,6 +431,59 @@ export class RunnerDaemon {
     return Array.from(this.activeTurns.keys());
   }
 
+  /**
+   * Computes the effective allowlist of wrapper/companion binaries:
+   * - If `ALLOWED_WRAPPER_BINARIES` is explicitly configured in env/Helm, it acts as a hard cap.
+   * - Otherwise, combines static config binaries (e.g. legacy Helm companion) with synced DB companions
+   *   when `allowDbCompanions` is enabled.
+   */
+  getEffectiveAllowedWrapperBinaries(): string[] {
+    const base = new Set<string>(
+      this.config.allowedWrapperBinaries.filter((b) => b.trim().length > 0 && b.trim() !== '*'),
+    );
+    if (!this.config.allowDbCompanions) {
+      return Array.from(base);
+    }
+    if (this.config.hasExplicitWrapperAllowlist) {
+      return Array.from(base);
+    }
+    for (const c of this.syncedCompanions) {
+      const bin = c.binary.trim();
+      if (bin && bin !== '*') {
+        base.add(bin);
+      }
+      const loginBin = c.loginCommand?.[0]?.trim();
+      if (loginBin && loginBin !== '*') {
+        base.add(loginBin);
+      }
+      const checkBin = c.authCheckCommand?.[0]?.trim();
+      if (checkBin && checkBin !== '*') {
+        base.add(checkBin);
+      }
+    }
+    return Array.from(base);
+  }
+
+  private getExtraStateDirs(additional?: readonly string[]): string[] {
+    const dirs = new Set<string>();
+    for (const c of this.syncedCompanions) {
+      for (const dir of c.stateDirs ?? []) {
+        if (dir.trim()) dirs.add(dir.trim());
+      }
+    }
+    for (const dir of additional ?? []) {
+      if (dir.trim()) dirs.add(dir.trim());
+    }
+    return Array.from(dirs);
+  }
+
+  private isBinaryPermittedForCompanion(binary: string): boolean {
+    if (!this.config.allowDbCompanions) return false;
+    if (!this.config.hasExplicitWrapperAllowlist) return true;
+    const allowed = new Set(this.config.allowedWrapperBinaries);
+    return allowed.has(binary) || allowed.has(path.basename(binary));
+  }
+
   async getStatus(): Promise<RunnerDaemonStatus> {
     const [worktrees, diskFreeMb] = await Promise.all([
       this.worktreeManager.listSessionWorktrees(),
@@ -428,7 +515,11 @@ export class RunnerDaemon {
       await Promise.allSettled(Array.from(this.activeTurnPromises));
     }
     await this.terminalManager.closeAll();
-    await this.syncCliAuthStateImpl(this.config.stateRoot).catch(() => undefined);
+    await this.syncCliAuthStateImpl(
+      this.config.stateRoot,
+      undefined,
+      this.getExtraStateDirs(),
+    ).catch(() => undefined);
     await this.wsClient.stop();
   }
 
@@ -513,6 +604,12 @@ export class RunnerDaemon {
         break;
       case 'prepare_branch':
         void this.handlePrepareBranch(message);
+        break;
+      case 'sync_companions':
+        void this.handleSyncCompanions(message);
+        break;
+      case 'install_companion':
+        void this.handleInstallCompanion(message);
         break;
     }
   }
@@ -638,7 +735,11 @@ export class RunnerDaemon {
       const finalStatus = controller.signal.aborted ? 'cancelled' : outcome.status;
 
       // Flush CLI auth/conversation state to persistent STATE_ROOT immediately after turn execution
-      await this.syncCliAuthStateImpl(this.config.stateRoot).catch(() => undefined);
+      await this.syncCliAuthStateImpl(
+        this.config.stateRoot,
+        undefined,
+        this.getExtraStateDirs(),
+      ).catch(() => undefined);
 
       if (finalStatus === 'cancelled' && !emittedCancelledEvent) {
         onEvent({
@@ -674,7 +775,11 @@ export class RunnerDaemon {
       const wasAborted = controller.signal.aborted;
       const errMessage = err instanceof Error ? err.message : String(err);
 
-      await this.syncCliAuthStateImpl(this.config.stateRoot).catch(() => undefined);
+      await this.syncCliAuthStateImpl(
+        this.config.stateRoot,
+        undefined,
+        this.getExtraStateDirs(),
+      ).catch(() => undefined);
 
       if (wasAborted && !emittedCancelledEvent) {
         onEvent({
@@ -996,34 +1101,173 @@ export class RunnerDaemon {
     }
   }
 
+  private async handleSyncCompanions(
+    message: ServerSyncCompanionsMessage,
+  ): Promise<void> {
+    this.syncedCompanions = message.companions;
+    if (!this.config.allowDbCompanions) {
+      return;
+    }
+
+    const extraDirs = this.getExtraStateDirs();
+    if (extraDirs.length > 0) {
+      await this.restoreExtraStateDirsImpl(this.config.stateRoot, extraDirs).catch(() => undefined);
+    }
+
+    // Auto-install missing binaries sequentially (guarded against concurrent duplicate installs)
+    for (const companion of message.companions) {
+      if (!companion.installCommand?.trim()) continue;
+      if (!this.isBinaryPermittedForCompanion(companion.binary)) continue;
+      if (this.installingCompanions.has(companion.id)) continue;
+
+      const available = await this.isCompanionBinaryAvailableImpl(companion.binary, process.env);
+      if (available) continue;
+
+      this.installingCompanions.add(companion.id);
+      try {
+        await this.installCompanionImpl({
+          name: companion.name,
+          binary: companion.binary,
+          installCommand: companion.installCommand,
+          stateRoot: this.config.stateRoot,
+          stateDirs: companion.stateDirs,
+          baseEnv: process.env,
+        });
+      } catch {
+        // Best-effort auto-install on sync; user can inspect/retry via explicit Install button
+      } finally {
+        this.installingCompanions.delete(companion.id);
+      }
+    }
+  }
+
+  private async handleInstallCompanion(
+    message: ServerInstallCompanionMessage,
+  ): Promise<void> {
+    if (!this.config.allowDbCompanions) {
+      this.wsClient.send({
+        type: 'install_companion_result',
+        requestId: message.requestId,
+        companionId: message.companionId,
+        ok: false,
+        exitCode: 1,
+        output: '',
+        error: 'DB companion installation is disabled on this runner (ALLOW_DB_COMPANIONS=false)',
+      });
+      return;
+    }
+
+    if (!this.isBinaryPermittedForCompanion(message.binary)) {
+      this.wsClient.send({
+        type: 'install_companion_result',
+        requestId: message.requestId,
+        companionId: message.companionId,
+        ok: false,
+        exitCode: 1,
+        output: '',
+        error: `Companion binary "${message.binary}" is not permitted by runner ALLOWED_WRAPPER_BINARIES`,
+      });
+      return;
+    }
+
+    if (this.installingCompanions.has(message.companionId)) {
+      this.wsClient.send({
+        type: 'install_companion_result',
+        requestId: message.requestId,
+        companionId: message.companionId,
+        ok: false,
+        exitCode: 1,
+        output: '',
+        error: `Companion "${message.name}" is already being installed`,
+      });
+      return;
+    }
+
+    this.installingCompanions.add(message.companionId);
+    try {
+      const res = await this.installCompanionImpl({
+        name: message.name,
+        binary: message.binary,
+        installCommand: message.installCommand,
+        stateRoot: this.config.stateRoot,
+        stateDirs: message.stateDirs,
+        baseEnv: process.env,
+      });
+      this.wsClient.send({
+        type: 'install_companion_result',
+        requestId: message.requestId,
+        companionId: message.companionId,
+        ok: res.ok,
+        exitCode: res.exitCode,
+        output: res.output,
+        ...(res.error ? { error: res.error } : {}),
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'install_companion_result',
+        requestId: message.requestId,
+        companionId: message.companionId,
+        ok: false,
+        exitCode: 1,
+        output: '',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      this.installingCompanions.delete(message.companionId);
+    }
+  }
+
   private async handleCliAuthStatusRequest(
     message: ServerCliAuthStatusRequestMessage,
   ): Promise<void> {
     try {
-      const [statuses, companion] = await Promise.all([
+      const dbCompanions = message.companions ?? this.syncedCompanions;
+      if (message.companions) {
+        this.syncedCompanions = message.companions;
+      }
+
+      const useLegacySingleCheck =
+        dbCompanions.length === 0 &&
+        this.checkCompanionAuthStatusImpl !== checkCompanionAuthStatus;
+
+      const [statuses, companions] = await Promise.all([
         this.checkCliAuthStatusImpl({
           harnesses: message.harnesses,
           cliProfile: message.cliProfile,
           stateRoot: this.config.stateRoot,
         }),
-        this.checkCompanionAuthStatusImpl({
-          companionName: this.config.companionName,
-          loginCommand: this.config.companionLoginCommand,
-          authCheckCommand: this.config.companionAuthCheckCommand,
-          baseEnv: process.env,
-        }),
+        useLegacySingleCheck
+          ? this.checkCompanionAuthStatusImpl({
+              companionName: this.config.companionName,
+              loginCommand: this.config.companionLoginCommand,
+              authCheckCommand: this.config.companionAuthCheckCommand,
+              baseEnv: process.env,
+            }).then((single) => (single ? [single] : []))
+          : this.checkCompanionsAuthStatusImpl({
+              dbCompanions: this.config.allowDbCompanions ? dbCompanions : [],
+              helmCompanion: {
+                companionName: this.config.companionName,
+                loginCommand: this.config.companionLoginCommand,
+                authCheckCommand: this.config.companionAuthCheckCommand,
+              },
+              baseEnv: process.env,
+            }),
       ]);
+
+      const primaryCompanion = companions[0];
       this.wsClient.send({
         type: 'cli_auth_status_result',
         requestId: message.requestId,
         statuses,
-        ...(companion ? { companion } : {}),
+        ...(primaryCompanion ? { companion: primaryCompanion } : {}),
+        companions,
       });
     } catch (err) {
       this.wsClient.send({
         type: 'cli_auth_status_result',
         requestId: message.requestId,
         statuses: [],
+        companions: [],
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -1067,6 +1311,7 @@ export class RunnerDaemon {
       const snapshots = await this.probeProviderQuotasImpl({
         targets: message.targets,
         stateRoot: this.config.stateRoot,
+        allowedWrapperBinaries: this.getEffectiveAllowedWrapperBinaries(),
       });
       this.wsClient.send({
         type: 'provider_quota_result',
@@ -1170,10 +1415,26 @@ export class RunnerDaemon {
           callbacks,
         );
       } else if (message.cliLoginCompanion) {
+        let loginCommand = this.config.companionLoginCommand;
+        if (message.cliLoginCommand && message.cliLoginCommand.length > 0) {
+          if (!this.config.allowDbCompanions) {
+            throw new Error(
+              'DB companion login is disabled on this runner (ALLOW_DB_COMPANIONS=false)',
+            );
+          }
+          const loginBin = message.cliLoginCommand[0];
+          if (!loginBin || !this.isBinaryPermittedForCompanion(loginBin)) {
+            throw new Error(
+              `Companion login binary "${loginBin ?? ''}" is not permitted by runner ALLOWED_WRAPPER_BINARIES`,
+            );
+          }
+          loginCommand = message.cliLoginCommand;
+        }
         const launchSpec = this.buildCompanionLoginLaunchSpecImpl({
-          loginCommand: this.config.companionLoginCommand,
+          loginCommand,
           baseEnv: process.env,
         });
+        const extraStateDirs = this.getExtraStateDirs(message.companionStateDirs);
         await this.terminalManager.open(
           {
             terminalId: message.terminalId,
@@ -1189,7 +1450,11 @@ export class RunnerDaemon {
               try {
                 await launchSpec.cleanup?.();
               } finally {
-                await this.syncCliAuthStateImpl(this.config.stateRoot);
+                await this.syncCliAuthStateImpl(
+                  this.config.stateRoot,
+                  undefined,
+                  extraStateDirs,
+                );
               }
             },
           },

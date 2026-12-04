@@ -66,13 +66,28 @@ export const CliHarnessAuthStatusSchema = z.object({
 export type CliHarnessAuthStatus = z.infer<typeof CliHarnessAuthStatusSchema>;
 
 export const CompanionAuthStatusSchema = z.object({
+  id: z.string().min(1).optional(),
+  source: z.enum(['db', 'helm']).optional(),
   configured: z.boolean(),
   name: z.string().min(1),
+  binary: z.string().min(1).optional(),
+  installConfigured: z.boolean().optional(),
   available: z.boolean(),
   authenticated: z.boolean().nullable(),
   detail: z.string().nullable().optional(),
 });
 export type CompanionAuthStatus = z.infer<typeof CompanionAuthStatusSchema>;
+
+export const CompanionProbeSpecSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  binary: z.string().min(1),
+  installCommand: z.string().min(1).nullable().optional(),
+  loginCommand: z.array(z.string().min(1)).optional(),
+  authCheckCommand: z.array(z.string().min(1)).optional(),
+  stateDirs: z.array(z.string().min(1)).default([]),
+});
+export type CompanionProbeSpec = z.infer<typeof CompanionProbeSpecSchema>;
 
 export const DiscoveredModelSchema = z.object({
   id: z.string().min(1),
@@ -88,6 +103,11 @@ export const ProviderQuotaProbeTargetSchema = z.object({
   modelId: z.string().min(1).nullable().optional(),
   cliProfile: z.string().min(1).nullable().optional(),
   baseUrl: z.string().url().nullable().optional(),
+  commandPrefix: z.array(z.string().min(1)).optional(),
+  quotaCommand: z.array(z.string().min(1)).optional(),
+  quotaRegex: z.string().min(1).optional(),
+  quotaLabel: z.string().min(1).optional(),
+  quotaUnit: z.enum(['percent', 'requests', 'usd', 'credits', 'tokens']).optional(),
 });
 export type ProviderQuotaProbeTarget = z.infer<typeof ProviderQuotaProbeTargetSchema>;
 
@@ -212,6 +232,17 @@ export const RunnerCliAuthStatusResultMessageSchema = z.object({
   requestId: z.string().min(1),
   statuses: z.array(CliHarnessAuthStatusSchema).default([]),
   companion: CompanionAuthStatusSchema.nullable().optional(),
+  companions: z.array(CompanionAuthStatusSchema).default([]),
+  error: z.string().nullable().optional(),
+});
+
+export const RunnerInstallCompanionResultMessageSchema = z.object({
+  type: z.literal('install_companion_result'),
+  requestId: z.string().min(1),
+  companionId: z.string().min(1),
+  ok: z.boolean(),
+  exitCode: z.number().int(),
+  output: z.string().default(''),
   error: z.string().nullable().optional(),
 });
 
@@ -262,6 +293,7 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerTerminalOutputMessageSchema,
   RunnerTerminalExitMessageSchema,
   RunnerCliAuthStatusResultMessageSchema,
+  RunnerInstallCompanionResultMessageSchema,
   RunnerDiscoverModelsResultMessageSchema,
   RunnerProviderQuotaResultMessageSchema,
   RunnerListSkillsResultMessageSchema,
@@ -395,6 +427,9 @@ export const ServerTerminalOpenMessageSchema = z.object({
   pty: z.boolean().optional(),
   cliLoginHarness: HarnessTypeSchema.optional(),
   cliLoginCompanion: z.boolean().optional(),
+  cliLoginCompanionId: z.string().min(1).optional(),
+  cliLoginCommand: z.array(z.string().min(1)).optional(),
+  companionStateDirs: z.array(z.string().min(1)).optional(),
   cliProfile: z.string().min(1).optional(),
   reauthenticate: z.boolean().optional(),
 });
@@ -418,6 +453,22 @@ export const ServerCliAuthStatusRequestMessageSchema = z.object({
   requestId: z.string().min(1),
   harnesses: z.array(HarnessTypeSchema).optional(),
   cliProfile: z.string().min(1).optional(),
+  companions: z.array(CompanionProbeSpecSchema).optional(),
+});
+
+export const ServerSyncCompanionsMessageSchema = z.object({
+  type: z.literal('sync_companions'),
+  companions: z.array(CompanionProbeSpecSchema).default([]),
+});
+
+export const ServerInstallCompanionMessageSchema = z.object({
+  type: z.literal('install_companion'),
+  requestId: z.string().min(1),
+  companionId: z.string().min(1),
+  name: z.string().min(1),
+  binary: z.string().min(1),
+  installCommand: z.string().min(1),
+  stateDirs: z.array(z.string().min(1)).default([]),
 });
 
 export const ServerDiscoverModelsRequestMessageSchema = z.object({
@@ -463,6 +514,8 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerTerminalInputMessageSchema,
   ServerTerminalCloseMessageSchema,
   ServerCliAuthStatusRequestMessageSchema,
+  ServerSyncCompanionsMessageSchema,
+  ServerInstallCompanionMessageSchema,
   ServerDiscoverModelsRequestMessageSchema,
   ServerProviderQuotaRequestMessageSchema,
   ServerListSkillsRequestMessageSchema,

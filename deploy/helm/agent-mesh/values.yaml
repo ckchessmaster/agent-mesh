@@ -101,8 +101,11 @@ runner:
     limits:
       cpu: 4000m
       memory: 6Gi
+  # Allow DB-managed CLI companions (configured in Routing Console) to install, login, probe quota,
+  # and wrap harnesses on this runner. Set to false to restrict strictly to Helm-configured settings.
+  allowDbCompanions: true
   # Optional comma-separated allowlist of wrapper binaries permitted in provider commandPrefix (e.g. "aip").
-  # Deny-by-default; the binary from companion.loginCommand / companion.command is auto-included when set.
+  # When set, acts as an explicit restriction even for DB companions.
   allowedWrapperBinaries: ""
   # Optional companion daemon or CLI wrapper (e.g. `aip proxy 11434` or `aip codex` / `aip claude`).
   # `setup` is required if the companion binary (e.g. `aip`) is not pre-installed in the runner image.

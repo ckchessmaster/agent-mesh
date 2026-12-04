@@ -4,8 +4,10 @@ import path from 'node:path';
 import type {
   ProviderQuotaProbeTarget,
   ProviderQuotaSnapshot,
+  ProviderQuotaUnit,
   ProviderQuotaWindow,
 } from '@agentmesh/shared';
+import { isValidCommandToken } from '../config.js';
 import {
   buildHarnessAuthEnv,
   defaultExecFile,
@@ -25,6 +27,7 @@ const DEFAULT_TIMEOUT_MS = 8_000;
 export interface ProbeProviderQuotasOptions {
   targets: readonly ProviderQuotaProbeTarget[];
   stateRoot: string;
+  allowedWrapperBinaries?: readonly string[];
   baseEnv?: NodeJS.ProcessEnv;
   homeDir?: string;
   fetchImpl?: typeof fetch;
@@ -902,13 +905,291 @@ async function probeCodexRaw(
 }
 
 // ---------------------------------------------------------------------------
+// Generic Companion / Wrapper Quota Probe
+// ---------------------------------------------------------------------------
+
+const ANSI_STRIP_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
+
+function parseScaledNumber(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/[$,_\s]/g, '');
+  const match = /^(\d+(?:\.\d+)?)([kmb])?$/i.exec(cleaned);
+  if (!match?.[1]) return null;
+  const base = Number(match[1]);
+  if (!Number.isFinite(base)) return null;
+  const suffix = match[2]?.toLowerCase();
+  if (suffix === 'k') return base * 1_000;
+  if (suffix === 'm') return base * 1_000_000;
+  if (suffix === 'b') return base * 1_000_000_000;
+  return base;
+}
+
+function inferQuotaUnit(text: string, fallback: ProviderQuotaUnit = 'requests'): ProviderQuotaUnit {
+  const lower = text.toLowerCase();
+  if (/\btoken/.test(lower)) return 'tokens';
+  if (/\busd\b|\$/.test(lower)) return 'usd';
+  if (/\bcredit/.test(lower)) return 'credits';
+  if (/\brequest|\bcall|\bturn/.test(lower)) return 'requests';
+  return fallback;
+}
+
+function buildGenericWindow(params: {
+  label: string;
+  unit: ProviderQuotaUnit;
+  used: number | null;
+  limit: number | null;
+  remaining: number | null;
+  remainingPct?: number | null;
+}): ProviderQuotaWindow | null {
+  let { used, limit, remaining } = params;
+  let remainingPct = params.remainingPct ?? null;
+
+  if (limit !== null && limit > 0) {
+    if (used !== null && remaining === null) {
+      remaining = Math.max(0, limit - used);
+    } else if (remaining !== null && used === null) {
+      used = Math.max(0, limit - remaining);
+    }
+    if (remainingPct === null && remaining !== null) {
+      remainingPct = clampPct((remaining / limit) * 100);
+    }
+  }
+
+  if (remainingPct === null && used === null && remaining === null && limit === null) {
+    return null;
+  }
+
+  return {
+    id: 'companion_usage',
+    label: params.label,
+    ...(remainingPct !== null ? { remainingPct: clampPct(remainingPct) } : {}),
+    ...(used !== null ? { used } : {}),
+    ...(remaining !== null ? { remaining } : {}),
+    ...(limit !== null ? { limit } : {}),
+    unit: params.unit,
+    unlimited: false,
+    resetsAt: null,
+  };
+}
+
+/**
+ * Parses generic usage/quota output from any companion CLI command.
+ * Priority:
+ *  1. Explicit `quotaRegex` (named groups `used`/`limit`/`remaining`/`remainingPct`/`usedPct`, or positional 1=used, 2=limit)
+ *  2. JSON object with `used`/`limit`/`remaining`/`remainingPct`/`usedPct`
+ *  3. Common text formats like `tokens used today: 0 of 100000000` or `12 / 100 requests`
+ */
+export function parseGenericQuotaOutput(
+  rawOutput: string,
+  options: {
+    quotaRegex?: string;
+    quotaLabel?: string;
+    quotaUnit?: ProviderQuotaUnit;
+  } = {},
+): ProviderQuotaWindow[] {
+  const clean = rawOutput.replace(ANSI_STRIP_RE, '').trim();
+  if (!clean) return [];
+
+  // 1. Explicit regex override
+  if (options.quotaRegex?.trim()) {
+    try {
+      const re = new RegExp(options.quotaRegex.trim(), 'im');
+      const match = re.exec(clean);
+      if (match) {
+        const groups = match.groups ?? {};
+        const hasNamed = Object.keys(groups).length > 0;
+        const used = parseScaledNumber(hasNamed ? groups.used : match[1]);
+        const limit = parseScaledNumber(hasNamed ? groups.limit : match[2]);
+        const remaining = parseScaledNumber(groups.remaining);
+        const remPctRaw = parseScaledNumber(groups.remainingPct ?? groups.remaining_pct);
+        const usedPctRaw = parseScaledNumber(groups.usedPct ?? groups.used_pct);
+        const remainingPct =
+          remPctRaw !== null ? remPctRaw : usedPctRaw !== null ? 100 - usedPctRaw : null;
+        const unit = options.quotaUnit ?? inferQuotaUnit(clean, 'tokens');
+        const label = options.quotaLabel?.trim() || 'Usage';
+        const win = buildGenericWindow({ label, unit, used, limit, remaining, remainingPct });
+        return win ? [win] : [];
+      }
+      return [];
+    } catch {
+      return [];
+    }
+  }
+
+  // 2. JSON output
+  if (clean.startsWith('{')) {
+    try {
+      const parsed = asRecord(JSON.parse(clean));
+      if (parsed) {
+        const used = asFiniteNumber(parsed.used ?? parsed.tokens_used ?? parsed.tokensUsed);
+        const limit = asFiniteNumber(
+          parsed.limit ?? parsed.total ?? parsed.max ?? parsed.daily_limit ?? parsed.dailyLimit,
+        );
+        const remaining = asFiniteNumber(parsed.remaining);
+        const remPct = asFiniteNumber(parsed.remainingPct ?? parsed.remaining_pct);
+        const usedPct = asFiniteNumber(parsed.usedPct ?? parsed.used_pct ?? parsed.used_percent);
+        const remainingPct = remPct !== null ? remPct : usedPct !== null ? 100 - usedPct : null;
+        const unit =
+          options.quotaUnit ??
+          inferQuotaUnit(asNonEmptyString(parsed.unit) ?? clean, 'tokens');
+        const label =
+          options.quotaLabel?.trim() ||
+          asNonEmptyString(parsed.label) ||
+          'Usage';
+        const win = buildGenericWindow({ label, unit, used, limit, remaining, remainingPct });
+        if (win) return [win];
+      }
+    } catch {
+      // Not valid JSON; fall through to text parsing
+    }
+  }
+
+  // 3. Common text formats (line-by-line)
+  const lines = clean.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const ratioRe =
+    /^(?:([a-zA-Z0-9 _-]+?)\s*:\s*)?\$?(\d[\d,]*(?:\.\d+)?[kmb]?)\s*(?:of|\/)\s*\$?(\d[\d,]*(?:\.\d+)?[kmb]?)(?:\s+([a-zA-Z]+))?/i;
+
+  for (const line of lines) {
+    const match = ratioRe.exec(line);
+    if (!match) continue;
+    const rawPrefix = match[1]?.trim() ?? '';
+    const used = parseScaledNumber(match[2]);
+    const limit = parseScaledNumber(match[3]);
+    const trailingWord = match[4]?.trim() ?? '';
+    if (used === null || limit === null || limit <= 0) continue;
+
+    const unit = options.quotaUnit ?? inferQuotaUnit(`${rawPrefix} ${trailingWord} ${line}`, 'requests');
+    let label = options.quotaLabel?.trim();
+    if (!label) {
+      if (/today|daily/i.test(rawPrefix)) {
+        label = unit === 'tokens' ? 'Daily tokens' : 'Daily usage';
+      } else if (rawPrefix) {
+        label = rawPrefix.charAt(0).toUpperCase() + rawPrefix.slice(1);
+      } else if (unit === 'tokens') {
+        label = 'Tokens';
+      } else {
+        label = 'Usage';
+      }
+    }
+
+    const win = buildGenericWindow({
+      label,
+      unit,
+      used,
+      limit,
+      remaining: null,
+    });
+    if (win) return [win];
+  }
+
+  return [];
+}
+
+function isQuotaBinaryAllowed(
+  binary: string,
+  allowedWrapperBinaries?: readonly string[],
+): boolean {
+  if (!allowedWrapperBinaries) return true;
+  const allowSet = new Set<string>();
+  for (const entry of allowedWrapperBinaries) {
+    const trimmed = entry.trim();
+    if (trimmed && trimmed !== '*') {
+      allowSet.add(trimmed);
+    }
+  }
+  const base = path.basename(binary);
+  return allowSet.has(binary) || allowSet.has(base);
+}
+
+async function probeCompanionQuotaRaw(
+  target: ProviderQuotaProbeTarget,
+  env: NodeJS.ProcessEnv,
+  execFileImpl: ExecFileFn,
+  timeoutMs: number,
+  now: Date,
+  allowedWrapperBinaries?: readonly string[],
+): Promise<Omit<ProviderQuotaSnapshot, 'providerId'>> {
+  const checkedAt = now.toISOString();
+  const cmdTokens = target.quotaCommand;
+  if (!cmdTokens || cmdTokens.length === 0) {
+    return {
+      source: 'companion',
+      supported: false,
+      windows: [],
+      checkedAt,
+    };
+  }
+
+  for (const token of cmdTokens) {
+    if (!isValidCommandToken(token)) {
+      return {
+        source: 'companion',
+        supported: true,
+        windows: [],
+        checkedAt,
+        error: `Invalid quotaCommand token "${token}"`,
+      };
+    }
+  }
+
+  const [binary, ...args] = cmdTokens;
+  if (!binary || !isQuotaBinaryAllowed(binary, allowedWrapperBinaries)) {
+    return {
+      source: 'companion',
+      supported: true,
+      windows: [],
+      checkedAt,
+      error: `Quota binary "${binary}" is not allowed by runner ALLOWED_WRAPPER_BINARIES`,
+    };
+  }
+
+  const res = await execFileImpl(binary, args, { env, timeoutMs });
+  if (res.errorCode === 'ENOENT' || res.exitCode === 127) {
+    return {
+      source: 'companion',
+      supported: true,
+      windows: [],
+      checkedAt,
+      error: `${binary} binary not found in PATH`,
+    };
+  }
+
+  const combined = `${res.stdout}\n${res.stderr}`;
+  if (res.exitCode !== 0) {
+    const firstLine = combined.replace(ANSI_STRIP_RE, '').trim().split(/\r?\n/)[0]?.trim();
+    return {
+      source: 'companion',
+      supported: true,
+      windows: [],
+      checkedAt,
+      error: firstLine || `${binary} exited with code ${res.exitCode}`,
+    };
+  }
+
+  const windows = parseGenericQuotaOutput(combined, {
+    quotaRegex: target.quotaRegex,
+    quotaLabel: target.quotaLabel,
+    quotaUnit: target.quotaUnit,
+  });
+
+  return {
+    source: 'companion',
+    supported: true,
+    plan: path.basename(binary),
+    windows,
+    checkedAt,
+    ...(windows.length === 0 ? { error: null } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Public Batch Entrypoint
 // ---------------------------------------------------------------------------
 
 /**
  * Probes live upstream remaining quota for the requested CLI-backed provider targets.
  * Deduplicates upstream HTTP calls per `(harness, cliProfile)` within a single batch,
- * skips providers configured with a custom `baseUrl`, and never leaks OAuth tokens.
+ * routes companion `quotaCommand` targets through the generic parser, and never leaks OAuth tokens.
  */
 export async function probeProviderQuotas(
   options: ProbeProviderQuotasOptions,
@@ -925,6 +1206,28 @@ export async function probeProviderQuotas(
 
   const results = await Promise.all(
     options.targets.map(async (target): Promise<ProviderQuotaSnapshot> => {
+      // 0. Companion / custom quotaCommand takes precedence (even if baseUrl is set)
+      if (target.quotaCommand && target.quotaCommand.length > 0) {
+        const companionKey = `companion:${target.quotaCommand.join(' ')}:${target.quotaRegex ?? ''}:${target.quotaLabel ?? ''}:${target.quotaUnit ?? ''}`;
+        let pending = genericCache.get(companionKey);
+        if (!pending) {
+          pending = probeCompanionQuotaRaw(
+            target,
+            baseEnv,
+            execFileImpl,
+            timeoutMs,
+            now,
+            options.allowedWrapperBinaries,
+          );
+          genericCache.set(companionKey, pending);
+        }
+        const raw = await pending;
+        return {
+          ...raw,
+          providerId: target.providerId,
+        };
+      }
+
       // Custom baseUrl targets (local/on-prem proxies, OpenRouter, etc.) don't use CLI OAuth quota
       if (target.baseUrl?.trim()) {
         return {

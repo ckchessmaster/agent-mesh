@@ -28,6 +28,7 @@ import type { RepoDto, RepoStore } from '../repos/repo-service.js';
 import type { ShipRunDto, ShipRunStore } from '../ship/ship-store.js';
 import type { AttachmentStorage } from '../storage/s3.js';
 import { selectProvider } from '../routing/model-router.js';
+import type { CliCompanionStore } from '../routing/companion-store.js';
 import type { RoutingPolicyStore } from '../routing/policy-store.js';
 import type {
   ProviderAccountDto,
@@ -120,6 +121,7 @@ export interface SessionOrchestratorOptions {
   projectStore?: ProjectStore;
   shipStore?: ShipRunStore;
   attachmentStorage?: AttachmentStorage;
+  companionStore?: CliCompanionStore;
   providerStore: ProviderAccountStore;
   policyStore: RoutingPolicyStore;
   usageStore: UsageLedgerStore;
@@ -1351,6 +1353,14 @@ export class SessionOrchestrator {
         return 'failed';
       }
 
+      let effectiveCommandPrefix = provider.commandPrefix;
+      if (effectiveCommandPrefix.length === 0 && provider.companionId && this.deps.companionStore) {
+        const linked = await this.deps.companionStore.getById(provider.companionId);
+        if (linked && linked.enabled && linked.binary) {
+          effectiveCommandPrefix = [linked.binary];
+        }
+      }
+
       let result: RunnerTurnResultMessage;
       const attemptStartMs = this.getNow().getTime();
 
@@ -1376,8 +1386,8 @@ export class SessionOrchestrator {
             handoffBrief,
             externalSessionId,
             cliProfile,
-            ...(provider.commandPrefix.length > 0
-              ? { commandPrefix: provider.commandPrefix }
+            ...(effectiveCommandPrefix.length > 0
+              ? { commandPrefix: effectiveCommandPrefix }
               : {}),
             ...(provider.maxAutopilotContinues != null
               ? { maxAutopilotContinues: provider.maxAutopilotContinues }
