@@ -911,7 +911,7 @@ export function buildCompanionLoginLaunchSpec(
 ): CliLoginLaunchSpec {
   const tokens = options.loginCommand;
   if (!tokens || tokens.length === 0) {
-    throw new Error('Companion login is not configured on this runner (COMPANION_LOGIN_COMMAND is unset)');
+    throw new Error('Companion login command is not configured');
   }
   for (const token of tokens) {
     if (!isValidCommandToken(token)) {
@@ -1059,16 +1059,10 @@ export async function isCompanionBinaryAvailable(
 export async function checkCompanionsAuthStatus(options: {
   dbCompanions?: readonly CompanionProbeSpec[];
   allowDbCompanions?: boolean;
-  helmCompanion?: {
-    companionName?: string;
-    loginCommand?: readonly string[];
-    authCheckCommand?: readonly string[];
-  };
   baseEnv?: NodeJS.ProcessEnv;
   execFileImpl?: ExecFileFn;
 }): Promise<CompanionAuthStatus[]> {
   const results: CompanionAuthStatus[] = [];
-  const seenBinaries = new Set<string>();
 
   if (options.allowDbCompanions !== false && options.dbCompanions && options.dbCompanions.length > 0) {
     const dbStatuses = await Promise.all(
@@ -1089,29 +1083,6 @@ export async function checkCompanionsAuthStatus(options: {
     for (const status of dbStatuses) {
       if (status) {
         results.push(status);
-        if (status.binary) {
-          seenBinaries.add(path.basename(status.binary));
-        }
-      }
-    }
-  }
-
-  if (options.helmCompanion) {
-    const helmPrimaryBin =
-      options.helmCompanion.loginCommand?.[0] ?? options.helmCompanion.authCheckCommand?.[0];
-    const alreadyCovered = helmPrimaryBin ? seenBinaries.has(path.basename(helmPrimaryBin)) : false;
-    if (!alreadyCovered) {
-      const helmStatus = await checkCompanionAuthStatus({
-        id: 'helm',
-        source: 'helm',
-        companionName: options.helmCompanion.companionName,
-        loginCommand: options.helmCompanion.loginCommand,
-        authCheckCommand: options.helmCompanion.authCheckCommand,
-        baseEnv: options.baseEnv,
-        execFileImpl: options.execFileImpl,
-      });
-      if (helmStatus) {
-        results.push(helmStatus);
       }
     }
   }

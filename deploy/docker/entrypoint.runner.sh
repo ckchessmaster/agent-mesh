@@ -270,27 +270,7 @@ copilot() {
 EOF
 fi
 
-# 9. Run optional COMPANION_SETUP (e.g. install `aip` CLI) and supervise COMPANION_COMMAND (e.g. `aip proxy 11434`)
-if [[ -n "${COMPANION_SETUP:-}" ]]; then
-    echo "[entrypoint] Running COMPANION_SETUP..."
-    setup_ok=0
-    for attempt in $(seq 1 15); do
-        ensure_tailscale_dns
-        if ( set -o pipefail; eval "$COMPANION_SETUP" ); then
-            setup_ok=1
-            hash -r 2>/dev/null || true
-            echo "[entrypoint] COMPANION_SETUP succeeded."
-            break
-        fi
-        echo "[entrypoint] COMPANION_SETUP attempt ${attempt}/15 failed; retrying in 2s..."
-        sleep 2
-    done
-    if [[ "$setup_ok" -ne 1 ]]; then
-        echo "[entrypoint] Warning: COMPANION_SETUP failed after 15 attempts; continuing..."
-    fi
-fi
-
-# Persist initial normalized state before launching background workers
+# 9. Persist initial normalized state before launching background workers
 sync_runner_state
 
 # Background periodic state sync so interactive logins survive pod restarts
@@ -300,68 +280,6 @@ sync_runner_state
         sync_runner_state 2>/dev/null || true
     done
 ) &
-
-# Optional companion daemon supervisor (e.g. `aip proxy 11434`)
-if [[ -n "${COMPANION_COMMAND:-}" ]]; then
-    echo "[entrypoint] Starting companion supervisor: ${COMPANION_COMMAND}"
-    (
-        companion_bin="$(echo "$COMPANION_COMMAND" | awk '{print $1}')"
-        missing_backoff=5
-        missing_logged=0
-        if [[ -n "${COMPANION_SETUP:-}" ]]; then
-            companion_setup_state="COMPANION_SETUP is configured"
-        else
-            companion_setup_state="COMPANION_SETUP is not configured"
-        fi
-        while true; do
-            if [[ -n "$companion_bin" ]] && ! command -v "$companion_bin" >/dev/null 2>&1; then
-                ensure_tailscale_dns
-                if [[ -n "${COMPANION_SETUP:-}" ]]; then
-                    eval "$COMPANION_SETUP" >/dev/null 2>&1 || true
-                    hash -r 2>/dev/null || true
-                    sync_runner_state 2>/dev/null || true
-                fi
-                if ! command -v "$companion_bin" >/dev/null 2>&1; then
-                    if [[ "$missing_logged" -eq 0 ]]; then
-                        echo "[entrypoint] Companion binary '${companion_bin}' not found on PATH (${companion_setup_state}); retrying in ${missing_backoff}s..."
-                        missing_logged=1
-                    elif [[ "$missing_backoff" -ge 60 && "$missing_logged" -eq 1 ]]; then
-                        echo "[entrypoint] Companion binary '${companion_bin}' still not found on PATH (${companion_setup_state}); continuing to retry every ${missing_backoff}s (suppressing further logs)..."
-                        missing_logged=2
-                    fi
-                    sleep "$missing_backoff"
-                    missing_backoff=$(( missing_backoff * 2 ))
-                    if [[ "$missing_backoff" -gt 60 ]]; then
-                        missing_backoff=60
-                    fi
-                    continue
-                fi
-            fi
-            missing_backoff=5
-            missing_logged=0
-            eval "$COMPANION_COMMAND" || true
-            sleep 2
-        done
-    ) &
-fi
-
-# Optional companion port readiness check
-if [[ -n "${COMPANION_PORT:-}" ]]; then
-    echo "[entrypoint] Waiting for companion daemon on port ${COMPANION_PORT}..."
-    port_ready=0
-    for _ in $(seq 1 15); do
-        if timeout 1 bash -c "</dev/tcp/127.0.0.1/${COMPANION_PORT}" >/dev/null 2>&1 || \
-           curl -s "http://127.0.0.1:${COMPANION_PORT}/" >/dev/null 2>&1; then
-            echo "[entrypoint] Companion daemon ready on port ${COMPANION_PORT}."
-            port_ready=1
-            break
-        fi
-        sleep 1
-    done
-    if [[ "$port_ready" -ne 1 ]]; then
-        echo "[entrypoint] Warning: companion port ${COMPANION_PORT} not ready within 15s; continuing..."
-    fi
-fi
 
 echo "=========================================================="
 echo " AgentMesh v3 Pooled Runner"

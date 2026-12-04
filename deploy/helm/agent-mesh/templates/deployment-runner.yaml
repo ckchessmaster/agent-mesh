@@ -77,34 +77,6 @@ spec:
             - name: ALLOWED_WRAPPER_BINARIES
               value: {{ .Values.runner.allowedWrapperBinaries | quote }}
             {{- end }}
-            {{- if .Values.runner.companion.name }}
-            - name: COMPANION_NAME
-              value: {{ .Values.runner.companion.name | quote }}
-            {{- end }}
-            {{- if .Values.runner.companion.setup }}
-            - name: COMPANION_SETUP
-              value: {{ .Values.runner.companion.setup | quote }}
-            {{- end }}
-            {{- if .Values.runner.companion.command }}
-            - name: COMPANION_COMMAND
-              value: {{ .Values.runner.companion.command | quote }}
-            {{- end }}
-            {{- if .Values.runner.companion.port }}
-            - name: COMPANION_PORT
-              value: {{ .Values.runner.companion.port | quote }}
-            {{- end }}
-            {{- if .Values.runner.companion.loginCommand }}
-            - name: COMPANION_LOGIN_COMMAND
-              value: {{ .Values.runner.companion.loginCommand | quote }}
-            {{- end }}
-            {{- if .Values.runner.companion.authCheckCommand }}
-            - name: COMPANION_AUTH_CHECK_COMMAND
-              value: {{ .Values.runner.companion.authCheckCommand | quote }}
-            {{- end }}
-            {{- if .Values.runner.companion.aipUrl }}
-            - name: AIP_COMPANION_URL
-              value: {{ .Values.runner.companion.aipUrl | quote }}
-            {{- end }}
             {{- if .Values.runner.tailscale.enabled }}
             - name: SIDECAR_ENABLED
               value: "true"
@@ -151,6 +123,8 @@ spec:
                   key: {{ .Values.runner.tailscale.authKeySecretKey | default "TS_AUTHKEY" }}
             - name: TS_HOSTNAME
               value: {{ .Values.runner.tailscale.hostname | quote }}
+            - name: TS_KUBE_SECRET
+              value: ""
             - name: TS_STATE_DIR
               value: "/var/lib/tailscale"
             {{- if .Values.runner.tailscale.userspaceMode }}

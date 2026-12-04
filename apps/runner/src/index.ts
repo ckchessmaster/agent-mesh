@@ -42,7 +42,6 @@ export function createRunnerRuntime(
         });
   const companionMonitor = new CompanionMonitor({
     runnerId: config.runnerId,
-    aipCompanionUrl: config.aipCompanionUrl,
     detectCapabilities: options.detectCapabilities,
     probeOnStart: false,
     sendReport: (message) => {
