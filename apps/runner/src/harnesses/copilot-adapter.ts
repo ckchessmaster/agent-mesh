@@ -177,6 +177,32 @@ function looksLikeRawJsonBlob(trimmed: string): boolean {
   return trimmed.startsWith('{') && trimmed.endsWith('}');
 }
 
+function extractTaskCompleteSummary(raw: unknown, allowPlainString: boolean): string | null {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return null;
+    }
+    if (looksLikeRawJsonBlob(trimmed)) {
+      try {
+        const parsed = asRecord(JSON.parse(trimmed));
+        const fromJson = asString(parsed?.summary)?.trim() ?? asString(parsed?.content)?.trim();
+        return fromJson || null;
+      } catch {
+        return allowPlainString ? trimmed : null;
+      }
+    }
+    return allowPlainString ? trimmed : null;
+  }
+
+  const rec = asRecord(raw);
+  if (!rec) {
+    return null;
+  }
+  const summary = asString(rec.summary)?.trim() ?? asString(rec.content)?.trim();
+  return summary || null;
+}
+
 /**
  * GitHub Copilot CLI harness adapter (`copilot`).
  */
@@ -200,6 +226,13 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
 
     if (isAutopilotMode(request.mode)) {
       args.push('--allow-all-tools', '--autopilot');
+      if (
+        typeof request.maxAutopilotContinues === 'number' &&
+        Number.isInteger(request.maxAutopilotContinues) &&
+        request.maxAutopilotContinues >= 1
+      ) {
+        args.push('--max-autopilot-continues', String(request.maxAutopilotContinues));
+      }
     } else {
       args.push('--mode', 'plan');
     }
@@ -242,6 +275,9 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
     let sawAnyTool = false;
     let sawToolSinceLastText = false;
     let toolSeq = 0;
+    let taskCompleteSummary: string | null = null;
+    let taskCompleteToolCallId: string | null = null;
+    let hadPostToolTextBeforeTaskComplete = false;
 
     const commitCurrentStep = () => {
       if (currentStepChunks.length > 0) {
@@ -419,7 +455,6 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
         }
 
         if (type === 'tool.execution_start' || type === 'tool_call') {
-          onToolBoundary();
           toolSeq += 1;
           const toolCallId =
             asString(data.toolCallId) ??
@@ -431,6 +466,24 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
             asString(data.tool_name) ??
             asString(data.name) ??
             'tool';
+          const toolInput = data.arguments ?? data.args ?? data.input;
+
+          if (toolName === 'task_complete') {
+            commitCurrentStep();
+            sawAnyTool = true;
+            hadPostToolTextBeforeTaskComplete = postToolSteps.length > 0;
+            taskCompleteToolCallId = toolCallId;
+            const summaryArg = extractTaskCompleteSummary(toolInput, false);
+            if (summaryArg) {
+              taskCompleteSummary = summaryArg;
+            }
+          } else {
+            onToolBoundary();
+            taskCompleteSummary = null;
+            taskCompleteToolCallId = null;
+            hadPostToolTextBeforeTaskComplete = false;
+          }
+
           toolNamesById.set(toolCallId, toolName);
           emit({
             type: 'tool_call',
@@ -438,7 +491,7 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
             turnId: request.turnId,
             toolCallId,
             toolName,
-            input: data.arguments ?? data.args ?? data.input,
+            input: toolInput,
             timestamp: new Date().toISOString(),
           });
           return;
@@ -477,6 +530,23 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
               : null,
             timestamp: new Date().toISOString(),
           });
+
+          if (toolName === 'task_complete') {
+            if (failed) {
+              if (toolCallId === taskCompleteToolCallId) {
+                taskCompleteSummary = null;
+              }
+            } else {
+              if (!taskCompleteSummary) {
+                taskCompleteSummary = extractTaskCompleteSummary(resultVal, true);
+              }
+              if (taskCompleteSummary && !hadPostToolTextBeforeTaskComplete) {
+                emitTextDelta(taskCompleteSummary);
+                commitCurrentStep();
+                taskCompleteSummary = null;
+              }
+            }
+          }
           return;
         }
 
@@ -506,9 +576,22 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
 
       finalize(): HarnessParseSummary {
         commitCurrentStep();
-        const finalText = sawAnyTool
-          ? postToolSteps.join('\n\n') || completedSteps[completedSteps.length - 1] || ''
-          : completedSteps.join('\n\n');
+        let finalText: string;
+        if (sawAnyTool) {
+          const postText = postToolSteps.join('\n\n');
+          if (postText) {
+            finalText =
+              taskCompleteSummary && !postText.includes(taskCompleteSummary)
+                ? `${postText}\n\n${taskCompleteSummary}`
+                : postText;
+          } else if (taskCompleteSummary) {
+            finalText = taskCompleteSummary;
+          } else {
+            finalText = completedSteps[completedSteps.length - 1] || '';
+          }
+        } else {
+          finalText = completedSteps.join('\n\n') || taskCompleteSummary || '';
+        }
         return {
           finalText,
           thought: thoughtChunks.join('').trim() || null,

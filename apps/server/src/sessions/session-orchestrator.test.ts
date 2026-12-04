@@ -1077,6 +1077,7 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
         harnessType: 'codex',
         modelId: 'gpt-5',
         commandPrefix: ['aip'],
+        maxAutopilotContinues: 25,
         credentials: {
           env: {
             AIP_ENV: 'tailscale',
@@ -1111,6 +1112,7 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     const dispatched = mockRunner.dispatches[0]!.input;
     expect(dispatched.accountId).toBe('aip-codex-1');
     expect(dispatched.commandPrefix).toEqual(['aip']);
+    expect(dispatched.maxAutopilotContinues).toBe(25);
     expect(dispatched.env?.AIP_ENV).toBe('tailscale');
 
     await app.close();

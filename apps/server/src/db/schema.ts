@@ -114,6 +114,7 @@ export const providerAccounts = pgTable(
     baseUrl: text('base_url'),
     modelId: text('model_id').notNull(),
     commandPrefix: jsonb('command_prefix').$type<string[]>().notNull().default([]),
+    maxAutopilotContinues: integer('max_autopilot_continues'),
     companionId: text('companion_id').references(() => cliCompanions.id, {
       onDelete: 'set null',
     }),

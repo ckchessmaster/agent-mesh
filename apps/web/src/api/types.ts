@@ -257,6 +257,7 @@ export interface ProviderAccountDto {
   baseUrl: string | null;
   modelId: string;
   commandPrefix?: string[];
+  maxAutopilotContinues?: number | null;
   companionId?: string | null;
   hasCredentials: boolean;
   envKeys?: string[];
@@ -277,6 +278,7 @@ export interface CreateProviderInput {
   baseUrl?: string | null;
   modelId: string;
   commandPrefix?: string[];
+  maxAutopilotContinues?: number | null;
   companionId?: string | null;
   credentials?: ProviderCredentialsInput | null;
   scheduleJson?: ScheduleWindow[];
@@ -290,6 +292,7 @@ export interface UpdateProviderInput {
   baseUrl?: string | null;
   modelId?: string;
   commandPrefix?: string[];
+  maxAutopilotContinues?: number | null;
   companionId?: string | null;
   credentials?: ProviderCredentialsUpdateInput | null;
   scheduleJson?: ScheduleWindow[];

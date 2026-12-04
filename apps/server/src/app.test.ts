@@ -1088,6 +1088,48 @@ describe('Config & Fastify App Factory', () => {
       },
     });
 
+    // Reject out-of-range maxAutopilotContinues
+    const badContinuesRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'bad-continues',
+        name: 'Bad Continues',
+        harnessType: 'copilot',
+        modelId: 'gpt-5',
+        maxAutopilotContinues: 0,
+      },
+    });
+    expect(badContinuesRes.statusCode).toBe(400);
+
+    // Create, update, and clear maxAutopilotContinues on a copilot provider
+    const copilotCreateRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'copilot-long',
+        name: 'Copilot Long Run',
+        harnessType: 'copilot',
+        modelId: 'gpt-5',
+        maxAutopilotContinues: 25,
+      },
+    });
+    expect(copilotCreateRes.statusCode).toBe(201);
+    expect(copilotCreateRes.json().provider.maxAutopilotContinues).toBe(25);
+
+    const copilotClearRes = await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/copilot-long',
+      headers,
+      payload: {
+        maxAutopilotContinues: null,
+      },
+    });
+    expect(copilotClearRes.statusCode).toBe(200);
+    expect(copilotClearRes.json().provider.maxAutopilotContinues).toBeNull();
+
     await app.close();
   });
 

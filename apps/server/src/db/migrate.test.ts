@@ -63,6 +63,7 @@ describe('Postgres SQL migration runner', () => {
       '0003_message_activity.sql',
       '0004_provider_command_prefix.sql',
       '0005_cli_companions.sql',
+      '0006_provider_max_autopilot_continues.sql',
     ]);
     expect(first.skipped).toEqual([]);
     expect(fake.isReleased()).toBe(true);
@@ -86,6 +87,9 @@ describe('Postgres SQL migration runner', () => {
     expect(
       fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "cli_companions"')),
     ).toBe(true);
+    expect(
+      fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "max_autopilot_continues"')),
+    ).toBe(true);
 
     const second = await runMigrations(fake.pool);
     expect(second.applied).toEqual([]);
@@ -96,6 +100,7 @@ describe('Postgres SQL migration runner', () => {
       '0003_message_activity.sql',
       '0004_provider_command_prefix.sql',
       '0005_cli_companions.sql',
+      '0006_provider_max_autopilot_continues.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
   });
