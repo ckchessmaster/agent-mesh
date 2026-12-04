@@ -7,6 +7,11 @@ const optionalUrlSchema = z.preprocess(
   z.string().url().optional(),
 );
 
+const optionalNonEmptyString = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+  z.string().trim().min(1).optional(),
+);
+
 const wsUrlSchema = z
   .string()
   .url()
@@ -14,6 +19,23 @@ const wsUrlSchema = z
     (url) => url.startsWith('ws://') || url.startsWith('wss://'),
     'SERVER_WS_URL must use ws:// or wss:// protocol',
   );
+
+export const SAFE_COMMAND_TOKEN_RE = /^[a-zA-Z0-9._/:=@+-]+$/;
+
+export function parseCommandTokens(raw: string | undefined): string[] | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  return tokens.length > 0 ? tokens : undefined;
+}
+
+export function isValidCommandToken(token: string): boolean {
+  if (!token || token.length > 128) return false;
+  if (!SAFE_COMMAND_TOKEN_RE.test(token)) return false;
+  if (token.split('/').includes('..') || token.split('\\').includes('..')) return false;
+  return true;
+}
 
 export const RunnerEnvSchema = z.object({
   SERVER_WS_URL: wsUrlSchema.default('ws://127.0.0.1:3001/ws/runner'),
@@ -25,6 +47,11 @@ export const RunnerEnvSchema = z.object({
   WORKTREE_TTL_HOURS: z.coerce.number().nonnegative().default(72),
   HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(15_000),
   AIP_COMPANION_URL: optionalUrlSchema,
+  COMPANION_NAME: optionalNonEmptyString,
+  COMPANION_COMMAND: optionalNonEmptyString,
+  COMPANION_LOGIN_COMMAND: optionalNonEmptyString,
+  COMPANION_AUTH_CHECK_COMMAND: optionalNonEmptyString,
+  ALLOWED_WRAPPER_BINARIES: optionalNonEmptyString,
 });
 
 export type RunnerEnv = z.infer<typeof RunnerEnvSchema>;
@@ -39,6 +66,10 @@ export interface RunnerConfig {
   worktreeTtlHours: number;
   heartbeatIntervalMs: number;
   aipCompanionUrl?: string;
+  companionName?: string;
+  companionLoginCommand?: string[];
+  companionAuthCheckCommand?: string[];
+  allowedWrapperBinaries: string[];
 }
 
 export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
@@ -51,6 +82,31 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
       : path.join(workspacesRoot, '.state'));
   const runnerId = parsed.RUNNER_ID ?? (os.hostname() || 'runner-local');
 
+  const companionLoginCommand = parseCommandTokens(parsed.COMPANION_LOGIN_COMMAND);
+  const companionAuthCheckCommand = parseCommandTokens(parsed.COMPANION_AUTH_CHECK_COMMAND);
+  const companionCommandTokens = parseCommandTokens(parsed.COMPANION_COMMAND);
+
+  const inferredBinary = companionLoginCommand?.[0]
+    ? path.basename(companionLoginCommand[0])
+    : companionCommandTokens?.[0]
+      ? path.basename(companionCommandTokens[0])
+      : undefined;
+
+  const companionName = parsed.COMPANION_NAME ?? inferredBinary;
+
+  const allowSet = new Set<string>();
+  if (parsed.ALLOWED_WRAPPER_BINARIES) {
+    for (const entry of parsed.ALLOWED_WRAPPER_BINARIES.split(',')) {
+      const token = entry.trim();
+      if (token && token !== '*' && isValidCommandToken(token)) {
+        allowSet.add(token);
+      }
+    }
+  }
+  if (inferredBinary && inferredBinary !== '*' && isValidCommandToken(inferredBinary)) {
+    allowSet.add(inferredBinary);
+  }
+
   return {
     serverWsUrl: parsed.SERVER_WS_URL,
     runnerSharedSecret: parsed.RUNNER_SHARED_SECRET,
@@ -61,5 +117,9 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
     worktreeTtlHours: parsed.WORKTREE_TTL_HOURS,
     heartbeatIntervalMs: parsed.HEARTBEAT_INTERVAL_MS,
     ...(parsed.AIP_COMPANION_URL ? { aipCompanionUrl: parsed.AIP_COMPANION_URL } : {}),
+    ...(companionName ? { companionName } : {}),
+    ...(companionLoginCommand ? { companionLoginCommand } : {}),
+    ...(companionAuthCheckCommand ? { companionAuthCheckCommand } : {}),
+    allowedWrapperBinaries: Array.from(allowSet),
   };
 }

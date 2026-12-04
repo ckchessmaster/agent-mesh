@@ -217,6 +217,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
       return {
         runnerOnline: true,
         statuses: result.statuses,
+        ...(result.companion ? { companion: result.companion } : {}),
         error: result.error ?? null,
       };
     } catch (err) {
@@ -311,9 +312,15 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
       }
     };
 
-    const harnessParsed = HarnessTypeSchema.safeParse(query?.['harness']);
-    if (!harnessParsed.success) {
-      sendJson({ type: 'error', message: 'Invalid or missing harness parameter' });
+    const isCompanionTarget = query?.['target'] === 'companion';
+    const harnessParsed = isCompanionTarget
+      ? null
+      : HarnessTypeSchema.safeParse(query?.['harness']);
+    if (!isCompanionTarget && !harnessParsed?.success) {
+      sendJson({
+        type: 'error',
+        message: 'Invalid or missing harness parameter (or target=companion)',
+      });
       socket.close(1008, 'Invalid harness');
       return;
     }
@@ -325,8 +332,8 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
       return;
     }
 
-    const harness = harnessParsed.data;
-    const cliProfile = parseNonEmptyString(query?.['cliProfile']);
+    const harness = harnessParsed?.success ? harnessParsed.data : undefined;
+    const cliProfile = isCompanionTarget ? undefined : parseNonEmptyString(query?.['cliProfile']);
     const reauthenticate =
       query?.['reauthenticate'] === 'true' || query?.['reauthenticate'] === '1';
     const cols = parsePositiveInt(query?.['cols']);
@@ -366,7 +373,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
         terminalId,
         sessionId: terminalId,
         pty: true,
-        cliLoginHarness: harness,
+        ...(isCompanionTarget ? { cliLoginCompanion: true } : { cliLoginHarness: harness }),
         ...(cliProfile ? { cliProfile } : {}),
         ...(reauthenticate ? { reauthenticate: true } : {}),
         ...(cols ? { cols } : {}),

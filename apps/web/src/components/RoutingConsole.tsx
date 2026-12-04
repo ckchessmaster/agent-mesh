@@ -206,7 +206,9 @@ export function RoutingConsole({
   );
   const [cliAuthLoading, setCliAuthLoading] = useState(initialCliAuthStatus === null);
   const [cliLoginTarget, setCliLoginTarget] = useState<{
-    harness: HarnessType;
+    target?: 'harness' | 'companion';
+    harness?: HarnessType;
+    companionName?: string;
     cliProfile?: string;
     reauthenticate?: boolean;
   } | null>(null);
@@ -568,6 +570,7 @@ export function RoutingConsole({
                     disabled={!info.canSignIn}
                     onClick={() =>
                       setCliLoginTarget({
+                        target: 'harness',
                         harness,
                         reauthenticate: info.isAuthenticated,
                       })
@@ -584,6 +587,78 @@ export function RoutingConsole({
                 </div>
               );
             })}
+
+            {cliAuthStatus?.companion?.configured && (() => {
+              const companion = cliAuthStatus.companion;
+              const isAuthed = companion.authenticated === true;
+              const isUnauthed = companion.authenticated === false;
+              const badgeLabel = !cliAuthStatus.runnerOnline
+                ? 'Runner offline'
+                : !companion.available
+                  ? 'Not installed'
+                  : isAuthed
+                    ? 'Signed in'
+                    : isUnauthed
+                      ? 'Sign in needed'
+                      : 'Configured';
+              const badgeClass = !cliAuthStatus.runnerOnline || !companion.available
+                ? 'border-rose-500/35 bg-rose-500/15 text-rose-400'
+                : isAuthed
+                  ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400'
+                  : isUnauthed
+                    ? 'border-amber-500/35 bg-amber-500/15 text-amber-400'
+                    : 'border-indigo-500/35 bg-indigo-500/15 text-indigo-300';
+              const canSignIn = Boolean(cliAuthStatus.runnerOnline && companion.available);
+              return (
+                <div
+                  key={`companion-${companion.name}`}
+                  className="flex min-w-0 flex-col justify-between gap-2.5 rounded-xl border border-indigo-500/30 bg-[var(--bg-elevated)]/60 p-3"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-semibold text-[var(--text-primary)]">
+                          {companion.name}
+                        </span>
+                        <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                          companion
+                        </span>
+                      </div>
+                      {companion.detail && (
+                        <div className="mt-1 truncate text-[10px] text-[var(--text-muted)]" title={companion.detail}>
+                          {companion.detail}
+                        </div>
+                      )}
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badgeClass}`}
+                    >
+                      {badgeLabel}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!canSignIn}
+                    onClick={() =>
+                      setCliLoginTarget({
+                        target: 'companion',
+                        companionName: companion.name,
+                        reauthenticate: isAuthed,
+                      })
+                    }
+                    className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                      isAuthed
+                        ? 'border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        : 'bg-indigo-600 text-white hover:bg-indigo-500'
+                    }`}
+                  >
+                    <LogIn className="h-3 w-3" />
+                    {isAuthed ? 'Re-authenticate' : `Sign in to ${companion.name}`}
+                  </button>
+                </div>
+              );
+            })()}
           </div>
         </section>
 
@@ -1486,7 +1561,9 @@ export function RoutingConsole({
       {/* Interactive CLI Login Modal */}
       {cliLoginTarget && (
         <CliLoginModal
+          target={cliLoginTarget.target ?? 'harness'}
           harness={cliLoginTarget.harness}
+          companionName={cliLoginTarget.companionName}
           cliProfile={cliLoginTarget.cliProfile}
           reauthenticate={cliLoginTarget.reauthenticate}
           onClose={handleCliLoginClosed}
@@ -1547,9 +1624,16 @@ export function ProviderFormModal({
   const [name, setName] = useState(provider?.name ?? '');
   const [harnessType, setHarnessType] = useState<HarnessType>(provider?.harnessType ?? 'copilot');
   const [modelId, setModelId] = useState(provider?.modelId ?? '');
+  const [commandPrefixText, setCommandPrefixText] = useState(
+    (provider?.commandPrefix ?? []).join(' '),
+  );
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? '');
   const [apiKey, setApiKey] = useState('');
   const [cliProfile, setCliProfile] = useState('');
+  const existingEnvKeys = provider?.envKeys ?? [];
+  const [removedEnvKeys, setRemovedEnvKeys] = useState<string[]>([]);
+  const [existingEnvOverrides, setExistingEnvOverrides] = useState<Record<string, string>>({});
+  const [newEnvRows, setNewEnvRows] = useState<Array<{ key: string; value: string }>>([]);
   const [dailyCap, setDailyCap] = useState(
     provider?.quotaConfigJson?.dailyTurnSoftCap
       ? String(provider.quotaConfigJson.dailyTurnSoftCap)
@@ -1623,6 +1707,10 @@ export function ProviderFormModal({
   }, [harnessType, cliAuthRevision, runDiscoverModels]);
 
   const harnessAuthBadge = resolveCliAuthBadge(cliAuthStatus, harnessType, cliAuthLoading);
+  const parsedCommandPrefix = commandPrefixText
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token.length > 0);
   const discoveredModels = discovery?.models ?? [];
   const requiresAuth = Boolean(discovery?.requiresAuth);
 
@@ -1659,36 +1747,68 @@ export function ProviderFormModal({
       ...(openRouterKeyCheck ? { openRouterKeyCheck: true } : {}),
     };
 
-    const credentials =
-      apiKey.trim() || cliProfile.trim()
-        ? {
-            ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
-            ...(cliProfile.trim() ? { cliProfile: cliProfile.trim() } : {}),
-          }
-        : undefined;
+    const createEnv: Record<string, string> = {};
+    const updateEnv: Record<string, string | null> = {};
+
+    for (const key of removedEnvKeys) {
+      updateEnv[key] = null;
+    }
+    for (const [key, value] of Object.entries(existingEnvOverrides)) {
+      if (!removedEnvKeys.includes(key) && value !== '') {
+        updateEnv[key] = value;
+      }
+    }
+    for (const row of newEnvRows) {
+      const trimmedKey = row.key.trim();
+      if (trimmedKey && row.value !== '') {
+        createEnv[trimmedKey] = row.value;
+        updateEnv[trimmedKey] = row.value;
+      }
+    }
+
+    const hasCreateEnv = Object.keys(createEnv).length > 0;
+    const hasUpdateEnv = Object.keys(updateEnv).length > 0;
 
     try {
       if (isEdit && provider) {
+        const updateCredentials =
+          apiKey.trim() || cliProfile.trim() || hasUpdateEnv
+            ? {
+                ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+                ...(cliProfile.trim() ? { cliProfile: cliProfile.trim() } : {}),
+                ...(hasUpdateEnv ? { env: updateEnv } : {}),
+              }
+            : undefined;
         const patch: UpdateProviderInput = {
           name: name.trim(),
           harnessType,
           modelId: modelId.trim(),
+          commandPrefix: parsedCommandPrefix,
           baseUrl: baseUrl.trim() || null,
           scheduleJson,
           quotaConfigJson,
-          ...(credentials ? { credentials } : {}),
+          ...(updateCredentials ? { credentials: updateCredentials } : {}),
         };
         await apiClient.updateProvider(provider.id, patch);
       } else {
+        const createCredentials =
+          apiKey.trim() || cliProfile.trim() || hasCreateEnv
+            ? {
+                ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+                ...(cliProfile.trim() ? { cliProfile: cliProfile.trim() } : {}),
+                ...(hasCreateEnv ? { env: createEnv } : {}),
+              }
+            : undefined;
         const payload: CreateProviderInput = {
           ...(id.trim() ? { id: id.trim() } : {}),
           name: name.trim(),
           harnessType,
           modelId: modelId.trim(),
+          ...(parsedCommandPrefix.length > 0 ? { commandPrefix: parsedCommandPrefix } : {}),
           baseUrl: baseUrl.trim() || null,
           scheduleJson,
           quotaConfigJson,
-          ...(credentials ? { credentials } : {}),
+          ...(createCredentials ? { credentials: createCredentials } : {}),
         };
         await apiClient.createProvider(payload);
       }
@@ -1769,14 +1889,23 @@ export function ProviderFormModal({
             </label>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-              <div className="flex items-center gap-1.5">
-                <span className="text-[11px] text-[var(--text-secondary)]">CLI Auth:</span>
-                <span
-                  className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${harnessAuthBadge.badgeClass}`}
-                >
-                  {harnessAuthBadge.label}
-                </span>
-              </div>
+              {parsedCommandPrefix.length > 0 ? (
+                <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                  <span>CLI Auth:</span>
+                  <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                    Handled by wrapper ({parsedCommandPrefix[0]})
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] text-[var(--text-secondary)]">CLI Auth:</span>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${harnessAuthBadge.badgeClass}`}
+                  >
+                    {harnessAuthBadge.label}
+                  </span>
+                </div>
+              )}
 
               <button
                 type="button"
@@ -1912,6 +2041,24 @@ export function ProviderFormModal({
 
           <label className="block">
             <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+              CLI Wrapper Command (optional)
+            </span>
+            <input
+              type="text"
+              value={commandPrefixText}
+              onChange={(e) => setCommandPrefixText(e.target.value)}
+              placeholder="e.g. aip"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-[var(--text-primary)]"
+            />
+            <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+              Prefixes the harness CLI (e.g. <code className="font-mono">aip</code> runs{' '}
+              <code className="font-mono">aip codex ...</code> or{' '}
+              <code className="font-mono">aip claude ...</code>).
+            </span>
+          </label>
+
+          <label className="block">
+            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
               Base URL (optional)
             </span>
             <input
@@ -1960,6 +2107,111 @@ export function ProviderFormModal({
                   className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
                 />
               </label>
+            </div>
+
+            {/* Custom Environment Variables */}
+            <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-[var(--text-secondary)]">
+                  Custom Environment Variables (optional)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setNewEnvRows((rows) => [...rows, { key: '', value: '' }])}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+                >
+                  <Plus className="h-3 w-3" />
+                  Add Variable
+                </button>
+              </div>
+
+              {existingEnvKeys.filter((k) => !removedEnvKeys.includes(k)).length > 0 && (
+                <div className="space-y-1.5">
+                  {existingEnvKeys
+                    .filter((k) => !removedEnvKeys.includes(k))
+                    .map((envKey) => (
+                      <div key={envKey} className="grid grid-cols-[1fr_1fr_auto] items-center gap-2">
+                        <input
+                          type="text"
+                          readOnly
+                          value={envKey}
+                          aria-label={`Saved env key ${envKey}`}
+                          className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-secondary)]"
+                        />
+                        <input
+                          type="password"
+                          value={existingEnvOverrides[envKey] ?? ''}
+                          onChange={(e) =>
+                            setExistingEnvOverrides((prev) => ({
+                              ...prev,
+                              [envKey]: e.target.value,
+                            }))
+                          }
+                          placeholder="•••••• (leave blank to keep)"
+                          aria-label={`New value for ${envKey}`}
+                          className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setRemovedEnvKeys((prev) => [...prev, envKey])}
+                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                          title={`Remove ${envKey}`}
+                          aria-label={`Remove ${envKey}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                </div>
+              )}
+
+              {newEnvRows.length > 0 && (
+                <div className="space-y-1.5">
+                  {newEnvRows.map((row, idx) => (
+                    <div key={idx} className="grid grid-cols-[1fr_1fr_auto] items-center gap-2">
+                      <input
+                        type="text"
+                        value={row.key}
+                        onChange={(e) =>
+                          setNewEnvRows((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, key: e.target.value } : item,
+                            ),
+                          )
+                        }
+                        placeholder="ENV_VAR_NAME"
+                        aria-label={`Env variable name ${idx + 1}`}
+                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)]"
+                      />
+                      <input
+                        type="password"
+                        value={row.value}
+                        onChange={(e) =>
+                          setNewEnvRows((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, value: e.target.value } : item,
+                            ),
+                          )
+                        }
+                        placeholder="value"
+                        aria-label={`Env variable value ${idx + 1}`}
+                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setNewEnvRows((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                        title="Remove variable row"
+                        aria-label={`Remove variable row ${idx + 1}`}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 

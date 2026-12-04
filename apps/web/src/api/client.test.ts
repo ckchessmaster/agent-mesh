@@ -206,6 +206,13 @@ describe('ApiClient', () => {
     expect(httpsClient.getCliLoginWsUrl({ harness: 'claude' })).toBe(
       'wss://mesh.example.com/ws/cli-login?harness=claude',
     );
+    expect(
+      httpsClient.getCliLoginWsUrl({
+        target: 'companion',
+        cols: 100,
+        rows: 28,
+      }),
+    ).toBe('wss://mesh.example.com/ws/cli-login?target=companion&cols=100&rows=28');
 
     const originalWindow = globalThis.window;
     Object.defineProperty(globalThis, 'window', {

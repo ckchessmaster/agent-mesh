@@ -9,6 +9,7 @@ import {
   type HarnessType,
   type RunnerTurnEvent,
 } from '@agentmesh/shared';
+import { isValidCommandToken } from '../config.js';
 import { killProcessTree, spawnInProcessGroup } from '../process/kill-tree.js';
 import type {
   TurnEventCallback,
@@ -37,6 +38,7 @@ import type {
   CliHarnessAdapter,
   HarnessAttachmentInput,
   HarnessExecutorOptions,
+  HarnessInvocation,
   HarnessTurnRequest,
 } from './types.js';
 
@@ -121,6 +123,56 @@ function appendBounded(current: string, chunk: string): string {
   return combined.slice(combined.length - MAX_CAPTURED_STREAM_CHARS);
 }
 
+const MAX_WRAPPER_PREFIX_TOKENS = 8;
+
+export function applyCommandPrefix(
+  invocation: HarnessInvocation,
+  commandPrefix: readonly string[] | undefined,
+  allowedWrapperBinaries: readonly string[],
+): HarnessInvocation {
+  if (!commandPrefix || commandPrefix.length === 0) {
+    return invocation;
+  }
+
+  if (commandPrefix.length > MAX_WRAPPER_PREFIX_TOKENS) {
+    throw new Error(
+      `commandPrefix exceeds maximum of ${MAX_WRAPPER_PREFIX_TOKENS} tokens`,
+    );
+  }
+
+  for (const token of commandPrefix) {
+    if (!isValidCommandToken(token)) {
+      throw new Error(`Invalid commandPrefix token "${token}"`);
+    }
+  }
+
+  const [wrapperBin, ...wrapperArgs] = commandPrefix;
+  if (!wrapperBin) {
+    return invocation;
+  }
+
+  const allowSet = new Set<string>();
+  for (const allowed of allowedWrapperBinaries) {
+    const trimmed = allowed.trim();
+    if (trimmed && trimmed !== '*') {
+      allowSet.add(trimmed);
+    }
+  }
+
+  const binaryName = path.basename(wrapperBin);
+  if (!allowSet.has(wrapperBin) && !allowSet.has(binaryName)) {
+    throw new Error(
+      `Wrapper binary "${wrapperBin}" is not allowed by runner ALLOWED_WRAPPER_BINARIES`,
+    );
+  }
+
+  return {
+    ...invocation,
+    command: wrapperBin,
+    args: [...wrapperArgs, invocation.command, ...invocation.args],
+  };
+}
+
 /**
  * Production `TurnExecutor` backed by the 4 CLI harness adapters (`agy`, `copilot`,
  * `claude`, `codex`). Handles attachment staging, process-group teardown on abort,
@@ -130,6 +182,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
   private readonly stateRoot: string;
   private readonly adapters: Record<HarnessType, CliHarnessAdapter>;
   private readonly binaryOverrides: Partial<Record<HarnessType, string>>;
+  private readonly allowedWrapperBinaries: readonly string[];
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly killGraceMs: number;
   private readonly artifactFiles: readonly ArtifactWatchEntry[];
@@ -143,6 +196,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
       ...(options.adapters ?? {}),
     };
     this.binaryOverrides = options.binaryOverrides ?? {};
+    this.allowedWrapperBinaries = options.allowedWrapperBinaries ?? [];
     this.baseEnv = options.baseEnv ?? process.env;
     this.killGraceMs = options.killGraceMs ?? 1_500;
     this.artifactFiles = options.artifactFiles ?? DEFAULT_WATCHED_ARTIFACTS;
@@ -318,7 +372,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
       },
     );
 
-    const invocation = await adapter.buildInvocation({
+    const rawInvocation = await adapter.buildInvocation({
       request: req,
       prompt: composedPrompt,
       stagedAttachments,
@@ -326,6 +380,35 @@ export class HarnessTurnExecutor implements TurnExecutor {
       baseEnv: this.baseEnv,
       binaryOverride: this.binaryOverrides[req.harness],
     });
+
+    let invocation: HarnessInvocation;
+    try {
+      invocation = applyCommandPrefix(
+        rawInvocation,
+        req.commandPrefix,
+        this.allowedWrapperBinaries,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      emit({
+        type: 'turn_failed',
+        sessionId: req.sessionId,
+        turnId: req.turnId,
+        error: msg,
+        errorCode: 'process_error',
+        httpStatus: null,
+        retryable: false,
+        accountId: req.accountId,
+        harness: req.harness,
+        timestamp: new Date().toISOString(),
+      });
+      return {
+        status: 'failed',
+        error: msg,
+        errorCode: 'process_error',
+        httpStatus: null,
+      };
+    }
 
     const parser = adapter.createOutputParser({
       request: req,

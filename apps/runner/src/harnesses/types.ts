@@ -98,6 +98,7 @@ export interface ArtifactWatchEntry {
 export interface HarnessExecutorOptions {
   stateRoot: string;
   binaryOverrides?: Partial<Record<HarnessType, string>>;
+  allowedWrapperBinaries?: readonly string[];
   adapters?: Partial<Record<HarnessType, CliHarnessAdapter>>;
   baseEnv?: NodeJS.ProcessEnv;
   killGraceMs?: number;

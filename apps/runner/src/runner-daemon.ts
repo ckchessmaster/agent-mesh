@@ -18,7 +18,9 @@ import {
 import {
   HarnessTurnExecutor,
   buildCliLoginLaunchSpec,
+  buildCompanionLoginLaunchSpec,
   checkCliAuthStatus,
+  checkCompanionAuthStatus,
   discoverCliModels,
   probeProviderQuotas,
   discoverRunnerSkills,
@@ -136,9 +138,11 @@ export interface RunnerDaemonOptions {
   shipActionHandler?: ShipActionHandler;
   detectCapabilities?: CapabilityDetector;
   checkCliAuthStatusImpl?: typeof checkCliAuthStatus;
+  checkCompanionAuthStatusImpl?: typeof checkCompanionAuthStatus;
   discoverCliModelsImpl?: typeof discoverCliModels;
   probeProviderQuotasImpl?: typeof probeProviderQuotas;
   buildCliLoginLaunchSpecImpl?: typeof buildCliLoginLaunchSpec;
+  buildCompanionLoginLaunchSpecImpl?: typeof buildCompanionLoginLaunchSpec;
   syncCliAuthStateImpl?: typeof syncCliAuthState;
   discoverRunnerSkillsImpl?: typeof discoverRunnerSkills;
   /** Automatically ensure bare mirror + session worktree before running a turn (default true). */
@@ -323,9 +327,11 @@ export class RunnerDaemon {
   private readonly shipActionHandler: ShipActionHandler;
   private readonly detectCapabilities: CapabilityDetector;
   private readonly checkCliAuthStatusImpl: typeof checkCliAuthStatus;
+  private readonly checkCompanionAuthStatusImpl: typeof checkCompanionAuthStatus;
   private readonly discoverCliModelsImpl: typeof discoverCliModels;
   private readonly probeProviderQuotasImpl: typeof probeProviderQuotas;
   private readonly buildCliLoginLaunchSpecImpl: typeof buildCliLoginLaunchSpec;
+  private readonly buildCompanionLoginLaunchSpecImpl: typeof buildCompanionLoginLaunchSpec;
   private readonly syncCliAuthStateImpl: typeof syncCliAuthState;
   private readonly discoverRunnerSkillsImpl: typeof discoverRunnerSkills;
   private readonly autoPrepareWorktree: boolean;
@@ -354,10 +360,14 @@ export class RunnerDaemon {
     this.shipActionHandler = options.shipActionHandler ?? defaultShipActionHandler;
     this.detectCapabilities = options.detectCapabilities ?? detectRunnerCapabilities;
     this.checkCliAuthStatusImpl = options.checkCliAuthStatusImpl ?? checkCliAuthStatus;
+    this.checkCompanionAuthStatusImpl =
+      options.checkCompanionAuthStatusImpl ?? checkCompanionAuthStatus;
     this.discoverCliModelsImpl = options.discoverCliModelsImpl ?? discoverCliModels;
     this.probeProviderQuotasImpl = options.probeProviderQuotasImpl ?? probeProviderQuotas;
     this.buildCliLoginLaunchSpecImpl =
       options.buildCliLoginLaunchSpecImpl ?? buildCliLoginLaunchSpec;
+    this.buildCompanionLoginLaunchSpecImpl =
+      options.buildCompanionLoginLaunchSpecImpl ?? buildCompanionLoginLaunchSpec;
     this.syncCliAuthStateImpl = options.syncCliAuthStateImpl ?? syncCliAuthState;
     this.discoverRunnerSkillsImpl =
       options.discoverRunnerSkillsImpl ?? discoverRunnerSkills;
@@ -990,15 +1000,24 @@ export class RunnerDaemon {
     message: ServerCliAuthStatusRequestMessage,
   ): Promise<void> {
     try {
-      const statuses = await this.checkCliAuthStatusImpl({
-        harnesses: message.harnesses,
-        cliProfile: message.cliProfile,
-        stateRoot: this.config.stateRoot,
-      });
+      const [statuses, companion] = await Promise.all([
+        this.checkCliAuthStatusImpl({
+          harnesses: message.harnesses,
+          cliProfile: message.cliProfile,
+          stateRoot: this.config.stateRoot,
+        }),
+        this.checkCompanionAuthStatusImpl({
+          companionName: this.config.companionName,
+          loginCommand: this.config.companionLoginCommand,
+          authCheckCommand: this.config.companionAuthCheckCommand,
+          baseEnv: process.env,
+        }),
+      ]);
       this.wsClient.send({
         type: 'cli_auth_status_result',
         requestId: message.requestId,
         statuses,
+        ...(companion ? { companion } : {}),
       });
     } catch (err) {
       this.wsClient.send({
@@ -1127,6 +1146,32 @@ export class RunnerDaemon {
           cliProfile: message.cliProfile,
           reauthenticate: message.reauthenticate,
           stateRoot: this.config.stateRoot,
+          baseEnv: process.env,
+        });
+        await this.terminalManager.open(
+          {
+            terminalId: message.terminalId,
+            sessionId: message.sessionId,
+            cwd,
+            cols: message.cols,
+            rows: message.rows,
+            command: launchSpec.command,
+            args: launchSpec.args,
+            env: launchSpec.env,
+            pty: message.pty ?? true,
+            onAfterExit: async () => {
+              try {
+                await launchSpec.cleanup?.();
+              } finally {
+                await this.syncCliAuthStateImpl(this.config.stateRoot);
+              }
+            },
+          },
+          callbacks,
+        );
+      } else if (message.cliLoginCompanion) {
+        const launchSpec = this.buildCompanionLoginLaunchSpecImpl({
+          loginCommand: this.config.companionLoginCommand,
           baseEnv: process.env,
         });
         await this.terminalManager.open(

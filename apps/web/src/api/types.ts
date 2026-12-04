@@ -3,6 +3,7 @@ import type {
   Attachment,
   CiStatus,
   CliHarnessAuthStatus,
+  CompanionAuthStatus,
   DiscoveredModel,
   GitFileChange,
   HarnessType,
@@ -31,6 +32,7 @@ import type {
 
 export type {
   CliHarnessAuthStatus,
+  CompanionAuthStatus,
   DiscoveredModel,
   HarnessType,
   ProjectContextSelection,
@@ -239,13 +241,22 @@ export interface ProviderCredentialsInput {
   env?: Record<string, string>;
 }
 
+export interface ProviderCredentialsUpdateInput {
+  apiKey?: string | null;
+  cliProfile?: string | null;
+  env?: Record<string, string | null>;
+  removeEnvKeys?: string[];
+}
+
 export interface ProviderAccountDto {
   id: string;
   name: string;
   harnessType: HarnessType;
   baseUrl: string | null;
   modelId: string;
+  commandPrefix?: string[];
   hasCredentials: boolean;
+  envKeys?: string[];
   scheduleJson: ScheduleWindow[];
   quotaConfigJson: QuotaConfig;
   healthState: ProviderHealthState;
@@ -262,6 +273,7 @@ export interface CreateProviderInput {
   harnessType: HarnessType;
   baseUrl?: string | null;
   modelId: string;
+  commandPrefix?: string[];
   credentials?: ProviderCredentialsInput | null;
   scheduleJson?: ScheduleWindow[];
   quotaConfigJson?: QuotaConfig;
@@ -273,7 +285,8 @@ export interface UpdateProviderInput {
   harnessType?: HarnessType;
   baseUrl?: string | null;
   modelId?: string;
-  credentials?: ProviderCredentialsInput | null;
+  commandPrefix?: string[];
+  credentials?: ProviderCredentialsUpdateInput | null;
   scheduleJson?: ScheduleWindow[];
   quotaConfigJson?: QuotaConfig;
   healthState?: ProviderHealthState;
@@ -345,6 +358,7 @@ export interface ProviderStatusResponse {
 export interface CliAuthStatusResponse {
   runnerOnline: boolean;
   statuses: CliHarnessAuthStatus[];
+  companion?: CompanionAuthStatus | null;
   error: string | null;
 }
 
@@ -366,7 +380,8 @@ export interface DiscoverModelsResponse {
 }
 
 export interface CliLoginWsParams {
-  harness: HarnessType;
+  harness?: HarnessType;
+  target?: 'companion';
   cliProfile?: string;
   reauthenticate?: boolean;
   cols?: number;

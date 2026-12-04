@@ -879,4 +879,164 @@ describe('Config & Fastify App Factory', () => {
 
     await app.close();
   });
+
+  it('supports provider commandPrefix, envKeys visibility, and partial credential merge', async () => {
+    const app = await buildApp({ config: createTestConfig() });
+    const headers = { 'x-api-key': 'test-api-key' };
+
+    // Reject shell metacharacters / path traversal in commandPrefix
+    const badPrefixRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'bad-wrapper',
+        name: 'Bad Wrapper',
+        harnessType: 'codex',
+        modelId: 'gpt-5',
+        commandPrefix: ['aip;rm'],
+      },
+    });
+    expect(badPrefixRes.statusCode).toBe(400);
+
+    const badTraversalRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'bad-traversal',
+        name: 'Bad Traversal',
+        harnessType: 'codex',
+        modelId: 'gpt-5',
+        commandPrefix: ['../aip'],
+      },
+    });
+    expect(badTraversalRes.statusCode).toBe(400);
+
+    // Create provider with commandPrefix + apiKey + cliProfile + env
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'aip-codex',
+        name: 'AIP Codex',
+        harnessType: 'codex',
+        modelId: 'gpt-5',
+        commandPrefix: ['aip'],
+        credentials: {
+          apiKey: 'sk-initial',
+          cliProfile: 'work',
+          env: {
+            AIP_ENDPOINT: 'https://aip.ts.net',
+            CUSTOM_FLAG: '1',
+          },
+        },
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = createRes.json().provider;
+    expect(created.commandPrefix).toEqual(['aip']);
+    expect(created.hasCredentials).toBe(true);
+    expect(created.envKeys).toEqual(['AIP_ENDPOINT', 'CUSTOM_FLAG']);
+    expect(JSON.stringify(created)).not.toContain('sk-initial');
+    expect(JSON.stringify(created)).not.toContain('https://aip.ts.net');
+
+    // Partial credential update: add one env key and remove CUSTOM_FLAG without wiping apiKey/cliProfile
+    const patchRes = await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/aip-codex',
+      headers,
+      payload: {
+        commandPrefix: ['aip', '--profile=dev'],
+        credentials: {
+          env: {
+            NEW_VAR: 'hello',
+            CUSTOM_FLAG: null,
+          },
+        },
+      },
+    });
+    expect(patchRes.statusCode).toBe(200);
+    const patched = patchRes.json().provider;
+    expect(patched.commandPrefix).toEqual(['aip', '--profile=dev']);
+    expect(patched.envKeys).toEqual(['AIP_ENDPOINT', 'NEW_VAR']);
+
+    const decrypted = await app.ctx.providerStore.getDecryptedCredentials('aip-codex');
+    expect(decrypted).toEqual({
+      apiKey: 'sk-initial',
+      cliProfile: 'work',
+      env: {
+        AIP_ENDPOINT: 'https://aip.ts.net',
+        NEW_VAR: 'hello',
+      },
+    });
+
+    await app.close();
+  });
+
+  it('forwards companion auth status and supports /ws/cli-login?target=companion', async () => {
+    const app = await buildApp({ config: createTestConfig() });
+    const headers = { 'x-api-key': 'test-api-key' };
+
+    const mockRunner = new MockRunnerSocket((msg, sock) => {
+      if (msg.type === 'cli_auth_status_request') {
+        sock.emitFromRunner({
+          type: 'cli_auth_status_result',
+          requestId: msg.requestId,
+          statuses: [{ harness: 'codex', available: true, authenticated: false }],
+          companion: {
+            configured: true,
+            name: 'aip',
+            available: true,
+            authenticated: null,
+            detail: 'Companion login configured',
+          },
+        });
+      }
+    });
+
+    app.ctx.runnerHub.attachSocket(mockRunner as unknown as WebSocket);
+    mockRunner.emitFromRunner({
+      type: 'runner_hello',
+      runnerId: 'runner-companion-1',
+      hostname: 'test-host',
+      platform: 'linux',
+      version: '3.0.0',
+      capabilities: [{ harness: 'codex', available: true }],
+      activeTurnIds: [],
+      timestamp: new Date().toISOString(),
+    });
+
+    const statusRes = await app.inject({
+      method: 'GET',
+      url: '/api/providers/cli-auth-status',
+      headers,
+    });
+    expect(statusRes.statusCode).toBe(200);
+    expect(statusRes.json().companion).toEqual({
+      configured: true,
+      name: 'aip',
+      available: true,
+      authenticated: null,
+      detail: 'Companion login configured',
+    });
+
+    const ws = await app.injectWS(
+      '/ws/cli-login?token=test-api-key&target=companion&cols=110&rows=34',
+    );
+    const openReq = mockRunner.sent.find((m) => m.type === 'terminal_open');
+    expect(openReq).toMatchObject({
+      type: 'terminal_open',
+      pty: true,
+      cliLoginCompanion: true,
+      cols: 110,
+      rows: 34,
+    });
+    expect((openReq as Record<string, unknown>)['cliLoginHarness']).toBeUndefined();
+
+    ws.terminate();
+    await new Promise((r) => setTimeout(r, 20));
+    await app.close();
+  });
 });

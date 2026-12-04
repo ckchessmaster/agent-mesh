@@ -88,6 +88,7 @@ export const providerAccounts = pgTable(
     harnessType: text('harness_type').$type<HarnessType>().notNull(),
     baseUrl: text('base_url'),
     modelId: text('model_id').notNull(),
+    commandPrefix: jsonb('command_prefix').$type<string[]>().notNull().default([]),
     encryptedCreds: text('encrypted_creds'),
     scheduleJson: jsonb('schedule_json').$type<ScheduleWindow[]>().notNull().default([]),
     quotaConfigJson: jsonb('quota_config_json').$type<QuotaConfig>().notNull().default({}),

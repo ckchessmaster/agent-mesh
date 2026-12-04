@@ -1058,6 +1058,64 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     await app.close();
   });
 
+  it('forwards provider commandPrefix and custom env vars in dispatchTurn', async () => {
+    const mockRunner = new MockRunnerDispatcher();
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+      now: () => new Date('2026-07-15T14:00:00Z'),
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+    const providerRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'aip-codex-1',
+        name: 'AIP Codex',
+        harnessType: 'codex',
+        modelId: 'gpt-5',
+        commandPrefix: ['aip'],
+        credentials: {
+          env: {
+            AIP_ENV: 'tailscale',
+          },
+        },
+      },
+    });
+    expect(providerRes.statusCode).toBe(201);
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Wrapped turn',
+        routingOverride: 'aip-codex-1',
+      },
+    });
+    const sessionId = sessRes.json().session.id;
+
+    const msgRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Run check' },
+    });
+    expect(msgRes.statusCode).toBe(201);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    expect(mockRunner.dispatches).toHaveLength(1);
+    const dispatched = mockRunner.dispatches[0]!.input;
+    expect(dispatched.accountId).toBe('aip-codex-1');
+    expect(dispatched.commandPrefix).toEqual(['aip']);
+    expect(dispatched.env?.AIP_ENV).toBe('tailscale');
+
+    await app.close();
+  });
+
   it('filters duplicate runner lifecycle events, suppresses runner turn_failed on failover, separates activity from final content, and propagates repo githubPat', async () => {
     const mockRunner = new MockRunnerDispatcher(async (input, opts) => {
       const nowIso = new Date().toISOString();
