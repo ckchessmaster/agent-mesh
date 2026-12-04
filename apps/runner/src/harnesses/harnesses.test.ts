@@ -494,8 +494,8 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     });
     expect(interactiveInv.args).toContain('--mode');
     expect(interactiveInv.args).toContain('plan');
+    expect(interactiveInv.args).toContain('--dangerously-skip-permissions');
     expect(interactiveInv.args).not.toContain('accept-edits');
-    expect(interactiveInv.args).not.toContain('--dangerously-skip-permissions');
 
     const grillInv = await adapter.buildInvocation({
       request: makeTurnRequest(worktreeDir, {
@@ -510,7 +510,7 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     });
     expect(grillInv.args).toContain('--mode');
     expect(grillInv.args).toContain('plan');
-    expect(grillInv.args).not.toContain('--dangerously-skip-permissions');
+    expect(grillInv.args).toContain('--dangerously-skip-permissions');
 
     const autopilotInv = await adapter.buildInvocation({
       request: makeTurnRequest(worktreeDir, {
@@ -578,6 +578,48 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(res.status).toBe('failed');
     expect(res.error).toContain('Turn ended without a response after tool failure');
     expect(res.error).toContain('permission check failed');
+
+    // Verify nested tool_info.error.message and nested result.denied_actions / usage extraction
+    const stubAgyNested = await writeStubCli(
+      binDir,
+      'fake-agy-nested-error',
+      `
+      const lines = [
+        { event: 'init', conversation_id: 'agy-conv-nested' },
+        { event: 'step_update', step_update: { step_index: 2, step_type: 'tool', tool_name: 'run_command', state: 'ACTIVE', tool_info: { parameters: { CommandLine: 'git status' } } } },
+        { event: 'step_update', step_update: { step_index: 2, step_type: 'tool', tool_name: 'run_command', state: 'ERROR', tool_info: { error: { type: 'TOOL_ERROR', message: 'user denied permission to run command: git status' } } } },
+        { event: 'result', result: { conversation_id: 'agy-conv-nested', status: 'SUCCESS', response: '', usage: { input_tokens: 100, output_tokens: 20 }, denied_actions: [{ action: 'command', display_name: 'Bash' }] } },
+      ];
+      for (const l of lines) process.stdout.write(JSON.stringify(l) + '\\n');
+      `,
+    );
+
+    const nestedExecutor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { agy: stubAgyNested },
+    });
+    const nestedEvents: RunnerTurnEvent[] = [];
+    const nestedRes = await nestedExecutor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'agy',
+        mode: 'grill_me',
+        model: 'gemini-4-hydrogen-high',
+      }),
+      (e) => {
+        RunnerTurnEventSchema.parse(e);
+        nestedEvents.push(e);
+      },
+      new AbortController().signal,
+    );
+    expect(nestedRes.status).toBe('failed');
+    expect(nestedRes.usage?.inputTokens).toBe(100);
+    expect(nestedRes.error).toContain('Agy denied permission for Bash in headless mode');
+    const nestedToolRes = nestedEvents.find((e) => e.type === 'tool_result');
+    expect(nestedToolRes).toMatchObject({
+      type: 'tool_result',
+      status: 'failed',
+      error: 'user denied permission to run command: git status',
+    });
   });
 
   it('classifies HTTP 503, 429, quota_exhausted, companion_offline, and 401 auth_failed errors accurately', async () => {
@@ -984,8 +1026,8 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       });
       expect(agyPlan.args).toContain('--mode');
       expect(agyPlan.args).toContain('plan');
+      expect(agyPlan.args).toContain('--dangerously-skip-permissions');
       expect(agyPlan.args).not.toContain('accept-edits');
-      expect(agyPlan.args).not.toContain('--dangerously-skip-permissions');
     }
 
     const codexAutopilotBypass = await executor.getAdapter('codex').buildInvocation({

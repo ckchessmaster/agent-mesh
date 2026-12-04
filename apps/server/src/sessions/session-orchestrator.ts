@@ -1443,6 +1443,17 @@ export class SessionOrchestrator {
       consecutiveFailures: session.consecutiveFailures + 1,
     });
 
+    try {
+      await this.deps.sessionStore.appendMessage({
+        sessionId: session.id,
+        role: 'system',
+        content: `Turn failed: ${error}`,
+        providerId: accountId,
+      });
+    } catch {
+      // Best-effort persistence: still publish turn_failed SSE event even if DB insert fails
+    }
+
     this.deps.eventBus.publish(session.id, {
       type: 'turn_failed',
       sessionId: session.id,
