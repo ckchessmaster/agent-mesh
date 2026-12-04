@@ -61,6 +61,7 @@ import {
   formatTokens,
   formatUsd,
 } from '../utils/format';
+import { resolveProvider } from '../utils/providers';
 import { CliLoginModal } from './CliLoginModal';
 
 export interface RoutingConsoleProps {
@@ -531,7 +532,9 @@ export function RoutingConsole({
   };
 
   const allProviderIds = providerStatuses.map((s) => s.provider.id);
-  const providerNameMap = new Map(providerStatuses.map((s) => [s.provider.id, s.provider.name]));
+  const providerDirectory = new Map(
+    providerStatuses.map((s) => [s.provider.id, s.provider]),
+  );
   const maxProviderTurns = Math.max(
     1,
     ...(usage?.byProvider.map((b) => b.turns) ?? [1]),
@@ -1522,7 +1525,7 @@ export function RoutingConsole({
                               <option value="">+ Add provider…</option>
                               {addable.map((id) => (
                                 <option key={id} value={id}>
-                                  {id}
+                                  {resolveProvider(providerDirectory, id).label}
                                 </option>
                               ))}
                             </select>
@@ -1530,29 +1533,23 @@ export function RoutingConsole({
                         </div>
                         <div className="space-y-1">
                           {chain.map((pid, idx) => {
-                            const displayName = providerNameMap.get(pid);
+                            const { label: providerLabel } = resolveProvider(
+                              providerDirectory,
+                              pid,
+                            );
                             return (
                               <div
                                 key={pid}
                                 className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs sm:py-1"
                               >
                                 <span
-                                  className="min-w-0 flex-1 truncate font-mono text-[11px]"
-                                  title={displayName ? `${displayName} (${pid})` : pid}
+                                  className="min-w-0 flex-1 truncate text-[11px]"
+                                  title={pid}
                                 >
                                   <span className="mr-2 text-[var(--text-muted)]">{idx + 1}.</span>
-                                  {displayName ? (
-                                    <>
-                                      <span className="font-sans font-medium text-[var(--text-primary)]">
-                                        {displayName}
-                                      </span>
-                                      <span className="ml-1.5 text-[10px] text-[var(--text-muted)]">
-                                        ({pid})
-                                      </span>
-                                    </>
-                                  ) : (
-                                    pid
-                                  )}
+                                  <span className="font-medium text-[var(--text-primary)]">
+                                    {providerLabel}
+                                  </span>
                                 </span>
                                 <div className="flex shrink-0 items-center gap-0.5">
                                   <button
@@ -1669,25 +1666,26 @@ export function RoutingConsole({
                   <div className="space-y-2 sm:hidden">
                     {usage.byProvider.map((row) => {
                       const pct = Math.round((row.turns / maxProviderTurns) * 100);
-                      const friendly = providerNameMap.get(row.key);
+                      const { label: providerLabel } = resolveProvider(
+                        providerDirectory,
+                        row.key,
+                      );
                       return (
                         <div
                           key={row.key}
                           className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3 text-xs"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="min-w-0 truncate font-medium text-[var(--text-primary)]">
-                              {friendly ?? row.key}
+                            <span
+                              className="min-w-0 truncate font-medium text-[var(--text-primary)]"
+                              title={row.key}
+                            >
+                              {providerLabel}
                             </span>
                             <span className="shrink-0 font-mono text-emerald-400">
                               {formatUsd(row.costUsd)}
                             </span>
                           </div>
-                          {friendly && (
-                            <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-muted)]">
-                              {row.key}
-                            </div>
-                          )}
                           <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--bg-surface)]">
                             <div
                               className="h-full rounded-full bg-indigo-500"
@@ -1724,10 +1722,17 @@ export function RoutingConsole({
                       <tbody className="divide-y divide-[var(--border-subtle)]">
                         {usage.byProvider.map((row) => {
                           const pct = Math.round((row.turns / maxProviderTurns) * 100);
+                          const { label: providerLabel } = resolveProvider(
+                            providerDirectory,
+                            row.key,
+                          );
                           return (
                             <tr key={row.key}>
-                              <td className="py-2.5 pr-3 font-mono font-medium text-[var(--text-primary)]">
-                                {row.key}
+                              <td
+                                className="py-2.5 pr-3 font-medium text-[var(--text-primary)]"
+                                title={row.key}
+                              >
+                                {providerLabel}
                               </td>
                               <td className="w-36 py-2.5 pr-3">
                                 <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
