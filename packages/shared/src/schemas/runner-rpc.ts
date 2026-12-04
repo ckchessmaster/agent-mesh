@@ -65,6 +65,15 @@ export const CliHarnessAuthStatusSchema = z.object({
 });
 export type CliHarnessAuthStatus = z.infer<typeof CliHarnessAuthStatusSchema>;
 
+export const CompanionAuthStatusSchema = z.object({
+  configured: z.boolean(),
+  name: z.string().min(1),
+  available: z.boolean(),
+  authenticated: z.boolean().nullable(),
+  detail: z.string().nullable().optional(),
+});
+export type CompanionAuthStatus = z.infer<typeof CompanionAuthStatusSchema>;
+
 export const DiscoveredModelSchema = z.object({
   id: z.string().min(1),
   displayName: z.string().nullable().optional(),
@@ -202,6 +211,7 @@ export const RunnerCliAuthStatusResultMessageSchema = z.object({
   type: z.literal('cli_auth_status_result'),
   requestId: z.string().min(1),
   statuses: z.array(CliHarnessAuthStatusSchema).default([]),
+  companion: CompanionAuthStatusSchema.nullable().optional(),
   error: z.string().nullable().optional(),
 });
 
@@ -311,6 +321,7 @@ export const ServerDispatchTurnMessageSchema = z.object({
   handoffBrief: z.string().nullable().optional(),
   externalSessionId: z.string().nullable().optional(),
   cliProfile: z.string().nullable().optional(),
+  commandPrefix: z.array(z.string().min(1)).max(8).optional(),
   baseUrl: z.string().url().nullable().optional(),
   githubPat: z.string().min(1).optional(),
   env: z.record(z.string(), z.string()).optional(),
@@ -382,6 +393,7 @@ export const ServerTerminalOpenMessageSchema = z.object({
   shell: z.string().optional(),
   pty: z.boolean().optional(),
   cliLoginHarness: HarnessTypeSchema.optional(),
+  cliLoginCompanion: z.boolean().optional(),
   cliProfile: z.string().min(1).optional(),
   reauthenticate: z.boolean().optional(),
 });

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { RunnerToServerMessageSchema } from '@agentmesh/shared';
 import type {
   CliHarnessAuthStatus,
+  CompanionAuthStatus,
   DiscoveredModel,
   HarnessType,
   ProviderHealthReportItem,
@@ -133,7 +134,11 @@ export interface RunnerDispatcher {
     cliProfile?: string;
     runnerId?: string;
     timeoutMs?: number;
-  }): Promise<{ statuses: CliHarnessAuthStatus[]; error?: string | null }>;
+  }): Promise<{
+    statuses: CliHarnessAuthStatus[];
+    companion?: CompanionAuthStatus | null;
+    error?: string | null;
+  }>;
   discoverModels?(params: {
     harness: HarnessType;
     cliProfile?: string;
@@ -839,7 +844,11 @@ export class RunnerHub implements RunnerDispatcher {
       runnerId?: string;
       timeoutMs?: number;
     } = {},
-  ): Promise<{ statuses: CliHarnessAuthStatus[]; error?: string | null }> {
+  ): Promise<{
+    statuses: CliHarnessAuthStatus[];
+    companion?: CompanionAuthStatus | null;
+    error?: string | null;
+  }> {
     const runner = this.resolveRunner(params.runnerId);
     if (!runner) {
       throw new RunnerUnavailableError('No online runner available for CLI auth status');
@@ -877,6 +886,7 @@ export class RunnerHub implements RunnerDispatcher {
 
     return {
       statuses: result.statuses,
+      companion: result.companion ?? null,
       error: result.error ?? null,
     };
   }

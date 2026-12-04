@@ -110,6 +110,24 @@ helm upgrade --install agent-mesh deploy/helm/agent-mesh \
   --set runner.companion.aipUrl="http://127.0.0.1:11434"
 ```
 
+#### Wrapper Mode (e.g. `aip codex` / `aip claude` over Tailscale)
+
+To invoke Codex or Claude through a wrapper CLI like `aip` without duplicating harness adapters or running `kubectl exec` for login:
+
+```bash
+helm upgrade --install agent-mesh deploy/helm/agent-mesh \
+  --namespace agent-mesh \
+  --reuse-values \
+  --set runner.tailscale.enabled=true \
+  --set runner.companion.setup="curl -fsSL https://example.com/install-aip.sh | sh" \
+  --set runner.companion.loginCommand="aip login" \
+  --set runner.companion.authCheckCommand="aip status"
+```
+
+1. Open **Routing Console → CLI Authentication** and click **Sign in to aip** to authenticate interactively in the browser (auth state persists under `/workspaces/.state/.aip`).
+2. Add or edit a `codex` or `claude` Provider Account and set **CLI Wrapper Command** to `aip` (and any optional **Custom Environment Variables**).
+3. Turns dispatched to that provider automatically execute as `aip codex exec --json ...` or `aip claude -p ...` while preserving the built-in JSONL output parsers. Additional non-companion wrapper binaries can be allowlisted via `runner.allowedWrapperBinaries`.
+
 Or install directly from the published GHCR OCI chart after tagging a `v3.*` release:
 
 ```bash

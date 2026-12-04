@@ -33,7 +33,10 @@ export function createRunnerRuntime(
   const turnExecutor =
     options.turnExecutor instanceof HarnessTurnExecutor
       ? options.turnExecutor
-      : new HarnessTurnExecutor({ stateRoot: config.stateRoot });
+      : new HarnessTurnExecutor({
+          stateRoot: config.stateRoot,
+          allowedWrapperBinaries: config.allowedWrapperBinaries,
+        });
 
   let daemonRef: RunnerDaemon | null = null;
   const companionMonitor = new CompanionMonitor({

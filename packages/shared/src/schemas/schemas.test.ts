@@ -4,6 +4,7 @@ import {
   BUILTIN_AGENTMESH_SKILLS,
   buildPlanModePrompt,
   CliHarnessAuthStatusSchema,
+  CompanionAuthStatusSchema,
   CreateProjectInputSchema,
   CreateProviderAccountInputSchema,
   CreateRepoInputSchema,
@@ -217,6 +218,75 @@ describe('shared Zod contracts', () => {
       expect(loginTerminalOpen.pty).toBe(true);
       expect(loginTerminalOpen.cliLoginHarness).toBe('copilot');
     }
+
+    const companionLoginOpen = ServerToRunnerMessageSchema.parse({
+      type: 'terminal_open',
+      requestId: 'req_term_2',
+      terminalId: 'term_2',
+      sessionId: 'cli-login-companion',
+      pty: true,
+      cliLoginCompanion: true,
+    });
+    expect(companionLoginOpen.type).toBe('terminal_open');
+    if (companionLoginOpen.type === 'terminal_open') {
+      expect(companionLoginOpen.cliLoginCompanion).toBe(true);
+      expect(companionLoginOpen.cliLoginHarness).toBeUndefined();
+    }
+
+    const companionStatus = CompanionAuthStatusSchema.parse({
+      configured: true,
+      name: 'aip',
+      available: true,
+      authenticated: null,
+      detail: 'Companion login configured',
+    });
+    const authResWithCompanion = RunnerToServerMessageSchema.parse({
+      type: 'cli_auth_status_result',
+      requestId: 'req_auth_2',
+      statuses: [authStatus],
+      companion: companionStatus,
+    });
+    if (authResWithCompanion.type === 'cli_auth_status_result') {
+      expect(authResWithCompanion.companion?.name).toBe('aip');
+      expect(authResWithCompanion.companion?.authenticated).toBeNull();
+    }
+
+    const wrappedTurn = ServerToRunnerMessageSchema.parse({
+      type: 'dispatch_turn',
+      requestId: 'req_turn_wrap',
+      sessionId: 'sess_1',
+      turnId: 'turn_wrap',
+      worktreePath: '/workspaces/wt',
+      harness: 'codex',
+      accountId: 'acct_aip',
+      model: 'gpt-5',
+      tier: 'workhorse',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'Fix tests',
+      commandPrefix: ['aip'],
+    });
+    if (wrappedTurn.type === 'dispatch_turn') {
+      expect(wrappedTurn.commandPrefix).toEqual(['aip']);
+    }
+
+    expect(() =>
+      ServerToRunnerMessageSchema.parse({
+        type: 'dispatch_turn',
+        requestId: 'req_turn_bad_wrap',
+        sessionId: 'sess_1',
+        turnId: 'turn_bad',
+        worktreePath: '/workspaces/wt',
+        harness: 'codex',
+        accountId: 'acct_aip',
+        model: 'gpt-5',
+        tier: 'workhorse',
+        phase: 'implement',
+        mode: 'autopilot',
+        prompt: 'Fix tests',
+        commandPrefix: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'],
+      }),
+    ).toThrow();
   });
 
   it('validates Project schemas, nullable repoId sessions, and projectContext dispatch turns', () => {

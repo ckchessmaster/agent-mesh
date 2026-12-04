@@ -45,7 +45,9 @@ export interface CliLoginModalInitialState {
 }
 
 export interface CliLoginModalProps {
-  harness: HarnessType;
+  harness?: HarnessType;
+  target?: 'harness' | 'companion';
+  companionName?: string;
   cliProfile?: string;
   reauthenticate?: boolean;
   onClose: () => void;
@@ -266,6 +268,8 @@ function mergeUniqueUrls(prev: string[], next: string[]): string[] {
 
 export function CliLoginModal({
   harness,
+  target = 'harness',
+  companionName,
   cliProfile,
   reauthenticate,
   onClose,
@@ -457,7 +461,7 @@ export function CliLoginModal({
     const initialCols = xtermInstanceRef.current?.cols ?? 100;
     const initialRows = xtermInstanceRef.current?.rows ?? 30;
     const wsUrl = apiClient.getCliLoginWsUrl({
-      harness,
+      ...(target === 'companion' ? { target: 'companion' as const } : { harness }),
       cliProfile,
       reauthenticate,
       cols: initialCols,
@@ -556,7 +560,7 @@ export function CliLoginModal({
         // ignore
       }
     };
-  }, [harness, cliProfile, reauthenticate, sessionNonce, sendResize]);
+  }, [target, harness, cliProfile, reauthenticate, sessionNonce, sendResize]);
 
   useEffect(() => {
     const el = fallbackPreRef.current;
@@ -620,7 +624,7 @@ export function CliLoginModal({
       className="fixed inset-0 z-[60] flex items-end justify-center bg-black/75 p-0 backdrop-blur-xs sm:items-center sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label={`CLI Sign In: ${harness}`}
+      aria-label={`CLI Sign In: ${target === 'companion' ? companionName?.trim() || 'companion' : harness ?? 'cli'}`}
     >
       <div className="flex max-h-[94dvh] w-full max-w-3xl flex-col overflow-hidden rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl sm:rounded-2xl">
         {/* Header */}
@@ -631,7 +635,12 @@ export function CliLoginModal({
             </div>
             <div className="min-w-0">
               <h3 className="truncate text-sm font-semibold text-[var(--text-primary)]">
-                Sign in to {HARNESS_DISPLAY_NAMES[harness]}
+                Sign in to{' '}
+                {target === 'companion'
+                  ? companionName?.trim() || 'Companion'
+                  : harness
+                    ? HARNESS_DISPLAY_NAMES[harness]
+                    : 'CLI'}
               </h3>
               <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
                 <span

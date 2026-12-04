@@ -1297,4 +1297,105 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     });
     expect(nonResuming.errorCode).toBe('process_error');
   });
+
+  it('wraps codex and claude invocations with commandPrefix when allowed and rejects disallowed binaries', async () => {
+    const argvLogPath = path.join(rootDir, 'wrapper-argv.json');
+    const aipScriptPath = await writeStubCli(
+      binDir,
+      'aip-impl',
+      `
+      const fs = require('node:fs');
+      const args = process.argv.slice(2);
+      fs.writeFileSync(${JSON.stringify(argvLogPath)}, JSON.stringify(args));
+      if (args[0] === 'codex') {
+        process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'th-wrap-1' }) + '\\n');
+        process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Wrapped codex ok' } }) + '\\n');
+        process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 12, output_tokens: 4 } }) + '\\n');
+      } else {
+        process.stdout.write(JSON.stringify({ type: 'result', session_id: 'cl-wrap-1', result: 'Wrapped claude ok' }) + '\\n');
+      }
+      `,
+    );
+    const aipBinPath = path.join(binDir, 'aip');
+    await fs.writeFile(
+      aipBinPath,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(aipScriptPath)} "$@"\n`,
+      { encoding: 'utf8', mode: 0o755 },
+    );
+    await fs.chmod(aipBinPath, 0o755);
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      allowedWrapperBinaries: ['aip'],
+      baseEnv: {
+        ...process.env,
+        PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+
+    // 1. Codex wrapped with ['aip'] -> aip codex exec --json ...
+    const codexRes = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        model: 'gpt-5',
+        commandPrefix: ['aip'],
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(codexRes.status).toBe('completed');
+    expect(codexRes.finalText).toBe('Wrapped codex ok');
+    expect(codexRes.externalSessionId).toBe('th-wrap-1');
+    const codexArgv: string[] = JSON.parse(await fs.readFile(argvLogPath, 'utf8'));
+    expect(codexArgv[0]).toBe('codex');
+    expect(codexArgv[1]).toBe('exec');
+    expect(codexArgv).toContain('--json');
+
+    // 2. Claude wrapped with ['aip', '--tag=ts'] -> aip --tag=ts claude -p ...
+    const claudeRes = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'claude',
+        model: 'sonnet',
+        commandPrefix: ['aip', '--tag=ts'],
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(claudeRes.status).toBe('completed');
+    expect(claudeRes.finalText).toBe('Wrapped claude ok');
+    const claudeArgv: string[] = JSON.parse(await fs.readFile(argvLogPath, 'utf8'));
+    expect(claudeArgv[0]).toBe('--tag=ts');
+    expect(claudeArgv[1]).toBe('claude');
+    expect(claudeArgv).toContain('-p');
+
+    // 3. Disallowed wrapper binary is rejected before spawn
+    const deniedEvents: RunnerTurnEvent[] = [];
+    const deniedRes = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        commandPrefix: ['not-allowed-bin'],
+      }),
+      (e) => deniedEvents.push(e),
+      new AbortController().signal,
+    );
+    expect(deniedRes.status).toBe('failed');
+    expect(deniedRes.error).toContain('ALLOWED_WRAPPER_BINARIES');
+    expect(deniedEvents.some((e) => e.type === 'turn_failed')).toBe(true);
+
+    // 4. Wildcard '*' in allowlist is ignored (strict deny-by-default)
+    const wildcardExecutor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      allowedWrapperBinaries: ['*'],
+    });
+    const wildcardDenied = await wildcardExecutor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        commandPrefix: ['aip'],
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(wildcardDenied.status).toBe('failed');
+    expect(wildcardDenied.error).toContain('ALLOWED_WRAPPER_BINARIES');
+  });
 });

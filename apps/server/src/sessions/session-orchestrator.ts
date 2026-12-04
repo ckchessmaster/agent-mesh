@@ -1376,6 +1376,9 @@ export class SessionOrchestrator {
             handoffBrief,
             externalSessionId,
             cliProfile,
+            ...(provider.commandPrefix.length > 0
+              ? { commandPrefix: provider.commandPrefix }
+              : {}),
             baseUrl: provider.baseUrl,
             ...(repoPat ? { githubPat: repoPat } : {}),
             env: mergedEnv,

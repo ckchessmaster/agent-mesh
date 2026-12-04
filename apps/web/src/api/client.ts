@@ -488,10 +488,14 @@ export class ApiClient {
     });
   }
 
-  getCliLoginWsUrl(params: CliLoginWsParams & { harness: HarnessType }): string {
+  getCliLoginWsUrl(params: CliLoginWsParams): string {
     const query = new URLSearchParams();
-    query.set('harness', params.harness);
-    if (params.cliProfile?.trim()) {
+    if (params.target === 'companion') {
+      query.set('target', 'companion');
+    } else if (params.harness) {
+      query.set('harness', params.harness);
+    }
+    if (params.cliProfile?.trim() && params.target !== 'companion') {
       query.set('cliProfile', params.cliProfile.trim());
     }
     if (params.reauthenticate) {

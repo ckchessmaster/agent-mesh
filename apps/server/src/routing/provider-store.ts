@@ -25,6 +25,18 @@ export interface ProviderCredentials {
   [key: string]: unknown;
 }
 
+export const CommandPrefixTokenSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .regex(/^[a-zA-Z0-9._/:=@+-]+$/, 'Invalid command prefix token')
+  .refine((token) => !token.split('/').includes('..') && !token.split('\\').includes('..'), {
+    message: 'Command prefix token must not contain path traversal',
+  });
+
+export const CommandPrefixSchema = z.array(CommandPrefixTokenSchema).max(8);
+
 export const ProviderCredentialsSchema = z
   .object({
     apiKey: z.string().min(1).optional(),
@@ -32,6 +44,17 @@ export const ProviderCredentialsSchema = z
     env: z.record(z.string(), z.string()).optional(),
   })
   .passthrough();
+
+export const ProviderCredentialsUpdateSchema = z
+  .object({
+    apiKey: z.string().min(1).nullable().optional(),
+    cliProfile: z.string().min(1).nullable().optional(),
+    env: z.record(z.string(), z.string().nullable()).optional(),
+    removeEnvKeys: z.array(z.string().min(1)).optional(),
+  })
+  .passthrough();
+
+export type ProviderCredentialsUpdate = z.infer<typeof ProviderCredentialsUpdateSchema>;
 
 export const CreateProviderBodySchema = z.object({
   id: z
@@ -44,6 +67,7 @@ export const CreateProviderBodySchema = z.object({
   harnessType: HarnessTypeSchema,
   baseUrl: z.string().url().nullable().optional(),
   modelId: z.string().min(1).max(200),
+  commandPrefix: CommandPrefixSchema.default([]),
   credentials: ProviderCredentialsSchema.nullable().optional(),
   scheduleJson: z.array(ScheduleWindowSchema).default([]),
   quotaConfigJson: QuotaConfigSchema.default({}),
@@ -57,7 +81,8 @@ export const UpdateProviderBodySchema = z.object({
   harnessType: HarnessTypeSchema.optional(),
   baseUrl: z.string().url().nullable().optional(),
   modelId: z.string().min(1).max(200).optional(),
-  credentials: ProviderCredentialsSchema.nullable().optional(),
+  commandPrefix: CommandPrefixSchema.optional(),
+  credentials: ProviderCredentialsUpdateSchema.nullable().optional(),
   scheduleJson: z.array(ScheduleWindowSchema).optional(),
   quotaConfigJson: QuotaConfigSchema.optional(),
   healthState: ProviderHealthStateSchema.optional(),
@@ -83,7 +108,9 @@ export interface ProviderAccountDto {
   harnessType: HarnessType;
   baseUrl: string | null;
   modelId: string;
+  commandPrefix: string[];
   hasCredentials: boolean;
+  envKeys: string[];
   scheduleJson: ScheduleWindow[];
   quotaConfigJson: QuotaConfig;
   healthState: ProviderHealthState;
@@ -124,7 +151,80 @@ function toIsoStringSafe(value: Date | string | null | undefined, fallback?: Dat
   return date.toISOString();
 }
 
-function rowToDto(row: ProviderAccountRow): ProviderAccountDto {
+function extractEnvKeys(encryptedCreds: string | null | undefined, encryptionKey: Buffer): string[] {
+  if (!encryptedCreds) return [];
+  try {
+    const decrypted = decryptJson<ProviderCredentials>(encryptedCreds, encryptionKey);
+    if (!decrypted?.env || typeof decrypted.env !== 'object' || Array.isArray(decrypted.env)) {
+      return [];
+    }
+    return Object.keys(decrypted.env).sort();
+  } catch {
+    return [];
+  }
+}
+
+function mergeProviderCredentials(
+  existing: ProviderCredentials | null,
+  patch: ProviderCredentialsUpdate | null,
+): ProviderCredentials | null {
+  if (patch === null) {
+    return null;
+  }
+
+  const next: ProviderCredentials = existing ? { ...existing } : {};
+  const nextEnv: Record<string, string> =
+    existing?.env && typeof existing.env === 'object' ? { ...existing.env } : {};
+
+  if (patch.apiKey === null) {
+    delete next.apiKey;
+  } else if (patch.apiKey !== undefined) {
+    next.apiKey = patch.apiKey;
+  }
+
+  if (patch.cliProfile === null) {
+    delete next.cliProfile;
+  } else if (patch.cliProfile !== undefined) {
+    next.cliProfile = patch.cliProfile;
+  }
+
+  if (Array.isArray(patch.removeEnvKeys)) {
+    for (const key of patch.removeEnvKeys) {
+      delete nextEnv[key];
+    }
+  }
+
+  if (patch.env && typeof patch.env === 'object') {
+    for (const [key, value] of Object.entries(patch.env)) {
+      if (value === null) {
+        delete nextEnv[key];
+      } else {
+        nextEnv[key] = value;
+      }
+    }
+  }
+
+  for (const [key, value] of Object.entries(patch)) {
+    if (key === 'apiKey' || key === 'cliProfile' || key === 'env' || key === 'removeEnvKeys') {
+      continue;
+    }
+    if (value === null) {
+      delete next[key];
+    } else if (value !== undefined) {
+      next[key] = value;
+    }
+  }
+
+  if (Object.keys(nextEnv).length > 0) {
+    next.env = nextEnv;
+  } else {
+    delete next.env;
+  }
+
+  return Object.keys(next).length > 0 ? next : null;
+}
+
+function rowToDto(row: ProviderAccountRow, encryptionKey: Buffer): ProviderAccountDto {
   const nowFallback = new Date();
   return {
     id: row.id,
@@ -132,7 +232,9 @@ function rowToDto(row: ProviderAccountRow): ProviderAccountDto {
     harnessType: row.harnessType,
     baseUrl: row.baseUrl ?? null,
     modelId: row.modelId,
+    commandPrefix: Array.isArray(row.commandPrefix) ? row.commandPrefix : [],
     hasCredentials: Boolean(row.encryptedCreds),
+    envKeys: extractEnvKeys(row.encryptedCreds, encryptionKey),
     scheduleJson: Array.isArray(row.scheduleJson) ? row.scheduleJson : [],
     quotaConfigJson:
       row.quotaConfigJson &&
@@ -166,7 +268,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
       .select()
       .from(providerAccounts)
       .orderBy(asc(providerAccounts.name));
-    return rows.map(rowToDto);
+    return rows.map((row) => rowToDto(row, this.encryptionKey));
   }
 
   async getById(id: string): Promise<ProviderAccountDto | null> {
@@ -176,7 +278,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
       .where(eq(providerAccounts.id, id))
       .limit(1);
     const row = rows[0];
-    return row ? rowToDto(row) : null;
+    return row ? rowToDto(row, this.encryptionKey) : null;
   }
 
   async create(input: CreateProviderBody): Promise<ProviderAccountDto> {
@@ -195,6 +297,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
           harnessType: input.harnessType,
           baseUrl: input.baseUrl ?? null,
           modelId: input.modelId,
+          commandPrefix: input.commandPrefix ?? [],
           encryptedCreds,
           scheduleJson: input.scheduleJson ?? [],
           quotaConfigJson: input.quotaConfigJson ?? {},
@@ -211,7 +314,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
       if (!row) {
         throw new Error('Failed to create provider account');
       }
-      return rowToDto(row);
+      return rowToDto(row, this.encryptionKey);
     } catch (err) {
       if (isPgUniqueViolation(err)) {
         throw new ProviderConflictError(id);
@@ -229,6 +332,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
     if (input.harnessType !== undefined) patch.harnessType = input.harnessType;
     if (input.baseUrl !== undefined) patch.baseUrl = input.baseUrl;
     if (input.modelId !== undefined) patch.modelId = input.modelId;
+    if (input.commandPrefix !== undefined) patch.commandPrefix = input.commandPrefix;
     if (input.scheduleJson !== undefined) patch.scheduleJson = input.scheduleJson;
     if (input.quotaConfigJson !== undefined) patch.quotaConfigJson = input.quotaConfigJson;
     if (input.healthState !== undefined) patch.healthState = input.healthState;
@@ -238,9 +342,13 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
     if (input.lastError !== undefined) patch.lastError = input.lastError;
     if (input.enabled !== undefined) patch.enabled = input.enabled;
     if (input.credentials !== undefined) {
-      patch.encryptedCreds = input.credentials
-        ? encryptJson(input.credentials, this.encryptionKey)
-        : null;
+      if (input.credentials === null) {
+        patch.encryptedCreds = null;
+      } else {
+        const existingCreds = await this.getDecryptedCredentials(id);
+        const merged = mergeProviderCredentials(existingCreds, input.credentials);
+        patch.encryptedCreds = merged ? encryptJson(merged, this.encryptionKey) : null;
+      }
     }
 
     const updated = await this.db
@@ -250,7 +358,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
       .returning();
 
     const row = updated[0];
-    return row ? rowToDto(row) : null;
+    return row ? rowToDto(row, this.encryptionKey) : null;
   }
 
   async updateHealth(id: string, patch: ProviderHealthPatch): Promise<ProviderAccountDto | null> {
@@ -265,7 +373,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
       .where(eq(providerAccounts.id, id))
       .returning();
     const row = updated[0];
-    return row ? rowToDto(row) : null;
+    return row ? rowToDto(row, this.encryptionKey) : null;
   }
 
   async resetHealth(id: string): Promise<ProviderAccountDto | null> {
@@ -304,12 +412,12 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
   async list(): Promise<ProviderAccountDto[]> {
     return Array.from(this.rows.values())
       .sort((a, b) => a.name.localeCompare(b.name))
-      .map(rowToDto);
+      .map((row) => rowToDto(row, this.encryptionKey));
   }
 
   async getById(id: string): Promise<ProviderAccountDto | null> {
     const row = this.rows.get(id);
-    return row ? rowToDto(row) : null;
+    return row ? rowToDto(row, this.encryptionKey) : null;
   }
 
   async create(input: CreateProviderBody): Promise<ProviderAccountDto> {
@@ -325,6 +433,7 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
       harnessType: input.harnessType,
       baseUrl: input.baseUrl ?? null,
       modelId: input.modelId,
+      commandPrefix: input.commandPrefix ?? [],
       encryptedCreds: input.credentials
         ? encryptJson(input.credentials, this.encryptionKey)
         : null,
@@ -339,12 +448,25 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
     };
 
     this.rows.set(id, row);
-    return rowToDto(row);
+    return rowToDto(row, this.encryptionKey);
   }
 
   async update(id: string, input: UpdateProviderBody): Promise<ProviderAccountDto | null> {
     const existing = this.rows.get(id);
     if (!existing) return null;
+
+    let nextEncryptedCreds = existing.encryptedCreds;
+    if (input.credentials !== undefined) {
+      if (input.credentials === null) {
+        nextEncryptedCreds = null;
+      } else {
+        const existingCreds = existing.encryptedCreds
+          ? decryptJson<ProviderCredentials>(existing.encryptedCreds, this.encryptionKey)
+          : null;
+        const merged = mergeProviderCredentials(existingCreds, input.credentials);
+        nextEncryptedCreds = merged ? encryptJson(merged, this.encryptionKey) : null;
+      }
+    }
 
     const updated: ProviderAccountRow = {
       ...existing,
@@ -352,6 +474,7 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
       harnessType: input.harnessType ?? existing.harnessType,
       baseUrl: input.baseUrl !== undefined ? input.baseUrl : existing.baseUrl,
       modelId: input.modelId ?? existing.modelId,
+      commandPrefix: input.commandPrefix ?? existing.commandPrefix,
       scheduleJson: input.scheduleJson ?? existing.scheduleJson,
       quotaConfigJson: input.quotaConfigJson ?? existing.quotaConfigJson,
       healthState: input.healthState ?? existing.healthState,
@@ -363,17 +486,12 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
           : existing.cooldownUntil,
       lastError: input.lastError !== undefined ? input.lastError : existing.lastError,
       enabled: input.enabled ?? existing.enabled,
-      encryptedCreds:
-        input.credentials !== undefined
-          ? input.credentials
-            ? encryptJson(input.credentials, this.encryptionKey)
-            : null
-          : existing.encryptedCreds,
+      encryptedCreds: nextEncryptedCreds,
       updatedAt: new Date(),
     };
 
     this.rows.set(id, updated);
-    return rowToDto(updated);
+    return rowToDto(updated, this.encryptionKey);
   }
 
   async updateHealth(id: string, patch: ProviderHealthPatch): Promise<ProviderAccountDto | null> {
@@ -388,7 +506,7 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
       updatedAt: new Date(),
     };
     this.rows.set(id, updated);
-    return rowToDto(updated);
+    return rowToDto(updated, this.encryptionKey);
   }
 
   async resetHealth(id: string): Promise<ProviderAccountDto | null> {

@@ -4,8 +4,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   CLAUDE_CLI_ALIASES,
   buildCliLoginLaunchSpec,
+  buildCompanionLoginLaunchSpec,
   buildHarnessAuthEnv,
   checkCliAuthStatus,
+  checkCompanionAuthStatus,
   discoverCliModels,
   parseAgyModelsOutput,
   parseCodexModelsOutput,
@@ -613,5 +615,77 @@ Configuration options:
       { id: 'qwen3:32b', displayName: 'qwen3:32b', description: null, source: 'api' },
       { id: 'llama3.3:latest', displayName: 'llama3.3:latest', description: null, source: 'api' },
     ]);
+  });
+
+  it('builds companion login launch spec, reports companion auth status, and syncs .aip state', async () => {
+    expect(() => buildCompanionLoginLaunchSpec({})).toThrow(/COMPANION_LOGIN_COMMAND/);
+    expect(() =>
+      buildCompanionLoginLaunchSpec({ loginCommand: ['aip', 'login;rm'] }),
+    ).toThrow(/Invalid companion login command token/);
+
+    const spec = buildCompanionLoginLaunchSpec({
+      loginCommand: ['aip', 'login', '--device'],
+      baseEnv: { PATH: '/usr/bin', CUSTOM: '1' },
+    });
+    expect(spec.command).toBe('aip');
+    expect(spec.args).toEqual(['login', '--device']);
+    expect(spec.env.CUSTOM).toBe('1');
+
+    // Unconfigured companion returns null
+    expect(await checkCompanionAuthStatus({})).toBeNull();
+
+    // Configured login without authCheckCommand reports authenticated: null
+    const noCheck = await checkCompanionAuthStatus({
+      companionName: 'aip',
+      loginCommand: ['aip', 'login'],
+      baseEnv: { PATH: '' },
+      execFileImpl: async (cmd, args) => {
+        expect(cmd).toBe('aip');
+        expect(args).toEqual(['--version']);
+        return { exitCode: 0, stdout: 'aip 1.0.0', stderr: '' };
+      },
+    });
+    expect(noCheck).toEqual({
+      configured: true,
+      name: 'aip',
+      available: true,
+      authenticated: null,
+      detail: 'Companion login configured',
+    });
+
+    // Configured authCheckCommand exit 0 -> authenticated: true; non-zero -> false
+    const authed = await checkCompanionAuthStatus({
+      companionName: 'aip',
+      loginCommand: ['aip', 'login'],
+      authCheckCommand: ['aip', 'whoami'],
+      execFileImpl: async (cmd, args) => {
+        expect(cmd).toBe('aip');
+        expect(args).toEqual(['whoami']);
+        return { exitCode: 0, stdout: 'alice@example.com\n', stderr: '' };
+      },
+    });
+    expect(authed).toEqual({
+      configured: true,
+      name: 'aip',
+      available: true,
+      authenticated: true,
+      detail: 'alice@example.com',
+    });
+
+    const unauthed = await checkCompanionAuthStatus({
+      companionName: 'aip',
+      loginCommand: ['aip', 'login'],
+      authCheckCommand: ['aip', 'whoami'],
+      execFileImpl: async () => ({ exitCode: 1, stdout: '', stderr: 'not logged in' }),
+    });
+    expect(unauthed?.authenticated).toBe(false);
+    expect(unauthed?.detail).toBe('not logged in');
+
+    // syncCliAuthState persists ~/.aip to stateRoot/.aip
+    await fs.mkdir(path.join(fakeHomeDir, '.aip'), { recursive: true });
+    await fs.writeFile(path.join(fakeHomeDir, '.aip', 'token.json'), '{"ok":true}', 'utf8');
+    await syncCliAuthState(stateDir, fakeHomeDir);
+    const synced = await fs.readFile(path.join(stateDir, '.aip', 'token.json'), 'utf8');
+    expect(synced).toBe('{"ok":true}');
   });
 });

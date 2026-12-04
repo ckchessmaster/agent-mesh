@@ -6,9 +6,11 @@ import path from 'node:path';
 import {
   HarnessTypeSchema,
   type CliHarnessAuthStatus,
+  type CompanionAuthStatus,
   type DiscoveredModel,
   type HarnessType,
 } from '@agentmesh/shared';
+import { isValidCommandToken } from '../config.js';
 import { execInProcessGroup } from '../process/kill-tree.js';
 import {
   isSupportedCopilotToken,
@@ -102,7 +104,7 @@ export const CLAUDE_CLI_ALIASES: readonly DiscoveredModel[] = [
   },
 ];
 
-const SYNC_AUTH_DIRS = ['.gemini', '.copilot', '.claude', '.codex', '.config'] as const;
+const SYNC_AUTH_DIRS = ['.gemini', '.copilot', '.claude', '.codex', '.aip', '.config'] as const;
 const AGY_SKIP_DIRS = new Set(['log', 'crashes', 'cache']);
 
 // Strip ANSI escape codes from CLI stdout/stderr before parsing
@@ -738,6 +740,150 @@ async function checkSingleHarnessAuth(
       ? 'Authenticated via agy CLI'
       : stripAnsi(res.stderr || res.stdout).trim() || 'Please sign in',
     cliProfile,
+  };
+}
+
+export interface BuildCompanionLoginLaunchSpecOptions {
+  loginCommand?: readonly string[];
+  baseEnv?: NodeJS.ProcessEnv;
+}
+
+export interface CheckCompanionAuthStatusOptions {
+  companionName?: string;
+  loginCommand?: readonly string[];
+  authCheckCommand?: readonly string[];
+  baseEnv?: NodeJS.ProcessEnv;
+  execFileImpl?: ExecFileFn;
+}
+
+/**
+ * Builds a PTY launch specification for a runner-configured companion login command
+ * (e.g. `COMPANION_LOGIN_COMMAND="aip login"`). Never accepts client-supplied commands.
+ */
+export function buildCompanionLoginLaunchSpec(
+  options: BuildCompanionLoginLaunchSpecOptions,
+): CliLoginLaunchSpec {
+  const tokens = options.loginCommand;
+  if (!tokens || tokens.length === 0) {
+    throw new Error('Companion login is not configured on this runner (COMPANION_LOGIN_COMMAND is unset)');
+  }
+  for (const token of tokens) {
+    if (!isValidCommandToken(token)) {
+      throw new Error(`Invalid companion login command token "${token}"`);
+    }
+  }
+  const [command, ...args] = tokens;
+  return {
+    command: command!,
+    args,
+    env: { ...(options.baseEnv ?? process.env) },
+  };
+}
+
+async function isBinaryInPath(binary: string, baseEnv: NodeJS.ProcessEnv): Promise<boolean> {
+  if (binary.includes('/') || binary.includes('\\')) {
+    try {
+      await fs.access(binary, fsSync.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  const pathEnv = baseEnv.PATH ?? '';
+  const dirs = pathEnv.split(path.delimiter).filter((dir) => dir.length > 0);
+  const extensions =
+    process.platform === 'win32'
+      ? (baseEnv.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';')
+      : [''];
+
+  for (const dir of dirs) {
+    for (const ext of extensions) {
+      try {
+        await fs.access(path.join(dir, `${binary}${ext}`), fsSync.constants.X_OK);
+        return true;
+      } catch {
+        // continue
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether the configured companion binary is available and (if
+ * `COMPANION_AUTH_CHECK_COMMAND` is configured) whether it is authenticated.
+ * Returns `authenticated: null` when no auth check command is configured.
+ */
+export async function checkCompanionAuthStatus(
+  options: CheckCompanionAuthStatusOptions,
+): Promise<CompanionAuthStatus | null> {
+  const loginCommand = options.loginCommand;
+  const authCheckCommand = options.authCheckCommand;
+
+  if ((!loginCommand || loginCommand.length === 0) && (!authCheckCommand || authCheckCommand.length === 0)) {
+    return null;
+  }
+
+  const baseEnv = options.baseEnv ?? process.env;
+  const primaryBin = loginCommand?.[0] ?? authCheckCommand?.[0]!;
+  const name = options.companionName?.trim() || path.basename(primaryBin);
+
+  if (authCheckCommand && authCheckCommand.length > 0) {
+    for (const token of authCheckCommand) {
+      if (!isValidCommandToken(token)) {
+        return {
+          configured: true,
+          name,
+          available: false,
+          authenticated: false,
+          detail: `Invalid companion auth check token "${token}"`,
+        };
+      }
+    }
+
+    const execFileImpl = options.execFileImpl ?? defaultExecFile;
+    const res = await execFileImpl(authCheckCommand[0]!, authCheckCommand.slice(1), {
+      env: baseEnv,
+      timeoutMs: 8_000,
+    });
+    if (res.errorCode === 'ENOENT' || res.exitCode === 127) {
+      return {
+        configured: true,
+        name,
+        available: false,
+        authenticated: false,
+        detail: `${name} binary not found in PATH`,
+      };
+    }
+
+    const combinedDetail = stripAnsi(`${res.stdout}\n${res.stderr}`).trim().split('\n')[0]?.trim();
+    return {
+      configured: true,
+      name,
+      available: true,
+      authenticated: res.exitCode === 0,
+      detail: combinedDetail || (res.exitCode === 0 ? 'Authenticated' : 'Not authenticated'),
+    };
+  }
+
+  let available = await isBinaryInPath(primaryBin, baseEnv);
+  if (!available && options.execFileImpl) {
+    const probe = await options.execFileImpl(primaryBin, ['--version'], {
+      env: baseEnv,
+      timeoutMs: 3_000,
+    });
+    available = probe.errorCode !== 'ENOENT' && probe.exitCode !== 127;
+  }
+
+  return {
+    configured: true,
+    name,
+    available,
+    authenticated: null,
+    detail: available
+      ? 'Companion login configured'
+      : `${name} binary not found in PATH`,
   };
 }
 

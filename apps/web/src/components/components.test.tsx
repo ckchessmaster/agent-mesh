@@ -703,6 +703,75 @@ describe('UI component render checks', () => {
     expect(htmlRequiresAuth).toContain('Sign in to discover models');
   });
 
+  it('renders companion login card in RoutingConsole, companion mode in CliLoginModal, and wrapper/env fields in ProviderFormModal', () => {
+    const cliAuthStatusWithCompanion: CliAuthStatusResponse = {
+      runnerOnline: true,
+      statuses: [{ harness: 'codex', available: true, authenticated: false }],
+      companion: {
+        configured: true,
+        name: 'aip',
+        available: true,
+        authenticated: null,
+        detail: 'Companion login configured',
+      },
+      error: null,
+    };
+
+    const consoleHtml = renderToStaticMarkup(
+      <RoutingConsole
+        providerStatuses={[sampleProviderStatus]}
+        policy={samplePolicy}
+        workHoursOverride="auto"
+        onRefreshAll={vi.fn(async () => {})}
+        onChangeWorkHours={vi.fn(async () => {})}
+        initialCliAuthStatus={cliAuthStatusWithCompanion}
+      />,
+    );
+
+    expect(consoleHtml).toContain('aip');
+    expect(consoleHtml).toContain('companion');
+    expect(consoleHtml).toContain('Configured');
+    expect(consoleHtml).toContain('Sign in to aip');
+
+    const companionModalHtml = renderToStaticMarkup(
+      <CliLoginModal
+        target="companion"
+        companionName="aip"
+        onClose={vi.fn()}
+        onCompleted={vi.fn()}
+        initialState={{
+          status: 'running',
+          output: 'Open https://aip.example.com/device and enter code: AIP1-2345',
+        }}
+      />,
+    );
+
+    expect(companionModalHtml).toContain('Sign in to aip');
+    expect(companionModalHtml).toContain('https://aip.example.com/device');
+    expect(companionModalHtml).toContain('AIP1-2345');
+
+    const wrapperProviderHtml = renderToStaticMarkup(
+      <ProviderFormModal
+        provider={{
+          ...sampleProviderStatus.provider,
+          harnessType: 'codex',
+          commandPrefix: ['aip'],
+          envKeys: ['AIP_ENV', 'CUSTOM_ENDPOINT'],
+        }}
+        cliAuthStatus={cliAuthStatusWithCompanion}
+        onOpenCliLogin={vi.fn()}
+        onClose={vi.fn()}
+        onSaved={vi.fn(async () => {})}
+      />,
+    );
+
+    expect(wrapperProviderHtml).toContain('CLI Wrapper Command (optional)');
+    expect(wrapperProviderHtml).toContain('Handled by wrapper (aip)');
+    expect(wrapperProviderHtml).toContain('Custom Environment Variables (optional)');
+    expect(wrapperProviderHtml).toContain('AIP_ENV');
+    expect(wrapperProviderHtml).toContain('CUSTOM_ENDPOINT');
+  });
+
   it('renders global GitHub PATs in RoutingConsole and PAT selector in RepoModal', () => {
     const pats: GitHubPatDto[] = [
       {

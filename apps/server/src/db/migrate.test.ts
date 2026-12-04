@@ -61,6 +61,7 @@ describe('Postgres SQL migration runner', () => {
       '0001_global_github_pats.sql',
       '0002_projects.sql',
       '0003_message_activity.sql',
+      '0004_provider_command_prefix.sql',
     ]);
     expect(first.skipped).toEqual([]);
     expect(fake.isReleased()).toBe(true);
@@ -78,6 +79,9 @@ describe('Postgres SQL migration runner', () => {
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS activity'))).toBe(
       true,
     );
+    expect(
+      fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "command_prefix"')),
+    ).toBe(true);
 
     const second = await runMigrations(fake.pool);
     expect(second.applied).toEqual([]);
@@ -86,6 +90,7 @@ describe('Postgres SQL migration runner', () => {
       '0001_global_github_pats.sql',
       '0002_projects.sql',
       '0003_message_activity.sql',
+      '0004_provider_command_prefix.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
   });
