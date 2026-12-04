@@ -1263,4 +1263,69 @@ describe('UI component render checks', () => {
     );
     expect(mdTableHtml).toContain('overflow-x-auto');
   });
+
+  it('renders post-merge follow-up actions in Composer and SideDrawer and guards re-shipping merged branch', () => {
+    const mergedShipStatus: ShipStatusResponse = {
+      shipRun: {
+        id: 'ship-merged-1',
+        sessionId: sampleSession.id,
+        branchName: 'agentmesh/v3-pwa',
+        prNumber: 77,
+        prUrl: 'https://github.com/ckingdon/agent-mesh/pull/77',
+        ciStatus: 'passing',
+        ciFixAttempts: 0,
+        mergedAt: new Date().toISOString(),
+        status: 'completed',
+        updatedAt: new Date().toISOString(),
+      },
+      history: [],
+    };
+
+    const composerHtml = renderToStaticMarkup(
+      <Composer
+        session={sampleSession}
+        providerStatuses={[]}
+        isRunning={false}
+        latestShipRun={mergedShipStatus.shipRun}
+        onStartFollowUpPatch={vi.fn(async () => {})}
+        onForkSession={vi.fn(async () => {})}
+        onSend={vi.fn(async () => {})}
+        onChangeMode={vi.fn(async () => {})}
+        onChangeRouting={vi.fn(async () => {})}
+        onToggleHomelab={vi.fn(async () => {})}
+        onCancel={vi.fn(async () => {})}
+      />,
+    );
+    expect(composerHtml).toContain('PR #77 merged');
+    expect(composerHtml).toContain('Start Follow-up Patch');
+    expect(composerHtml).toContain('Fork Session');
+
+    const drawerHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="ship"
+        onChangeTab={vi.fn()}
+        session={sampleSession}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={mergedShipStatus}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+        onStartFollowUpPatch={vi.fn(async () => {})}
+        onForkSession={vi.fn(async () => {})}
+      />,
+    );
+    expect(drawerHtml).toContain('Merged &amp; Ready for Follow-up');
+    expect(drawerHtml).toContain('Start Follow-up Patch');
+    expect(drawerHtml).toContain('Start follow-up patch first');
+  });
 });

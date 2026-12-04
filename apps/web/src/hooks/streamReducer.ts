@@ -24,7 +24,7 @@ export interface LiveToolCall {
 
 export interface LiveNotice {
   id: string;
-  kind: 'failover' | 'model_switched';
+  kind: 'failover' | 'model_switched' | 'session_recovered' | 'branch_rolled_over' | 'info';
   summary: string;
   detail?: string;
   timestamp: string;
@@ -81,6 +81,7 @@ export const SSE_EVENT_TYPES: readonly RunnerTurnEventType[] = [
   'turn_failed',
   'turn_cancelled',
   'ship_updated',
+  'session_notice',
 ];
 
 export function createInitialStreamState(): LiveStreamState {
@@ -348,6 +349,21 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         ...state,
         seenEventIds,
       };
+
+    case 'session_notice': {
+      const notice: LiveNotice = {
+        id: event.eventId ?? `notice-${event.kind}-${event.turnId}-${event.timestamp}`,
+        kind: event.kind,
+        summary: event.summary,
+        detail: event.detail,
+        timestamp: event.timestamp,
+      };
+      return {
+        ...state,
+        notices: [...state.notices.slice(-19), notice],
+        seenEventIds,
+      };
+    }
 
     default:
       return state;

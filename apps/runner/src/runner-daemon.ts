@@ -76,6 +76,10 @@ export type ServerListSkillsRequestMessage = Extract<
   ServerToRunnerMessage,
   { type: 'list_skills_request' }
 >;
+export type ServerPrepareBranchMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'prepare_branch' }
+>;
 
 export interface TurnExecutionRequest extends ServerDispatchTurnMessage {
   /** Resolved worktree directory guaranteed to exist on disk when autoPrepareWorktree is enabled. */
@@ -327,6 +331,7 @@ export class RunnerDaemon {
   private readonly autoPrepareWorktree: boolean;
   private readonly runnerVersion: string;
   private readonly activeTurns = new Map<string, ActiveTurnRecord>();
+  private readonly activeTurnPromises = new Set<Promise<void>>();
   private readonly activeShipControllers = new Map<string, AbortController>();
   private cachedCapabilities: RunnerCapability[] | null = null;
 
@@ -409,7 +414,11 @@ export class RunnerDaemon {
     for (const controller of this.activeShipControllers.values()) {
       controller.abort('Runner shutting down');
     }
+    if (this.activeTurnPromises.size > 0) {
+      await Promise.allSettled(Array.from(this.activeTurnPromises));
+    }
     await this.terminalManager.closeAll();
+    await this.syncCliAuthStateImpl(this.config.stateRoot).catch(() => undefined);
     await this.wsClient.stop();
   }
 
@@ -451,9 +460,14 @@ export class RunnerDaemon {
 
   private async handleServerMessage(message: ServerToRunnerMessage): Promise<void> {
     switch (message.type) {
-      case 'dispatch_turn':
-        void this.handleDispatchTurn(message);
+      case 'dispatch_turn': {
+        const turnPromise = this.handleDispatchTurn(message);
+        this.activeTurnPromises.add(turnPromise);
+        void turnPromise.finally(() => {
+          this.activeTurnPromises.delete(turnPromise);
+        });
         break;
+      }
       case 'cancel_turn':
         this.handleCancelTurn(message);
         break;
@@ -486,6 +500,9 @@ export class RunnerDaemon {
         break;
       case 'list_skills_request':
         void this.handleListSkillsRequest(message);
+        break;
+      case 'prepare_branch':
+        void this.handlePrepareBranch(message);
         break;
     }
   }
@@ -610,6 +627,9 @@ export class RunnerDaemon {
       const durationMs = Math.max(0, Date.now() - startedAt);
       const finalStatus = controller.signal.aborted ? 'cancelled' : outcome.status;
 
+      // Flush CLI auth/conversation state to persistent STATE_ROOT immediately after turn execution
+      await this.syncCliAuthStateImpl(this.config.stateRoot).catch(() => undefined);
+
       if (finalStatus === 'cancelled' && !emittedCancelledEvent) {
         onEvent({
           type: 'turn_cancelled',
@@ -643,6 +663,8 @@ export class RunnerDaemon {
       const durationMs = Math.max(0, Date.now() - startedAt);
       const wasAborted = controller.signal.aborted;
       const errMessage = err instanceof Error ? err.message : String(err);
+
+      await this.syncCliAuthStateImpl(this.config.stateRoot).catch(() => undefined);
 
       if (wasAborted && !emittedCancelledEvent) {
         onEvent({
@@ -916,6 +938,51 @@ export class RunnerDaemon {
       });
     } finally {
       this.activeShipControllers.delete(message.requestId);
+    }
+  }
+
+  private async handlePrepareBranch(message: ServerPrepareBranchMessage): Promise<void> {
+    try {
+      const cloneSource = message.repoRemoteUrl || message.repoLocalPath;
+      if (!cloneSource) {
+        throw new Error('prepare_branch requires repoRemoteUrl or repoLocalPath');
+      }
+
+      const targetWorktreePath = await this.resolveExistingOrPersistentWorktreePath(
+        message.sessionId,
+        message.worktreePath,
+      );
+
+      const result = await this.worktreeManager.rolloverToFreshBranch({
+        sessionId: message.sessionId,
+        repoSlug: deriveRepoSlug(cloneSource),
+        cloneUrl: cloneSource,
+        baseBranch: message.baseBranch,
+        newBranchName: message.newBranchName,
+        previousBranchName: message.previousBranchName,
+        worktreePath: targetWorktreePath,
+        pat: message.githubPat,
+      });
+
+      this.wsClient.send({
+        type: 'branch_prepared_result',
+        requestId: message.requestId,
+        sessionId: message.sessionId,
+        branchName: result.branchName,
+        worktreePath: result.worktreePath,
+        headCommit: result.headCommit,
+        dirtyWorktree: result.dirtyWorktree,
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'branch_prepared_result',
+        requestId: message.requestId,
+        sessionId: message.sessionId,
+        branchName: message.newBranchName,
+        worktreePath: message.worktreePath,
+        dirtyWorktree: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 

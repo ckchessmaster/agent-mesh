@@ -257,6 +257,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       sessionStore,
       repoStore,
       projectStore,
+      shipStore,
       attachmentStorage,
       providerStore,
       policyStore,

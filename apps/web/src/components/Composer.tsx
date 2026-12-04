@@ -3,6 +3,9 @@ import { normalizeSessionMode, type Attachment, type SessionMode } from '@agentm
 import {
   ChevronDown,
   Cpu,
+  GitBranch,
+  GitFork,
+  GitMerge,
   ImagePlus,
   Loader2,
   Lock,
@@ -15,7 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
-import type { ProviderStatusItem, SessionDto } from '../api/types';
+import type { ProviderStatusItem, SessionDto, ShipRunDto } from '../api/types';
 import {
   ATTACHMENT_FILE_ACCEPT,
   buildRoutingOptions,
@@ -28,8 +31,11 @@ export interface ComposerProps {
   session: SessionDto | null;
   providerStatuses: ProviderStatusItem[];
   isRunning: boolean;
+  latestShipRun?: ShipRunDto | null;
   canExecutePlan?: boolean;
   onExecutePlan?: () => Promise<void>;
+  onStartFollowUpPatch?: () => Promise<void>;
+  onForkSession?: () => Promise<void>;
   onSend: (payload: {
     content: string;
     attachments: Attachment[];
@@ -79,8 +85,11 @@ export function Composer({
   session,
   providerStatuses,
   isRunning,
+  latestShipRun = null,
   canExecutePlan = false,
   onExecutePlan,
+  onStartFollowUpPatch,
+  onForkSession,
   onSend,
   onChangeMode,
   onChangeRouting,
@@ -91,6 +100,8 @@ export function Composer({
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [executingPlan, setExecutingPlan] = useState(false);
+  const [startingPatch, setStartingPatch] = useState(false);
+  const [forkingSession, setForkingSession] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -208,6 +219,11 @@ export function Composer({
     .filter((a): a is Attachment => Boolean(a));
 
   const normalizedMode = normalizeSessionMode(session.mode);
+  const isShippedMerged =
+    Boolean(session.repoId) &&
+    Boolean(latestShipRun?.mergedAt) &&
+    Boolean(session.branchName) &&
+    session.branchName === latestShipRun?.branchName;
 
   const canSend = (text.trim().length > 0 || readyAttachments.length > 0) && !uploadingAny && !sending;
 
@@ -253,6 +269,72 @@ export function Composer({
   return (
     <div className="safe-bottom shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-2.5 pt-2 backdrop-blur sm:px-4">
       <div className="mx-auto w-full max-w-3xl">
+        {/* Post-Ship Follow-up Banner */}
+        {isShippedMerged && !isRunning && (onStartFollowUpPatch || onForkSession) && (
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] sm:gap-2 sm:px-3">
+            <span className="inline-flex items-center gap-1.5 font-medium text-emerald-400">
+              <GitMerge className="h-3 w-3 shrink-0" />
+              <span>
+                {latestShipRun?.prNumber
+                  ? `PR #${latestShipRun.prNumber} merged`
+                  : 'Branch merged'}
+                <span className="hidden text-emerald-300/80 sm:inline">
+                  {' '}
+                  · Send in Chat or branch from main for another patch
+                </span>
+              </span>
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {onStartFollowUpPatch && (
+                <button
+                  type="button"
+                  disabled={startingPatch}
+                  onClick={async () => {
+                    setStartingPatch(true);
+                    try {
+                      await onStartFollowUpPatch();
+                    } finally {
+                      setStartingPatch(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                  title="Create a fresh patch branch from latest main in this thread"
+                >
+                  {startingPatch ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <GitBranch className="h-3 w-3" />
+                  )}
+                  <span>Start Follow-up Patch</span>
+                </button>
+              )}
+              {onForkSession && (
+                <button
+                  type="button"
+                  disabled={forkingSession}
+                  onClick={async () => {
+                    setForkingSession(true);
+                    try {
+                      await onForkSession();
+                    } finally {
+                      setForkingSession(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                  title="Open a linked follow-up session on a fresh branch from main"
+                >
+                  {forkingSession ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <GitFork className="h-3 w-3" />
+                  )}
+                  <span>Fork Session</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Read-Only Plan Mode Escape Bar */}
         {normalizedMode === 'grill_me' && !isRunning && (
           <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] sm:gap-2 sm:px-3">

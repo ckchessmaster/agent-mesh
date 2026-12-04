@@ -1243,4 +1243,58 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(chatPrompt).not.toContain('AgentMesh Plan Mode (grill-me)');
     expect(chatPrompt).toBe('Quick question');
   });
+
+  it('classifies missing native conversation/session errors as session_not_found only when resuming', () => {
+    const agyMissing = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: '',
+      stdout: '',
+      parsedError: 'conversation "9c1f7608-b63c-4a20-9918-7c9cea3bc1c5" not found',
+      resumingSessionId: '9c1f7608-b63c-4a20-9918-7c9cea3bc1c5',
+    });
+    expect(agyMissing.errorCode).toBe('session_not_found');
+    expect(agyMissing.retryable).toBe(true);
+
+    const claudeMissing = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: 'No conversation found with session ID: abc-123',
+      stdout: '',
+      resumingSessionId: 'abc-123',
+    });
+    expect(claudeMissing.errorCode).toBe('session_not_found');
+
+    const codexMissing = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: 'no rollout found for thread thread-42',
+      stdout: '',
+      resumingSessionId: 'thread-42',
+    });
+    expect(codexMissing.errorCode).toBe('session_not_found');
+
+    const copilotMissing = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: 'Error: could not find session sess-xyz',
+      stdout: '',
+      resumingSessionId: 'sess-xyz',
+    });
+    expect(copilotMissing.errorCode).toBe('session_not_found');
+
+    // Without resumingSessionId, generic process error is preserved
+    const nonResuming = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: 'conversation "foo" not found',
+      stdout: '',
+    });
+    expect(nonResuming.errorCode).toBe('process_error');
+  });
 });

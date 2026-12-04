@@ -551,6 +551,33 @@ export interface StartShipInput {
   body?: string;
 }
 
+export interface StartFollowUpPatchInput {
+  mode?: SessionMode;
+  phase?: SessionPhase;
+  branchName?: string;
+}
+
+export interface StartFollowUpPatchResponse {
+  session: SessionDto;
+  previousBranchName: string | null;
+  branchName: string;
+  baseBranch: string;
+  rolledOver: boolean;
+}
+
+export interface ForkSessionInput {
+  title?: string;
+  mode?: SessionMode;
+  phase?: SessionPhase;
+  initialMessage?: string;
+  attachments?: Attachment[];
+}
+
+export interface ForkSessionResponse {
+  session: SessionDto;
+  initialDispatch?: SendMessageResponse;
+}
+
 export interface GitHubIssueDto {
   number: number;
   title: string;

@@ -276,4 +276,32 @@ describe('streamReducer', () => {
     expect(state.isStreaming).toBe(false);
     expect(state.lastError).toBe('All providers exhausted');
   });
+
+  it('records session_notice events for stale-session recovery and branch rollover', () => {
+    let state = createInitialStreamState();
+    state = applyStreamEvent(state, {
+      type: 'session_notice',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      kind: 'session_recovered',
+      summary: 'Previous runner conversation was missing; resumed from session history.',
+    });
+    state = applyStreamEvent(state, {
+      type: 'session_notice',
+      sessionId: 's1',
+      turnId: 'patch-1',
+      timestamp: TS,
+      kind: 'branch_rolled_over',
+      summary: 'Switched to follow-up branch agentmesh/s1-patch-1',
+      detail: 'Branched from origin/main',
+    });
+
+    expect(state.notices).toHaveLength(2);
+    expect(state.notices[0]).toMatchObject({ kind: 'session_recovered' });
+    expect(state.notices[1]).toMatchObject({
+      kind: 'branch_rolled_over',
+      detail: 'Branched from origin/main',
+    });
+  });
 });

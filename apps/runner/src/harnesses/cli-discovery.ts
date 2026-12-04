@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -384,6 +385,14 @@ export async function syncCliAuthState(
         recursive: true,
         force: true,
         filter: (srcPath) => {
+          // Skip symlinks (e.g. persistent PVC conversation subdirs linked from /root into STATE_ROOT)
+          try {
+            if (fsSync.lstatSync(srcPath).isSymbolicLink()) {
+              return false;
+            }
+          } catch {
+            return false;
+          }
           if (dir !== '.gemini') {
             return true;
           }

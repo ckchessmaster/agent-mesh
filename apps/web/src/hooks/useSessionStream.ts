@@ -21,6 +21,7 @@ export interface UseSessionStreamCallbacks {
   ) => void;
   onTurnStarted?: (event: Extract<RunnerTurnEvent, { type: 'turn_started' }>) => void;
   onModelSwitched?: (event: Extract<RunnerTurnEvent, { type: 'model_switched' }>) => void;
+  onSessionNotice?: (event: Extract<RunnerTurnEvent, { type: 'session_notice' }>) => void;
 }
 
 type ReducerAction =
@@ -120,6 +121,8 @@ export function useSessionStream(
             callbacksRef.current.onShipUpdated?.(parsed);
           } else if (parsed.type === 'model_switched') {
             callbacksRef.current.onModelSwitched?.(parsed);
+          } else if (parsed.type === 'session_notice') {
+            callbacksRef.current.onSessionNotice?.(parsed);
           } else if (
             parsed.type === 'turn_completed' ||
             parsed.type === 'turn_failed' ||

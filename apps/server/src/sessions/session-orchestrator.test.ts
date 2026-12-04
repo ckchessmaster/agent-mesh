@@ -8,12 +8,14 @@ import { OpenRouterBalancePoller } from '../routing/quota-health.js';
 import { stripNullBytes } from './session-store.js';
 import type {
   DispatchTurnOptions,
+  RunnerBranchPreparedResultMessage,
   RunnerCommandResultMessage,
   RunnerDiffResultMessage,
   RunnerDispatcher,
   RunnerTurnResultMessage,
   RunnerWorktreeGcResultMessage,
   ServerDispatchTurnInput,
+  ServerPrepareBranchInput,
 } from '../runner/runner-hub.js';
 
 interface RecordedDispatch {
@@ -22,6 +24,7 @@ interface RecordedDispatch {
 
 class MockRunnerDispatcher implements RunnerDispatcher {
   readonly dispatches: RecordedDispatch[] = [];
+  readonly preparedBranches: ServerPrepareBranchInput[] = [];
   readonly cancelledTurnIds: string[] = [];
   private handler: (
     input: ServerDispatchTurnInput,
@@ -133,6 +136,19 @@ class MockRunnerDispatcher implements RunnerDispatcher {
       removedPaths: [],
       keptPaths: [],
       errors: [],
+    };
+  }
+
+  async prepareBranch(input: ServerPrepareBranchInput): Promise<RunnerBranchPreparedResultMessage> {
+    this.preparedBranches.push(input);
+    return {
+      type: 'branch_prepared_result',
+      requestId: 'mock-prep-branch',
+      sessionId: input.sessionId,
+      branchName: input.newBranchName,
+      worktreePath: input.worktreePath,
+      headCommit: 'new-main-sha',
+      dirtyWorktree: false,
     };
   }
 }
@@ -1594,6 +1610,201 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     expect(s2Messages.some((m) => m.role === 'system' && m.content.includes('Tool execution failed'))).toBe(
       true,
     );
+
+    await app.close();
+  });
+
+  it('auto-recovers from stale native CLI conversation not found errors without penalizing provider quota', async () => {
+    let attemptCount = 0;
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      attemptCount += 1;
+      if (attemptCount === 1) {
+        return {
+          type: 'turn_result',
+          requestId: 'req-stale-1',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'failed',
+          error: 'conversation "9c1f7608-b63c-4a20-9918-7c9cea3bc1c5" not found',
+          errorCode: 'session_not_found',
+          durationMs: 40,
+        };
+      }
+      return {
+        type: 'turn_result',
+        requestId: 'req-stale-2',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'Recovered seamlessly from session history.',
+        externalSessionId: 'new-conv-id-2',
+        durationMs: 120,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+    const session = await app.ctx.sessionStore.create({
+      repoId: repo.id,
+      title: 'Budget UI polish',
+      mode: 'autopilot',
+      phase: 'triage',
+    });
+    await app.ctx.sessionStore.update(session.id, {
+      activeProviderId: 'antigravity',
+      nativeSessionMap: { antigravity: '9c1f7608-b63c-4a20-9918-7c9cea3bc1c5' },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const unsub = app.ctx.sessionEventBus.subscribe(session.id, (env) => events.push(env.event));
+
+    const sendRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/messages`,
+      headers,
+      payload: { content: 'Couple of small fixes still needed' },
+    });
+    expect(sendRes.statusCode).toBe(201);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(session.id);
+    unsub();
+
+    // Retried automatically on the SAME provider with cleared externalSessionId & handoffBrief
+    expect(mockRunner.dispatches).toHaveLength(2);
+    expect(mockRunner.dispatches[0]!.input.externalSessionId).toBe(
+      '9c1f7608-b63c-4a20-9918-7c9cea3bc1c5',
+    );
+    expect(mockRunner.dispatches[1]!.input.accountId).toBe('antigravity');
+    expect(mockRunner.dispatches[1]!.input.externalSessionId).toBeNull();
+    expect(mockRunner.dispatches[1]!.input.handoffBrief).toContain('Cross-Harness Handoff Brief');
+
+    // Emitted recovery notice and NO turn_failed
+    expect(events.filter((e) => e.type === 'turn_failed')).toHaveLength(0);
+    const notice = events.find((e) => e.type === 'session_notice');
+    expect(notice).toMatchObject({
+      type: 'session_notice',
+      kind: 'session_recovered',
+    });
+
+    const updated = await app.ctx.sessionStore.getById(session.id);
+    expect(updated?.status).toBe('idle');
+    expect(updated?.consecutiveFailures).toBe(0);
+    expect(updated?.nativeSessionMap.antigravity).toBe('new-conv-id-2');
+
+    // Provider health was not degraded
+    const antigravity = await app.ctx.providerStore.getById('antigravity');
+    expect(antigravity?.healthState).toBe('healthy');
+
+    await app.close();
+  });
+
+  it('lazily rolls over merged branches on post-ship Chat edits, preserves branch on read-only Plan/QA, and supports follow-up-patch + fork routes', async () => {
+    const mockRunner = new MockRunnerDispatcher();
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+    const session = await app.ctx.sessionStore.create({
+      repoId: repo.id,
+      title: 'Top bar spacing fix',
+      mode: 'grill_me',
+      phase: 'qa',
+      branchName: 'agentmesh/top-bar-1',
+    });
+    await app.ctx.sessionStore.upsertArtifact(session.id, 'spec.md', {
+      kind: 'spec',
+      content: '# Spec\nFix top bar overlap',
+    });
+
+    // Record a merged ship run on the current branch
+    await app.ctx.shipStore.create({
+      sessionId: session.id,
+      branchName: 'agentmesh/top-bar-1',
+      prNumber: 12,
+      prUrl: 'https://github.com/ckingdon/agent-mesh/pull/12',
+      status: 'completed',
+      ciStatus: 'passing',
+    });
+    const runs = await app.ctx.shipStore.listBySession(session.id);
+    await app.ctx.shipStore.update(runs[0]!.id, { mergedAt: new Date('2026-12-04T01:00:00Z') });
+
+    // 1. Read-only Plan/QA message does NOT rotate the branch
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/messages`,
+      headers,
+      payload: { content: 'Check pod logs for the live release' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(session.id);
+    expect(mockRunner.preparedBranches).toHaveLength(0);
+    expect((await app.ctx.sessionStore.getById(session.id))?.branchName).toBe('agentmesh/top-bar-1');
+
+    // 2. Switching to Chat (autopilot) and sending a fix lazily rotates to -patch-1 from main
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/sessions/${session.id}`,
+      headers,
+      payload: { mode: 'autopilot' },
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/messages`,
+      headers,
+      payload: { content: 'Fix the header padding on mobile' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(session.id);
+
+    expect(mockRunner.preparedBranches).toHaveLength(1);
+    expect(mockRunner.preparedBranches[0]).toMatchObject({
+      baseBranch: 'main',
+      newBranchName: 'agentmesh/top-bar-1-patch-1',
+      previousBranchName: 'agentmesh/top-bar-1',
+    });
+    const afterChat = await app.ctx.sessionStore.getById(session.id);
+    expect(afterChat?.branchName).toBe('agentmesh/top-bar-1-patch-1');
+    expect(afterChat?.phase).toBe('implement');
+    expect(mockRunner.dispatches.at(-1)?.input.branchName).toBe('agentmesh/top-bar-1-patch-1');
+
+    // 3. Explicit POST /follow-up-patch rotates again cleanly to -patch-2
+    const patchRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/follow-up-patch`,
+      headers,
+      payload: {},
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json().branchName).toBe('agentmesh/top-bar-1-patch-2');
+    expect(patchRes.json().previousBranchName).toBe('agentmesh/top-bar-1-patch-1');
+
+    // 4. POST /fork creates linked child session with parentSessionId, spec artifact, and handoff message
+    const forkRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/fork`,
+      headers,
+      payload: { title: 'Follow-up rules page polish' },
+    });
+    expect(forkRes.statusCode).toBe(201);
+    const forkedId = forkRes.json().session.id as string;
+    expect(forkRes.json().session.parentSessionId).toBe(session.id);
+    expect(forkRes.json().session.branchName).not.toBe('agentmesh/top-bar-1-patch-2');
+
+    const forkedDetail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${forkedId}`,
+      headers,
+    });
+    expect(forkedDetail.statusCode).toBe(200);
+    expect(forkedDetail.json().artifacts.some((a: { name: string }) => a.name === 'spec.md')).toBe(
+      true,
+    );
+    expect(
+      forkedDetail.json().messages.some((m: { role: string }) => m.role === 'handoff'),
+    ).toBe(true);
 
     await app.close();
   });

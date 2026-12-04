@@ -17,6 +17,7 @@ import {
   Eye,
   FolderGit2,
   FolderSearch,
+  GitBranch,
   Globe,
   Layers,
   Loader2,
@@ -521,18 +522,24 @@ export function ActivityBlock({
 
 function NoticePill({ notice }: { notice: LiveNotice }) {
   const isFailover = notice.kind === 'failover';
+  const isRecovered = notice.kind === 'session_recovered';
+  const isBranchRollover = notice.kind === 'branch_rolled_over';
+  const toneClass = isFailover || isRecovered
+    ? 'border-amber-500/35 bg-amber-500/10 text-amber-400'
+    : isBranchRollover
+      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-400'
+      : 'border-indigo-500/35 bg-indigo-500/10 text-indigo-400';
+
   return (
     <div className="flex justify-center py-1">
       <div
-        className={`inline-flex max-w-full items-center gap-2 rounded-full border px-3 py-1 text-[11px] font-medium ${
-          isFailover
-            ? 'border-amber-500/35 bg-amber-500/10 text-amber-400'
-            : 'border-indigo-500/35 bg-indigo-500/10 text-indigo-400'
-        }`}
+        className={`inline-flex max-w-full items-center gap-2 rounded-full border px-3 py-1 text-[11px] font-medium ${toneClass}`}
         title={notice.detail}
       >
-        {isFailover ? (
+        {isFailover || isRecovered ? (
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+        ) : isBranchRollover ? (
+          <GitBranch className="h-3.5 w-3.5 shrink-0" />
         ) : (
           <ArrowRightLeft className="h-3.5 w-3.5 shrink-0" />
         )}

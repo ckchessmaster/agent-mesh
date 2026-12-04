@@ -229,6 +229,17 @@ export const RunnerListSkillsResultMessageSchema = z.object({
   error: z.string().nullable().optional(),
 });
 
+export const RunnerBranchPreparedResultMessageSchema = z.object({
+  type: z.literal('branch_prepared_result'),
+  requestId: z.string().min(1),
+  sessionId: z.string().min(1),
+  branchName: z.string().min(1),
+  worktreePath: z.string().min(1),
+  headCommit: z.string().optional(),
+  dirtyWorktree: z.boolean().default(false),
+  error: z.string().nullable().optional(),
+});
+
 export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHelloMessageSchema,
   RunnerHeartbeatMessageSchema,
@@ -244,6 +255,7 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerDiscoverModelsResultMessageSchema,
   RunnerProviderQuotaResultMessageSchema,
   RunnerListSkillsResultMessageSchema,
+  RunnerBranchPreparedResultMessageSchema,
 ]);
 
 export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
@@ -415,6 +427,19 @@ export const ServerListSkillsRequestMessageSchema = z.object({
   requestId: z.string().min(1),
 });
 
+export const ServerPrepareBranchMessageSchema = z.object({
+  type: z.literal('prepare_branch'),
+  requestId: z.string().min(1),
+  sessionId: z.string().min(1),
+  worktreePath: z.string().min(1),
+  repoRemoteUrl: z.string().min(1).optional(),
+  repoLocalPath: z.string().min(1).optional(),
+  baseBranch: z.string().min(1),
+  newBranchName: z.string().min(1),
+  previousBranchName: z.string().min(1).optional(),
+  githubPat: z.string().min(1).optional(),
+});
+
 export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerDispatchTurnMessageSchema,
   ServerCancelTurnMessageSchema,
@@ -428,6 +453,7 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerDiscoverModelsRequestMessageSchema,
   ServerProviderQuotaRequestMessageSchema,
   ServerListSkillsRequestMessageSchema,
+  ServerPrepareBranchMessageSchema,
 ]);
 
 export type ServerToRunnerMessage = z.infer<typeof ServerToRunnerMessageSchema>;

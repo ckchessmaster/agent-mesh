@@ -578,6 +578,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
         parsedError: summary.errorMessage ?? emptyAfterToolFailureError,
         baseUrl: req.baseUrl,
         spawnError,
+        resumingSessionId: req.externalSessionId,
       });
 
       emit({

@@ -43,6 +43,37 @@ for d in "${STATE_DIRS[@]}"; do
     fi
 done
 
+# 2b. Symlink CLI conversation/session directories directly onto $STATE_ROOT so
+# active conversation writes hit the persistent PVC immediately (not every 60s).
+link_persistent_subdir() {
+    local src_dir="$1"
+    local dst_dir="$2"
+    mkdir -p "$(dirname "$src_dir")" "$dst_dir"
+    chmod 700 "$dst_dir" 2>/dev/null || true
+    if [[ -L "$src_dir" ]]; then
+        local current_target
+        current_target="$(readlink "$src_dir" 2>/dev/null || true)"
+        if [[ "$current_target" = "$dst_dir" ]]; then
+            return 0
+        fi
+        rm -f "$src_dir"
+    elif [[ -d "$src_dir" ]]; then
+        cp -au "${src_dir}/." "${dst_dir}/" 2>/dev/null || true
+        rm -rf "$src_dir"
+    elif [[ -e "$src_dir" ]]; then
+        rm -f "$src_dir"
+    fi
+    ln -s "$dst_dir" "$src_dir"
+}
+
+link_persistent_subdir /root/.gemini/antigravity-cli/conversations "${STATE_ROOT}/.gemini/antigravity-cli/conversations"
+link_persistent_subdir /root/.gemini/antigravity-cli/brain "${STATE_ROOT}/.gemini/antigravity-cli/brain"
+link_persistent_subdir /root/.gemini/antigravity-cli/implicit "${STATE_ROOT}/.gemini/antigravity-cli/implicit"
+link_persistent_subdir /root/.gemini/antigravity-cli/annotations "${STATE_ROOT}/.gemini/antigravity-cli/annotations"
+link_persistent_subdir /root/.claude/projects "${STATE_ROOT}/.claude/projects"
+link_persistent_subdir /root/.codex/sessions "${STATE_ROOT}/.codex/sessions"
+link_persistent_subdir /root/.copilot/session-state "${STATE_ROOT}/.copilot/session-state"
+
 if [[ -d "${STATE_ROOT}/.local/bin" ]]; then
     cp -a "${STATE_ROOT}/.local/bin/." /root/.local/bin/ 2>/dev/null || true
     chmod 755 /root/.local/bin/* 2>/dev/null || true
@@ -113,13 +144,24 @@ if [[ -n "${GIT_AUTHOR_EMAIL:-}" ]]; then
 fi
 
 # 6. Helper to sync /root CLI auth state back to persistent $STATE_ROOT
+sync_dir_non_symlink() {
+    local src_root="$1"
+    local dst_root="$2"
+    [[ -d "$src_root" ]] || return 0
+    mkdir -p "$dst_root"
+    (
+        shopt -s dotglob nullglob
+        for item in "$src_root"/*; do
+            [[ -L "$item" ]] && continue
+            cp -au "$item" "$dst_root/" 2>/dev/null || true
+        done
+    )
+    chmod 700 "$dst_root" 2>/dev/null || true
+}
+
 sync_runner_state() {
     for d in .config .aip .claude .copilot .codex; do
-        if [[ -d "/root/${d}" ]]; then
-            mkdir -p "${STATE_ROOT}/${d}"
-            cp -au "/root/${d}/." "${STATE_ROOT}/${d}/" 2>/dev/null || true
-            chmod 700 "${STATE_ROOT}/${d}" 2>/dev/null || true
-        fi
+        sync_dir_non_symlink "/root/${d}" "${STATE_ROOT}/${d}"
     done
 
     if [[ -d /root/.gemini ]]; then
@@ -127,10 +169,12 @@ sync_runner_state() {
         (
             shopt -s dotglob nullglob
             for gitem in /root/.gemini/*; do
+                [[ -L "$gitem" ]] && continue
                 gname="$(basename "$gitem")"
                 if [[ "$gname" = "antigravity-cli" && -d "$gitem" ]]; then
                     mkdir -p "${STATE_ROOT}/.gemini/antigravity-cli"
                     for aitem in "$gitem"/*; do
+                        [[ -L "$aitem" ]] && continue
                         aname="$(basename "$aitem")"
                         case "$aname" in
                             log|crashes|cache) continue ;;

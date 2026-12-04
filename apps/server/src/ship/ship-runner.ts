@@ -378,6 +378,17 @@ export class ShipRunner {
       throw new ShipValidationError(`Session "${sessionId}" has no active git branch to ship`);
     }
 
+    const allRuns = await this.deps.shipStore.listBySession(sessionId);
+    const mergedOnSameBranch = allRuns.find(
+      (r) => r.mergedAt !== null && r.branchName === branchName,
+    );
+    if (mergedOnSameBranch) {
+      const baseRef = repo.defaultBranch || 'main';
+      throw new ShipValidationError(
+        `Branch "${branchName}" was already merged${mergedOnSameBranch.prNumber ? ` in PR #${mergedOnSameBranch.prNumber}` : ''}. Start a follow-up patch branch from ${baseRef} before shipping again.`,
+      );
+    }
+
     // Validate GitHub clone URL & repo PAT up front before creating a ship run
     try {
       parseGitHubOwnerRepo(repo.cloneUrl);

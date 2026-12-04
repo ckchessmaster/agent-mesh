@@ -25,6 +25,7 @@ import type {
 import type { WebPushService } from '../notifications/webpush.js';
 import type { ProjectDto, ProjectStore } from '../projects/project-store.js';
 import type { RepoDto, RepoStore } from '../repos/repo-service.js';
+import type { ShipRunDto, ShipRunStore } from '../ship/ship-store.js';
 import type { AttachmentStorage } from '../storage/s3.js';
 import { selectProvider } from '../routing/model-router.js';
 import type { RoutingPolicyStore } from '../routing/policy-store.js';
@@ -76,7 +77,29 @@ export interface SendMessageResult {
   queued: boolean;
   turnId: string | null;
   session: SessionDto;
-  slashCommand?: 'grill_me' | 'ship';
+  slashCommand?: 'grill_me' | 'ship' | 'patch';
+}
+
+export interface StartFollowUpPatchInput {
+  mode?: SessionMode;
+  phase?: SessionPhase;
+  branchName?: string;
+}
+
+export interface StartFollowUpPatchResult {
+  session: SessionDto;
+  previousBranchName: string | null;
+  branchName: string;
+  baseBranch: string;
+  rolledOver: boolean;
+}
+
+export interface ForkFollowUpSessionInput {
+  title?: string;
+  mode?: SessionMode;
+  phase?: SessionPhase;
+  initialMessage?: string;
+  attachments?: Attachment[];
 }
 
 export interface ExecuteAutopilotInput {
@@ -95,6 +118,7 @@ export interface SessionOrchestratorOptions {
   sessionStore: SessionStore;
   repoStore: RepoStore;
   projectStore?: ProjectStore;
+  shipStore?: ShipRunStore;
   attachmentStorage?: AttachmentStorage;
   providerStore: ProviderAccountStore;
   policyStore: RoutingPolicyStore;
@@ -140,6 +164,24 @@ export class RepoRequiredError extends Error {
   }
 }
 
+export class DirtyWorktreeError extends Error {
+  readonly statusCode = 409;
+  constructor(
+    message = 'Worktree has uncommitted changes; commit or discard them before rotating to a new branch.',
+  ) {
+    super(message);
+    this.name = 'DirtyWorktreeError';
+  }
+}
+
+export class BranchRolloverError extends Error {
+  readonly statusCode = 409;
+  constructor(message: string) {
+    super(message);
+    this.name = 'BranchRolloverError';
+  }
+}
+
 interface TurnWorkItem {
   turnId: string;
   prompt: string;
@@ -147,8 +189,47 @@ interface TurnWorkItem {
 }
 
 interface ParsedSlashCommand {
-  command?: 'grill_me' | 'ship';
+  command?: 'grill_me' | 'ship' | 'patch';
   strippedPrompt: string;
+}
+
+const MISSING_NATIVE_SESSION_RE =
+  /\b(?:conversation\s+(?:"[^"]+"\s+|'[^']+'\s+)?not\s+found|no\s+conversation\s+found\s+with\s+(?:session\s+)?id|(?:session|thread|conversation)\s+(?:"[^"]+"\s+|'[^']+'\s+|id\s+[^\s]+\s+)?(?:not\s+found|does\s+not\s+exist|missing)|could\s+not\s+find\s+(?:session|conversation|thread)|no\s+rollout\s+found\s+for\s+thread)\b/i;
+
+function isMissingNativeSessionErrorMessage(error: string | null | undefined): boolean {
+  return Boolean(error && MISSING_NATIVE_SESSION_RE.test(error));
+}
+
+export function computeNextPatchBranchName(
+  currentBranch: string | null | undefined,
+  sessionId: string,
+  existingRuns: readonly Pick<ShipRunDto, 'branchName'>[] = [],
+): string {
+  const fallbackBase = `agentmesh/${sessionId.slice(0, 8)}`;
+  const raw = currentBranch?.trim() || fallbackBase;
+  const base = raw.replace(/-patch-\d+$/, '') || fallbackBase;
+
+  const used = new Set<string>();
+  if (currentBranch?.trim()) {
+    used.add(currentBranch.trim());
+  }
+  let maxN = 0;
+  for (const branch of [raw, ...existingRuns.map((r) => r.branchName)]) {
+    used.add(branch);
+    const match = /-patch-(\d+)$/.exec(branch);
+    if (match?.[1]) {
+      const parsed = Number.parseInt(match[1], 10);
+      if (Number.isFinite(parsed) && parsed > maxN) {
+        maxN = parsed;
+      }
+    }
+  }
+
+  let candidateN = maxN + 1;
+  while (used.has(`${base}-patch-${candidateN}`)) {
+    candidateN += 1;
+  }
+  return `${base}-patch-${candidateN}`;
 }
 
 function parseSlashCommand(rawContent: string): ParsedSlashCommand {
@@ -170,6 +251,15 @@ function parseSlashCommand(rawContent: string): ParsedSlashCommand {
     return {
       command: 'ship',
       strippedPrompt: rest || 'Prepare and ship the current branch according to the repo ship policy.',
+    };
+  }
+
+  const patchMatch = /^\/patch(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (patchMatch) {
+    const rest = patchMatch[1]?.trim() ?? '';
+    return {
+      command: 'patch',
+      strippedPrompt: rest,
     };
   }
 
@@ -326,6 +416,38 @@ export class SessionOrchestrator {
     const attachments = input.attachments ?? [];
     const parsedSlash = parseSlashCommand(input.content);
 
+    // Handle explicit /patch or lazy rollover if editing a previously merged branch
+    let rolloverNote = '';
+    if (parsedSlash.command === 'patch') {
+      const rolled = await this.startFollowUpPatch(sessionId, {
+        mode: 'autopilot',
+        phase: 'implement',
+      });
+      session = rolled.session;
+      if (!parsedSlash.strippedPrompt) {
+        const message = await this.deps.sessionStore.appendMessage({
+          sessionId,
+          role: 'user',
+          content: input.content,
+          attachments,
+        });
+        return {
+          message,
+          queued: false,
+          turnId: null,
+          session,
+          slashCommand: 'patch',
+        };
+      }
+      rolloverNote = `[Git Branch Context: Now working on fresh branch "${rolled.branchName}" branched from updated "origin/${rolled.baseBranch}".]\n\n`;
+    } else if (parsedSlash.command !== 'grill_me' && parsedSlash.command !== 'ship' && session.mode === 'autopilot') {
+      const autoRolled = await this.maybeRolloverPostMergeBranch(session);
+      if (autoRolled) {
+        session = autoRolled.session;
+        rolloverNote = `[Git Branch Context: Previous PR was merged; automatically rotated to fresh branch "${autoRolled.branchName}" from updated "origin/${autoRolled.baseBranch}".]\n\n`;
+      }
+    }
+
     // Persist user message immediately
     const message = await this.deps.sessionStore.appendMessage({
       sessionId,
@@ -361,12 +483,14 @@ export class SessionOrchestrator {
       }
     }
 
+    const effectivePrompt = `${rolloverNote}${parsedSlash.strippedPrompt}`;
+
     // Mid-flight steering: queue prompt instead of rejecting when session is running
     if (this.activeRuns.has(sessionId) || session.status === 'running') {
       const updated =
         (await this.deps.sessionStore.enqueuePrompt(sessionId, {
           id: randomUUID(),
-          content: parsedSlash.strippedPrompt,
+          content: effectivePrompt,
           attachments,
           createdAt: this.getNow().toISOString(),
         })) ?? session;
@@ -388,7 +512,7 @@ export class SessionOrchestrator {
 
     this.startBackgroundLoop(sessionId, {
       turnId,
-      prompt: parsedSlash.strippedPrompt,
+      prompt: effectivePrompt,
       attachments,
     });
 
@@ -409,9 +533,14 @@ export class SessionOrchestrator {
     sessionId: string,
     input: ExecuteAutopilotInput = {},
   ): Promise<SendMessageResult> {
-    const existing = await this.deps.sessionStore.getById(sessionId);
+    let existing = await this.deps.sessionStore.getById(sessionId);
     if (!existing) {
       throw new SessionNotFoundError(sessionId);
+    }
+
+    const autoRolled = await this.maybeRolloverPostMergeBranch(existing);
+    if (autoRolled) {
+      existing = autoRolled.session;
     }
 
     const nextOverride =
@@ -494,6 +623,207 @@ export class SessionOrchestrator {
       turnId,
       session: runningSession,
     };
+  }
+
+  private async findMergedRunOnCurrentBranch(session: SessionDto): Promise<ShipRunDto | null> {
+    if (!this.deps.shipStore || !session.repoId || !session.branchName) {
+      return null;
+    }
+    const runs = await this.deps.shipStore.listBySession(session.id);
+    return (
+      runs.find((r) => r.mergedAt !== null && r.branchName === session.branchName) ?? null
+    );
+  }
+
+  private async maybeRolloverPostMergeBranch(
+    session: SessionDto,
+  ): Promise<StartFollowUpPatchResult | null> {
+    const mergedRun = await this.findMergedRunOnCurrentBranch(session);
+    if (!mergedRun) {
+      return null;
+    }
+    return this.startFollowUpPatch(session.id, {
+      mode: session.mode,
+      phase: 'implement',
+    });
+  }
+
+  /**
+   * Prepares a fresh follow-up patch branch from latest `origin/<baseBranch>` in the same
+   * session thread so post-ship fixes never commit onto an already-merged/deleted branch.
+   */
+  async startFollowUpPatch(
+    sessionId: string,
+    input: StartFollowUpPatchInput = {},
+  ): Promise<StartFollowUpPatchResult> {
+    const session = await this.deps.sessionStore.getById(sessionId);
+    if (!session) {
+      throw new SessionNotFoundError(sessionId);
+    }
+    if (!session.repoId) {
+      throw new RepoRequiredError('Follow-up patch branches require a session linked to a repository');
+    }
+    const repo = await this.deps.repoStore.getById(session.repoId);
+    if (!repo) {
+      throw new RepoNotFoundError(session.repoId);
+    }
+
+    const runs = this.deps.shipStore
+      ? await this.deps.shipStore.listBySession(session.id)
+      : [];
+    const baseBranch =
+      session.shipPolicy?.defaultBaseBranch?.trim() || repo.defaultBranch || 'main';
+    const previousBranchName = session.branchName ?? null;
+    const newBranchName =
+      input.branchName?.trim() ||
+      computeNextPatchBranchName(previousBranchName, session.id, runs);
+
+    if (this.deps.runnerDispatcher.prepareBranch) {
+      const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
+      const prepared = await this.deps.runnerDispatcher.prepareBranch({
+        sessionId: session.id,
+        worktreePath: session.worktreePath ?? `/workspaces/sessions/${session.id}`,
+        repoRemoteUrl: repo.cloneUrl,
+        repoLocalPath: `/repos/${repo.slug}`,
+        baseBranch,
+        newBranchName,
+        ...(previousBranchName ? { previousBranchName } : {}),
+        ...(pat ? { githubPat: pat } : {}),
+      });
+
+      if (prepared.dirtyWorktree) {
+        throw new DirtyWorktreeError(
+          `Worktree on "${previousBranchName ?? 'current branch'}" has uncommitted changes; commit or discard them before creating "${newBranchName}".`,
+        );
+      }
+      if (prepared.error) {
+        throw new BranchRolloverError(prepared.error);
+      }
+    }
+
+    const nextMode = input.mode ?? 'autopilot';
+    const nextPhase = input.phase ?? 'implement';
+    const updated =
+      (await this.deps.sessionStore.update(session.id, {
+        branchName: newBranchName,
+        mode: nextMode,
+        phase: nextPhase,
+        status: session.status === 'error' ? 'idle' : session.status,
+      })) ?? session;
+
+    const mergedRef = runs.find(
+      (r) => r.mergedAt !== null && r.branchName === previousBranchName,
+    );
+    const summaryText = mergedRef?.prNumber
+      ? `Started follow-up patch branch \`${newBranchName}\` from \`origin/${baseBranch}\` (after PR #${mergedRef.prNumber} merged).`
+      : `Started follow-up patch branch \`${newBranchName}\` from \`origin/${baseBranch}\`.`;
+
+    await this.deps.sessionStore.appendMessage({
+      sessionId: session.id,
+      role: 'system',
+      content: summaryText,
+    });
+
+    this.deps.eventBus.publish(session.id, {
+      type: 'session_notice',
+      sessionId: session.id,
+      turnId: `patch-${randomUUID().slice(0, 8)}`,
+      timestamp: this.getNow().toISOString(),
+      kind: 'branch_rolled_over',
+      summary: `Switched to follow-up branch ${newBranchName}`,
+      detail: `Branched from origin/${baseBranch}`,
+    });
+
+    return {
+      session: updated,
+      previousBranchName,
+      branchName: newBranchName,
+      baseBranch,
+      rolledOver: true,
+    };
+  }
+
+  /**
+   * Creates a linked child session (`parentSessionId`) on a fresh branch from the repo base,
+   * carrying over `spec.md`/`plan.md` artifacts and a compact handoff summary.
+   */
+  async forkFollowUpSession(
+    sessionId: string,
+    input: ForkFollowUpSessionInput = {},
+  ): Promise<{
+    session: SessionDto;
+    initialDispatch?: SendMessageResult;
+  }> {
+    const parent = await this.deps.sessionStore.getById(sessionId);
+    if (!parent) {
+      throw new SessionNotFoundError(sessionId);
+    }
+
+    const [parentMessages, specArtifact, planArtifact, runs] = await Promise.all([
+      this.deps.sessionStore.listMessages(parent.id),
+      this.deps.sessionStore.getArtifact(parent.id, 'spec.md'),
+      this.deps.sessionStore.getArtifact(parent.id, 'plan.md'),
+      this.deps.shipStore ? this.deps.shipStore.listBySession(parent.id) : Promise.resolve([]),
+    ]);
+
+    const title = input.title?.trim() || `${parent.title} (Follow-up)`;
+    const created = await this.createSession({
+      projectId: parent.projectId,
+      repoId: parent.repoId,
+      parentSessionId: parent.id,
+      title,
+      mode: input.mode ?? 'autopilot',
+      phase: input.phase ?? 'implement',
+      routingOverride: parent.routingOverride,
+      homelabContextEnabled: parent.homelabContextEnabled,
+      shipPolicy: parent.shipPolicy,
+      projectContextSelection: parent.projectContextSelection,
+    });
+
+    if (specArtifact) {
+      await this.deps.sessionStore.upsertArtifact(created.session.id, 'spec.md', {
+        kind: specArtifact.kind,
+        content: specArtifact.content,
+      });
+    }
+    if (planArtifact) {
+      await this.deps.sessionStore.upsertArtifact(created.session.id, 'plan.md', {
+        kind: planArtifact.kind,
+        content: planArtifact.content,
+      });
+    }
+
+    const latestMerged = runs.find((r) => r.mergedAt !== null);
+    const recentLines = parentMessages
+      .filter((m) => m.role === 'user' || m.role === 'assistant')
+      .slice(-4)
+      .map((m) => `- **${m.role}**: ${m.content.replace(/\s+/g, ' ').slice(0, 280)}`);
+
+    const handoffLines = [
+      `Follow-up session forked from **${parent.title}** (\`${parent.id}\`).`,
+      ...(latestMerged
+        ? [
+            `Previous PR ${latestMerged.prNumber ? `#${latestMerged.prNumber}` : ''} on branch \`${latestMerged.branchName}\` was merged${latestMerged.releaseTag ? ` and released as \`${latestMerged.releaseTag}\`` : ''}.`,
+          ]
+        : []),
+      ...(recentLines.length > 0 ? ['', '### Recent Context', ...recentLines] : []),
+    ];
+
+    await this.deps.sessionStore.appendMessage({
+      sessionId: created.session.id,
+      role: 'handoff',
+      content: handoffLines.join('\n'),
+    });
+
+    if (input.initialMessage?.trim() || (input.attachments && input.attachments.length > 0)) {
+      const initialDispatch = await this.sendMessage(created.session.id, {
+        content: input.initialMessage?.trim() || '(Attached screenshot)',
+        attachments: input.attachments,
+      });
+      return { session: initialDispatch.session, initialDispatch };
+    }
+
+    return { session: created.session };
   }
 
   /**
@@ -743,6 +1073,8 @@ export class SessionOrchestrator {
     let failoverAttempt = 0;
     let lastAttemptProvider: ProviderAccountDto | null = null;
     let lastFailoverReason: string | null = null;
+    let recoveredStaleResume = false;
+    let forceRecoveryHandoff = false;
 
     const policy = await this.deps.policyStore.getDefault();
     const maxFailoverHops = policy.escalationConfig.maxFailoverHops ?? 3;
@@ -812,9 +1144,34 @@ export class SessionOrchestrator {
       let externalSessionId: string | null = null;
       let handoffBrief: string | null = null;
 
-      if (stayingOnSameProvider && existingNativeId) {
+      if (stayingOnSameProvider && existingNativeId && !forceRecoveryHandoff) {
         // Zero-overhead native resume on the same provider/harness
         externalSessionId = existingNativeId;
+      } else if (forceRecoveryHandoff) {
+        externalSessionId = null;
+        handoffBrief = await this.buildSessionHandoffBrief(
+          session,
+          repo?.defaultBranch ?? 'main',
+          provider.harnessType,
+          provider.harnessType,
+          'runner_session_missing_recovered',
+        );
+      } else if (
+        !previousProvider &&
+        !existingNativeId &&
+        session.parentSessionId &&
+        Object.keys(session.nativeSessionMap).length === 0
+      ) {
+        const existingMessages = await this.deps.sessionStore.listMessages(session.id);
+        if (existingMessages.some((m) => m.role === 'handoff')) {
+          handoffBrief = await this.buildSessionHandoffBrief(
+            session,
+            repo?.defaultBranch ?? 'main',
+            provider.harnessType,
+            provider.harnessType,
+            'forked_follow_up_session',
+          );
+        }
       } else if (previousProvider && previousProvider.id !== provider.id) {
         // Cross-harness or cross-provider switch (mid-session switch OR auto-failover!)
         const reason = lastFailoverReason
@@ -1159,6 +1516,37 @@ export class SessionOrchestrator {
         });
 
         return 'completed';
+      }
+
+      // Stale native CLI session recovery: if `--resume <externalSessionId>` failed because
+      // the runner lost its local conversation state (e.g. pod restart), clear the stale ID
+      // without penalizing provider quota health and immediately retry using a handoff brief.
+      if (
+        externalSessionId &&
+        !recoveredStaleResume &&
+        (result.errorCode === 'session_not_found' ||
+          isMissingNativeSessionErrorMessage(result.error))
+      ) {
+        recoveredStaleResume = true;
+        forceRecoveryHandoff = true;
+
+        const clearedNativeMap = { ...session.nativeSessionMap };
+        delete clearedNativeMap[provider.id];
+        await this.deps.sessionStore.update(session.id, {
+          nativeSessionMap: clearedNativeMap,
+        });
+
+        this.deps.eventBus.publish(sessionId, {
+          type: 'session_notice',
+          sessionId: session.id,
+          turnId: work.turnId,
+          timestamp: this.getNow().toISOString(),
+          kind: 'session_recovered',
+          summary: 'Previous runner conversation was missing; resumed from session history.',
+          ...(result.error ? { detail: result.error } : {}),
+        });
+
+        continue;
       }
 
       // Failed turn -> classify for automatic 503/429 failover
