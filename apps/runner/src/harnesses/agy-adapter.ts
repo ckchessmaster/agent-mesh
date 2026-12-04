@@ -55,7 +55,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
     if (isAutopilotMode(request.mode)) {
       args.push('--mode', 'auto', '--dangerously-skip-permissions');
     } else {
-      args.push('--mode', 'plan');
+      args.push('--mode', 'plan', '--dangerously-skip-permissions');
     }
 
     args.push('--output-format', 'stream-json', '-p', prompt);
@@ -357,9 +357,11 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
           if (stepType === 'tool') {
             const toolName = asString(step.tool_name) ?? 'tool';
             const toolInfo = asRecord(step.tool_info);
+            const toolInfoErrorRec = asRecord(toolInfo?.error);
             const stepErrorRec = asRecord(step.error);
             const extractedError =
               asString(toolInfo?.error) ??
+              asString(toolInfoErrorRec?.message) ??
               asString(toolInfo?.error_message) ??
               asString(step.error_message) ??
               asString(stepErrorRec?.message) ??
@@ -502,31 +504,56 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
         }
 
         if (evName === 'result' || evName === 'usage' || evName === 'done') {
-          if (root.usage) {
-            recordUsage(root.usage);
+          const nestedResult = asRecord(root.result);
+          const payload = nestedResult ?? root;
+
+          const usageCandidate = payload.usage ?? root.usage;
+          if (usageCandidate) {
+            recordUsage(usageCandidate);
             emitUsageOnce();
           }
           commitCurrentStep();
-          const finalContent = asString(root.result) ?? asString(root.content);
+          const finalContent =
+            asString(payload.response) ??
+            asString(root.result) ??
+            asString(payload.content);
           if (finalContent && completedSteps.length === 0) {
             emitTextDelta(finalContent);
             commitCurrentStep();
           }
-          const resultStatus = asString(root.status)?.toLowerCase();
+          const resultStatus =
+            asString(payload.status)?.toLowerCase() ??
+            asString(root.status)?.toLowerCase();
           if (
+            payload.is_error === true ||
             root.is_error === true ||
             resultStatus === 'error' ||
             resultStatus === 'failed' ||
-            Boolean(root.error)
+            Boolean(payload.error)
           ) {
-            const errRec = asRecord(root.error);
+            const errRec = asRecord(payload.error);
             errorMessage =
               asString(errRec?.message) ??
-              asString(root.error) ??
-              asString(root.error_message) ??
-              asString(root.message) ??
+              asString(payload.error) ??
+              asString(payload.error_message) ??
+              asString(payload.message) ??
               errorMessage ??
               'Agy CLI error';
+          } else if (
+            Array.isArray(payload.denied_actions) &&
+            payload.denied_actions.length > 0 &&
+            !finalContent &&
+            completedSteps.length === 0 &&
+            !errorMessage
+          ) {
+            const deniedLabels = payload.denied_actions
+              .map((entry) => {
+                const rec = asRecord(entry);
+                return asString(rec?.display_name) ?? asString(rec?.action);
+              })
+              .filter((v): v is string => Boolean(v && v.trim()));
+            const detail = deniedLabels.length > 0 ? deniedLabels.join(', ') : 'tool permission';
+            errorMessage = `Agy denied permission for ${detail} in headless mode`;
           }
           return;
         }

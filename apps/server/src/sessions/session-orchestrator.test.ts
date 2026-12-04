@@ -1524,6 +1524,37 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
       expect(failedEvt.error).toContain('simulated db error');
     }
 
+    // Simulate a normal turn failure (e.g. runner failure) -> persists durable system message
+    mockRunner.setHandler(async (input) => ({
+      type: 'turn_result',
+      requestId: 'mock-fail-unrecoverable',
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      status: 'failed',
+      error: 'Tool execution failed',
+      errorCode: 'process_error',
+      durationMs: 50,
+    }));
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${s2.id}/messages`,
+      headers,
+      payload: { content: 'Trigger runner failure' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(s2.id);
+
+    const s2Detail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${s2.id}`,
+      headers,
+    });
+    expect(s2Detail.statusCode).toBe(200);
+    const s2Messages = s2Detail.json().messages as Array<{ role: string; content: string }>;
+    expect(s2Messages.some((m) => m.role === 'system' && m.content.includes('Tool execution failed'))).toBe(
+      true,
+    );
+
     await app.close();
   });
 });
