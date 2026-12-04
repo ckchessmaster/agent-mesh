@@ -567,5 +567,45 @@ describe('shared Zod contracts', () => {
     expect(isCustomEndpointBaseUrl('https://api.anthropic.com')).toBe(false);
     expect(isCustomEndpointBaseUrl('https://api.githubcopilot.com')).toBe(false);
     expect(isCustomEndpointBaseUrl('https://generativelanguage.googleapis.com/v1beta')).toBe(false);
+
+    const cmdProbes = ServerToRunnerMessageSchema.parse({
+      type: 'sync_provider_probes',
+      targets: [
+        {
+          accountId: 'spence-ai',
+          name: 'Spence AI',
+          harness: 'codex',
+          baseUrl: null,
+          healthCheckCommand: ['aip', 'status'],
+        },
+      ],
+    });
+    expect(cmdProbes.type).toBe('sync_provider_probes');
+
+    const syncCompanions = ServerToRunnerMessageSchema.parse({
+      type: 'sync_companions',
+      companions: [
+        {
+          id: 'comp-aip',
+          name: 'aip',
+          binary: 'aip',
+          authCheckCommand: ['aip', 'status'],
+          modelsCommand: ['aip', 'models'],
+          healthCheckCommand: ['aip', 'status'],
+          stateDirs: ['.aip'],
+        },
+      ],
+    });
+    expect(syncCompanions.type).toBe('sync_companions');
+
+    const discoverCompanion = ServerToRunnerMessageSchema.parse({
+      type: 'discover_models_request',
+      requestId: 'req_disc_comp',
+      harness: 'codex',
+      companionLinked: true,
+      companionName: 'aip',
+      modelsCommand: ['aip', 'models'],
+    });
+    expect(discoverCompanion.type).toBe('discover_models_request');
   });
 });

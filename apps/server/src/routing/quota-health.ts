@@ -4,27 +4,50 @@ import {
   type ProviderHealthReportItem,
   type ProviderHealthState,
 } from '@agentmesh/shared';
+import { resolveCompanionHealthCommand, type CliCompanionDto } from './companion-store.js';
 import type { ProviderAccountDto, ProviderAccountStore } from './provider-store.js';
 import type { ProviderUsageStats, UsageOutcome } from './usage-store.js';
 
 export function buildProviderHealthProbeTargets(
   providers: readonly ProviderAccountDto[],
+  companions: readonly CliCompanionDto[] = [],
 ): ProviderHealthProbeTarget[] {
+  const companionById = new Map<string, CliCompanionDto>();
+  for (const c of companions) {
+    if (c.enabled) {
+      companionById.set(c.id, c);
+    }
+  }
+
   const targets: ProviderHealthProbeTarget[] = [];
   for (const provider of providers) {
-    if (!provider.enabled || !provider.baseUrl) {
+    if (!provider.enabled) {
       continue;
     }
-    const baseUrl = provider.baseUrl.trim();
-    if (!isCustomEndpointBaseUrl(baseUrl)) {
+    const trimmedBaseUrl = provider.baseUrl?.trim() ?? '';
+    if (trimmedBaseUrl && isCustomEndpointBaseUrl(trimmedBaseUrl)) {
+      targets.push({
+        accountId: provider.id,
+        name: provider.name,
+        harness: provider.harnessType,
+        baseUrl: trimmedBaseUrl,
+      });
       continue;
     }
-    targets.push({
-      accountId: provider.id,
-      name: provider.name,
-      harness: provider.harnessType,
-      baseUrl,
-    });
+
+    if (provider.companionId) {
+      const companion = companionById.get(provider.companionId);
+      const healthCmd = resolveCompanionHealthCommand(companion);
+      if (healthCmd && healthCmd.length > 0) {
+        targets.push({
+          accountId: provider.id,
+          name: provider.name,
+          harness: provider.harnessType,
+          baseUrl: null,
+          healthCheckCommand: healthCmd,
+        });
+      }
+    }
   }
   return targets;
 }

@@ -60,6 +60,10 @@ export interface DiscoverCliModelsOptions {
   cliProfile?: string | null;
   baseUrl?: string | null;
   apiKey?: string | null;
+  modelsCommand?: readonly string[];
+  companionName?: string | null;
+  companionLinked?: boolean;
+  allowedWrapperBinaries?: readonly string[];
   stateRoot: string;
   baseEnv?: NodeJS.ProcessEnv;
   execFileImpl?: ExecFileFn;
@@ -1441,6 +1445,109 @@ export function parseAgyModelsOutput(stdout: string): DiscoveredModel[] {
 }
 
 /**
+ * Parses output from a CLI companion's custom models command (e.g. `aip models`).
+ * Supports JSON arrays/objects, table formats, and newline-separated model IDs.
+ */
+export function parseCompanionModelsOutput(stdout: string): DiscoveredModel[] {
+  return parseAgyModelsOutput(stdout);
+}
+
+function isCompanionBinaryAllowed(
+  binary: string,
+  allowedBinaries?: readonly string[],
+): boolean {
+  if (!allowedBinaries || allowedBinaries.length === 0) {
+    return true;
+  }
+  const allowSet = new Set<string>();
+  for (const entry of allowedBinaries) {
+    const trimmed = entry.trim();
+    if (trimmed && trimmed !== '*') {
+      allowSet.add(trimmed);
+    }
+  }
+  if (allowSet.size === 0) {
+    return true;
+  }
+  return allowSet.has(binary) || allowSet.has(path.basename(binary));
+}
+
+async function discoverModelsFromCompanionCommand(
+  command: readonly string[],
+  companionName: string,
+  allowedBinaries: readonly string[] | undefined,
+  baseEnv: NodeJS.ProcessEnv,
+  execFileImpl: ExecFileFn,
+): Promise<DiscoverCliModelsResult> {
+  if (command.length === 0 || command.length > 16) {
+    return {
+      models: [],
+      requiresAuth: false,
+      detail: `Invalid Models Command configured on companion "${companionName}"`,
+    };
+  }
+  for (const token of command) {
+    if (!isValidCommandToken(token)) {
+      return {
+        models: [],
+        requiresAuth: false,
+        detail: `Invalid token "${token}" in Models Command on companion "${companionName}"`,
+      };
+    }
+  }
+  const binary = command[0]!;
+  if (!isCompanionBinaryAllowed(binary, allowedBinaries)) {
+    return {
+      models: [],
+      requiresAuth: false,
+      detail: `Models Command binary "${binary}" is not permitted by runner allowlist`,
+    };
+  }
+
+  const res = await execFileImpl(binary, command.slice(1), {
+    env: baseEnv,
+    timeoutMs: 10_000,
+  });
+
+  if (res.errorCode === 'ENOENT') {
+    return {
+      models: [],
+      requiresAuth: false,
+      detail: `Companion binary "${binary}" not found on PATH`,
+    };
+  }
+
+  const combined = `${res.stdout}\n${res.stderr}`;
+  if (
+    mentionsSignInRequired(combined) ||
+    /sign\s+in|not\s+logged\s+in|login\s+required/i.test(stripAnsi(combined))
+  ) {
+    return {
+      models: [],
+      requiresAuth: true,
+      detail: stripAnsi(res.stderr || res.stdout).trim() || `Please sign in to ${companionName}`,
+    };
+  }
+
+  const models = parseCompanionModelsOutput(res.stdout);
+  if (res.exitCode !== 0 && models.length === 0) {
+    return {
+      models: [],
+      requiresAuth: false,
+      detail:
+        stripAnsi(res.stderr || res.stdout).trim() ||
+        `${command.join(' ')} exited with code ${res.exitCode}`,
+    };
+  }
+
+  return {
+    models,
+    requiresAuth: false,
+    detail: `Discovered ${models.length} custom model(s) from ${companionName}`,
+  };
+}
+
+/**
  * Parses `codex debug models` JSON output, skipping hidden models (`visibility === 'hide'`).
  */
 export function parseCodexModelsOutput(stdout: string): DiscoveredModel[] {
@@ -1544,6 +1651,25 @@ export async function discoverCliModels(
 
   if (options.baseUrl?.trim()) {
     return discoverModelsFromBaseUrl(options.baseUrl.trim(), options.apiKey, fetchImpl);
+  }
+
+  if (options.modelsCommand && options.modelsCommand.length > 0) {
+    return discoverModelsFromCompanionCommand(
+      options.modelsCommand,
+      options.companionName?.trim() || 'CLI companion',
+      options.allowedWrapperBinaries,
+      baseEnv,
+      execFileImpl,
+    );
+  }
+
+  if (options.companionLinked) {
+    const label = options.companionName?.trim() || 'CLI companion';
+    return {
+      models: [],
+      requiresAuth: false,
+      detail: `No Models Command configured on companion "${label}". Add one (e.g. "aip models") in CLI Companions or enter a Model ID manually.`,
+    };
   }
 
   const env = await buildHarnessAuthEnv({

@@ -463,6 +463,14 @@ export class RunnerDaemon {
       if (checkBin && checkBin !== '*') {
         base.add(checkBin);
       }
+      const modelsBin = c.modelsCommand?.[0]?.trim();
+      if (modelsBin && modelsBin !== '*') {
+        base.add(modelsBin);
+      }
+      const healthBin = c.healthCheckCommand?.[0]?.trim();
+      if (healthBin && healthBin !== '*') {
+        base.add(healthBin);
+      }
     }
     return Array.from(base);
   }
@@ -1272,6 +1280,10 @@ export class RunnerDaemon {
         cliProfile: message.cliProfile,
         baseUrl: message.baseUrl,
         apiKey: message.apiKey,
+        modelsCommand: message.modelsCommand,
+        companionName: message.companionName,
+        companionLinked: message.companionLinked,
+        allowedWrapperBinaries: this.getEffectiveAllowedWrapperBinaries(),
         stateRoot: this.config.stateRoot,
       });
       this.wsClient.send({

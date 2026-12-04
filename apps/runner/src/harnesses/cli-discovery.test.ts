@@ -12,6 +12,7 @@ import {
   discoverCliModels,
   parseAgyModelsOutput,
   parseCodexModelsOutput,
+  parseCompanionModelsOutput,
   parseCopilotConfigModels,
   restoreExtraStateDirs,
   syncCliAuthState,
@@ -730,5 +731,77 @@ Configuration options:
     await restoreExtraStateDirs(stateDir, ['.custom-cli'], freshHome);
     const restoredCustom = await fs.readFile(path.join(freshHome, '.custom-cli', 'auth.json'), 'utf8');
     expect(restoredCustom).toBe('{"user":"bob"}');
+  });
+
+  it('discovers custom models from companion modelsCommand and never falls back to built-in harness models', async () => {
+    const plainModels = parseCompanionModelsOutput(
+      'qwen4-35b-a3b\nqwen3.8-flash-next\nflash-next-abliterated\n',
+    );
+    expect(plainModels.map((m) => m.id)).toEqual([
+      'qwen4-35b-a3b',
+      'qwen3.8-flash-next',
+      'flash-next-abliterated',
+    ]);
+
+    const jsonModels = parseCompanionModelsOutput(
+      JSON.stringify({ data: [{ id: 'qwen4-35b-a3b', name: 'Qwen 4 35B' }] }),
+    );
+    expect(jsonModels).toEqual([
+      { id: 'qwen4-35b-a3b', displayName: 'Qwen 4 35B', description: null, source: 'cli' },
+    ]);
+
+    // 1. With modelsCommand -> returns ONLY companion models
+    const customResult = await discoverCliModels({
+      harness: 'codex',
+      modelsCommand: ['aip', 'models'],
+      companionName: 'aip',
+      companionLinked: true,
+      allowedWrapperBinaries: ['aip'],
+      stateRoot: stateDir,
+      execFileImpl: async () => ({
+        exitCode: 0,
+        stdout: 'qwen4-35b-a3b\nqwen3.8-flash-next\nflash-next-abliterated\n',
+        stderr: '',
+      }),
+    });
+    expect(customResult.requiresAuth).toBe(false);
+    expect(customResult.models.map((m) => m.id)).toEqual([
+      'qwen4-35b-a3b',
+      'qwen3.8-flash-next',
+      'flash-next-abliterated',
+    ]);
+
+    // 2. With companionLinked=true and NO modelsCommand -> returns empty list + hint (no built-in codex models)
+    let cliInvoked = false;
+    const unconfiguredResult = await discoverCliModels({
+      harness: 'codex',
+      companionLinked: true,
+      companionName: 'aip',
+      stateRoot: stateDir,
+      execFileImpl: async () => {
+        cliInvoked = true;
+        return { exitCode: 0, stdout: '', stderr: '' };
+      },
+    });
+    expect(cliInvoked).toBe(false);
+    expect(unconfiguredResult.models).toEqual([]);
+    expect(unconfiguredResult.requiresAuth).toBe(false);
+    expect(unconfiguredResult.detail).toContain('No Models Command configured');
+
+    // 3. When modelsCommand requires sign-in -> sets requiresAuth=true
+    const authNeeded = await discoverCliModels({
+      harness: 'codex',
+      modelsCommand: ['aip', 'models'],
+      companionName: 'aip',
+      companionLinked: true,
+      stateRoot: stateDir,
+      execFileImpl: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Please run aip login to sign in',
+      }),
+    });
+    expect(authNeeded.models).toEqual([]);
+    expect(authNeeded.requiresAuth).toBe(true);
   });
 });

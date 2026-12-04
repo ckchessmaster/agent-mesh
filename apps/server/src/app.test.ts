@@ -830,6 +830,18 @@ describe('Config & Fastify App Factory', () => {
           exitCode: 0,
           output: `installed ${msg.binary}`,
         });
+      } else if (msg.type === 'discover_models_request') {
+        sock.emitFromRunner({
+          type: 'discover_models_result',
+          requestId: msg.requestId,
+          harness: msg.harness,
+          models: [
+            { id: 'spence-model-1', displayName: 'Spence Model 1', source: 'cli' },
+          ],
+          requiresAuth: false,
+          detail: `Discovered via ${msg.companionName ?? 'cli'}`,
+          error: null,
+        });
       }
     });
     app.ctx.runnerHub.attachSocket(mockRunner as unknown as WebSocket);
@@ -855,6 +867,8 @@ describe('Config & Fastify App Factory', () => {
         installCommand: 'curl -fsSL https://example.com/install.sh | sh',
         loginCommand: 'aip login',
         authCheckCommand: 'aip status',
+        modelsCommand: 'aip models',
+        healthCheckCommand: 'aip status',
         stateDirs: ['.aip'],
       },
     });
@@ -865,6 +879,8 @@ describe('Config & Fastify App Factory', () => {
       binary: 'aip',
       loginCommand: 'aip login',
       authCheckCommand: 'aip status',
+      modelsCommand: 'aip models',
+      healthCheckCommand: 'aip status',
       stateDirs: ['.aip'],
       enabled: true,
     });
@@ -918,6 +934,94 @@ describe('Config & Fastify App Factory', () => {
     });
     expect(providerRes.statusCode).toBe(201);
     expect(providerRes.json().provider.companionId).toBe(created.id);
+
+    const probeAfterCreate = mockRunner.sent
+      .filter((m) => m.type === 'sync_provider_probes')
+      .at(-1);
+    expect(probeAfterCreate).toMatchObject({
+      type: 'sync_provider_probes',
+      targets: expect.arrayContaining([
+        expect.objectContaining({
+          accountId: 'aip-codex',
+          baseUrl: null,
+          healthCheckCommand: ['aip', 'status'],
+        }),
+      ]),
+    });
+
+    // Update companion commands and verify sync_provider_probes re-syncs
+    const patchCompRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/companions/${created.id}`,
+      headers,
+      payload: {
+        modelsCommand: 'aip list-models',
+        healthCheckCommand: 'aip health',
+      },
+    });
+    expect(patchCompRes.statusCode).toBe(200);
+    expect(patchCompRes.json().companion).toMatchObject({
+      modelsCommand: 'aip list-models',
+      healthCheckCommand: 'aip health',
+    });
+
+    const probeAfterPatch = mockRunner.sent
+      .filter((m) => m.type === 'sync_provider_probes')
+      .at(-1);
+    expect(probeAfterPatch).toMatchObject({
+      type: 'sync_provider_probes',
+      targets: expect.arrayContaining([
+        expect.objectContaining({
+          accountId: 'aip-codex',
+          baseUrl: null,
+          healthCheckCommand: ['aip', 'health'],
+        }),
+      ]),
+    });
+
+    // Discover models by companionId
+    const discoverByCompanionRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers/discover-models',
+      headers,
+      payload: {
+        harnessType: 'codex',
+        companionId: created.id,
+      },
+    });
+    expect(discoverByCompanionRes.statusCode).toBe(200);
+    const discoverByCompReq = mockRunner.sent
+      .filter((m) => m.type === 'discover_models_request')
+      .at(-1);
+    expect(discoverByCompReq).toMatchObject({
+      type: 'discover_models_request',
+      harness: 'codex',
+      companionLinked: true,
+      companionName: 'AIP',
+      modelsCommand: ['aip', 'list-models'],
+    });
+
+    // Discover models by linked accountId
+    const discoverByAccountRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers/discover-models',
+      headers,
+      payload: {
+        harnessType: 'codex',
+        accountId: 'aip-codex',
+      },
+    });
+    expect(discoverByAccountRes.statusCode).toBe(200);
+    const discoverByAcctReq = mockRunner.sent
+      .filter((m) => m.type === 'discover_models_request')
+      .at(-1);
+    expect(discoverByAcctReq).toMatchObject({
+      type: 'discover_models_request',
+      harness: 'codex',
+      companionLinked: true,
+      companionName: 'AIP',
+      modelsCommand: ['aip', 'list-models'],
+    });
 
     // Delete companion
     const delRes = await app.inject({

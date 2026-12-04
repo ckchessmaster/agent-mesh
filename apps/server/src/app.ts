@@ -262,7 +262,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     if (specs.length > 0) {
       runnerHub.syncCompanions(specs, runnerId);
     }
-    runnerHub.syncProviderProbes(buildProviderHealthProbeTargets(allProviders), runnerId);
+    runnerHub.syncProviderProbes(
+      buildProviderHealthProbeTargets(allProviders, allCompanions),
+      runnerId,
+    );
   });
 
   const sessionStore =
@@ -443,6 +446,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   runnerHub.registerRoutes(app);
   registerCompanionRoutes(app, {
     companionStore,
+    providerStore,
     runnerHub,
   });
   registerProviderRoutes(app, {

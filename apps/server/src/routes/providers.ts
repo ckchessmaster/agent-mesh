@@ -44,6 +44,7 @@ const DiscoverModelsBodySchema = z.object({
   apiKey: z.string().min(1).optional(),
   cliProfile: z.string().min(1).optional(),
   accountId: z.string().min(1).optional(),
+  companionId: z.string().min(1).nullable().optional(),
 });
 
 const WS_OPEN = 1;
@@ -69,8 +70,11 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
   const syncProviderProbesBestEffort = async () => {
     if (!deps.runnerHub) return;
     try {
-      const all = await deps.providerStore.list();
-      deps.runnerHub.syncProviderProbes(buildProviderHealthProbeTargets(all));
+      const [all, companions] = await Promise.all([
+        deps.providerStore.list(),
+        deps.companionStore ? deps.companionStore.list() : Promise.resolve([]),
+      ]);
+      deps.runnerHub.syncProviderProbes(buildProviderHealthProbeTargets(all, companions));
     } catch {
       // Best-effort sync to connected runners
     }
@@ -264,6 +268,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
     let baseUrl = body.baseUrl;
     let apiKey = body.apiKey;
     let cliProfile = body.cliProfile;
+    let companionId = body.companionId;
 
     if (body.accountId) {
       const [existing, creds] = await Promise.all([
@@ -278,6 +283,9 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
       ]);
       if (existing && baseUrl === undefined) {
         baseUrl = existing.baseUrl;
+      }
+      if (existing && companionId === undefined) {
+        companionId = existing.companionId;
       }
       if (creds) {
         if (!apiKey) {
@@ -304,12 +312,28 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
       };
     }
 
+    let companionLinked: boolean | undefined;
+    let companionName: string | undefined;
+    let modelsCommand: string[] | undefined;
+
+    if (!baseUrl?.trim() && companionId && deps.companionStore) {
+      const companion = await deps.companionStore.getById(companionId);
+      if (companion) {
+        companionLinked = true;
+        companionName = companion.name;
+        modelsCommand = parseSafeCommandTokens(companion.modelsCommand);
+      }
+    }
+
     try {
       const result = await deps.runnerHub.discoverModels({
         harness: body.harnessType,
         cliProfile,
         baseUrl,
         apiKey,
+        ...(modelsCommand ? { modelsCommand } : {}),
+        ...(companionName ? { companionName } : {}),
+        ...(companionLinked !== undefined ? { companionLinked } : {}),
       });
       return {
         runnerOnline: true,

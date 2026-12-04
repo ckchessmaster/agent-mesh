@@ -44,6 +44,8 @@ export function createRunnerRuntime(
   const companionMonitor = new CompanionMonitor({
     runnerId: config.runnerId,
     detectCapabilities: options.detectCapabilities,
+    getAllowedWrapperBinaries: () =>
+      daemonRef?.getEffectiveAllowedWrapperBinaries() ?? config.allowedWrapperBinaries,
     probeOnStart: false,
     sendReport: (message) => {
       return daemonRef?.wsClient.send(message) ?? false;

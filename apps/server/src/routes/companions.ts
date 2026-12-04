@@ -6,21 +6,29 @@ import {
   companionDtoToProbeSpec,
   type CliCompanionStore,
 } from '../routing/companion-store.js';
+import type { ProviderAccountStore } from '../routing/provider-store.js';
+import { buildProviderHealthProbeTargets } from '../routing/quota-health.js';
 import type { RunnerHub } from '../runner/runner-hub.js';
 
 export interface CompanionRoutesDeps {
   companionStore: CliCompanionStore;
+  providerStore?: ProviderAccountStore;
   runnerHub?: RunnerHub;
 }
 
 async function syncEnabledCompanionsToRunners(
   companionStore: CliCompanionStore,
   runnerHub?: RunnerHub,
+  providerStore?: ProviderAccountStore,
 ): Promise<void> {
   if (!runnerHub || !runnerHub.hasOnlineRunner()) return;
   const all = await companionStore.list();
   const specs = all.filter((c) => c.enabled).map(companionDtoToProbeSpec);
   runnerHub.syncCompanions(specs);
+  if (providerStore) {
+    const allProviders = await providerStore.list();
+    runnerHub.syncProviderProbes(buildProviderHealthProbeTargets(allProviders, all));
+  }
 }
 
 export function registerCompanionRoutes(
@@ -36,7 +44,11 @@ export function registerCompanionRoutes(
     const body = CreateCliCompanionBodySchema.parse(request.body);
     try {
       const companion = await deps.companionStore.create(body);
-      await syncEnabledCompanionsToRunners(deps.companionStore, deps.runnerHub).catch(() => {});
+      await syncEnabledCompanionsToRunners(
+        deps.companionStore,
+        deps.runnerHub,
+        deps.providerStore,
+      ).catch(() => {});
       return reply.code(201).send({ companion });
     } catch (err) {
       if (err instanceof CompanionConflictError) {
@@ -46,15 +58,19 @@ export function registerCompanionRoutes(
     }
   });
 
-  app.patch('/api/companions/:id', async (request, reply) => {
-    const { id } = request.params as { id: string };
+  app.patch<{ Params: { id: string } }>('/api/companions/:id', async (request, reply) => {
+    const { id } = request.params;
     const body = UpdateCliCompanionBodySchema.parse(request.body);
     try {
       const companion = await deps.companionStore.update(id, body);
       if (!companion) {
         return reply.code(404).send({ error: `CLI companion "${id}" not found` });
       }
-      await syncEnabledCompanionsToRunners(deps.companionStore, deps.runnerHub).catch(() => {});
+      await syncEnabledCompanionsToRunners(
+        deps.companionStore,
+        deps.runnerHub,
+        deps.providerStore,
+      ).catch(() => {});
       return { companion };
     } catch (err) {
       if (err instanceof CompanionConflictError) {
@@ -64,13 +80,17 @@ export function registerCompanionRoutes(
     }
   });
 
-  app.delete('/api/companions/:id', async (request, reply) => {
-    const { id } = request.params as { id: string };
+  app.delete<{ Params: { id: string } }>('/api/companions/:id', async (request, reply) => {
+    const { id } = request.params;
     const deleted = await deps.companionStore.delete(id);
     if (!deleted) {
       return reply.code(404).send({ error: `CLI companion "${id}" not found` });
     }
-    await syncEnabledCompanionsToRunners(deps.companionStore, deps.runnerHub).catch(() => {});
+    await syncEnabledCompanionsToRunners(
+      deps.companionStore,
+      deps.runnerHub,
+      deps.providerStore,
+    ).catch(() => {});
     return reply.code(204).send();
   });
 

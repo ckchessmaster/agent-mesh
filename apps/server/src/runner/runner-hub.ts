@@ -169,6 +169,9 @@ export interface RunnerDispatcher {
     cliProfile?: string;
     baseUrl?: string | null;
     apiKey?: string;
+    modelsCommand?: string[];
+    companionName?: string;
+    companionLinked?: boolean;
     runnerId?: string;
     timeoutMs?: number;
   }): Promise<{
@@ -1094,6 +1097,9 @@ export class RunnerHub implements RunnerDispatcher {
     cliProfile?: string;
     baseUrl?: string | null;
     apiKey?: string;
+    modelsCommand?: string[];
+    companionName?: string;
+    companionLinked?: boolean;
     runnerId?: string;
     timeoutMs?: number;
   }): Promise<{
@@ -1134,6 +1140,13 @@ export class RunnerHub implements RunnerDispatcher {
           ...(params.cliProfile ? { cliProfile: params.cliProfile } : {}),
           ...(params.baseUrl !== undefined ? { baseUrl: params.baseUrl } : {}),
           ...(params.apiKey ? { apiKey: params.apiKey } : {}),
+          ...(params.modelsCommand && params.modelsCommand.length > 0
+            ? { modelsCommand: params.modelsCommand }
+            : {}),
+          ...(params.companionName ? { companionName: params.companionName } : {}),
+          ...(params.companionLinked !== undefined
+            ? { companionLinked: params.companionLinked }
+            : {}),
         });
       } catch (err) {
         clearTimeout(timer);

@@ -132,6 +132,8 @@ export const CreateCliCompanionBodySchema = z.object({
   installCommand: optionalTrimmedString,
   loginCommand: optionalSafeCommandSchema,
   authCheckCommand: optionalSafeCommandSchema,
+  modelsCommand: optionalSafeCommandSchema,
+  healthCheckCommand: optionalSafeCommandSchema,
   quotaCommand: optionalSafeCommandSchema,
   quotaRegex: optionalRegexSchema,
   quotaLabel: optionalTrimmedString,
@@ -150,6 +152,8 @@ export const UpdateCliCompanionBodySchema = z.object({
   installCommand: optionalTrimmedString,
   loginCommand: optionalSafeCommandSchema,
   authCheckCommand: optionalSafeCommandSchema,
+  modelsCommand: optionalSafeCommandSchema,
+  healthCheckCommand: optionalSafeCommandSchema,
   quotaCommand: optionalSafeCommandSchema,
   quotaRegex: optionalRegexSchema,
   quotaLabel: optionalTrimmedString,
@@ -169,6 +173,8 @@ export interface CliCompanionDto {
   installCommand: string | null;
   loginCommand: string | null;
   authCheckCommand: string | null;
+  modelsCommand: string | null;
+  healthCheckCommand: string | null;
   quotaCommand: string | null;
   quotaRegex: string | null;
   quotaLabel: string | null;
@@ -198,6 +204,8 @@ export interface CliCompanionStore {
 export function companionDtoToProbeSpec(companion: CliCompanionDto): CompanionProbeSpec {
   const loginTokens = parseSafeCommandTokens(companion.loginCommand);
   const authCheckTokens = parseSafeCommandTokens(companion.authCheckCommand);
+  const modelsTokens = parseSafeCommandTokens(companion.modelsCommand);
+  const healthCheckTokens = parseSafeCommandTokens(companion.healthCheckCommand);
   return {
     id: companion.id,
     name: companion.name,
@@ -205,8 +213,24 @@ export function companionDtoToProbeSpec(companion: CliCompanionDto): CompanionPr
     ...(companion.installCommand ? { installCommand: companion.installCommand } : {}),
     ...(loginTokens ? { loginCommand: loginTokens } : {}),
     ...(authCheckTokens ? { authCheckCommand: authCheckTokens } : {}),
+    ...(modelsTokens ? { modelsCommand: modelsTokens } : {}),
+    ...(healthCheckTokens ? { healthCheckCommand: healthCheckTokens } : {}),
     stateDirs: companion.stateDirs,
   };
+}
+
+export function resolveCompanionHealthCommand(
+  companion:
+    | Pick<CliCompanionDto, 'healthCheckCommand' | 'authCheckCommand' | 'modelsCommand'>
+    | null
+    | undefined,
+): string[] | undefined {
+  if (!companion) return undefined;
+  return (
+    parseSafeCommandTokens(companion.healthCheckCommand) ??
+    parseSafeCommandTokens(companion.authCheckCommand) ??
+    parseSafeCommandTokens(companion.modelsCommand)
+  );
 }
 
 function toIsoStringSafe(value: Date | string | null | undefined, fallback: Date): string {
@@ -224,6 +248,8 @@ function rowToDto(row: CliCompanionRow): CliCompanionDto {
     installCommand: row.installCommand ?? null,
     loginCommand: row.loginCommand ?? null,
     authCheckCommand: row.authCheckCommand ?? null,
+    modelsCommand: row.modelsCommand ?? null,
+    healthCheckCommand: row.healthCheckCommand ?? null,
     quotaCommand: row.quotaCommand ?? null,
     quotaRegex: row.quotaRegex ?? null,
     quotaLabel: row.quotaLabel ?? null,
@@ -278,6 +304,8 @@ export class DrizzleCliCompanionStore implements CliCompanionStore {
           installCommand: input.installCommand ?? null,
           loginCommand: input.loginCommand ?? null,
           authCheckCommand: input.authCheckCommand ?? null,
+          modelsCommand: input.modelsCommand ?? null,
+          healthCheckCommand: input.healthCheckCommand ?? null,
           quotaCommand: input.quotaCommand ?? null,
           quotaRegex: input.quotaRegex ?? null,
           quotaLabel: input.quotaLabel ?? null,
@@ -310,6 +338,10 @@ export class DrizzleCliCompanionStore implements CliCompanionStore {
     if (input.installCommand !== undefined) patch.installCommand = input.installCommand;
     if (input.loginCommand !== undefined) patch.loginCommand = input.loginCommand;
     if (input.authCheckCommand !== undefined) patch.authCheckCommand = input.authCheckCommand;
+    if (input.modelsCommand !== undefined) patch.modelsCommand = input.modelsCommand;
+    if (input.healthCheckCommand !== undefined) {
+      patch.healthCheckCommand = input.healthCheckCommand;
+    }
     if (input.quotaCommand !== undefined) patch.quotaCommand = input.quotaCommand;
     if (input.quotaRegex !== undefined) patch.quotaRegex = input.quotaRegex;
     if (input.quotaLabel !== undefined) patch.quotaLabel = input.quotaLabel;
@@ -373,6 +405,8 @@ export class InMemoryCliCompanionStore implements CliCompanionStore {
       installCommand: input.installCommand ?? null,
       loginCommand: input.loginCommand ?? null,
       authCheckCommand: input.authCheckCommand ?? null,
+      modelsCommand: input.modelsCommand ?? null,
+      healthCheckCommand: input.healthCheckCommand ?? null,
       quotaCommand: input.quotaCommand ?? null,
       quotaRegex: input.quotaRegex ?? null,
       quotaLabel: input.quotaLabel ?? null,
@@ -405,6 +439,12 @@ export class InMemoryCliCompanionStore implements CliCompanionStore {
       loginCommand: input.loginCommand !== undefined ? input.loginCommand : existing.loginCommand,
       authCheckCommand:
         input.authCheckCommand !== undefined ? input.authCheckCommand : existing.authCheckCommand,
+      modelsCommand:
+        input.modelsCommand !== undefined ? input.modelsCommand : existing.modelsCommand,
+      healthCheckCommand:
+        input.healthCheckCommand !== undefined
+          ? input.healthCheckCommand
+          : existing.healthCheckCommand,
       quotaCommand: input.quotaCommand !== undefined ? input.quotaCommand : existing.quotaCommand,
       quotaRegex: input.quotaRegex !== undefined ? input.quotaRegex : existing.quotaRegex,
       quotaLabel: input.quotaLabel !== undefined ? input.quotaLabel : existing.quotaLabel,

@@ -3,6 +3,7 @@ import type {
   HarnessType,
   TurnUsageSummary,
 } from '@agentmesh/shared';
+import type { execInProcessGroup } from '../process/kill-tree.js';
 import type {
   TurnEventCallback,
   TurnExecutionRequest,
@@ -113,6 +114,7 @@ export interface HarnessExecutorOptions {
   fetchImpl?: typeof fetch;
   enableBaseUrlPreflight?: boolean;
   preflightTimeoutMs?: number;
+  preflightExecImpl?: typeof execInProcessGroup;
   logger?: HarnessExecutorLogger;
 }
 

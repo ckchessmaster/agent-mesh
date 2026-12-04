@@ -90,6 +90,8 @@ export const cliCompanions = pgTable(
     installCommand: text('install_command'),
     loginCommand: text('login_command'),
     authCheckCommand: text('auth_check_command'),
+    modelsCommand: text('models_command'),
+    healthCheckCommand: text('health_check_command'),
     quotaCommand: text('quota_command'),
     quotaRegex: text('quota_regex'),
     quotaLabel: text('quota_label'),

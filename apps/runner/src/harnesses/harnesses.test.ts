@@ -1746,4 +1746,103 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(cloudRes.status).toBe('completed');
     expect(cloudFetch).not.toHaveBeenCalled();
   });
+
+  it('pre-flight healthCheckCommand fails fast on unreachable or unauthenticated companion, and proceeds on exit 0', async () => {
+    const markerFile = path.join(rootDir, 'cmd-preflight-cli-ran.txt');
+    const stubBin = await writeStubCli(
+      binDir,
+      'preflight-cmd-codex',
+      `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(markerFile)}, 'ran');
+      process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'ok' } }) + '\\n');
+      `,
+    );
+
+    // 1. Companion command fails with transport error -> companion_offline (503) without spawning CLI
+    const offlineExec = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { codex: stubBin },
+      allowedWrapperBinaries: ['aip'],
+      enableBaseUrlPreflight: true,
+      preflightExecImpl: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Connection failed: error sending request',
+        timedOut: false,
+        aborted: false,
+      }),
+    });
+    const offlineRes = await offlineExec.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        baseUrl: null,
+        healthCheckCommand: ['aip', 'status'],
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(offlineRes).toMatchObject({
+      status: 'failed',
+      errorCode: 'companion_offline',
+      httpStatus: 503,
+    });
+    await expect(fs.access(markerFile)).rejects.toThrow();
+
+    // 2. Companion command reports not logged in -> auth_failed (401) without spawning CLI
+    const authExec = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { codex: stubBin },
+      allowedWrapperBinaries: ['aip'],
+      enableBaseUrlPreflight: true,
+      preflightExecImpl: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Not logged in. Please sign in.',
+        timedOut: false,
+        aborted: false,
+      }),
+    });
+    const authRes = await authExec.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        baseUrl: null,
+        healthCheckCommand: ['aip', 'status'],
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(authRes).toMatchObject({
+      status: 'failed',
+      errorCode: 'auth_failed',
+      httpStatus: 401,
+    });
+    await expect(fs.access(markerFile)).rejects.toThrow();
+
+    // 3. Companion command exits 0 -> proceeds to spawn CLI
+    const okExec = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { codex: stubBin },
+      allowedWrapperBinaries: ['aip'],
+      enableBaseUrlPreflight: true,
+      preflightExecImpl: async () => ({
+        exitCode: 0,
+        stdout: 'signed in',
+        stderr: '',
+        timedOut: false,
+        aborted: false,
+      }),
+    });
+    const okRes = await okExec.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        baseUrl: null,
+        healthCheckCommand: ['aip', 'status'],
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(okRes.status).toBe('completed');
+    await expect(fs.access(markerFile)).resolves.toBeUndefined();
+  });
 });
