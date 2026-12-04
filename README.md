@@ -4,7 +4,7 @@ AgentMesh v3 is a lean, TypeScript-native multi-harness AI coding workspace runn
 
 - **Control Plane (`server`)**: Node 22 + Fastify + Drizzle PostgreSQL + S3 attachments + Authentik OIDC + Smart Model Router (503/429 failover & scheduled work-hours windows) + Ship Loop + Web Push.
 - **Chat PWA (`web`)**: React 19 + Vite + Tailwind served by unprivileged, read-only-rootfs `nginx` with SSE streaming (`proxy_buffering off`), WebSocket proxy, and Service Worker push notifications.
-- **Warm Pooled Runner (`runner`)**: Always-warm single pod with a shared 30Gi Longhorn PVC, per-session git worktrees, all 4 coding CLIs (`agy`, `copilot`, `claude`, `codex`), optional Tailscale + `aip` companion sidecar, and strict read-only Homelab K8s diagnostics (`homelab-pods`, `homelab-logs`, `homelab-loki`).
+- **Warm Pooled Runner (`runner`)**: Always-warm single pod with a shared 30Gi Longhorn PVC, per-session git worktrees, all 4 coding CLIs (`agy`, `copilot`, `claude`, `codex`), optional Tailscale sidecar, DB-managed CLI companions, and strict read-only Homelab K8s diagnostics (`homelab-pods`, `homelab-logs`, `homelab-loki`).
 
 ---
 
@@ -95,22 +95,18 @@ helm upgrade --install agent-mesh deploy/helm/agent-mesh \
   --set server.config.s3.endpoint="http://seaweedfs.storage.svc.cluster.local:8333"
 ```
 
-### Optional: Enabling Tailscale & `aip` Companion
+### Optional: Enabling Tailscale Sidecar
 
-If you want the runner pod to join your tailnet and run a local inference proxy companion (such as `aip`), first ensure `TS_AUTHKEY` is present in the `agent-mesh-secrets` Kubernetes Secret before enabling `runner.tailscale.enabled=true` (otherwise the Tailscale sidecar will fail with `CreateContainerConfigError`). Also provide `runner.companion.setup` to install the companion binary if it is not pre-installed in the runner image:
+If you want the runner pod to join your tailnet (for example to reach homelab/Spence GPU endpoints or Tailscale-hosted CLI companions), first ensure `TS_AUTHKEY` is present in the `agent-mesh-secrets` Kubernetes Secret before enabling `runner.tailscale.enabled=true` (otherwise the Tailscale sidecar will fail with `CreateContainerConfigError`). Tailscale runtime state is persisted on the runner PVC under `.state/tailscale` (`TS_KUBE_SECRET=""`), so no extra Kubernetes Secret RBAC is required:
 
 ```bash
 helm upgrade --install agent-mesh deploy/helm/agent-mesh \
   --namespace agent-mesh \
   --reuse-values \
-  --set runner.tailscale.enabled=true \
-  --set runner.companion.setup="curl -fsSL https://example.com/install-aip.sh | sh" \
-  --set runner.companion.command="aip proxy 11434" \
-  --set runner.companion.port="11434" \
-  --set runner.companion.aipUrl="http://127.0.0.1:11434"
+  --set runner.tailscale.enabled=true
 ```
 
-#### Wrapper Mode & DB-Managed CLI Companions (e.g. `aip codex` / `aip claude` over Tailscale)
+#### DB-Managed CLI Companions (e.g. `aip codex` / `aip claude` over Tailscale)
 
 You can configure any number of custom wrapper CLIs directly in the Web UI without Helm upgrades or pod restarts (controlled by `runner.allowDbCompanions: true`, the default):
 
@@ -119,7 +115,7 @@ You can configure any number of custom wrapper CLIs directly in the Web UI witho
 3. Click **Install** (or let the runner auto-install when missing) and **Sign in** to authenticate interactively in the browser. Auth state and `~/.local/bin` persist under `/workspaces/.state/`.
 4. Add or edit a Provider Account and select the **CLI Companion** (with optional per-provider **CLI Wrapper Override** or **Quota Command / Regex** overrides). Turns automatically run as `<binary> codex ...` / `<binary> claude ...` and live companion quota appears in the provider's **Remaining Quota** bar.
 
-> **Security & Legacy Helm Fallback**: Set `runner.allowDbCompanions=false` to disable DB-managed companions on a runner, or set `runner.allowedWrapperBinaries` to restrict permitted binaries explicitly. Existing Helm `runner.companion.*` values remain supported for backward compatibility and background proxy daemons.
+> **Security**: Set `runner.allowDbCompanions=false` to disable DB-managed companions on a runner, or set `runner.allowedWrapperBinaries` to restrict permitted binaries explicitly.
 
 Or install directly from the published GHCR OCI chart after tagging a `v3.*` release:
 

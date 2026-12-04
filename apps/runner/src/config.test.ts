@@ -14,7 +14,8 @@ describe('loadRunnerConfig', () => {
     expect(config.maxConcurrentTurns).toBe(4);
     expect(config.worktreeTtlHours).toBe(72);
     expect(config.heartbeatIntervalMs).toBe(15_000);
-    expect(config.aipCompanionUrl).toBeUndefined();
+    expect(config.allowDbCompanions).toBe(true);
+    expect(config.allowedWrapperBinaries).toEqual([]);
   });
 
   it('parses and coerces explicit env variables', () => {
@@ -26,7 +27,8 @@ describe('loadRunnerConfig', () => {
       MAX_CONCURRENT_TURNS: '8',
       WORKTREE_TTL_HOURS: '24',
       HEARTBEAT_INTERVAL_MS: '5000',
-      AIP_COMPANION_URL: 'http://127.0.0.1:11434',
+      ALLOW_DB_COMPANIONS: 'false',
+      ALLOWED_WRAPPER_BINARIES: 'aip, custom-cli',
     });
 
     expect(config.serverWsUrl).toBe('wss://mesh.example.com/ws/runner');
@@ -37,7 +39,8 @@ describe('loadRunnerConfig', () => {
     expect(config.maxConcurrentTurns).toBe(8);
     expect(config.worktreeTtlHours).toBe(24);
     expect(config.heartbeatIntervalMs).toBe(5_000);
-    expect(config.aipCompanionUrl).toBe('http://127.0.0.1:11434');
+    expect(config.allowDbCompanions).toBe(false);
+    expect(config.allowedWrapperBinaries).toEqual(['aip', 'custom-cli']);
   });
 
   it('rejects non-WebSocket SERVER_WS_URL protocols', () => {

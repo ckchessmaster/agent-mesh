@@ -2,11 +2,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 
-const optionalUrlSchema = z.preprocess(
-  (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
-  z.string().url().optional(),
-);
-
 const optionalNonEmptyString = z.preprocess(
   (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
   z.string().trim().min(1).optional(),
@@ -57,11 +52,6 @@ export const RunnerEnvSchema = z.object({
   MAX_CONCURRENT_TURNS: z.coerce.number().int().positive().default(4),
   WORKTREE_TTL_HOURS: z.coerce.number().nonnegative().default(72),
   HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(15_000),
-  AIP_COMPANION_URL: optionalUrlSchema,
-  COMPANION_NAME: optionalNonEmptyString,
-  COMPANION_COMMAND: optionalNonEmptyString,
-  COMPANION_LOGIN_COMMAND: optionalNonEmptyString,
-  COMPANION_AUTH_CHECK_COMMAND: optionalNonEmptyString,
   ALLOWED_WRAPPER_BINARIES: optionalNonEmptyString,
   ALLOW_DB_COMPANIONS: optionalBooleanTrueDefault,
 });
@@ -77,10 +67,6 @@ export interface RunnerConfig {
   maxConcurrentTurns: number;
   worktreeTtlHours: number;
   heartbeatIntervalMs: number;
-  aipCompanionUrl?: string;
-  companionName?: string;
-  companionLoginCommand?: string[];
-  companionAuthCheckCommand?: string[];
   allowedWrapperBinaries: string[];
   allowDbCompanions: boolean;
   hasExplicitWrapperAllowlist: boolean;
@@ -96,18 +82,6 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
       : path.join(workspacesRoot, '.state'));
   const runnerId = parsed.RUNNER_ID ?? (os.hostname() || 'runner-local');
 
-  const companionLoginCommand = parseCommandTokens(parsed.COMPANION_LOGIN_COMMAND);
-  const companionAuthCheckCommand = parseCommandTokens(parsed.COMPANION_AUTH_CHECK_COMMAND);
-  const companionCommandTokens = parseCommandTokens(parsed.COMPANION_COMMAND);
-
-  const inferredBinary = companionLoginCommand?.[0]
-    ? path.basename(companionLoginCommand[0])
-    : companionCommandTokens?.[0]
-      ? path.basename(companionCommandTokens[0])
-      : undefined;
-
-  const companionName = parsed.COMPANION_NAME ?? inferredBinary;
-
   const hasExplicitWrapperAllowlist = Boolean(parsed.ALLOWED_WRAPPER_BINARIES);
   const allowSet = new Set<string>();
   if (parsed.ALLOWED_WRAPPER_BINARIES) {
@@ -117,9 +91,6 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
         allowSet.add(token);
       }
     }
-  }
-  if (inferredBinary && inferredBinary !== '*' && isValidCommandToken(inferredBinary)) {
-    allowSet.add(inferredBinary);
   }
 
   return {
@@ -131,10 +102,6 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
     maxConcurrentTurns: parsed.MAX_CONCURRENT_TURNS,
     worktreeTtlHours: parsed.WORKTREE_TTL_HOURS,
     heartbeatIntervalMs: parsed.HEARTBEAT_INTERVAL_MS,
-    ...(parsed.AIP_COMPANION_URL ? { aipCompanionUrl: parsed.AIP_COMPANION_URL } : {}),
-    ...(companionName ? { companionName } : {}),
-    ...(companionLoginCommand ? { companionLoginCommand } : {}),
-    ...(companionAuthCheckCommand ? { companionAuthCheckCommand } : {}),
     allowedWrapperBinaries: Array.from(allowSet),
     allowDbCompanions: parsed.ALLOW_DB_COMPANIONS,
     hasExplicitWrapperAllowlist,

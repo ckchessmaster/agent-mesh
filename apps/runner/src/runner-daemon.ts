@@ -21,7 +21,6 @@ import {
   buildCliLoginLaunchSpec,
   buildCompanionLoginLaunchSpec,
   checkCliAuthStatus,
-  checkCompanionAuthStatus,
   checkCompanionsAuthStatus,
   discoverCliModels,
   installCompanion,
@@ -151,7 +150,6 @@ export interface RunnerDaemonOptions {
   shipActionHandler?: ShipActionHandler;
   detectCapabilities?: CapabilityDetector;
   checkCliAuthStatusImpl?: typeof checkCliAuthStatus;
-  checkCompanionAuthStatusImpl?: typeof checkCompanionAuthStatus;
   checkCompanionsAuthStatusImpl?: typeof checkCompanionsAuthStatus;
   installCompanionImpl?: typeof installCompanion;
   isCompanionBinaryAvailableImpl?: typeof isCompanionBinaryAvailable;
@@ -344,7 +342,6 @@ export class RunnerDaemon {
   private readonly shipActionHandler: ShipActionHandler;
   private readonly detectCapabilities: CapabilityDetector;
   private readonly checkCliAuthStatusImpl: typeof checkCliAuthStatus;
-  private readonly checkCompanionAuthStatusImpl: typeof checkCompanionAuthStatus;
   private readonly checkCompanionsAuthStatusImpl: typeof checkCompanionsAuthStatus;
   private readonly installCompanionImpl: typeof installCompanion;
   private readonly isCompanionBinaryAvailableImpl: typeof isCompanionBinaryAvailable;
@@ -387,8 +384,6 @@ export class RunnerDaemon {
     this.shipActionHandler = options.shipActionHandler ?? defaultShipActionHandler;
     this.detectCapabilities = options.detectCapabilities ?? detectRunnerCapabilities;
     this.checkCliAuthStatusImpl = options.checkCliAuthStatusImpl ?? checkCliAuthStatus;
-    this.checkCompanionAuthStatusImpl =
-      options.checkCompanionAuthStatusImpl ?? checkCompanionAuthStatus;
     this.checkCompanionsAuthStatusImpl =
       options.checkCompanionsAuthStatusImpl ?? checkCompanionsAuthStatus;
     this.installCompanionImpl = options.installCompanionImpl ?? installCompanion;
@@ -1226,32 +1221,16 @@ export class RunnerDaemon {
         this.syncedCompanions = message.companions;
       }
 
-      const useLegacySingleCheck =
-        dbCompanions.length === 0 &&
-        this.checkCompanionAuthStatusImpl !== checkCompanionAuthStatus;
-
       const [statuses, companions] = await Promise.all([
         this.checkCliAuthStatusImpl({
           harnesses: message.harnesses,
           cliProfile: message.cliProfile,
           stateRoot: this.config.stateRoot,
         }),
-        useLegacySingleCheck
-          ? this.checkCompanionAuthStatusImpl({
-              companionName: this.config.companionName,
-              loginCommand: this.config.companionLoginCommand,
-              authCheckCommand: this.config.companionAuthCheckCommand,
-              baseEnv: process.env,
-            }).then((single) => (single ? [single] : []))
-          : this.checkCompanionsAuthStatusImpl({
-              dbCompanions: this.config.allowDbCompanions ? dbCompanions : [],
-              helmCompanion: {
-                companionName: this.config.companionName,
-                loginCommand: this.config.companionLoginCommand,
-                authCheckCommand: this.config.companionAuthCheckCommand,
-              },
-              baseEnv: process.env,
-            }),
+        this.checkCompanionsAuthStatusImpl({
+          dbCompanions: this.config.allowDbCompanions ? dbCompanions : [],
+          baseEnv: process.env,
+        }),
       ]);
 
       const primaryCompanion = companions[0];
@@ -1415,20 +1394,20 @@ export class RunnerDaemon {
           callbacks,
         );
       } else if (message.cliLoginCompanion) {
-        let loginCommand = this.config.companionLoginCommand;
-        if (message.cliLoginCommand && message.cliLoginCommand.length > 0) {
-          if (!this.config.allowDbCompanions) {
-            throw new Error(
-              'DB companion login is disabled on this runner (ALLOW_DB_COMPANIONS=false)',
-            );
-          }
-          const loginBin = message.cliLoginCommand[0];
-          if (!loginBin || !this.isBinaryPermittedForCompanion(loginBin)) {
-            throw new Error(
-              `Companion login binary "${loginBin ?? ''}" is not permitted by runner ALLOWED_WRAPPER_BINARIES`,
-            );
-          }
-          loginCommand = message.cliLoginCommand;
+        if (!this.config.allowDbCompanions) {
+          throw new Error(
+            'DB companion login is disabled on this runner (ALLOW_DB_COMPANIONS=false)',
+          );
+        }
+        const loginCommand = message.cliLoginCommand;
+        if (!loginCommand || loginCommand.length === 0) {
+          throw new Error('Companion login command is required');
+        }
+        const loginBin = loginCommand[0];
+        if (!loginBin || !this.isBinaryPermittedForCompanion(loginBin)) {
+          throw new Error(
+            `Companion login binary "${loginBin ?? ''}" is not permitted by runner ALLOWED_WRAPPER_BINARIES`,
+          );
         }
         const launchSpec = this.buildCompanionLoginLaunchSpecImpl({
           loginCommand,

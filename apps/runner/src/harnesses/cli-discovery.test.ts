@@ -620,7 +620,7 @@ Configuration options:
   });
 
   it('builds companion login launch spec, reports companion auth status, and syncs .aip state', async () => {
-    expect(() => buildCompanionLoginLaunchSpec({})).toThrow(/COMPANION_LOGIN_COMMAND/);
+    expect(() => buildCompanionLoginLaunchSpec({})).toThrow(/Companion login command is not configured/);
     expect(() =>
       buildCompanionLoginLaunchSpec({ loginCommand: ['aip', 'login;rm'] }),
     ).toThrow(/Invalid companion login command token/);
@@ -680,7 +680,7 @@ Configuration options:
       detail: 'signed in as ckchessmaster\npolicy accepted: yes\ntokens used today: 0 of 100000000',
     });
 
-    // Multi-companion status merges DB companions and skips duplicate Helm binary
+    // Multi-companion status checks DB companions
     const multi = await checkCompanionsAuthStatus({
       dbCompanions: [
         {
@@ -693,10 +693,6 @@ Configuration options:
           stateDirs: ['.aip'],
         },
       ],
-      helmCompanion: {
-        companionName: 'aip-helm',
-        loginCommand: ['aip', 'login'],
-      },
       execFileImpl: async () => ({ exitCode: 0, stdout: 'signed in as alice\n', stderr: '' }),
     });
     expect(multi).toHaveLength(1);

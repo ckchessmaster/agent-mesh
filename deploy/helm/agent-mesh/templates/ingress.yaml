@@ -6,7 +6,9 @@ metadata:
   labels:
     {{- include "agent-mesh.labels" . | nindent 4 }}
   annotations:
+    {{- if and .Values.ingress.clusterIssuer (not (hasKey (.Values.ingress.annotations | default dict) "cert-manager.io/cluster-issuer")) }}
     cert-manager.io/cluster-issuer: {{ .Values.ingress.clusterIssuer | quote }}
+    {{- end }}
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-buffering: "off"

@@ -102,29 +102,16 @@ runner:
       cpu: 4000m
       memory: 6Gi
   # Allow DB-managed CLI companions (configured in Routing Console) to install, login, probe quota,
-  # and wrap harnesses on this runner. Set to false to restrict strictly to Helm-configured settings.
+  # and wrap harnesses on this runner. Set to false to disable DB-managed companions.
   allowDbCompanions: true
   # Optional comma-separated allowlist of wrapper binaries permitted in provider commandPrefix (e.g. "aip").
   # When set, acts as an explicit restriction even for DB companions.
   allowedWrapperBinaries: ""
-  # Optional companion daemon or CLI wrapper (e.g. `aip proxy 11434` or `aip codex` / `aip claude`).
-  # `setup` is required if the companion binary (e.g. `aip`) is not pre-installed in the runner image.
-  companion:
-    # Display name for interactive companion login (inferred from loginCommand/command if empty, e.g. "aip")
-    name: ""
-    # Shell command run on startup to install/prepare the companion binary (e.g. installing `aip`)
-    setup: ""
-    command: ""
-    port: ""
-    # Interactive login command launched from the Web UI (e.g. "aip login")
-    loginCommand: ""
-    # Optional non-interactive auth check command (exit 0 = signed in, e.g. "aip whoami" or "aip status")
-    authCheckCommand: ""
-    # Sets AIP_COMPANION_URL for runner health monitoring (e.g. "http://127.0.0.1:11434")
-    aipUrl: ""
   # Optional Tailscale connectivity sidecar for reaching homelab/Spence GPU endpoints over tailnet.
   # When `enabled: true`, `authKeySecretKey` (`TS_AUTHKEY`) MUST exist in `secrets.existingSecret`
   # or the sidecar will fail with CreateContainerConfigError.
+  # Runtime node state is persisted on the runner PVC at `.state/tailscale` (`TS_KUBE_SECRET=""`),
+  # so no Kubernetes Secret RBAC is required for the runner ServiceAccount.
   tailscale:
     enabled: false
     image: "tailscale/tailscale:v1.78.1"
