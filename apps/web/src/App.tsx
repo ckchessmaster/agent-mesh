@@ -851,7 +851,7 @@ function WorkspaceShell() {
   const isRunning = activeSession?.status === 'running' || streamState.isStreaming;
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="flex h-dvh w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Left Sidebar (Desktop collapsible + Mobile slide-over) */}
       <Sidebar
         open={sidebarOpen}
@@ -892,7 +892,7 @@ function WorkspaceShell() {
       />
 
       {/* Main Column */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden">
         <TopBar
           activeView={activeView}
           onChangeView={setActiveView}

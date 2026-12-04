@@ -1,12 +1,15 @@
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
   BellOff,
   BookOpen,
   Clock,
+  FolderGit2,
   GitBranch,
   Menu,
   Moon,
+  MoreHorizontal,
   PanelRight,
   SlidersHorizontal,
   Sun,
@@ -70,6 +73,27 @@ export function TopBar({
   rightDrawerOpen,
   onToggleRightDrawer,
 }: TopBarProps) {
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const mobileMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (mobileMenuRef.current && !mobileMenuRef.current.contains(e.target as Node)) {
+        setMobileMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [mobileMenuOpen]);
+
   const isLive =
     streamConnection === 'connected' || (activeView !== 'chat' && serverHealthy);
 
@@ -86,216 +110,393 @@ export function TopBar({
               ? session.title
               : 'AgentMesh v3';
 
+  const pushLabel =
+    pushState === 'subscribed'
+      ? 'Notifications On'
+      : pushState === 'disabled_server'
+        ? 'Push Unconfigured'
+        : pushState === 'unsupported'
+          ? 'Push Unsupported'
+          : pushState === 'denied'
+            ? 'Notifications Blocked'
+            : 'Enable Notifications';
+
   return (
-    <header className="safe-top sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-2.5 backdrop-blur sm:px-4">
-      {/* Left: Menu + Context Title */}
-      <div className="flex min-w-0 items-center gap-2">
-        <button
-          type="button"
-          onClick={onToggleSidebar}
-          className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-          aria-label="Toggle sessions sidebar"
-          title="Projects & Sessions"
-        >
-          <Menu className="h-5 w-5" />
-        </button>
+    <header className="safe-top sticky top-0 z-20 shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur">
+      <div className="flex h-14 items-center justify-between gap-2 px-2.5 sm:px-4">
+        {/* Left: Menu + Context Title */}
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleSidebar}
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] sm:h-9 sm:w-9"
+            aria-label="Toggle sessions sidebar"
+            title="Projects & Sessions"
+          >
+            <Menu className="h-5 w-5" />
+          </button>
 
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span
-              className={`h-2 w-2 shrink-0 rounded-full ${
-                !serverHealthy
-                  ? 'bg-rose-500'
-                  : session?.status === 'running'
-                    ? 'animate-pulse bg-emerald-400'
-                    : isLive
-                      ? 'bg-emerald-500'
-                      : 'bg-amber-400'
-              }`}
-              title={
-                !serverHealthy
-                  ? 'Server offline'
-                  : session?.status === 'running'
-                    ? 'Runner executing turn'
-                    : `Stream: ${streamConnection}`
-              }
-            />
-            <h1 className="truncate text-sm font-semibold text-[var(--text-primary)]">
-              {headerTitle}
-            </h1>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  !serverHealthy
+                    ? 'bg-rose-500'
+                    : session?.status === 'running'
+                      ? 'animate-pulse bg-emerald-400'
+                      : isLive
+                        ? 'bg-emerald-500'
+                        : 'bg-amber-400'
+                }`}
+                title={
+                  !serverHealthy
+                    ? 'Server offline'
+                    : session?.status === 'running'
+                      ? 'Runner executing turn'
+                      : `Stream: ${streamConnection}`
+                }
+              />
+              <h1 className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                {headerTitle}
+              </h1>
+            </div>
+
+            {activeView === 'chat' && session && (
+              <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-[var(--text-muted)] sm:gap-2">
+                {project && onOpenProject && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenProject(project.id)}
+                    className="inline-flex min-w-0 items-center gap-1 rounded px-1 py-0.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                  >
+                    <ProjectIcon icon={project.icon} color={project.color} className="h-3 w-3 shrink-0" />
+                    <span className="max-w-[96px] truncate sm:max-w-[140px]">{project.name}</span>
+                  </button>
+                )}
+                {repo ? (
+                  <span className="min-w-0 truncate font-medium">{repo.name}</span>
+                ) : (
+                  <span className="min-w-0 truncate italic">Scratch workspace</span>
+                )}
+                {session.branchName && (
+                  <span className="hidden items-center gap-1 truncate font-mono sm:inline-flex">
+                    <GitBranch className="h-3 w-3 shrink-0" />
+                    {session.branchName}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
+        </div>
 
-          {activeView === 'chat' && session && (
-            <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
-              {project && onOpenProject && (
-                <button
-                  type="button"
-                  onClick={() => onOpenProject(project.id)}
-                  className="inline-flex items-center gap-1 rounded px-1 py-0.2 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-                >
-                  <ProjectIcon icon={project.icon} color={project.color} className="h-3 w-3" />
-                  <span className="max-w-[110px] truncate">{project.name}</span>
-                </button>
-              )}
-              {repo ? (
-                <span className="truncate font-medium">{repo.name}</span>
-              ) : (
-                <span className="truncate italic">Scratch workspace</span>
-              )}
-              {session.branchName && (
-                <span className="hidden items-center gap-1 truncate font-mono sm:inline-flex">
-                  <GitBranch className="h-3 w-3" />
-                  {session.branchName}
+        {/* Right: Desktop inline controls + Mobile Quick Controls + Primary context action */}
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          {/* Desktop / Tablet Inline Controls */}
+          <div className="hidden items-center gap-1.5 sm:flex sm:gap-2">
+            {/* Work Hours Quick Toggle */}
+            <div
+              className="inline-flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5"
+              role="group"
+              aria-label="Work Hours Override"
+            >
+              <span
+                className="hidden items-center gap-1 px-1.5 text-[11px] font-medium text-[var(--text-muted)] md:inline-flex"
+                title="Work-hours schedule override (e.g. Copilot Mon–Fri)"
+              >
+                <Clock className="h-3 w-3" />
+                Work
+              </span>
+              {WORK_HOURS_OPTIONS.map((opt) => {
+                const active = workHoursOverride === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={workHoursBusy}
+                    onClick={() => onChangeWorkHours(opt.value)}
+                    title={opt.title}
+                    className={`rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                      active
+                        ? opt.value === 'force_on'
+                          ? 'bg-emerald-500/20 text-emerald-400'
+                          : opt.value === 'force_off'
+                            ? 'bg-amber-500/20 text-amber-400'
+                            : 'bg-indigo-500/20 text-indigo-400'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Skills Viewer Toggle */}
+            <button
+              type="button"
+              onClick={() => onChangeView(activeView === 'skills' ? 'chat' : 'skills')}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
+                activeView === 'skills'
+                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+              title="Skills & Workflows"
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Skills</span>
+            </button>
+
+            {/* Routing & Quota Console Toggle */}
+            <button
+              type="button"
+              onClick={() => onChangeView(activeView === 'routing' ? 'chat' : 'routing')}
+              className={`relative inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
+                activeView === 'routing'
+                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+              title="Routing & Quota Console"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Routing</span>
+              {degradedProviderCount > 0 && (
+                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-black">
+                  {degradedProviderCount}
                 </span>
               )}
-            </div>
+            </button>
+
+            {/* Push Notifications Bell */}
+            <button
+              type="button"
+              disabled={pushBusy || pushState === 'unsupported' || pushState === 'disabled_server'}
+              onClick={onTogglePush}
+              className={`inline-flex h-9 w-9 items-center justify-center rounded-xl border transition ${
+                pushState === 'subscribed'
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-40'
+              }`}
+              title={
+                pushState === 'subscribed'
+                  ? 'Push notifications enabled (click to disable)'
+                  : pushState === 'disabled_server'
+                    ? 'Web Push VAPID keys not configured on server'
+                    : pushState === 'unsupported'
+                      ? 'Push notifications unsupported in this browser'
+                      : pushState === 'denied'
+                        ? 'Notifications blocked by browser'
+                        : 'Enable push notifications'
+              }
+              aria-label="Toggle push notifications"
+            >
+              {pushState === 'subscribed' ? (
+                <Bell className="h-4 w-4" />
+              ) : (
+                <BellOff className="h-4 w-4" />
+              )}
+            </button>
+
+            {/* Theme Toggle */}
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+              title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+              aria-label="Toggle theme"
+            >
+              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+          </div>
+
+          {/* Mobile Quick Controls Popover */}
+          <div className="relative sm:hidden" ref={mobileMenuRef}>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              aria-label="Open quick controls"
+              aria-expanded={mobileMenuOpen}
+              title="Quick Controls"
+              className={`relative inline-flex h-9 w-9 items-center justify-center rounded-xl border transition ${
+                mobileMenuOpen
+                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <MoreHorizontal className="h-4 w-4" />
+              {degradedProviderCount > 0 && (
+                <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-500" />
+              )}
+            </button>
+
+            {mobileMenuOpen && (
+              <div className="absolute right-0 top-full z-40 mt-2 w-64 max-w-[calc(100vw-1rem)] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2 shadow-2xl">
+                <div className="space-y-1 border-b border-[var(--border-subtle)] pb-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onChangeView(activeView === 'skills' ? 'chat' : 'skills');
+                    }}
+                    className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium ${
+                      activeView === 'skills'
+                        ? 'bg-indigo-500/15 text-indigo-400'
+                        : 'text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <BookOpen className="h-4 w-4 text-indigo-400" />
+                      <span>Skills &amp; Workflows</span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onChangeView(activeView === 'routing' ? 'chat' : 'routing');
+                    }}
+                    className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium ${
+                      activeView === 'routing'
+                        ? 'bg-indigo-500/15 text-indigo-400'
+                        : 'text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <SlidersHorizontal className="h-4 w-4 text-indigo-400" />
+                      <span>Routing &amp; Quotas</span>
+                    </span>
+                    {degradedProviderCount > 0 && (
+                      <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-black">
+                        {degradedProviderCount}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onChangeView(activeView === 'repos' ? 'chat' : 'repos');
+                    }}
+                    className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium ${
+                      activeView === 'repos'
+                        ? 'bg-indigo-500/15 text-indigo-400'
+                        : 'text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <FolderGit2 className="h-4 w-4 text-indigo-400" />
+                      <span>Repositories</span>
+                    </span>
+                  </button>
+                </div>
+
+                <div className="border-b border-[var(--border-subtle)] px-2 py-2">
+                  <div className="mb-1.5 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    <Clock className="h-3 w-3" />
+                    <span>Work Hours Override</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+                    {WORK_HOURS_OPTIONS.map((opt) => {
+                      const active = workHoursOverride === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          disabled={workHoursBusy}
+                          onClick={() => onChangeWorkHours(opt.value)}
+                          className={`rounded-lg py-1.5 text-[11px] font-medium transition ${
+                            active
+                              ? opt.value === 'force_on'
+                                ? 'bg-emerald-500/20 text-emerald-400'
+                                : opt.value === 'force_off'
+                                  ? 'bg-amber-500/20 text-amber-400'
+                                  : 'bg-indigo-500/20 text-indigo-400'
+                              : 'text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1 pt-2">
+                  <button
+                    type="button"
+                    disabled={
+                      pushBusy || pushState === 'unsupported' || pushState === 'disabled_server'
+                    }
+                    onClick={() => {
+                      onTogglePush();
+                      setMobileMenuOpen(false);
+                    }}
+                    className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] disabled:opacity-45"
+                  >
+                    <span className="flex items-center gap-2">
+                      {pushState === 'subscribed' ? (
+                        <Bell className="h-4 w-4 text-emerald-400" />
+                      ) : (
+                        <BellOff className="h-4 w-4 text-[var(--text-secondary)]" />
+                      )}
+                      <span>{pushLabel}</span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleTheme();
+                      setMobileMenuOpen(false);
+                    }}
+                    className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]"
+                  >
+                    <span className="flex items-center gap-2">
+                      {theme === 'dark' ? (
+                        <Sun className="h-4 w-4 text-amber-400" />
+                      ) : (
+                        <Moon className="h-4 w-4 text-indigo-400" />
+                      )}
+                      <span>{theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}</span>
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Right Drawer Toggle (Spec / Changes / Ship) */}
+          {activeView === 'chat' && session && (
+            <button
+              type="button"
+              onClick={onToggleRightDrawer}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
+                rightDrawerOpen
+                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+              title="Toggle Spec / Changes / Ship panel"
+              aria-label="Toggle Spec / Changes / Ship panel"
+            >
+              <PanelRight className="h-4 w-4" />
+              <span className="hidden lg:inline">Inspect</span>
+            </button>
+          )}
+
+          {activeView !== 'chat' && (
+            <button
+              type="button"
+              onClick={() => onChangeView('chat')}
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-indigo-600 px-2.5 text-xs font-medium text-white transition hover:bg-indigo-500 sm:px-3"
+            >
+              <Activity className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                <span className="hidden sm:inline">Back to </span>Chat
+              </span>
+            </button>
           )}
         </div>
-      </div>
-
-      {/* Right: Work Hours Quick Toggle + Routing Console + Push + Theme + Right Drawer */}
-      <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-        {/* Work Hours Quick Toggle */}
-        <div
-          className="inline-flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5"
-          role="group"
-          aria-label="Work Hours Override"
-        >
-          <span
-            className="hidden items-center gap-1 px-1.5 text-[11px] font-medium text-[var(--text-muted)] md:inline-flex"
-            title="Work-hours schedule override (e.g. Copilot Mon–Fri)"
-          >
-            <Clock className="h-3 w-3" />
-            Work
-          </span>
-          {WORK_HOURS_OPTIONS.map((opt) => {
-            const active = workHoursOverride === opt.value;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                disabled={workHoursBusy}
-                onClick={() => onChangeWorkHours(opt.value)}
-                title={opt.title}
-                className={`rounded-lg px-2 py-1 text-[11px] font-medium transition ${
-                  active
-                    ? opt.value === 'force_on'
-                      ? 'bg-emerald-500/20 text-emerald-400'
-                      : opt.value === 'force_off'
-                        ? 'bg-amber-500/20 text-amber-400'
-                        : 'bg-indigo-500/20 text-indigo-400'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Skills Viewer Toggle */}
-        <button
-          type="button"
-          onClick={() => onChangeView(activeView === 'skills' ? 'chat' : 'skills')}
-          className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
-            activeView === 'skills'
-              ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
-              : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-          }`}
-          title="Skills & Workflows"
-        >
-          <BookOpen className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">Skills</span>
-        </button>
-
-        {/* Routing & Quota Console Toggle */}
-        <button
-          type="button"
-          onClick={() => onChangeView(activeView === 'routing' ? 'chat' : 'routing')}
-          className={`relative inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
-            activeView === 'routing'
-              ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
-              : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-          }`}
-          title="Routing & Quota Console"
-        >
-          <SlidersHorizontal className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">Routing</span>
-          {degradedProviderCount > 0 && (
-            <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-black">
-              {degradedProviderCount}
-            </span>
-          )}
-        </button>
-
-        {/* Push Notifications Bell */}
-        <button
-          type="button"
-          disabled={pushBusy || pushState === 'unsupported' || pushState === 'disabled_server'}
-          onClick={onTogglePush}
-          className={`inline-flex h-9 w-9 items-center justify-center rounded-xl border transition ${
-            pushState === 'subscribed'
-              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
-              : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-40'
-          }`}
-          title={
-            pushState === 'subscribed'
-              ? 'Push notifications enabled (click to disable)'
-              : pushState === 'disabled_server'
-                ? 'Web Push VAPID keys not configured on server'
-                : pushState === 'unsupported'
-                  ? 'Push notifications unsupported in this browser'
-                  : pushState === 'denied'
-                    ? 'Notifications blocked by browser'
-                    : 'Enable push notifications'
-          }
-          aria-label="Toggle push notifications"
-        >
-          {pushState === 'subscribed' ? (
-            <Bell className="h-4 w-4" />
-          ) : (
-            <BellOff className="h-4 w-4" />
-          )}
-        </button>
-
-        {/* Theme Toggle */}
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
-          title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
-          aria-label="Toggle theme"
-        >
-          {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-        </button>
-
-        {/* Right Drawer Toggle (Spec / Changes / Ship) */}
-        {activeView === 'chat' && session && (
-          <button
-            type="button"
-            onClick={onToggleRightDrawer}
-            className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
-              rightDrawerOpen
-                ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
-                : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
-            title="Toggle Spec / Changes / Ship panel"
-          >
-            <PanelRight className="h-4 w-4" />
-            <span className="hidden lg:inline">Inspect</span>
-          </button>
-        )}
-
-        {activeView === 'routing' && (
-          <button
-            type="button"
-            onClick={() => onChangeView('chat')}
-            className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-indigo-600 px-3 text-xs font-medium text-white transition hover:bg-indigo-500"
-          >
-            <Activity className="h-3.5 w-3.5" />
-            <span>Back to Chat</span>
-          </button>
-        )}
       </div>
     </header>
   );

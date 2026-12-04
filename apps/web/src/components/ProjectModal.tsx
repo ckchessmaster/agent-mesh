@@ -50,8 +50,8 @@ export function ProjectModal({ repos, onClose, onCreated }: ProjectModalProps) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-lg rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-xs sm:items-center sm:p-4">
+      <div className="safe-bottom max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 shadow-2xl sm:rounded-2xl sm:p-5">
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <div
@@ -86,11 +86,10 @@ export function ProjectModal({ repos, onClose, onCreated }: ProjectModalProps) {
             <input
               type="text"
               required
-              autoFocus
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="e.g. Home Server, Personal, Work, Recipes"
-              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none sm:text-xs"
             />
           </label>
 
@@ -103,7 +102,7 @@ export function ProjectModal({ repos, onClose, onCreated }: ProjectModalProps) {
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Short summary of what this project covers…"
-              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none sm:text-xs"
             />
           </label>
 

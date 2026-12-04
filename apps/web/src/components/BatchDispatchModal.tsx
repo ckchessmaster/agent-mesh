@@ -158,10 +158,10 @@ export function BatchDispatchModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-xs sm:items-center sm:p-4">
+      <div className="flex max-h-[92dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl sm:rounded-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3 sm:px-5 sm:py-3.5">
           <div className="flex items-center gap-2">
             <Layers className="h-5 w-5 text-indigo-400" />
             <div>
@@ -183,7 +183,7 @@ export function BatchDispatchModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+        <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs sm:p-5">
           {/* Project + Repo + Mode Switcher */}
           {projects.length > 0 && (
             <label className="block">
@@ -200,7 +200,7 @@ export function BatchDispatchModal({
                     setRepoId(proj.repoIds[0]!);
                   }
                 }}
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
               >
                 <option value="">No Project (ungrouped)</option>
                 {projects.map((p) => (
@@ -220,7 +220,7 @@ export function BatchDispatchModal({
               <select
                 value={repoId}
                 onChange={(e) => setRepoId(e.target.value)}
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
               >
                 {scopedRepos.map((r) => (
                   <option key={r.id} value={r.id}>
@@ -274,7 +274,7 @@ export function BatchDispatchModal({
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Filter open issues by # or title…"
-                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1.5 pl-8 pr-3 text-xs text-[var(--text-primary)]"
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1.5 pl-8 pr-3 text-base text-[var(--text-primary)] sm:text-xs"
                   />
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -382,7 +382,7 @@ export function BatchDispatchModal({
                 value={milestoneMarkdown}
                 onChange={(e) => setMilestoneMarkdown(e.target.value)}
                 placeholder={`## Task 1: Add Redis rate limiting\nDetails and acceptance criteria...\n\n## Task 2: Add health check endpoint\nDetails...`}
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3 font-mono text-xs text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3 font-mono text-base text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none sm:text-xs"
               />
               {parsedMilestoneTasks.length > 0 && (
                 <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/10 px-3 py-2 text-[11px] text-indigo-300">
@@ -460,7 +460,7 @@ export function BatchDispatchModal({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] px-5 py-3.5">
+        <div className="safe-bottom flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] px-4 py-3 sm:px-5 sm:py-3.5">
           <button
             type="button"
             onClick={onClose}

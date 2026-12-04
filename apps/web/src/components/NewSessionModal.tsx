@@ -242,8 +242,8 @@ export function NewSessionModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-xs sm:items-center sm:p-4">
+      <div className="safe-bottom max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 shadow-2xl sm:rounded-2xl sm:p-5">
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <MessageSquarePlus className="h-5 w-5 text-indigo-400" />
@@ -273,7 +273,7 @@ export function NewSessionModal({
               <select
                 value={projectId}
                 onChange={(e) => setProjectId(e.target.value)}
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
               >
                 <option value="">Chats (No Project)</option>
                 {projects.map((p) => (
@@ -303,7 +303,7 @@ export function NewSessionModal({
               <select
                 value={repoId}
                 onChange={(e) => setRepoId(e.target.value)}
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
               >
                 <option value="">No repo (scratch workspace)</option>
                 {projectLinkedRepos.length > 0 && (
@@ -337,7 +337,7 @@ export function NewSessionModal({
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="Auto-named from first message"
-              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
             />
           </label>
 
@@ -384,7 +384,7 @@ export function NewSessionModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="block">
               <span className="mb-1 block font-medium text-[var(--text-secondary)]">
                 Routing Tier / Model
@@ -392,7 +392,7 @@ export function NewSessionModal({
               <select
                 value={routingOverride}
                 onChange={(e) => setRoutingOverride(e.target.value)}
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
               >
                 {routingOptions.map((opt) => (
                   <option key={opt.value ?? 'auto'} value={opt.value ?? ''}>
@@ -410,7 +410,7 @@ export function NewSessionModal({
                 value={shipMode}
                 disabled={!repoId}
                 onChange={(e) => setShipMode(e.target.value as ShipPolicyMode)}
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)] disabled:opacity-45"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] disabled:opacity-45 sm:text-xs"
               >
                 <option value="pr_only">PR Only</option>
                 <option value="auto_merge">Auto-Merge on Green</option>
@@ -685,7 +685,7 @@ export function NewSessionModal({
                 onChange={(e) => setInitialMessage(e.target.value)}
                 onPaste={handlePaste}
                 placeholder="Start working right away, paste screenshots, or leave blank to plan first…"
-                className="w-full rounded-xl bg-transparent p-3 text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                className="w-full rounded-xl bg-transparent p-3 text-base text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:text-xs"
               />
             </div>
           </div>

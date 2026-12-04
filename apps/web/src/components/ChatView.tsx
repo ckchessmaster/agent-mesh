@@ -176,7 +176,7 @@ function ToolCallRow({
       <button
         type="button"
         onClick={() => hasDetails && setExpanded((prev) => !prev)}
-        className={`flex w-full items-center gap-2 px-2 py-1 text-left transition ${
+        className={`flex w-full items-center gap-2 px-2.5 py-2 text-left transition sm:px-2 sm:py-1 ${
           hasDetails ? 'hover:bg-[var(--bg-subtle)]/50' : 'cursor-default'
         }`}
       >
@@ -267,7 +267,7 @@ function ToolGroupRow({ group }: { group: DisplayActivityToolGroup }) {
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
-        className="flex w-full items-center gap-2 px-2 py-1 text-left transition hover:bg-[var(--bg-subtle)]/50"
+        className="flex w-full items-center gap-2 px-2.5 py-2 text-left transition hover:bg-[var(--bg-subtle)]/50 sm:px-2 sm:py-1"
       >
         {expanded ? (
           <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
@@ -313,7 +313,7 @@ function ThoughtRow({ thought, streaming }: { thought: MessageActivityThought; s
       <button
         type="button"
         onClick={() => setOpen((p) => !p)}
-        className="flex w-full items-center gap-2 px-2 py-1 text-left text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]/50 hover:text-[var(--text-primary)]"
+        className="flex w-full items-center gap-2 px-2.5 py-2 text-left text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]/50 hover:text-[var(--text-primary)] sm:px-2 sm:py-1"
       >
         {open ? (
           <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
@@ -560,12 +560,26 @@ export function ChatView({
   onOpenNewRepo,
   onOpenBatchDispatch,
 }: ChatViewProps) {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const shouldAutoScrollRef = useRef(true);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; filename: string } | null>(
     null,
   );
 
+  const handleScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    shouldAutoScrollRef.current = distanceFromBottom < 96;
+  };
+
   useEffect(() => {
+    shouldAutoScrollRef.current = true;
+  }, [session?.id]);
+
+  useEffect(() => {
+    if (!shouldAutoScrollRef.current) return;
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [
     messages.length,
@@ -663,7 +677,11 @@ export function ChatView({
   const liveActivity = deriveLiveActivity(streamState);
 
   return (
-    <div className="flex-1 overflow-y-auto px-3 py-4 sm:px-6">
+    <div
+      ref={scrollContainerRef}
+      onScroll={handleScroll}
+      className="min-w-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6"
+    >
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
         {loading && messages.length === 0 && (
           <div className="flex items-center justify-center py-12 text-sm text-[var(--text-muted)]">
@@ -673,7 +691,7 @@ export function ChatView({
         )}
 
         {!loading && messages.length === 0 && !isRunning && (
-          <div className="my-6 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
+          <div className="my-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:my-6 sm:p-5">
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-indigo-400">
               <Sparkles className="h-3.5 w-3.5" />
               Ready on {repo?.name ?? 'repository'}
@@ -763,7 +781,7 @@ export function ChatView({
           const providerLabel = resolveProviderName(msg.providerId, providerNameById, 'Assistant');
 
           return (
-            <div key={msg.id} className="flex items-start gap-2.5 sm:gap-3">
+            <div key={msg.id} className="flex items-start gap-2 sm:gap-3">
               <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-indigo-400">
                 <Bot className="h-4 w-4" />
               </div>
@@ -816,7 +834,7 @@ export function ChatView({
 
         {/* Live Streaming Assistant Turn */}
         {showLiveStreamingBubble && (
-          <div className="flex items-start gap-2.5 sm:gap-3">
+          <div className="flex items-start gap-2 sm:gap-3">
             <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-indigo-500/40 bg-indigo-500/15 text-indigo-400">
               <Loader2 className="h-4 w-4 animate-spin" />
             </div>

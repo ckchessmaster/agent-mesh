@@ -97,24 +97,38 @@ export function Composer({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
-  // Auto-resize textarea
+  // Auto-resize textarea on text changes and container resizes
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+    const resize = () => {
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+    };
+    resize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(resize);
+    observer.observe(el);
+    return () => observer.disconnect();
   }, [text]);
 
-  // Close model menu on outside click
+  // Close model menu on outside pointerdown / Escape
   useEffect(() => {
     if (!modelMenuOpen) return;
-    const onDocClick = (e: MouseEvent) => {
+    const onDocPointerDown = (e: PointerEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setModelMenuOpen(false);
       }
     };
-    document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setModelMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onDocPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onDocPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, [modelMenuOpen]);
 
   // Cleanup preview object URLs on unmount
@@ -230,18 +244,23 @@ export function Composer({
 
   const routingOptions = buildRoutingOptions(providerStatuses);
   const currentRoutingLabel = resolveRoutingLabel(session.routingOverride, providerStatuses);
+  const placeholderText = isRunning
+    ? 'Steer or queue follow-up while agent runs… (paste screenshots anytime)'
+    : normalizedMode === 'grill_me'
+      ? 'Describe what to build — Plan mode will grill you & draft spec.md (read-only)…'
+      : 'Quick one-off Chat (edits & tools enabled — use /grill-me for Plan mode)…';
 
   return (
     <div className="safe-bottom shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-2.5 pt-2 backdrop-blur sm:px-4">
       <div className="mx-auto w-full max-w-3xl">
         {/* Read-Only Plan Mode Escape Bar */}
         {normalizedMode === 'grill_me' && !isRunning && (
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px]">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] sm:gap-2 sm:px-3">
             <span className="inline-flex items-center gap-1.5 font-medium text-amber-400">
               <Lock className="h-3 w-3 shrink-0" />
               <span>Plan mode (read-only · grill-me)</span>
             </span>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => void onChangeMode('autopilot')}
@@ -278,148 +297,148 @@ export function Composer({
           </div>
         )}
 
-        {/* Control Chips Row */}
-        <div className="mb-2 flex flex-wrap items-center gap-1.5">
-          {/* Mode Chips */}
-          <div className="inline-flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
-            {MODE_CHIPS.map((chip) => {
-              const active = normalizedMode === chip.value;
-              return (
-                <button
-                  key={chip.value}
-                  type="button"
-                  title={chip.title}
-                  onClick={() => void onChangeMode(chip.value)}
-                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
-                    active
-                      ? chip.value === 'grill_me'
-                        ? 'bg-amber-500/20 text-amber-400'
-                        : 'bg-emerald-500/20 text-emerald-400'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {chip.icon === 'plan' && <Sparkles className="h-3 w-3" />}
-                  {chip.icon === 'chat' && <MessageSquare className="h-3 w-3" />}
-                  <span>{chip.label}</span>
-                </button>
-              );
-            })}
-          </div>
+        {/* Control Chips Row + Anchored Popover */}
+        <div className="relative mb-2" ref={menuRef}>
+          <div className="no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 sm:flex-wrap sm:overflow-visible sm:pb-0">
+            {/* Mode Chips */}
+            <div className="inline-flex shrink-0 items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+              {MODE_CHIPS.map((chip) => {
+                const active = normalizedMode === chip.value;
+                return (
+                  <button
+                    key={chip.value}
+                    type="button"
+                    title={chip.title}
+                    onClick={() => void onChangeMode(chip.value)}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition ${
+                      active
+                        ? chip.value === 'grill_me'
+                          ? 'bg-amber-500/20 text-amber-400'
+                          : 'bg-emerald-500/20 text-emerald-400'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {chip.icon === 'plan' && <Sparkles className="h-3 w-3" />}
+                    {chip.icon === 'chat' && <MessageSquare className="h-3 w-3" />}
+                    <span>{chip.label}</span>
+                  </button>
+                );
+              })}
+            </div>
 
-          {/* Model / Tier Selector Popover */}
-          <div className="relative" ref={menuRef}>
+            {/* Model / Tier Selector Button */}
             <button
               type="button"
               onClick={() => setModelMenuOpen((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)] transition hover:border-indigo-500/50"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)] transition hover:border-indigo-500/50"
             >
-              <Cpu className="h-3.5 w-3.5 text-indigo-400" />
+              <Cpu className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
               <span className="max-w-[130px] truncate">{currentRoutingLabel}</span>
-              <ChevronDown className="h-3 w-3 text-[var(--text-muted)]" />
+              <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
             </button>
 
-            {modelMenuOpen && (
-              <div className="absolute bottom-full left-0 z-30 mb-2 w-72 overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl">
-                <div className="max-h-80 overflow-y-auto p-1.5">
-                  <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                    Routing Tiers
-                  </div>
-                  {routingOptions
-                    .filter((o) => o.group === 'preset')
-                    .map((opt) => {
-                      const active = session.routingOverride === opt.value;
-                      return (
-                        <button
-                          key={opt.value ?? 'auto'}
-                          type="button"
-                          onClick={() => {
-                            setModelMenuOpen(false);
-                            void onChangeRouting(opt.value);
-                          }}
-                          className={`flex w-full items-start justify-between rounded-xl px-2.5 py-1.5 text-left transition ${
-                            active
-                              ? 'bg-indigo-500/15 text-indigo-400'
-                              : 'hover:bg-[var(--bg-elevated)]'
-                          }`}
-                        >
-                          <div>
-                            <div className="text-xs font-medium">{opt.label}</div>
-                            {opt.subtitle && (
-                              <div className="text-[10px] text-[var(--text-muted)]">
-                                {opt.subtitle}
-                              </div>
-                            )}
-                          </div>
-                        </button>
-                      );
-                    })}
-
-                  {routingOptions.some((o) => o.group === 'provider') && (
-                    <>
-                      <div className="mt-1.5 border-t border-[var(--border-subtle)] px-2 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                        Direct Providers (Live Health)
-                      </div>
-                      {routingOptions
-                        .filter((o) => o.group === 'provider')
-                        .map((opt) => {
-                          const active = session.routingOverride === opt.value;
-                          return (
-                            <button
-                              key={opt.value}
-                              type="button"
-                              onClick={() => {
-                                setModelMenuOpen(false);
-                                void onChangeRouting(opt.value);
-                              }}
-                              className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left transition ${
-                                active
-                                  ? 'bg-indigo-500/15 text-indigo-400'
-                                  : 'hover:bg-[var(--bg-elevated)]'
-                              }`}
-                            >
-                              <span
-                                className={`h-2 w-2 shrink-0 rounded-full ${healthDotClass(
-                                  opt.healthState,
-                                  opt.scheduleEligible,
-                                  opt.eligible,
-                                )}`}
-                                title={
-                                  opt.scheduleEligible === false
-                                    ? 'Outside schedule window'
-                                    : opt.healthState
-                                }
-                              />
-                              <div className="min-w-0 flex-1">
-                                <div className="truncate text-xs font-medium">{opt.label}</div>
-                                <div className="truncate text-[10px] text-[var(--text-muted)]">
-                                  {opt.subtitle}
-                                  {opt.scheduleEligible === false ? ' · off-hours' : ''}
-                                </div>
-                              </div>
-                            </button>
-                          );
-                        })}
-                    </>
-                  )}
-                </div>
-              </div>
-            )}
+            {/* Homelab K8s (RO) Context Toggle */}
+            <button
+              type="button"
+              onClick={() => void onToggleHomelab(!session.homelabContextEnabled)}
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
+                session.homelabContextEnabled
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+              title="Inject read-only homelab Kubernetes context for this repo's namespaces"
+            >
+              <Server className="h-3.5 w-3.5 shrink-0" />
+              <span>Homelab K8s (RO)</span>
+            </button>
           </div>
 
-          {/* Homelab K8s (RO) Context Toggle */}
-          <button
-            type="button"
-            onClick={() => void onToggleHomelab(!session.homelabContextEnabled)}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition ${
-              session.homelabContextEnabled
-                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
-                : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
-            title="Inject read-only homelab Kubernetes context for this repo's namespaces"
-          >
-            <Server className="h-3.5 w-3.5" />
-            <span>Homelab K8s (RO)</span>
-          </button>
+          {modelMenuOpen && (
+            <div className="absolute bottom-full left-0 z-30 mb-2 w-72 max-w-[calc(100vw-1.25rem)] overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl">
+              <div className="max-h-80 overflow-y-auto p-1.5">
+                <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Routing Tiers
+                </div>
+                {routingOptions
+                  .filter((o) => o.group === 'preset')
+                  .map((opt) => {
+                    const active = session.routingOverride === opt.value;
+                    return (
+                      <button
+                        key={opt.value ?? 'auto'}
+                        type="button"
+                        onClick={() => {
+                          setModelMenuOpen(false);
+                          void onChangeRouting(opt.value);
+                        }}
+                        className={`flex w-full items-start justify-between rounded-xl px-2.5 py-2 text-left transition sm:py-1.5 ${
+                          active
+                            ? 'bg-indigo-500/15 text-indigo-400'
+                            : 'hover:bg-[var(--bg-elevated)]'
+                        }`}
+                      >
+                        <div>
+                          <div className="text-xs font-medium">{opt.label}</div>
+                          {opt.subtitle && (
+                            <div className="text-[10px] text-[var(--text-muted)]">
+                              {opt.subtitle}
+                            </div>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+
+                {routingOptions.some((o) => o.group === 'provider') && (
+                  <>
+                    <div className="mt-1.5 border-t border-[var(--border-subtle)] px-2 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      Direct Providers (Live Health)
+                    </div>
+                    {routingOptions
+                      .filter((o) => o.group === 'provider')
+                      .map((opt) => {
+                        const active = session.routingOverride === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => {
+                              setModelMenuOpen(false);
+                              void onChangeRouting(opt.value);
+                            }}
+                            className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left transition sm:py-1.5 ${
+                              active
+                                ? 'bg-indigo-500/15 text-indigo-400'
+                                : 'hover:bg-[var(--bg-elevated)]'
+                            }`}
+                          >
+                            <span
+                              className={`h-2 w-2 shrink-0 rounded-full ${healthDotClass(
+                                opt.healthState,
+                                opt.scheduleEligible,
+                                opt.eligible,
+                              )}`}
+                              title={
+                                opt.scheduleEligible === false
+                                  ? 'Outside schedule window'
+                                  : opt.healthState
+                              }
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-xs font-medium">{opt.label}</div>
+                              <div className="truncate text-[10px] text-[var(--text-muted)]">
+                                {opt.subtitle}
+                                {opt.scheduleEligible === false ? ' · off-hours' : ''}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Staged Screenshot / File Attachment Chips */}
@@ -496,22 +515,26 @@ export function Composer({
             <ImagePlus className="h-5 w-5" />
           </button>
 
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            onPaste={handlePaste}
-            onKeyDown={handleKeyDown}
-            placeholder={
-              isRunning
-                ? 'Steer or queue follow-up while agent runs… (paste screenshots anytime)'
-                : normalizedMode === 'grill_me'
-                  ? 'Describe what to build — Plan mode will grill you & draft spec.md (read-only)…'
-                  : 'Quick one-off Chat (edits & tools enabled — use /grill-me for Plan mode)…'
-            }
-            className="max-h-44 min-h-[40px] flex-1 resize-none bg-transparent py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
-          />
+          <div className="grid min-w-0 flex-1 items-center">
+            {!text && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none col-start-1 row-start-1 select-none py-2 text-base leading-6 text-[var(--text-muted)] sm:text-sm sm:leading-5"
+              >
+                {placeholderText}
+              </div>
+            )}
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              onPaste={handlePaste}
+              onKeyDown={handleKeyDown}
+              placeholder={placeholderText}
+              className="col-start-1 row-start-1 max-h-44 min-h-[40px] w-full resize-none bg-transparent py-2 text-base leading-6 text-[var(--text-primary)] placeholder:text-transparent focus:outline-none sm:text-sm sm:leading-5"
+            />
+          </div>
 
           {isRunning && (
             <button

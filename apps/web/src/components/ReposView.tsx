@@ -18,8 +18,8 @@ export function ReposView({
   onOpenProject,
 }: ReposViewProps) {
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6">
-      <div className="mx-auto max-w-5xl space-y-5">
+    <div className="min-w-0 flex-1 overflow-y-auto p-3 sm:p-6">
+      <div className="mx-auto max-w-5xl min-w-0 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold text-[var(--text-primary)]">
@@ -64,7 +64,7 @@ export function ReposView({
               return (
                 <div
                   key={repo.id}
-                  className="flex flex-col justify-between rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 transition hover:border-[var(--border-strong)]"
+                  className="flex min-w-0 flex-col justify-between rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 transition hover:border-[var(--border-strong)]"
                 >
                   <div className="space-y-2">
                     <div className="flex items-start justify-between gap-2">

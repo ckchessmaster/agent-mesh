@@ -79,6 +79,13 @@ export function MarkdownContent({ content, className = '' }: { content: string; 
               </a>
             );
           },
+          table({ children }) {
+            return (
+              <div className="my-3 max-w-full overflow-x-auto rounded-lg border border-[var(--border-subtle)]">
+                <table className="!my-0">{children}</table>
+              </div>
+            );
+          },
         }}
       >
         {content}

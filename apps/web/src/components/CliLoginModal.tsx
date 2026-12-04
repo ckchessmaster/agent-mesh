@@ -617,12 +617,12 @@ export function CliLoginModal({
 
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-3 backdrop-blur-xs sm:p-4"
+      className="fixed inset-0 z-[60] flex items-end justify-center bg-black/75 p-0 backdrop-blur-xs sm:items-center sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label={`CLI Sign In: ${harness}`}
     >
-      <div className="flex max-h-[94vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl">
+      <div className="flex max-h-[94dvh] w-full max-w-3xl flex-col overflow-hidden rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl sm:rounded-2xl">
         {/* Header */}
         <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3 sm:px-5">
           <div className="flex min-w-0 items-center gap-2.5">
@@ -762,7 +762,7 @@ export function CliLoginModal({
           {/* Live Interactive Terminal (xterm.js in browser; plain <pre> fallback for SSR/tests) */}
           <div
             onClick={() => xtermInstanceRef.current?.focus()}
-            className="relative min-h-[280px] h-[44vh] w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-zinc-950 p-2"
+            className="relative h-[34dvh] min-h-[200px] w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-zinc-950 p-2 sm:h-[44vh] sm:min-h-[280px]"
           >
             <div
               ref={xtermHostRef}
@@ -790,7 +790,7 @@ export function CliLoginModal({
                 onChange={(e) => setInputText(e.target.value)}
                 disabled={!canSendInput}
                 placeholder="Paste OAuth callback URL/code or type response (or click terminal above to type directly)..."
-                className="min-w-0 flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] disabled:opacity-50"
+                className="min-w-0 flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] placeholder:text-[var(--text-muted)] disabled:opacity-50 sm:text-xs"
               />
               <button
                 type="submit"
@@ -887,7 +887,7 @@ export function CliLoginModal({
         </div>
 
         {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-3 sm:px-5">
+        <div className="safe-bottom flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-3 sm:px-5">
           <button
             type="button"
             onClick={handleRestart}
