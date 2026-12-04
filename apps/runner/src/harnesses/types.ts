@@ -95,6 +95,12 @@ export interface ArtifactWatchEntry {
   defaultTitle: string;
 }
 
+export interface HarnessExecutorLogger {
+  info(message: string): void;
+  warn(message: string): void;
+  error(message: string): void;
+}
+
 export interface HarnessExecutorOptions {
   stateRoot: string;
   binaryOverrides?: Partial<Record<HarnessType, string>>;
@@ -105,6 +111,9 @@ export interface HarnessExecutorOptions {
   killGraceMs?: number;
   artifactFiles?: ArtifactWatchEntry[];
   fetchImpl?: typeof fetch;
+  enableBaseUrlPreflight?: boolean;
+  preflightTimeoutMs?: number;
+  logger?: HarnessExecutorLogger;
 }
 
 export function sanitizeProfileSegment(input: string): string {

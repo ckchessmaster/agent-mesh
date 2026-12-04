@@ -46,6 +46,7 @@ import type {
   RunnerDiffResultMessage,
   RunnerDispatcher,
   RunnerTurnResultMessage,
+  ServerStructuredLogger,
 } from '../runner/runner-hub.js';
 import type { SessionEventBus } from './event-bus.js';
 import type { MessageDto, SessionArtifactDto, SessionDto, SessionStore } from './session-store.js';
@@ -132,6 +133,7 @@ export interface SessionOrchestratorOptions {
   /** Optional hook for v3-ship-loop when `/ship` slash command is sent. */
   onShipRequested?: (session: SessionDto, argsText: string) => Promise<boolean | void>;
   now?: () => Date;
+  logger?: ServerStructuredLogger;
 }
 
 export class SessionNotFoundError extends Error {
@@ -1118,12 +1120,66 @@ export class SessionOrchestrator {
       });
 
       if (!selection.selected) {
+        if (selection.pinnedProvider) {
+          const overrideRef = session.routingOverride?.trim() ?? '';
+          const lowerRef = overrideRef.toLowerCase();
+          const pinned =
+            providers.find((p) => p.id === overrideRef) ??
+            providers.find((p) => p.name.toLowerCase() === lowerRef) ??
+            null;
+          const skipReason = selection.skipped[0]?.reason ?? 'unavailable';
+          const detail = pinned?.lastError?.trim() || skipReason;
+          const errMsg = pinned
+            ? `Pinned provider "${pinned.name}" is currently unavailable (${detail}). Switch the session's model or wait for it to recover.`
+            : `Pinned provider "${overrideRef}" was not found. Switch the session's model to continue.`;
+
+          this.deps.logger?.warn(
+            {
+              event: 'turn_unrecoverable_failure',
+              sessionId: session.id,
+              turnId: work.turnId,
+              providerId: pinned?.id ?? overrideRef,
+              providerName: pinned?.name ?? null,
+              harness: pinned?.harnessType ?? null,
+              errorCode: 'provider_unavailable',
+              httpStatus: 503,
+              pinnedProvider: true,
+              error: errMsg,
+            },
+            'turn_unrecoverable_failure',
+          );
+
+          await this.handleUnrecoverableFailure(
+            session,
+            work.turnId,
+            errMsg,
+            'provider_unavailable',
+            503,
+            pinned?.id ?? null,
+            pinned?.harnessType ?? null,
+          );
+          return 'failed';
+        }
+
         const skippedSummary = selection.skipped
           .map((s) => `${s.providerId} (${s.reason})`)
           .join(', ');
         const errMsg = skippedSummary
           ? `No eligible provider available for phase "${session.phase}" (tier ${selection.tier}). Skipped: ${skippedSummary}`
           : `No eligible provider available for phase "${session.phase}" (tier ${selection.tier})`;
+
+        this.deps.logger?.warn(
+          {
+            event: 'turn_unrecoverable_failure',
+            sessionId: session.id,
+            turnId: work.turnId,
+            phase: session.phase,
+            tier: selection.tier,
+            errorCode: 'no_eligible_provider',
+            error: errMsg,
+          },
+          'turn_unrecoverable_failure',
+        );
 
         await this.handleUnrecoverableFailure(session, work.turnId, errMsg, 'no_eligible_provider');
         return 'failed';
@@ -1364,6 +1420,25 @@ export class SessionOrchestrator {
       let result: RunnerTurnResultMessage;
       const attemptStartMs = this.getNow().getTime();
 
+      this.deps.logger?.info(
+        {
+          event: 'turn_dispatch',
+          sessionId: session.id,
+          turnId: work.turnId,
+          providerId: provider.id,
+          providerName: provider.name,
+          harness: provider.harnessType,
+          model: provider.modelId,
+          tier: selection.tier,
+          phase: session.phase,
+          baseUrl: provider.baseUrl,
+          resuming: Boolean(externalSessionId),
+          pinnedProvider: Boolean(selection.pinnedProvider),
+          failoverAttempt,
+        },
+        'turn_dispatch',
+      );
+
       try {
         result = await this.deps.runnerDispatcher.dispatchTurn(
           {
@@ -1521,6 +1596,21 @@ export class SessionOrchestrator {
           model: provider.modelId,
         });
 
+        this.deps.logger?.info(
+          {
+            event: 'turn_completed',
+            sessionId: session.id,
+            turnId: work.turnId,
+            providerId: provider.id,
+            providerName: provider.name,
+            harness: provider.harnessType,
+            durationMs: result.durationMs,
+            inputTokens,
+            outputTokens,
+          },
+          'turn_completed',
+        );
+
         this.deps.eventBus.publish(sessionId, {
           type: 'turn_completed',
           sessionId: session.id,
@@ -1592,7 +1682,30 @@ export class SessionOrchestrator {
         createdAt: failureTime,
       });
 
-      if (recorded.failoverEligible && failoverAttempt < maxFailoverHops) {
+      this.deps.logger?.warn(
+        {
+          event: 'turn_failed_attempt',
+          sessionId: session.id,
+          turnId: work.turnId,
+          providerId: provider.id,
+          providerName: provider.name,
+          harness: provider.harnessType,
+          errorCode: result.errorCode ?? null,
+          httpStatus: result.httpStatus ?? null,
+          failureKind,
+          failoverEligible: recorded.failoverEligible,
+          pinnedProvider: Boolean(selection.pinnedProvider),
+          cooldownSeconds: recorded.cooldownSeconds,
+          error: (result.error ?? '').slice(0, 300),
+        },
+        'turn_failed_attempt',
+      );
+
+      if (
+        recorded.failoverEligible &&
+        !selection.pinnedProvider &&
+        failoverAttempt < maxFailoverHops
+      ) {
         failoverAttempt += 1;
         excludeProviderIds.push(provider.id);
         lastAttemptProvider = provider;
@@ -1614,6 +1727,22 @@ export class SessionOrchestrator {
           now: failureTime,
         });
 
+        this.deps.logger?.warn(
+          {
+            event: 'turn_failover',
+            sessionId: session.id,
+            turnId: work.turnId,
+            fromProviderId: provider.id,
+            fromProviderName: provider.name,
+            toProviderId: peekNext.selected?.id ?? null,
+            toProviderName: peekNext.selected?.name ?? null,
+            reason: lastFailoverReason.slice(0, 300),
+            attempt: failoverAttempt,
+            cooldownSeconds: recorded.cooldownSeconds,
+          },
+          'turn_failover',
+        );
+
         this.deps.eventBus.publish(sessionId, {
           type: 'failover_notice',
           sessionId: session.id,
@@ -1633,11 +1762,32 @@ export class SessionOrchestrator {
         continue;
       }
 
-      // Unrecoverable error or failover hops exhausted
+      // Unrecoverable error, pinned provider unavailable, or failover hops exhausted
+      const finalError =
+        selection.pinnedProvider && recorded.failoverEligible
+          ? `Pinned provider "${provider.name}" is unavailable (${result.error || result.errorCode || 'connection failed'}). Switch the session's model or retry once it is back online.`
+          : result.error || result.errorCode || 'Turn failed';
+
+      this.deps.logger?.error(
+        {
+          event: 'turn_unrecoverable_failure',
+          sessionId: session.id,
+          turnId: work.turnId,
+          providerId: provider.id,
+          providerName: provider.name,
+          harness: provider.harnessType,
+          errorCode: result.errorCode ?? null,
+          httpStatus: result.httpStatus ?? null,
+          pinnedProvider: Boolean(selection.pinnedProvider),
+          error: finalError.slice(0, 300),
+        },
+        'turn_unrecoverable_failure',
+      );
+
       await this.handleUnrecoverableFailure(
         session,
         work.turnId,
-        result.error || result.errorCode || 'Turn failed',
+        finalError,
         result.errorCode ?? null,
         result.httpStatus ?? null,
         provider.id,

@@ -1079,4 +1079,53 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     await daemon.stop();
     expect(syncSpy.mock.calls.length).toBeGreaterThan(callsBeforeStop);
   });
+
+  it('handles sync_provider_probes messages and forwards targets to onSyncProviderProbes', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'test-secret-xyz',
+      RUNNER_ID: 'runner-probe-sync-1',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    const receivedTargets: unknown[] = [];
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: async () => {},
+      onSyncProviderProbes: (targets) => {
+        receivedTargets.push(targets);
+      },
+    });
+    daemon.start();
+
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest({
+      type: 'sync_provider_probes',
+      targets: [
+        {
+          accountId: 'spence-codex',
+          name: 'Spence Qwen',
+          harness: 'codex',
+          baseUrl: 'http://spence.tail123.ts.net:8080/v1',
+        },
+      ],
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(receivedTargets).toEqual([
+      [
+        {
+          accountId: 'spence-codex',
+          name: 'Spence Qwen',
+          harness: 'codex',
+          baseUrl: 'http://spence.tail123.ts.net:8080/v1',
+        },
+      ],
+    ]);
+  });
 });

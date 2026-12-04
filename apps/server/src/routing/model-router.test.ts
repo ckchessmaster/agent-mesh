@@ -510,4 +510,120 @@ describe('Phase-Aware ModelRouter & QuotaHealthTracker', () => {
       [directClaude.id, localClaude.id, openRouterClaude.id].sort(),
     );
   });
+
+  it('prevents harness-wide healthy reports from wiping cooldowns, preserves 429 cooldowns on scoped recovery, and fails fast when pinned provider is unavailable', async () => {
+    const store = new InMemoryProviderAccountStore(randomBytes(32));
+    const spenceCodex = await store.create({
+      id: 'spence-codex',
+      name: 'Spence Local Qwen',
+      harnessType: 'codex',
+      modelId: 'qwen3-coder',
+      baseUrl: 'http://spence.tail123.ts.net:8080/v1',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+    const openRouter = await store.create({
+      id: 'openrouter-deepseek',
+      name: 'OpenRouter DeepSeek',
+      harnessType: 'codex',
+      modelId: 'deepseek/deepseek-chat',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+
+    const tracker = new QuotaHealthTracker(store);
+    const t0 = new Date('2026-07-15T14:00:00Z');
+
+    // 1. Put spence-codex in 503 cooldown using a Codex Reconnecting network error
+    const f1 = await tracker.recordFailure(
+      spenceCodex,
+      {
+        errorCode: 'process_error',
+        errorMessage: 'Reconnecting... waiting for network (Connection failed: error sending request)',
+      },
+      t0,
+    );
+    expect(f1.kind).toBe('service_unavailable');
+    expect(f1.failoverEligible).toBe(true);
+    expect(tracker.getConsecutive503Count(spenceCodex.id)).toBe(1);
+
+    // Put openrouter in disabled state (simulate CLI missing previously)
+    await store.updateHealth(openRouter.id, {
+      healthState: 'disabled',
+      cooldownUntil: null,
+      lastError: 'codex binary missing',
+    });
+
+    // 2. Harness-wide healthy report (CLI binary available) must NOT wipe spence-codex's cooldown,
+    // lastError, or consecutive503Count, while still restoring disabled openRouter
+    const harnessWideRes = await tracker.applyRunnerHealthReport(
+      {
+        harness: 'codex',
+        healthState: 'healthy',
+        detail: 'codex CLI available',
+        checkedAt: t0.toISOString(),
+      },
+      t0,
+    );
+    expect(harnessWideRes.map((p) => p.id)).toEqual([openRouter.id]);
+
+    const afterWide = await store.getById(spenceCodex.id);
+    expect(afterWide?.healthState).toBe('cooldown');
+    expect(afterWide?.cooldownUntil).not.toBeNull();
+    expect(afterWide?.lastError).toContain('Connection failed');
+    expect(tracker.getConsecutive503Count(spenceCodex.id)).toBe(1);
+
+    // 3. Scoped healthy report (accountId) recovers 503-cooled-down custom provider
+    const scopedRecovery = await tracker.applyRunnerHealthReport(
+      {
+        accountId: spenceCodex.id,
+        harness: 'codex',
+        baseUrl: spenceCodex.baseUrl!,
+        healthState: 'healthy',
+        httpStatus: 200,
+        detail: 'Endpoint reachable',
+        checkedAt: t0.toISOString(),
+      },
+      t0,
+    );
+    expect(scopedRecovery.map((p) => p.id)).toEqual([spenceCodex.id]);
+    expect((await store.getById(spenceCodex.id))?.healthState).toBe('healthy');
+    expect(tracker.getConsecutive503Count(spenceCodex.id)).toBe(0);
+
+    // 4. Scoped healthy report must preserve active 429 rate-limit cooldown
+    await tracker.recordFailure(
+      (await store.getById(spenceCodex.id))!,
+      { httpStatus: 429, errorCode: 'rate_limited', errorMessage: 'HTTP 429 rate limit exceeded' },
+      t0,
+    );
+    const preserved429 = await tracker.applyRunnerHealthReport(
+      {
+        accountId: spenceCodex.id,
+        harness: 'codex',
+        baseUrl: spenceCodex.baseUrl!,
+        healthState: 'healthy',
+        httpStatus: 200,
+        checkedAt: new Date(t0.getTime() + 10_000).toISOString(),
+      },
+      new Date(t0.getTime() + 10_000),
+    );
+    expect(preserved429).toEqual([]);
+    expect((await store.getById(spenceCodex.id))?.healthState).toBe('cooldown');
+
+    // 5. Pinned routingOverride fails fast (returns selected: null + pinnedProvider: true) when cooling down
+    const allProviders = await store.list();
+    const pinnedBlocked = selectProvider({
+      policy: clonePolicy(),
+      providers: allProviders,
+      phase: 'chat',
+      routingOverride: spenceCodex.id,
+      now: new Date(t0.getTime() + 10_000),
+    });
+    expect(pinnedBlocked.selected).toBeNull();
+    expect(pinnedBlocked.pinnedProvider).toBe(true);
+    expect(pinnedBlocked.skipped[0]?.providerId).toBe(spenceCodex.id);
+  });
 });

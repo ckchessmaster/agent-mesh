@@ -28,6 +28,7 @@ export interface SelectProviderResult {
   escalated: boolean;
   skipped: SkippedProvider[];
   usedSoftCapFallback?: boolean;
+  pinnedProvider?: boolean;
 }
 
 function getUsageForProvider(
@@ -116,6 +117,7 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
             tier: effectiveTier,
             escalated: false,
             skipped,
+            pinnedProvider: true,
           };
         }
         skipped.push({
@@ -128,6 +130,16 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
           reason: 'override_provider_not_found',
         });
       }
+
+      // Explicitly pinned provider is unavailable or missing: fail fast without falling
+      // back to another provider in the phase tier.
+      return {
+        selected: null,
+        tier: effectiveTier,
+        escalated: false,
+        skipped,
+        pinnedProvider: true,
+      };
     }
   } else {
     // 2. Auto-escalation on consecutive failures (when not explicitly overridden)

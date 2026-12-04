@@ -42,6 +42,14 @@ export const TurnUsageSummarySchema = z.object({
 });
 export type TurnUsageSummary = z.infer<typeof TurnUsageSummarySchema>;
 
+export const ProviderHealthProbeTargetSchema = z.object({
+  accountId: z.string().min(1),
+  name: z.string().min(1),
+  harness: HarnessTypeSchema,
+  baseUrl: z.string().url(),
+});
+export type ProviderHealthProbeTarget = z.infer<typeof ProviderHealthProbeTargetSchema>;
+
 export const ProviderHealthReportItemSchema = z.object({
   accountId: z.string().min(1).optional(),
   harness: HarnessTypeSchema,
@@ -461,6 +469,11 @@ export const ServerSyncCompanionsMessageSchema = z.object({
   companions: z.array(CompanionProbeSpecSchema).default([]),
 });
 
+export const ServerSyncProviderProbesMessageSchema = z.object({
+  type: z.literal('sync_provider_probes'),
+  targets: z.array(ProviderHealthProbeTargetSchema).default([]),
+});
+
 export const ServerInstallCompanionMessageSchema = z.object({
   type: z.literal('install_companion'),
   requestId: z.string().min(1),
@@ -515,6 +528,7 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerTerminalCloseMessageSchema,
   ServerCliAuthStatusRequestMessageSchema,
   ServerSyncCompanionsMessageSchema,
+  ServerSyncProviderProbesMessageSchema,
   ServerInstallCompanionMessageSchema,
   ServerDiscoverModelsRequestMessageSchema,
   ServerProviderQuotaRequestMessageSchema,

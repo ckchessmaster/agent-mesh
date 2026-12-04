@@ -39,6 +39,7 @@ export function createRunnerRuntime(
           allowedWrapperBinaries: config.allowedWrapperBinaries,
           getAllowedWrapperBinaries: () =>
             daemonRef?.getEffectiveAllowedWrapperBinaries() ?? config.allowedWrapperBinaries,
+          enableBaseUrlPreflight: true,
         });
   const companionMonitor = new CompanionMonitor({
     runnerId: config.runnerId,
@@ -58,6 +59,10 @@ export function createRunnerRuntime(
     onConnected: () => {
       options.onConnected?.();
       void companionMonitor.probeOnce();
+    },
+    onSyncProviderProbes: (targets) => {
+      options.onSyncProviderProbes?.(targets);
+      companionMonitor.setProviderTargets(targets);
     },
   });
   daemonRef = daemon;

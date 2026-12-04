@@ -78,20 +78,34 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
       args.push('--sandbox', 'read-only');
     }
 
-    if (request.externalSessionId?.trim()) {
-      args.push('resume', request.externalSessionId.trim());
-    }
+    const imageAttachments = stagedAttachments.filter(isImageFilePath);
 
-    for (const attachmentPath of stagedAttachments) {
-      if (isImageFilePath(attachmentPath)) {
+    if (request.externalSessionId?.trim()) {
+      const sessionId = request.externalSessionId.trim();
+      if (imageAttachments.length > 0) {
+        args.push('resume');
+        for (const attachmentPath of imageAttachments) {
+          args.push('-i', attachmentPath);
+        }
+        args.push('--', sessionId, prompt);
+      } else {
+        args.push('resume', sessionId);
+        if (prompt.startsWith('-')) {
+          args.push('--', prompt);
+        } else {
+          args.push(prompt);
+        }
+      }
+    } else {
+      for (const attachmentPath of imageAttachments) {
         args.push('-i', attachmentPath);
       }
-    }
 
-    if (prompt.startsWith('-')) {
-      args.push('--', prompt);
-    } else {
-      args.push(prompt);
+      if (imageAttachments.length > 0 || prompt.startsWith('-')) {
+        args.push('--', prompt);
+      } else {
+        args.push(prompt);
+      }
     }
 
     const env: NodeJS.ProcessEnv = {

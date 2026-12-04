@@ -1,5 +1,6 @@
 import type {
   HarnessType,
+  ProviderHealthProbeTarget,
   ProviderHealthReportItem,
   ProviderHealthState,
   RunnerCapability,
@@ -9,6 +10,17 @@ import {
   detectRunnerCapabilities,
   type CapabilityDetector,
 } from '../runner-daemon.js';
+import {
+  buildProbeUrls,
+  probeCustomEndpoint,
+  type CustomEndpointProbeResult,
+} from './endpoint-probe.js';
+
+export {
+  buildProbeUrls,
+  probeCustomEndpoint,
+  type CustomEndpointProbeResult,
+} from './endpoint-probe.js';
 
 export type ProviderHealthReportMessage = Extract<
   RunnerToServerMessage,
@@ -70,16 +82,15 @@ const defaultLogger: CompanionMonitorLogger = {
   },
 };
 
-function buildProbeUrls(baseUrl: string): string[] {
+function normalizeProbeGroupKey(baseUrl: string): string {
   const trimmed = baseUrl.trim().replace(/\/+$/, '');
-  if (
-    /\/v1\/models$/i.test(trimmed) ||
-    /\/models$/i.test(trimmed) ||
-    /\/healthz?$/i.test(trimmed)
-  ) {
-    return [trimmed];
+  try {
+    const parsed = new URL(trimmed);
+    const pathname = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin.toLowerCase()}${pathname}`;
+  } catch {
+    return trimmed.toLowerCase();
   }
-  return [`${trimmed}/v1/models`, `${trimmed}/health`];
 }
 
 /**
@@ -193,6 +204,8 @@ export class CompanionMonitor {
   private inFlight = false;
   private _lastReports: ProviderHealthReportItem[] = [];
   private _lastCompanionProbe: CompanionProbeResult | null = null;
+  private providerTargets: ProviderHealthProbeTarget[] = [];
+  private lastReportedTargetStates = new Map<string, ProviderHealthState>();
 
   constructor(options: CompanionMonitorOptions) {
     this.runnerId = options.runnerId;
@@ -218,6 +231,40 @@ export class CompanionMonitor {
 
   get lastCompanionProbe(): CompanionProbeResult | null {
     return this._lastCompanionProbe;
+  }
+
+  getProviderTargets(): readonly ProviderHealthProbeTarget[] {
+    return this.providerTargets;
+  }
+
+  setProviderTargets(targets: readonly ProviderHealthProbeTarget[]): void {
+    const normalized = [...targets].sort((a, b) => a.accountId.localeCompare(b.accountId));
+    const prevKey = JSON.stringify(this.providerTargets);
+    const nextKey = JSON.stringify(normalized);
+    if (prevKey === nextKey) {
+      return;
+    }
+
+    const activeIds = new Set(normalized.map((t) => t.accountId));
+    for (const id of this.lastReportedTargetStates.keys()) {
+      if (!activeIds.has(id)) {
+        this.lastReportedTargetStates.delete(id);
+      }
+    }
+
+    this.providerTargets = normalized;
+    this.logger.info('Synced custom provider probe targets', {
+      count: normalized.length,
+      targets: normalized.map((t) => ({ accountId: t.accountId, harness: t.harness, baseUrl: t.baseUrl })),
+    });
+
+    if (this.running && !this.inFlight) {
+      void this.probeOnce().catch((err) => {
+        this.logger.warn('Target-sync health probe failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
   }
 
   start(): void {
@@ -340,6 +387,71 @@ export class CompanionMonitor {
               checkedAt: companionProbe.checkedAt,
             });
           }
+        }
+      }
+
+      // Probe synced custom baseUrl provider targets (deduplicated by normalized baseUrl)
+      if (this.providerTargets.length > 0) {
+        const uniqueUrls = new Map<string, string>();
+        for (const target of this.providerTargets) {
+          const key = normalizeProbeGroupKey(target.baseUrl);
+          if (!uniqueUrls.has(key)) {
+            uniqueUrls.set(key, target.baseUrl);
+          }
+        }
+
+        const probeResults = new Map<string, CustomEndpointProbeResult>();
+        await Promise.all(
+          Array.from(uniqueUrls.entries()).map(async ([key, url]) => {
+            const result = await probeCustomEndpoint(url, {
+              timeoutMs: this.probeTimeoutMs,
+              fetchImpl: this.fetchImpl,
+            });
+            probeResults.set(key, result);
+          }),
+        );
+
+        const downCooldownSeconds = Math.max(45, Math.ceil(this.intervalMs / 1000) + 15);
+        for (const target of this.providerTargets) {
+          const key = normalizeProbeGroupKey(target.baseUrl);
+          const probe = probeResults.get(key);
+          if (!probe) continue;
+
+          const prevState = this.lastReportedTargetStates.get(target.accountId);
+          if (prevState !== probe.healthState) {
+            this.lastReportedTargetStates.set(target.accountId, probe.healthState);
+            const logPayload = {
+              accountId: target.accountId,
+              name: target.name,
+              harness: target.harness,
+              baseUrl: target.baseUrl,
+              previousState: prevState ?? null,
+              healthState: probe.healthState,
+              httpStatus: probe.httpStatus,
+              detail: probe.detail,
+            };
+            if (probe.healthState === 'healthy') {
+              this.logger.info('Custom provider endpoint recovered/healthy', logPayload);
+            } else {
+              this.logger.warn('Custom provider endpoint unhealthy', logPayload);
+            }
+          }
+
+          reports.push({
+            accountId: target.accountId,
+            harness: target.harness,
+            baseUrl: target.baseUrl,
+            healthState: probe.healthState,
+            httpStatus: probe.httpStatus,
+            ...(probe.healthState === 'cooldown'
+              ? {
+                  cooldownSeconds:
+                    probe.httpStatus === 429 ? (probe.cooldownSeconds ?? 60) : downCooldownSeconds,
+                }
+              : {}),
+            detail: probe.detail,
+            checkedAt: probe.checkedAt,
+          });
         }
       }
 
