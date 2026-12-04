@@ -47,6 +47,7 @@ export interface CliLoginModalInitialState {
 export interface CliLoginModalProps {
   harness?: HarnessType;
   target?: 'harness' | 'companion';
+  companionId?: string;
   companionName?: string;
   cliProfile?: string;
   reauthenticate?: boolean;
@@ -269,6 +270,7 @@ function mergeUniqueUrls(prev: string[], next: string[]): string[] {
 export function CliLoginModal({
   harness,
   target = 'harness',
+  companionId,
   companionName,
   cliProfile,
   reauthenticate,
@@ -461,7 +463,9 @@ export function CliLoginModal({
     const initialCols = xtermInstanceRef.current?.cols ?? 100;
     const initialRows = xtermInstanceRef.current?.rows ?? 30;
     const wsUrl = apiClient.getCliLoginWsUrl({
-      ...(target === 'companion' ? { target: 'companion' as const } : { harness }),
+      ...(target === 'companion'
+        ? { target: 'companion' as const, ...(companionId ? { companionId } : {}) }
+        : { harness }),
       cliProfile,
       reauthenticate,
       cols: initialCols,
@@ -560,7 +564,7 @@ export function CliLoginModal({
         // ignore
       }
     };
-  }, [target, harness, cliProfile, reauthenticate, sessionNonce, sendResize]);
+  }, [target, companionId, harness, cliProfile, reauthenticate, sessionNonce, sendResize]);
 
   useEffect(() => {
     const el = fallbackPreRef.current;

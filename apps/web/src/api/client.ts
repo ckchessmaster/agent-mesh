@@ -12,7 +12,9 @@ import type {
   BatchDispatchInput,
   BatchDispatchResponse,
   CliAuthStatusResponse,
+  CliCompanionDto,
   CliLoginWsParams,
+  CreateCliCompanionInput,
   CreateGitHubPatInput,
   CreateProjectInput,
   CreateProviderInput,
@@ -26,6 +28,7 @@ import type {
   GitHubIssueDto,
   GitHubPatDto,
   HealthResponse,
+  InstallCompanionResult,
   ProjectArtifactDto,
   ProjectDetailResponse,
   ProjectDto,
@@ -46,6 +49,7 @@ import type {
   StartFollowUpPatchInput,
   StartFollowUpPatchResponse,
   StartShipInput,
+  UpdateCliCompanionInput,
   UpdateGitHubPatInput,
   UpdateProjectInput,
   UpdateProviderInput,
@@ -492,6 +496,9 @@ export class ApiClient {
     const query = new URLSearchParams();
     if (params.target === 'companion') {
       query.set('target', 'companion');
+      if (params.companionId?.trim()) {
+        query.set('companionId', params.companionId.trim());
+      }
     } else if (params.harness) {
       query.set('harness', params.harness);
     }
@@ -525,6 +532,48 @@ export class ApiClient {
     const host = loc?.host || 'localhost';
     const normalizedPath = pathWithQuery.startsWith('/') ? pathWithQuery : `/${pathWithQuery}`;
     return `${protocol}//${host}${normalizedPath}`;
+  }
+
+  // ---- CLI Companions ----
+
+  async listCompanions(): Promise<CliCompanionDto[]> {
+    const res = await this.request<{ companions: CliCompanionDto[] }>('/api/companions');
+    return res.companions;
+  }
+
+  async createCompanion(input: CreateCliCompanionInput): Promise<CliCompanionDto> {
+    const res = await this.request<{ companion: CliCompanionDto }>('/api/companions', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return res.companion;
+  }
+
+  async updateCompanion(id: string, input: UpdateCliCompanionInput): Promise<CliCompanionDto> {
+    const res = await this.request<{ companion: CliCompanionDto }>(
+      `/api/companions/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.companion;
+  }
+
+  deleteCompanion(id: string): Promise<void> {
+    return this.request<void>(`/api/companions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  installCompanion(id: string): Promise<InstallCompanionResult> {
+    return this.request<InstallCompanionResult>(
+      `/api/companions/${encodeURIComponent(id)}/install`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
   }
 
   // ---- Routing & Usage ----

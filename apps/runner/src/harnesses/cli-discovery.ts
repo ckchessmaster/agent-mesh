@@ -7,6 +7,7 @@ import {
   HarnessTypeSchema,
   type CliHarnessAuthStatus,
   type CompanionAuthStatus,
+  type CompanionProbeSpec,
   type DiscoveredModel,
   type HarnessType,
 } from '@agentmesh/shared';
@@ -105,7 +106,20 @@ export const CLAUDE_CLI_ALIASES: readonly DiscoveredModel[] = [
 ];
 
 const SYNC_AUTH_DIRS = ['.gemini', '.copilot', '.claude', '.codex', '.aip', '.config'] as const;
+const SAFE_STATE_DIR_RE = /^\.[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const AGY_SKIP_DIRS = new Set(['log', 'crashes', 'cache']);
+
+export function sanitizeStateDirs(dirs?: readonly string[]): string[] {
+  if (!dirs || dirs.length === 0) return [];
+  const result = new Set<string>();
+  for (const dir of dirs) {
+    const trimmed = dir.trim();
+    if (SAFE_STATE_DIR_RE.test(trimmed)) {
+      result.add(trimmed);
+    }
+  }
+  return Array.from(result);
+}
 
 // Strip ANSI escape codes from CLI stdout/stderr before parsing
 const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
@@ -359,6 +373,7 @@ export async function buildCliLoginLaunchSpec(
 export async function syncCliAuthState(
   stateRoot: string,
   sourceHome = '/root',
+  extraStateDirs?: readonly string[],
 ): Promise<void> {
   const resolvedSource = path.resolve(sourceHome);
   const resolvedState = path.resolve(stateRoot);
@@ -373,7 +388,12 @@ export async function syncCliAuthState(
 
   await fs.mkdir(resolvedState, { recursive: true }).catch(() => undefined);
 
-  for (const dir of SYNC_AUTH_DIRS) {
+  const dirsToSync = new Set<string>(SYNC_AUTH_DIRS);
+  for (const dir of sanitizeStateDirs(extraStateDirs)) {
+    dirsToSync.add(dir);
+  }
+
+  for (const dir of dirsToSync) {
     const srcDir = path.join(resolvedSource, dir);
     const srcStat = await fs.stat(srcDir).catch(() => null);
     if (!srcStat || !srcStat.isDirectory()) {
@@ -415,6 +435,52 @@ export async function syncCliAuthState(
       });
     } catch {
       // Best-effort sync; ignore individual permission or race errors
+    }
+  }
+
+  // Also sync ~/.local/bin into stateRoot/.local/bin so DB-installed companion binaries persist
+  const srcBinDir = path.join(resolvedSource, '.local', 'bin');
+  const srcBinStat = await fs.stat(srcBinDir).catch(() => null);
+  if (srcBinStat?.isDirectory()) {
+    const dstBinDir = path.join(resolvedState, '.local', 'bin');
+    try {
+      await fs.mkdir(dstBinDir, { recursive: true });
+      await fs.cp(srcBinDir, dstBinDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort sync
+    }
+  }
+}
+
+/**
+ * Restores dynamic companion dotdirs from `stateRoot/<dir>` into `targetHome/<dir>`.
+ */
+export async function restoreExtraStateDirs(
+  stateRoot: string,
+  extraStateDirs?: readonly string[],
+  targetHome = '/root',
+): Promise<void> {
+  const dirs = sanitizeStateDirs(extraStateDirs);
+  if (dirs.length === 0) return;
+
+  const resolvedState = path.resolve(stateRoot);
+  const resolvedTarget = path.resolve(targetHome);
+  if (resolvedState === resolvedTarget) return;
+
+  const targetStat = await fs.stat(resolvedTarget).catch(() => null);
+  if (!targetStat || !targetStat.isDirectory()) return;
+
+  for (const dir of dirs) {
+    const srcDir = path.join(resolvedState, dir);
+    const srcStat = await fs.stat(srcDir).catch(() => null);
+    if (!srcStat || !srcStat.isDirectory()) continue;
+
+    const dstDir = path.join(resolvedTarget, dir);
+    try {
+      await fs.mkdir(dstDir, { recursive: true });
+      await fs.cp(srcDir, dstDir, { recursive: true, force: false });
+    } catch {
+      // Best-effort restore
     }
   }
 }
@@ -749,11 +815,91 @@ export interface BuildCompanionLoginLaunchSpecOptions {
 }
 
 export interface CheckCompanionAuthStatusOptions {
+  id?: string;
+  source?: 'db' | 'helm';
+  binary?: string;
+  installConfigured?: boolean;
   companionName?: string;
   loginCommand?: readonly string[];
   authCheckCommand?: readonly string[];
   baseEnv?: NodeJS.ProcessEnv;
   execFileImpl?: ExecFileFn;
+}
+
+export interface InstallCompanionOptions {
+  name: string;
+  binary: string;
+  installCommand: string;
+  stateRoot: string;
+  stateDirs?: readonly string[];
+  baseEnv?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  timeoutMs?: number;
+  execFileImpl?: ExecFileFn;
+}
+
+export interface InstallCompanionResult {
+  ok: boolean;
+  exitCode: number;
+  output: string;
+  error?: string;
+}
+
+const MAX_COMPANION_DETAIL_CHARS = 500;
+
+function formatCompanionDetail(stdout: string, stderr: string): string | undefined {
+  const combined = stripAnsi(`${stdout}\n${stderr}`)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .join('\n')
+    .trim();
+  if (!combined) return undefined;
+  return combined.length > MAX_COMPANION_DETAIL_CHARS
+    ? `${combined.slice(0, MAX_COMPANION_DETAIL_CHARS - 1)}…`
+    : combined;
+}
+
+/**
+ * Installs or updates a DB-managed CLI companion binary using its configured
+ * shell install command, then persists `/root/.local/bin` and configured dotdirs
+ * into `stateRoot`.
+ */
+export async function installCompanion(
+  options: InstallCompanionOptions,
+): Promise<InstallCompanionResult> {
+  const homeDir = options.homeDir ?? options.baseEnv?.HOME ?? '/root';
+  const localBin = path.join(homeDir, '.local', 'bin');
+  const existingPath = options.baseEnv?.PATH ?? process.env.PATH ?? '';
+  const mergedPath = existingPath.split(path.delimiter).includes(localBin)
+    ? existingPath
+    : `${localBin}${path.delimiter}${existingPath}`;
+
+  const env: NodeJS.ProcessEnv = {
+    ...(options.baseEnv ?? process.env),
+    HOME: homeDir,
+    PATH: mergedPath,
+  };
+
+  const execFileImpl = options.execFileImpl ?? defaultExecFile;
+  const res = await execFileImpl('bash', ['-lc', options.installCommand], {
+    env,
+    timeoutMs: options.timeoutMs ?? 90_000,
+  });
+
+  const output = stripAnsi(`${res.stdout}${res.stderr ? `\n${res.stderr}` : ''}`).trim();
+  const ok = res.exitCode === 0;
+
+  if (ok) {
+    await syncCliAuthState(options.stateRoot, homeDir, options.stateDirs).catch(() => undefined);
+  }
+
+  return {
+    ok,
+    exitCode: res.exitCode,
+    output: output.length > 4000 ? output.slice(output.length - 4000) : output,
+    ...(ok ? {} : { error: `Install exited with code ${res.exitCode}` }),
+  };
 }
 
 /**
@@ -821,18 +967,31 @@ export async function checkCompanionAuthStatus(
   const loginCommand = options.loginCommand;
   const authCheckCommand = options.authCheckCommand;
 
-  if ((!loginCommand || loginCommand.length === 0) && (!authCheckCommand || authCheckCommand.length === 0)) {
+  if (
+    !options.binary &&
+    (!loginCommand || loginCommand.length === 0) &&
+    (!authCheckCommand || authCheckCommand.length === 0)
+  ) {
     return null;
   }
 
   const baseEnv = options.baseEnv ?? process.env;
-  const primaryBin = loginCommand?.[0] ?? authCheckCommand?.[0]!;
+  const primaryBin = options.binary ?? loginCommand?.[0] ?? authCheckCommand?.[0]!;
   const name = options.companionName?.trim() || path.basename(primaryBin);
+  const meta = {
+    ...(options.id ? { id: options.id } : {}),
+    ...(options.source ? { source: options.source } : {}),
+    binary: primaryBin,
+    ...(options.installConfigured !== undefined
+      ? { installConfigured: options.installConfigured }
+      : {}),
+  };
 
   if (authCheckCommand && authCheckCommand.length > 0) {
     for (const token of authCheckCommand) {
       if (!isValidCommandToken(token)) {
         return {
+          ...meta,
           configured: true,
           name,
           available: false,
@@ -849,6 +1008,7 @@ export async function checkCompanionAuthStatus(
     });
     if (res.errorCode === 'ENOENT' || res.exitCode === 127) {
       return {
+        ...meta,
         configured: true,
         name,
         available: false,
@@ -857,8 +1017,9 @@ export async function checkCompanionAuthStatus(
       };
     }
 
-    const combinedDetail = stripAnsi(`${res.stdout}\n${res.stderr}`).trim().split('\n')[0]?.trim();
+    const combinedDetail = formatCompanionDetail(res.stdout, res.stderr);
     return {
+      ...meta,
       configured: true,
       name,
       available: true,
@@ -877,6 +1038,7 @@ export async function checkCompanionAuthStatus(
   }
 
   return {
+    ...meta,
     configured: true,
     name,
     available,
@@ -885,6 +1047,76 @@ export async function checkCompanionAuthStatus(
       ? 'Companion login configured'
       : `${name} binary not found in PATH`,
   };
+}
+
+export async function isCompanionBinaryAvailable(
+  binary: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): Promise<boolean> {
+  return isBinaryInPath(binary, baseEnv);
+}
+
+export async function checkCompanionsAuthStatus(options: {
+  dbCompanions?: readonly CompanionProbeSpec[];
+  allowDbCompanions?: boolean;
+  helmCompanion?: {
+    companionName?: string;
+    loginCommand?: readonly string[];
+    authCheckCommand?: readonly string[];
+  };
+  baseEnv?: NodeJS.ProcessEnv;
+  execFileImpl?: ExecFileFn;
+}): Promise<CompanionAuthStatus[]> {
+  const results: CompanionAuthStatus[] = [];
+  const seenBinaries = new Set<string>();
+
+  if (options.allowDbCompanions !== false && options.dbCompanions && options.dbCompanions.length > 0) {
+    const dbStatuses = await Promise.all(
+      options.dbCompanions.map((spec) =>
+        checkCompanionAuthStatus({
+          id: spec.id,
+          source: 'db',
+          binary: spec.binary,
+          installConfigured: Boolean(spec.installCommand?.trim()),
+          companionName: spec.name,
+          loginCommand: spec.loginCommand,
+          authCheckCommand: spec.authCheckCommand,
+          baseEnv: options.baseEnv,
+          execFileImpl: options.execFileImpl,
+        }),
+      ),
+    );
+    for (const status of dbStatuses) {
+      if (status) {
+        results.push(status);
+        if (status.binary) {
+          seenBinaries.add(path.basename(status.binary));
+        }
+      }
+    }
+  }
+
+  if (options.helmCompanion) {
+    const helmPrimaryBin =
+      options.helmCompanion.loginCommand?.[0] ?? options.helmCompanion.authCheckCommand?.[0];
+    const alreadyCovered = helmPrimaryBin ? seenBinaries.has(path.basename(helmPrimaryBin)) : false;
+    if (!alreadyCovered) {
+      const helmStatus = await checkCompanionAuthStatus({
+        id: 'helm',
+        source: 'helm',
+        companionName: options.helmCompanion.companionName,
+        loginCommand: options.helmCompanion.loginCommand,
+        authCheckCommand: options.helmCompanion.authCheckCommand,
+        baseEnv: options.baseEnv,
+        execFileImpl: options.execFileImpl,
+      });
+      if (helmStatus) {
+        results.push(helmStatus);
+      }
+    }
+  }
+
+  return results;
 }
 
 /**

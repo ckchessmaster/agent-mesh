@@ -8,10 +8,12 @@ import {
   buildHarnessAuthEnv,
   checkCliAuthStatus,
   checkCompanionAuthStatus,
+  checkCompanionsAuthStatus,
   discoverCliModels,
   parseAgyModelsOutput,
   parseCodexModelsOutput,
   parseCopilotConfigModels,
+  restoreExtraStateDirs,
   syncCliAuthState,
   type ExecFileFn,
 } from './cli-discovery.js';
@@ -648,28 +650,63 @@ Configuration options:
     expect(noCheck).toEqual({
       configured: true,
       name: 'aip',
+      binary: 'aip',
       available: true,
       authenticated: null,
       detail: 'Companion login configured',
     });
 
-    // Configured authCheckCommand exit 0 -> authenticated: true; non-zero -> false
+    // Configured authCheckCommand exit 0 -> authenticated: true (preserving multi-line status); non-zero -> false
     const authed = await checkCompanionAuthStatus({
       companionName: 'aip',
       loginCommand: ['aip', 'login'],
-      authCheckCommand: ['aip', 'whoami'],
+      authCheckCommand: ['aip', 'status'],
       execFileImpl: async (cmd, args) => {
         expect(cmd).toBe('aip');
-        expect(args).toEqual(['whoami']);
-        return { exitCode: 0, stdout: 'alice@example.com\n', stderr: '' };
+        expect(args).toEqual(['status']);
+        return {
+          exitCode: 0,
+          stdout: 'signed in as ckchessmaster\npolicy accepted: yes\ntokens used today: 0 of 100000000\n',
+          stderr: '',
+        };
       },
     });
     expect(authed).toEqual({
       configured: true,
       name: 'aip',
+      binary: 'aip',
       available: true,
       authenticated: true,
-      detail: 'alice@example.com',
+      detail: 'signed in as ckchessmaster\npolicy accepted: yes\ntokens used today: 0 of 100000000',
+    });
+
+    // Multi-companion status merges DB companions and skips duplicate Helm binary
+    const multi = await checkCompanionsAuthStatus({
+      dbCompanions: [
+        {
+          id: 'comp-aip',
+          name: 'AIP',
+          binary: 'aip',
+          installCommand: 'curl -fsSL https://example.com/install | sh',
+          loginCommand: ['aip', 'login'],
+          authCheckCommand: ['aip', 'status'],
+          stateDirs: ['.aip'],
+        },
+      ],
+      helmCompanion: {
+        companionName: 'aip-helm',
+        loginCommand: ['aip', 'login'],
+      },
+      execFileImpl: async () => ({ exitCode: 0, stdout: 'signed in as alice\n', stderr: '' }),
+    });
+    expect(multi).toHaveLength(1);
+    expect(multi[0]).toMatchObject({
+      id: 'comp-aip',
+      name: 'AIP',
+      binary: 'aip',
+      source: 'db',
+      installConfigured: true,
+      authenticated: true,
     });
 
     const unauthed = await checkCompanionAuthStatus({
@@ -681,11 +718,21 @@ Configuration options:
     expect(unauthed?.authenticated).toBe(false);
     expect(unauthed?.detail).toBe('not logged in');
 
-    // syncCliAuthState persists ~/.aip to stateRoot/.aip
+    // syncCliAuthState persists ~/.aip and dynamic extraStateDirs (and restoreExtraStateDirs restores them)
     await fs.mkdir(path.join(fakeHomeDir, '.aip'), { recursive: true });
     await fs.writeFile(path.join(fakeHomeDir, '.aip', 'token.json'), '{"ok":true}', 'utf8');
-    await syncCliAuthState(stateDir, fakeHomeDir);
+    await fs.mkdir(path.join(fakeHomeDir, '.custom-cli'), { recursive: true });
+    await fs.writeFile(path.join(fakeHomeDir, '.custom-cli', 'auth.json'), '{"user":"bob"}', 'utf8');
+    await syncCliAuthState(stateDir, fakeHomeDir, ['.custom-cli', '../escape-ignored']);
     const synced = await fs.readFile(path.join(stateDir, '.aip', 'token.json'), 'utf8');
     expect(synced).toBe('{"ok":true}');
+    const syncedCustom = await fs.readFile(path.join(stateDir, '.custom-cli', 'auth.json'), 'utf8');
+    expect(syncedCustom).toBe('{"user":"bob"}');
+
+    const freshHome = path.join(rootDir, 'fresh-home');
+    await fs.mkdir(freshHome, { recursive: true });
+    await restoreExtraStateDirs(stateDir, ['.custom-cli'], freshHome);
+    const restoredCustom = await fs.readFile(path.join(freshHome, '.custom-cli', 'auth.json'), 'utf8');
+    expect(restoredCustom).toBe('{"user":"bob"}');
   });
 });

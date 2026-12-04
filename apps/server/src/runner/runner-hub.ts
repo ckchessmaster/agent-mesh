@@ -3,6 +3,7 @@ import { RunnerToServerMessageSchema } from '@agentmesh/shared';
 import type {
   CliHarnessAuthStatus,
   CompanionAuthStatus,
+  CompanionProbeSpec,
   DiscoveredModel,
   HarnessType,
   ProviderHealthReportItem,
@@ -35,6 +36,10 @@ export type RunnerTerminalExitMessage = Extract<RunnerToServerMessage, { type: '
 export type RunnerCliAuthStatusResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'cli_auth_status_result' }
+>;
+export type RunnerInstallCompanionResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'install_companion_result' }
 >;
 export type RunnerDiscoverModelsResultMessage = Extract<
   RunnerToServerMessage,
@@ -132,11 +137,29 @@ export interface RunnerDispatcher {
   requestCliAuthStatus?(params?: {
     harnesses?: HarnessType[];
     cliProfile?: string;
+    companions?: CompanionProbeSpec[];
     runnerId?: string;
     timeoutMs?: number;
   }): Promise<{
     statuses: CliHarnessAuthStatus[];
     companion?: CompanionAuthStatus | null;
+    companions?: CompanionAuthStatus[];
+    error?: string | null;
+  }>;
+  syncCompanions?(companions: CompanionProbeSpec[], runnerId?: string): void;
+  installCompanion?(params: {
+    companionId: string;
+    name: string;
+    binary: string;
+    installCommand: string;
+    stateDirs?: string[];
+    runnerId?: string;
+    timeoutMs?: number;
+  }): Promise<{
+    companionId: string;
+    ok: boolean;
+    exitCode: number;
+    output: string;
     error?: string | null;
   }>;
   discoverModels?(params: {
@@ -213,6 +236,7 @@ export interface RunnerHubOptions {
     runnerId: string,
     reports: ProviderHealthReportItem[],
   ) => Promise<void> | void;
+  onRunnerConnected?: (runnerId: string) => Promise<void> | void;
   defaultTurnTimeoutMs?: number;
   defaultRpcTimeoutMs?: number;
 }
@@ -271,6 +295,10 @@ export class RunnerHub implements RunnerDispatcher {
     string,
     PendingRpc<RunnerBranchPreparedResultMessage>
   >();
+  private readonly pendingInstallCompanion = new Map<
+    string,
+    PendingRpc<RunnerInstallCompanionResultMessage>
+  >();
   private readonly turnEventListeners = new Map<
     string,
     (event: RunnerTurnEvent) => void | Promise<void>
@@ -283,6 +311,7 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly eventBus?: SessionEventBus;
   private readonly quotaHealth?: QuotaHealthTracker;
   private readonly onProviderHealthReports?: RunnerHubOptions['onProviderHealthReports'];
+  private onRunnerConnected?: RunnerHubOptions['onRunnerConnected'];
   private readonly defaultTurnTimeoutMs: number;
   private readonly defaultRpcTimeoutMs: number;
 
@@ -291,8 +320,13 @@ export class RunnerHub implements RunnerDispatcher {
     this.eventBus = options.eventBus;
     this.quotaHealth = options.quotaHealth;
     this.onProviderHealthReports = options.onProviderHealthReports;
+    this.onRunnerConnected = options.onRunnerConnected;
     this.defaultTurnTimeoutMs = options.defaultTurnTimeoutMs ?? 30 * 60 * 1000;
     this.defaultRpcTimeoutMs = options.defaultRpcTimeoutMs ?? 30_000;
+  }
+
+  setOnRunnerConnected(handler: RunnerHubOptions['onRunnerConnected']): void {
+    this.onRunnerConnected = handler;
   }
 
   /**
@@ -382,6 +416,11 @@ export class RunnerHub implements RunnerDispatcher {
             lastHeartbeatAt: nowIso,
           },
         });
+        if (this.onRunnerConnected) {
+          void Promise.resolve(this.onRunnerConnected(message.runnerId)).catch(() => {
+            // ignore connect hook errors
+          });
+        }
         break;
       }
 
@@ -540,6 +579,16 @@ export class RunnerHub implements RunnerDispatcher {
         }
         break;
       }
+
+      case 'install_companion_result': {
+        const pending = this.pendingInstallCompanion.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingInstallCompanion.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
     }
   }
 
@@ -575,6 +624,7 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingProviderQuotas);
     rejectMap(this.pendingListSkills);
     rejectMap(this.pendingBranchPrepared);
+    rejectMap(this.pendingInstallCompanion);
 
     for (const [terminalId, mappedRunnerId] of this.terminalRunnerMap.entries()) {
       if (mappedRunnerId === runnerId) {
@@ -841,12 +891,14 @@ export class RunnerHub implements RunnerDispatcher {
     params: {
       harnesses?: HarnessType[];
       cliProfile?: string;
+      companions?: CompanionProbeSpec[];
       runnerId?: string;
       timeoutMs?: number;
     } = {},
   ): Promise<{
     statuses: CliHarnessAuthStatus[];
     companion?: CompanionAuthStatus | null;
+    companions: CompanionAuthStatus[];
     error?: string | null;
   }> {
     const runner = this.resolveRunner(params.runnerId);
@@ -876,6 +928,7 @@ export class RunnerHub implements RunnerDispatcher {
           requestId,
           ...(params.harnesses ? { harnesses: params.harnesses } : {}),
           ...(params.cliProfile ? { cliProfile: params.cliProfile } : {}),
+          ...(params.companions ? { companions: params.companions } : {}),
         });
       } catch (err) {
         clearTimeout(timer);
@@ -884,9 +937,99 @@ export class RunnerHub implements RunnerDispatcher {
       }
     });
 
+    const companions =
+      result.companions && result.companions.length > 0
+        ? result.companions
+        : result.companion
+          ? [result.companion]
+          : [];
+
     return {
       statuses: result.statuses,
-      companion: result.companion ?? null,
+      companion: result.companion ?? companions[0] ?? null,
+      companions,
+      error: result.error ?? null,
+    };
+  }
+
+  syncCompanions(companions: CompanionProbeSpec[], runnerId?: string): void {
+    const targets = runnerId
+      ? (() => {
+          const single = this.resolveRunner(runnerId);
+          return single ? [single] : [];
+        })()
+      : Array.from(this.runners.values()).filter((r) => r.socket.readyState === WS_OPEN);
+
+    for (const runner of targets) {
+      try {
+        this.sendToRunner(runner, {
+          type: 'sync_companions',
+          companions,
+        });
+      } catch {
+        // ignore send errors to closing sockets
+      }
+    }
+  }
+
+  async installCompanion(params: {
+    companionId: string;
+    name: string;
+    binary: string;
+    installCommand: string;
+    stateDirs?: string[];
+    runnerId?: string;
+    timeoutMs?: number;
+  }): Promise<{
+    companionId: string;
+    ok: boolean;
+    exitCode: number;
+    output: string;
+    error?: string | null;
+  }> {
+    const runner = this.resolveRunner(params.runnerId);
+    if (!runner) {
+      throw new RunnerUnavailableError('No online runner available to install companion');
+    }
+
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? 120_000;
+
+    const result = await new Promise<RunnerInstallCompanionResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingInstallCompanion.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`Companion install timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingInstallCompanion.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner, {
+          type: 'install_companion',
+          requestId,
+          companionId: params.companionId,
+          name: params.name,
+          binary: params.binary,
+          installCommand: params.installCommand,
+          stateDirs: params.stateDirs ?? [],
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingInstallCompanion.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    return {
+      companionId: result.companionId,
+      ok: result.ok,
+      exitCode: result.exitCode,
+      output: result.output,
       error: result.error ?? null,
     };
   }

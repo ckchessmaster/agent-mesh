@@ -765,9 +765,68 @@ describe('UI component render checks', () => {
       />,
     );
 
-    expect(wrapperProviderHtml).toContain('CLI Wrapper Command (optional)');
+    expect(wrapperProviderHtml).toContain('CLI Companion (optional)');
+    expect(wrapperProviderHtml).toContain('CLI Wrapper Override (optional)');
     expect(wrapperProviderHtml).toContain('Handled by wrapper (aip)');
     expect(wrapperProviderHtml).toContain('Custom Environment Variables (optional)');
+
+    // Multi-line companion status + token quota bar rendering
+    const multiCompanionAuth: CliAuthStatusResponse = {
+      runnerOnline: true,
+      statuses: [],
+      companions: [
+        {
+          id: 'comp-aip',
+          configured: true,
+          name: 'AIP',
+          binary: 'aip',
+          source: 'db',
+          installConfigured: true,
+          available: true,
+          authenticated: true,
+          detail: 'signed in as ckchessmaster\ntokens used today: 0 of 100000000',
+        },
+      ],
+      error: null,
+    };
+    const tokenQuotaProvider: ProviderStatusItem = {
+      ...sampleProviderStatus,
+      providerQuota: {
+        providerId: sampleProviderStatus.provider.id,
+        source: 'companion',
+        supported: true,
+        plan: 'aip',
+        windows: [
+          {
+            id: 'companion_usage',
+            label: 'Daily tokens',
+            remainingPct: 100,
+            used: 0,
+            remaining: 100_000_000,
+            limit: 100_000_000,
+            unit: 'tokens',
+            unlimited: false,
+            resetsAt: null,
+          },
+        ],
+        checkedAt: '2026-12-03T12:00:00.000Z',
+      },
+    };
+    const multiHtml = renderToStaticMarkup(
+      <RoutingConsole
+        providerStatuses={[tokenQuotaProvider]}
+        policy={samplePolicy}
+        workHoursOverride="auto"
+        onRefreshAll={vi.fn(async () => {})}
+        onChangeWorkHours={vi.fn(async () => {})}
+        initialCliAuthStatus={multiCompanionAuth}
+      />,
+    );
+    expect(multiHtml).toContain('Add Companion');
+    expect(multiHtml).toContain('signed in as ckchessmaster');
+    expect(multiHtml).toContain('tokens used today: 0 of 100000000');
+    expect(multiHtml).toContain('Daily tokens');
+    expect(multiHtml).toContain('0 / 100.00M');
     expect(wrapperProviderHtml).toContain('AIP_ENV');
     expect(wrapperProviderHtml).toContain('CUSTOM_ENDPOINT');
   });

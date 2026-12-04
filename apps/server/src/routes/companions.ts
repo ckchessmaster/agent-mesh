@@ -1,0 +1,101 @@
+import type { FastifyInstance } from 'fastify';
+import {
+  CompanionConflictError,
+  CreateCliCompanionBodySchema,
+  UpdateCliCompanionBodySchema,
+  companionDtoToProbeSpec,
+  type CliCompanionStore,
+} from '../routing/companion-store.js';
+import type { RunnerHub } from '../runner/runner-hub.js';
+
+export interface CompanionRoutesDeps {
+  companionStore: CliCompanionStore;
+  runnerHub?: RunnerHub;
+}
+
+async function syncEnabledCompanionsToRunners(
+  companionStore: CliCompanionStore,
+  runnerHub?: RunnerHub,
+): Promise<void> {
+  if (!runnerHub || !runnerHub.hasOnlineRunner()) return;
+  const all = await companionStore.list();
+  const specs = all.filter((c) => c.enabled).map(companionDtoToProbeSpec);
+  runnerHub.syncCompanions(specs);
+}
+
+export function registerCompanionRoutes(
+  app: FastifyInstance,
+  deps: CompanionRoutesDeps,
+): void {
+  app.get('/api/companions', async () => {
+    const companions = await deps.companionStore.list();
+    return { companions };
+  });
+
+  app.post('/api/companions', async (request, reply) => {
+    const body = CreateCliCompanionBodySchema.parse(request.body);
+    try {
+      const companion = await deps.companionStore.create(body);
+      await syncEnabledCompanionsToRunners(deps.companionStore, deps.runnerHub).catch(() => {});
+      return reply.code(201).send({ companion });
+    } catch (err) {
+      if (err instanceof CompanionConflictError) {
+        return reply.code(409).send({ error: err.message, code: err.code });
+      }
+      throw err;
+    }
+  });
+
+  app.patch('/api/companions/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = UpdateCliCompanionBodySchema.parse(request.body);
+    try {
+      const companion = await deps.companionStore.update(id, body);
+      if (!companion) {
+        return reply.code(404).send({ error: `CLI companion "${id}" not found` });
+      }
+      await syncEnabledCompanionsToRunners(deps.companionStore, deps.runnerHub).catch(() => {});
+      return { companion };
+    } catch (err) {
+      if (err instanceof CompanionConflictError) {
+        return reply.code(409).send({ error: err.message, code: err.code });
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/api/companions/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const deleted = await deps.companionStore.delete(id);
+    if (!deleted) {
+      return reply.code(404).send({ error: `CLI companion "${id}" not found` });
+    }
+    await syncEnabledCompanionsToRunners(deps.companionStore, deps.runnerHub).catch(() => {});
+    return reply.code(204).send();
+  });
+
+  app.post('/api/companions/:id/install', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const companion = await deps.companionStore.getById(id);
+    if (!companion) {
+      return reply.code(404).send({ error: `CLI companion "${id}" not found` });
+    }
+    if (!companion.installCommand) {
+      return reply.code(400).send({
+        error: `CLI companion "${companion.name}" does not have an installCommand configured`,
+      });
+    }
+    if (!deps.runnerHub || !deps.runnerHub.hasOnlineRunner()) {
+      return reply.code(503).send({ error: 'No online runner connected' });
+    }
+
+    const result = await deps.runnerHub.installCompanion({
+      companionId: companion.id,
+      name: companion.name,
+      binary: companion.binary,
+      installCommand: companion.installCommand,
+      stateDirs: companion.stateDirs,
+    });
+    return result;
+  });
+}

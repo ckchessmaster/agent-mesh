@@ -110,23 +110,16 @@ helm upgrade --install agent-mesh deploy/helm/agent-mesh \
   --set runner.companion.aipUrl="http://127.0.0.1:11434"
 ```
 
-#### Wrapper Mode (e.g. `aip codex` / `aip claude` over Tailscale)
+#### Wrapper Mode & DB-Managed CLI Companions (e.g. `aip codex` / `aip claude` over Tailscale)
 
-To invoke Codex or Claude through a wrapper CLI like `aip` without duplicating harness adapters or running `kubectl exec` for login:
+You can configure any number of custom wrapper CLIs directly in the Web UI without Helm upgrades or pod restarts (controlled by `runner.allowDbCompanions: true`, the default):
 
-```bash
-helm upgrade --install agent-mesh deploy/helm/agent-mesh \
-  --namespace agent-mesh \
-  --reuse-values \
-  --set runner.tailscale.enabled=true \
-  --set runner.companion.setup="curl -fsSL https://example.com/install-aip.sh | sh" \
-  --set runner.companion.loginCommand="aip login" \
-  --set runner.companion.authCheckCommand="aip status"
-```
+1. Open **Routing Console → CLI Authentication** and click **Add Companion**.
+2. Fill in the companion's **Name**, **Binary** (e.g. `aip`), optional **Install / Update Shell Command**, **Login Command** (e.g. `aip login`), **Auth Check Command** (e.g. `aip status`), optional **Quota Command / Quota Regex** (auto-parses JSON and text like `tokens used today: 0 of 100000000`), and **State Dotdirs** (e.g. `.aip`).
+3. Click **Install** (or let the runner auto-install when missing) and **Sign in** to authenticate interactively in the browser. Auth state and `~/.local/bin` persist under `/workspaces/.state/`.
+4. Add or edit a Provider Account and select the **CLI Companion** (with optional per-provider **CLI Wrapper Override** or **Quota Command / Regex** overrides). Turns automatically run as `<binary> codex ...` / `<binary> claude ...` and live companion quota appears in the provider's **Remaining Quota** bar.
 
-1. Open **Routing Console → CLI Authentication** and click **Sign in to aip** to authenticate interactively in the browser (auth state persists under `/workspaces/.state/.aip`).
-2. Add or edit a `codex` or `claude` Provider Account and set **CLI Wrapper Command** to `aip` (and any optional **Custom Environment Variables**).
-3. Turns dispatched to that provider automatically execute as `aip codex exec --json ...` or `aip claude -p ...` while preserving the built-in JSONL output parsers. Additional non-companion wrapper binaries can be allowlisted via `runner.allowedWrapperBinaries`.
+> **Security & Legacy Helm Fallback**: Set `runner.allowDbCompanions=false` to disable DB-managed companions on a runner, or set `runner.allowedWrapperBinaries` to restrict permitted binaries explicitly. Existing Helm `runner.companion.*` values remain supported for backward compatibility and background proxy daemons.
 
 Or install directly from the published GHCR OCI chart after tagging a `v3.*` release:
 

@@ -3,6 +3,11 @@ import type {
   ProviderQuotaSnapshot,
 } from '@agentmesh/shared';
 import type { RunnerDispatcher } from '../runner/runner-hub.js';
+import {
+  parseSafeCommandTokens,
+  type CliCompanionDto,
+  type CliCompanionStore,
+} from './companion-store.js';
 import type { ProviderAccountDto, ProviderAccountStore } from './provider-store.js';
 import type { OpenRouterBalanceInfo } from './quota-health.js';
 
@@ -122,6 +127,7 @@ export class ProviderQuotaService {
     providers: ProviderAccountDto[];
     openRouterBalances: Map<string, OpenRouterBalanceInfo | null>;
     providerStore: ProviderAccountStore;
+    companionStore?: CliCompanionStore;
     runnerHub?: RunnerDispatcher;
     now?: Date;
     forceRefresh?: boolean;
@@ -131,6 +137,22 @@ export class ProviderQuotaService {
     const forceRefresh = params.forceRefresh ?? false;
     const results = new Map<string, ProviderQuotaSnapshot | null>();
     const runnerTargets: ProviderQuotaProbeTarget[] = [];
+
+    const companionById = new Map<string, CliCompanionDto>();
+    const companionByBinary = new Map<string, CliCompanionDto>();
+    if (params.companionStore) {
+      try {
+        const companions = await params.companionStore.list();
+        for (const c of companions) {
+          companionById.set(c.id, c);
+          if (c.enabled && !companionByBinary.has(c.binary)) {
+            companionByBinary.set(c.binary, c);
+          }
+        }
+      } catch {
+        // Ignore companion lookup errors; continue with standard quota resolution
+      }
+    }
 
     for (const provider of params.providers) {
       // 1. OpenRouter balance is fetched server-side via OpenRouterBalancePoller
@@ -144,8 +166,42 @@ export class ProviderQuotaService {
         continue;
       }
 
-      // 2. Providers with a custom baseUrl (e.g. local/on-prem proxies) don't expose CLI OAuth quotas
-      if (provider.baseUrl && provider.baseUrl.trim().length > 0) {
+      const linkedCompanion =
+        (provider.companionId ? companionById.get(provider.companionId) : undefined) ??
+        (provider.commandPrefix.length > 0
+          ? companionByBinary.get(provider.commandPrefix[0]!)
+          : undefined);
+
+      const effectiveCommandPrefix =
+        provider.commandPrefix.length > 0
+          ? provider.commandPrefix
+          : linkedCompanion
+            ? [linkedCompanion.binary]
+            : [];
+
+      const effectiveQuotaCommand =
+        parseSafeCommandTokens(provider.quotaConfigJson?.quotaCommand) ??
+        parseSafeCommandTokens(linkedCompanion?.quotaCommand) ??
+        parseSafeCommandTokens(linkedCompanion?.authCheckCommand);
+      const effectiveQuotaRegex =
+        provider.quotaConfigJson?.quotaRegex?.trim() ||
+        linkedCompanion?.quotaRegex?.trim() ||
+        undefined;
+      const effectiveQuotaLabel =
+        provider.quotaConfigJson?.quotaLabel?.trim() ||
+        linkedCompanion?.quotaLabel?.trim() ||
+        undefined;
+      const effectiveQuotaUnit =
+        provider.quotaConfigJson?.quotaUnit ??
+        linkedCompanion?.quotaUnit ??
+        undefined;
+
+      // 2. Providers with a custom baseUrl (and no explicit quotaCommand) don't expose CLI OAuth quotas
+      if (
+        provider.baseUrl &&
+        provider.baseUrl.trim().length > 0 &&
+        !effectiveQuotaCommand
+      ) {
         results.set(provider.id, manualQuotaToSnapshot(provider, now));
         continue;
       }
@@ -179,6 +235,11 @@ export class ProviderQuotaService {
         ...(cliProfile ? { cliProfile } : {}),
         ...(provider.modelId ? { modelId: provider.modelId } : {}),
         ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+        ...(effectiveCommandPrefix.length > 0 ? { commandPrefix: effectiveCommandPrefix } : {}),
+        ...(effectiveQuotaCommand ? { quotaCommand: effectiveQuotaCommand } : {}),
+        ...(effectiveQuotaRegex ? { quotaRegex: effectiveQuotaRegex } : {}),
+        ...(effectiveQuotaLabel ? { quotaLabel: effectiveQuotaLabel } : {}),
+        ...(effectiveQuotaUnit ? { quotaUnit: effectiveQuotaUnit } : {}),
       });
     }
 
