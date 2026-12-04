@@ -10,6 +10,20 @@ export interface ClassifyHarnessErrorInput {
   parsedError?: string | null;
   baseUrl?: string | null;
   spawnError?: Error | null;
+  resumingSessionId?: string | null;
+}
+
+const MISSING_SESSION_PATTERNS: readonly RegExp[] = [
+  /\bconversation\s+(?:"[^"]+"\s+|'[^']+'\s+)?not\s+found\b/i,
+  /\bno\s+conversation\s+found\s+with\s+(?:session\s+)?id\b/i,
+  /\b(?:session|thread|conversation)\s+(?:"[^"]+"\s+|'[^']+'\s+|id\s+[^\s]+\s+)?(?:not\s+found|does\s+not\s+exist|missing)\b/i,
+  /\bcould\s+not\s+find\s+(?:session|conversation|thread)\b/i,
+  /\bno\s+rollout\s+found\s+for\s+thread\b/i,
+];
+
+export function isMissingNativeSessionText(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return MISSING_SESSION_PATTERNS.some((pattern) => pattern.test(text));
 }
 
 function extractHttpStatus(text: string): number | null {
@@ -174,6 +188,16 @@ export function classifyHarnessError(
       errorCode: 'auth_failed',
       httpStatus: detectedStatus ?? 401,
       retryable: false,
+      message,
+    };
+  }
+
+  // 5b. Missing native CLI conversation/session when resuming
+  if (input.resumingSessionId?.trim() && isMissingNativeSessionText(combined)) {
+    return {
+      errorCode: 'session_not_found',
+      httpStatus: null,
+      retryable: true,
       message,
     };
   }

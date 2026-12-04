@@ -10,6 +10,7 @@ import {
   FileText,
   FolderKanban,
   GitBranch,
+  GitFork,
   GitMerge,
   GitPullRequest,
   Loader2,
@@ -64,6 +65,8 @@ export interface SideDrawerProps {
   onRefreshShip: () => Promise<void>;
   onStartShip: (input: StartShipInput) => Promise<void>;
   onCancelShip: () => Promise<void>;
+  onStartFollowUpPatch?: () => Promise<void>;
+  onForkSession?: () => Promise<void>;
 }
 
 const AUTOPILOT_TIERS: Array<{ value: string; label: string }> = [
@@ -128,6 +131,8 @@ export function SideDrawer({
   onRefreshShip,
   onStartShip,
   onCancelShip,
+  onStartFollowUpPatch,
+  onForkSession,
 }: SideDrawerProps) {
   // Spec tab state
   const [selectedArtifactName, setSelectedArtifactName] = useState<string>('spec.md');
@@ -151,6 +156,8 @@ export function SideDrawer({
   const [prTitle, setPrTitle] = useState('');
   const [startingShip, setStartingShip] = useState(false);
   const [cancellingShip, setCancellingShip] = useState(false);
+  const [startingPatch, setStartingPatch] = useState(false);
+  const [forkingSession, setForkingSession] = useState(false);
 
   const activeArtifact =
     artifacts.find((a) => a.name === selectedArtifactName) ??
@@ -187,6 +194,10 @@ export function SideDrawer({
   const isShipActive =
     activeRun !== null &&
     !['completed', 'failed', 'cancelled'].includes(activeRun.status);
+  const isMergedOnCurrentBranch =
+    Boolean(activeRun?.mergedAt) &&
+    Boolean(session.branchName) &&
+    session.branchName === activeRun?.branchName;
 
   const handleSaveArtifact = async () => {
     const name = activeArtifact?.name ?? selectedArtifactName;
@@ -791,6 +802,67 @@ export function SideDrawer({
               </div>
             )}
 
+            {/* Post-Merge Follow-up Actions */}
+            {isMergedOnCurrentBranch && (onStartFollowUpPatch || onForkSession) && (
+              <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-3.5">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-400">
+                  <GitMerge className="h-3.5 w-3.5" />
+                  <span>Merged &amp; Ready for Follow-up</span>
+                </div>
+                <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                  Branch <code className="font-mono">{activeRun?.branchName}</code> was already
+                  merged. Start a fresh patch branch from latest <code className="font-mono">main</code>{' '}
+                  to make more edits and ship another PR.
+                </p>
+                <div className="mt-2.5 flex flex-wrap gap-2">
+                  {onStartFollowUpPatch && (
+                    <button
+                      type="button"
+                      disabled={startingPatch}
+                      onClick={async () => {
+                        setStartingPatch(true);
+                        try {
+                          await onStartFollowUpPatch();
+                        } finally {
+                          setStartingPatch(false);
+                        }
+                      }}
+                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                    >
+                      {startingPatch ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <GitBranch className="h-3.5 w-3.5" />
+                      )}
+                      <span>Start Follow-up Patch</span>
+                    </button>
+                  )}
+                  {onForkSession && (
+                    <button
+                      type="button"
+                      disabled={forkingSession}
+                      onClick={async () => {
+                        setForkingSession(true);
+                        try {
+                          await onForkSession();
+                        } finally {
+                          setForkingSession(false);
+                        }
+                      }}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                    >
+                      {forkingSession ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <GitFork className="h-3.5 w-3.5" />
+                      )}
+                      <span>Fork Session</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Quick Ship Trigger Card */}
             <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5">
               <div className="mb-2.5 text-xs font-semibold text-[var(--text-primary)]">
@@ -862,7 +934,7 @@ export function SideDrawer({
 
                 <button
                   type="button"
-                  disabled={startingShip || isShipActive}
+                  disabled={startingShip || isShipActive || isMergedOnCurrentBranch}
                   onClick={() => void handleStartShip()}
                   className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
                 >
@@ -871,7 +943,13 @@ export function SideDrawer({
                   ) : (
                     <Rocket className="h-3.5 w-3.5" />
                   )}
-                  <span>{isShipActive ? 'Ship in progress…' : 'Ship Branch'}</span>
+                  <span>
+                    {isShipActive
+                      ? 'Ship in progress…'
+                      : isMergedOnCurrentBranch
+                        ? 'Start follow-up patch first'
+                        : 'Ship Branch'}
+                  </span>
                 </button>
               </div>
             </div>

@@ -14,6 +14,7 @@ export type HarnessErrorCode =
   | 'service_unavailable'
   | 'companion_offline'
   | 'auth_failed'
+  | 'session_not_found'
   | 'cancelled'
   | 'process_error';
 

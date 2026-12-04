@@ -154,6 +154,13 @@ export const ShipUpdatedEventSchema = BaseTurnEventSchema.extend({
   error: z.string().nullable().optional(),
 });
 
+export const SessionNoticeEventSchema = BaseTurnEventSchema.extend({
+  type: z.literal('session_notice'),
+  kind: z.enum(['session_recovered', 'branch_rolled_over', 'info']),
+  summary: z.string().min(1),
+  detail: z.string().optional(),
+});
+
 export const RunnerTurnEventSchema = z.discriminatedUnion('type', [
   TurnStartedEventSchema,
   AssistantDeltaEventSchema,
@@ -169,6 +176,7 @@ export const RunnerTurnEventSchema = z.discriminatedUnion('type', [
   TurnFailedEventSchema,
   TurnCancelledEventSchema,
   ShipUpdatedEventSchema,
+  SessionNoticeEventSchema,
 ]);
 
 export type RunnerTurnEvent = z.infer<typeof RunnerTurnEventSchema>;

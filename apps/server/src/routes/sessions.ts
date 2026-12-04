@@ -16,6 +16,8 @@ import type { RepoStore } from '../repos/repo-service.js';
 import { RunnerRpcTimeoutError, RunnerUnavailableError } from '../runner/runner-hub.js';
 import type { SessionEventBus, SessionEventEnvelope } from '../sessions/event-bus.js';
 import {
+  BranchRolloverError,
+  DirtyWorktreeError,
   ProjectNotFoundError,
   RepoNotFoundError,
   RepoRequiredError,
@@ -81,6 +83,24 @@ const SwitchModelBodySchema = z.object({
 const CancelTurnBodySchema = z
   .object({
     reason: z.string().optional(),
+  })
+  .default({});
+
+const FollowUpPatchBodySchema = z
+  .object({
+    mode: SessionModeSchema.optional(),
+    phase: SessionPhaseSchema.optional(),
+    branchName: z.string().min(1).optional(),
+  })
+  .default({});
+
+const ForkSessionBodySchema = z
+  .object({
+    title: z.string().min(1).max(200).optional(),
+    mode: SessionModeSchema.optional(),
+    phase: SessionPhaseSchema.optional(),
+    initialMessage: z.string().min(1).optional(),
+    attachments: z.array(AttachmentSchema).optional(),
   })
   .default({});
 
@@ -193,8 +213,17 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
       const result = await deps.orchestrator.sendMessage(request.params.id, parsed);
       return reply.code(result.queued ? 202 : 201).send(result);
     } catch (err) {
-      if (err instanceof SessionNotFoundError) {
+      if (err instanceof SessionNotFoundError || err instanceof RepoNotFoundError) {
         return reply.code(404).send({ error: 'not_found', message: err.message });
+      }
+      if (err instanceof DirtyWorktreeError || err instanceof BranchRolloverError) {
+        return reply.code(409).send({ error: 'branch_rollover_conflict', message: err.message });
+      }
+      if (err instanceof RunnerUnavailableError) {
+        return reply.code(503).send({ error: 'runner_unavailable', message: err.message });
+      }
+      if (err instanceof RunnerRpcTimeoutError) {
+        return reply.code(504).send({ error: 'runner_timeout', message: err.message });
       }
       throw err;
     }
@@ -206,7 +235,57 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
       const result = await deps.orchestrator.executeInAutopilot(request.params.id, parsed);
       return reply.code(202).send(result);
     } catch (err) {
-      if (err instanceof SessionNotFoundError) {
+      if (err instanceof SessionNotFoundError || err instanceof RepoNotFoundError) {
+        return reply.code(404).send({ error: 'not_found', message: err.message });
+      }
+      if (err instanceof DirtyWorktreeError || err instanceof BranchRolloverError) {
+        return reply.code(409).send({ error: 'branch_rollover_conflict', message: err.message });
+      }
+      if (err instanceof RunnerUnavailableError) {
+        return reply.code(503).send({ error: 'runner_unavailable', message: err.message });
+      }
+      if (err instanceof RunnerRpcTimeoutError) {
+        return reply.code(504).send({ error: 'runner_timeout', message: err.message });
+      }
+      throw err;
+    }
+  });
+
+  app.post<{ Params: { id: string } }>(
+    '/api/sessions/:id/follow-up-patch',
+    async (request, reply) => {
+      const parsed = FollowUpPatchBodySchema.parse(request.body ?? {});
+      try {
+        const result = await deps.orchestrator.startFollowUpPatch(request.params.id, parsed);
+        return result;
+      } catch (err) {
+        if (err instanceof RepoRequiredError) {
+          return reply.code(400).send({ error: 'repo_required', message: err.message });
+        }
+        if (err instanceof SessionNotFoundError || err instanceof RepoNotFoundError) {
+          return reply.code(404).send({ error: 'not_found', message: err.message });
+        }
+        if (err instanceof DirtyWorktreeError || err instanceof BranchRolloverError) {
+          return reply.code(409).send({ error: 'branch_rollover_conflict', message: err.message });
+        }
+        if (err instanceof RunnerUnavailableError) {
+          return reply.code(503).send({ error: 'runner_unavailable', message: err.message });
+        }
+        if (err instanceof RunnerRpcTimeoutError) {
+          return reply.code(504).send({ error: 'runner_timeout', message: err.message });
+        }
+        throw err;
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string } }>('/api/sessions/:id/fork', async (request, reply) => {
+    const parsed = ForkSessionBodySchema.parse(request.body ?? {});
+    try {
+      const result = await deps.orchestrator.forkFollowUpSession(request.params.id, parsed);
+      return reply.code(201).send(result);
+    } catch (err) {
+      if (err instanceof SessionNotFoundError || err instanceof RepoNotFoundError) {
         return reply.code(404).send({ error: 'not_found', message: err.message });
       }
       throw err;

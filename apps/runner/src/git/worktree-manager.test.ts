@@ -288,4 +288,64 @@ describe('GitWorktreeManager', () => {
     await expect(fs.access(wtActive.worktreePath)).resolves.toBeUndefined();
     await expect(fs.access(wtFresh.worktreePath)).resolves.toBeUndefined();
   });
+
+  it('rolls over a clean worktree onto a fresh branch from latest origin/baseBranch and refuses dirty worktrees', async () => {
+    const wt = await manager.ensureWorktree({
+      sessionId: 'sess-rollover-1',
+      repoSlug: 'acme/demo-repo',
+      cloneUrl: bareOriginPath,
+      baseBranch: 'main',
+      branchName: 'agentmesh/rollover-1',
+    });
+
+    // Advance origin/main in a temporary clone to simulate a merged PR
+    const tmpClone = path.join(runDir, 'tmp-main-advance');
+    await runGit(['clone', bareOriginPath, tmpClone]);
+    await runGit(['-C', tmpClone, 'config', 'user.name', 'Test User']);
+    await runGit(['-C', tmpClone, 'config', 'user.email', 'test@example.com']);
+    await fs.writeFile(path.join(tmpClone, 'merged.txt'), 'from merged PR\n');
+    await runGit(['-C', tmpClone, 'add', 'merged.txt']);
+    await runGit(['-C', tmpClone, 'commit', '-m', 'Advance main']);
+    await runGit(['-C', tmpClone, 'push', 'origin', 'main']);
+    const newMainSha = await runGit(['-C', tmpClone, 'rev-parse', 'HEAD']);
+
+    // Dirty worktree should NOT be discarded
+    await fs.writeFile(path.join(wt.worktreePath, 'uncommitted.txt'), 'wip');
+    const dirtyRes = await manager.rolloverToFreshBranch({
+      sessionId: 'sess-rollover-1',
+      repoSlug: 'acme/demo-repo',
+      cloneUrl: bareOriginPath,
+      baseBranch: 'main',
+      newBranchName: 'agentmesh/rollover-1-patch-1',
+      previousBranchName: 'agentmesh/rollover-1',
+    });
+    expect(dirtyRes.dirtyWorktree).toBe(true);
+    expect(dirtyRes.branchName).toBe('agentmesh/rollover-1');
+
+    // Clean worktree rotates onto origin/main and prunes old local branch ref
+    await fs.rm(path.join(wt.worktreePath, 'uncommitted.txt'));
+    const rolled = await manager.rolloverToFreshBranch({
+      sessionId: 'sess-rollover-1',
+      repoSlug: 'acme/demo-repo',
+      cloneUrl: bareOriginPath,
+      baseBranch: 'main',
+      newBranchName: 'agentmesh/rollover-1-patch-1',
+      previousBranchName: 'agentmesh/rollover-1',
+    });
+    expect(rolled.dirtyWorktree).toBe(false);
+    expect(rolled.branchName).toBe('agentmesh/rollover-1-patch-1');
+    expect(rolled.headCommit).toBe(newMainSha);
+
+    const checkedOutBranch = await runGit([
+      '-C',
+      wt.worktreePath,
+      'rev-parse',
+      '--abbrev-ref',
+      'HEAD',
+    ]);
+    expect(checkedOutBranch).toBe('agentmesh/rollover-1-patch-1');
+    await expect(fs.readFile(path.join(wt.worktreePath, 'merged.txt'), 'utf8')).resolves.toBe(
+      'from merged PR\n',
+    );
+  });
 });

@@ -47,6 +47,10 @@ export type RunnerListSkillsResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'list_skills_result' }
 >;
+export type RunnerBranchPreparedResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'branch_prepared_result' }
+>;
 
 export type ServerDispatchTurnInput = Omit<
   Extract<ServerToRunnerMessage, { type: 'dispatch_turn' }>,
@@ -62,6 +66,10 @@ export type ServerRequestShipActionInput = Omit<
 >;
 export type ServerRequestWorktreeCleanupInput = Omit<
   Extract<ServerToRunnerMessage, { type: 'request_worktree_cleanup' }>,
+  'type' | 'requestId'
+>;
+export type ServerPrepareBranchInput = Omit<
+  Extract<ServerToRunnerMessage, { type: 'prepare_branch' }>,
   'type' | 'requestId'
 >;
 export type ServerTerminalOpenInput = Omit<
@@ -152,6 +160,10 @@ export interface RunnerDispatcher {
     skills: SkillInfo[];
     error?: string | null;
   }>;
+  prepareBranch?(
+    input: ServerPrepareBranchInput,
+    timeoutMs?: number,
+  ): Promise<RunnerBranchPreparedResultMessage>;
 }
 
 export class RunnerUnavailableError extends Error {
@@ -249,6 +261,10 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly pendingListSkills = new Map<
     string,
     PendingRpc<RunnerListSkillsResultMessage>
+  >();
+  private readonly pendingBranchPrepared = new Map<
+    string,
+    PendingRpc<RunnerBranchPreparedResultMessage>
   >();
   private readonly turnEventListeners = new Map<
     string,
@@ -509,6 +525,16 @@ export class RunnerHub implements RunnerDispatcher {
         }
         break;
       }
+
+      case 'branch_prepared_result': {
+        const pending = this.pendingBranchPrepared.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingBranchPrepared.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
     }
   }
 
@@ -543,6 +569,7 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingDiscoverModels);
     rejectMap(this.pendingProviderQuotas);
     rejectMap(this.pendingListSkills);
+    rejectMap(this.pendingBranchPrepared);
 
     for (const [terminalId, mappedRunnerId] of this.terminalRunnerMap.entries()) {
       if (mappedRunnerId === runnerId) {
@@ -1013,6 +1040,43 @@ export class RunnerHub implements RunnerDispatcher {
     };
   }
 
+  async prepareBranch(
+    input: ServerPrepareBranchInput,
+    timeoutMs: number = 120_000,
+  ): Promise<RunnerBranchPreparedResultMessage> {
+    const runner = this.selectLeastLoadedRunner();
+    if (!runner) {
+      throw new RunnerUnavailableError('No online runner available to prepare follow-up branch');
+    }
+
+    const requestId = randomUUID();
+    return new Promise<RunnerBranchPreparedResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingBranchPrepared.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`prepare_branch timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingBranchPrepared.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner, {
+          ...input,
+          type: 'prepare_branch',
+          requestId,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingBranchPrepared.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
   openTerminal(input: ServerTerminalOpenInput): string {
     const runner = input.cliLoginHarness
       ? (this.selectLeastLoadedRunner(input.cliLoginHarness) ?? this.selectLeastLoadedRunner())
@@ -1120,6 +1184,9 @@ export class RunnerHub implements RunnerDispatcher {
     clearPending(this.pendingWorktreeGcResults);
     clearPending(this.pendingCliAuthStatus);
     clearPending(this.pendingDiscoverModels);
+    clearPending(this.pendingProviderQuotas);
+    clearPending(this.pendingListSkills);
+    clearPending(this.pendingBranchPrepared);
 
     for (const runner of this.runners.values()) {
       try {

@@ -34,6 +34,28 @@ export interface WorktreeInfo {
   created: boolean;
 }
 
+export interface RolloverBranchOptions {
+  sessionId: string;
+  repoSlug: string;
+  cloneUrl: string;
+  baseBranch: string;
+  newBranchName: string;
+  previousBranchName?: string;
+  worktreePath?: string;
+  pat?: string;
+}
+
+export interface RolloverBranchResult {
+  sessionId: string;
+  repoSlug: string;
+  mirrorPath: string;
+  worktreePath: string;
+  branchName: string;
+  baseBranch: string;
+  headCommit: string;
+  dirtyWorktree: boolean;
+}
+
 export interface GetWorktreeDiffOptions {
   includeUntracked?: boolean;
   maxBytes?: number;
@@ -420,6 +442,90 @@ export class GitWorktreeManager {
         baseBranch: options.baseBranch,
         headCommit,
         created: true,
+      };
+    });
+  }
+
+  /**
+   * Transitions a session worktree onto a fresh branch rooted at latest `origin/<baseBranch>`,
+   * refusing to discard uncommitted changes if the worktree is dirty, and pruning the old
+   * merged local branch ref from the bare mirror.
+   */
+  async rolloverToFreshBranch(options: RolloverBranchOptions): Promise<RolloverBranchResult> {
+    const mirrorPath = await this.ensureMirror(options.repoSlug, options.cloneUrl, options.pat);
+    const newBranchName = options.newBranchName.trim();
+    if (!newBranchName) {
+      throw new Error('newBranchName must not be empty');
+    }
+    const worktreePath = options.worktreePath
+      ? path.resolve(options.worktreePath)
+      : this.getSessionWorktreePath(options.sessionId);
+
+    return this.withRepoLock(mirrorPath, async () => {
+      await fs.mkdir(path.dirname(worktreePath), { recursive: true });
+      const startRef = await this.resolveStartRef(mirrorPath, options.baseBranch);
+
+      if (await this.isValidWorktree(worktreePath)) {
+        const statusRes = await this.runGit(['-C', worktreePath, 'status', '--porcelain']);
+        if (statusRes.stdout.trim().length > 0) {
+          const currentBranch = (
+            await this.runGit(['-C', worktreePath, 'rev-parse', '--abbrev-ref', 'HEAD'])
+          ).stdout.trim();
+          const headCommit = (
+            await this.runGit(['-C', worktreePath, 'rev-parse', 'HEAD'])
+          ).stdout.trim();
+          return {
+            sessionId: options.sessionId,
+            repoSlug: options.repoSlug,
+            mirrorPath,
+            worktreePath,
+            branchName: currentBranch,
+            baseBranch: options.baseBranch,
+            headCommit,
+            dirtyWorktree: true,
+          };
+        }
+
+        await this.runGit(['-C', worktreePath, 'checkout', '-B', newBranchName, startRef]);
+      } else {
+        await this.runGit(['--git-dir', mirrorPath, 'worktree', 'prune'], { allowNonZero: true });
+        if (await pathExists(worktreePath)) {
+          await fs.rm(worktreePath, { recursive: true, force: true });
+        }
+        await this.runGit([
+          '--git-dir',
+          mirrorPath,
+          'worktree',
+          'add',
+          '-B',
+          newBranchName,
+          worktreePath,
+          startRef,
+        ]);
+      }
+
+      const prevBranch = options.previousBranchName?.trim();
+      if (prevBranch && prevBranch !== newBranchName) {
+        await this.runGit(['--git-dir', mirrorPath, 'branch', '-D', prevBranch], {
+          allowNonZero: true,
+        });
+      }
+
+      const headCommit = (
+        await this.runGit(['-C', worktreePath, 'rev-parse', 'HEAD'])
+      ).stdout.trim();
+      const now = new Date();
+      await fs.utimes(worktreePath, now, now).catch(() => undefined);
+
+      return {
+        sessionId: options.sessionId,
+        repoSlug: options.repoSlug,
+        mirrorPath,
+        worktreePath,
+        branchName: newBranchName,
+        baseBranch: options.baseBranch,
+        headCommit,
+        dirtyWorktree: false,
       };
     });
   }

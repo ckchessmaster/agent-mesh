@@ -934,4 +934,42 @@ describe('ShipRunner durable state machine', () => {
 
     await app.close();
   });
+
+  it('rejects shipping an already-merged branch until a follow-up patch branch is prepared', async () => {
+    const h = await createTestHarness();
+    h.githubMock.getPullRequestStatus.mockResolvedValue({
+      number: 42,
+      url: 'https://github.com/ckingdon/agent-mesh/pull/42',
+      state: 'closed',
+      merged: true,
+      mergeable: true,
+      mergeableState: 'clean',
+      headSha: 'abc1234',
+      headBranch: 'agentmesh/ship-1',
+    });
+
+    const first = await h.shipRunner.startShip(h.sessionId, { mode: 'auto_merge' });
+    const done = await h.shipRunner.tickRun(first);
+    expect(done.status).toBe('completed');
+    expect(done.mergedAt).toBeTruthy();
+
+    await expect(
+      h.shipRunner.startShip(h.sessionId, { mode: 'auto_merge' }),
+    ).rejects.toThrow(/already merged/i);
+
+    // After rolling over session.branchName to a fresh patch branch, shipping works again
+    await h.sessionStore.update(h.sessionId, { branchName: 'agentmesh/ship-1-patch-1' });
+    h.githubMock.getPullRequestStatus.mockResolvedValue({
+      number: 43,
+      url: 'https://github.com/ckingdon/agent-mesh/pull/43',
+      state: 'open',
+      merged: false,
+      mergeable: true,
+      mergeableState: 'clean',
+      headSha: 'def5678',
+      headBranch: 'agentmesh/ship-1-patch-1',
+    });
+    const second = await h.shipRunner.startShip(h.sessionId, { mode: 'pr_only' });
+    expect(second.branchName).toBe('agentmesh/ship-1-patch-1');
+  });
 });

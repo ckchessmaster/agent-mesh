@@ -984,4 +984,99 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       'ghp_legacy_ship_pat',
     );
   });
+
+  it('handles prepare_branch RPC and flushes CLI auth/conversation state on turn completion and stop()', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-prepare-branch',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      STATE_ROOT: path.join(testWorkspaceRoot, '.state'),
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    const syncSpy = vi.fn(async () => {});
+    const mockWorktreeManager = {
+      getSessionWorktreePath: vi.fn((sessionId: string) =>
+        path.join(testWorkspaceRoot, 'sessions', sessionId),
+      ),
+      rolloverToFreshBranch: vi.fn(async (opts: { newBranchName: string; worktreePath?: string }) => ({
+        sessionId: 'sess-prep-1',
+        repoSlug: 'acme__demo',
+        mirrorPath: path.join(testWorkspaceRoot, 'mirrors', 'acme__demo.git'),
+        worktreePath: opts.worktreePath ?? path.join(testWorkspaceRoot, 'sessions', 'sess-prep-1'),
+        branchName: opts.newBranchName,
+        baseBranch: 'main',
+        headCommit: 'abc1234',
+        dirtyWorktree: false,
+      })),
+      listSessionWorktrees: vi.fn(async () => []),
+    } as unknown as GitWorktreeManager & {
+      rolloverToFreshBranch: ReturnType<typeof vi.fn>;
+    };
+
+    const turnExecutor: TurnExecutor = {
+      async executeTurn(_req, _onEvent, _signal) {
+        return {
+          status: 'completed',
+          finalText: 'ok',
+        };
+      },
+    };
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      worktreeManager: mockWorktreeManager,
+      turnExecutor,
+      syncCliAuthStateImpl: syncSpy,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest({
+      type: 'prepare_branch',
+      requestId: 'prep-1',
+      sessionId: 'sess-prep-1',
+      worktreePath: '/workspaces/sessions/sess-prep-1',
+      repoRemoteUrl: 'https://github.com/ckingdon/agent-mesh.git',
+      baseBranch: 'main',
+      newBranchName: 'agentmesh/sess-prep-patch-1',
+      previousBranchName: 'agentmesh/sess-prep',
+    });
+
+    const prepRes = await server.waitForMessage(
+      'branch_prepared_result',
+      (m) => m.requestId === 'prep-1',
+    );
+    expect(prepRes.dirtyWorktree).toBe(false);
+    expect(prepRes.branchName).toBe('agentmesh/sess-prep-patch-1');
+    expect(prepRes.headCommit).toBe('abc1234');
+
+    server.sendToLatest({
+      type: 'dispatch_turn',
+      requestId: 'turn-sync-req-1',
+      sessionId: 'sess-prep-1',
+      turnId: 'turn-sync-1',
+      worktreePath: path.join(testWorkspaceRoot, 'sessions', 'sess-prep-1'),
+      harness: 'agy',
+      accountId: 'antigravity',
+      model: 'gemini-2.5-pro',
+      tier: 'heavy',
+      phase: 'chat',
+      mode: 'autopilot',
+      prompt: 'hi',
+      attachmentPaths: [],
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+    });
+    await server.waitForMessage('turn_result', (m) => m.turnId === 'turn-sync-1');
+    expect(syncSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+
+    const callsBeforeStop = syncSpy.mock.calls.length;
+    await daemon.stop();
+    expect(syncSpy.mock.calls.length).toBeGreaterThan(callsBeforeStop);
+  });
 });

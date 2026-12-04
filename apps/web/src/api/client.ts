@@ -21,6 +21,8 @@ import type {
   DiffResultDto,
   DiscoverModelsInput,
   DiscoverModelsResponse,
+  ForkSessionInput,
+  ForkSessionResponse,
   GitHubIssueDto,
   GitHubPatDto,
   HealthResponse,
@@ -41,6 +43,8 @@ import type {
   ShipRunDto,
   ShipStatusResponse,
   SkillsListResponse,
+  StartFollowUpPatchInput,
+  StartFollowUpPatchResponse,
   StartShipInput,
   UpdateGitHubPatInput,
   UpdateProjectInput,
@@ -798,6 +802,29 @@ export class ApiClient {
       {
         method: 'POST',
         body: JSON.stringify({}),
+      },
+    );
+  }
+
+  startFollowUpPatch(
+    id: string,
+    input: StartFollowUpPatchInput = {},
+  ): Promise<StartFollowUpPatchResponse> {
+    return this.request<StartFollowUpPatchResponse>(
+      `/api/sessions/${encodeURIComponent(id)}/follow-up-patch`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  forkSession(id: string, input: ForkSessionInput = {}): Promise<ForkSessionResponse> {
+    return this.request<ForkSessionResponse>(
+      `/api/sessions/${encodeURIComponent(id)}/fork`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
       },
     );
   }

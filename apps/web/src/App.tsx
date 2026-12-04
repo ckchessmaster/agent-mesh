@@ -351,22 +351,6 @@ function WorkspaceShell() {
     };
   }, [authenticated, refreshRoutingAndProviders]);
 
-  const loadSessionDetail = useCallback(async (sessionId: string) => {
-    setSessionLoading(true);
-    try {
-      const detail = await apiClient.getSession(sessionId);
-      setMessages(detail.messages);
-      setArtifacts(detail.artifacts);
-      setSessions((prev) =>
-        prev.map((s) => (s.id === detail.session.id ? detail.session : s)),
-      );
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Failed to load session');
-    } finally {
-      setSessionLoading(false);
-    }
-  }, []);
-
   const refreshDiff = useCallback(async (sessionId: string) => {
     setDiffLoading(true);
     setDiffError(null);
@@ -396,6 +380,30 @@ function WorkspaceShell() {
       setShipLoading(false);
     }
   }, []);
+
+  const loadSessionDetail = useCallback(
+    async (sessionId: string) => {
+      setSessionLoading(true);
+      try {
+        const detail = await apiClient.getSession(sessionId);
+        setMessages(detail.messages);
+        setArtifacts(detail.artifacts);
+        setSessions((prev) =>
+          prev.map((s) => (s.id === detail.session.id ? detail.session : s)),
+        );
+        if (detail.session.repoId) {
+          void refreshShip(sessionId);
+        } else {
+          setShipStatus(null);
+        }
+      } catch (err) {
+        setBannerError(err instanceof Error ? err.message : 'Failed to load session');
+      } finally {
+        setSessionLoading(false);
+      }
+    },
+    [refreshShip],
+  );
 
   // Load selected session detail
   useEffect(() => {
@@ -517,6 +525,12 @@ function WorkspaceShell() {
       if (activeSessionId) {
         void loadSessionDetail(activeSessionId);
       }
+    },
+    onSessionNotice: () => {
+      if (activeSessionId) {
+        void loadSessionDetail(activeSessionId);
+      }
+      void refreshSessionsList();
     },
     onTurnFinished: () => {
       if (activeSessionId) {
@@ -848,6 +862,35 @@ function WorkspaceShell() {
     }
   };
 
+  const handleStartFollowUpPatch = async () => {
+    if (!activeSession) return;
+    setBannerError(null);
+    try {
+      const res = await apiClient.startFollowUpPatch(activeSession.id);
+      setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
+      await loadSessionDetail(res.session.id);
+      if (rightDrawerOpen && rightDrawerTab === 'changes') {
+        void refreshDiff(res.session.id);
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to start follow-up patch');
+    }
+  };
+
+  const handleForkSession = async () => {
+    if (!activeSession) return;
+    setBannerError(null);
+    try {
+      const res = await apiClient.forkSession(activeSession.id);
+      setSessions((prev) => [res.session, ...prev]);
+      setActiveSessionId(res.session.id);
+      setActiveView('chat');
+      setRightDrawerOpen(false);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to fork follow-up session');
+    }
+  };
+
   const isRunning = activeSession?.status === 'running' || streamState.isStreaming;
 
   return (
@@ -1049,6 +1092,7 @@ function WorkspaceShell() {
                 session={activeSession}
                 providerStatuses={providerStatuses}
                 isRunning={isRunning}
+                latestShipRun={shipStatus?.shipRun ?? null}
                 canExecutePlan={
                   artifacts.length > 0 || messages.some((m) => m.role === 'assistant')
                 }
@@ -1057,6 +1101,8 @@ function WorkspaceShell() {
                     shipMode: activeSession?.shipPolicy?.mode ?? 'pr_only',
                   })
                 }
+                onStartFollowUpPatch={handleStartFollowUpPatch}
+                onForkSession={handleForkSession}
                 onSend={handleSendMessage}
                 onChangeMode={handleChangeMode}
                 onChangeRouting={handleChangeRouting}
@@ -1102,6 +1148,8 @@ function WorkspaceShell() {
               }}
               onStartShip={handleStartShip}
               onCancelShip={handleCancelShip}
+              onStartFollowUpPatch={handleStartFollowUpPatch}
+              onForkSession={handleForkSession}
             />
           </div>
         )}
