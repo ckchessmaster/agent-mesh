@@ -6,6 +6,7 @@ import {
   buildProbeUrls,
   CompanionMonitor,
   probeCompanionEndpoint,
+  probeCompanionHealthCommand,
   probeCustomEndpoint,
   type ProviderHealthReportMessage,
 } from './companion-monitor.js';
@@ -314,5 +315,100 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
     } finally {
       monitor.stop();
     }
+  });
+
+  it('probeCompanionHealthCommand and CompanionMonitor probe command-based targets deduplicated by command', async () => {
+    const okRes = await probeCompanionHealthCommand(['aip', 'status'], {
+      allowedBinaries: ['aip'],
+      execImpl: async () => ({
+        exitCode: 0,
+        stdout: 'signed in as chris',
+        stderr: '',
+        timedOut: false,
+        aborted: false,
+      }),
+    });
+    expect(okRes).toMatchObject({ reachable: true, healthState: 'healthy', httpStatus: 200 });
+
+    const authRes = await probeCompanionHealthCommand(['aip', 'status'], {
+      allowedBinaries: ['aip'],
+      execImpl: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Not logged in. Run aip login.',
+        timedOut: false,
+        aborted: false,
+      }),
+    });
+    expect(authRes).toMatchObject({ reachable: true, healthState: 'degraded', httpStatus: 401 });
+
+    const downRes = await probeCompanionHealthCommand(['aip', 'status'], {
+      allowedBinaries: ['aip'],
+      execImpl: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Connection failed: error sending request',
+        timedOut: false,
+        aborted: false,
+      }),
+    });
+    expect(downRes).toMatchObject({ reachable: false, healthState: 'cooldown', httpStatus: 503 });
+
+    const disallowed = await probeCompanionHealthCommand(['curl', 'http://evil'], {
+      allowedBinaries: ['aip'],
+    });
+    expect(disallowed).toMatchObject({ reachable: false, healthState: 'degraded', httpStatus: null });
+
+    let execCount = 0;
+    let commandHealthy = true;
+    const sent: ProviderHealthReportMessage[] = [];
+    const monitor = new CompanionMonitor({
+      runnerId: 'runner-cmd-targets-1',
+      intervalMs: 60_000,
+      probeTimeoutMs: 1_500,
+      probeOnStart: false,
+      detectCapabilities: async () => [],
+      getAllowedWrapperBinaries: () => ['aip'],
+      execImpl: async () => {
+        execCount += 1;
+        return commandHealthy
+          ? { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false, aborted: false }
+          : { exitCode: 1, stdout: '', stderr: 'ECONNREFUSED', timedOut: false, aborted: false };
+      },
+      sendReport: (msg) => {
+        RunnerToServerMessageSchema.parse(msg);
+        sent.push(msg);
+        return true;
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    monitor.setProviderTargets([
+      {
+        accountId: 'spence-codex',
+        name: 'Spence Codex',
+        harness: 'codex',
+        baseUrl: null,
+        healthCheckCommand: ['aip', 'status'],
+      },
+      {
+        accountId: 'spence-claude',
+        name: 'Spence Claude',
+        harness: 'claude',
+        baseUrl: null,
+        healthCheckCommand: ['aip', 'status'],
+      },
+    ]);
+
+    const healthyReports = await monitor.probeOnce();
+    expect(execCount).toBe(1); // deduplicated across both accounts!
+    expect(healthyReports).toHaveLength(2);
+    expect(healthyReports.every((r) => r.healthState === 'healthy')).toBe(true);
+    expect(healthyReports[0]?.baseUrl).toBeUndefined();
+
+    commandHealthy = false;
+    const downReports = await monitor.probeOnce();
+    expect(execCount).toBe(2);
+    expect(downReports.every((r) => r.healthState === 'cooldown')).toBe(true);
   });
 });

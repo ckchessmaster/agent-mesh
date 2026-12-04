@@ -6,18 +6,21 @@ import type {
   RunnerCapability,
   RunnerToServerMessage,
 } from '@agentmesh/shared';
+import type { execInProcessGroup } from '../process/kill-tree.js';
 import {
   detectRunnerCapabilities,
   type CapabilityDetector,
 } from '../runner-daemon.js';
 import {
   buildProbeUrls,
+  probeCompanionHealthCommand,
   probeCustomEndpoint,
   type CustomEndpointProbeResult,
 } from './endpoint-probe.js';
 
 export {
   buildProbeUrls,
+  probeCompanionHealthCommand,
   probeCustomEndpoint,
   type CustomEndpointProbeResult,
 } from './endpoint-probe.js';
@@ -59,6 +62,10 @@ export interface CompanionMonitorOptions {
   detectCapabilities?: CapabilityDetector;
   /** Injectable `fetch` implementation for testing. */
   fetchImpl?: typeof fetch;
+  /** Optional dynamic allowlist of companion binaries for command health probes. */
+  getAllowedWrapperBinaries?: () => readonly string[];
+  /** Injectable command runner for testing command health probes. */
+  execImpl?: typeof execInProcessGroup;
   /** Run an immediate probe on `start()` (default: true). */
   probeOnStart?: boolean;
   logger?: CompanionMonitorLogger;
@@ -196,6 +203,8 @@ export class CompanionMonitor {
   private readonly sendReport: (message: ProviderHealthReportMessage) => boolean | void;
   private readonly detectCapabilities: CapabilityDetector;
   private readonly fetchImpl?: typeof fetch;
+  private readonly getAllowedWrapperBinaries?: () => readonly string[];
+  private readonly execImpl?: typeof execInProcessGroup;
   private readonly probeOnStart: boolean;
   private readonly logger: CompanionMonitorLogger;
 
@@ -217,6 +226,8 @@ export class CompanionMonitor {
     this.sendReport = options.sendReport;
     this.detectCapabilities = options.detectCapabilities ?? detectRunnerCapabilities;
     this.fetchImpl = options.fetchImpl;
+    this.getAllowedWrapperBinaries = options.getAllowedWrapperBinaries;
+    this.execImpl = options.execImpl;
     this.probeOnStart = options.probeOnStart ?? true;
     this.logger = options.logger ?? defaultLogger;
   }
@@ -390,30 +401,52 @@ export class CompanionMonitor {
         }
       }
 
-      // Probe synced custom baseUrl provider targets (deduplicated by normalized baseUrl)
+      // Probe synced custom baseUrl & companion-command provider targets (deduplicated)
       if (this.providerTargets.length > 0) {
         const uniqueUrls = new Map<string, string>();
+        const uniqueCommands = new Map<string, readonly string[]>();
         for (const target of this.providerTargets) {
-          const key = normalizeProbeGroupKey(target.baseUrl);
-          if (!uniqueUrls.has(key)) {
-            uniqueUrls.set(key, target.baseUrl);
+          if (target.baseUrl) {
+            const key = `url:${normalizeProbeGroupKey(target.baseUrl)}`;
+            if (!uniqueUrls.has(key)) {
+              uniqueUrls.set(key, target.baseUrl);
+            }
+          } else if (target.healthCheckCommand && target.healthCheckCommand.length > 0) {
+            const key = `cmd:${JSON.stringify(target.healthCheckCommand)}`;
+            if (!uniqueCommands.has(key)) {
+              uniqueCommands.set(key, target.healthCheckCommand);
+            }
           }
         }
 
         const probeResults = new Map<string, CustomEndpointProbeResult>();
-        await Promise.all(
-          Array.from(uniqueUrls.entries()).map(async ([key, url]) => {
+        const allowedBinaries = this.getAllowedWrapperBinaries?.();
+        await Promise.all([
+          ...Array.from(uniqueUrls.entries()).map(async ([key, url]) => {
             const result = await probeCustomEndpoint(url, {
               timeoutMs: this.probeTimeoutMs,
               fetchImpl: this.fetchImpl,
             });
             probeResults.set(key, result);
           }),
-        );
+          ...Array.from(uniqueCommands.entries()).map(async ([key, command]) => {
+            const result = await probeCompanionHealthCommand(command, {
+              timeoutMs: Math.max(this.probeTimeoutMs, 4_000),
+              allowedBinaries,
+              execImpl: this.execImpl,
+            });
+            probeResults.set(key, result);
+          }),
+        ]);
 
         const downCooldownSeconds = Math.max(45, Math.ceil(this.intervalMs / 1000) + 15);
         for (const target of this.providerTargets) {
-          const key = normalizeProbeGroupKey(target.baseUrl);
+          const key = target.baseUrl
+            ? `url:${normalizeProbeGroupKey(target.baseUrl)}`
+            : target.healthCheckCommand && target.healthCheckCommand.length > 0
+              ? `cmd:${JSON.stringify(target.healthCheckCommand)}`
+              : null;
+          if (!key) continue;
           const probe = probeResults.get(key);
           if (!probe) continue;
 
@@ -424,7 +457,8 @@ export class CompanionMonitor {
               accountId: target.accountId,
               name: target.name,
               harness: target.harness,
-              baseUrl: target.baseUrl,
+              baseUrl: target.baseUrl ?? null,
+              healthCheckCommand: target.healthCheckCommand ?? null,
               previousState: prevState ?? null,
               healthState: probe.healthState,
               httpStatus: probe.httpStatus,
@@ -440,7 +474,7 @@ export class CompanionMonitor {
           reports.push({
             accountId: target.accountId,
             harness: target.harness,
-            baseUrl: target.baseUrl,
+            ...(target.baseUrl ? { baseUrl: target.baseUrl } : {}),
             healthState: probe.healthState,
             httpStatus: probe.httpStatus,
             ...(probe.healthState === 'cooldown'

@@ -171,6 +171,8 @@ export const CliCompanionSchema = z.object({
   installCommand: z.string().nullable().optional(),
   loginCommand: z.string().nullable().optional(),
   authCheckCommand: z.string().nullable().optional(),
+  modelsCommand: z.string().nullable().optional(),
+  healthCheckCommand: z.string().nullable().optional(),
   quotaCommand: z.string().nullable().optional(),
   quotaRegex: z.string().nullable().optional(),
   quotaLabel: z.string().nullable().optional(),

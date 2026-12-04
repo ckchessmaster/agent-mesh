@@ -28,7 +28,10 @@ import type { RepoDto, RepoStore } from '../repos/repo-service.js';
 import type { ShipRunDto, ShipRunStore } from '../ship/ship-store.js';
 import type { AttachmentStorage } from '../storage/s3.js';
 import { selectProvider } from '../routing/model-router.js';
-import type { CliCompanionStore } from '../routing/companion-store.js';
+import {
+  resolveCompanionHealthCommand,
+  type CliCompanionStore,
+} from '../routing/companion-store.js';
 import type { RoutingPolicyStore } from '../routing/policy-store.js';
 import type {
   ProviderAccountDto,
@@ -1410,10 +1413,16 @@ export class SessionOrchestrator {
       }
 
       let effectiveCommandPrefix = provider.commandPrefix;
-      if (effectiveCommandPrefix.length === 0 && provider.companionId && this.deps.companionStore) {
+      let companionHealthCommand: string[] | undefined;
+      if (provider.companionId && this.deps.companionStore) {
         const linked = await this.deps.companionStore.getById(provider.companionId);
-        if (linked && linked.enabled && linked.binary) {
-          effectiveCommandPrefix = [linked.binary];
+        if (linked && linked.enabled) {
+          if (effectiveCommandPrefix.length === 0 && linked.binary) {
+            effectiveCommandPrefix = [linked.binary];
+          }
+          if (!provider.baseUrl?.trim()) {
+            companionHealthCommand = resolveCompanionHealthCommand(linked);
+          }
         }
       }
 
@@ -1468,6 +1477,9 @@ export class SessionOrchestrator {
               ? { maxAutopilotContinues: provider.maxAutopilotContinues }
               : {}),
             baseUrl: provider.baseUrl,
+            ...(companionHealthCommand && companionHealthCommand.length > 0
+              ? { healthCheckCommand: companionHealthCommand }
+              : {}),
             ...(repoPat ? { githubPat: repoPat } : {}),
             env: mergedEnv,
             attachmentPaths: resolvedAttachments.unresolvedPaths,

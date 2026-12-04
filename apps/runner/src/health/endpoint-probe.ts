@@ -1,4 +1,7 @@
+import path from 'node:path';
 import type { ProviderHealthState } from '@agentmesh/shared';
+import { isValidCommandToken } from '../config.js';
+import { execInProcessGroup } from '../process/kill-tree.js';
 
 export interface CustomEndpointProbeResult {
   reachable: boolean;
@@ -131,4 +134,175 @@ export async function probeCustomEndpoint(
     probedUrl: lastUrl,
     checkedAt: new Date().toISOString(),
   };
+}
+
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const COMMAND_AUTH_ERROR_RE =
+  /\b(not\s+logged\s+in|not\s+authenticated|sign\s+in|login\s+required|unauthorized|401|403|expired\s+token|token\s+expired|run\s+[^\n]*\s+login)\b/i;
+const COMMAND_TRANSPORT_ERROR_RE =
+  /\b(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ETIMEDOUT|ENOTFOUND|connection\s+(?:refused|failed|reset|closed|timed\s+out|error)|error\s+sending\s+request|service\s+unavailable|timed\s+out|unreachable|502|503|504)\b/i;
+
+function isBinaryAllowed(binary: string, allowedBinaries?: readonly string[]): boolean {
+  if (!allowedBinaries || allowedBinaries.length === 0) {
+    return true;
+  }
+  const allowSet = new Set<string>();
+  for (const entry of allowedBinaries) {
+    const trimmed = entry.trim();
+    if (trimmed && trimmed !== '*') {
+      allowSet.add(trimmed);
+    }
+  }
+  if (allowSet.size === 0) {
+    return true;
+  }
+  return allowSet.has(binary) || allowSet.has(path.basename(binary));
+}
+
+/**
+ * Runs a CLI companion health check command (e.g. `aip status` or `aip models`)
+ * with bounded timeout and allowlist validation.
+ *
+ * - Exit 0 -> `{ reachable: true, healthState: 'healthy', httpStatus: 200 }`
+ * - Auth-required output -> `{ reachable: true, healthState: 'degraded', httpStatus: 401 }`
+ * - Timeout / spawn error / non-zero server/network failure -> `{ reachable: false, healthState: 'cooldown', httpStatus: 503 }`
+ */
+export async function probeCompanionHealthCommand(
+  command: readonly string[],
+  options: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    allowedBinaries?: readonly string[];
+    execImpl?: typeof execInProcessGroup;
+  } = {},
+): Promise<CustomEndpointProbeResult> {
+  const checkedAt = new Date().toISOString();
+  const cmdLabel = command.join(' ').trim() || '(empty command)';
+
+  if (command.length === 0 || command.length > 16) {
+    return {
+      reachable: false,
+      healthState: 'degraded',
+      httpStatus: null,
+      detail: 'Companion health command must contain 1 to 16 tokens',
+      probedUrl: cmdLabel,
+      checkedAt,
+    };
+  }
+
+  for (const token of command) {
+    if (!isValidCommandToken(token)) {
+      return {
+        reachable: false,
+        healthState: 'degraded',
+        httpStatus: null,
+        detail: `Invalid token "${token}" in companion health command`,
+        probedUrl: cmdLabel,
+        checkedAt,
+      };
+    }
+  }
+
+  const binary = command[0]!;
+  if (!isBinaryAllowed(binary, options.allowedBinaries)) {
+    return {
+      reachable: false,
+      healthState: 'degraded',
+      httpStatus: null,
+      detail: `Companion health binary "${binary}" is not allowed`,
+      probedUrl: cmdLabel,
+      checkedAt,
+    };
+  }
+
+  if (options.signal?.aborted) {
+    return {
+      reachable: false,
+      healthState: 'cooldown',
+      httpStatus: 503,
+      cooldownSeconds: 45,
+      detail: `Companion health check aborted (${cmdLabel})`,
+      probedUrl: cmdLabel,
+      checkedAt,
+    };
+  }
+
+  const timeoutMs = options.timeoutMs ?? 4_000;
+  const execFn = options.execImpl ?? execInProcessGroup;
+
+  try {
+    const res = await execFn(binary, command.slice(1), {
+      timeoutMs,
+      signal: options.signal,
+      graceMs: 500,
+    });
+    const doneAt = new Date().toISOString();
+
+    if (res.aborted || options.signal?.aborted) {
+      return {
+        reachable: false,
+        healthState: 'cooldown',
+        httpStatus: 503,
+        cooldownSeconds: 45,
+        detail: `Companion health check aborted (${cmdLabel})`,
+        probedUrl: cmdLabel,
+        checkedAt: doneAt,
+      };
+    }
+
+    if (!res.timedOut && res.exitCode === 0) {
+      return {
+        reachable: true,
+        healthState: 'healthy',
+        httpStatus: 200,
+        detail: `Companion health check OK (${cmdLabel})`,
+        probedUrl: cmdLabel,
+        checkedAt: doneAt,
+      };
+    }
+
+    const combined = `${res.stderr}\n${res.stdout}`
+      .replace(ANSI_ESCAPE_RE, '')
+      .trim();
+    const summaryLine =
+      combined
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .slice(-2)
+        .join(' | ')
+        .slice(0, 240) || (res.timedOut ? `timed out after ${timeoutMs}ms` : `exit code ${res.exitCode}`);
+
+    if (!res.timedOut && COMMAND_AUTH_ERROR_RE.test(combined) && !COMMAND_TRANSPORT_ERROR_RE.test(combined)) {
+      return {
+        reachable: true,
+        healthState: 'degraded',
+        httpStatus: 401,
+        detail: `Companion authentication required (${cmdLabel}): ${summaryLine}`,
+        probedUrl: cmdLabel,
+        checkedAt: doneAt,
+      };
+    }
+
+    return {
+      reachable: false,
+      healthState: 'cooldown',
+      httpStatus: 503,
+      cooldownSeconds: 45,
+      detail: `Companion health check failed (${cmdLabel}): ${summaryLine}`,
+      probedUrl: cmdLabel,
+      checkedAt: doneAt,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      reachable: false,
+      healthState: 'cooldown',
+      httpStatus: 503,
+      cooldownSeconds: 45,
+      detail: `Companion health check failed (${cmdLabel}): ${msg}`,
+      probedUrl: cmdLabel,
+      checkedAt: new Date().toISOString(),
+    };
+  }
 }

@@ -42,12 +42,18 @@ export const TurnUsageSummarySchema = z.object({
 });
 export type TurnUsageSummary = z.infer<typeof TurnUsageSummarySchema>;
 
-export const ProviderHealthProbeTargetSchema = z.object({
-  accountId: z.string().min(1),
-  name: z.string().min(1),
-  harness: HarnessTypeSchema,
-  baseUrl: z.string().url(),
-});
+export const ProviderHealthProbeTargetSchema = z
+  .object({
+    accountId: z.string().min(1),
+    name: z.string().min(1),
+    harness: HarnessTypeSchema,
+    baseUrl: z.string().url().nullable().optional(),
+    healthCheckCommand: z.array(z.string().min(1)).max(16).optional(),
+  })
+  .refine(
+    (t) => Boolean(t.baseUrl) || Boolean(t.healthCheckCommand && t.healthCheckCommand.length > 0),
+    { message: 'ProviderHealthProbeTarget requires either baseUrl or healthCheckCommand' },
+  );
 export type ProviderHealthProbeTarget = z.infer<typeof ProviderHealthProbeTargetSchema>;
 
 export const ProviderHealthReportItemSchema = z.object({
@@ -93,6 +99,8 @@ export const CompanionProbeSpecSchema = z.object({
   installCommand: z.string().min(1).nullable().optional(),
   loginCommand: z.array(z.string().min(1)).optional(),
   authCheckCommand: z.array(z.string().min(1)).optional(),
+  modelsCommand: z.array(z.string().min(1)).optional(),
+  healthCheckCommand: z.array(z.string().min(1)).optional(),
   stateDirs: z.array(z.string().min(1)).default([]),
 });
 export type CompanionProbeSpec = z.infer<typeof CompanionProbeSpecSchema>;
@@ -364,6 +372,7 @@ export const ServerDispatchTurnMessageSchema = z.object({
   commandPrefix: z.array(z.string().min(1)).max(8).optional(),
   maxAutopilotContinues: z.number().int().min(1).max(200).nullable().optional(),
   baseUrl: z.string().url().nullable().optional(),
+  healthCheckCommand: z.array(z.string().min(1)).max(16).optional(),
   githubPat: z.string().min(1).optional(),
   env: z.record(z.string(), z.string()).optional(),
   attachmentPaths: z.array(z.string()).default([]),
@@ -491,6 +500,9 @@ export const ServerDiscoverModelsRequestMessageSchema = z.object({
   cliProfile: z.string().min(1).optional(),
   baseUrl: z.string().url().nullable().optional(),
   apiKey: z.string().min(1).optional(),
+  modelsCommand: z.array(z.string().min(1)).max(16).optional(),
+  companionName: z.string().min(1).optional(),
+  companionLinked: z.boolean().optional(),
 });
 
 export const ServerProviderQuotaRequestMessageSchema = z.object({

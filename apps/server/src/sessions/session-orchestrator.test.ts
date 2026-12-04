@@ -1118,6 +1118,72 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     await app.close();
   });
 
+  it('attaches companion healthCheckCommand to dispatched turns when baseUrl is unset', async () => {
+    const mockRunner = new MockRunnerDispatcher();
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+      now: () => new Date('2026-07-15T14:00:00Z'),
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+    const compRes = await app.inject({
+      method: 'POST',
+      url: '/api/companions',
+      headers,
+      payload: {
+        name: 'AIP',
+        binary: 'aip',
+        authCheckCommand: 'aip status',
+      },
+    });
+    expect(compRes.statusCode).toBe(201);
+    const companionId = compRes.json().companion.id as string;
+
+    const providerRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'aip-codex-health',
+        name: 'AIP Codex Health',
+        harnessType: 'codex',
+        modelId: 'gpt-5',
+        companionId,
+        baseUrl: null,
+      },
+    });
+    expect(providerRes.statusCode).toBe(201);
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Companion health preflight',
+        routingOverride: 'aip-codex-health',
+      },
+    });
+    const sessionId = sessRes.json().session.id;
+
+    const msgRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Check companion health' },
+    });
+    expect(msgRes.statusCode).toBe(201);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    expect(mockRunner.dispatches).toHaveLength(1);
+    const dispatched = mockRunner.dispatches[0]!.input;
+    expect(dispatched.accountId).toBe('aip-codex-health');
+    expect(dispatched.healthCheckCommand).toEqual(['aip', 'status']);
+
+    await app.close();
+  });
+
   it('filters duplicate runner lifecycle events, suppresses runner turn_failed on failover, separates activity from final content, and propagates repo githubPat', async () => {
     const mockRunner = new MockRunnerDispatcher(async (input, opts) => {
       const nowIso = new Date().toISOString();

@@ -11,8 +11,15 @@ import {
   type RunnerTurnEvent,
 } from '@agentmesh/shared';
 import { isValidCommandToken } from '../config.js';
-import { probeCustomEndpoint } from '../health/endpoint-probe.js';
-import { killProcessTree, spawnInProcessGroup } from '../process/kill-tree.js';
+import {
+  probeCompanionHealthCommand,
+  probeCustomEndpoint,
+} from '../health/endpoint-probe.js';
+import {
+  killProcessTree,
+  spawnInProcessGroup,
+  type execInProcessGroup,
+} from '../process/kill-tree.js';
 import type {
   TurnEventCallback,
   TurnExecutionRequest,
@@ -211,6 +218,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
   private readonly fetchImpl?: typeof fetch;
   private readonly enableBaseUrlPreflight: boolean;
   private readonly preflightTimeoutMs: number;
+  private readonly preflightExecImpl?: typeof execInProcessGroup;
   private readonly logger: HarnessExecutorLogger;
   private readonly artifactVersions = new Map<string, number>();
 
@@ -229,6 +237,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
     this.fetchImpl = options.fetchImpl;
     this.enableBaseUrlPreflight = options.enableBaseUrlPreflight ?? false;
     this.preflightTimeoutMs = options.preflightTimeoutMs ?? 3_000;
+    this.preflightExecImpl = options.preflightExecImpl;
     const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
     this.logger = options.logger ?? (isTestEnv ? NOOP_LOGGER : DEFAULT_RUNNER_LOGGER);
   }
@@ -356,6 +365,89 @@ export class HarnessTurnExecutor implements TurnExecutor {
         const httpStatus = probe.httpStatus ?? 503;
         this.logger.warn(
           `[runner] preflight failed session=${req.sessionId} turn=${req.turnId} account=${req.accountId} baseUrl=${req.baseUrl} status=${httpStatus} detail=${probe.detail}`,
+        );
+        emit({
+          type: 'turn_failed',
+          sessionId: req.sessionId,
+          turnId: req.turnId,
+          error: probe.detail,
+          errorCode: 'companion_offline',
+          httpStatus,
+          retryable: true,
+          accountId: req.accountId,
+          harness: req.harness,
+          timestamp: new Date().toISOString(),
+        });
+        return {
+          status: 'failed',
+          error: probe.detail,
+          errorCode: 'companion_offline',
+          httpStatus,
+        };
+      }
+    } else if (
+      this.enableBaseUrlPreflight &&
+      req.healthCheckCommand &&
+      req.healthCheckCommand.length > 0
+    ) {
+      const allowedBinaries = this.getAllowedWrapperBinaries
+        ? this.getAllowedWrapperBinaries()
+        : this.allowedWrapperBinaries;
+      const probe = await probeCompanionHealthCommand(req.healthCheckCommand, {
+        timeoutMs: Math.max(this.preflightTimeoutMs, 4_000),
+        signal,
+        allowedBinaries,
+        execImpl: this.preflightExecImpl,
+      });
+
+      if (signal.aborted) {
+        const reason =
+          typeof signal.reason === 'string' && signal.reason.trim()
+            ? signal.reason.trim()
+            : 'Turn cancelled during companion preflight';
+        emit({
+          type: 'turn_cancelled',
+          sessionId: req.sessionId,
+          turnId: req.turnId,
+          reason,
+          timestamp: new Date().toISOString(),
+        });
+        return {
+          status: 'cancelled',
+          error: reason,
+          errorCode: 'cancelled',
+          httpStatus: null,
+        };
+      }
+
+      if (probe.httpStatus === 401) {
+        this.logger.warn(
+          `[runner] preflight auth failed session=${req.sessionId} turn=${req.turnId} account=${req.accountId} cmd=${req.healthCheckCommand.join(' ')} detail=${probe.detail}`,
+        );
+        emit({
+          type: 'turn_failed',
+          sessionId: req.sessionId,
+          turnId: req.turnId,
+          error: probe.detail,
+          errorCode: 'auth_failed',
+          httpStatus: 401,
+          retryable: false,
+          accountId: req.accountId,
+          harness: req.harness,
+          timestamp: new Date().toISOString(),
+        });
+        return {
+          status: 'failed',
+          error: probe.detail,
+          errorCode: 'auth_failed',
+          httpStatus: 401,
+        };
+      }
+
+      if (!probe.reachable) {
+        const httpStatus = probe.httpStatus ?? 503;
+        this.logger.warn(
+          `[runner] preflight failed session=${req.sessionId} turn=${req.turnId} account=${req.accountId} cmd=${req.healthCheckCommand.join(' ')} status=${httpStatus} detail=${probe.detail}`,
         );
         emit({
           type: 'turn_failed',

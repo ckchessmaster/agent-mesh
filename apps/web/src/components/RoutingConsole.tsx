@@ -1773,6 +1773,9 @@ export function RoutingConsole({
           cliAuthLoading={cliAuthLoading}
           cliAuthRevision={cliAuthRevision}
           onOpenCliLogin={(harness, cliProfile) => setCliLoginTarget({ harness, cliProfile })}
+          onOpenCompanionLogin={(id, name) =>
+            setCliLoginTarget({ target: 'companion', companionId: id, companionName: name })
+          }
           onClose={() => setProviderModalOpen(false)}
           onSaved={async () => {
             setProviderModalOpen(false);
@@ -1840,6 +1843,7 @@ export interface ProviderFormModalProps {
   cliAuthLoading?: boolean;
   cliAuthRevision?: number;
   onOpenCliLogin: (harness: HarnessType, cliProfile?: string) => void;
+  onOpenCompanionLogin?: (companionId: string, companionName: string) => void;
   onClose: () => void;
   onSaved: () => Promise<void>;
   /** Optional initial discovery result (useful for SSR/tests). */
@@ -1853,6 +1857,7 @@ export function ProviderFormModal({
   cliAuthLoading = false,
   cliAuthRevision = 0,
   onOpenCliLogin,
+  onOpenCompanionLogin,
   onClose,
   onSaved,
   initialDiscovery = null,
@@ -1907,8 +1912,8 @@ export function ProviderFormModal({
   const [discovering, setDiscovering] = useState(false);
   const [discoverError, setDiscoverError] = useState<string | null>(null);
   const discoverSeqRef = useRef(0);
-  const latestInputsRef = useRef({ baseUrl, apiKey, cliProfile });
-  latestInputsRef.current = { baseUrl, apiKey, cliProfile };
+  const latestInputsRef = useRef({ baseUrl, apiKey, cliProfile, companionId });
+  latestInputsRef.current = { baseUrl, apiKey, cliProfile, companionId };
 
   const runDiscoverModels = useCallback(
     async (targetHarness: HarnessType) => {
@@ -1919,6 +1924,7 @@ export function ProviderFormModal({
         baseUrl: currentBaseUrl,
         apiKey: currentApiKey,
         cliProfile: currentCliProfile,
+        companionId: currentCompanionId,
       } = latestInputsRef.current;
 
       try {
@@ -1928,6 +1934,7 @@ export function ProviderFormModal({
           apiKey: currentApiKey.trim() || undefined,
           cliProfile: currentCliProfile.trim() || undefined,
           accountId: provider?.id,
+          companionId: currentCompanionId.trim() || null,
         });
         if (discoverSeqRef.current !== seq) return;
         setDiscovery(res);
@@ -1948,7 +1955,7 @@ export function ProviderFormModal({
 
   useEffect(() => {
     void runDiscoverModels(harnessType);
-  }, [harnessType, cliAuthRevision, runDiscoverModels]);
+  }, [harnessType, companionId, cliAuthRevision, runDiscoverModels]);
 
   const harnessAuthBadge = resolveCliAuthBadge(cliAuthStatus, harnessType, cliAuthLoading);
   const selectedCompanion = companions.find((c) => c.id === companionId) ?? null;
@@ -2222,7 +2229,13 @@ export function ProviderFormModal({
                 </div>
                 <button
                   type="button"
-                  onClick={() => onOpenCliLogin(harnessType, cliProfile.trim() || undefined)}
+                  onClick={() => {
+                    if (selectedCompanion && !baseUrl.trim() && onOpenCompanionLogin) {
+                      onOpenCompanionLogin(selectedCompanion.id, selectedCompanion.name);
+                    } else {
+                      onOpenCliLogin(harnessType, cliProfile.trim() || undefined);
+                    }
+                  }}
                   className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400"
                 >
                   <LogIn className="h-3 w-3" />
@@ -2236,6 +2249,16 @@ export function ProviderFormModal({
                 Runner offline — enter any custom Model ID or alias manually.
               </div>
             )}
+
+            {!requiresAuth &&
+              !discoverError &&
+              discovery?.runnerOnline &&
+              discoveredModels.length === 0 &&
+              discovery.detail && (
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2 text-[11px] text-[var(--text-muted)]">
+                  {discovery.detail}
+                </div>
+              )}
 
             {discoverError && (
               <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">
@@ -2801,6 +2824,8 @@ export function CompanionFormModal({
   const [installCommand, setInstallCommand] = useState(companion?.installCommand ?? '');
   const [loginCommand, setLoginCommand] = useState(companion?.loginCommand ?? '');
   const [authCheckCommand, setAuthCheckCommand] = useState(companion?.authCheckCommand ?? '');
+  const [modelsCommand, setModelsCommand] = useState(companion?.modelsCommand ?? '');
+  const [healthCheckCommand, setHealthCheckCommand] = useState(companion?.healthCheckCommand ?? '');
   const [quotaCommand, setQuotaCommand] = useState(companion?.quotaCommand ?? '');
   const [quotaRegex, setQuotaRegex] = useState(companion?.quotaRegex ?? '');
   const [quotaLabel, setQuotaLabel] = useState(companion?.quotaLabel ?? '');
@@ -2827,6 +2852,8 @@ export function CompanionFormModal({
           installCommand: installCommand.trim() || null,
           loginCommand: loginCommand.trim() || null,
           authCheckCommand: authCheckCommand.trim() || null,
+          modelsCommand: modelsCommand.trim() || null,
+          healthCheckCommand: healthCheckCommand.trim() || null,
           quotaCommand: quotaCommand.trim() || null,
           quotaRegex: quotaRegex.trim() || null,
           quotaLabel: quotaLabel.trim() || null,
@@ -2841,6 +2868,8 @@ export function CompanionFormModal({
           installCommand: installCommand.trim() || null,
           loginCommand: loginCommand.trim() || null,
           authCheckCommand: authCheckCommand.trim() || null,
+          modelsCommand: modelsCommand.trim() || null,
+          healthCheckCommand: healthCheckCommand.trim() || null,
           quotaCommand: quotaCommand.trim() || null,
           quotaRegex: quotaRegex.trim() || null,
           quotaLabel: quotaLabel.trim() || null,
@@ -2948,6 +2977,39 @@ export function CompanionFormModal({
                 placeholder="e.g. aip status"
                 className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
               />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Models Command (optional)
+              </span>
+              <input
+                type="text"
+                value={modelsCommand}
+                onChange={(e) => setModelsCommand(e.target.value)}
+                placeholder="e.g. aip models"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+              />
+              <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+                Lists custom models for linked providers instead of built-in CLI models.
+              </span>
+            </label>
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Health Check Command (optional)
+              </span>
+              <input
+                type="text"
+                value={healthCheckCommand}
+                onChange={(e) => setHealthCheckCommand(e.target.value)}
+                placeholder="Defaults to Auth Check / Models Command"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+              />
+              <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+                Used for 30s health probes &amp; fast turn pre-flight checks.
+              </span>
             </label>
           </div>
 

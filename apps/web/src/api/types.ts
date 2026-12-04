@@ -311,6 +311,8 @@ export interface CreateCliCompanionInput {
   installCommand?: string | null;
   loginCommand?: string | null;
   authCheckCommand?: string | null;
+  modelsCommand?: string | null;
+  healthCheckCommand?: string | null;
   quotaCommand?: string | null;
   quotaRegex?: string | null;
   quotaLabel?: string | null;
@@ -325,6 +327,8 @@ export interface UpdateCliCompanionInput {
   installCommand?: string | null;
   loginCommand?: string | null;
   authCheckCommand?: string | null;
+  modelsCommand?: string | null;
+  healthCheckCommand?: string | null;
   quotaCommand?: string | null;
   quotaRegex?: string | null;
   quotaLabel?: string | null;
@@ -415,6 +419,7 @@ export interface DiscoverModelsInput {
   apiKey?: string;
   cliProfile?: string;
   accountId?: string;
+  companionId?: string | null;
 }
 
 export interface DiscoverModelsResponse {

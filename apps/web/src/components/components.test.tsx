@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   CliAuthStatusResponse,
+  CliCompanionDto,
   DiscoverModelsResponse,
   GitHubPatDto,
   ProjectDetailResponse,
@@ -28,7 +29,7 @@ import { ProjectDashboard } from './ProjectDashboard';
 import { ProjectModal } from './ProjectModal';
 import { RepoModal } from './RepoModal';
 import { ReposView } from './ReposView';
-import { GitHubPatFormModal, ProviderFormModal, RoutingConsole } from './RoutingConsole';
+import { CompanionFormModal, GitHubPatFormModal, ProviderFormModal, RoutingConsole } from './RoutingConsole';
 import { SideDrawer } from './SideDrawer';
 import { Sidebar } from './Sidebar';
 import { SkillsView } from './SkillsView';
@@ -1488,5 +1489,63 @@ describe('UI component render checks', () => {
       />,
     );
     expect(claudeModalHtml).not.toContain('Max Autopilot Continues');
+  });
+
+  it('renders CompanionFormModal models/health commands and ProviderFormModal custom discovery hints', () => {
+    const sampleCompanion: CliCompanionDto = {
+      id: 'comp-1',
+      name: 'AIP',
+      binary: 'aip',
+      installCommand: null,
+      loginCommand: 'aip login',
+      authCheckCommand: 'aip status',
+      modelsCommand: 'aip models',
+      healthCheckCommand: 'aip status',
+      quotaCommand: null,
+      quotaRegex: null,
+      quotaLabel: null,
+      quotaUnit: null,
+      stateDirs: ['.aip'],
+      enabled: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const companionHtml = renderToStaticMarkup(
+      <CompanionFormModal
+        companion={sampleCompanion}
+        onClose={vi.fn()}
+        onSaved={vi.fn(async () => {})}
+      />,
+    );
+    expect(companionHtml).toContain('Models Command (optional)');
+    expect(companionHtml).toContain('Health Check Command (optional)');
+    expect(companionHtml).toContain('value="aip models"');
+    expect(companionHtml).toContain('value="aip status"');
+
+    const providerHtml = renderToStaticMarkup(
+      <ProviderFormModal
+        provider={{
+          ...sampleProviderStatus.provider,
+          harnessType: 'codex',
+          companionId: 'comp-1',
+          baseUrl: null,
+        }}
+        companions={[sampleCompanion]}
+        cliAuthStatus={null}
+        onOpenCliLogin={vi.fn()}
+        onClose={vi.fn()}
+        onSaved={vi.fn(async () => {})}
+        initialDiscovery={{
+          runnerOnline: true,
+          harness: 'codex',
+          models: [],
+          requiresAuth: false,
+          detail: 'No Models Command configured on companion "AIP".',
+        }}
+      />,
+    );
+    expect(providerHtml).toContain('No Models Command configured on companion');
+    expect(providerHtml).toContain('AIP');
   });
 });
