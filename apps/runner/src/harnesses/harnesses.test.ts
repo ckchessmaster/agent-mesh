@@ -266,10 +266,16 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     });
 
     const captured = JSON.parse(await fs.readFile(captureFile, 'utf8'));
-    expect(captured.argv.slice(0, 4)).toEqual(['exec', 'resume', 'thr_old_1', '--json']);
-    expect(captured.argv).toContain('-m');
-    expect(captured.argv).toContain('gpt-5.3-codex');
-    expect(captured.argv).toContain('--full-auto');
+    expect(captured.argv.slice(0, 7)).toEqual([
+      'exec',
+      '--json',
+      '-m',
+      'gpt-5.3-codex',
+      '--dangerously-bypass-approvals-and-sandbox',
+      'resume',
+      'thr_old_1',
+    ]);
+    expect(captured.argv).not.toContain('--full-auto');
     expect(captured.env.OPENAI_BASE_URL).toBe('http://127.0.0.1:11434/v1');
     expect(captured.env.OPENAI_API_KEY).toBe('sk-local-key');
     expect(captured.env.CODEX_HOME).toContain(path.join('codex', 'codex-work'));
@@ -1006,7 +1012,11 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       expect(claudePlan.args).not.toContain('--dangerously-skip-permissions');
 
       const codexPlan = await executor.getAdapter('codex').buildInvocation({
-        request: makeTurnRequest(worktreeDir, { harness: 'codex', mode: planMode }),
+        request: makeTurnRequest(worktreeDir, {
+          harness: 'codex',
+          mode: planMode,
+          externalSessionId: 'thr_plan_1',
+        }),
         prompt: 'Inspect repo',
         stagedAttachments: [],
         stateRoot: stateDir,
@@ -1014,6 +1024,9 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       });
       expect(codexPlan.args).toContain('--sandbox');
       expect(codexPlan.args).toContain('read-only');
+      expect(codexPlan.args.indexOf('--sandbox')).toBeLessThan(
+        codexPlan.args.indexOf('resume'),
+      );
       expect(codexPlan.args).not.toContain('--full-auto');
       expect(codexPlan.args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
 
@@ -1029,6 +1042,42 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       expect(agyPlan.args).toContain('--dangerously-skip-permissions');
       expect(agyPlan.args).not.toContain('accept-edits');
     }
+
+    const codexAutopilotDefault = await executor.getAdapter('codex').buildInvocation({
+      request: makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        mode: 'autopilot',
+      }),
+      prompt: 'Implement',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+    expect(codexAutopilotDefault.args).toContain('--dangerously-bypass-approvals-and-sandbox');
+    expect(codexAutopilotDefault.args).not.toContain('--full-auto');
+    expect(codexAutopilotDefault.args).not.toContain('--sandbox');
+
+    const codexAutopilotSandboxed = await executor.getAdapter('codex').buildInvocation({
+      request: makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        mode: 'autopilot',
+        externalSessionId: 'thr_sandbox_1',
+        env: { CODEX_BYPASS_SANDBOX: 'false' },
+      }),
+      prompt: 'Implement',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+    expect(codexAutopilotSandboxed.args).toContain('--sandbox');
+    expect(codexAutopilotSandboxed.args).toContain('workspace-write');
+    expect(codexAutopilotSandboxed.args.indexOf('--sandbox')).toBeLessThan(
+      codexAutopilotSandboxed.args.indexOf('resume'),
+    );
+    expect(codexAutopilotSandboxed.args).not.toContain('--full-auto');
+    expect(codexAutopilotSandboxed.args).not.toContain(
+      '--dangerously-bypass-approvals-and-sandbox',
+    );
 
     const codexAutopilotBypass = await executor.getAdapter('codex').buildInvocation({
       request: makeTurnRequest(worktreeDir, {
@@ -1350,6 +1399,8 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(codexArgv[0]).toBe('codex');
     expect(codexArgv[1]).toBe('exec');
     expect(codexArgv).toContain('--json');
+    expect(codexArgv).toContain('--dangerously-bypass-approvals-and-sandbox');
+    expect(codexArgv).not.toContain('--full-auto');
 
     // 2. Claude wrapped with ['aip', '--tag=ts'] -> aip --tag=ts claude -p ...
     const claudeRes = await executor.executeTurn(

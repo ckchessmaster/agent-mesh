@@ -50,7 +50,7 @@ function extractItemText(item: JsonRecord): string {
 }
 
 /**
- * OpenAI Codex CLI harness adapter (`codex exec --json` / `codex exec resume <id> --json`).
+ * OpenAI Codex CLI harness adapter (`codex exec --json` / `codex exec [OPTIONS] resume <id>`).
  * Also supports custom `OPENAI_BASE_URL` + `OPENAI_API_KEY` for on-prem `spence-ai` / `aip`
  * or OpenRouter endpoints.
  */
@@ -62,22 +62,24 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
     const { request, prompt, stagedAttachments, stateRoot, baseEnv, binaryOverride } = ctx;
     const command = binaryOverride ?? request.env?.CODEX_BIN ?? this.defaultBinary;
 
-    const args: string[] = request.externalSessionId?.trim()
-      ? ['exec', 'resume', request.externalSessionId.trim(), '--json']
-      : ['exec', '--json'];
+    const args: string[] = ['exec', '--json'];
 
     if (request.model.trim()) {
       args.push('-m', request.model.trim());
     }
 
     if (isAutopilotMode(request.mode)) {
-      if (request.env?.CODEX_BYPASS_SANDBOX === 'true') {
-        args.push('--dangerously-bypass-approvals-and-sandbox');
+      if (request.env?.CODEX_BYPASS_SANDBOX === 'false') {
+        args.push('--sandbox', 'workspace-write');
       } else {
-        args.push('--full-auto');
+        args.push('--dangerously-bypass-approvals-and-sandbox');
       }
     } else {
       args.push('--sandbox', 'read-only');
+    }
+
+    if (request.externalSessionId?.trim()) {
+      args.push('resume', request.externalSessionId.trim());
     }
 
     for (const attachmentPath of stagedAttachments) {
