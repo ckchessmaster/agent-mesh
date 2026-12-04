@@ -597,8 +597,7 @@ export function AuthSignInScreen({
                     value={apiKey}
                     onChange={(e) => setApiKey(e.target.value)}
                     placeholder="Enter your AgentMesh API key"
-                    autoFocus
-                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-2.5 pl-9 pr-3 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-indigo-500 focus:outline-none"
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-2.5 pl-9 pr-3 text-base text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-indigo-500 focus:outline-none sm:text-sm"
                   />
                 </div>
               </label>

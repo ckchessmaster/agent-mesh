@@ -535,8 +535,8 @@ export function ProjectDashboard({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6">
-      <div className="mx-auto max-w-6xl space-y-5">
+    <div className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-3 sm:p-6">
+      <div className="mx-auto max-w-6xl min-w-0 space-y-5">
         {/* Project Header */}
         <div className="flex flex-wrap items-start justify-between gap-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
           <div className="flex min-w-0 items-start gap-3.5">
@@ -595,7 +595,7 @@ export function ProjectDashboard({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="flex items-center gap-1 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 w-fit">
+        <div className="no-scrollbar flex max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 sm:w-fit">
           {[
             { id: 'overview' as const, label: 'Overview', icon: Activity },
             {
@@ -612,7 +612,7 @@ export function ProjectDashboard({
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
+                className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-medium transition ${
                   active
                     ? 'bg-indigo-600 text-white shadow-xs'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -733,7 +733,7 @@ export function ProjectDashboard({
                   onChange={(e) => setQuickPrompt(e.target.value)}
                   onPaste={handleQuickPaste}
                   placeholder="Ask a question, plan a feature, paste screenshots, or kick off a task…"
-                  className="flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-indigo-500 focus:outline-none"
+                  className="flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-2.5 text-base text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-indigo-500 focus:outline-none sm:text-xs"
                 />
                 <button
                   type="submit"
@@ -1073,14 +1073,14 @@ export function ProjectDashboard({
                             </div>
                           </button>
 
-                          <div className="flex shrink-0 items-center gap-1 opacity-75 group-hover:opacity-100">
+                          <div className="flex shrink-0 items-center gap-1 opacity-100 sm:opacity-75 sm:group-hover:opacity-100">
                             <button
                               type="button"
                               onClick={() =>
                                 void onUpdateSession(sess.id, { pinned: !sess.pinned })
                               }
                               title={sess.pinned ? 'Unpin' : 'Pin'}
-                              className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-amber-400"
+                              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-amber-400 sm:p-1"
                             >
                               {sess.pinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
                             </button>
@@ -1092,7 +1092,7 @@ export function ProjectDashboard({
                                 })
                               }
                               title={sess.archivedAt ? 'Unarchive' : 'Archive'}
-                              className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] sm:p-1"
                             >
                               {sess.archivedAt ? (
                                 <ArchiveRestore className="h-3.5 w-3.5" />
@@ -1104,7 +1104,7 @@ export function ProjectDashboard({
                               type="button"
                               onClick={() => void onDeleteSession(sess.id)}
                               title="Delete session"
-                              className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400 sm:p-1"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -1119,7 +1119,7 @@ export function ProjectDashboard({
               {/* Right Column: Linked Repos + Ship + Bookmarks */}
               <div className="space-y-4">
                 <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-                  <div className="mb-2.5 flex items-center justify-between gap-2">
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                       Linked Repos ({repos.length})
                     </h3>
@@ -1830,7 +1830,7 @@ export function ProjectDashboard({
 
               {/* Danger Zone */}
               <div className="rounded-2xl border border-rose-500/35 bg-rose-500/5 p-4 text-xs">
-                <div className="flex items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="font-semibold text-rose-400">Delete Project</div>
                     <div className="text-[11px] text-[var(--text-secondary)]">

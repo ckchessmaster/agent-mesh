@@ -78,7 +78,7 @@ export function AttachmentPreview({
         </div>
       )}
       {!compact && (
-        <div className="absolute right-1.5 top-1.5 rounded-md bg-black/65 p-1 text-white opacity-0 transition group-hover:opacity-100">
+        <div className="absolute right-1.5 top-1.5 rounded-md bg-black/65 p-1 text-white opacity-80 transition sm:opacity-0 sm:group-hover:opacity-100">
           <Maximize2 className="h-3.5 w-3.5" />
         </div>
       )}
@@ -118,7 +118,7 @@ export function ImageLightbox({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg bg-white/10 p-1.5 text-white hover:bg-white/20"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-white/10 text-white hover:bg-white/20"
             aria-label="Close preview"
           >
             <X className="h-4 w-4" />

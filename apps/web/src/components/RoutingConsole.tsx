@@ -455,14 +455,15 @@ export function RoutingConsole({
   };
 
   const allProviderIds = providerStatuses.map((s) => s.provider.id);
+  const providerNameMap = new Map(providerStatuses.map((s) => [s.provider.id, s.provider.name]));
   const maxProviderTurns = Math.max(
     1,
     ...(usage?.byProvider.map((b) => b.turns) ?? [1]),
   );
 
   return (
-    <div className="flex-1 overflow-y-auto px-3 py-5 sm:px-6">
-      <div className="mx-auto max-w-6xl space-y-6">
+    <div className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-3 py-4 sm:px-6 sm:py-5">
+      <div className="mx-auto max-w-6xl min-w-0 space-y-6">
         {/* Console Header Actions */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -537,7 +538,7 @@ export function RoutingConsole({
               return (
                 <div
                   key={harness}
-                  className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3"
+                  className="flex min-w-0 flex-col justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -624,7 +625,7 @@ export function RoutingConsole({
                 return (
                   <div
                     key={pat.id}
-                    className={`flex flex-col justify-between gap-2.5 rounded-xl border bg-[var(--bg-elevated)]/60 p-3 ${
+                    className={`flex min-w-0 flex-col justify-between gap-2.5 rounded-xl border bg-[var(--bg-elevated)]/60 p-3 ${
                       pat.isDefault
                         ? 'border-indigo-500/40'
                         : 'border-[var(--border-subtle)]'
@@ -704,7 +705,7 @@ export function RoutingConsole({
               <Activity className="h-4 w-4 text-indigo-400" />
               Provider Accounts ({providerStatuses.length})
             </h3>
-            <div className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-secondary)]">
               <span>Work Hours Override:</span>
               {(['auto', 'force_on', 'force_off'] as const).map((ov) => (
                 <button
@@ -729,7 +730,7 @@ export function RoutingConsole({
               Antigravity, Copilot, Spence Qwen, or OpenRouter.
             </div>
           ) : (
-            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
               {providerStatuses.map((item) => {
                 const p = item.provider;
                 const cooldownText = formatCooldownRemaining(p.cooldownUntil, nowMs);
@@ -745,20 +746,20 @@ export function RoutingConsole({
                 return (
                   <div
                     key={p.id}
-                    className={`flex flex-col justify-between rounded-2xl border bg-[var(--bg-surface)] p-4 transition ${
+                    className={`flex min-w-0 flex-col justify-between rounded-2xl border bg-[var(--bg-surface)] p-3.5 transition sm:p-4 ${
                       item.eligible
                         ? 'border-[var(--border-subtle)]'
                         : 'border-amber-500/30 opacity-90'
                     }`}
                   >
-                    <div className="space-y-2.5">
+                    <div className="min-w-0 space-y-2.5">
                       <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex min-w-0 items-center gap-2">
                             <span className="truncate text-sm font-semibold text-[var(--text-primary)]">
                               {p.name}
                             </span>
-                            <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--text-secondary)]">
+                            <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--text-secondary)]">
                               {p.harnessType}
                             </span>
                           </div>
@@ -935,9 +936,9 @@ export function RoutingConsole({
 
                       {/* Daily & Weekly Quota Stats */}
                       <div className="grid grid-cols-2 gap-2 pt-1 text-[11px]">
-                        <div className="rounded-xl bg-[var(--bg-elevated)] p-2">
-                          <div className="text-[10px] text-[var(--text-muted)]">24h Turns</div>
-                          <div className="font-semibold text-[var(--text-primary)]">
+                        <div className="min-w-0 rounded-xl bg-[var(--bg-elevated)] p-2">
+                          <div className="truncate text-[10px] text-[var(--text-muted)]">24h Turns</div>
+                          <div className="truncate font-semibold text-[var(--text-primary)]">
                             {item.usage.dailyTurns}
                             {dailyCap ? ` / ${dailyCap}` : ''}
                           </div>
@@ -952,9 +953,9 @@ export function RoutingConsole({
                             </div>
                           )}
                         </div>
-                        <div className="rounded-xl bg-[var(--bg-elevated)] p-2">
-                          <div className="text-[10px] text-[var(--text-muted)]">7d Turns / Cost</div>
-                          <div className="font-semibold text-[var(--text-primary)]">
+                        <div className="min-w-0 rounded-xl bg-[var(--bg-elevated)] p-2">
+                          <div className="truncate text-[10px] text-[var(--text-muted)]">7d Turns / Cost</div>
+                          <div className="truncate font-semibold text-[var(--text-primary)]">
                             {item.usage.weeklyTurns}
                             {weeklyCap ? ` / ${weeklyCap}` : ''} ·{' '}
                             <span className="text-emerald-400">
@@ -976,7 +977,7 @@ export function RoutingConsole({
                     </div>
 
                     {/* Card Action Bar */}
-                    <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
+                    <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
@@ -1121,7 +1122,7 @@ export function RoutingConsole({
                       Enabled
                     </label>
                   </div>
-                  <div className="grid grid-cols-3 gap-2 text-xs">
+                  <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-3">
                     <label>
                       <span className="mb-1 block text-[10px] text-[var(--text-muted)]">
                         Fail Threshold
@@ -1231,45 +1232,62 @@ export function RoutingConsole({
                           )}
                         </div>
                         <div className="space-y-1">
-                          {chain.map((pid, idx) => (
-                            <div
-                              key={pid}
-                              className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs"
-                            >
-                              <span className="font-mono text-[11px]">
-                                <span className="mr-2 text-[var(--text-muted)]">{idx + 1}.</span>
-                                {pid}
-                              </span>
-                              <div className="flex items-center gap-0.5">
-                                <button
-                                  type="button"
-                                  disabled={idx === 0}
-                                  onClick={() => moveTierProvider(tier, idx, -1)}
-                                  className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] disabled:opacity-30"
-                                  aria-label={`Move ${pid} up`}
+                          {chain.map((pid, idx) => {
+                            const displayName = providerNameMap.get(pid);
+                            return (
+                              <div
+                                key={pid}
+                                className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs sm:py-1"
+                              >
+                                <span
+                                  className="min-w-0 flex-1 truncate font-mono text-[11px]"
+                                  title={displayName ? `${displayName} (${pid})` : pid}
                                 >
-                                  <ArrowUp className="h-3 w-3" />
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={idx === chain.length - 1}
-                                  onClick={() => moveTierProvider(tier, idx, 1)}
-                                  className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] disabled:opacity-30"
-                                  aria-label={`Move ${pid} down`}
-                                >
-                                  <ArrowDown className="h-3 w-3" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => removeTierProvider(tier, pid)}
-                                  className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
-                                  aria-label={`Remove ${pid}`}
-                                >
-                                  <X className="h-3 w-3" />
-                                </button>
+                                  <span className="mr-2 text-[var(--text-muted)]">{idx + 1}.</span>
+                                  {displayName ? (
+                                    <>
+                                      <span className="font-sans font-medium text-[var(--text-primary)]">
+                                        {displayName}
+                                      </span>
+                                      <span className="ml-1.5 text-[10px] text-[var(--text-muted)]">
+                                        ({pid})
+                                      </span>
+                                    </>
+                                  ) : (
+                                    pid
+                                  )}
+                                </span>
+                                <div className="flex shrink-0 items-center gap-0.5">
+                                  <button
+                                    type="button"
+                                    disabled={idx === 0}
+                                    onClick={() => moveTierProvider(tier, idx, -1)}
+                                    className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] disabled:opacity-30 sm:p-1"
+                                    aria-label={`Move ${pid} up`}
+                                  >
+                                    <ArrowUp className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={idx === chain.length - 1}
+                                    onClick={() => moveTierProvider(tier, idx, 1)}
+                                    className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] disabled:opacity-30 sm:p-1"
+                                    aria-label={`Move ${pid} down`}
+                                  >
+                                    <ArrowDown className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => removeTierProvider(tier, pid)}
+                                    className="rounded p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400 sm:p-1"
+                                    aria-label={`Remove ${pid}`}
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                </div>
                               </div>
-                            </div>
-                          ))}
+                            );
+                          })}
                           {chain.length === 0 && (
                             <div className="text-[11px] text-[var(--text-muted)]">
                               No providers assigned to this tier.
@@ -1349,50 +1367,96 @@ export function RoutingConsole({
               </div>
 
               {usage.byProvider.length > 0 ? (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
-                        <th className="py-2 pr-3 font-medium">Provider</th>
-                        <th className="py-2 pr-3 font-medium">Share</th>
-                        <th className="py-2 pr-3 font-medium text-right">Turns</th>
-                        <th className="py-2 pr-3 font-medium text-right">Failovers</th>
-                        <th className="py-2 pr-3 font-medium text-right">Tokens</th>
-                        <th className="py-2 font-medium text-right">Cost</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[var(--border-subtle)]">
-                      {usage.byProvider.map((row) => {
-                        const pct = Math.round((row.turns / maxProviderTurns) * 100);
-                        return (
-                          <tr key={row.key}>
-                            <td className="py-2.5 pr-3 font-mono font-medium text-[var(--text-primary)]">
-                              {row.key}
-                            </td>
-                            <td className="w-36 py-2.5 pr-3">
-                              <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
-                                <div
-                                  className="h-full rounded-full bg-indigo-500"
-                                  style={{ width: `${pct}%` }}
-                                />
-                              </div>
-                            </td>
-                            <td className="py-2.5 pr-3 text-right">{row.turns}</td>
-                            <td className="py-2.5 pr-3 text-right text-amber-400">
-                              {row.failoverTurns}
-                            </td>
-                            <td className="py-2.5 pr-3 text-right font-mono text-[var(--text-secondary)]">
-                              {formatTokens(row.inputTokens + row.outputTokens)}
-                            </td>
-                            <td className="py-2.5 text-right font-mono text-emerald-400">
+                <>
+                  {/* Mobile Usage Cards */}
+                  <div className="space-y-2 sm:hidden">
+                    {usage.byProvider.map((row) => {
+                      const pct = Math.round((row.turns / maxProviderTurns) * 100);
+                      const friendly = providerNameMap.get(row.key);
+                      return (
+                        <div
+                          key={row.key}
+                          className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="min-w-0 truncate font-medium text-[var(--text-primary)]">
+                              {friendly ?? row.key}
+                            </span>
+                            <span className="shrink-0 font-mono text-emerald-400">
                               {formatUsd(row.costUsd)}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                            </span>
+                          </div>
+                          {friendly && (
+                            <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-muted)]">
+                              {row.key}
+                            </div>
+                          )}
+                          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--bg-surface)]">
+                            <div
+                              className="h-full rounded-full bg-indigo-500"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+                            <span>
+                              <strong className="text-[var(--text-primary)]">{row.turns}</strong> turns
+                            </span>
+                            <span className="text-amber-400">{row.failoverTurns} failovers</span>
+                            <span className="font-mono">
+                              {formatTokens(row.inputTokens + row.outputTokens)} tok
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Desktop Usage Table */}
+                  <div className="hidden overflow-x-auto sm:block">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
+                          <th className="py-2 pr-3 font-medium">Provider</th>
+                          <th className="py-2 pr-3 font-medium">Share</th>
+                          <th className="py-2 pr-3 font-medium text-right">Turns</th>
+                          <th className="py-2 pr-3 font-medium text-right">Failovers</th>
+                          <th className="py-2 pr-3 font-medium text-right">Tokens</th>
+                          <th className="py-2 font-medium text-right">Cost</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--border-subtle)]">
+                        {usage.byProvider.map((row) => {
+                          const pct = Math.round((row.turns / maxProviderTurns) * 100);
+                          return (
+                            <tr key={row.key}>
+                              <td className="py-2.5 pr-3 font-mono font-medium text-[var(--text-primary)]">
+                                {row.key}
+                              </td>
+                              <td className="w-36 py-2.5 pr-3">
+                                <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+                                  <div
+                                    className="h-full rounded-full bg-indigo-500"
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                              </td>
+                              <td className="py-2.5 pr-3 text-right">{row.turns}</td>
+                              <td className="py-2.5 pr-3 text-right text-amber-400">
+                                {row.failoverTurns}
+                              </td>
+                              <td className="py-2.5 pr-3 text-right font-mono text-[var(--text-secondary)]">
+                                {formatTokens(row.inputTokens + row.outputTokens)}
+                              </td>
+                              <td className="py-2.5 text-right font-mono text-emerald-400">
+                                {formatUsd(row.costUsd)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               ) : (
                 <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-6 text-center text-xs text-[var(--text-muted)]">
                   No turns recorded in the last {usageDays} day{usageDays === 1 ? '' : 's'}.
@@ -1637,8 +1701,8 @@ export function ProviderFormModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-xs sm:items-center sm:p-4">
+      <div className="safe-bottom max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 shadow-2xl sm:rounded-2xl sm:p-5">
         <div className="mb-4 flex items-center justify-between">
           <h3 className="text-base font-semibold text-[var(--text-primary)]">
             {isEdit ? `Edit Provider: ${provider?.name}` : 'Add Provider Account'}
@@ -1646,7 +1710,7 @@ export function ProviderFormModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -1659,7 +1723,7 @@ export function ProviderFormModal({
         )}
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3 text-xs">
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             {!isEdit && (
               <label className="block">
                 <span className="mb-1 block font-medium text-[var(--text-secondary)]">
@@ -1670,11 +1734,11 @@ export function ProviderFormModal({
                   value={id}
                   onChange={(e) => setId(e.target.value)}
                   placeholder="e.g. spence-qwen"
-                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
                 />
               </label>
             )}
-            <label className={`block ${isEdit ? 'col-span-2' : ''}`}>
+            <label className={`block ${isEdit ? 'sm:col-span-2' : ''}`}>
               <span className="mb-1 block font-medium text-[var(--text-secondary)]">Name *</span>
               <input
                 type="text"
@@ -1682,7 +1746,7 @@ export function ProviderFormModal({
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="e.g. Spence Local Qwen"
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
               />
             </label>
           </div>
@@ -1694,7 +1758,7 @@ export function ProviderFormModal({
               <select
                 value={harnessType}
                 onChange={(e) => setHarnessType(e.target.value as HarnessType)}
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[var(--text-primary)]"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
               >
                 {HarnessTypeSchema.options.map((h) => (
                   <option key={h} value={h}>
@@ -1871,7 +1935,7 @@ export function ProviderFormModal({
               </span>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="block">
                 <span className="mb-1 block font-medium text-[var(--text-secondary)]">
                   API Key {provider?.hasCredentials ? '(leave blank to keep)' : '(optional)'}
@@ -1881,7 +1945,7 @@ export function ProviderFormModal({
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
                   placeholder="sk-..."
-                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[var(--text-primary)]"
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
                 />
               </label>
               <label className="block">
@@ -1893,13 +1957,13 @@ export function ProviderFormModal({
                   value={cliProfile}
                   onChange={(e) => setCliProfile(e.target.value)}
                   placeholder="default"
-                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[var(--text-primary)]"
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
                 />
               </label>
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="block">
               <span className="mb-1 block font-medium text-[var(--text-secondary)]">
                 Daily Turn Soft Cap
@@ -1910,7 +1974,7 @@ export function ProviderFormModal({
                 value={dailyCap}
                 onChange={(e) => setDailyCap(e.target.value)}
                 placeholder="e.g. 100"
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
               />
             </label>
             <label className="block">
@@ -1923,7 +1987,7 @@ export function ProviderFormModal({
                 value={weeklyCap}
                 onChange={(e) => setWeeklyCap(e.target.value)}
                 placeholder="e.g. 500"
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
               />
             </label>
           </div>
@@ -1939,7 +2003,7 @@ export function ProviderFormModal({
               Restrict to Work-Hours Schedule Window (Mon–Fri)
             </label>
             {workHoursOnly && (
-              <div className="grid grid-cols-3 gap-2 pt-1">
+              <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-3">
                 <label>
                   <span className="mb-1 block text-[10px] text-[var(--text-muted)]">Start Hr</span>
                   <input
@@ -1948,7 +2012,7 @@ export function ProviderFormModal({
                     max={23}
                     value={startHour}
                     onChange={(e) => setStartHour(Number(e.target.value))}
-                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1"
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-base sm:py-1 sm:text-xs"
                   />
                 </label>
                 <label>
@@ -1959,7 +2023,7 @@ export function ProviderFormModal({
                     max={23}
                     value={endHour}
                     onChange={(e) => setEndHour(Number(e.target.value))}
-                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1"
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-base sm:py-1 sm:text-xs"
                   />
                 </label>
                 <label>
@@ -1968,7 +2032,7 @@ export function ProviderFormModal({
                     type="text"
                     value={timezone}
                     onChange={(e) => setTimezone(e.target.value)}
-                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1"
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-base sm:py-1 sm:text-xs"
                   />
                 </label>
               </div>
@@ -2050,8 +2114,8 @@ export function GitHubPatFormModal({ pat, onClose, onSaved }: GitHubPatFormModal
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-xs sm:items-center sm:p-4">
+      <div className="safe-bottom max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 shadow-2xl sm:rounded-2xl sm:p-5">
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <KeyRound className="h-5 w-5 text-indigo-400" />
@@ -2062,7 +2126,7 @@ export function GitHubPatFormModal({ pat, onClose, onSaved }: GitHubPatFormModal
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -2082,11 +2146,10 @@ export function GitHubPatFormModal({ pat, onClose, onSaved }: GitHubPatFormModal
             <input
               type="text"
               required
-              autoFocus
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="e.g. Personal GitHub or Work Org"
-              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
             />
           </label>
 
@@ -2100,7 +2163,7 @@ export function GitHubPatFormModal({ pat, onClose, onSaved }: GitHubPatFormModal
               value={token}
               onChange={(e) => setToken(e.target.value)}
               placeholder="ghp_... or github_pat_..."
-              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-[var(--text-primary)]"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
             />
           </label>
 

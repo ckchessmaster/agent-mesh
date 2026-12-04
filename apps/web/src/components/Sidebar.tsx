@@ -208,17 +208,17 @@ export function Sidebar({
             e.stopPropagation();
             setMenuSessionId(menuOpen ? null : session.id);
           }}
-          className="rounded-md p-1 text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] group-hover:opacity-100"
+          className="rounded-lg p-1.5 text-[var(--text-muted)] opacity-100 transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100"
           title="Session actions"
           aria-label={`Session actions for ${session.title}`}
         >
-          <MoreHorizontal className="h-3.5 w-3.5" />
+          <MoreHorizontal className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
         </button>
 
         {menuOpen && (
           <div
             onClick={(e) => e.stopPropagation()}
-            className="absolute right-2 top-8 z-30 w-44 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1 text-[11px] shadow-xl"
+            className="absolute right-1 top-9 z-30 w-48 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1 text-xs shadow-xl sm:text-[11px]"
           >
             <button
               type="button"
@@ -308,26 +308,28 @@ export function Sidebar({
       }}
     >
       {/* Brand */}
-      <div className="safe-top flex items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-3">
-        <div className="flex items-center gap-2">
-          <img src="/icon.svg" alt="AgentMesh" className="h-7 w-7 rounded-lg" />
-          <div>
-            <div className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
-              AgentMesh
-            </div>
-            <div className="text-[10px] font-medium uppercase tracking-wider text-indigo-400">
-              v3 workspace
+      <div className="safe-top border-b border-[var(--border-subtle)]">
+        <div className="flex items-center justify-between px-3.5 py-3">
+          <div className="flex items-center gap-2">
+            <img src="/icon.svg" alt="AgentMesh" className="h-7 w-7 rounded-lg" />
+            <div>
+              <div className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
+                AgentMesh
+              </div>
+              <div className="text-[10px] font-medium uppercase tracking-wider text-indigo-400">
+                v3 workspace
+              </div>
             </div>
           </div>
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] lg:hidden"
+            aria-label="Close sidebar"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={onCloseMobile}
-          className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] lg:hidden"
-          aria-label="Close sidebar"
-        >
-          <X className="h-4 w-4" />
-        </button>
       </div>
 
       {/* Quick Action Buttons */}
@@ -497,7 +499,7 @@ export function Sidebar({
                             [project.id]: !expanded,
                           }))
                         }
-                        className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        className="rounded-lg p-1.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] sm:p-1"
                         aria-label={`Toggle ${project.name}`}
                       >
                         {expanded ? (
@@ -535,7 +537,7 @@ export function Sidebar({
                           onOpenNewSession(project.id);
                           onCloseMobile();
                         }}
-                        className="rounded p-0.5 text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--bg-subtle)] hover:text-indigo-400 group-hover:opacity-100"
+                        className="rounded-lg p-1.5 text-[var(--text-muted)] opacity-100 transition hover:bg-[var(--bg-subtle)] hover:text-indigo-400 sm:p-1 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100"
                         title={`New chat in ${project.name}`}
                         aria-label={`New chat in ${project.name}`}
                       >
@@ -579,73 +581,75 @@ export function Sidebar({
       </div>
 
       {/* Footer */}
-      <div className="safe-bottom space-y-1 border-t border-[var(--border-subtle)] p-2.5">
-        <button
-          type="button"
-          onClick={() => {
-            onOpenReposView();
-            onCloseMobile();
-          }}
-          className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium transition ${
-            activeView === 'repos'
-              ? 'bg-indigo-500/15 text-indigo-400'
-              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
-          }`}
-        >
-          <span className="flex items-center gap-2">
-            <FolderGit2 className="h-3.5 w-3.5 text-indigo-400" />
-            <span>Repositories</span>
-          </span>
-          <span className="text-[10px] text-[var(--text-muted)]">{repos.length}</span>
-        </button>
-
-        {onOpenSkillsView && (
+      <div className="safe-bottom border-t border-[var(--border-subtle)]">
+        <div className="space-y-1 p-2.5">
           <button
             type="button"
             onClick={() => {
-              onOpenSkillsView();
+              onOpenReposView();
               onCloseMobile();
             }}
-            className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium transition ${
-              activeView === 'skills'
+            className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2.5 text-xs font-medium transition sm:py-2 ${
+              activeView === 'repos'
                 ? 'bg-indigo-500/15 text-indigo-400'
                 : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
             }`}
           >
             <span className="flex items-center gap-2">
-              <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
-              <span>Skills</span>
+              <FolderGit2 className="h-3.5 w-3.5 text-indigo-400" />
+              <span>Repositories</span>
             </span>
+            <span className="text-[10px] text-[var(--text-muted)]">{repos.length}</span>
           </button>
-        )}
 
-        <div className="flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              onOpenRoutingConsole();
-              onCloseMobile();
-            }}
-            className={`flex flex-1 items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium transition ${
-              activeView === 'routing'
-                ? 'bg-indigo-500/15 text-indigo-400'
-                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5 text-indigo-400" />
-            <span>Routing &amp; Quotas</span>
-          </button>
-          {showSignOut && (
+          {onOpenSkillsView && (
             <button
               type="button"
-              onClick={onSignOut}
-              title={`Sign out${userName ? ` (${userName})` : ''}`}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-xl text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400"
-              aria-label="Sign out"
+              onClick={() => {
+                onOpenSkillsView();
+                onCloseMobile();
+              }}
+              className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2.5 text-xs font-medium transition sm:py-2 ${
+                activeView === 'skills'
+                  ? 'bg-indigo-500/15 text-indigo-400'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
+              }`}
             >
-              <LogOut className="h-4 w-4" />
+              <span className="flex items-center gap-2">
+                <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
+                <span>Skills</span>
+              </span>
             </button>
           )}
+
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                onOpenRoutingConsole();
+                onCloseMobile();
+              }}
+              className={`flex flex-1 items-center gap-2 rounded-xl px-2.5 py-2.5 text-xs font-medium transition sm:py-2 ${
+                activeView === 'routing'
+                  ? 'bg-indigo-500/15 text-indigo-400'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-indigo-400" />
+              <span>Routing &amp; Quotas</span>
+            </button>
+            {showSignOut && (
+              <button
+                type="button"
+                onClick={onSignOut}
+                title={`Sign out${userName ? ` (${userName})` : ''}`}
+                className="inline-flex h-9 w-9 items-center justify-center rounded-xl text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400 sm:h-8 sm:w-8"
+                aria-label="Sign out"
+              >
+                <LogOut className="h-4 w-4" />
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

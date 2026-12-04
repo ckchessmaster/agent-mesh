@@ -22,8 +22,10 @@ import {
   stripAnsi,
 } from './CliLoginModal';
 import { Composer } from './Composer';
+import { MarkdownContent } from './MarkdownContent';
 import { NewSessionModal } from './NewSessionModal';
 import { ProjectDashboard } from './ProjectDashboard';
+import { ProjectModal } from './ProjectModal';
 import { RepoModal } from './RepoModal';
 import { ReposView } from './ReposView';
 import { GitHubPatFormModal, ProviderFormModal, RoutingConsole } from './RoutingConsole';
@@ -1138,5 +1140,127 @@ describe('UI component render checks', () => {
 
     expect(extractClipboardFiles(fakeItems)).toEqual([imgFile, txtFile]);
     expect(extractClipboardImageFiles(fakeItems)).toEqual([imgFile]);
+  });
+
+  it('renders mobile-responsive TopBar navigation, SkillsView back bar, SideDrawer diff wrap toggle, scrollable modals, and wrapped markdown tables', () => {
+    const skillsTopBarHtml = renderToStaticMarkup(
+      <TopBar
+        activeView="skills"
+        onChangeView={vi.fn()}
+        session={sampleSession}
+        repo={sampleRepo}
+        serverHealthy={true}
+        streamConnection="connected"
+        workHoursOverride="auto"
+        workHoursBusy={false}
+        onChangeWorkHours={vi.fn()}
+        degradedProviderCount={1}
+        pushState="unsubscribed"
+        pushBusy={false}
+        onTogglePush={vi.fn()}
+        theme="dark"
+        onToggleTheme={vi.fn()}
+        onToggleSidebar={vi.fn()}
+        rightDrawerOpen={false}
+        onToggleRightDrawer={vi.fn()}
+      />,
+    );
+    expect(skillsTopBarHtml).toContain('Open quick controls');
+    expect(skillsTopBarHtml).toContain('Back to </span>Chat');
+
+    const reposTopBarHtml = renderToStaticMarkup(
+      <TopBar
+        activeView="repos"
+        onChangeView={vi.fn()}
+        session={sampleSession}
+        repo={sampleRepo}
+        serverHealthy={true}
+        streamConnection="connected"
+        workHoursOverride="auto"
+        workHoursBusy={false}
+        onChangeWorkHours={vi.fn()}
+        degradedProviderCount={0}
+        pushState="unsubscribed"
+        pushBusy={false}
+        onTogglePush={vi.fn()}
+        theme="dark"
+        onToggleTheme={vi.fn()}
+        onToggleSidebar={vi.fn()}
+        rightDrawerOpen={false}
+        onToggleRightDrawer={vi.fn()}
+      />,
+    );
+    expect(reposTopBarHtml).toContain('Shared Repository Registry');
+    expect(reposTopBarHtml).toContain('Chat');
+
+    const skillsHtml = renderToStaticMarkup(
+      <SkillsView
+        initialData={{
+          runnerOnline: true,
+          runnerError: null,
+          skills: [
+            {
+              id: 'agentmesh:grill-me',
+              name: 'grill-me',
+              description: 'Plan mode interview',
+              source: 'agentmesh',
+              sourceLabel: 'AgentMesh',
+              scope: 'builtin',
+              filePath: null,
+              slashCommand: '/grill-me',
+              content: '# Plan Mode',
+            },
+          ],
+        }}
+      />,
+    );
+    expect(skillsHtml).toContain('All Skills');
+
+    const drawerHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="changes"
+        onChangeTab={vi.fn()}
+        session={sampleSession}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={{
+          branchName: 'agentmesh/v3-pwa',
+          baseBranch: 'main',
+          files: [{ path: 'apps/web/src/App.tsx', status: 'modified', additions: 1, deletions: 1 }],
+          patch: 'diff --git a/apps/web/src/App.tsx b/apps/web/src/App.tsx\n--- a/apps/web/src/App.tsx\n+++ b/apps/web/src/App.tsx\n@@ -1,1 +1,1 @@\n-old\n+new',
+        }}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={null}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(drawerHtml).toContain('Wrap');
+    expect(drawerHtml).toContain('w-full shadow-2xl sm:w-[92vw]');
+
+    const projectModalHtml = renderToStaticMarkup(
+      <ProjectModal repos={[sampleRepo]} onClose={vi.fn()} onCreated={vi.fn()} />,
+    );
+    expect(projectModalHtml).toContain('max-h-[92dvh]');
+    expect(projectModalHtml).toContain('overflow-y-auto');
+
+    const repoModalHtml = renderToStaticMarkup(
+      <RepoModal repo={null} onClose={vi.fn()} onSaved={vi.fn()} />,
+    );
+    expect(repoModalHtml).toContain('max-h-[92dvh]');
+    expect(repoModalHtml).toContain('overflow-y-auto');
+
+    const mdTableHtml = renderToStaticMarkup(
+      <MarkdownContent content={'| Col A | Col B |\n| --- | --- |\n| 1 | 2 |'} />,
+    );
+    expect(mdTableHtml).toContain('overflow-x-auto');
   });
 });
