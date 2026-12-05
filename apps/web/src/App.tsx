@@ -1001,6 +1001,7 @@ function WorkspaceShell() {
             workHoursOverride={workHoursOverride}
             onChangeWorkHours={handleChangeWorkHours}
             onRefreshAll={refreshRoutingAndProviders}
+            onPolicySaved={setRoutingPolicy}
             githubPats={githubPats}
             onRefreshGitHubPats={refreshGitHubPats}
           />

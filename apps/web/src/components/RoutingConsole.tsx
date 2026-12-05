@@ -63,12 +63,33 @@ import {
 import { resolveProvider } from '../utils/providers';
 import { CliLoginModal } from './CliLoginModal';
 
+export function shouldSyncPolicyFromProp(isDirty: boolean, isSaving: boolean): boolean {
+  return !isDirty && !isSaving;
+}
+
+export function prunePolicyDraftTiers(
+  draft: RoutingPolicyDto,
+  validProviderIds: ReadonlySet<string>,
+): RoutingPolicyDto {
+  if (validProviderIds.size === 0) return draft;
+  return {
+    ...draft,
+    tiers: {
+      high: (draft.tiers.high ?? []).filter((t) => validProviderIds.has(t.providerId)),
+      medium: (draft.tiers.medium ?? []).filter((t) => validProviderIds.has(t.providerId)),
+      low: (draft.tiers.low ?? []).filter((t) => validProviderIds.has(t.providerId)),
+    },
+  };
+}
+
 export interface RoutingConsoleProps {
   providerStatuses: ProviderStatusItem[];
   policy: RoutingPolicyDto | null;
   workHoursOverride: WorkHoursOverride;
   onChangeWorkHours: (override: WorkHoursOverride) => Promise<void>;
   onRefreshAll: (refreshBalance?: boolean) => Promise<void>;
+  /** Immediate callback when routing policy is saved so parent state updates without waiting for full refresh. */
+  onPolicySaved?: (policy: RoutingPolicyDto) => void;
   /** Configured global GitHub PATs (optional for backwards-compatible callers/tests). */
   githubPats?: GitHubPatDto[];
   /** Refresh callback invoked after creating, editing, or deleting a global PAT. */
@@ -191,6 +212,7 @@ export function RoutingConsole({
   workHoursOverride,
   onChangeWorkHours,
   onRefreshAll,
+  onPolicySaved,
   githubPats = [],
   onRefreshGitHubPats,
   initialCliAuthStatus = null,
@@ -230,10 +252,15 @@ export function RoutingConsole({
     message: string;
   } | null>(null);
 
-  // Editable policy draft
+  // Editable policy draft + auto-save queue
   const [policyDraft, setPolicyDraft] = useState<RoutingPolicyDto | null>(policy);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [policySavedNotice, setPolicySavedNotice] = useState(false);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+  const policyDirtyRef = useRef(false);
+  const savingPolicyRef = useRef(false);
+  const pendingSaveRef = useRef<RoutingPolicyDto | null>(null);
+  const savedNoticeTimerRef = useRef<number | null>(null);
 
   // Per-tier inline "+ Add Model" state + lazy discovered models cache
   const [tierAddDraft, setTierAddDraft] = useState<
@@ -257,8 +284,18 @@ export function RoutingConsole({
   const [patBusyId, setPatBusyId] = useState<string | null>(null);
 
   useEffect(() => {
+    // Preserve in-progress local edits or failed saves across 30s background polls
+    if (!shouldSyncPolicyFromProp(policyDirtyRef.current, savingPolicyRef.current)) return;
     setPolicyDraft(policy);
   }, [policy]);
+
+  useEffect(() => {
+    return () => {
+      if (savedNoticeTimerRef.current !== null) {
+        window.clearTimeout(savedNoticeTimerRef.current);
+      }
+    };
+  }, []);
 
   const loadCompanions = useCallback(async () => {
     try {
@@ -479,25 +516,61 @@ export function RoutingConsole({
     }
   };
 
-  const handleSavePolicy = async () => {
-    if (!policyDraft) return;
+  const providerStatusMap = new Map(providerStatuses.map((s) => [s.provider.id, s]));
+  const providerDirectory = new Map(
+    providerStatuses.map((s) => [s.provider.id, s.provider]),
+  );
+  const validProviderIds = new Set(providerDirectory.keys());
+
+  const persistPolicyDraft = async (nextDraft: RoutingPolicyDto) => {
+    const sanitized = prunePolicyDraftTiers(nextDraft, validProviderIds);
+    policyDirtyRef.current = true;
+    setPolicyDraft(sanitized);
+    setPolicyError(null);
+    pendingSaveRef.current = sanitized;
+
+    if (savingPolicyRef.current) {
+      return;
+    }
+
+    savingPolicyRef.current = true;
     setSavingPolicy(true);
-    setError(null);
     try {
-      await apiClient.updateRoutingPolicy({
-        tiers: policyDraft.tiers,
-        modeDefaults: policyDraft.modeDefaults,
-        failoverConfig: policyDraft.failoverConfig,
-        workHoursOverride: policyDraft.workHoursOverride,
-      });
-      await onRefreshAll(false);
-      setPolicySavedNotice(true);
-      window.setTimeout(() => setPolicySavedNotice(false), 2000);
+      while (pendingSaveRef.current) {
+        const toSave = pendingSaveRef.current;
+        pendingSaveRef.current = null;
+        const saved = await apiClient.updateRoutingPolicy({
+          tiers: toSave.tiers,
+          modeDefaults: toSave.modeDefaults,
+          failoverConfig: toSave.failoverConfig,
+          workHoursOverride: toSave.workHoursOverride,
+        });
+        if (!pendingSaveRef.current) {
+          policyDirtyRef.current = false;
+          setPolicyDraft(saved);
+          onPolicySaved?.(saved);
+          setPolicySavedNotice(true);
+          if (savedNoticeTimerRef.current !== null) {
+            window.clearTimeout(savedNoticeTimerRef.current);
+          }
+          savedNoticeTimerRef.current = window.setTimeout(
+            () => setPolicySavedNotice(false),
+            2000,
+          );
+        }
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save routing policy');
+      policyDirtyRef.current = true;
+      setPolicyError(err instanceof Error ? err.message : 'Failed to save routing policy');
     } finally {
+      savingPolicyRef.current = false;
       setSavingPolicy(false);
     }
+  };
+
+  const handleSavePolicy = async () => {
+    if (!policyDraft) return;
+    await persistPolicyDraft(policyDraft);
   };
 
   const ensureDiscoveredModels = useCallback(
@@ -548,13 +621,15 @@ export function RoutingConsole({
 
   const moveTierTarget = (tier: RoutingTier, idx: number, dir: -1 | 1) => {
     if (!policyDraft) return;
-    const list = [...policyDraft.tiers[tier]];
+    const list = (policyDraft.tiers[tier] ?? []).filter((entry) =>
+      providerDirectory.has(entry.providerId),
+    );
     const target = idx + dir;
     if (target < 0 || target >= list.length) return;
     const tmp = list[idx]!;
     list[idx] = list[target]!;
     list[target] = tmp;
-    setPolicyDraft({
+    void persistPolicyDraft({
       ...policyDraft,
       tiers: { ...policyDraft.tiers, [tier]: list },
     });
@@ -562,11 +637,14 @@ export function RoutingConsole({
 
   const removeTierTarget = (tier: RoutingTier, idx: number) => {
     if (!policyDraft) return;
-    setPolicyDraft({
+    const validList = (policyDraft.tiers[tier] ?? []).filter((entry) =>
+      providerDirectory.has(entry.providerId),
+    );
+    void persistPolicyDraft({
       ...policyDraft,
       tiers: {
         ...policyDraft.tiers,
-        [tier]: policyDraft.tiers[tier].filter((_, i) => i !== idx),
+        [tier]: validList.filter((_, i) => i !== idx),
       },
     });
   };
@@ -579,16 +657,20 @@ export function RoutingConsole({
       : { providerId };
     const providerDefaultModel = providerDirectory.get(providerId)?.modelId?.trim() ?? '';
     const effectiveNew = trimmedModel || providerDefaultModel;
-    const alreadyExists = policyDraft.tiers[tier].some((t) => {
-      const effectiveExisting = (t.modelId?.trim() || providerDirectory.get(t.providerId)?.modelId?.trim() || '');
+    const validList = (policyDraft.tiers[tier] ?? []).filter((t) =>
+      providerDirectory.has(t.providerId),
+    );
+    const alreadyExists = validList.some((t) => {
+      const effectiveExisting =
+        t.modelId?.trim() || providerDirectory.get(t.providerId)?.modelId?.trim() || '';
       return t.providerId === providerId && effectiveExisting === effectiveNew;
     });
     if (!alreadyExists) {
-      setPolicyDraft({
+      void persistPolicyDraft({
         ...policyDraft,
         tiers: {
           ...policyDraft.tiers,
-          [tier]: [...policyDraft.tiers[tier], entry],
+          [tier]: [...validList, entry],
         },
       });
     }
@@ -597,11 +679,6 @@ export function RoutingConsole({
       [tier]: { ...prev[tier], open: false },
     }));
   };
-
-  const providerStatusMap = new Map(providerStatuses.map((s) => [s.provider.id, s]));
-  const providerDirectory = new Map(
-    providerStatuses.map((s) => [s.provider.id, s.provider]),
-  );
   const maxProviderTurns = Math.max(
     1,
     ...(usage?.byProvider.map((b) => b.turns) ?? [1]),
@@ -1441,9 +1518,18 @@ export function RoutingConsole({
                 ) : (
                   <Save className="h-3.5 w-3.5" />
                 )}
-                <span>{policySavedNotice ? 'Saved!' : 'Save Policy'}</span>
+                <span>
+                  {savingPolicy ? 'Saving…' : policySavedNotice ? 'Saved!' : 'Save Policy'}
+                </span>
               </button>
             </div>
+
+            {policyError && (
+              <div className="mb-4 flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                <span>{policyError}</span>
+              </div>
+            )}
 
             <div className="grid gap-5 lg:grid-cols-12">
               {/* Left Column: Mode Defaults & Failover */}
@@ -1465,7 +1551,7 @@ export function RoutingConsole({
                       aria-label="Plan Mode default tier"
                       value={policyDraft.modeDefaults.plan}
                       onChange={(e) =>
-                        setPolicyDraft({
+                        void persistPolicyDraft({
                           ...policyDraft,
                           modeDefaults: {
                             ...policyDraft.modeDefaults,
@@ -1496,7 +1582,7 @@ export function RoutingConsole({
                       aria-label="Chat Mode default tier"
                       value={policyDraft.modeDefaults.chat}
                       onChange={(e) =>
-                        setPolicyDraft({
+                        void persistPolicyDraft({
                           ...policyDraft,
                           modeDefaults: {
                             ...policyDraft.modeDefaults,
@@ -1525,7 +1611,7 @@ export function RoutingConsole({
                       type="checkbox"
                       checked={policyDraft.failoverConfig.allowCrossTierFallback}
                       onChange={(e) =>
-                        setPolicyDraft({
+                        void persistPolicyDraft({
                           ...policyDraft,
                           failoverConfig: {
                             ...policyDraft.failoverConfig,
