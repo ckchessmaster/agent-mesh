@@ -68,12 +68,16 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
       args.push('-m', request.model.trim());
     }
 
-    if (isAutopilotMode(request.mode)) {
-      if (request.env?.CODEX_BYPASS_SANDBOX === 'false') {
-        args.push('--sandbox', 'workspace-write');
-      } else {
-        args.push('--dangerously-bypass-approvals-and-sandbox');
-      }
+    // Containerized K8s runners (cri-containerd.apparmor.d) block bwrap mount namespaces
+    // ("Failed to make / slave: Permission denied") and --sandbox read-only cuts off network
+    // access needed for Homelab K8s diagnostics. Plan-mode read-only behavior is enforced by
+    // AgentMesh's Plan prompt + isolated git worktree; CODEX_BYPASS_SANDBOX=false opts back in.
+    const bypassSandbox =
+      (request.env?.CODEX_BYPASS_SANDBOX ?? baseEnv.CODEX_BYPASS_SANDBOX) !== 'false';
+    if (bypassSandbox) {
+      args.push('--dangerously-bypass-approvals-and-sandbox');
+    } else if (isAutopilotMode(request.mode)) {
+      args.push('--sandbox', 'workspace-write');
     } else {
       args.push('--sandbox', 'read-only');
     }
