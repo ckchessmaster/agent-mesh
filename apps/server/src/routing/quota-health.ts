@@ -1,5 +1,6 @@
 import {
   isCustomEndpointBaseUrl,
+  shouldCheckOpenRouterBalance,
   type ProviderHealthProbeTarget,
   type ProviderHealthReportItem,
   type ProviderHealthState,
@@ -503,10 +504,7 @@ export class OpenRouterBalancePoller {
   }
 
   isOpenRouterAccount(provider: ProviderAccountDto): boolean {
-    if (provider.quotaConfigJson?.openRouterKeyCheck === true) return true;
-    if (provider.quotaConfigJson?.openRouterKeyCheck === false) return false;
-    if (provider.baseUrl?.toLowerCase().includes('openrouter.ai')) return true;
-    return provider.id.toLowerCase().includes('openrouter');
+    return shouldCheckOpenRouterBalance(provider);
   }
 
   clearCache(providerId?: string): void {

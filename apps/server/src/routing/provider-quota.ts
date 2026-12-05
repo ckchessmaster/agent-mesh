@@ -1,6 +1,7 @@
-import type {
-  ProviderQuotaProbeTarget,
-  ProviderQuotaSnapshot,
+import {
+  shouldCheckOpenRouterBalance,
+  type ProviderQuotaProbeTarget,
+  type ProviderQuotaSnapshot,
 } from '@agentmesh/shared';
 import type { RunnerDispatcher } from '../runner/runner-hub.js';
 import {
@@ -10,13 +11,6 @@ import {
 } from './companion-store.js';
 import type { ProviderAccountDto, ProviderAccountStore } from './provider-store.js';
 import type { OpenRouterBalanceInfo } from './quota-health.js';
-
-function isOpenRouterAccount(provider: ProviderAccountDto): boolean {
-  if (provider.quotaConfigJson?.openRouterKeyCheck === true) return true;
-  if (provider.quotaConfigJson?.openRouterKeyCheck === false) return false;
-  if (provider.baseUrl?.toLowerCase().includes('openrouter.ai')) return true;
-  return provider.id.toLowerCase().includes('openrouter');
-}
 
 export interface ProviderQuotaServiceOptions {
   cacheTtlMs?: number;
@@ -156,7 +150,7 @@ export class ProviderQuotaService {
 
     for (const provider of params.providers) {
       // 1. OpenRouter balance is fetched server-side via OpenRouterBalancePoller
-      if (isOpenRouterAccount(provider)) {
+      if (shouldCheckOpenRouterBalance(provider)) {
         const balance = params.openRouterBalances.get(provider.id);
         if (balance) {
           results.set(provider.id, openRouterBalanceToQuotaSnapshot(provider.id, balance));

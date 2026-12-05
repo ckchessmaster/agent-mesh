@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   HarnessTypeSchema,
+  isOpenRouterBaseUrl,
   type CliHarnessAuthStatus,
   type CompanionAuthStatus,
   type CompanionProbeSpec,
@@ -1193,7 +1194,11 @@ function buildCustomBaseUrlCandidates(baseUrl: string): string[] {
   if (/\/models$/i.test(trimmed) || /\/api\/tags$/i.test(trimmed)) {
     return [trimmed];
   }
-  const candidates: string[] = [`${trimmed}/models`];
+  const candidates: string[] = [];
+  if (isOpenRouterBaseUrl(trimmed) && !/\/v1$/i.test(trimmed)) {
+    candidates.push(`${trimmed}/v1/models`);
+  }
+  candidates.push(`${trimmed}/models`);
   if (!/\/v1$/i.test(trimmed)) {
     candidates.push(`${trimmed}/v1/models`);
   }

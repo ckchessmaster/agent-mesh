@@ -13,6 +13,7 @@ import type {
   ProjectContextSelection,
   ProjectLink,
   ProviderHealthState,
+  ProviderKind,
   ProviderQuotaSnapshot,
   ProviderQuotaUnit,
   ProviderQuotaWindow,
@@ -39,6 +40,7 @@ export type {
   HarnessType,
   ProjectContextSelection,
   ProjectLink,
+  ProviderKind,
   SkillInfo,
   SkillScope,
   SkillSource,
@@ -253,6 +255,7 @@ export interface ProviderCredentialsUpdateInput {
 export interface ProviderAccountDto {
   id: string;
   name: string;
+  kind?: ProviderKind;
   harnessType: HarnessType;
   baseUrl: string | null;
   modelId: string;
@@ -274,6 +277,7 @@ export interface ProviderAccountDto {
 export interface CreateProviderInput {
   id?: string;
   name: string;
+  kind?: ProviderKind;
   harnessType: HarnessType;
   baseUrl?: string | null;
   modelId?: string;
@@ -288,6 +292,7 @@ export interface CreateProviderInput {
 
 export interface UpdateProviderInput {
   name?: string;
+  kind?: ProviderKind;
   harnessType?: HarnessType;
   baseUrl?: string | null;
   modelId?: string;
@@ -414,6 +419,7 @@ export interface CliAuthStatusResponse {
 }
 
 export interface DiscoverModelsInput {
+  kind?: ProviderKind;
   harnessType: HarnessType;
   baseUrl?: string | null;
   apiKey?: string;

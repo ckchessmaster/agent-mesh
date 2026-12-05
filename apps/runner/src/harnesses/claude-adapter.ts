@@ -1,6 +1,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
+import {
+  isAutopilotMode,
+  isOpenRouterBaseUrl,
+  type TurnUsageSummary,
+} from '@agentmesh/shared';
 import {
   sanitizeProfileSegment,
   type CliHarnessAdapter,
@@ -110,8 +114,14 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       AGENTMESH_HARNESS: this.harness,
     };
 
-    if (request.baseUrl?.trim()) {
-      env.ANTHROPIC_BASE_URL = request.baseUrl.trim();
+    const trimmedBaseUrl = request.baseUrl?.trim();
+    const openRouterTarget = isOpenRouterBaseUrl(trimmedBaseUrl);
+    if (trimmedBaseUrl) {
+      // OpenRouter's Anthropic-compatible base URL is https://openrouter.ai/api (without /v1)
+      // because Claude Code appends /v1/messages.
+      env.ANTHROPIC_BASE_URL = openRouterTarget
+        ? trimmedBaseUrl.replace(/\/+$/, '').replace(/\/v1$/i, '')
+        : trimmedBaseUrl;
     }
 
     // Support generic API_KEY / OPENROUTER_API_KEY passthrough when Anthropic auth vars aren't explicitly set
@@ -123,7 +133,9 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
 
     if (fallbackApiKey && !env.ANTHROPIC_AUTH_TOKEN && !env.ANTHROPIC_API_KEY) {
       env.ANTHROPIC_AUTH_TOKEN = fallbackApiKey;
-      env.ANTHROPIC_API_KEY = fallbackApiKey;
+      // OpenRouter requires ANTHROPIC_API_KEY="" alongside ANTHROPIC_AUTH_TOKEN so Claude Code
+      // does not attempt direct Anthropic API key authentication.
+      env.ANTHROPIC_API_KEY = openRouterTarget ? '' : fallbackApiKey;
     }
 
     if (request.cliProfile?.trim() && !request.env?.CLAUDE_CONFIG_DIR) {

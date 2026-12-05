@@ -7,6 +7,9 @@ import { z } from 'zod';
 export const HarnessTypeSchema = z.enum(['agy', 'copilot', 'claude', 'codex']);
 export type HarnessType = z.infer<typeof HarnessTypeSchema>;
 
+export const ProviderKindSchema = z.enum(['cli', 'openrouter', 'custom']);
+export type ProviderKind = z.infer<typeof ProviderKindSchema>;
+
 export const RoutingTierSchema = z.enum(['high', 'medium', 'low']);
 export type RoutingTier = z.infer<typeof RoutingTierSchema>;
 
