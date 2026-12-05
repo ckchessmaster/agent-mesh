@@ -84,25 +84,35 @@ RUN printf 'Acquire::ForceIPv4 "true";\nAcquire::Retries "5";\nAcquire::http::Ti
 
 # 2. Install full dev toolchains: build tools, Python tooling (pip/venv + uv), .NET SDK, Go, Helm.
 #    Kept as its own layer so toolchain bumps don't invalidate the npm harness layer above.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+#    Version lookups avoid api.github.com (rate-limited from CI runners); the Helm tag is
+#    resolved via the github.com releases/latest redirect instead.
+RUN echo "==> apt: build tools + Python tooling" \
+    && apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         pkg-config \
         python3-dev \
         python3-pip \
         python3-venv \
     && rm -rf /var/lib/apt/lists/* \
+    && echo "==> uv" \
     && curl -4fsSL --retry 5 --retry-all-errors https://astral.sh/uv/install.sh \
         | env UV_INSTALL_DIR="/root/.local/bin" bash \
     && ARCH="$(dpkg --print-architecture)" \
+    && echo "==> Go" \
     && GO_VERSION="${GO_VERSION:-$(curl -4fsSL --retry 5 --retry-all-errors 'https://go.dev/VERSION?m=text' | head -1 | tr -d '[:space:]')}" \
+    && if [[ ! "${GO_VERSION}" =~ ^go[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then echo "ERROR: could not resolve Go version (got '${GO_VERSION}')"; exit 1; fi \
+    && echo "==> Go ${GO_VERSION}" \
     && curl -4fsSL --retry 5 --retry-all-errors "https://go.dev/dl/${GO_VERSION}.linux-${ARCH}.tar.gz" -o /tmp/go.tgz \
     && tar -C /usr/local -xzf /tmp/go.tgz \
     && rm -f /tmp/go.tgz \
     && rm -rf /usr/local/go/src /usr/local/go/test /usr/local/go/docs /usr/local/go/api \
     && ln -sf /usr/local/go/bin/go /usr/local/bin/go \
     && ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt \
-    && HELM_VERSION="${HELM_VERSION:-$(curl -4fsSL --retry 5 --retry-all-errors https://api.github.com/repos/helm/helm/releases/latest | jq -r .tag_name)}" \
+    && echo "==> Helm" \
+    && HELM_VERSION="${HELM_VERSION:-$(curl -4fsSLI --retry 5 --retry-all-errors -o /dev/null -w '%{url_effective}' https://github.com/helm/helm/releases/latest | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)}" \
     && HELM_VERSION="${HELM_VERSION#v}" \
+    && if [[ ! "${HELM_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "ERROR: could not resolve Helm version (got '${HELM_VERSION}'); set the HELM_VERSION build arg to pin it"; exit 1; fi \
+    && echo "==> Helm ${HELM_VERSION}" \
     && curl -4fsSL --retry 5 --retry-all-errors "https://get.helm.sh/helm-${HELM_VERSION}-linux-${ARCH}.tar.gz" -o /tmp/helm.tgz \
     && curl -4fsSL --retry 5 --retry-all-errors "https://get.helm.sh/helm-${HELM_VERSION}-linux-${ARCH}.tar.gz.sha256sum" -o /tmp/helm.sha256 \
     && EXPECTED_SHA="$(awk '{print $1}' /tmp/helm.sha256)" \
@@ -110,6 +120,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && tar -C /tmp -xzf /tmp/helm.tgz \
     && install -m 0755 "/tmp/linux-${ARCH}/helm" /usr/local/bin/helm \
     && rm -rf /tmp/helm.tgz /tmp/helm.sha256 "/tmp/linux-${ARCH}" \
+    && echo "==> .NET SDK (channel ${DOTNET_CHANNEL})" \
     && curl -4fsSL --retry 5 --retry-all-errors https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh \
     && bash /tmp/dotnet-install.sh --channel "${DOTNET_CHANNEL}" --install-dir /usr/share/dotnet --no-path \
     && rm -f /tmp/dotnet-install.sh \
