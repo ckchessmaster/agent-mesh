@@ -1022,13 +1022,51 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
         stateRoot: stateDir,
         baseEnv: {},
       });
-      expect(codexPlan.args).toContain('--sandbox');
-      expect(codexPlan.args).toContain('read-only');
-      expect(codexPlan.args.indexOf('--sandbox')).toBeLessThan(
-        codexPlan.args.indexOf('resume'),
-      );
+      expect(codexPlan.args).toContain('--dangerously-bypass-approvals-and-sandbox');
+      expect(
+        codexPlan.args.indexOf('--dangerously-bypass-approvals-and-sandbox'),
+      ).toBeLessThan(codexPlan.args.indexOf('resume'));
+      expect(codexPlan.args).not.toContain('--sandbox');
       expect(codexPlan.args).not.toContain('--full-auto');
-      expect(codexPlan.args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
+
+      const codexPlanSandboxed = await executor.getAdapter('codex').buildInvocation({
+        request: makeTurnRequest(worktreeDir, {
+          harness: 'codex',
+          mode: planMode,
+          externalSessionId: 'thr_plan_sandbox_1',
+          env: { CODEX_BYPASS_SANDBOX: 'false' },
+        }),
+        prompt: 'Inspect repo',
+        stagedAttachments: [],
+        stateRoot: stateDir,
+        baseEnv: {},
+      });
+      expect(codexPlanSandboxed.args).toContain('--sandbox');
+      expect(codexPlanSandboxed.args).toContain('read-only');
+      expect(codexPlanSandboxed.args.indexOf('--sandbox')).toBeLessThan(
+        codexPlanSandboxed.args.indexOf('resume'),
+      );
+      expect(codexPlanSandboxed.args).not.toContain('--full-auto');
+      expect(codexPlanSandboxed.args).not.toContain(
+        '--dangerously-bypass-approvals-and-sandbox',
+      );
+
+      const codexPlanBaseEnvSandboxed = await executor.getAdapter('codex').buildInvocation({
+        request: makeTurnRequest(worktreeDir, {
+          harness: 'codex',
+          mode: planMode,
+          externalSessionId: 'thr_plan_base_sandbox_1',
+        }),
+        prompt: 'Inspect repo',
+        stagedAttachments: [],
+        stateRoot: stateDir,
+        baseEnv: { CODEX_BYPASS_SANDBOX: 'false' },
+      });
+      expect(codexPlanBaseEnvSandboxed.args).toContain('--sandbox');
+      expect(codexPlanBaseEnvSandboxed.args).toContain('read-only');
+      expect(codexPlanBaseEnvSandboxed.args).not.toContain(
+        '--dangerously-bypass-approvals-and-sandbox',
+      );
 
       const agyPlan = await executor.getAdapter('agy').buildInvocation({
         request: makeTurnRequest(worktreeDir, { harness: 'agy', mode: planMode }),
@@ -1549,8 +1587,7 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       '--json',
       '-m',
       'gpt-5',
-      '--sandbox',
-      'read-only',
+      '--dangerously-bypass-approvals-and-sandbox',
       '-i',
       '/tmp/shot1.png',
       '-i',
@@ -1576,8 +1613,7 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       '--json',
       '-m',
       'gpt-5',
-      '--sandbox',
-      'read-only',
+      '--dangerously-bypass-approvals-and-sandbox',
       'resume',
       '-i',
       '/tmp/shot1.png',
