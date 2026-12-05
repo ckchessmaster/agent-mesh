@@ -1881,4 +1881,26 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(okRes.status).toBe('completed');
     await expect(fs.access(markerFile)).resolves.toBeUndefined();
   });
+
+  it('claude adapter: normalizes OpenRouter /api/v1 baseUrl to /api and sets ANTHROPIC_API_KEY empty', async () => {
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+    });
+    const inv = await executor.getAdapter('claude').buildInvocation({
+      request: makeTurnRequest(worktreeDir, {
+        harness: 'claude',
+        model: 'anthropic/claude-sonnet-4.5',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        env: { OPENROUTER_API_KEY: 'sk-or-test-123' },
+      }),
+      prompt: 'hi',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+
+    expect(inv.env.ANTHROPIC_BASE_URL).toBe('https://openrouter.ai/api');
+    expect(inv.env.ANTHROPIC_AUTH_TOKEN).toBe('sk-or-test-123');
+    expect(inv.env.ANTHROPIC_API_KEY).toBe('');
+  });
 });

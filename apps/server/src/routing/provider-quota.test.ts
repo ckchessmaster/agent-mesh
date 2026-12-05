@@ -206,6 +206,26 @@ describe('ProviderQuotaService', () => {
         credentials: { apiKey: 'sk-or-test' },
       });
 
+      const firstClassOr = await app.ctx.providerStore.create({
+        id: 'fallback-pool-1',
+        name: 'Fallback Credits',
+        kind: 'openrouter',
+        harnessType: 'claude',
+        modelId: 'anthropic/claude-sonnet-4',
+        credentials: { apiKey: 'sk-or-first-class' },
+      });
+      expect(firstClassOr.kind).toBe('openrouter');
+      expect(firstClassOr.baseUrl).toBe('https://openrouter.ai/api');
+
+      const magicIdCli = await app.ctx.providerStore.create({
+        id: 'openrouter-named-cli',
+        name: 'Named OpenRouter But Actually CLI',
+        kind: 'cli',
+        harnessType: 'claude',
+        modelId: 'sonnet',
+      });
+      expect(magicIdCli.kind).toBe('cli');
+
       const res = await app.inject({
         method: 'GET',
         url: '/api/providers/status?refreshQuota=true',
@@ -214,7 +234,7 @@ describe('ProviderQuotaService', () => {
       expect(res.statusCode).toBe(200);
       const body = res.json() as {
         providers: Array<{
-          provider: { id: string };
+          provider: { id: string; kind: string };
           openRouterBalance: { remainingUsd: number | null } | null;
           providerQuota: ProviderQuotaSnapshot | null;
         }>;
@@ -238,6 +258,15 @@ describe('ProviderQuotaService', () => {
           },
         ],
       });
+
+      const firstClassItem = body.providers.find((p) => p.provider.id === 'fallback-pool-1');
+      expect(firstClassItem?.provider.kind).toBe('openrouter');
+      expect(firstClassItem?.openRouterBalance?.remainingUsd).toBe(21);
+      expect(firstClassItem?.providerQuota?.source).toBe('openrouter');
+
+      const magicIdItem = body.providers.find((p) => p.provider.id === 'openrouter-named-cli');
+      expect(magicIdItem?.provider.kind).toBe('cli');
+      expect(magicIdItem?.openRouterBalance).toBeNull();
     } finally {
       await app.close();
     }

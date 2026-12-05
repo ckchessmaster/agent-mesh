@@ -1,13 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import {
+  getDefaultOpenRouterBaseUrl,
   HarnessTypeSchema,
   ProviderHealthStateSchema,
+  ProviderKindSchema,
   QuotaConfigSchema,
+  resolveProviderKind,
   ScheduleWindowSchema,
 } from '@agentmesh/shared';
 import type {
   HarnessType,
   ProviderHealthState,
+  ProviderKind,
   QuotaConfig,
   ScheduleWindow,
 } from '@agentmesh/shared';
@@ -66,6 +70,7 @@ export const CreateProviderBodySchema = z.object({
     .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/, 'Provider ID must be alphanumeric with ._-')
     .optional(),
   name: z.string().min(1).max(200),
+  kind: ProviderKindSchema.optional(),
   harnessType: HarnessTypeSchema,
   baseUrl: z.string().url().nullable().optional(),
   modelId: z.string().trim().max(200).optional().default(''),
@@ -82,6 +87,7 @@ export type CreateProviderBody = z.infer<typeof CreateProviderBodySchema>;
 
 export const UpdateProviderBodySchema = z.object({
   name: z.string().min(1).max(200).optional(),
+  kind: ProviderKindSchema.optional(),
   harnessType: HarnessTypeSchema.optional(),
   baseUrl: z.string().url().nullable().optional(),
   modelId: z.string().trim().max(200).optional(),
@@ -111,6 +117,7 @@ export interface ProviderHealthPatch {
 export interface ProviderAccountDto {
   id: string;
   name: string;
+  kind: ProviderKind;
   harnessType: HarnessType;
   baseUrl: string | null;
   modelId: string;
@@ -234,9 +241,20 @@ function mergeProviderCredentials(
 
 function rowToDto(row: ProviderAccountRow, encryptionKey: Buffer): ProviderAccountDto {
   const nowFallback = new Date();
+  const quotaConfigJson =
+    row.quotaConfigJson &&
+    typeof row.quotaConfigJson === 'object' &&
+    !Array.isArray(row.quotaConfigJson)
+      ? row.quotaConfigJson
+      : {};
   return {
     id: row.id,
     name: row.name,
+    kind: resolveProviderKind({
+      kind: row.kind,
+      baseUrl: row.baseUrl,
+      quotaConfigJson,
+    }),
     harnessType: row.harnessType,
     baseUrl: row.baseUrl ?? null,
     modelId: row.modelId,
@@ -249,12 +267,7 @@ function rowToDto(row: ProviderAccountRow, encryptionKey: Buffer): ProviderAccou
     hasCredentials: Boolean(row.encryptedCreds),
     envKeys: extractEnvKeys(row.encryptedCreds, encryptionKey),
     scheduleJson: Array.isArray(row.scheduleJson) ? row.scheduleJson : [],
-    quotaConfigJson:
-      row.quotaConfigJson &&
-      typeof row.quotaConfigJson === 'object' &&
-      !Array.isArray(row.quotaConfigJson)
-        ? row.quotaConfigJson
-        : {},
+    quotaConfigJson,
     healthState: row.healthState,
     cooldownUntil: toIsoStringSafe(row.cooldownUntil),
     lastError: row.lastError ?? null,
@@ -297,6 +310,10 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
   async create(input: CreateProviderBody): Promise<ProviderAccountDto> {
     const id = input.id ?? randomUUID();
     const now = new Date();
+    const kind = resolveProviderKind(input);
+    const resolvedBaseUrl =
+      input.baseUrl ??
+      (kind === 'openrouter' ? getDefaultOpenRouterBaseUrl(input.harnessType) : null);
     const encryptedCreds = input.credentials
       ? encryptJson(input.credentials, this.encryptionKey)
       : null;
@@ -307,8 +324,9 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
         .values({
           id,
           name: input.name,
+          kind,
           harnessType: input.harnessType,
-          baseUrl: input.baseUrl ?? null,
+          baseUrl: resolvedBaseUrl,
           modelId: input.modelId,
           commandPrefix: input.commandPrefix ?? [],
           maxAutopilotContinues: input.maxAutopilotContinues ?? null,
@@ -344,6 +362,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
     };
 
     if (input.name !== undefined) patch.name = input.name;
+    if (input.kind !== undefined) patch.kind = input.kind;
     if (input.harnessType !== undefined) patch.harnessType = input.harnessType;
     if (input.baseUrl !== undefined) patch.baseUrl = input.baseUrl;
     if (input.modelId !== undefined) patch.modelId = input.modelId;
@@ -446,11 +465,16 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
     }
 
     const now = new Date();
+    const kind = resolveProviderKind(input);
+    const resolvedBaseUrl =
+      input.baseUrl ??
+      (kind === 'openrouter' ? getDefaultOpenRouterBaseUrl(input.harnessType) : null);
     const row: ProviderAccountRow = {
       id,
       name: input.name,
+      kind,
       harnessType: input.harnessType,
-      baseUrl: input.baseUrl ?? null,
+      baseUrl: resolvedBaseUrl,
       modelId: input.modelId,
       commandPrefix: input.commandPrefix ?? [],
       maxAutopilotContinues: input.maxAutopilotContinues ?? null,
@@ -492,6 +516,7 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
     const updated: ProviderAccountRow = {
       ...existing,
       name: input.name ?? existing.name,
+      kind: input.kind ?? existing.kind,
       harnessType: input.harnessType ?? existing.harnessType,
       baseUrl: input.baseUrl !== undefined ? input.baseUrl : existing.baseUrl,
       modelId: input.modelId ?? existing.modelId,

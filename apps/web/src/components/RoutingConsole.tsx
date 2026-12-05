@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  DEFAULT_OPENROUTER_ANTHROPIC_BASE_URL,
+  DEFAULT_OPENROUTER_OPENAI_BASE_URL,
+  getDefaultOpenRouterBaseUrl,
   HarnessTypeSchema,
+  resolveProviderKind,
   RoutingTierSchema,
   type CliHarnessAuthStatus,
   type CompanionAuthStatus,
   type DiscoveredModel,
   type HarnessType,
+  type ProviderKind,
   type ProviderQuotaUnit,
   type RoutingTier,
   type RoutingTierTarget,
@@ -1199,6 +1204,16 @@ export function RoutingConsole({
                             <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--text-secondary)]">
                               {p.harnessType}
                             </span>
+                            {resolveProviderKind(p) === 'openrouter' && (
+                              <span className="shrink-0 rounded border border-violet-500/35 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-300">
+                                OpenRouter
+                              </span>
+                            )}
+                            {resolveProviderKind(p) === 'custom' && (
+                              <span className="shrink-0 rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                                Custom URL
+                              </span>
+                            )}
                           </div>
                           <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]">
                             {p.modelId || 'CLI default'}
@@ -2149,8 +2164,10 @@ export function ProviderFormModal({
   initialDiscovery = null,
 }: ProviderFormModalProps) {
   const isEdit = Boolean(provider);
+  const initialKind: ProviderKind = provider ? resolveProviderKind(provider) : 'cli';
   const [id, setId] = useState(provider?.id ?? '');
   const [name, setName] = useState(provider?.name ?? '');
+  const [providerKind, setProviderKind] = useState<ProviderKind>(initialKind);
   const [harnessType, setHarnessType] = useState<HarnessType>(provider?.harnessType ?? 'copilot');
   const [modelId, setModelId] = useState(provider?.modelId ?? '');
   const [companionId, setCompanionId] = useState<string>(provider?.companionId ?? '');
@@ -2162,7 +2179,12 @@ export function ProviderFormModal({
   );
   const [quotaCommand, setQuotaCommand] = useState(provider?.quotaConfigJson?.quotaCommand ?? '');
   const [quotaRegex, setQuotaRegex] = useState(provider?.quotaConfigJson?.quotaRegex ?? '');
-  const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? '');
+  const [baseUrl, setBaseUrl] = useState(
+    provider?.baseUrl ??
+      (initialKind === 'openrouter'
+        ? getDefaultOpenRouterBaseUrl(provider?.harnessType ?? 'claude')
+        : ''),
+  );
   const [apiKey, setApiKey] = useState('');
   const [cliProfile, setCliProfile] = useState('');
   const existingEnvKeys = provider?.envKeys ?? [];
@@ -2180,7 +2202,9 @@ export function ProviderFormModal({
       : '',
   );
   const [openRouterKeyCheck, setOpenRouterKeyCheck] = useState(
-    Boolean(provider?.quotaConfigJson?.openRouterKeyCheck),
+    initialKind === 'openrouter'
+      ? provider?.quotaConfigJson?.openRouterKeyCheck !== false
+      : Boolean(provider?.quotaConfigJson?.openRouterKeyCheck),
   );
   const [workHoursOnly, setWorkHoursOnly] = useState(
     Boolean(provider && provider.scheduleJson.length > 0),
@@ -2198,29 +2222,54 @@ export function ProviderFormModal({
   const [discovering, setDiscovering] = useState(false);
   const [discoverError, setDiscoverError] = useState<string | null>(null);
   const discoverSeqRef = useRef(0);
-  const latestInputsRef = useRef({ baseUrl, apiKey, cliProfile, companionId });
-  latestInputsRef.current = { baseUrl, apiKey, cliProfile, companionId };
+  const latestInputsRef = useRef({
+    kind: providerKind,
+    baseUrl,
+    apiKey,
+    cliProfile,
+    companionId,
+  });
+  latestInputsRef.current = { kind: providerKind, baseUrl, apiKey, cliProfile, companionId };
 
   const runDiscoverModels = useCallback(
-    async (targetHarness: HarnessType) => {
+    async (
+      targetHarness: HarnessType,
+      overrides?: { kind?: ProviderKind; baseUrl?: string | null; companionId?: string | null },
+    ) => {
       const seq = ++discoverSeqRef.current;
       setDiscovering(true);
       setDiscoverError(null);
       const {
+        kind: currentKind,
         baseUrl: currentBaseUrl,
         apiKey: currentApiKey,
         cliProfile: currentCliProfile,
         companionId: currentCompanionId,
       } = latestInputsRef.current;
+      const effectiveKind = overrides?.kind ?? currentKind;
+      const effectiveBaseUrl =
+        overrides?.baseUrl !== undefined
+          ? overrides.baseUrl
+          : effectiveKind === 'cli'
+            ? null
+            : currentBaseUrl.trim() ||
+              (effectiveKind === 'openrouter' ? getDefaultOpenRouterBaseUrl(targetHarness) : null);
+      const effectiveCompanionId =
+        overrides?.companionId !== undefined
+          ? overrides.companionId
+          : effectiveKind === 'openrouter'
+            ? null
+            : currentCompanionId.trim() || null;
 
       try {
         const res = await apiClient.discoverProviderModels({
+          kind: effectiveKind,
           harnessType: targetHarness,
-          baseUrl: currentBaseUrl.trim() || null,
+          baseUrl: effectiveBaseUrl,
           apiKey: currentApiKey.trim() || undefined,
           cliProfile: currentCliProfile.trim() || undefined,
           accountId: provider?.id,
-          companionId: currentCompanionId.trim() || null,
+          companionId: effectiveCompanionId,
         });
         if (discoverSeqRef.current !== seq) return;
         setDiscovery(res);
@@ -2242,6 +2291,75 @@ export function ProviderFormModal({
   useEffect(() => {
     void runDiscoverModels(harnessType);
   }, [harnessType, companionId, cliAuthRevision, runDiscoverModels]);
+
+  const isDefaultOpenRouterUrl = (url: string): boolean => {
+    const trimmed = url.trim().replace(/\/+$/, '');
+    return (
+      trimmed === '' ||
+      trimmed === DEFAULT_OPENROUTER_OPENAI_BASE_URL ||
+      trimmed === DEFAULT_OPENROUTER_ANTHROPIC_BASE_URL
+    );
+  };
+
+  const handleSelectKind = (nextKind: ProviderKind) => {
+    setProviderKind(nextKind);
+    if (nextKind === 'openrouter') {
+      const nextHarness: HarnessType =
+        harnessType === 'claude' || harnessType === 'codex' ? harnessType : 'claude';
+      const nextBaseUrl = isDefaultOpenRouterUrl(baseUrl)
+        ? getDefaultOpenRouterBaseUrl(nextHarness)
+        : baseUrl.trim();
+      setHarnessType(nextHarness);
+      setBaseUrl(nextBaseUrl);
+      setOpenRouterKeyCheck(true);
+      if (nextHarness === harnessType) {
+        void runDiscoverModels(nextHarness, {
+          kind: 'openrouter',
+          baseUrl: nextBaseUrl,
+          companionId: null,
+        });
+      }
+    } else if (nextKind === 'custom') {
+      const nextBaseUrl = isDefaultOpenRouterUrl(baseUrl) ? '' : baseUrl;
+      setBaseUrl(nextBaseUrl);
+      setOpenRouterKeyCheck(false);
+      void runDiscoverModels(harnessType, {
+        kind: 'custom',
+        baseUrl: nextBaseUrl.trim() || null,
+      });
+    } else {
+      setOpenRouterKeyCheck(false);
+      void runDiscoverModels(harnessType, {
+        kind: 'cli',
+        baseUrl: null,
+      });
+    }
+  };
+
+  const handleChangeHarness = (nextHarness: HarnessType) => {
+    setHarnessType(nextHarness);
+    if (providerKind === 'openrouter' && isDefaultOpenRouterUrl(baseUrl)) {
+      const nextBaseUrl = getDefaultOpenRouterBaseUrl(nextHarness);
+      setBaseUrl(nextBaseUrl);
+      latestInputsRef.current = {
+        ...latestInputsRef.current,
+        baseUrl: nextBaseUrl,
+      };
+    }
+  };
+
+  const harnessOptions: HarnessType[] =
+    providerKind === 'openrouter'
+      ? Array.from(
+          new Set<HarnessType>([
+            'claude',
+            'codex',
+            ...(provider && provider.harnessType !== 'claude' && provider.harnessType !== 'codex'
+              ? [provider.harnessType]
+              : []),
+          ]),
+        )
+      : [...HarnessTypeSchema.options];
 
   const harnessAuthBadge = resolveCliAuthBadge(cliAuthStatus, harnessType, cliAuthLoading);
   const selectedCompanion = companions.find((c) => c.id === companionId) ?? null;
@@ -2283,10 +2401,28 @@ export function ProviderFormModal({
         : {}),
       ...(dailyCap ? { dailyTurnSoftCap: Number(dailyCap) } : {}),
       ...(weeklyCap ? { weeklyTurnSoftCap: Number(weeklyCap) } : {}),
-      ...(openRouterKeyCheck ? { openRouterKeyCheck: true } : {}),
-      ...(quotaCommand.trim() ? { quotaCommand: quotaCommand.trim() } : {}),
-      ...(quotaRegex.trim() ? { quotaRegex: quotaRegex.trim() } : {}),
+      ...(providerKind === 'openrouter'
+        ? { openRouterKeyCheck }
+        : openRouterKeyCheck
+          ? { openRouterKeyCheck: true }
+          : {}),
+      ...(providerKind !== 'openrouter' && quotaCommand.trim()
+        ? { quotaCommand: quotaCommand.trim() }
+        : {}),
+      ...(providerKind !== 'openrouter' && quotaRegex.trim()
+        ? { quotaRegex: quotaRegex.trim() }
+        : {}),
     };
+
+    const effectiveBaseUrl =
+      providerKind === 'cli'
+        ? null
+        : providerKind === 'openrouter'
+          ? baseUrl.trim() || getDefaultOpenRouterBaseUrl(harnessType)
+          : baseUrl.trim() || null;
+
+    const effectiveCompanionId = providerKind === 'openrouter' ? '' : companionId.trim();
+    const effectiveCommandPrefix = providerKind === 'openrouter' ? [] : parsedCommandPrefix;
 
     const createEnv: Record<string, string> = {};
     const updateEnv: Record<string, string | null> = {};
@@ -2311,28 +2447,31 @@ export function ProviderFormModal({
     const hasUpdateEnv = Object.keys(updateEnv).length > 0;
 
     const parsedMaxAutopilotContinues =
-      harnessType === 'copilot' && maxAutopilotContinues.trim() !== ''
+      providerKind === 'cli' && harnessType === 'copilot' && maxAutopilotContinues.trim() !== ''
         ? Number(maxAutopilotContinues.trim())
         : null;
 
     try {
       if (isEdit && provider) {
         const updateCredentials =
-          apiKey.trim() || cliProfile.trim() || hasUpdateEnv
+          apiKey.trim() || (providerKind === 'cli' && cliProfile.trim()) || hasUpdateEnv
             ? {
                 ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
-                ...(cliProfile.trim() ? { cliProfile: cliProfile.trim() } : {}),
+                ...(providerKind === 'cli' && cliProfile.trim()
+                  ? { cliProfile: cliProfile.trim() }
+                  : {}),
                 ...(hasUpdateEnv ? { env: updateEnv } : {}),
               }
             : undefined;
         const patch: UpdateProviderInput = {
           name: name.trim(),
+          kind: providerKind,
           harnessType,
           modelId: modelId.trim(),
-          companionId: companionId.trim() || null,
-          commandPrefix: parsedCommandPrefix,
+          companionId: effectiveCompanionId || null,
+          commandPrefix: effectiveCommandPrefix,
           maxAutopilotContinues: parsedMaxAutopilotContinues,
-          baseUrl: baseUrl.trim() || null,
+          baseUrl: effectiveBaseUrl,
           scheduleJson,
           quotaConfigJson,
           ...(updateCredentials ? { credentials: updateCredentials } : {}),
@@ -2340,24 +2479,27 @@ export function ProviderFormModal({
         await apiClient.updateProvider(provider.id, patch);
       } else {
         const createCredentials =
-          apiKey.trim() || cliProfile.trim() || hasCreateEnv
+          apiKey.trim() || (providerKind === 'cli' && cliProfile.trim()) || hasCreateEnv
             ? {
                 ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
-                ...(cliProfile.trim() ? { cliProfile: cliProfile.trim() } : {}),
+                ...(providerKind === 'cli' && cliProfile.trim()
+                  ? { cliProfile: cliProfile.trim() }
+                  : {}),
                 ...(hasCreateEnv ? { env: createEnv } : {}),
               }
             : undefined;
         const payload: CreateProviderInput = {
           ...(id.trim() ? { id: id.trim() } : {}),
           name: name.trim(),
+          kind: providerKind,
           harnessType,
           modelId: modelId.trim(),
-          ...(companionId.trim() ? { companionId: companionId.trim() } : {}),
-          ...(parsedCommandPrefix.length > 0 ? { commandPrefix: parsedCommandPrefix } : {}),
+          ...(effectiveCompanionId ? { companionId: effectiveCompanionId } : {}),
+          ...(effectiveCommandPrefix.length > 0 ? { commandPrefix: effectiveCommandPrefix } : {}),
           ...(parsedMaxAutopilotContinues != null
             ? { maxAutopilotContinues: parsedMaxAutopilotContinues }
             : {}),
-          baseUrl: baseUrl.trim() || null,
+          baseUrl: effectiveBaseUrl,
           scheduleJson,
           quotaConfigJson,
           ...(createCredentials ? { credentials: createCredentials } : {}),
@@ -2395,6 +2537,63 @@ export function ProviderFormModal({
         )}
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3 text-xs">
+          {/* Provider Kind Selector */}
+          <div>
+            <span className="mb-1.5 block font-medium text-[var(--text-secondary)]">
+              Provider Type
+            </span>
+            <div
+              role="radiogroup"
+              aria-label="Provider Type"
+              className="grid grid-cols-3 gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1"
+            >
+              {(
+                [
+                  {
+                    value: 'cli',
+                    label: 'CLI / Companion',
+                    hint: 'OAuth or local wrapper',
+                  },
+                  {
+                    value: 'openrouter',
+                    label: 'OpenRouter',
+                    hint: 'API key & balance',
+                  },
+                  {
+                    value: 'custom',
+                    label: 'Custom Endpoint',
+                    hint: 'Self-hosted / LAN',
+                  },
+                ] as const
+              ).map((opt) => {
+                const active = providerKind === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => handleSelectKind(opt.value)}
+                    className={`rounded-lg px-2 py-1.5 text-left transition ${
+                      active
+                        ? 'bg-indigo-600 text-white shadow-xs'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <div className="text-[11px] font-semibold leading-tight">{opt.label}</div>
+                    <div
+                      className={`mt-0.5 text-[10px] leading-tight ${
+                        active ? 'text-indigo-100' : 'text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {opt.hint}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             {!isEdit && (
               <label className="block">
@@ -2405,7 +2604,13 @@ export function ProviderFormModal({
                   type="text"
                   value={id}
                   onChange={(e) => setId(e.target.value)}
-                  placeholder="e.g. my-copilot"
+                  placeholder={
+                    providerKind === 'openrouter'
+                      ? 'e.g. openrouter-fallback (optional)'
+                      : providerKind === 'custom'
+                        ? 'e.g. spence-qwen (optional)'
+                        : 'e.g. my-copilot'
+                  }
                   className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
                 />
               </label>
@@ -2417,58 +2622,85 @@ export function ProviderFormModal({
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="e.g. GitHub Copilot"
+                placeholder={
+                  providerKind === 'openrouter'
+                    ? 'e.g. OpenRouter Fallback'
+                    : providerKind === 'custom'
+                      ? 'e.g. Spence AI'
+                      : 'e.g. GitHub Copilot'
+                }
                 className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
               />
             </label>
           </div>
 
+          {providerKind === 'openrouter' && (
+            <div className="flex items-start gap-2 rounded-xl border border-violet-500/30 bg-violet-500/10 px-3 py-2 text-[11px] text-violet-200">
+              <Coins className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-300" />
+              <span>
+                First-class OpenRouter provider: routes requests with your{' '}
+                <code className="font-mono">OPENROUTER_API_KEY</code> and automatically tracks key
+                credits — no special Provider ID required.
+              </span>
+            </div>
+          )}
+
           {/* Harness & Inline CLI Auth Status */}
           <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3">
             <label className="block">
-              <span className="mb-1 block font-medium text-[var(--text-secondary)]">Harness *</span>
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                {providerKind === 'openrouter' ? 'CLI Runner Harness *' : 'Harness *'}
+              </span>
               <select
                 value={harnessType}
-                onChange={(e) => setHarnessType(e.target.value as HarnessType)}
+                onChange={(e) => handleChangeHarness(e.target.value as HarnessType)}
                 className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
               >
-                {HarnessTypeSchema.options.map((h) => (
+                {harnessOptions.map((h) => (
                   <option key={h} value={h}>
-                    {h}
+                    {providerKind === 'openrouter'
+                      ? h === 'claude'
+                        ? 'claude (Anthropic API — recommended for OpenRouter)'
+                        : h === 'codex'
+                          ? 'codex (OpenAI Responses API)'
+                          : h
+                      : h}
                   </option>
                 ))}
               </select>
             </label>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-              {effectiveWrapperLabel ? (
-                <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                  <span>CLI Auth:</span>
-                  <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-                    Handled by wrapper ({effectiveWrapperLabel})
-                  </span>
-                </div>
-              ) : (
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[11px] text-[var(--text-secondary)]">CLI Auth:</span>
-                  <span
-                    className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${harnessAuthBadge.badgeClass}`}
-                  >
-                    {harnessAuthBadge.label}
-                  </span>
-                </div>
-              )}
+            {providerKind === 'cli' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                {effectiveWrapperLabel ? (
+                  <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                    <span>CLI Auth:</span>
+                    <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                      Handled by wrapper ({effectiveWrapperLabel})
+                    </span>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] text-[var(--text-secondary)]">CLI Auth:</span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${harnessAuthBadge.badgeClass}`}
+                    >
+                      {harnessAuthBadge.label}
+                    </span>
+                  </div>
+                )}
 
-              <button
-                type="button"
-                disabled={!harnessAuthBadge.canSignIn}
-                onClick={() => onOpenCliLogin(harnessType, cliProfile.trim() || undefined)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-300 transition hover:bg-indigo-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                <LogIn className="h-3 w-3" />
-                Sign in to {harnessType}
-              </button>
-            </div>
+                <button
+                  type="button"
+                  disabled={!harnessAuthBadge.canSignIn}
+                  onClick={() => onOpenCliLogin(harnessType, cliProfile.trim() || undefined)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-300 transition hover:bg-indigo-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <LogIn className="h-3 w-3" />
+                  Sign in to {harnessType}
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Discoverable Model ID Picker + Freeform Input */}
@@ -2606,46 +2838,48 @@ export function ProviderFormModal({
             )}
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <label className="block">
-              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                CLI Companion (optional)
-              </span>
-              <select
-                value={companionId}
-                onChange={(e) => setCompanionId(e.target.value)}
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
-              >
-                <option value="">None</option>
-                {companions.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name} ({c.binary})
-                  </option>
-                ))}
-              </select>
-              <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
-                Auto-wraps CLI &amp; inherits quota command.
-              </span>
-            </label>
+          {providerKind !== 'openrouter' && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="block">
+                <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                  CLI Companion (optional)
+                </span>
+                <select
+                  value={companionId}
+                  onChange={(e) => setCompanionId(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+                >
+                  <option value="">None</option>
+                  {companions.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.binary})
+                    </option>
+                  ))}
+                </select>
+                <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+                  Auto-wraps CLI &amp; inherits quota command.
+                </span>
+              </label>
 
-            <label className="block">
-              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                CLI Wrapper Override (optional)
-              </span>
-              <input
-                type="text"
-                value={commandPrefixText}
-                onChange={(e) => setCommandPrefixText(e.target.value)}
-                placeholder={selectedCompanion ? selectedCompanion.binary : 'e.g. aip'}
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-[var(--text-primary)]"
-              />
-              <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
-                Overrides companion binary (e.g. <code className="font-mono">aip --profile work</code>).
-              </span>
-            </label>
-          </div>
+              <label className="block">
+                <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                  CLI Wrapper Override (optional)
+                </span>
+                <input
+                  type="text"
+                  value={commandPrefixText}
+                  onChange={(e) => setCommandPrefixText(e.target.value)}
+                  placeholder={selectedCompanion ? selectedCompanion.binary : 'e.g. aip'}
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-[var(--text-primary)]"
+                />
+                <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+                  Overrides companion binary (e.g. <code className="font-mono">aip --profile work</code>).
+                </span>
+              </label>
+            </div>
+          )}
 
-          {harnessType === 'copilot' && (
+          {providerKind === 'cli' && harnessType === 'copilot' && (
             <label className="block">
               <span className="mb-1 block font-medium text-[var(--text-secondary)]">
                 Max Autopilot Continues (optional)
@@ -2666,56 +2900,95 @@ export function ProviderFormModal({
             </label>
           )}
 
-          <label className="block">
-            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-              Base URL (optional)
-            </span>
-            <input
-              type="url"
-              value={baseUrl}
-              onChange={(e) => setBaseUrl(e.target.value)}
-              placeholder="https://openrouter.ai/api/v1 or http://spence:11434/v1"
-              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
-            />
-          </label>
+          {providerKind !== 'cli' && (
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                {providerKind === 'openrouter' ? 'OpenRouter Base URL' : 'Base URL *'}
+              </span>
+              <input
+                type="url"
+                required={providerKind === 'custom'}
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+                placeholder={
+                  providerKind === 'openrouter'
+                    ? getDefaultOpenRouterBaseUrl(harnessType)
+                    : 'http://spence:11434/v1'
+                }
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--text-primary)]"
+              />
+              {providerKind === 'openrouter' && (
+                <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+                  Defaults to{' '}
+                  <code className="font-mono">{getDefaultOpenRouterBaseUrl(harnessType)}</code>{' '}
+                  for <code className="font-mono">{harnessType}</code>.
+                </span>
+              )}
+            </label>
+          )}
 
           {/* Credentials Hint & Inputs */}
           <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3">
             <div className="flex items-start gap-2 text-[11px] text-[var(--text-secondary)]">
               <KeyRound className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-400" />
               <span>
-                Interactive CLI login (<code className="font-mono">agy</code>,{' '}
-                <code className="font-mono">copilot</code>,{' '}
-                <code className="font-mono">claude</code>, <code className="font-mono">codex</code>)
-                requires no API key. Only enter an API key for API/BYOK endpoints (e.g. OpenRouter).
+                {providerKind === 'openrouter' ? (
+                  <>
+                    Enter your OpenRouter API key (<code className="font-mono">sk-or-...</code>).
+                    AgentMesh injects <code className="font-mono">OPENROUTER_API_KEY</code> and
+                    harness credentials automatically.
+                  </>
+                ) : providerKind === 'custom' ? (
+                  <>
+                    Optional API key for your self-hosted or custom endpoint (leave blank if your
+                    LAN/Tailscale endpoint requires no auth).
+                  </>
+                ) : (
+                  <>
+                    Interactive CLI login (<code className="font-mono">agy</code>,{' '}
+                    <code className="font-mono">copilot</code>,{' '}
+                    <code className="font-mono">claude</code>,{' '}
+                    <code className="font-mono">codex</code>) requires no API key. Switch Provider
+                    Type to <strong>OpenRouter</strong> or <strong>Custom Endpoint</strong> for
+                    API-key endpoints.
+                  </>
+                )}
               </span>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className={`grid grid-cols-1 gap-3 ${providerKind === 'cli' ? 'sm:grid-cols-2' : ''}`}>
               <label className="block">
                 <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                  API Key {provider?.hasCredentials ? '(leave blank to keep)' : '(optional)'}
+                  {providerKind === 'openrouter' ? 'OpenRouter API Key' : 'API Key'}{' '}
+                  {provider?.hasCredentials
+                    ? '(leave blank to keep)'
+                    : providerKind === 'openrouter'
+                      ? '*'
+                      : '(optional)'}
                 </span>
                 <input
                   type="password"
+                  required={providerKind === 'openrouter' && !provider?.hasCredentials}
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
-                  placeholder="sk-..."
+                  placeholder={providerKind === 'openrouter' ? 'sk-or-v1-...' : 'sk-...'}
                   className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
                 />
               </label>
-              <label className="block">
-                <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                  CLI Profile (optional)
-                </span>
-                <input
-                  type="text"
-                  value={cliProfile}
-                  onChange={(e) => setCliProfile(e.target.value)}
-                  placeholder="default"
-                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
-                />
-              </label>
+              {providerKind === 'cli' && (
+                <label className="block">
+                  <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                    CLI Profile (optional)
+                  </span>
+                  <input
+                    type="text"
+                    value={cliProfile}
+                    onChange={(e) => setCliProfile(e.target.value)}
+                    placeholder="default"
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+                  />
+                </label>
+              )}
             </div>
 
             {/* Custom Environment Variables */}
@@ -2824,36 +3097,38 @@ export function ProviderFormModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <label className="block">
-              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                Quota Command Override (optional)
-              </span>
-              <input
-                type="text"
-                value={quotaCommand}
-                onChange={(e) => setQuotaCommand(e.target.value)}
-                placeholder={
-                  selectedCompanion?.quotaCommand ??
-                  selectedCompanion?.authCheckCommand ??
-                  'e.g. aip status'
-                }
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
-              />
-            </label>
-            <label className="block">
-              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                Quota Regex Override (optional)
-              </span>
-              <input
-                type="text"
-                value={quotaRegex}
-                onChange={(e) => setQuotaRegex(e.target.value)}
-                placeholder="(?<used>\d+) of (?<limit>\d+)"
-                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
-              />
-            </label>
-          </div>
+          {providerKind !== 'openrouter' && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="block">
+                <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                  Quota Command Override (optional)
+                </span>
+                <input
+                  type="text"
+                  value={quotaCommand}
+                  onChange={(e) => setQuotaCommand(e.target.value)}
+                  placeholder={
+                    selectedCompanion?.quotaCommand ??
+                    selectedCompanion?.authCheckCommand ??
+                    'e.g. aip status'
+                  }
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                  Quota Regex Override (optional)
+                </span>
+                <input
+                  type="text"
+                  value={quotaRegex}
+                  onChange={(e) => setQuotaRegex(e.target.value)}
+                  placeholder="(?<used>\d+) of (?<limit>\d+)"
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+                />
+              </label>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="block">
@@ -2930,15 +3205,17 @@ export function ProviderFormModal({
               </div>
             )}
 
-            <label className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
-              <input
-                type="checkbox"
-                checked={openRouterKeyCheck}
-                onChange={(e) => setOpenRouterKeyCheck(e.target.checked)}
-                className="accent-indigo-600"
-              />
-              Poll OpenRouter API Balance
-            </label>
+            {providerKind === 'openrouter' && (
+              <label className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
+                <input
+                  type="checkbox"
+                  checked={openRouterKeyCheck}
+                  onChange={(e) => setOpenRouterKeyCheck(e.target.checked)}
+                  className="accent-indigo-600"
+                />
+                Poll OpenRouter API Balance
+              </label>
+            )}
           </div>
 
           <div className="flex justify-end gap-2 pt-2">

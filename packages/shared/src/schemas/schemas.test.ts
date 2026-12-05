@@ -14,8 +14,11 @@ import {
   extractAgentMeshArtifactsFromText,
   finalizeTurnActivity,
   formatProviderModelOverride,
+  getDefaultOpenRouterBaseUrl,
   isAutopilotMode,
   isCustomEndpointBaseUrl,
+  isOpenRouterBaseUrl,
+  isOpenRouterProvider,
   MessageActivityItemSchema,
   normalizeRoutingTier,
   normalizeSessionMode,
@@ -23,13 +26,16 @@ import {
   ProjectContextSelectionSchema,
   ProjectSchema,
   ProviderHealthReportItemSchema,
+  ProviderKindSchema,
   ProviderQuotaSnapshotSchema,
+  resolveProviderKind,
   RoutingTierInputSchema,
   RunnerToServerMessageSchema,
   RunnerTurnEventSchema,
   ServerToRunnerMessageSchema,
   SessionSchema,
   ShipPolicySchema,
+  shouldCheckOpenRouterBalance,
   SkillInfoSchema,
   upsertActivityToolCall,
   upsertActivityToolResult,
@@ -654,5 +660,30 @@ describe('shared Zod contracts', () => {
       providerId: 'prov-1',
       modelId: 'openrouter/anthropic/claude-opus-4:thinking',
     });
+  });
+
+  it('resolves first-class ProviderKind and OpenRouter helpers without magic IDs', () => {
+    expect(ProviderKindSchema.options).toEqual(['cli', 'openrouter', 'custom']);
+    expect(getDefaultOpenRouterBaseUrl('claude')).toBe('https://openrouter.ai/api');
+    expect(getDefaultOpenRouterBaseUrl('codex')).toBe('https://openrouter.ai/api/v1');
+
+    expect(isOpenRouterBaseUrl('https://openrouter.ai/api/v1')).toBe(true);
+    expect(isOpenRouterBaseUrl('https://api.openrouter.ai/v1')).toBe(true);
+    expect(isOpenRouterBaseUrl('http://spence:11434/v1')).toBe(false);
+
+    expect(resolveProviderKind({ kind: 'openrouter' })).toBe('openrouter');
+    expect(resolveProviderKind({ kind: 'cli', baseUrl: 'https://openrouter.ai/api/v1' })).toBe('cli');
+    expect(resolveProviderKind({ baseUrl: 'https://openrouter.ai/api' })).toBe('openrouter');
+    expect(resolveProviderKind({ baseUrl: 'http://spence:11434/v1' })).toBe('custom');
+    expect(resolveProviderKind({})).toBe('cli');
+
+    expect(isOpenRouterProvider({ kind: 'openrouter', baseUrl: null })).toBe(true);
+    expect(shouldCheckOpenRouterBalance({ kind: 'openrouter', baseUrl: null })).toBe(true);
+    expect(
+      shouldCheckOpenRouterBalance({
+        kind: 'openrouter',
+        quotaConfigJson: { openRouterKeyCheck: false },
+      }),
+    ).toBe(false);
   });
 });

@@ -1594,4 +1594,34 @@ describe('UI component render checks', () => {
     expect(providerHtml).toContain('No Models Command configured on companion');
     expect(providerHtml).toContain('AIP');
   });
+
+  it('renders first-class OpenRouter Provider Type UI in ProviderFormModal', () => {
+    const openRouterModalHtml = renderToStaticMarkup(
+      <ProviderFormModal
+        provider={{
+          ...sampleProviderStatus.provider,
+          id: 'my-fallback-provider',
+          name: 'OpenRouter Fallback',
+          kind: 'openrouter',
+          harnessType: 'claude',
+          baseUrl: 'https://openrouter.ai/api',
+          modelId: 'anthropic/claude-sonnet-4.5',
+        }}
+        cliAuthStatus={null}
+        onOpenCliLogin={vi.fn()}
+        onClose={vi.fn()}
+        onSaved={vi.fn(async () => {})}
+      />,
+    );
+
+    expect(openRouterModalHtml).toContain('Provider Type');
+    expect(openRouterModalHtml).toContain('CLI / Companion');
+    expect(openRouterModalHtml).toContain('OpenRouter');
+    expect(openRouterModalHtml).toContain('Custom Endpoint');
+    expect(openRouterModalHtml).toContain('First-class OpenRouter provider');
+    expect(openRouterModalHtml).toContain('OpenRouter Base URL');
+    expect(openRouterModalHtml).toContain('OpenRouter API Key');
+    expect(openRouterModalHtml).toContain('Poll OpenRouter API Balance');
+    expect(openRouterModalHtml).not.toContain('Sign in to claude');
+  });
 });

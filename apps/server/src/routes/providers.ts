@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { HarnessTypeSchema } from '@agentmesh/shared';
+import {
+  DEFAULT_OPENROUTER_OPENAI_BASE_URL,
+  getDefaultOpenRouterBaseUrl,
+  HarnessTypeSchema,
+  ProviderKindSchema,
+} from '@agentmesh/shared';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
@@ -39,6 +44,7 @@ export interface ProviderRoutesDeps {
 }
 
 const DiscoverModelsBodySchema = z.object({
+  kind: ProviderKindSchema.optional(),
   harnessType: HarnessTypeSchema,
   baseUrl: z.string().url().nullable().optional(),
   apiKey: z.string().min(1).optional(),
@@ -265,6 +271,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
   app.post('/api/providers/discover-models', async (request) => {
     const body = DiscoverModelsBodySchema.parse(request.body);
 
+    let kind = body.kind;
     let baseUrl = body.baseUrl;
     let apiKey = body.apiKey;
     let cliProfile = body.cliProfile;
@@ -281,6 +288,9 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
           return null;
         }),
       ]);
+      if (existing && kind === undefined) {
+        kind = existing.kind;
+      }
       if (existing && baseUrl === undefined) {
         baseUrl = existing.baseUrl;
       }
@@ -300,6 +310,11 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
           cliProfile = creds.cliProfile;
         }
       }
+    }
+
+    if (kind === 'openrouter' && !baseUrl?.trim()) {
+      baseUrl =
+        getDefaultOpenRouterBaseUrl(body.harnessType) || DEFAULT_OPENROUTER_OPENAI_BASE_URL;
     }
 
     if (!deps.runnerHub || !deps.runnerHub.hasOnlineRunner()) {

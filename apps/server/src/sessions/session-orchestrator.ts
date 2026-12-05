@@ -5,6 +5,8 @@ import {
   demotePendingTextToNote,
   finalizeTurnActivity,
   formatProviderModelOverride,
+  getDefaultOpenRouterBaseUrl,
+  isOpenRouterProvider,
   parseRoutingOverride,
   upsertActivityToolCall,
   upsertActivityToolResult,
@@ -294,12 +296,14 @@ function buildProviderEnv(
     }
   }
   if (creds?.apiKey) {
-    if (
-      provider.baseUrl?.toLowerCase().includes('openrouter.ai') ||
-      provider.id.toLowerCase().includes('openrouter')
-    ) {
+    if (isOpenRouterProvider(provider)) {
       env['OPENROUTER_API_KEY'] ??= creds.apiKey;
-      env['OPENAI_API_KEY'] ??= creds.apiKey;
+      if (provider.harnessType === 'claude') {
+        env['ANTHROPIC_AUTH_TOKEN'] ??= creds.apiKey;
+        env['ANTHROPIC_API_KEY'] ??= '';
+      } else {
+        env['OPENAI_API_KEY'] ??= creds.apiKey;
+      }
     } else if (provider.harnessType === 'claude') {
       env['ANTHROPIC_API_KEY'] ??= creds.apiKey;
     } else if (provider.harnessType === 'codex') {
@@ -1524,6 +1528,12 @@ export class SessionOrchestrator {
         return 'failed';
       }
 
+      const effectiveBaseUrl =
+        provider.baseUrl?.trim() ||
+        (provider.kind === 'openrouter'
+          ? getDefaultOpenRouterBaseUrl(provider.harnessType)
+          : null);
+
       let effectiveCommandPrefix = provider.commandPrefix;
       let companionHealthCommand: string[] | undefined;
       if (provider.companionId && this.deps.companionStore) {
@@ -1532,7 +1542,7 @@ export class SessionOrchestrator {
           if (effectiveCommandPrefix.length === 0 && linked.binary) {
             effectiveCommandPrefix = [linked.binary];
           }
-          if (!provider.baseUrl?.trim()) {
+          if (!effectiveBaseUrl) {
             companionHealthCommand = resolveCompanionHealthCommand(linked);
           }
         }
@@ -1552,7 +1562,7 @@ export class SessionOrchestrator {
           model: effectiveModel,
           tier: selection.tier,
           phase: session.phase,
-          baseUrl: provider.baseUrl,
+          baseUrl: effectiveBaseUrl,
           resuming: Boolean(externalSessionId),
           pinnedProvider: Boolean(selection.pinnedProvider),
           failoverAttempt,
@@ -1588,7 +1598,7 @@ export class SessionOrchestrator {
             ...(provider.maxAutopilotContinues != null
               ? { maxAutopilotContinues: provider.maxAutopilotContinues }
               : {}),
-            baseUrl: provider.baseUrl,
+            baseUrl: effectiveBaseUrl,
             ...(companionHealthCommand && companionHealthCommand.length > 0
               ? { healthCheckCommand: companionHealthCommand }
               : {}),

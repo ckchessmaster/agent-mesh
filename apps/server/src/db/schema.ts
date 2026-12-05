@@ -21,6 +21,7 @@ import type {
   ProjectContextSelection,
   ProjectLink,
   ProviderHealthState,
+  ProviderKind,
   ProviderQuotaUnit,
   QuotaConfig,
   ScheduleWindow,
@@ -112,6 +113,7 @@ export const providerAccounts = pgTable(
   {
     id: text('id').primaryKey(),
     name: text('name').notNull(),
+    kind: text('kind').$type<ProviderKind>().notNull().default('cli'),
     harnessType: text('harness_type').$type<HarnessType>().notNull(),
     baseUrl: text('base_url'),
     modelId: text('model_id').notNull(),
