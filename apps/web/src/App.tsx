@@ -1235,7 +1235,7 @@ function WorkspaceShell() {
           projects={projects}
           defaultProjectId={newSessionState.defaultProjectId}
           repos={repos}
-          defaultRepoId={activeSession?.repoId ?? null}
+          defaultRepoId={null}
           providerStatuses={providerStatuses}
           policy={routingPolicy}
           onClose={() => setNewSessionState({ open: false, defaultProjectId: null })}
