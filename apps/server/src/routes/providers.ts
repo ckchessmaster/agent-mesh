@@ -576,6 +576,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
     if (!deleted) {
       return reply.code(404).send({ error: 'not_found', message: 'Provider account not found' });
     }
+    await deps.policyStore.removeProviderReferences(request.params.id);
     deps.openRouterPoller.clearCache(request.params.id);
     providerQuotaService.clearCache(request.params.id);
     await syncProviderProbesBestEffort();

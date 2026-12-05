@@ -726,6 +726,19 @@ export class ApiClient {
     return res.session;
   }
 
+  retryLastTurn(
+    id: string,
+    input: { tier?: RoutingTier; routingOverride?: string | null } = {},
+  ): Promise<{ session: SessionDto; turnId: string | null; queued: boolean }> {
+    return this.request<{ session: SessionDto; turnId: string | null; queued: boolean }>(
+      `/api/sessions/${encodeURIComponent(id)}/retry`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
   cancelSession(id: string, reason?: string): Promise<{ cancelled: boolean }> {
     return this.request<{ cancelled: boolean }>(
       `/api/sessions/${encodeURIComponent(id)}/cancel`,

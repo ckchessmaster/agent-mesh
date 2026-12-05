@@ -1,5 +1,16 @@
-import { RoutingTierSchema, SessionPhaseSchema } from '@agentmesh/shared';
-import type { RoutingTier, SessionPhase } from '@agentmesh/shared';
+import {
+  FailoverConfigSchema,
+  normalizeRoutingTier,
+  RoutingModeDefaultsSchema,
+  RoutingTierInputSchema,
+  RoutingTierSchema,
+} from '@agentmesh/shared';
+import type {
+  FailoverConfig,
+  RoutingModeDefaults,
+  RoutingTier,
+  RoutingTierTarget,
+} from '@agentmesh/shared';
 import { eq } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Database } from '../db/index.js';
@@ -8,47 +19,43 @@ import type { RoutingPolicyRow, WorkHoursOverride } from '../db/schema.js';
 
 export const WorkHoursOverrideSchema = z.enum(['auto', 'force_on', 'force_off']);
 
-export const EscalationConfigSchema = z.object({
-  enabled: z.boolean().default(true),
-  consecutiveFailureThreshold: z.number().int().min(1).max(20).default(2),
-  escalateToTier: RoutingTierSchema.default('heavy'),
-  maxFailoverHops: z.number().int().min(0).max(10).default(3),
-});
-export type EscalationConfig = z.infer<typeof EscalationConfigSchema>;
+export type RoutingTiersMap = Record<RoutingTier, RoutingTierTarget[]>;
 
-export type RoutingTiersMap = Record<RoutingTier, string[]>;
-export type RoutingPhaseMap = Record<SessionPhase, RoutingTier>;
+export const RoutingTierTargetInputSchema = z.object({
+  providerId: z.string().trim().min(1),
+  modelId: z
+    .string()
+    .trim()
+    .optional()
+    .transform((val) => (val && val.length > 0 ? val : undefined)),
+});
 
 export const RoutingTiersMapSchema = z.object({
-  heavy: z.array(z.string().min(1)).default([]),
-  workhorse: z.array(z.string().min(1)).default([]),
-  'local-fast': z.array(z.string().min(1)).default([]),
-  budget: z.array(z.string().min(1)).default([]),
+  high: z.array(RoutingTierTargetInputSchema).default([]),
+  medium: z.array(RoutingTierTargetInputSchema).default([]),
+  low: z.array(RoutingTierTargetInputSchema).default([]),
 });
 
-export const RoutingPhaseMapSchema = z.object({
-  chat: RoutingTierSchema.default('local-fast'),
-  grill_me: RoutingTierSchema.default('heavy'),
-  triage: RoutingTierSchema.default('heavy'),
-  implement: RoutingTierSchema.default('workhorse'),
-  ci_fix: RoutingTierSchema.default('local-fast'),
-  ship: RoutingTierSchema.default('local-fast'),
-  qa: RoutingTierSchema.default('local-fast'),
+export const RoutingModeDefaultsInputSchema = z.object({
+  plan: RoutingTierInputSchema.default('high'),
+  chat: RoutingTierInputSchema.default('medium'),
 });
+
+export const FailoverConfigInputSchema = FailoverConfigSchema;
 
 export const UpdateRoutingPolicyBodySchema = z.object({
   name: z.string().min(1).max(200).optional(),
   tiers: RoutingTiersMapSchema.partial().optional(),
-  phaseMap: RoutingPhaseMapSchema.partial().optional(),
-  escalationConfig: EscalationConfigSchema.partial().optional(),
+  modeDefaults: RoutingModeDefaultsInputSchema.partial().optional(),
+  failoverConfig: FailoverConfigInputSchema.partial().optional(),
   workHoursOverride: WorkHoursOverrideSchema.optional(),
 });
 export type UpdateRoutingPolicyBody = z.infer<typeof UpdateRoutingPolicyBodySchema>;
 
 export interface RoutingPolicyConfig {
   tiers: RoutingTiersMap;
-  phaseMap: RoutingPhaseMap;
-  escalationConfig: EscalationConfig;
+  modeDefaults: RoutingModeDefaults;
+  failoverConfig: FailoverConfig;
   workHoursOverride: WorkHoursOverride;
 }
 
@@ -64,28 +71,53 @@ export const DEFAULT_POLICY_ID = 'default';
 
 export const DEFAULT_ROUTING_POLICY_CONFIG: RoutingPolicyConfig = {
   tiers: {
-    heavy: ['antigravity', 'copilot', 'openrouter-frontier'],
-    workhorse: ['copilot', 'spence-qwen', 'openrouter-deepseek', 'antigravity'],
-    'local-fast': ['spence-qwen', 'openrouter-deepseek', 'copilot', 'antigravity'],
-    budget: ['openrouter-deepseek', 'spence-qwen', 'copilot', 'antigravity'],
+    high: [],
+    medium: [],
+    low: [],
   },
-  phaseMap: {
-    grill_me: 'heavy',
-    triage: 'heavy',
-    implement: 'workhorse',
-    ci_fix: 'local-fast',
-    ship: 'local-fast',
-    qa: 'local-fast',
-    chat: 'local-fast',
+  modeDefaults: {
+    plan: 'high',
+    chat: 'medium',
   },
-  escalationConfig: {
-    enabled: true,
-    consecutiveFailureThreshold: 2,
-    escalateToTier: 'heavy',
+  failoverConfig: {
+    allowCrossTierFallback: true,
     maxFailoverHops: 3,
   },
   workHoursOverride: 'auto',
 };
+
+function dedupeTierTargets(targets: RoutingTierTarget[]): RoutingTierTarget[] {
+  const seen = new Set<string>();
+  const result: RoutingTierTarget[] = [];
+  for (const target of targets) {
+    const providerId = target.providerId.trim();
+    if (!providerId) continue;
+    const modelId = target.modelId?.trim() || undefined;
+    const key = `${providerId}::${modelId ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(modelId ? { providerId, modelId } : { providerId });
+  }
+  return result;
+}
+
+function parseRawTierTargetList(raw: unknown): RoutingTierTarget[] {
+  if (!Array.isArray(raw)) return [];
+  const parsed: RoutingTierTarget[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const pid = item.trim();
+      if (pid) parsed.push({ providerId: pid });
+    } else if (item && typeof item === 'object') {
+      const obj = item as { providerId?: unknown; modelId?: unknown };
+      const pid = typeof obj.providerId === 'string' ? obj.providerId.trim() : '';
+      if (!pid) continue;
+      const mid = typeof obj.modelId === 'string' ? obj.modelId.trim() : '';
+      parsed.push(mid ? { providerId: pid, modelId: mid } : { providerId: pid });
+    }
+  }
+  return dedupeTierTargets(parsed);
+}
 
 export function normalizeRoutingPolicyConfig(raw: {
   tiersJson?: Record<string, unknown>;
@@ -94,36 +126,54 @@ export function normalizeRoutingPolicyConfig(raw: {
   workHoursOverride?: WorkHoursOverride;
 }): RoutingPolicyConfig {
   const tiers: RoutingTiersMap = {
-    heavy: [...DEFAULT_ROUTING_POLICY_CONFIG.tiers.heavy],
-    workhorse: [...DEFAULT_ROUTING_POLICY_CONFIG.tiers.workhorse],
-    'local-fast': [...DEFAULT_ROUTING_POLICY_CONFIG.tiers['local-fast']],
-    budget: [...DEFAULT_ROUTING_POLICY_CONFIG.tiers.budget],
+    high: [],
+    medium: [],
+    low: [],
   };
 
   if (raw.tiersJson && typeof raw.tiersJson === 'object') {
-    for (const tier of RoutingTierSchema.options) {
-      const candidate = raw.tiersJson[tier];
-      if (Array.isArray(candidate)) {
-        tiers[tier] = candidate.filter((item): item is string => typeof item === 'string' && item.length > 0);
+    const hasCanonical = RoutingTierSchema.options.some((t) =>
+      Object.prototype.hasOwnProperty.call(raw.tiersJson, t),
+    );
+    if (hasCanonical) {
+      for (const tier of RoutingTierSchema.options) {
+        tiers[tier] = parseRawTierTargetList(raw.tiersJson[tier]);
       }
+    } else {
+      // Transparent migration from legacy heavy / workhorse / local-fast / budget keys
+      tiers.high = parseRawTierTargetList(raw.tiersJson['heavy']);
+      tiers.medium = parseRawTierTargetList(raw.tiersJson['workhorse']);
+      tiers.low = dedupeTierTargets([
+        ...parseRawTierTargetList(raw.tiersJson['local-fast']),
+        ...parseRawTierTargetList(raw.tiersJson['budget']),
+      ]);
     }
   }
 
-  const phaseMap: RoutingPhaseMap = { ...DEFAULT_ROUTING_POLICY_CONFIG.phaseMap };
+  const modeDefaults: RoutingModeDefaults = { ...DEFAULT_ROUTING_POLICY_CONFIG.modeDefaults };
   if (raw.phaseMapJson && typeof raw.phaseMapJson === 'object') {
-    for (const phase of SessionPhaseSchema.options) {
-      const candidate = raw.phaseMapJson[phase];
-      const parsed = RoutingTierSchema.safeParse(candidate);
-      if (parsed.success) {
-        phaseMap[phase] = parsed.data;
-      }
+    const rawPlan =
+      raw.phaseMapJson['plan'] ??
+      raw.phaseMapJson['grill_me'] ??
+      raw.phaseMapJson['triage'];
+    const parsedPlan = typeof rawPlan === 'string' ? normalizeRoutingTier(rawPlan) : null;
+    if (parsedPlan) {
+      modeDefaults.plan = parsedPlan;
+    }
+
+    const rawChat =
+      raw.phaseMapJson['chat'] ??
+      raw.phaseMapJson['implement'];
+    const parsedChat = typeof rawChat === 'string' ? normalizeRoutingTier(rawChat) : null;
+    if (parsedChat) {
+      modeDefaults.chat = parsedChat;
     }
   }
 
-  const parsedEscalation = EscalationConfigSchema.safeParse(raw.escalationConfigJson ?? {});
-  const escalationConfig: EscalationConfig = parsedEscalation.success
-    ? parsedEscalation.data
-    : { ...DEFAULT_ROUTING_POLICY_CONFIG.escalationConfig };
+  const parsedFailover = FailoverConfigSchema.safeParse(raw.escalationConfigJson ?? {});
+  const failoverConfig: FailoverConfig = parsedFailover.success
+    ? parsedFailover.data
+    : { ...DEFAULT_ROUTING_POLICY_CONFIG.failoverConfig };
 
   const workHoursOverride: WorkHoursOverride = WorkHoursOverrideSchema.safeParse(
     raw.workHoursOverride,
@@ -133,9 +183,24 @@ export function normalizeRoutingPolicyConfig(raw: {
 
   return {
     tiers,
-    phaseMap,
-    escalationConfig,
+    modeDefaults,
+    failoverConfig,
     workHoursOverride,
+  };
+}
+
+export function pruneRoutingPolicyConfig<T extends RoutingPolicyConfig>(
+  config: T,
+  validProviderIds: ReadonlySet<string>,
+): T {
+  const tiers: RoutingTiersMap = {
+    high: config.tiers.high.filter((t) => validProviderIds.has(t.providerId)),
+    medium: config.tiers.medium.filter((t) => validProviderIds.has(t.providerId)),
+    low: config.tiers.low.filter((t) => validProviderIds.has(t.providerId)),
+  };
+  return {
+    ...config,
+    tiers,
   };
 }
 
@@ -161,6 +226,7 @@ export interface RoutingPolicyStore {
   getDefault(): Promise<RoutingPolicyDto>;
   updateDefault(input: UpdateRoutingPolicyBody): Promise<RoutingPolicyDto>;
   setWorkHoursOverride(override: WorkHoursOverride): Promise<RoutingPolicyDto>;
+  removeProviderReferences(providerId: string): Promise<RoutingPolicyDto>;
   getById(id: string): Promise<RoutingPolicyDto | null>;
 }
 
@@ -183,11 +249,11 @@ export class DrizzleRoutingPolicyStore implements RoutingPolicyStore {
       .insert(routingPolicies)
       .values({
         id: DEFAULT_POLICY_ID,
-        name: 'Default Phase-Aware Policy',
+        name: 'Default Tier Routing Policy',
         isDefault: true,
         tiersJson: DEFAULT_ROUTING_POLICY_CONFIG.tiers,
-        phaseMapJson: DEFAULT_ROUTING_POLICY_CONFIG.phaseMap,
-        escalationConfigJson: DEFAULT_ROUTING_POLICY_CONFIG.escalationConfig,
+        phaseMapJson: DEFAULT_ROUTING_POLICY_CONFIG.modeDefaults,
+        escalationConfigJson: DEFAULT_ROUTING_POLICY_CONFIG.failoverConfig,
         workHoursOverride: DEFAULT_ROUTING_POLICY_CONFIG.workHoursOverride,
         createdAt: now,
         updatedAt: now,
@@ -213,17 +279,18 @@ export class DrizzleRoutingPolicyStore implements RoutingPolicyStore {
   async updateDefault(input: UpdateRoutingPolicyBody): Promise<RoutingPolicyDto> {
     const current = await this.getDefault();
     const nextTiers: RoutingTiersMap = {
-      ...current.tiers,
-      ...(input.tiers ?? {}),
+      high: dedupeTierTargets(input.tiers?.high ?? current.tiers.high),
+      medium: dedupeTierTargets(input.tiers?.medium ?? current.tiers.medium),
+      low: dedupeTierTargets(input.tiers?.low ?? current.tiers.low),
     };
-    const nextPhaseMap: RoutingPhaseMap = {
-      ...current.phaseMap,
-      ...(input.phaseMap ?? {}),
-    };
-    const nextEscalation: EscalationConfig = {
-      ...current.escalationConfig,
-      ...(input.escalationConfig ?? {}),
-    };
+    const nextModeDefaults: RoutingModeDefaults = RoutingModeDefaultsSchema.parse({
+      ...current.modeDefaults,
+      ...(input.modeDefaults ?? {}),
+    });
+    const nextFailover: FailoverConfig = FailoverConfigSchema.parse({
+      ...current.failoverConfig,
+      ...(input.failoverConfig ?? {}),
+    });
     const nextOverride = input.workHoursOverride ?? current.workHoursOverride;
     const nextName = input.name ?? current.name;
 
@@ -232,8 +299,8 @@ export class DrizzleRoutingPolicyStore implements RoutingPolicyStore {
       .set({
         name: nextName,
         tiersJson: nextTiers,
-        phaseMapJson: nextPhaseMap,
-        escalationConfigJson: nextEscalation,
+        phaseMapJson: nextModeDefaults,
+        escalationConfigJson: nextFailover,
         workHoursOverride: nextOverride,
         updatedAt: new Date(),
       })
@@ -249,6 +316,23 @@ export class DrizzleRoutingPolicyStore implements RoutingPolicyStore {
 
   async setWorkHoursOverride(override: WorkHoursOverride): Promise<RoutingPolicyDto> {
     return this.updateDefault({ workHoursOverride: override });
+  }
+
+  async removeProviderReferences(providerId: string): Promise<RoutingPolicyDto> {
+    const current = await this.getDefault();
+    const nextTiers: RoutingTiersMap = {
+      high: current.tiers.high.filter((t) => t.providerId !== providerId),
+      medium: current.tiers.medium.filter((t) => t.providerId !== providerId),
+      low: current.tiers.low.filter((t) => t.providerId !== providerId),
+    };
+    const changed =
+      nextTiers.high.length !== current.tiers.high.length ||
+      nextTiers.medium.length !== current.tiers.medium.length ||
+      nextTiers.low.length !== current.tiers.low.length;
+    if (!changed) {
+      return current;
+    }
+    return this.updateDefault({ tiers: nextTiers });
   }
 
   async getById(id: string): Promise<RoutingPolicyDto | null> {
@@ -272,16 +356,15 @@ export class InMemoryRoutingPolicyStore implements RoutingPolicyStore {
     const now = new Date().toISOString();
     const seed: RoutingPolicyDto = {
       id: DEFAULT_POLICY_ID,
-      name: 'Default Phase-Aware Policy',
+      name: 'Default Tier Routing Policy',
       isDefault: true,
       tiers: {
-        heavy: [...DEFAULT_ROUTING_POLICY_CONFIG.tiers.heavy],
-        workhorse: [...DEFAULT_ROUTING_POLICY_CONFIG.tiers.workhorse],
-        'local-fast': [...DEFAULT_ROUTING_POLICY_CONFIG.tiers['local-fast']],
-        budget: [...DEFAULT_ROUTING_POLICY_CONFIG.tiers.budget],
+        high: [],
+        medium: [],
+        low: [],
       },
-      phaseMap: { ...DEFAULT_ROUTING_POLICY_CONFIG.phaseMap },
-      escalationConfig: { ...DEFAULT_ROUTING_POLICY_CONFIG.escalationConfig },
+      modeDefaults: { ...DEFAULT_ROUTING_POLICY_CONFIG.modeDefaults },
+      failoverConfig: { ...DEFAULT_ROUTING_POLICY_CONFIG.failoverConfig },
       workHoursOverride: DEFAULT_ROUTING_POLICY_CONFIG.workHoursOverride,
       createdAt: now,
       updatedAt: now,
@@ -300,17 +383,18 @@ export class InMemoryRoutingPolicyStore implements RoutingPolicyStore {
       ...current,
       name: input.name ?? current.name,
       tiers: {
-        ...current.tiers,
-        ...(input.tiers ?? {}),
+        high: dedupeTierTargets(input.tiers?.high ?? current.tiers.high),
+        medium: dedupeTierTargets(input.tiers?.medium ?? current.tiers.medium),
+        low: dedupeTierTargets(input.tiers?.low ?? current.tiers.low),
       },
-      phaseMap: {
-        ...current.phaseMap,
-        ...(input.phaseMap ?? {}),
-      },
-      escalationConfig: {
-        ...current.escalationConfig,
-        ...(input.escalationConfig ?? {}),
-      },
+      modeDefaults: RoutingModeDefaultsSchema.parse({
+        ...current.modeDefaults,
+        ...(input.modeDefaults ?? {}),
+      }),
+      failoverConfig: FailoverConfigSchema.parse({
+        ...current.failoverConfig,
+        ...(input.failoverConfig ?? {}),
+      }),
       workHoursOverride: input.workHoursOverride ?? current.workHoursOverride,
       updatedAt: new Date().toISOString(),
     };
@@ -320,6 +404,16 @@ export class InMemoryRoutingPolicyStore implements RoutingPolicyStore {
 
   async setWorkHoursOverride(override: WorkHoursOverride): Promise<RoutingPolicyDto> {
     return this.updateDefault({ workHoursOverride: override });
+  }
+
+  async removeProviderReferences(providerId: string): Promise<RoutingPolicyDto> {
+    const current = this.ensureDefault();
+    const nextTiers: RoutingTiersMap = {
+      high: current.tiers.high.filter((t) => t.providerId !== providerId),
+      medium: current.tiers.medium.filter((t) => t.providerId !== providerId),
+      low: current.tiers.low.filter((t) => t.providerId !== providerId),
+    };
+    return this.updateDefault({ tiers: nextTiers });
   }
 
   async getById(id: string): Promise<RoutingPolicyDto | null> {

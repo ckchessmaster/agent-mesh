@@ -22,7 +22,7 @@ export const TurnStartedEventSchema = BaseTurnEventSchema.extend({
   type: z.literal('turn_started'),
   harness: HarnessTypeSchema,
   accountId: z.string().min(1),
-  model: z.string().min(1),
+  model: z.string(),
   tier: RoutingTierSchema,
   phase: SessionPhaseSchema,
   resumedExternalSessionId: z.string().nullable().optional(),
@@ -45,7 +45,7 @@ export const AssistantMessageEventSchema = BaseTurnEventSchema.extend({
   turnDurationMs: z.number().int().nonnegative().nullable().optional(),
   harness: HarnessTypeSchema,
   accountId: z.string().min(1),
-  model: z.string().min(1),
+  model: z.string(),
 });
 
 export const ThoughtDeltaEventSchema = BaseTurnEventSchema.extend({
@@ -86,7 +86,7 @@ export const ModelSwitchedEventSchema = BaseTurnEventSchema.extend({
   fromHarness: HarnessTypeSchema.nullable().optional(),
   toHarness: HarnessTypeSchema,
   fromModel: z.string().nullable().optional(),
-  toModel: z.string().min(1),
+  toModel: z.string(),
   reason: z.string().min(1),
 });
 
@@ -107,7 +107,7 @@ export const UsageRecordedEventSchema = BaseTurnEventSchema.extend({
   accountId: z.string().min(1),
   harness: HarnessTypeSchema,
   tier: RoutingTierSchema,
-  model: z.string().min(1),
+  model: z.string(),
   inputTokens: z.number().int().nonnegative(),
   outputTokens: z.number().int().nonnegative(),
   cacheReadTokens: z.number().int().nonnegative().optional(),

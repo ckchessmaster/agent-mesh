@@ -1,10 +1,12 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
+  pruneRoutingPolicyConfig,
   UpdateRoutingPolicyBodySchema,
   WorkHoursOverrideSchema,
 } from '../routing/policy-store.js';
 import type { RoutingPolicyStore } from '../routing/policy-store.js';
+import type { ProviderAccountStore } from '../routing/provider-store.js';
 import type { UsageLedgerStore } from '../routing/usage-store.js';
 
 const WorkHoursToggleBodySchema = z
@@ -25,6 +27,7 @@ const UsageQuerySchema = z.object({
 
 export interface RoutingRoutesDeps {
   policyStore: RoutingPolicyStore;
+  providerStore?: ProviderAccountStore;
   usageStore: UsageLedgerStore;
   now?: () => Date;
 }
@@ -34,6 +37,11 @@ export function registerRoutingRoutes(app: FastifyInstance, deps: RoutingRoutesD
 
   app.get('/api/routing/policy', async () => {
     const policy = await deps.policyStore.getDefault();
+    if (deps.providerStore) {
+      const providers = await deps.providerStore.list();
+      const validIds = new Set(providers.map((p) => p.id));
+      return { policy: pruneRoutingPolicyConfig(policy, validIds) };
+    }
     return { policy };
   });
 

@@ -7,8 +7,86 @@ import { z } from 'zod';
 export const HarnessTypeSchema = z.enum(['agy', 'copilot', 'claude', 'codex']);
 export type HarnessType = z.infer<typeof HarnessTypeSchema>;
 
-export const RoutingTierSchema = z.enum(['heavy', 'workhorse', 'local-fast', 'budget']);
+export const RoutingTierSchema = z.enum(['high', 'medium', 'low']);
 export type RoutingTier = z.infer<typeof RoutingTierSchema>;
+
+export const LegacyRoutingTierSchema = z.enum(['heavy', 'workhorse', 'local-fast', 'budget']);
+export type LegacyRoutingTier = z.infer<typeof LegacyRoutingTierSchema>;
+
+export function normalizeRoutingTier(value: string | null | undefined): RoutingTier | null {
+  if (!value) return null;
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed === 'high' || trimmed === 'heavy') return 'high';
+  if (trimmed === 'medium' || trimmed === 'workhorse') return 'medium';
+  if (trimmed === 'low' || trimmed === 'local-fast' || trimmed === 'budget') return 'low';
+  return null;
+}
+
+export const RoutingTierInputSchema = z.string().transform((val, ctx) => {
+  const normalized = normalizeRoutingTier(val);
+  if (!normalized) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `Invalid routing tier "${val}". Expected high, medium, or low.`,
+    });
+    return z.NEVER;
+  }
+  return normalized;
+});
+
+export const RoutingTierTargetSchema = z.object({
+  providerId: z.string().min(1),
+  modelId: z.string().min(1).optional(),
+});
+export type RoutingTierTarget = z.infer<typeof RoutingTierTargetSchema>;
+
+export const RoutingModeDefaultsSchema = z.object({
+  plan: RoutingTierSchema.default('high'),
+  chat: RoutingTierSchema.default('medium'),
+});
+export type RoutingModeDefaults = z.infer<typeof RoutingModeDefaultsSchema>;
+
+export const FailoverConfigSchema = z.object({
+  allowCrossTierFallback: z.boolean().default(true),
+  maxFailoverHops: z.number().int().min(0).max(10).default(3),
+});
+export type FailoverConfig = z.infer<typeof FailoverConfigSchema>;
+
+export const PROVIDER_MODEL_SEPARATOR = '::';
+
+export function formatProviderModelOverride(
+  providerId: string,
+  modelId?: string | null,
+): string {
+  const pid = providerId.trim();
+  const mid = modelId?.trim() ?? '';
+  return mid.length > 0 ? `${pid}${PROVIDER_MODEL_SEPARATOR}${mid}` : pid;
+}
+
+export type ParsedRoutingOverride =
+  | { kind: 'auto' }
+  | { kind: 'tier'; tier: RoutingTier }
+  | { kind: 'target'; providerId: string; modelId: string | null };
+
+export function parseRoutingOverride(raw: string | null | undefined): ParsedRoutingOverride {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) {
+    return { kind: 'auto' };
+  }
+  const tier = normalizeRoutingTier(trimmed);
+  if (tier) {
+    return { kind: 'tier', tier };
+  }
+  const sepIdx = trimmed.indexOf(PROVIDER_MODEL_SEPARATOR);
+  if (sepIdx >= 0) {
+    const providerId = trimmed.slice(0, sepIdx).trim();
+    const modelId = trimmed.slice(sepIdx + PROVIDER_MODEL_SEPARATOR.length).trim() || null;
+    if (providerId) {
+      return { kind: 'target', providerId, modelId };
+    }
+  }
+  return { kind: 'target', providerId: trimmed, modelId: null };
+}
 
 export const SessionModeSchema = z.enum(['interactive', 'grill_me', 'autopilot']);
 export type SessionMode = z.infer<typeof SessionModeSchema>;
@@ -317,7 +395,7 @@ export const RoutingPolicySchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   description: z.string().nullable().optional(),
-  defaultTier: RoutingTierSchema.default('workhorse'),
+  defaultTier: RoutingTierSchema.default('medium'),
   phaseRules: z.array(RoutingPhaseRuleSchema).default([]),
   preferLocalWhenAvailable: z.boolean().default(false),
   maxFailoversPerTurn: z.number().int().min(0).max(10).default(3),

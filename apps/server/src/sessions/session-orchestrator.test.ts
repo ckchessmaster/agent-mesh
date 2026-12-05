@@ -238,6 +238,25 @@ async function seedStandardRepoAndProviders(
     expect(JSON.stringify(res.json())).not.toContain('secret');
   }
 
+  const policyRes = await app.inject({
+    method: 'PUT',
+    url: '/api/routing/policy',
+    headers,
+    payload: {
+      tiers: {
+        high: [{ providerId: 'antigravity' }, { providerId: 'copilot' }],
+        medium: [
+          { providerId: 'spence-qwen' },
+          { providerId: 'openrouter-deepseek' },
+          { providerId: 'copilot' },
+          { providerId: 'antigravity' },
+        ],
+        low: [{ providerId: 'spence-qwen' }, { providerId: 'openrouter-deepseek' }],
+      },
+    },
+  });
+  expect(policyRes.statusCode).toBe(200);
+
   return repo;
 }
 
@@ -742,7 +761,7 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
       method: 'POST',
       url: `/api/sessions/${sessionId}/autopilot`,
       headers,
-      payload: { tier: 'workhorse', prompt: 'Include unit tests' },
+      payload: { tier: 'medium', prompt: 'Include unit tests' },
     });
     expect(autoRes.statusCode).toBe(202);
     await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
@@ -750,7 +769,8 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     const autoDispatch = mockRunner.dispatches[2]!.input;
     expect(autoDispatch.mode).toBe('autopilot');
     expect(autoDispatch.phase).toBe('implement');
-    expect(autoDispatch.accountId).toBe('copilot'); // workhorse during work hours
+    expect(autoDispatch.accountId).toBe('spence-qwen');
+    expect(autoDispatch.tier).toBe('medium');
     expect(autoDispatch.prompt).toContain('Use Stripe');
     expect(autoDispatch.prompt).toContain('Include unit tests');
 
@@ -953,12 +973,15 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
       headers,
       payload: {
         name: 'Custom Policy',
-        escalationConfig: { consecutiveFailureThreshold: 3 },
+        failoverConfig: { allowCrossTierFallback: false, maxFailoverHops: 4 },
       },
     });
     expect(putPolicy.statusCode).toBe(200);
     expect(putPolicy.json().policy.name).toBe('Custom Policy');
-    expect(putPolicy.json().policy.escalationConfig.consecutiveFailureThreshold).toBe(3);
+    expect(putPolicy.json().policy.failoverConfig).toEqual({
+      allowCrossTierFallback: false,
+      maxFailoverHops: 4,
+    });
 
     // Create session & connect real HTTP SSE stream with ?token= query auth
     const sessRes = await app.inject({
@@ -2137,6 +2160,140 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     });
 
     ws.close();
+    await app.close();
+  });
+
+  it('dispatches per-tier model overrides, prunes deleted providers from policy, and retries failed turns on High', async () => {
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      if (input.accountId === 'spence-qwen' && input.model === 'failing-model') {
+        return {
+          type: 'turn_result',
+          requestId: 'req-fail',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'failed',
+          error: 'Model failed',
+          errorCode: 'process_error',
+          durationMs: 50,
+        };
+      }
+      return {
+        type: 'turn_result',
+        requestId: 'req-ok',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: `Ran ${input.accountId} with ${input.model}`,
+        durationMs: 80,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    await app.ready();
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    // Configure antigravity with different models in high vs low, plus a dangling provider ref
+    await app.inject({
+      method: 'PUT',
+      url: '/api/routing/policy',
+      headers,
+      payload: {
+        tiers: {
+          high: [{ providerId: 'antigravity', modelId: 'gemini-2.5-pro' }],
+          medium: [{ providerId: 'spence-qwen', modelId: 'failing-model' }],
+          low: [
+            { providerId: 'antigravity', modelId: 'gemini-2.5-flash' },
+            { providerId: 'nonexistent-placeholder' },
+          ],
+        },
+        failoverConfig: { allowCrossTierFallback: false },
+      },
+    });
+
+    // GET /api/routing/policy automatically strips nonexistent provider IDs
+    const getPolicyRes = await app.inject({
+      method: 'GET',
+      url: '/api/routing/policy',
+      headers,
+    });
+    expect(getPolicyRes.statusCode).toBe(200);
+    expect(getPolicyRes.json().policy.tiers.low).toEqual([
+      { providerId: 'antigravity', modelId: 'gemini-2.5-flash' },
+    ]);
+
+    // Deleting a provider prunes it from the stored routing policy
+    await app.inject({
+      method: 'DELETE',
+      url: '/api/providers/copilot',
+      headers,
+    });
+    const policyAfterDelete = await app.ctx.policyStore.getDefault();
+    expect(
+      policyAfterDelete.tiers.high.some((t) => t.providerId === 'copilot'),
+    ).toBe(false);
+
+    // Session runs on medium (spence-qwen + failing-model) and fails cleanly
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: { repoId: repo.id, title: 'Retry on High test', mode: 'autopilot', phase: 'chat' },
+    });
+    const sessionId = sessRes.json().session.id as string;
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Solve tricky bug' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    expect(mockRunner.dispatches).toHaveLength(1);
+    expect(mockRunner.dispatches[0]!.input.accountId).toBe('spence-qwen');
+    expect(mockRunner.dispatches[0]!.input.model).toBe('failing-model');
+
+    const failedDetail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    expect(failedDetail.json().session.status).toBe('error');
+
+    // Retry on High via POST /api/sessions/:id/retry
+    const retryRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/retry`,
+      headers,
+      payload: { tier: 'high' },
+    });
+    expect(retryRes.statusCode).toBe(202);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    expect(mockRunner.dispatches).toHaveLength(2);
+    expect(mockRunner.dispatches[1]!.input.accountId).toBe('antigravity');
+    expect(mockRunner.dispatches[1]!.input.model).toBe('gemini-2.5-pro');
+    expect(mockRunner.dispatches[1]!.input.tier).toBe('high');
+
+    const retriedDetail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    expect(retriedDetail.json().session.status).toBe('idle');
+    // User message was NOT duplicated
+    const userMsgs = retriedDetail
+      .json()
+      .messages.filter((m: { role: string }) => m.role === 'user');
+    expect(userMsgs).toHaveLength(1);
+    const assistantMsg = retriedDetail
+      .json()
+      .messages.find((m: { role: string }) => m.role === 'assistant');
+    expect(assistantMsg.modelId).toBe('gemini-2.5-pro');
+
     await app.close();
   });
 });

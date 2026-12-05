@@ -19,6 +19,7 @@ import type {
   ProjectDto,
   ProviderStatusItem,
   RepoDto,
+  RoutingPolicyDto,
   SessionDto,
 } from '../api/types';
 import { buildRoutingOptions } from '../utils/composer';
@@ -30,6 +31,7 @@ export interface BatchDispatchModalProps {
   repos: RepoDto[];
   defaultRepoId: string | null;
   providerStatuses: ProviderStatusItem[];
+  policy?: RoutingPolicyDto | null;
   onClose: () => void;
   onDispatched: (sessions: SessionDto[]) => void;
 }
@@ -40,6 +42,7 @@ export function BatchDispatchModal({
   repos,
   defaultRepoId,
   providerStatuses,
+  policy = null,
   onClose,
   onDispatched,
 }: BatchDispatchModalProps) {
@@ -72,7 +75,7 @@ export function BatchDispatchModal({
   const [dispatching, setDispatching] = useState(false);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
 
-  const routingOptions = buildRoutingOptions(providerStatuses);
+  const routingOptions = buildRoutingOptions(providerStatuses, policy);
 
   const loadIssues = async (targetRepoId: string) => {
     if (!targetRepoId) return;

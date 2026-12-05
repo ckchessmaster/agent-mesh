@@ -3,7 +3,7 @@ import {
   ArtifactKindSchema,
   AttachmentSchema,
   ProjectContextSelectionSchema,
-  RoutingTierSchema,
+  RoutingTierInputSchema,
   SessionModeSchema,
   SessionPhaseSchema,
   SessionStatusSchema,
@@ -18,6 +18,7 @@ import type { SessionEventBus, SessionEventEnvelope } from '../sessions/event-bu
 import {
   BranchRolloverError,
   DirtyWorktreeError,
+  NoUserMessageToRetryError,
   ProjectNotFoundError,
   RepoNotFoundError,
   RepoRequiredError,
@@ -68,7 +69,7 @@ const SendMessageBodySchema = z.object({
 
 const ExecuteAutopilotBodySchema = z
   .object({
-    tier: RoutingTierSchema.optional(),
+    tier: RoutingTierInputSchema.optional(),
     routingOverride: z.string().min(1).nullable().optional(),
     prompt: z.string().optional(),
   })
@@ -77,8 +78,15 @@ const ExecuteAutopilotBodySchema = z
 const SwitchModelBodySchema = z.object({
   routingOverride: z.string().min(1).nullable().optional(),
   providerId: z.string().min(1).nullable().optional(),
-  tier: RoutingTierSchema.nullable().optional(),
+  tier: RoutingTierInputSchema.nullable().optional(),
 });
+
+const RetryTurnBodySchema = z
+  .object({
+    tier: RoutingTierInputSchema.optional(),
+    routingOverride: z.string().min(1).nullable().optional(),
+  })
+  .default({});
 
 const CancelTurnBodySchema = z
   .object({
@@ -302,6 +310,25 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
       } catch (err) {
         if (err instanceof SessionNotFoundError) {
           return reply.code(404).send({ error: 'not_found', message: err.message });
+        }
+        throw err;
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/sessions/:id/retry',
+    async (request, reply) => {
+      const parsed = RetryTurnBodySchema.parse(request.body ?? {});
+      try {
+        const result = await deps.orchestrator.retryLastTurn(request.params.id, parsed);
+        return reply.code(202).send(result);
+      } catch (err) {
+        if (err instanceof SessionNotFoundError) {
+          return reply.code(404).send({ error: 'not_found', message: err.message });
+        }
+        if (err instanceof NoUserMessageToRetryError) {
+          return reply.code(400).send({ error: 'no_user_message', message: err.message });
         }
         throw err;
       }

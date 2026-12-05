@@ -18,7 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
-import type { ProviderStatusItem, SessionDto, ShipRunDto } from '../api/types';
+import type { ProviderStatusItem, RoutingPolicyDto, SessionDto, ShipRunDto } from '../api/types';
 import {
   ATTACHMENT_FILE_ACCEPT,
   buildRoutingOptions,
@@ -30,6 +30,7 @@ import {
 export interface ComposerProps {
   session: SessionDto | null;
   providerStatuses: ProviderStatusItem[];
+  policy?: RoutingPolicyDto | null;
   isRunning: boolean;
   latestShipRun?: ShipRunDto | null;
   canExecutePlan?: boolean;
@@ -84,6 +85,7 @@ function healthDotClass(
 export function Composer({
   session,
   providerStatuses,
+  policy = null,
   isRunning,
   latestShipRun = null,
   canExecutePlan = false,
@@ -258,7 +260,7 @@ export function Composer({
     }
   };
 
-  const routingOptions = buildRoutingOptions(providerStatuses);
+  const routingOptions = buildRoutingOptions(providerStatuses, policy);
   const currentRoutingLabel = resolveRoutingLabel(session.routingOverride, providerStatuses);
   const placeholderText = isRunning
     ? 'Steer or queue follow-up while agent runs… (paste screenshots anytime)'
@@ -474,7 +476,7 @@ export function Composer({
                 {routingOptions.some((o) => o.group === 'provider') && (
                   <>
                     <div className="mt-1.5 border-t border-[var(--border-subtle)] px-2 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                      Direct Providers (Live Health)
+                      Direct Overrides (Live Health)
                     </div>
                     {routingOptions
                       .filter((o) => o.group === 'provider')

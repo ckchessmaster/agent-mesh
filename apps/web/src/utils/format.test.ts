@@ -107,13 +107,49 @@ describe('composer utils', () => {
   };
 
   it('builds tier presets plus live provider options and resolves labels', () => {
-    const options = buildRoutingOptions([sampleStatus]);
-    expect(options.some((o) => o.value === null && o.label === 'Auto (Phase)')).toBe(true);
-    expect(options.some((o) => o.value === 'spence-qwen' && o.eligible === true)).toBe(true);
+    const policy = {
+      id: 'default',
+      name: 'Default',
+      isDefault: true,
+      tiers: {
+        high: [{ providerId: 'spence-qwen', modelId: 'qwen2.5-coder:32b' }],
+        medium: [{ providerId: 'spence-qwen' }],
+        low: [{ providerId: 'spence-qwen', modelId: 'qwen2.5-coder:7b' }],
+      },
+      modeDefaults: { plan: 'high' as const, chat: 'medium' as const },
+      failoverConfig: { allowCrossTierFallback: true, maxFailoverHops: 3 },
+      workHoursOverride: 'auto' as const,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
 
-    expect(resolveRoutingLabel(null, [sampleStatus])).toBe('Auto (Phase)');
-    expect(resolveRoutingLabel('heavy', [sampleStatus])).toBe('Heavy');
+    const options = buildRoutingOptions([sampleStatus], policy);
+    expect(options.some((o) => o.value === null && o.label === 'Auto (Mode)')).toBe(true);
+    expect(
+      options.some(
+        (o) =>
+          o.value === 'high' &&
+          o.label === 'High' &&
+          o.subtitle === 'Spence Qwen · qwen2.5-coder:32b',
+      ),
+    ).toBe(true);
+    expect(
+      options.some(
+        (o) =>
+          o.value === 'spence-qwen::qwen2.5-coder:32b' &&
+          o.label === 'Spence Qwen · qwen2.5-coder:32b' &&
+          o.eligible === true,
+      ),
+    ).toBe(true);
+
+    expect(resolveRoutingLabel(null, [sampleStatus])).toBe('Auto (Mode)');
+    expect(resolveRoutingLabel('high', [sampleStatus])).toBe('High');
+    expect(resolveRoutingLabel('heavy', [sampleStatus])).toBe('High');
+    expect(resolveRoutingLabel('workhorse', [sampleStatus])).toBe('Medium');
     expect(resolveRoutingLabel('spence-qwen', [sampleStatus])).toBe('Spence Qwen');
+    expect(resolveRoutingLabel('spence-qwen::qwen2.5-coder:32b', [sampleStatus])).toBe(
+      'Spence Qwen · qwen2.5-coder:32b',
+    );
   });
 
   it('extracts only image files from clipboard items', () => {

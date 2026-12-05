@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { normalizeRoutingTier } from '@agentmesh/shared';
 import { FolderGit2, Loader2, Trash2, X } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type { GitHubPatDto, GitHubPatMode, RepoDto } from '../api/types';
@@ -57,7 +58,7 @@ export function RepoModal({
     getInitialPatSelection(repo, githubPats),
   );
   const [defaultRoutingPreset, setDefaultRoutingPreset] = useState(
-    repo?.defaultRoutingPreset ?? '',
+    () => normalizeRoutingTier(repo?.defaultRoutingPreset) ?? repo?.defaultRoutingPreset ?? '',
   );
   const [namespacesInput, setNamespacesInput] = useState(
     (repo?.homelabNamespaces ?? []).join(', '),
@@ -202,11 +203,10 @@ export function RepoModal({
                 onChange={(e) => setDefaultRoutingPreset(e.target.value)}
                 className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
               >
-                <option value="">Auto (Phase Policy)</option>
-                <option value="heavy">Heavy</option>
-                <option value="workhorse">Workhorse</option>
-                <option value="local-fast">Local Qwen</option>
-                <option value="budget">Budget / DeepSeek</option>
+                <option value="">Auto (Mode Default)</option>
+                <option value="high">High</option>
+                <option value="medium">Medium</option>
+                <option value="low">Low</option>
               </select>
             </label>
           </div>
