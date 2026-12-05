@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Attachment, SessionMode } from '@agentmesh/shared';
+import { normalizeRoutingTier, type Attachment, type SessionMode } from '@agentmesh/shared';
 import {
   Activity,
   Archive,
@@ -44,6 +44,7 @@ import type {
   ProjectLink,
   ProviderStatusItem,
   RepoDto,
+  RoutingPolicyDto,
   SessionDto,
   UpdateProjectInput,
 } from '../api/types';
@@ -64,6 +65,7 @@ export interface ProjectDashboardProps {
   allRepos: RepoDto[];
   sessions: SessionDto[];
   providerStatuses: ProviderStatusItem[];
+  policy?: RoutingPolicyDto | null;
   loading?: boolean;
   initialTab?: ProjectDashboardTab;
   onSelectSession: (sessionId: string) => void;
@@ -92,6 +94,7 @@ export function ProjectDashboard({
   allRepos,
   sessions,
   providerStatuses,
+  policy = null,
   loading = false,
   initialTab = 'overview',
   onSelectSession,
@@ -116,7 +119,9 @@ export function ProjectDashboard({
     const primary = repos.find((r) => r.isPrimary) ?? repos[0];
     return repos.length === 1 && primary ? primary.id : primary?.id ?? '';
   });
-  const [quickRouting, setQuickRouting] = useState<string>(project.defaultRoutingPreset ?? '');
+  const [quickRouting, setQuickRouting] = useState<string>(
+    () => normalizeRoutingTier(project.defaultRoutingPreset) ?? project.defaultRoutingPreset ?? '',
+  );
   const [quickContextOpen, setQuickContextOpen] = useState(false);
   const [quickContextSelection, setQuickContextSelection] = useState<ProjectContextSelection>({
     fileIds: [],
@@ -177,7 +182,9 @@ export function ProjectDashboard({
   const [descDraft, setDescDraft] = useState(project.description);
   const [iconDraft, setIconDraft] = useState(project.icon);
   const [colorDraft, setColorDraft] = useState(project.color);
-  const [routingPresetDraft, setRoutingPresetDraft] = useState(project.defaultRoutingPreset ?? '');
+  const [routingPresetDraft, setRoutingPresetDraft] = useState(
+    () => normalizeRoutingTier(project.defaultRoutingPreset) ?? project.defaultRoutingPreset ?? '',
+  );
   const [namespacesDraft, setNamespacesDraft] = useState(project.homelabNamespaces.join(', '));
   const [savingIdentity, setSavingIdentity] = useState(false);
 
@@ -194,9 +201,11 @@ export function ProjectDashboard({
     setDescDraft(project.description);
     setIconDraft(project.icon);
     setColorDraft(project.color);
-    setRoutingPresetDraft(project.defaultRoutingPreset ?? '');
+    const normalizedPreset =
+      normalizeRoutingTier(project.defaultRoutingPreset) ?? project.defaultRoutingPreset ?? '';
+    setRoutingPresetDraft(normalizedPreset);
     setNamespacesDraft(project.homelabNamespaces.join(', '));
-    setQuickRouting(project.defaultRoutingPreset ?? '');
+    setQuickRouting(normalizedPreset);
     const primary = repos.find((r) => r.isPrimary) ?? repos[0];
     setQuickRepoId(primary?.id ?? '');
   }, [project, repos]);
@@ -207,7 +216,7 @@ export function ProjectDashboard({
     }
   }, [artifacts, selectedArtifactId]);
 
-  const routingOptions = buildRoutingOptions(providerStatuses);
+  const routingOptions = buildRoutingOptions(providerStatuses, policy);
   const unlinkedRepos = allRepos.filter((r) => !repos.some((linked) => linked.id === r.id));
 
   const projectSessions = sessions.filter((s) => s.projectId === project.id);

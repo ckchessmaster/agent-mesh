@@ -462,6 +462,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   });
   registerRoutingRoutes(app, {
     policyStore,
+    providerStore,
     usageStore,
     now: deps.now,
   });

@@ -722,6 +722,21 @@ function WorkspaceShell() {
     }
   };
 
+  const handleRetryLastTurn = async (tier?: RoutingTier) => {
+    if (!activeSession) return;
+    setBannerError(null);
+    try {
+      const res = await apiClient.retryLastTurn(
+        activeSession.id,
+        tier ? { tier } : undefined,
+      );
+      setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
+      await loadSessionDetail(activeSession.id);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to retry turn');
+    }
+  };
+
   const handleDeleteSession = async (sessionId: string) => {
     try {
       await apiClient.deleteSession(sessionId);
@@ -1023,6 +1038,7 @@ function WorkspaceShell() {
             allRepos={repos}
             sessions={sessions}
             providerStatuses={providerStatuses}
+            policy={routingPolicy}
             loading={projectLoading}
             onSelectSession={(id) => {
               setActiveSessionId(id);
@@ -1063,6 +1079,7 @@ function WorkspaceShell() {
                 messages={messages}
                 streamState={streamState}
                 loading={sessionLoading}
+                isRunning={isRunning}
                 providerNameById={providerNameById}
                 onQuickPrompt={(prompt, mode) => {
                   if (!activeSession) return;
@@ -1073,6 +1090,7 @@ function WorkspaceShell() {
                     routingOverride: activeSession.routingOverride,
                   });
                 }}
+                onRetryTurn={handleRetryLastTurn}
                 onOpenNewSession={() =>
                   setNewSessionState({ open: true, defaultProjectId: activeSession?.projectId ?? null })
                 }
@@ -1091,6 +1109,7 @@ function WorkspaceShell() {
               <Composer
                 session={activeSession}
                 providerStatuses={providerStatuses}
+                policy={routingPolicy}
                 isRunning={isRunning}
                 latestShipRun={shipStatus?.shipRun ?? null}
                 canExecutePlan={
@@ -1217,6 +1236,7 @@ function WorkspaceShell() {
           repos={repos}
           defaultRepoId={activeSession?.repoId ?? null}
           providerStatuses={providerStatuses}
+          policy={routingPolicy}
           onClose={() => setNewSessionState({ open: false, defaultProjectId: null })}
           onCreated={(session) => {
             setSessions((prev) => [session, ...prev]);
@@ -1237,6 +1257,7 @@ function WorkspaceShell() {
           repos={repos}
           defaultRepoId={batchModalState.defaultRepoId ?? activeSession?.repoId ?? null}
           providerStatuses={providerStatuses}
+          policy={routingPolicy}
           onClose={() =>
             setBatchModalState({ open: false, defaultProjectId: null, defaultRepoId: null })
           }

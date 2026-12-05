@@ -70,10 +70,10 @@ export interface SideDrawerProps {
 }
 
 const AUTOPILOT_TIERS: Array<{ value: string; label: string }> = [
-  { value: 'auto', label: 'Auto (Phase)' },
-  { value: 'local-fast', label: 'Local Qwen' },
-  { value: 'workhorse', label: 'Workhorse' },
-  { value: 'heavy', label: 'Heavy' },
+  { value: 'auto', label: 'Auto (Mode)' },
+  { value: 'high', label: 'High' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'low', label: 'Low' },
 ];
 
 const SHIP_STEP_ORDER = ['pr', 'ci', 'merged', 'released'] as const;

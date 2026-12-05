@@ -1,7 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { selectProvider } from './model-router.js';
-import { DEFAULT_ROUTING_POLICY_CONFIG } from './policy-store.js';
+import {
+  DEFAULT_ROUTING_POLICY_CONFIG,
+  normalizeRoutingPolicyConfig,
+  pruneRoutingPolicyConfig,
+} from './policy-store.js';
 import type { RoutingPolicyConfig } from './policy-store.js';
 import { InMemoryProviderAccountStore } from './provider-store.js';
 import type { ProviderAccountDto } from './provider-store.js';
@@ -85,40 +89,71 @@ function buildStandardProviders(): ProviderAccountDto[] {
 function clonePolicy(overrides: Partial<RoutingPolicyConfig> = {}): RoutingPolicyConfig {
   return {
     ...structuredClone(DEFAULT_ROUTING_POLICY_CONFIG),
+    tiers: {
+      high: [
+        { providerId: 'antigravity', modelId: 'gemini-2.5-pro' },
+        { providerId: 'copilot', modelId: 'claude-opus-4' },
+        { providerId: 'openrouter-frontier' },
+      ],
+      medium: [
+        { providerId: 'copilot' },
+        { providerId: 'spence-qwen' },
+        { providerId: 'openrouter-deepseek' },
+        { providerId: 'antigravity' },
+      ],
+      low: [
+        { providerId: 'spence-qwen' },
+        { providerId: 'antigravity', modelId: 'gemini-2.5-flash' },
+        { providerId: 'openrouter-deepseek' },
+      ],
+    },
     ...overrides,
   };
 }
 
-describe('Phase-Aware ModelRouter & QuotaHealthTracker', () => {
+describe('3-Tier (Provider + Model) ModelRouter & QuotaHealthTracker', () => {
   // Wednesday 2026-07-15 10:00 EDT (14:00Z) - inside Copilot working hours
   const workHoursNow = new Date('2026-07-15T14:00:00Z');
   // Wednesday 2026-07-15 19:00 EDT (23:00Z) - outside Copilot working hours
   const afterHoursNow = new Date('2026-07-15T23:00:00Z');
 
-  it('routes phases to the right default tier (heavy, workhorse, local-fast)', () => {
+  it('routes Plan vs Chat modes to modeDefaults (high, medium, low) and resolves per-tier model overrides', () => {
     const providers = buildStandardProviders();
     const policy = clonePolicy();
 
-    const grill = selectProvider({ policy, providers, phase: 'grill_me', now: workHoursNow });
-    expect(grill.tier).toBe('heavy');
+    const grill = selectProvider({
+      policy,
+      providers,
+      mode: 'grill_me',
+      phase: 'grill_me',
+      now: workHoursNow,
+    });
+    expect(grill.tier).toBe('high');
     expect(grill.selected?.id).toBe('antigravity');
-    expect(grill.escalated).toBe(false);
+    expect(grill.modelId).toBe('gemini-2.5-pro');
 
-    const triage = selectProvider({ policy, providers, phase: 'triage', now: workHoursNow });
-    expect(triage.tier).toBe('heavy');
-    expect(triage.selected?.id).toBe('antigravity');
+    const chat = selectProvider({
+      policy,
+      providers,
+      mode: 'autopilot',
+      phase: 'chat',
+      now: workHoursNow,
+    });
+    expect(chat.tier).toBe('medium');
+    expect(chat.selected?.id).toBe('copilot');
+    expect(chat.modelId).toBe('claude-sonnet-4-5');
 
-    const impl = selectProvider({ policy, providers, phase: 'implement', now: workHoursNow });
-    expect(impl.tier).toBe('workhorse');
-    expect(impl.selected?.id).toBe('copilot');
-
-    const ciFix = selectProvider({ policy, providers, phase: 'ci_fix', now: workHoursNow });
-    expect(ciFix.tier).toBe('local-fast');
-    expect(ciFix.selected?.id).toBe('spence-qwen');
-
-    const chat = selectProvider({ policy, providers, phase: 'chat', now: workHoursNow });
-    expect(chat.tier).toBe('local-fast');
-    expect(chat.selected?.id).toBe('spence-qwen');
+    const low = selectProvider({
+      policy,
+      providers,
+      mode: 'autopilot',
+      phase: 'chat',
+      routingOverride: 'low',
+      now: workHoursNow,
+    });
+    expect(low.tier).toBe('low');
+    expect(low.selected?.id).toBe('spence-qwen');
+    expect(low.modelId).toBe('qwen3-coder-32b');
   });
 
   it('gates Copilot outside working hours and respects workHoursOverride', () => {
@@ -197,6 +232,7 @@ describe('Phase-Aware ModelRouter & QuotaHealthTracker', () => {
       policy: clonePolicy(),
       providers: providersDuringCooldown,
       phase: 'ci_fix',
+      routingOverride: 'low',
       now: new Date(t0.getTime() + 60_000),
     });
     expect(during.selected?.id).toBe(deepseek.id);
@@ -208,6 +244,7 @@ describe('Phase-Aware ModelRouter & QuotaHealthTracker', () => {
       policy: clonePolicy(),
       providers: providersDuringCooldown,
       phase: 'ci_fix',
+      routingOverride: 'low',
       now: new Date(t0.getTime() + 301_000),
     });
     expect(afterExpiry.selected?.id).toBe('spence-qwen');
@@ -312,50 +349,129 @@ describe('Phase-Aware ModelRouter & QuotaHealthTracker', () => {
     expect(res2.usedSoftCapFallback).toBe(true);
   });
 
-  it('auto-escalates to heavy tier after consecutiveFailures >= threshold (default 2)', () => {
+  it('supports the same provider with different models per tier, cross-tier fallback, legacy migration, and policy pruning', () => {
     const providers = buildStandardProviders();
-    const policy = clonePolicy();
+    const policy = clonePolicy({
+      tiers: {
+        high: [{ providerId: 'antigravity', modelId: 'gemini-2.5-pro' }],
+        medium: [{ providerId: 'copilot', modelId: 'claude-sonnet-4.5' }],
+        low: [{ providerId: 'antigravity', modelId: 'gemini-2.5-flash' }],
+      },
+    });
 
-    // 1 failure -> stays on local-fast
-    const oneFailure = selectProvider({
+    // Same provider ('antigravity') serves different models on high vs low
+    const highPick = selectProvider({
       policy,
       providers,
-      phase: 'ci_fix',
-      consecutiveFailures: 1,
+      phase: 'chat',
+      routingOverride: 'high',
       now: workHoursNow,
     });
-    expect(oneFailure.tier).toBe('local-fast');
-    expect(oneFailure.escalated).toBe(false);
-    expect(oneFailure.selected?.id).toBe('spence-qwen');
+    expect(highPick.selected?.id).toBe('antigravity');
+    expect(highPick.modelId).toBe('gemini-2.5-pro');
 
-    // 2 failures -> auto-escalates to heavy (antigravity)
-    const twoFailures = selectProvider({
+    const lowPick = selectProvider({
       policy,
       providers,
-      phase: 'ci_fix',
-      consecutiveFailures: 2,
+      phase: 'chat',
+      routingOverride: 'low',
       now: workHoursNow,
     });
-    expect(twoFailures.tier).toBe('heavy');
-    expect(twoFailures.escalated).toBe(true);
-    expect(twoFailures.selected?.id).toBe('antigravity');
+    expect(lowPick.selected?.id).toBe('antigravity');
+    expect(lowPick.modelId).toBe('gemini-2.5-flash');
+
+    // Cross-tier fallback ON: medium after hours skips copilot and falls back to low
+    const crossTierOn = selectProvider({
+      policy,
+      providers,
+      phase: 'chat',
+      routingOverride: 'medium',
+      now: afterHoursNow,
+    });
+    expect(crossTierOn.tier).toBe('low');
+    expect(crossTierOn.requestedTier).toBe('medium');
+    expect(crossTierOn.usedCrossTierFallback).toBe(true);
+    expect(crossTierOn.selected?.id).toBe('antigravity');
+    expect(crossTierOn.modelId).toBe('gemini-2.5-flash');
+
+    // Cross-tier fallback OFF: medium after hours returns selected: null
+    const crossTierOff = selectProvider({
+      policy: {
+        ...policy,
+        failoverConfig: { allowCrossTierFallback: false, maxFailoverHops: 3 },
+      },
+      providers,
+      phase: 'chat',
+      routingOverride: 'medium',
+      now: afterHoursNow,
+    });
+    expect(crossTierOff.selected).toBeNull();
+    expect(crossTierOff.tier).toBe('medium');
+
+    // Empty default policy gracefully falls back to first eligible configured provider
+    const emptyPolicyResult = selectProvider({
+      policy: structuredClone(DEFAULT_ROUTING_POLICY_CONFIG),
+      providers,
+      phase: 'chat',
+      now: workHoursNow,
+    });
+    expect(emptyPolicyResult.selected?.id).toBe('antigravity');
+    expect(emptyPolicyResult.modelId).toBe('claude-opus-4-6');
+
+    // Legacy policy migration + pruning dangling provider IDs
+    const migrated = normalizeRoutingPolicyConfig({
+      tiersJson: {
+        heavy: ['antigravity', 'deleted-placeholder'],
+        workhorse: ['copilot'],
+        'local-fast': ['spence-qwen'],
+        budget: ['openrouter-deepseek'],
+      },
+      phaseMapJson: {
+        grill_me: 'heavy',
+        implement: 'workhorse',
+      },
+      escalationConfigJson: {
+        enabled: true,
+        maxFailoverHops: 5,
+      },
+    });
+    expect(migrated.modeDefaults).toEqual({ plan: 'high', chat: 'medium' });
+    expect(migrated.failoverConfig).toEqual({ allowCrossTierFallback: true, maxFailoverHops: 5 });
+    expect(migrated.tiers.low).toEqual([
+      { providerId: 'spence-qwen' },
+      { providerId: 'openrouter-deepseek' },
+    ]);
+
+    const pruned = pruneRoutingPolicyConfig(migrated, new Set(['antigravity', 'copilot']));
+    expect(pruned.tiers.high).toEqual([{ providerId: 'antigravity' }]);
+    expect(pruned.tiers.low).toEqual([]);
   });
 
-  it('respects explicit per-session routingOverride (tier or specific providerId)', () => {
+  it('respects explicit per-session routingOverride (tier or providerId::modelId)', () => {
     const providers = buildStandardProviders();
     const policy = clonePolicy();
 
-    // Tier override
+    // Tier override (canonical and legacy)
     const tierOverride = selectProvider({
+      policy,
+      providers,
+      phase: 'chat',
+      routingOverride: 'high',
+      now: workHoursNow,
+    });
+    expect(tierOverride.tier).toBe('high');
+    expect(tierOverride.selected?.id).toBe('antigravity');
+    expect(tierOverride.modelId).toBe('gemini-2.5-pro');
+
+    const legacyTierOverride = selectProvider({
       policy,
       providers,
       phase: 'chat',
       routingOverride: 'heavy',
       now: workHoursNow,
     });
-    expect(tierOverride.tier).toBe('heavy');
-    expect(tierOverride.selected?.id).toBe('antigravity');
-    expect(tierOverride.escalated).toBe(false);
+    expect(legacyTierOverride.tier).toBe('high');
+    expect(legacyTierOverride.selected?.id).toBe('antigravity');
 
     // Specific providerId override
     const providerOverride = selectProvider({
@@ -366,6 +482,19 @@ describe('Phase-Aware ModelRouter & QuotaHealthTracker', () => {
       now: workHoursNow,
     });
     expect(providerOverride.selected?.id).toBe('openrouter-deepseek');
+    expect(providerOverride.modelId).toBe('deepseek/deepseek-chat');
+
+    // Specific providerId::modelId override (preserving colons in modelId)
+    const providerModelOverride = selectProvider({
+      policy,
+      providers,
+      phase: 'chat',
+      routingOverride: 'spence-qwen::qwen2.5-coder:32b',
+      now: workHoursNow,
+    });
+    expect(providerModelOverride.selected?.id).toBe('spence-qwen');
+    expect(providerModelOverride.modelId).toBe('qwen2.5-coder:32b');
+    expect(providerModelOverride.pinnedProvider).toBe(true);
   });
 
   it('polls OpenRouter /api/v1/auth/key balance with configurable fetch injector and caching', async () => {

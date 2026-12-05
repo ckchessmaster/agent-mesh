@@ -19,6 +19,7 @@ import type {
   ProjectDto,
   ProviderStatusItem,
   RepoDto,
+  RoutingPolicyDto,
   SessionDto,
 } from '../api/types';
 import {
@@ -34,6 +35,7 @@ export interface NewSessionModalProps {
   repos: RepoDto[];
   defaultRepoId: string | null;
   providerStatuses: ProviderStatusItem[];
+  policy?: RoutingPolicyDto | null;
   onClose: () => void;
   onCreated: (session: SessionDto) => void;
   onRequestAddRepo: () => void;
@@ -45,6 +47,7 @@ export function NewSessionModal({
   repos,
   defaultRepoId,
   providerStatuses,
+  policy = null,
   onClose,
   onCreated,
   onRequestAddRepo,
@@ -117,7 +120,7 @@ export function NewSessionModal({
     };
   }, [projectId]);
 
-  const routingOptions = buildRoutingOptions(providerStatuses);
+  const routingOptions = buildRoutingOptions(providerStatuses, policy);
 
   const projectLinkedRepos = selectedProject
     ? repos.filter((r) => selectedProject.repoIds.includes(r.id))

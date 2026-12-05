@@ -97,7 +97,6 @@ async function createTestHarness(options?: {
     >,
   });
 
-  // Seed providers matching DEFAULT_ROUTING_POLICY_CONFIG names (local-fast Qwen + heavy Antigravity)
   await providerStore.create({
     id: 'spence-qwen',
     name: 'Spence Qwen',
@@ -110,6 +109,13 @@ async function createTestHarness(options?: {
     name: 'Antigravity Opus',
     harnessType: 'agy',
     modelId: 'claude-opus-4-6',
+  });
+  await policyStore.updateDefault({
+    tiers: {
+      high: [{ providerId: 'antigravity' }],
+      medium: [{ providerId: 'spence-qwen' }, { providerId: 'antigravity' }],
+      low: [{ providerId: 'spence-qwen' }],
+    },
   });
 
   const repo = await repoStore.create({
@@ -541,7 +547,7 @@ describe('ShipRunner durable state machine', () => {
       maxCiFixAttempts: 3,
     });
 
-    // Tick 1: CI fails -> attempt 1 dispatches ci_fix turn on local-fast (Qwen)
+    // Tick 1: CI fails -> attempt 1 dispatches ci_fix turn on medium tier (chat default)
     const fixing1 = await h.shipRunner.tickRun(started);
     expect(fixing1.status).toBe('ci_fixing');
     expect(fixing1.ciFixAttempts).toBe(1);
@@ -550,7 +556,7 @@ describe('ShipRunner durable state machine', () => {
     await h.orchestrator.waitForSessionIdle(h.sessionId);
     expect(h.dispatchedTurns).toHaveLength(1);
     expect(h.dispatchedTurns[0]?.phase).toBe('ci_fix');
-    expect(h.dispatchedTurns[0]?.tier).toBe('local-fast');
+    expect(h.dispatchedTurns[0]?.tier).toBe('medium');
     expect(h.dispatchedTurns[0]?.accountId).toBe('spence-qwen');
     expect(h.dispatchedTurns[0]?.prompt).toContain('Expected 2 to be 3');
 
@@ -561,7 +567,7 @@ describe('ShipRunner durable state machine', () => {
     expect(h.shipActions.at(-1)?.action).toBe('push');
     expect(h.shipActions.at(-1)?.githubPat).toBe('ghp_test_repo_pat');
 
-    // Tick 3: CI fails a second time -> attempt 2 auto-escalates to heavy tier!
+    // Tick 3: CI fails a second time -> attempt 2 stays on configured tier (no silent auto-escalation)
     const fixing2 = await h.shipRunner.tickRun(rewatching1);
     expect(fixing2.status).toBe('ci_fixing');
     expect(fixing2.ciFixAttempts).toBe(2);
@@ -569,8 +575,8 @@ describe('ShipRunner durable state machine', () => {
     await h.orchestrator.waitForSessionIdle(h.sessionId);
     expect(h.dispatchedTurns).toHaveLength(2);
     expect(h.dispatchedTurns[1]?.phase).toBe('ci_fix');
-    expect(h.dispatchedTurns[1]?.tier).toBe('heavy');
-    expect(h.dispatchedTurns[1]?.accountId).toBe('antigravity');
+    expect(h.dispatchedTurns[1]?.tier).toBe('medium');
+    expect(h.dispatchedTurns[1]?.accountId).toBe('spence-qwen');
 
     // Tick 4: Push attempt 2 fix -> ci_running
     const rewatching2 = await h.shipRunner.tickRun(fixing2);

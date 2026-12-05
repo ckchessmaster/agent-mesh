@@ -374,7 +374,7 @@ describe('BatchDispatcher', () => {
 
     const result = await dispatcher.dispatchBatch(repo.id, {
       mode: 'issues',
-      routingOverride: 'local-fast',
+      routingOverride: 'low',
       homelabContextEnabled: true,
       shipPolicy: { mode: 'pr_only', requireCiPass: true },
       issues: [
@@ -416,7 +416,7 @@ describe('BatchDispatcher', () => {
       expect(child.parentSessionId).toBe(result.parentSessionId);
       expect(child.mode).toBe('autopilot');
       expect(child.phase).toBe('implement');
-      expect(child.routingOverride).toBe('local-fast');
+      expect(child.routingOverride).toBe('low');
       expect(child.homelabContextEnabled).toBe(true);
       expect(child.shipPolicy).toEqual({ mode: 'pr_only', requireCiPass: true });
 
@@ -461,7 +461,7 @@ describe('BatchDispatcher', () => {
       mode: 'milestone_markdown',
       markdown,
       maxConcurrency: 2,
-      routingOverride: 'workhorse',
+      routingOverride: 'medium',
     });
 
     expect(result.sessions).toHaveLength(5);
@@ -664,7 +664,7 @@ describe('registerBatchRoutes', () => {
         payload: {
           mode: 'issues',
           issues: issuesBody.issues,
-          routingOverride: 'local-fast',
+          routingOverride: 'low',
           autoStart: true,
         },
       });

@@ -51,7 +51,7 @@ function makeTurnRequest(
     harness: 'claude',
     accountId: 'acct-1',
     model: 'claude-sonnet-4-5',
-    tier: 'workhorse',
+    tier: 'medium',
     phase: 'implement',
     mode: 'autopilot',
     prompt: 'Implement the feature',

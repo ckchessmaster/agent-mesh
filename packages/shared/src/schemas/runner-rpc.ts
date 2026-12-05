@@ -361,7 +361,7 @@ export const ServerDispatchTurnMessageSchema = z.object({
   baseBranch: z.string().min(1).nullable().optional(),
   harness: HarnessTypeSchema,
   accountId: z.string().min(1),
-  model: z.string().min(1),
+  model: z.string(),
   tier: RoutingTierSchema,
   phase: SessionPhaseSchema,
   mode: SessionModeSchema,

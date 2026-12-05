@@ -808,13 +808,10 @@ export class ShipRunner {
       `CI failed (${failedNames}); dispatching fix attempt ${nextAttempts}/${policy.maxCiFixAttempts}.`,
     );
 
-    // Attempt 1 uses consecutiveFailures=0 -> routes to local-fast (Qwen).
-    // Repeat failures (attempt >= 2) set consecutiveFailures >= 2 -> auto-escalates to heavy tier!
     // Always switch to autopilot so read-only Plan sessions can actually edit and fix CI.
     await this.deps.sessionStore.update(session.id, {
       mode: 'autopilot',
       phase: 'ci_fix',
-      consecutiveFailures: nextAttempts === 1 ? 0 : nextAttempts,
     });
 
     const prompt = formatCiFixPrompt({
@@ -853,7 +850,7 @@ export class ShipRunner {
           run.ciStatus,
         );
       }
-      // Return to ci_running so next tick can re-check CI and escalate to heavy tier
+      // Return to ci_running so next tick can re-check CI
       await this.deps.sessionStore.update(session.id, { phase: 'ship', status: 'shipping' });
       const resumed =
         (await this.deps.shipStore.update(run.id, {

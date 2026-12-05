@@ -4,6 +4,7 @@ import type {
   MessageActivityNote,
   MessageActivityThought,
   MessageActivityTool,
+  RoutingTier,
   SessionMode,
 } from '@agentmesh/shared';
 import {
@@ -23,6 +24,7 @@ import {
   Loader2,
   MessageSquarePlus,
   Pencil,
+  RotateCcw,
   Search,
   Sparkles,
   Terminal,
@@ -54,8 +56,10 @@ export interface ChatViewProps {
   messages: MessageDto[];
   streamState: LiveStreamState;
   loading: boolean;
+  isRunning?: boolean;
   providerNameById?: Record<string, string>;
   onQuickPrompt: (prompt: string, mode?: SessionMode) => void;
+  onRetryTurn?: (tier?: RoutingTier) => Promise<void>;
   onOpenNewSession: () => void;
   onOpenNewRepo: () => void;
   onOpenBatchDispatch: () => void;
@@ -561,8 +565,10 @@ export function ChatView({
   messages,
   streamState,
   loading,
+  isRunning: isRunningProp,
   providerNameById,
   onQuickPrompt,
+  onRetryTurn,
   onOpenNewSession,
   onOpenNewRepo,
   onOpenBatchDispatch,
@@ -573,6 +579,7 @@ export function ChatView({
   const [lightboxImage, setLightboxImage] = useState<{ src: string; filename: string } | null>(
     null,
   );
+  const [retryingTier, setRetryingTier] = useState<string | null>(null);
 
   const handleScroll = () => {
     const el = scrollContainerRef.current;
@@ -676,7 +683,7 @@ export function ChatView({
     );
   }
 
-  const isRunning = session.status === 'running' || streamState.isStreaming;
+  const isRunning = isRunningProp ?? (session.status === 'running' || streamState.isStreaming);
   const completedAlreadyRendered =
     Boolean(streamState.completedMessageId) &&
     messages.some((m) => m.id === streamState.completedMessageId);
@@ -903,10 +910,58 @@ export function ChatView({
         )}
 
         {/* Stream Error Banner */}
-        {streamState.lastError && (
-          <div className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400">
-            <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>{streamState.lastError}</span>
+        {(streamState.lastError || (session.status === 'error' && !isRunning)) && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400">
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="min-w-0 break-words">
+                {streamState.lastError ?? 'Last turn failed.'}
+              </span>
+            </div>
+            {onRetryTurn &&
+              !isRunning &&
+              messages.some((m) => m.role === 'user') && (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={retryingTier !== null}
+                    onClick={async () => {
+                      setRetryingTier('default');
+                      try {
+                        await onRetryTurn();
+                      } finally {
+                        setRetryingTier(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                  >
+                    <RotateCcw
+                      className={`h-3 w-3 ${retryingTier === 'default' ? 'animate-spin' : ''}`}
+                    />
+                    Retry
+                  </button>
+                  <button
+                    type="button"
+                    disabled={retryingTier !== null}
+                    onClick={async () => {
+                      setRetryingTier('high');
+                      try {
+                        await onRetryTurn('high');
+                      } finally {
+                        setRetryingTier(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                  >
+                    {retryingTier === 'high' ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3 w-3" />
+                    )}
+                    Retry on High
+                  </button>
+                </div>
+              )}
           </div>
         )}
 

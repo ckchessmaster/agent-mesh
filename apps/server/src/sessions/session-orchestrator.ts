@@ -4,6 +4,8 @@ import {
   buildHandoffBriefMarkdown,
   demotePendingTextToNote,
   finalizeTurnActivity,
+  formatProviderModelOverride,
+  parseRoutingOverride,
   upsertActivityToolCall,
   upsertActivityToolResult,
 } from '@agentmesh/shared';
@@ -186,6 +188,14 @@ export class BranchRolloverError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'BranchRolloverError';
+  }
+}
+
+export class NoUserMessageToRetryError extends Error {
+  readonly statusCode = 400;
+  constructor(message = 'Session has no user message to retry') {
+    super(message);
+    this.name = 'NoUserMessageToRetryError';
   }
 }
 
@@ -857,30 +867,107 @@ export class SessionOrchestrator {
         routingOverride: nextOverride,
       })) ?? existing;
 
-    // Emit live model_switched notification if targeting a concrete provider
+    // Emit live model_switched notification if targeting a concrete provider or provider::model
     if (nextOverride) {
-      const targetProvider = await this.deps.providerStore.getById(nextOverride);
-      if (targetProvider && targetProvider.id !== existing.activeProviderId) {
-        const prevProvider = existing.activeProviderId
-          ? await this.deps.providerStore.getById(existing.activeProviderId)
-          : null;
-        this.deps.eventBus.publish(sessionId, {
-          type: 'model_switched',
-          sessionId,
-          turnId: this.activeTurnIds.get(sessionId) ?? `switch-${randomUUID().slice(0, 8)}`,
-          timestamp: this.getNow().toISOString(),
-          fromAccountId: prevProvider?.id ?? null,
-          toAccountId: targetProvider.id,
-          fromHarness: prevProvider?.harnessType ?? null,
-          toHarness: targetProvider.harnessType,
-          fromModel: prevProvider?.modelId ?? null,
-          toModel: targetProvider.modelId,
-          reason: 'user_requested_model_switch',
-        });
+      const parsed = parseRoutingOverride(nextOverride);
+      if (parsed.kind === 'target') {
+        const targetProvider = await this.deps.providerStore.getById(parsed.providerId);
+        const targetModel = parsed.modelId ?? targetProvider?.modelId ?? '';
+        if (targetProvider) {
+          const prevProvider = existing.activeProviderId
+            ? await this.deps.providerStore.getById(existing.activeProviderId)
+            : null;
+          if (targetProvider.id !== existing.activeProviderId || targetModel !== (prevProvider?.modelId ?? '')) {
+            this.deps.eventBus.publish(sessionId, {
+              type: 'model_switched',
+              sessionId,
+              turnId: this.activeTurnIds.get(sessionId) ?? `switch-${randomUUID().slice(0, 8)}`,
+              timestamp: this.getNow().toISOString(),
+              fromAccountId: prevProvider?.id ?? null,
+              toAccountId: targetProvider.id,
+              fromHarness: prevProvider?.harnessType ?? null,
+              toHarness: targetProvider.harnessType,
+              fromModel: prevProvider?.modelId ?? null,
+              toModel: targetModel,
+              reason: 'user_requested_model_switch',
+            });
+          }
+        }
       }
     }
 
     return updated;
+  }
+
+  /**
+   * Re-runs the most recent user message in a session (e.g. "Retry on High" after a failure)
+   * without duplicating the user message in chat history.
+   */
+  async retryLastTurn(
+    sessionId: string,
+    input: { tier?: RoutingTier; routingOverride?: string | null } = {},
+  ): Promise<{ session: SessionDto; turnId: string | null; queued: boolean }> {
+    const existing = await this.deps.sessionStore.getById(sessionId);
+    if (!existing) {
+      throw new SessionNotFoundError(sessionId);
+    }
+
+    const messages = await this.deps.sessionStore.listMessages(sessionId);
+    const lastUserMessage = [...messages].reverse().find((m) => m.role === 'user');
+    if (!lastUserMessage) {
+      throw new NoUserMessageToRetryError();
+    }
+
+    const nextOverride =
+      input.tier !== undefined
+        ? input.tier
+        : input.routingOverride !== undefined
+          ? input.routingOverride
+          : existing.routingOverride;
+
+    const parsedSlash = parseSlashCommand(lastUserMessage.content);
+    const effectivePrompt = parsedSlash.strippedPrompt || lastUserMessage.content;
+    const attachments = lastUserMessage.attachments ?? [];
+
+    const updated =
+      (await this.deps.sessionStore.update(sessionId, {
+        routingOverride: nextOverride,
+        consecutiveFailures: 0,
+      })) ?? existing;
+
+    if (this.activeRuns.has(sessionId) || updated.status === 'running') {
+      const queuedSession =
+        (await this.deps.sessionStore.enqueuePrompt(sessionId, {
+          id: randomUUID(),
+          content: effectivePrompt,
+          attachments,
+          createdAt: this.getNow().toISOString(),
+        })) ?? updated;
+
+      return {
+        session: queuedSession,
+        turnId: null,
+        queued: true,
+      };
+    }
+
+    const turnId = randomUUID();
+    const runningSession =
+      (await this.deps.sessionStore.update(sessionId, {
+        status: 'running',
+      })) ?? updated;
+
+    this.startBackgroundLoop(sessionId, {
+      turnId,
+      prompt: effectivePrompt,
+      attachments,
+    });
+
+    return {
+      session: runningSession,
+      turnId,
+      queued: false,
+    };
   }
 
   async cancelActiveTurn(sessionId: string, reason = 'Cancelled by user'): Promise<{
@@ -1076,15 +1163,16 @@ export class SessionOrchestrator {
   ): Promise<'completed' | 'failed' | 'cancelled'> {
     this.activeTurnIds.set(sessionId, work.turnId);
 
-    const excludeProviderIds: string[] = [];
+    const excludeTargets: string[] = [];
     let failoverAttempt = 0;
     let lastAttemptProvider: ProviderAccountDto | null = null;
+    let lastAttemptModel: string | null = null;
     let lastFailoverReason: string | null = null;
     let recoveredStaleResume = false;
     let forceRecoveryHandoff = false;
 
     const policy = await this.deps.policyStore.getDefault();
-    const maxFailoverHops = policy.escalationConfig.maxFailoverHops ?? 3;
+    const maxFailoverHops = policy.failoverConfig.maxFailoverHops ?? 3;
 
     while (true) {
       if (this.cancelledSessions.has(sessionId)) {
@@ -1115,16 +1203,20 @@ export class SessionOrchestrator {
         policy: currentPolicy,
         providers,
         phase: session.phase,
+        mode: session.mode,
         routingOverride: session.routingOverride,
-        excludeProviderIds,
-        consecutiveFailures: session.consecutiveFailures,
+        excludeTargets,
         dailyUsageMap,
         now,
       });
 
       if (!selection.selected) {
         if (selection.pinnedProvider) {
-          const overrideRef = session.routingOverride?.trim() ?? '';
+          const parsedOverride = parseRoutingOverride(session.routingOverride);
+          const overrideRef =
+            parsedOverride.kind === 'target'
+              ? parsedOverride.providerId
+              : session.routingOverride?.trim() ?? '';
           const lowerRef = overrideRef.toLowerCase();
           const pinned =
             providers.find((p) => p.id === overrideRef) ??
@@ -1189,8 +1281,9 @@ export class SessionOrchestrator {
       }
 
       const provider = selection.selected;
+      const effectiveModel = selection.modelId;
 
-      // Determine native resume vs cross-harness handoff brief
+      // Determine native resume vs cross-harness/cross-model handoff brief
       const previousProviderId = lastAttemptProvider?.id ?? session.activeProviderId;
       const previousProvider = lastAttemptProvider
         ? lastAttemptProvider
@@ -1198,15 +1291,31 @@ export class SessionOrchestrator {
           ? providers.find((p) => p.id === previousProviderId) ?? null
           : null;
 
-      const stayingOnSameProvider =
-        !lastAttemptProvider && session.activeProviderId === provider.id;
-      const existingNativeId = session.nativeSessionMap[provider.id] ?? null;
+      let previousModel: string | null = lastAttemptModel;
+      if (!previousModel && previousProvider) {
+        const sessionMessages = await this.deps.sessionStore.listMessages(session.id);
+        const lastAssistant = [...sessionMessages]
+          .reverse()
+          .find((m) => m.role === 'assistant' && m.providerId === previousProvider.id);
+        previousModel = lastAssistant?.modelId ?? previousProvider.modelId;
+      }
+
+      const targetNativeKey = formatProviderModelOverride(provider.id, effectiveModel);
+      const isDefaultProviderModel = effectiveModel === provider.modelId.trim();
+      const stayingOnSameTarget =
+        !lastAttemptProvider &&
+        session.activeProviderId === provider.id &&
+        (previousModel ?? provider.modelId).trim() === effectiveModel;
+      const existingNativeId =
+        session.nativeSessionMap[targetNativeKey] ??
+        (isDefaultProviderModel ? session.nativeSessionMap[provider.id] : null) ??
+        null;
 
       let externalSessionId: string | null = null;
       let handoffBrief: string | null = null;
 
-      if (stayingOnSameProvider && existingNativeId && !forceRecoveryHandoff) {
-        // Zero-overhead native resume on the same provider/harness
+      if (stayingOnSameTarget && existingNativeId && !forceRecoveryHandoff) {
+        // Zero-overhead native resume on the same provider + model
         externalSessionId = existingNativeId;
       } else if (forceRecoveryHandoff) {
         externalSessionId = null;
@@ -1233,12 +1342,15 @@ export class SessionOrchestrator {
             'forked_follow_up_session',
           );
         }
-      } else if (previousProvider && previousProvider.id !== provider.id) {
-        // Cross-harness or cross-provider switch (mid-session switch OR auto-failover!)
+      } else if (
+        previousProvider &&
+        (previousProvider.id !== provider.id || (previousModel ?? '').trim() !== effectiveModel)
+      ) {
+        // Cross-harness, cross-provider, or cross-model switch (mid-session switch OR auto-failover!)
         const reason = lastFailoverReason
           ? `failover: ${lastFailoverReason}`
-          : selection.escalated
-            ? `auto_escalated_to_${selection.tier}`
+          : selection.usedCrossTierFallback
+            ? `cross_tier_fallback_to_${selection.tier}`
             : 'model_switched';
 
         handoffBrief = await this.buildSessionHandoffBrief(
@@ -1258,8 +1370,8 @@ export class SessionOrchestrator {
           toAccountId: provider.id,
           fromHarness: previousProvider.harnessType,
           toHarness: provider.harnessType,
-          fromModel: previousProvider.modelId,
-          toModel: provider.modelId,
+          fromModel: previousModel ?? previousProvider.modelId,
+          toModel: effectiveModel,
           reason,
         });
       }
@@ -1288,7 +1400,7 @@ export class SessionOrchestrator {
         timestamp: now.toISOString(),
         harness: provider.harnessType,
         accountId: provider.id,
-        model: provider.modelId,
+        model: effectiveModel,
         tier: selection.tier,
         phase: session.phase,
         resumedExternalSessionId: externalSessionId,
@@ -1437,7 +1549,7 @@ export class SessionOrchestrator {
           providerId: provider.id,
           providerName: provider.name,
           harness: provider.harnessType,
-          model: provider.modelId,
+          model: effectiveModel,
           tier: selection.tier,
           phase: session.phase,
           baseUrl: provider.baseUrl,
@@ -1462,7 +1574,7 @@ export class SessionOrchestrator {
             baseBranch: repo ? repo.defaultBranch : null,
             harness: provider.harnessType,
             accountId: provider.id,
-            model: provider.modelId,
+            model: effectiveModel,
             tier: selection.tier,
             phase: session.phase,
             mode: session.mode,
@@ -1519,7 +1631,7 @@ export class SessionOrchestrator {
         await this.deps.usageStore.record({
           sessionId: session.id,
           providerId: provider.id,
-          modelId: provider.modelId,
+          modelId: effectiveModel,
           phase: session.phase,
           inputTokens: result.usage?.inputTokens ?? 0,
           outputTokens: result.usage?.outputTokens ?? 0,
@@ -1542,7 +1654,7 @@ export class SessionOrchestrator {
           role: 'assistant',
           content: finalized.content,
           providerId: provider.id,
-          modelId: provider.modelId,
+          modelId: effectiveModel,
           toolEvents: collectedToolEvents,
           activity: finalized.activity,
           turnDurationMs: result.durationMs,
@@ -1550,7 +1662,11 @@ export class SessionOrchestrator {
 
         const nextNativeMap = { ...session.nativeSessionMap };
         if (result.externalSessionId) {
-          nextNativeMap[provider.id] = result.externalSessionId;
+          if (isDefaultProviderModel) {
+            nextNativeMap[provider.id] = result.externalSessionId;
+          } else {
+            nextNativeMap[targetNativeKey] = result.externalSessionId;
+          }
         }
 
         await this.deps.sessionStore.update(session.id, {
@@ -1566,7 +1682,7 @@ export class SessionOrchestrator {
         await this.deps.usageStore.record({
           sessionId: session.id,
           providerId: provider.id,
-          modelId: provider.modelId,
+          modelId: effectiveModel,
           phase: session.phase,
           inputTokens,
           outputTokens,
@@ -1584,7 +1700,7 @@ export class SessionOrchestrator {
           accountId: provider.id,
           harness: provider.harnessType,
           tier: selection.tier,
-          model: provider.modelId,
+          model: effectiveModel,
           inputTokens,
           outputTokens,
           cacheReadTokens: result.usage?.cacheReadTokens,
@@ -1605,7 +1721,7 @@ export class SessionOrchestrator {
           turnDurationMs: result.durationMs,
           harness: provider.harnessType,
           accountId: provider.id,
-          model: provider.modelId,
+          model: effectiveModel,
         });
 
         this.deps.logger?.info(
@@ -1649,7 +1765,10 @@ export class SessionOrchestrator {
         forceRecoveryHandoff = true;
 
         const clearedNativeMap = { ...session.nativeSessionMap };
-        delete clearedNativeMap[provider.id];
+        delete clearedNativeMap[targetNativeKey];
+        if (isDefaultProviderModel) {
+          delete clearedNativeMap[provider.id];
+        }
         await this.deps.sessionStore.update(session.id, {
           nativeSessionMap: clearedNativeMap,
         });
@@ -1684,7 +1803,7 @@ export class SessionOrchestrator {
       await this.deps.usageStore.record({
         sessionId: session.id,
         providerId: provider.id,
-        modelId: provider.modelId,
+        modelId: effectiveModel,
         phase: session.phase,
         inputTokens: result.usage?.inputTokens ?? 0,
         outputTokens: result.usage?.outputTokens ?? 0,
@@ -1719,8 +1838,9 @@ export class SessionOrchestrator {
         failoverAttempt < maxFailoverHops
       ) {
         failoverAttempt += 1;
-        excludeProviderIds.push(provider.id);
+        excludeTargets.push(targetNativeKey);
         lastAttemptProvider = provider;
+        lastAttemptModel = effectiveModel;
         lastFailoverReason =
           result.error ||
           result.errorCode ||
@@ -1732,9 +1852,9 @@ export class SessionOrchestrator {
           policy: currentPolicy,
           providers: refreshedProviders,
           phase: session.phase,
+          mode: session.mode,
           routingOverride: session.routingOverride,
-          excludeProviderIds,
-          consecutiveFailures: session.consecutiveFailures,
+          excludeTargets,
           dailyUsageMap,
           now: failureTime,
         });

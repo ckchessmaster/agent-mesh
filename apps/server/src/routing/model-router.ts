@@ -1,5 +1,13 @@
-import { RoutingTierSchema } from '@agentmesh/shared';
-import type { RoutingTier, SessionPhase } from '@agentmesh/shared';
+import {
+  formatProviderModelOverride,
+  parseRoutingOverride,
+} from '@agentmesh/shared';
+import type {
+  RoutingTier,
+  RoutingTierTarget,
+  SessionMode,
+  SessionPhase,
+} from '@agentmesh/shared';
 import type { RoutingPolicyConfig, RoutingPolicyStore } from './policy-store.js';
 import type { ProviderAccountDto, ProviderAccountStore } from './provider-store.js';
 import { evaluateQuotaStatus, isProviderInCooldown } from './quota-health.js';
@@ -8,6 +16,7 @@ import type { ProviderUsageStats, UsageLedgerStore } from './usage-store.js';
 
 export interface SkippedProvider {
   providerId: string;
+  modelId?: string;
   reason: string;
 }
 
@@ -15,21 +24,30 @@ export interface SelectProviderInput {
   policy: RoutingPolicyConfig;
   providers: ProviderAccountDto[];
   phase: SessionPhase;
+  mode?: SessionMode;
   routingOverride?: string | null;
   excludeProviderIds?: string[];
-  consecutiveFailures?: number;
+  excludeTargets?: string[];
   dailyUsageMap?: Map<string, ProviderUsageStats> | Record<string, ProviderUsageStats>;
   now?: Date;
 }
 
 export interface SelectProviderResult {
   selected: ProviderAccountDto | null;
+  modelId: string;
   tier: RoutingTier;
-  escalated: boolean;
-  skipped: SkippedProvider[];
+  requestedTier: RoutingTier;
+  usedCrossTierFallback?: boolean;
   usedSoftCapFallback?: boolean;
   pinnedProvider?: boolean;
+  skipped: SkippedProvider[];
 }
+
+const CROSS_TIER_ORDER: Record<RoutingTier, readonly RoutingTier[]> = {
+  high: ['high', 'medium', 'low'],
+  medium: ['medium', 'low', 'high'],
+  low: ['low', 'medium', 'high'],
+};
 
 function getUsageForProvider(
   dailyUsageMap: SelectProviderInput['dailyUsageMap'],
@@ -42,10 +60,6 @@ function getUsageForProvider(
   return dailyUsageMap[providerId];
 }
 
-function isRoutingTier(value: string): value is RoutingTier {
-  return RoutingTierSchema.safeParse(value).success;
-}
-
 function findProviderByRef(
   providers: ProviderAccountDto[],
   ref: string,
@@ -56,13 +70,29 @@ function findProviderByRef(
   return providers.find((p) => p.name.toLowerCase() === lower);
 }
 
+export function resolveModeDefaultTier(
+  policy: RoutingPolicyConfig,
+  mode: SessionMode | undefined,
+  phase: SessionPhase,
+): RoutingTier {
+  if (mode === 'grill_me' || phase === 'grill_me' || phase === 'triage') {
+    return policy.modeDefaults.plan;
+  }
+  return policy.modeDefaults.chat;
+}
+
 function checkHardEligibility(
   provider: ProviderAccountDto,
-  excluded: Set<string>,
+  effectiveModelId: string,
+  excludedProviders: Set<string>,
+  excludedTargets: Set<string>,
   policy: RoutingPolicyConfig,
   now: Date,
 ): string | null {
-  if (excluded.has(provider.id)) {
+  if (excludedProviders.has(provider.id)) {
+    return 'excluded_from_attempt';
+  }
+  if (excludedTargets.has(formatProviderModelOverride(provider.id, effectiveModelId))) {
     return 'excluded_from_attempt';
   }
   if (!provider.enabled || provider.healthState === 'disabled') {
@@ -82,157 +112,193 @@ function checkHardEligibility(
   return null;
 }
 
+interface ResolvedTargetCandidate {
+  provider: ProviderAccountDto;
+  modelId: string;
+  tier: RoutingTier;
+}
+
 /**
- * Pure phase-aware model router.
+ * Simplified 3-tier `(Provider + Model)` router.
  *
- * - Maps phase -> tier using `policy.phaseMap`
- * - Respects explicit `routingOverride` (either a `RoutingTier` or a specific provider ID)
- * - Auto-escalates to `heavy` (or configured `escalateToTier`) when `consecutiveFailures >= threshold`
- *   on a non-heavy tier (unless overridden explicitly)
- * - Filters out excluded, disabled, cooling-down, out-of-schedule-window, and soft-capped providers
- * - Gracefully falls back to soft-capped providers if all otherwise-eligible candidates are soft-capped
+ * - Maps Plan vs Chat/Build mode to `high | medium | low` via `policy.modeDefaults`
+ * - Respects explicit `routingOverride`: tier (`high | medium | low`, or legacy equivalents)
+ *   or pinned target (`providerId` or `providerId::modelId`)
+ * - Evaluates ordered `{ providerId, modelId? }` pairs inside the requested tier
+ * - Optionally falls back across adjacent tiers when `policy.failoverConfig.allowCrossTierFallback` is enabled
+ * - Falls back to configured providers in order when no tier has any configured target yet
  */
 export function selectProvider(input: SelectProviderInput): SelectProviderResult {
   const now = input.now ?? new Date();
-  const excluded = new Set(input.excludeProviderIds ?? []);
+  const excludedProviders = new Set(input.excludeProviderIds ?? []);
+  const excludedTargets = new Set(input.excludeTargets ?? []);
   const skipped: SkippedProvider[] = [];
-  const baseTier: RoutingTier = input.policy.phaseMap[input.phase] ?? 'workhorse';
+  const modeDefaultTier = resolveModeDefaultTier(input.policy, input.mode, input.phase);
+  const parsedOverride = parseRoutingOverride(input.routingOverride);
 
-  const override = input.routingOverride?.trim() || null;
-  let effectiveTier: RoutingTier = baseTier;
-  let escalated = false;
-
-  // 1. Explicit routing override
-  if (override) {
-    if (isRoutingTier(override)) {
-      effectiveTier = override;
+  // 1. Explicit pinned provider(::model) override
+  if (parsedOverride.kind === 'target') {
+    const explicitProvider = findProviderByRef(input.providers, parsedOverride.providerId);
+    if (explicitProvider) {
+      const effectiveModelId = (parsedOverride.modelId ?? explicitProvider.modelId).trim();
+      const hardBlockReason = checkHardEligibility(
+        explicitProvider,
+        effectiveModelId,
+        excludedProviders,
+        excludedTargets,
+        input.policy,
+        now,
+      );
+      if (!hardBlockReason) {
+        return {
+          selected: explicitProvider,
+          modelId: effectiveModelId,
+          tier: modeDefaultTier,
+          requestedTier: modeDefaultTier,
+          pinnedProvider: true,
+          skipped,
+        };
+      }
+      skipped.push({
+        providerId: explicitProvider.id,
+        ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
+        reason: hardBlockReason,
+      });
     } else {
-      const explicitProvider = findProviderByRef(input.providers, override);
-      if (explicitProvider) {
-        const hardBlockReason = checkHardEligibility(explicitProvider, excluded, input.policy, now);
-        if (!hardBlockReason) {
-          // Explicit provider override is respected even if soft-capped
-          return {
-            selected: explicitProvider,
-            tier: effectiveTier,
-            escalated: false,
-            skipped,
-            pinnedProvider: true,
-          };
-        }
-        skipped.push({
-          providerId: explicitProvider.id,
-          reason: hardBlockReason,
-        });
-      } else {
-        skipped.push({
-          providerId: override,
-          reason: 'override_provider_not_found',
-        });
-      }
+      skipped.push({
+        providerId: parsedOverride.providerId,
+        ...(parsedOverride.modelId ? { modelId: parsedOverride.modelId } : {}),
+        reason: 'override_provider_not_found',
+      });
+    }
 
-      // Explicitly pinned provider is unavailable or missing: fail fast without falling
-      // back to another provider in the phase tier.
-      return {
-        selected: null,
-        tier: effectiveTier,
-        escalated: false,
-        skipped,
-        pinnedProvider: true,
-      };
-    }
-  } else {
-    // 2. Auto-escalation on consecutive failures (when not explicitly overridden)
-    const esc = input.policy.escalationConfig;
-    const failures = input.consecutiveFailures ?? 0;
-    if (
-      esc.enabled &&
-      effectiveTier !== esc.escalateToTier &&
-      failures >= esc.consecutiveFailureThreshold
-    ) {
-      effectiveTier = esc.escalateToTier;
-      escalated = true;
-    }
+    return {
+      selected: null,
+      modelId: '',
+      tier: modeDefaultTier,
+      requestedTier: modeDefaultTier,
+      pinnedProvider: true,
+      skipped,
+    };
   }
 
-  // 3. Build ordered candidate list for effectiveTier
-  const tierRefs = input.policy.tiers[effectiveTier] ?? [];
-  const seenIds = new Set<string>();
-  const candidates: ProviderAccountDto[] = [];
+  const requestedTier: RoutingTier =
+    parsedOverride.kind === 'tier' ? parsedOverride.tier : modeDefaultTier;
 
-  for (const ref of tierRefs) {
-    const provider = findProviderByRef(input.providers, ref);
-    if (provider && !seenIds.has(provider.id)) {
-      seenIds.add(provider.id);
-      candidates.push(provider);
-    }
-  }
+  const tiersToSearch: readonly RoutingTier[] = input.policy.failoverConfig.allowCrossTierFallback
+    ? CROSS_TIER_ORDER[requestedTier]
+    : [requestedTier];
 
-  // If none of the configured providers match the tier references (e.g. brand-new custom UUIDs),
-  // gracefully consider all configured providers in order.
-  if (candidates.length === 0 && input.providers.length > 0) {
-    for (const provider of input.providers) {
-      if (!seenIds.has(provider.id)) {
-        seenIds.add(provider.id);
-        candidates.push(provider);
-      }
-    }
-  }
+  // Check if the policy has ANY valid targets configured across the searched tiers
+  const hasAnyValidPolicyTarget = (['high', 'medium', 'low'] as const).some((t) =>
+    (input.policy.tiers[t] ?? []).some((target) => Boolean(findProviderByRef(input.providers, target.providerId))),
+  );
 
-  // 4. Evaluate candidates (soft-capped providers are deferred for graceful fallback)
-  const softCappedFallbacks: Array<{ provider: ProviderAccountDto; reason: string }> = [];
+  const softCappedFallbacks: Array<{
+    candidate: ResolvedTargetCandidate;
+    reason: string;
+  }> = [];
+  const seenTargetKeys = new Set<string>();
 
-  for (const provider of candidates) {
-    // Skip if already recorded as skipped during explicit override check
-    if (skipped.some((s) => s.providerId === provider.id)) {
-      continue;
+  const evaluateTarget = (
+    target: RoutingTierTarget,
+    tier: RoutingTier,
+  ): SelectProviderResult | null => {
+    const provider = findProviderByRef(input.providers, target.providerId);
+    if (!provider) {
+      return null;
     }
 
-    const hardBlockReason = checkHardEligibility(provider, excluded, input.policy, now);
+    const effectiveModelId = (target.modelId ?? provider.modelId).trim();
+    const targetKey = formatProviderModelOverride(provider.id, effectiveModelId);
+    if (seenTargetKeys.has(targetKey)) {
+      return null;
+    }
+    seenTargetKeys.add(targetKey);
+
+    const hardBlockReason = checkHardEligibility(
+      provider,
+      effectiveModelId,
+      excludedProviders,
+      excludedTargets,
+      input.policy,
+      now,
+    );
     if (hardBlockReason) {
-      skipped.push({ providerId: provider.id, reason: hardBlockReason });
-      continue;
+      skipped.push({
+        providerId: provider.id,
+        ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
+        reason: hardBlockReason,
+      });
+      return null;
     }
 
     const usage = getUsageForProvider(input.dailyUsageMap, provider.id);
     const quota = evaluateQuotaStatus(provider, usage);
     if (quota.softCapped) {
       softCappedFallbacks.push({
-        provider,
+        candidate: { provider, modelId: effectiveModelId, tier },
         reason: `soft_cap_exceeded: ${quota.reason ?? 'quota soft cap reached'}`,
       });
-      continue;
+      return null;
     }
 
-    // Selected a clean, non-soft-capped provider — record any earlier soft-capped providers as skipped
     for (const sc of softCappedFallbacks) {
-      skipped.push({ providerId: sc.provider.id, reason: sc.reason });
+      skipped.push({
+        providerId: sc.candidate.provider.id,
+        ...(sc.candidate.modelId ? { modelId: sc.candidate.modelId } : {}),
+        reason: sc.reason,
+      });
     }
 
     return {
       selected: provider,
-      tier: effectiveTier,
-      escalated,
+      modelId: effectiveModelId,
+      tier,
+      requestedTier,
+      usedCrossTierFallback: tier !== requestedTier,
       skipped,
     };
+  };
+
+  if (hasAnyValidPolicyTarget) {
+    for (const tier of tiersToSearch) {
+      const tierTargets = input.policy.tiers[tier] ?? [];
+      for (const target of tierTargets) {
+        const result = evaluateTarget(target, tier);
+        if (result) {
+          return result;
+        }
+      }
+    }
+  } else if (input.providers.length > 0) {
+    // Fresh install / unconfigured tiers: fall back gracefully to configured providers in order
+    for (const provider of input.providers) {
+      const result = evaluateTarget({ providerId: provider.id }, requestedTier);
+      if (result) {
+        return result;
+      }
+    }
   }
 
-  // 5. Graceful fallback: if all otherwise-eligible candidates were soft-capped, pick the first one
   if (softCappedFallbacks.length > 0) {
     const chosen = softCappedFallbacks[0]!;
     return {
-      selected: chosen.provider,
-      tier: effectiveTier,
-      escalated,
-      skipped,
+      selected: chosen.candidate.provider,
+      modelId: chosen.candidate.modelId,
+      tier: chosen.candidate.tier,
+      requestedTier,
+      usedCrossTierFallback: chosen.candidate.tier !== requestedTier,
       usedSoftCapFallback: true,
+      skipped,
     };
   }
 
   return {
     selected: null,
-    tier: effectiveTier,
-    escalated,
+    modelId: '',
+    tier: requestedTier,
+    requestedTier,
     skipped,
   };
 }
@@ -246,9 +312,10 @@ export class ModelRouter {
 
   async selectForTurn(options: {
     phase: SessionPhase;
+    mode?: SessionMode;
     routingOverride?: string | null;
     excludeProviderIds?: string[];
-    consecutiveFailures?: number;
+    excludeTargets?: string[];
     now?: Date;
   }): Promise<SelectProviderResult> {
     const now = options.now ?? new Date();
@@ -262,9 +329,10 @@ export class ModelRouter {
       policy,
       providers,
       phase: options.phase,
+      mode: options.mode,
       routingOverride: options.routingOverride,
       excludeProviderIds: options.excludeProviderIds,
-      consecutiveFailures: options.consecutiveFailures,
+      excludeTargets: options.excludeTargets,
       dailyUsageMap,
       now,
     });

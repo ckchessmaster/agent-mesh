@@ -2,19 +2,17 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   HarnessTypeSchema,
   RoutingTierSchema,
-  SessionPhaseSchema,
   type CliHarnessAuthStatus,
   type CompanionAuthStatus,
   type DiscoveredModel,
   type HarnessType,
   type ProviderQuotaUnit,
   type RoutingTier,
+  type RoutingTierTarget,
   type ScheduleWindow,
-  type SessionPhase,
 } from '@agentmesh/shared';
 import {
   Activity,
-  AlertTriangle,
   ArrowDown,
   ArrowUp,
   BarChart3,
@@ -24,6 +22,7 @@ import {
   Download,
   Edit3,
   KeyRound,
+  Layers,
   Loader2,
   LogIn,
   Plus,
@@ -161,21 +160,16 @@ export function resolveCliAuthBadge(
   };
 }
 
-const PHASE_LABELS: Record<SessionPhase, string> = {
-  chat: 'Chat',
-  grill_me: '/grill-me Discovery',
-  triage: 'Triage / Planning',
-  implement: 'Implement',
-  ci_fix: 'CI Auto-Fix',
-  ship: 'Ship / PR',
-  qa: 'QA Verification',
+const TIER_LABELS: Record<RoutingTier, string> = {
+  high: 'High',
+  medium: 'Medium',
+  low: 'Low',
 };
 
-const TIER_LABELS: Record<RoutingTier, string> = {
-  heavy: 'Heavy',
-  workhorse: 'Workhorse',
-  'local-fast': 'Local Fast',
-  budget: 'Budget',
+const TIER_DESCRIPTIONS: Record<RoutingTier, string> = {
+  high: 'Frontier reasoning & complex tasks',
+  medium: 'Balanced everyday coding & chat',
+  low: 'Fast & low-cost quick turns',
 };
 
 function healthBadgeStyle(state: string): string {
@@ -240,6 +234,18 @@ export function RoutingConsole({
   const [policyDraft, setPolicyDraft] = useState<RoutingPolicyDto | null>(policy);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [policySavedNotice, setPolicySavedNotice] = useState(false);
+
+  // Per-tier inline "+ Add Model" state + lazy discovered models cache
+  const [tierAddDraft, setTierAddDraft] = useState<
+    Record<RoutingTier, { open: boolean; providerId: string; modelId: string }>
+  >({
+    high: { open: false, providerId: '', modelId: '' },
+    medium: { open: false, providerId: '', modelId: '' },
+    low: { open: false, providerId: '', modelId: '' },
+  });
+  const [discoveredByProvider, setDiscoveredByProvider] = useState<
+    Record<string, { loading: boolean; models: DiscoveredModel[] }>
+  >({});
 
   // Add/Edit provider modal state
   const [providerModalOpen, setProviderModalOpen] = useState(false);
@@ -480,8 +486,8 @@ export function RoutingConsole({
     try {
       await apiClient.updateRoutingPolicy({
         tiers: policyDraft.tiers,
-        phaseMap: policyDraft.phaseMap,
-        escalationConfig: policyDraft.escalationConfig,
+        modeDefaults: policyDraft.modeDefaults,
+        failoverConfig: policyDraft.failoverConfig,
         workHoursOverride: policyDraft.workHoursOverride,
       });
       await onRefreshAll(false);
@@ -494,7 +500,53 @@ export function RoutingConsole({
     }
   };
 
-  const moveTierProvider = (tier: RoutingTier, idx: number, dir: -1 | 1) => {
+  const ensureDiscoveredModels = useCallback(
+    async (providerId: string) => {
+      if (!providerId) return;
+      const existing = discoveredByProvider[providerId];
+      if (existing && (existing.loading || existing.models.length > 0)) return;
+      const status = providerStatuses.find((s) => s.provider.id === providerId);
+      if (!status) return;
+      const p = status.provider;
+      setDiscoveredByProvider((prev) => ({
+        ...prev,
+        [providerId]: { loading: true, models: prev[providerId]?.models ?? [] },
+      }));
+      try {
+        const res = await apiClient.discoverProviderModels({
+          harnessType: p.harnessType,
+          accountId: p.id,
+          baseUrl: p.baseUrl,
+          companionId: p.companionId ?? null,
+        });
+        setDiscoveredByProvider((prev) => ({
+          ...prev,
+          [providerId]: { loading: false, models: res.models ?? [] },
+        }));
+      } catch {
+        setDiscoveredByProvider((prev) => ({
+          ...prev,
+          [providerId]: { loading: false, models: [] },
+        }));
+      }
+    },
+    [discoveredByProvider, providerStatuses],
+  );
+
+  const openTierAdd = (tier: RoutingTier) => {
+    const firstProvider = providerStatuses[0]?.provider;
+    const providerId = firstProvider?.id ?? '';
+    const modelId = firstProvider?.modelId ?? '';
+    setTierAddDraft((prev) => ({
+      ...prev,
+      [tier]: { open: true, providerId, modelId },
+    }));
+    if (providerId) {
+      void ensureDiscoveredModels(providerId);
+    }
+  };
+
+  const moveTierTarget = (tier: RoutingTier, idx: number, dir: -1 | 1) => {
     if (!policyDraft) return;
     const list = [...policyDraft.tiers[tier]];
     const target = idx + dir;
@@ -508,30 +560,45 @@ export function RoutingConsole({
     });
   };
 
-  const removeTierProvider = (tier: RoutingTier, providerId: string) => {
+  const removeTierTarget = (tier: RoutingTier, idx: number) => {
     if (!policyDraft) return;
     setPolicyDraft({
       ...policyDraft,
       tiers: {
         ...policyDraft.tiers,
-        [tier]: policyDraft.tiers[tier].filter((id) => id !== providerId),
+        [tier]: policyDraft.tiers[tier].filter((_, i) => i !== idx),
       },
     });
   };
 
-  const addTierProvider = (tier: RoutingTier, providerId: string) => {
+  const addTierTarget = (tier: RoutingTier, providerId: string, modelId: string) => {
     if (!policyDraft || !providerId) return;
-    if (policyDraft.tiers[tier].includes(providerId)) return;
-    setPolicyDraft({
-      ...policyDraft,
-      tiers: {
-        ...policyDraft.tiers,
-        [tier]: [...policyDraft.tiers[tier], providerId],
-      },
+    const trimmedModel = modelId.trim();
+    const entry: RoutingTierTarget = trimmedModel
+      ? { providerId, modelId: trimmedModel }
+      : { providerId };
+    const providerDefaultModel = providerDirectory.get(providerId)?.modelId?.trim() ?? '';
+    const effectiveNew = trimmedModel || providerDefaultModel;
+    const alreadyExists = policyDraft.tiers[tier].some((t) => {
+      const effectiveExisting = (t.modelId?.trim() || providerDirectory.get(t.providerId)?.modelId?.trim() || '');
+      return t.providerId === providerId && effectiveExisting === effectiveNew;
     });
+    if (!alreadyExists) {
+      setPolicyDraft({
+        ...policyDraft,
+        tiers: {
+          ...policyDraft.tiers,
+          [tier]: [...policyDraft.tiers[tier], entry],
+        },
+      });
+    }
+    setTierAddDraft((prev) => ({
+      ...prev,
+      [tier]: { ...prev[tier], open: false },
+    }));
   };
 
-  const allProviderIds = providerStatuses.map((s) => s.provider.id);
+  const providerStatusMap = new Map(providerStatuses.map((s) => [s.provider.id, s]));
   const providerDirectory = new Map(
     providerStatuses.map((s) => [s.provider.id, s.provider]),
   );
@@ -1014,8 +1081,8 @@ export function RoutingConsole({
 
           {providerStatuses.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center text-xs text-[var(--text-muted)]">
-              No providers configured yet. Click <strong>Add Provider</strong> to register
-              Antigravity, Copilot, Spence Qwen, or OpenRouter.
+              No providers configured yet. Click <strong>Add Provider</strong> to connect an AI CLI
+              or OpenAI-compatible endpoint.
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -1030,6 +1097,11 @@ export function RoutingConsole({
                 const weeklyPct = weeklyCap
                   ? Math.min(100, Math.round((item.usage.weeklyTurns / weeklyCap) * 100))
                   : null;
+                const assignedTiers = policyDraft
+                  ? RoutingTierSchema.options.filter((t) =>
+                      (policyDraft.tiers[t] ?? []).some((target) => target.providerId === p.id),
+                    )
+                  : [];
 
                 return (
                   <div
@@ -1052,11 +1124,23 @@ export function RoutingConsole({
                             </span>
                           </div>
                           <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]">
-                            {p.id} · {p.modelId}
+                            {p.modelId || 'CLI default'}
                             {p.harnessType === 'copilot' && p.maxAutopilotContinues != null
                               ? ` · max continues: ${p.maxAutopilotContinues}`
                               : ''}
                           </div>
+                          {assignedTiers.length > 0 && (
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {assignedTiers.map((t) => (
+                                <span
+                                  key={t}
+                                  className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300"
+                                >
+                                  {TIER_LABELS[t]}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
 
                         <span
@@ -1332,16 +1416,18 @@ export function RoutingConsole({
           )}
         </section>
 
-        {/* Section 2: Routing Policy Editor */}
+        {/* Section 2: Simplified 3-Tier Routing & Failover */}
         {policyDraft && (
           <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                  Routing Policy &amp; Failover Order
+                <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                  <Layers className="h-4 w-4 text-indigo-400" />
+                  Routing Tiers &amp; Failover
                 </h3>
                 <p className="text-xs text-[var(--text-secondary)]">
-                  Map session phases to tiers, order fallback chains, and tune failure escalation.
+                  Assign (Provider + Model) pairs to High, Medium, and Low tiers, and choose mode
+                  defaults.
                 </p>
               </div>
               <button
@@ -1359,222 +1445,221 @@ export function RoutingConsole({
               </button>
             </div>
 
-            <div className="grid gap-5 lg:grid-cols-2">
-              {/* Phase -> Tier Map */}
-              <div className="space-y-3">
-                <div className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  Phase → Tier Mapping
-                </div>
-                <div className="space-y-2">
-                  {SessionPhaseSchema.options.map((phase) => (
-                    <div
-                      key={phase}
-                      className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2"
-                    >
-                      <span className="text-xs font-medium text-[var(--text-primary)]">
-                        {PHASE_LABELS[phase]}
-                      </span>
-                      <select
-                        value={policyDraft.phaseMap[phase]}
-                        onChange={(e) =>
-                          setPolicyDraft({
-                            ...policyDraft,
-                            phaseMap: {
-                              ...policyDraft.phaseMap,
-                              [phase]: e.target.value as RoutingTier,
-                            },
-                          })
-                        }
-                        className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-primary)]"
-                      >
-                        {RoutingTierSchema.options.map((t) => (
-                          <option key={t} value={t}>
-                            {TIER_LABELS[t]}
-                          </option>
-                        ))}
-                      </select>
+            <div className="grid gap-5 lg:grid-cols-12">
+              {/* Left Column: Mode Defaults & Failover */}
+              <div className="space-y-4 lg:col-span-5">
+                <div className="space-y-2.5">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Mode Defaults
+                  </div>
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2.5">
+                    <div>
+                      <div className="text-xs font-medium text-[var(--text-primary)]">
+                        Plan Mode
+                      </div>
+                      <div className="text-[10px] text-[var(--text-muted)]">
+                        /plan and /grill-me discovery
+                      </div>
                     </div>
-                  ))}
+                    <select
+                      aria-label="Plan Mode default tier"
+                      value={policyDraft.modeDefaults.plan}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          modeDefaults: {
+                            ...policyDraft.modeDefaults,
+                            plan: e.target.value as RoutingTier,
+                          },
+                        })
+                      }
+                      className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-primary)]"
+                    >
+                      {RoutingTierSchema.options.map((t) => (
+                        <option key={t} value={t}>
+                          {TIER_LABELS[t]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2.5">
+                    <div>
+                      <div className="text-xs font-medium text-[var(--text-primary)]">
+                        Chat / Build
+                      </div>
+                      <div className="text-[10px] text-[var(--text-muted)]">
+                        Chat, Autopilot execution &amp; CI Auto-Fix
+                      </div>
+                    </div>
+                    <select
+                      aria-label="Chat Mode default tier"
+                      value={policyDraft.modeDefaults.chat}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          modeDefaults: {
+                            ...policyDraft.modeDefaults,
+                            chat: e.target.value as RoutingTier,
+                          },
+                        })
+                      }
+                      className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-primary)]"
+                    >
+                      {RoutingTierSchema.options.map((t) => (
+                        <option key={t} value={t}>
+                          {TIER_LABELS[t]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
 
-                {/* Escalation Config */}
+                {/* Failover Settings */}
                 <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3">
-                  <div className="mb-2 flex items-center justify-between">
-                    <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                      <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
-                      Automatic Escalation
-                    </span>
-                    <label className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
-                      <input
-                        type="checkbox"
-                        checked={policyDraft.escalationConfig.enabled}
-                        onChange={(e) =>
-                          setPolicyDraft({
-                            ...policyDraft,
-                            escalationConfig: {
-                              ...policyDraft.escalationConfig,
-                              enabled: e.target.checked,
-                            },
-                          })
-                        }
-                        className="rounded border-[var(--border-strong)] accent-indigo-600"
-                      />
-                      Enabled
-                    </label>
+                  <div className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Failover
                   </div>
-                  <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-3">
-                    <label>
-                      <span className="mb-1 block text-[10px] text-[var(--text-muted)]">
-                        Fail Threshold
-                      </span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={20}
-                        value={policyDraft.escalationConfig.consecutiveFailureThreshold}
-                        onChange={(e) =>
-                          setPolicyDraft({
-                            ...policyDraft,
-                            escalationConfig: {
-                              ...policyDraft.escalationConfig,
-                              consecutiveFailureThreshold: Math.max(1, Number(e.target.value) || 1),
-                            },
-                          })
-                        }
-                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
-                      />
-                    </label>
-                    <label>
-                      <span className="mb-1 block text-[10px] text-[var(--text-muted)]">
-                        Escalate To
-                      </span>
-                      <select
-                        value={policyDraft.escalationConfig.escalateToTier}
-                        onChange={(e) =>
-                          setPolicyDraft({
-                            ...policyDraft,
-                            escalationConfig: {
-                              ...policyDraft.escalationConfig,
-                              escalateToTier: e.target.value as RoutingTier,
-                            },
-                          })
-                        }
-                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
-                      >
-                        {RoutingTierSchema.options.map((t) => (
-                          <option key={t} value={t}>
-                            {TIER_LABELS[t]}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label>
-                      <span className="mb-1 block text-[10px] text-[var(--text-muted)]">
-                        Max Hops
-                      </span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={10}
-                        value={policyDraft.escalationConfig.maxFailoverHops}
-                        onChange={(e) =>
-                          setPolicyDraft({
-                            ...policyDraft,
-                            escalationConfig: {
-                              ...policyDraft.escalationConfig,
-                              maxFailoverHops: Math.max(0, Number(e.target.value) || 0),
-                            },
-                          })
-                        }
-                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
-                      />
-                    </label>
-                  </div>
+                  <label className="mt-2.5 flex cursor-pointer items-start gap-2.5 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={policyDraft.failoverConfig.allowCrossTierFallback}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          failoverConfig: {
+                            ...policyDraft.failoverConfig,
+                            allowCrossTierFallback: e.target.checked,
+                          },
+                        })
+                      }
+                      className="mt-0.5 rounded border-[var(--border-strong)] accent-indigo-600"
+                    />
+                    <div>
+                      <div className="font-medium text-[var(--text-primary)]">
+                        Cross-tier fallback
+                      </div>
+                      <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                        If every model in the selected tier is unavailable, cooling down, or outside
+                        work hours, automatically fall back to the next available tier.
+                      </div>
+                    </div>
+                  </label>
                 </div>
               </div>
 
-              {/* Tier Fallback Chains */}
-              <div className="space-y-3">
+              {/* Right Column: High / Medium / Low Tier Chains */}
+              <div className="space-y-3 lg:col-span-7">
                 <div className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  Tier Fallback Chains
+                  Tier Models &amp; Failover Order
                 </div>
                 <div className="space-y-3">
                   {RoutingTierSchema.options.map((tier) => {
-                    const chain = policyDraft.tiers[tier] ?? [];
-                    const addable = allProviderIds.filter((id) => !chain.includes(id));
+                    const chain = (policyDraft.tiers[tier] ?? []).filter((entry) =>
+                      providerDirectory.has(entry.providerId),
+                    );
+                    const addState = tierAddDraft[tier];
+                    const cachedDiscovery = addState.providerId
+                      ? discoveredByProvider[addState.providerId]
+                      : undefined;
+                    const datalistId = `tier-models-${tier}`;
+
                     return (
                       <div
                         key={tier}
                         className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3"
                       >
                         <div className="mb-2 flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-[var(--text-primary)]">
-                            {TIER_LABELS[tier]}
-                          </span>
-                          {addable.length > 0 && (
-                            <select
-                              defaultValue=""
-                              onChange={(e) => {
-                                if (e.target.value) {
-                                  addTierProvider(tier, e.target.value);
-                                  e.target.value = '';
-                                }
-                              }}
-                              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
+                          <div>
+                            <span className="text-xs font-semibold text-[var(--text-primary)]">
+                              {TIER_LABELS[tier]}
+                            </span>
+                            <span className="ml-2 text-[11px] text-[var(--text-muted)]">
+                              {TIER_DESCRIPTIONS[tier]}
+                            </span>
+                          </div>
+                          {providerStatuses.length > 0 && !addState.open && (
+                            <button
+                              type="button"
+                              onClick={() => openTierAdd(tier)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
                             >
-                              <option value="">+ Add provider…</option>
-                              {addable.map((id) => (
-                                <option key={id} value={id}>
-                                  {resolveProvider(providerDirectory, id).label}
-                                </option>
-                              ))}
-                            </select>
+                              <Plus className="h-3 w-3" />
+                              Add Model
+                            </button>
                           )}
                         </div>
-                        <div className="space-y-1">
-                          {chain.map((pid, idx) => {
-                            const { label: providerLabel } = resolveProvider(
-                              providerDirectory,
-                              pid,
-                            );
+
+                        <div className="space-y-1.5">
+                          {chain.map((target, idx) => {
+                            const provider = providerDirectory.get(target.providerId)!;
+                            const status = providerStatusMap.get(target.providerId);
+                            const effectiveModel = (
+                              target.modelId ?? provider.modelId
+                            ).trim();
+                            const dotClass = !status
+                              ? 'bg-zinc-500'
+                              : status.eligible
+                                ? 'bg-emerald-400'
+                                : status.inCooldown
+                                  ? 'bg-rose-500'
+                                  : 'bg-amber-400';
+
                             return (
                               <div
-                                key={pid}
-                                className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs sm:py-1"
+                                key={`${target.providerId}::${target.modelId ?? ''}::${idx}`}
+                                className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"
                               >
-                                <span
-                                  className="min-w-0 flex-1 truncate text-[11px]"
-                                  title={pid}
-                                >
-                                  <span className="mr-2 text-[var(--text-muted)]">{idx + 1}.</span>
-                                  <span className="font-medium text-[var(--text-primary)]">
-                                    {providerLabel}
+                                <div className="flex min-w-0 flex-1 items-center gap-2">
+                                  <span className="text-[11px] text-[var(--text-muted)]">
+                                    {idx + 1}.
                                   </span>
-                                </span>
+                                  <span
+                                    className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`}
+                                    title={
+                                      status?.eligible
+                                        ? 'Eligible'
+                                        : status?.inCooldown
+                                          ? 'In cooldown'
+                                          : status?.schedule.eligible === false
+                                            ? 'Outside work hours'
+                                            : status?.effectiveHealthState ?? 'Unavailable'
+                                    }
+                                  />
+                                  <span className="truncate text-[11px] font-medium text-[var(--text-primary)]">
+                                    {provider.name}
+                                  </span>
+                                  <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                                    {effectiveModel || 'CLI default'}
+                                  </span>
+                                  <span className="hidden shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[9px] uppercase text-[var(--text-muted)] sm:inline">
+                                    {provider.harnessType}
+                                  </span>
+                                </div>
                                 <div className="flex shrink-0 items-center gap-0.5">
                                   <button
                                     type="button"
                                     disabled={idx === 0}
-                                    onClick={() => moveTierProvider(tier, idx, -1)}
+                                    onClick={() => moveTierTarget(tier, idx, -1)}
                                     className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] disabled:opacity-30 sm:p-1"
-                                    aria-label={`Move ${pid} up`}
+                                    aria-label={`Move ${provider.name} up`}
                                   >
                                     <ArrowUp className="h-3 w-3" />
                                   </button>
                                   <button
                                     type="button"
                                     disabled={idx === chain.length - 1}
-                                    onClick={() => moveTierProvider(tier, idx, 1)}
+                                    onClick={() => moveTierTarget(tier, idx, 1)}
                                     className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] disabled:opacity-30 sm:p-1"
-                                    aria-label={`Move ${pid} down`}
+                                    aria-label={`Move ${provider.name} down`}
                                   >
                                     <ArrowDown className="h-3 w-3" />
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => removeTierProvider(tier, pid)}
+                                    onClick={() => removeTierTarget(tier, idx)}
                                     className="rounded p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400 sm:p-1"
-                                    aria-label={`Remove ${pid}`}
+                                    aria-label={`Remove ${provider.name}`}
                                   >
                                     <X className="h-3 w-3" />
                                   </button>
@@ -1582,12 +1667,122 @@ export function RoutingConsole({
                               </div>
                             );
                           })}
-                          {chain.length === 0 && (
+                          {chain.length === 0 && !addState.open && (
                             <div className="text-[11px] text-[var(--text-muted)]">
-                              No providers assigned to this tier.
+                              {providerStatuses.length === 0
+                                ? 'Add a Provider Account above, then assign models here.'
+                                : 'No models assigned — falls back to any eligible provider.'}
                             </div>
                           )}
                         </div>
+
+                        {addState.open && (
+                          <div className="mt-2 space-y-2 rounded-lg border border-indigo-500/35 bg-[var(--bg-surface)] p-2.5">
+                            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                              <select
+                                aria-label={`Select provider for ${TIER_LABELS[tier]}`}
+                                value={addState.providerId}
+                                onChange={(e) => {
+                                  const pid = e.target.value;
+                                  const prov = providerDirectory.get(pid);
+                                  setTierAddDraft((prev) => ({
+                                    ...prev,
+                                    [tier]: {
+                                      ...prev[tier],
+                                      providerId: pid,
+                                      modelId: prov?.modelId ?? '',
+                                    },
+                                  }));
+                                  if (pid) void ensureDiscoveredModels(pid);
+                                }}
+                                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                              >
+                                {providerStatuses.map((s) => (
+                                  <option key={s.provider.id} value={s.provider.id}>
+                                    {s.provider.name} ({s.provider.harnessType})
+                                  </option>
+                                ))}
+                              </select>
+
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  list={datalistId}
+                                  aria-label={`Model ID for ${TIER_LABELS[tier]}`}
+                                  value={addState.modelId}
+                                  onChange={(e) =>
+                                    setTierAddDraft((prev) => ({
+                                      ...prev,
+                                      [tier]: { ...prev[tier], modelId: e.target.value },
+                                    }))
+                                  }
+                                  placeholder="Model ID (blank = provider default)"
+                                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
+                                />
+                                {cachedDiscovery?.loading && (
+                                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-400" />
+                                )}
+                              </div>
+                            </div>
+
+                            <datalist id={datalistId}>
+                              {(cachedDiscovery?.models ?? []).map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.displayName || m.id}
+                                </option>
+                              ))}
+                            </datalist>
+
+                            {cachedDiscovery && cachedDiscovery.models.length > 0 && (
+                              <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+                                {cachedDiscovery.models.slice(0, 12).map((m) => (
+                                  <button
+                                    key={m.id}
+                                    type="button"
+                                    onClick={() =>
+                                      setTierAddDraft((prev) => ({
+                                        ...prev,
+                                        [tier]: { ...prev[tier], modelId: m.id },
+                                      }))
+                                    }
+                                    className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] transition ${
+                                      addState.modelId.trim() === m.id
+                                        ? 'border-indigo-500 bg-indigo-500/20 text-indigo-300'
+                                        : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                    }`}
+                                  >
+                                    {m.id}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+
+                            <div className="flex justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setTierAddDraft((prev) => ({
+                                    ...prev,
+                                    [tier]: { ...prev[tier], open: false },
+                                  }))
+                                }
+                                className="rounded-lg border border-[var(--border-strong)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!addState.providerId}
+                                onClick={() =>
+                                  addTierTarget(tier, addState.providerId, addState.modelId)
+                                }
+                                className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                              >
+                                Add
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -2124,7 +2319,7 @@ export function ProviderFormModal({
                   type="text"
                   value={id}
                   onChange={(e) => setId(e.target.value)}
-                  placeholder="e.g. spence-qwen"
+                  placeholder="e.g. my-copilot"
                   className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
                 />
               </label>
@@ -2136,7 +2331,7 @@ export function ProviderFormModal({
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="e.g. Spence Local Qwen"
+                placeholder="e.g. GitHub Copilot"
                 className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
               />
             </label>
@@ -2197,7 +2392,7 @@ export function ProviderFormModal({
                 htmlFor="provider-model-id"
                 className="font-medium text-[var(--text-secondary)]"
               >
-                Model ID *
+                Default Model (optional)
               </label>
               <button
                 type="button"
@@ -2217,10 +2412,9 @@ export function ProviderFormModal({
             <input
               id="provider-model-id"
               type="text"
-              required
               value={modelId}
               onChange={(e) => setModelId(e.target.value)}
-              placeholder="e.g. claude-sonnet-4.5, qwen2.5-coder:32b, or auto"
+              placeholder="Optional default (e.g. claude-sonnet-4.5) — or pick per tier"
               className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-[var(--text-primary)]"
             />
 

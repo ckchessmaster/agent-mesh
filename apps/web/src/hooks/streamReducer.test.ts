@@ -34,7 +34,7 @@ describe('streamReducer', () => {
         harness: 'copilot',
         accountId: 'copilot',
         model: 'claude-sonnet-4.5',
-        tier: 'workhorse',
+        tier: 'medium',
         phase: 'implement',
       },
       {
@@ -121,7 +121,7 @@ describe('streamReducer', () => {
       harness: 'copilot',
       accountId: 'copilot',
       model: 'claude-sonnet-4.5',
-      tier: 'workhorse',
+      tier: 'medium',
       phase: 'implement',
     };
     const deltaEv: RunnerTurnEvent = {
@@ -169,7 +169,7 @@ describe('streamReducer', () => {
         harness: 'copilot',
         accountId: 'copilot',
         model: 'claude-sonnet-4.5',
-        tier: 'workhorse',
+        tier: 'medium',
         phase: 'implement',
       },
       {

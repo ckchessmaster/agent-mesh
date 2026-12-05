@@ -13,14 +13,18 @@ import {
   DiscoveredModelSchema,
   extractAgentMeshArtifactsFromText,
   finalizeTurnActivity,
+  formatProviderModelOverride,
   isAutopilotMode,
   isCustomEndpointBaseUrl,
   MessageActivityItemSchema,
+  normalizeRoutingTier,
   normalizeSessionMode,
+  parseRoutingOverride,
   ProjectContextSelectionSchema,
   ProjectSchema,
   ProviderHealthReportItemSchema,
   ProviderQuotaSnapshotSchema,
+  RoutingTierInputSchema,
   RunnerToServerMessageSchema,
   RunnerTurnEventSchema,
   ServerToRunnerMessageSchema,
@@ -43,7 +47,7 @@ describe('shared Zod contracts', () => {
     const account = CreateProviderAccountInputSchema.parse({
       name: 'Claude Work',
       harness: 'claude',
-      tier: 'heavy',
+      tier: 'high',
       model: 'claude-sonnet-4-5',
       scheduleWindows: [
         {
@@ -112,7 +116,7 @@ describe('shared Zod contracts', () => {
       CreateProviderAccountInputSchema.parse({
         name: 'Bad',
         harness: 'unknown-cli',
-        tier: 'heavy',
+        tier: 'high',
         model: 'x',
       }),
     ).toThrow();
@@ -121,7 +125,7 @@ describe('shared Zod contracts', () => {
       CreateProviderAccountInputSchema.parse({
         name: 'Bad Window',
         harness: 'codex',
-        tier: 'workhorse',
+        tier: 'medium',
         model: 'gpt-5',
         scheduleWindows: [
           { daysOfWeek: [7], startHour: 9, endHour: 17, timezone: 'UTC' },
@@ -133,7 +137,7 @@ describe('shared Zod contracts', () => {
       CreateProviderAccountInputSchema.parse({
         name: 'Bad Timezone',
         harness: 'codex',
-        tier: 'workhorse',
+        tier: 'medium',
         model: 'gpt-5',
         scheduleWindows: [
           { daysOfWeek: [1, 2, 3], startHour: 9, endHour: 17, timezone: 'Not/A_Timezone' },
@@ -261,7 +265,7 @@ describe('shared Zod contracts', () => {
       harness: 'codex',
       accountId: 'acct_aip',
       model: 'gpt-5',
-      tier: 'workhorse',
+      tier: 'medium',
       phase: 'implement',
       mode: 'autopilot',
       prompt: 'Fix tests',
@@ -348,7 +352,7 @@ describe('shared Zod contracts', () => {
       harness: 'claude',
       accountId: 'acct_1',
       model: 'claude-sonnet-4-5',
-      tier: 'workhorse',
+      tier: 'medium',
       phase: 'chat',
       mode: 'interactive',
       prompt: 'Hello world',
@@ -607,5 +611,48 @@ describe('shared Zod contracts', () => {
       modelsCommand: ['aip', 'models'],
     });
     expect(discoverCompanion.type).toBe('discover_models_request');
+  });
+
+  it('normalizes legacy and canonical routing tiers and parses provider::model overrides', () => {
+    expect(normalizeRoutingTier('high')).toBe('high');
+    expect(normalizeRoutingTier('heavy')).toBe('high');
+    expect(normalizeRoutingTier('MEDIUM')).toBe('medium');
+    expect(normalizeRoutingTier('workhorse')).toBe('medium');
+    expect(normalizeRoutingTier('low')).toBe('low');
+    expect(normalizeRoutingTier('local-fast')).toBe('low');
+    expect(normalizeRoutingTier('budget')).toBe('low');
+    expect(normalizeRoutingTier('unknown')).toBeNull();
+    expect(normalizeRoutingTier(null)).toBeNull();
+
+    expect(RoutingTierInputSchema.parse('heavy')).toBe('high');
+    expect(RoutingTierInputSchema.parse('workhorse')).toBe('medium');
+    expect(RoutingTierInputSchema.parse('local-fast')).toBe('low');
+    expect(() => RoutingTierInputSchema.parse('invalid-tier')).toThrow();
+
+    expect(formatProviderModelOverride('prov-1', 'qwen2.5-coder:32b')).toBe(
+      'prov-1::qwen2.5-coder:32b',
+    );
+    expect(formatProviderModelOverride('prov-1', '')).toBe('prov-1');
+    expect(formatProviderModelOverride('prov-1', null)).toBe('prov-1');
+
+    expect(parseRoutingOverride(null)).toEqual({ kind: 'auto' });
+    expect(parseRoutingOverride('')).toEqual({ kind: 'auto' });
+    expect(parseRoutingOverride('high')).toEqual({ kind: 'tier', tier: 'high' });
+    expect(parseRoutingOverride('workhorse')).toEqual({ kind: 'tier', tier: 'medium' });
+    expect(parseRoutingOverride('prov-1')).toEqual({
+      kind: 'target',
+      providerId: 'prov-1',
+      modelId: null,
+    });
+    expect(parseRoutingOverride('prov-1::qwen2.5-coder:32b')).toEqual({
+      kind: 'target',
+      providerId: 'prov-1',
+      modelId: 'qwen2.5-coder:32b',
+    });
+    expect(parseRoutingOverride('prov-1::openrouter/anthropic/claude-opus-4:thinking')).toEqual({
+      kind: 'target',
+      providerId: 'prov-1',
+      modelId: 'openrouter/anthropic/claude-opus-4:thinking',
+    });
   });
 });

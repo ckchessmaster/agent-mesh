@@ -276,7 +276,7 @@ export interface CreateProviderInput {
   name: string;
   harnessType: HarnessType;
   baseUrl?: string | null;
-  modelId: string;
+  modelId?: string;
   commandPrefix?: string[];
   maxAutopilotContinues?: number | null;
   companionId?: string | null;
@@ -441,23 +441,30 @@ export interface CliLoginWsParams {
   rows?: number;
 }
 
-export interface EscalationConfig {
-  enabled: boolean;
-  consecutiveFailureThreshold: number;
-  escalateToTier: RoutingTier;
+export interface RoutingTierTarget {
+  providerId: string;
+  modelId?: string;
+}
+
+export interface RoutingModeDefaults {
+  plan: RoutingTier;
+  chat: RoutingTier;
+}
+
+export interface FailoverConfig {
+  allowCrossTierFallback: boolean;
   maxFailoverHops: number;
 }
 
-export type RoutingTiersMap = Record<RoutingTier, string[]>;
-export type RoutingPhaseMap = Record<SessionPhase, RoutingTier>;
+export type RoutingTiersMap = Record<RoutingTier, RoutingTierTarget[]>;
 
 export interface RoutingPolicyDto {
   id: string;
   name: string;
   isDefault: boolean;
   tiers: RoutingTiersMap;
-  phaseMap: RoutingPhaseMap;
-  escalationConfig: EscalationConfig;
+  modeDefaults: RoutingModeDefaults;
+  failoverConfig: FailoverConfig;
   workHoursOverride: WorkHoursOverride;
   createdAt: string;
   updatedAt: string;
@@ -466,8 +473,8 @@ export interface RoutingPolicyDto {
 export interface UpdateRoutingPolicyInput {
   name?: string;
   tiers?: Partial<RoutingTiersMap>;
-  phaseMap?: Partial<RoutingPhaseMap>;
-  escalationConfig?: Partial<EscalationConfig>;
+  modeDefaults?: Partial<RoutingModeDefaults>;
+  failoverConfig?: Partial<FailoverConfig>;
   workHoursOverride?: WorkHoursOverride;
 }
 

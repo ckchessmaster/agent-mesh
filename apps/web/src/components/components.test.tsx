@@ -129,24 +129,16 @@ const samplePolicy: RoutingPolicyDto = {
   name: 'Default',
   isDefault: true,
   tiers: {
-    heavy: ['antigravity', 'copilot'],
-    workhorse: ['copilot', 'spence-qwen'],
-    'local-fast': ['spence-qwen'],
-    budget: ['openrouter-deepseek'],
+    high: [{ providerId: 'copilot', modelId: 'claude-opus-4' }, { providerId: 'dangling-id' }],
+    medium: [{ providerId: 'copilot' }],
+    low: [{ providerId: 'copilot', modelId: 'gpt-4o-mini' }],
   },
-  phaseMap: {
-    chat: 'local-fast',
-    grill_me: 'heavy',
-    triage: 'heavy',
-    implement: 'workhorse',
-    ci_fix: 'local-fast',
-    ship: 'local-fast',
-    qa: 'local-fast',
+  modeDefaults: {
+    plan: 'high',
+    chat: 'medium',
   },
-  escalationConfig: {
-    enabled: true,
-    consecutiveFailureThreshold: 2,
-    escalateToTier: 'heavy',
+  failoverConfig: {
+    allowCrossTierFallback: true,
     maxFailoverHops: 3,
   },
   workHoursOverride: 'auto',
@@ -225,6 +217,36 @@ describe('UI component render checks', () => {
         onOpenBatchDispatch={vi.fn()}
       />,
     );
+
+    const failedHtml = renderToStaticMarkup(
+      <ChatView
+        session={{ ...sampleSession, status: 'error' }}
+        repo={sampleRepo}
+        reposCount={1}
+        messages={[
+          {
+            id: 'u1',
+            sessionId: 'sess-1',
+            role: 'user',
+            content: 'Fix bug',
+            attachments: [],
+            providerId: null,
+            modelId: null,
+            toolEvents: [],
+            createdAt: '2026-12-01T15:00:00.000Z',
+          },
+        ]}
+        streamState={{ ...createInitialStreamState(), lastError: 'Turn failed on medium' }}
+        loading={false}
+        onQuickPrompt={vi.fn()}
+        onRetryTurn={vi.fn(async () => {})}
+        onOpenNewSession={vi.fn()}
+        onOpenNewRepo={vi.fn()}
+        onOpenBatchDispatch={vi.fn()}
+      />,
+    );
+    expect(failedHtml).toContain('Turn failed on medium');
+    expect(failedHtml).toContain('Retry on High');
 
     expect(html).toContain('Auto-switched spence-qwen → openrouter-deepseek (503)');
     expect(html).toContain('edit_file');
@@ -493,7 +515,15 @@ describe('UI component render checks', () => {
     expect(html).toContain('GitHub Copilot');
     expect(html).toContain('Mon–Fri 08:00–17:00 America/Toronto');
     expect(html).toContain('Reset Health');
-    expect(html).toContain('Routing Policy &amp; Failover Order');
+    expect(html).toContain('Routing Tiers &amp; Failover');
+    expect(html).toContain('Mode Defaults');
+    expect(html).toContain('Plan Mode');
+    expect(html).toContain('Chat / Build');
+    expect(html).toContain('Cross-tier fallback');
+    expect(html).toContain('claude-opus-4');
+    expect(html).toContain('gpt-4o-mini');
+    expect(html).not.toContain('Unknown provider');
+    expect(html).not.toContain('Automatic Escalation');
     expect(html).toContain('Refresh Status &amp; Quotas');
     // Unsupported provider omits Remaining Quota block cleanly
     expect(html).not.toContain('Remaining Quota');
@@ -908,7 +938,7 @@ describe('UI component render checks', () => {
       color: '#10b981',
       instructions: 'Always verify K8s namespace before deploying.',
       links: [{ id: 'lnk-1', title: 'Grafana', url: 'https://grafana.local' }],
-      defaultRoutingPreset: 'workhorse',
+      defaultRoutingPreset: 'medium',
       homelabNamespaces: ['kube-system'],
       pinned: true,
       archivedAt: null,
