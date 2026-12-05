@@ -48,6 +48,11 @@ export function registerRoutingRoutes(app: FastifyInstance, deps: RoutingRoutesD
   app.put('/api/routing/policy', async (request) => {
     const parsed = UpdateRoutingPolicyBodySchema.parse(request.body);
     const policy = await deps.policyStore.updateDefault(parsed);
+    if (deps.providerStore) {
+      const providers = await deps.providerStore.list();
+      const validIds = new Set(providers.map((p) => p.id));
+      return { policy: pruneRoutingPolicyConfig(policy, validIds) };
+    }
     return { policy };
   });
 

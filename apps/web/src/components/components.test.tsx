@@ -29,7 +29,14 @@ import { ProjectDashboard } from './ProjectDashboard';
 import { ProjectModal } from './ProjectModal';
 import { RepoModal } from './RepoModal';
 import { ReposView } from './ReposView';
-import { CompanionFormModal, GitHubPatFormModal, ProviderFormModal, RoutingConsole } from './RoutingConsole';
+import {
+  CompanionFormModal,
+  GitHubPatFormModal,
+  ProviderFormModal,
+  prunePolicyDraftTiers,
+  RoutingConsole,
+  shouldSyncPolicyFromProp,
+} from './RoutingConsole';
 import { SideDrawer } from './SideDrawer';
 import { Sidebar } from './Sidebar';
 import { SkillsView } from './SkillsView';
@@ -502,6 +509,7 @@ describe('UI component render checks', () => {
         workHoursOverride="auto"
         onChangeWorkHours={vi.fn(async () => {})}
         onRefreshAll={vi.fn(async () => {})}
+        onPolicySaved={vi.fn()}
         initialCliAuthStatus={cliAuthStatus}
       />,
     );
@@ -527,6 +535,14 @@ describe('UI component render checks', () => {
     expect(html).toContain('Refresh Status &amp; Quotas');
     // Unsupported provider omits Remaining Quota block cleanly
     expect(html).not.toContain('Remaining Quota');
+
+    // Dirty/saving draft protection + dangling provider pruning helpers
+    expect(shouldSyncPolicyFromProp(false, false)).toBe(true);
+    expect(shouldSyncPolicyFromProp(true, false)).toBe(false);
+    expect(shouldSyncPolicyFromProp(false, true)).toBe(false);
+
+    const pruned = prunePolicyDraftTiers(samplePolicy, new Set(['copilot']));
+    expect(pruned.tiers.high).toEqual([{ providerId: 'copilot', modelId: 'claude-opus-4' }]);
   });
 
   it('renders Remaining Quota windows for supported providers in RoutingConsole', () => {

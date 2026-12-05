@@ -2196,7 +2196,7 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     const repo = await seedStandardRepoAndProviders(app, headers);
 
     // Configure antigravity with different models in high vs low, plus a dangling provider ref
-    await app.inject({
+    const putPolicyRes = await app.inject({
       method: 'PUT',
       url: '/api/routing/policy',
       headers,
@@ -2212,6 +2212,10 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
         failoverConfig: { allowCrossTierFallback: false },
       },
     });
+    expect(putPolicyRes.statusCode).toBe(200);
+    expect(putPolicyRes.json().policy.tiers.low).toEqual([
+      { providerId: 'antigravity', modelId: 'gemini-2.5-flash' },
+    ]);
 
     // GET /api/routing/policy automatically strips nonexistent provider IDs
     const getPolicyRes = await app.inject({
