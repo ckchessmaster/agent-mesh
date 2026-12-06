@@ -57,6 +57,7 @@ import {
 import { formatRelativeTime, formatTokens, formatUsd } from '../utils/format';
 import { MarkdownContent } from './MarkdownContent';
 import { PROJECT_COLORS, PROJECT_ICONS, ProjectIcon } from './ProjectIcon';
+import { RunnerSettingsFields } from './RunnerSettingsFields';
 
 export type ProjectDashboardTab = 'overview' | 'files' | 'settings';
 
@@ -81,6 +82,7 @@ export interface ProjectDashboardProps {
   onUpdateProject: (projectId: string, patch: UpdateProjectInput) => Promise<void>;
   onDeleteProject: (projectId: string, deleteSessions: boolean) => Promise<void>;
   onRefreshDetail: () => Promise<void>;
+  availableRunnerLabels?: string[];
 }
 
 function formatBytes(bytes: number): string {
@@ -107,6 +109,7 @@ export function ProjectDashboard({
   onUpdateProject,
   onDeleteProject,
   onRefreshDetail,
+  availableRunnerLabels = [],
 }: ProjectDashboardProps) {
   const { project, repos, files, artifacts, envVars, usage, shipRuns } = detail;
 
@@ -186,6 +189,12 @@ export function ProjectDashboard({
     () => normalizeRoutingTier(project.defaultRoutingPreset) ?? project.defaultRoutingPreset ?? '',
   );
   const [namespacesDraft, setNamespacesDraft] = useState(project.homelabNamespaces.join(', '));
+  const [requiredLabelsDraft, setRequiredLabelsDraft] = useState<string[]>(
+    project.requiredLabels ?? [],
+  );
+  const [useWorktreesDraft, setUseWorktreesDraft] = useState<boolean>(
+    project.useWorktrees ?? true,
+  );
   const [savingIdentity, setSavingIdentity] = useState(false);
 
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
@@ -205,6 +214,8 @@ export function ProjectDashboard({
       normalizeRoutingTier(project.defaultRoutingPreset) ?? project.defaultRoutingPreset ?? '';
     setRoutingPresetDraft(normalizedPreset);
     setNamespacesDraft(project.homelabNamespaces.join(', '));
+    setRequiredLabelsDraft(project.requiredLabels ?? []);
+    setUseWorktreesDraft(project.useWorktrees ?? true);
     setQuickRouting(normalizedPreset);
     const primary = repos.find((r) => r.isPrimary) ?? repos[0];
     setQuickRepoId(primary?.id ?? '');
@@ -534,6 +545,8 @@ export function ProjectDashboard({
         color: colorDraft,
         defaultRoutingPreset: routingPresetDraft || null,
         homelabNamespaces: namespaces,
+        requiredLabels: requiredLabelsDraft,
+        useWorktrees: useWorktreesDraft,
       });
       await onRefreshDetail();
     } catch (err) {
@@ -1835,6 +1848,14 @@ export function ProjectDashboard({
                     />
                   </label>
                 </div>
+
+                <RunnerSettingsFields
+                  requiredLabels={requiredLabelsDraft}
+                  onChangeRequiredLabels={setRequiredLabelsDraft}
+                  useWorktrees={useWorktreesDraft}
+                  onChangeUseWorktrees={setUseWorktreesDraft}
+                  availableRunnerLabels={availableRunnerLabels}
+                />
               </form>
 
               {/* Danger Zone */}

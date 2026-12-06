@@ -3,6 +3,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execInProcessGroup } from '../process/kill-tree.js';
 import {
+  DirectCheckoutDirtyError,
   GitWorktreeManager,
   buildGitEnv,
   sanitizeRepoSlug,
@@ -347,5 +348,62 @@ describe('GitWorktreeManager', () => {
     await expect(fs.readFile(path.join(wt.worktreePath, 'merged.txt'), 'utf8')).resolves.toBe(
       'from merged PR\n',
     );
+  });
+
+  it('supports direct checkout mode: clones once, hard-resets to latest baseBranch, fails on dirty tree, and is ignored by GC', async () => {
+    const first = await manager.ensureDirectCheckout({
+      repoSlug: 'acme/godot-game',
+      cloneUrl: bareOriginPath,
+      baseBranch: 'main',
+    });
+
+    expect(first.created).toBe(true);
+    expect(first.worktreePath).toBe(path.join(workspacesRoot, 'direct', 'acme__godot-game'));
+    await expect(fs.readFile(path.join(first.worktreePath, 'app.txt'), 'utf8')).resolves.toBe(
+      'v1\n',
+    );
+
+    // Advance origin/main
+    const tmpClone = path.join(runDir, 'tmp-direct-advance');
+    await runGit(['clone', bareOriginPath, tmpClone]);
+    await runGit(['-C', tmpClone, 'config', 'user.name', 'Test User']);
+    await runGit(['-C', tmpClone, 'config', 'user.email', 'test@example.com']);
+    await fs.writeFile(path.join(tmpClone, 'app.txt'), 'v2\n');
+    await runGit(['-C', tmpClone, 'add', 'app.txt']);
+    await runGit(['-C', tmpClone, 'commit', '-m', 'Advance main to v2']);
+    await runGit(['-C', tmpClone, 'push', 'origin', 'main']);
+    const expectedHead = await runGit(['-C', tmpClone, 'rev-parse', 'HEAD']);
+
+    // Dirty tree must fail clearly without clobbering user's uncommitted edit
+    const sceneFile = path.join(first.worktreePath, 'main.tscn');
+    await fs.writeFile(sceneFile, '[gd_scene format=3]\n');
+    await expect(
+      manager.ensureDirectCheckout({
+        repoSlug: 'acme/godot-game',
+        cloneUrl: bareOriginPath,
+        baseBranch: 'main',
+      }),
+    ).rejects.toBeInstanceOf(DirectCheckoutDirtyError);
+    await expect(fs.readFile(sceneFile, 'utf8')).resolves.toBe('[gd_scene format=3]\n');
+
+    // Clean tree fetches and resets cleanly to latest origin/main
+    await fs.rm(sceneFile);
+    const second = await manager.ensureDirectCheckout({
+      repoSlug: 'acme/godot-game',
+      cloneUrl: bareOriginPath,
+      baseBranch: 'main',
+    });
+    expect(second.created).toBe(false);
+    expect(second.headCommit).toBe(expectedHead);
+    await expect(fs.readFile(path.join(first.worktreePath, 'app.txt'), 'utf8')).resolves.toBe(
+      'v2\n',
+    );
+
+    // Worktree GC must never remove direct checkouts
+    const oldTime = new Date(Date.now() - 10 * 3_600_000);
+    await fs.utimes(first.worktreePath, oldTime, oldTime);
+    const gc = await manager.gcWorktrees([], 1);
+    expect(gc.removedPaths).not.toContain(first.worktreePath);
+    await expect(fs.access(first.worktreePath)).resolves.toBeUndefined();
   });
 });

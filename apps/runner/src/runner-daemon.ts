@@ -7,6 +7,7 @@ import {
   type HarnessType,
   type ProviderHealthProbeTarget,
   type RunnerCapability,
+  type RunnerRole,
   type RunnerToServerMessage,
   type RunnerTurnEvent,
   type ServerToRunnerMessage,
@@ -14,8 +15,10 @@ import {
 } from '@agentmesh/shared';
 import type { RunnerConfig } from './config.js';
 import {
+  DirectCheckoutDirtyError,
   GitWorktreeManager,
   deriveRepoSlug,
+  sanitizeRepoSlug,
 } from './git/worktree-manager.js';
 import {
   HarnessTurnExecutor,
@@ -185,6 +188,8 @@ export interface RunnerDaemonOptions {
 
 export interface RunnerDaemonStatus {
   runnerId: string;
+  role: RunnerRole;
+  labels: string[];
   connected: boolean;
   maxConcurrentTurns: number;
   activeTurnIds: string[];
@@ -208,7 +213,18 @@ const HARNESS_BINARIES: Record<HarnessType, string> = {
   codex: 'codex',
 };
 
+declare const __AGENTMESH_RUNNER_VERSION__: string | undefined;
+
 const DEFAULT_RUNNER_VERSION = '3.0.0';
+
+function resolveDefaultRunnerVersion(): string {
+  const envVer = process.env.RUNNER_VERSION?.trim();
+  if (envVer) return envVer;
+  if (typeof __AGENTMESH_RUNNER_VERSION__ === 'string' && __AGENTMESH_RUNNER_VERSION__.trim()) {
+    return __AGENTMESH_RUNNER_VERSION__.trim();
+  }
+  return DEFAULT_RUNNER_VERSION;
+}
 
 async function findExecutableInPath(binaryName: string): Promise<string | null> {
   const pathEnv = process.env.PATH ?? '';
@@ -365,6 +381,7 @@ export class RunnerDaemon {
   private readonly activeTurnPromises = new Set<Promise<void>>();
   private readonly activeShipControllers = new Map<string, AbortController>();
   private readonly installingCompanions = new Set<string>();
+  private readonly directRepoLocks = new Map<string, Promise<void>>();
   private syncedCompanions: CompanionProbeSpec[] = [];
   private cachedCapabilities: RunnerCapability[] | null = null;
 
@@ -408,12 +425,12 @@ export class RunnerDaemon {
     this.discoverRunnerSkillsImpl =
       options.discoverRunnerSkillsImpl ?? discoverRunnerSkills;
     this.autoPrepareWorktree = options.autoPrepareWorktree ?? true;
-    this.runnerVersion = options.runnerVersion ?? DEFAULT_RUNNER_VERSION;
+    this.runnerVersion = options.runnerVersion ?? resolveDefaultRunnerVersion();
     this.onSyncProviderProbes = options.onSyncProviderProbes;
 
     this.wsClient = new RunnerWsClient({
       serverWsUrl: this.config.serverWsUrl,
-      sharedSecret: this.config.runnerSharedSecret,
+      sharedSecret: this.config.runnerToken ?? this.config.runnerSharedSecret,
       runnerId: this.config.runnerId,
       heartbeatIntervalMs: this.config.heartbeatIntervalMs,
       buildHello: () => this.buildHelloMessage(),
@@ -502,6 +519,8 @@ export class RunnerDaemon {
     ]);
     return {
       runnerId: this.config.runnerId,
+      role: this.config.role,
+      labels: this.config.labels,
       connected: this.wsClient.isConnected,
       maxConcurrentTurns: this.config.maxConcurrentTurns,
       activeTurnIds: this.getActiveTurnIds(),
@@ -546,6 +565,8 @@ export class RunnerDaemon {
       hostname: os.hostname() || 'localhost',
       platform: process.platform,
       version: this.runnerVersion,
+      role: this.config.role,
+      labels: this.config.labels,
       capabilities: this.cachedCapabilities,
       activeTurnIds: this.getActiveTurnIds(),
       timestamp: new Date().toISOString(),
@@ -628,6 +649,59 @@ export class RunnerDaemon {
     }
   }
 
+  private async withDirectRepoTurnLock<T>(
+    repoSlug: string,
+    signal: AbortSignal,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const key = sanitizeRepoSlug(repoSlug);
+    const previous = this.directRepoLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = previous.then(() => current);
+    this.directRepoLocks.set(key, chained);
+
+    await new Promise<void>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(
+          new Error(
+            typeof signal.reason === 'string' ? signal.reason : 'Turn cancelled while waiting for repo lock',
+          ),
+        );
+        return;
+      }
+      const onAbort = () => {
+        reject(
+          new Error(
+            typeof signal.reason === 'string' ? signal.reason : 'Turn cancelled while waiting for repo lock',
+          ),
+        );
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      void previous.then(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      });
+    }).catch((err) => {
+      release();
+      if (this.directRepoLocks.get(key) === chained) {
+        this.directRepoLocks.delete(key);
+      }
+      throw err;
+    });
+
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.directRepoLocks.get(key) === chained) {
+        this.directRepoLocks.delete(key);
+      }
+    }
+  }
+
   private async handleDispatchTurn(message: ServerDispatchTurnMessage): Promise<void> {
     if (this.activeTurns.has(message.turnId)) {
       this.wsClient.send({
@@ -688,63 +762,91 @@ export class RunnerDaemon {
     };
 
     try {
-      let resolvedWorktreePath = message.worktreePath;
-      let resolvedBranchName = message.branchName ?? '';
+      const cloneSource = message.repoRemoteUrl || message.repoLocalPath;
+      const useDirectCheckout = message.useWorktrees === false && Boolean(cloneSource);
+      const runTurnInsideLock = async () => {
+        let resolvedWorktreePath = message.worktreePath;
+        let resolvedBranchName = message.branchName ?? '';
 
-      if (this.autoPrepareWorktree) {
-        const cloneSource = message.repoRemoteUrl || message.repoLocalPath;
-        if (cloneSource) {
+        if (useDirectCheckout && cloneSource) {
           const repoSlug = deriveRepoSlug(cloneSource);
           const pat = message.githubPat ?? message.env?.AGENTMESH_GIT_PAT;
-          const targetWorktreePath = await this.resolveExistingOrPersistentWorktreePath(
-            message.sessionId,
-            message.worktreePath,
-          );
-          const wt = await this.worktreeManager.ensureWorktree({
-            sessionId: message.sessionId,
-            repoSlug,
-            cloneUrl: cloneSource,
-            baseBranch: message.baseBranch ?? 'main',
-            branchName: message.branchName ?? `agentmesh/${message.sessionId.slice(0, 8)}`,
-            worktreePath: targetWorktreePath,
-            pat,
-          });
-          resolvedWorktreePath = wt.worktreePath;
-          resolvedBranchName = wt.branchName;
-        } else {
-          // Repo-less session: prepare isolated scratch directory under workspacesRoot/scratch/<sessionId>
-          const safeSessionId = message.sessionId.replace(/[^a-zA-Z0-9._-]+/g, '_');
-          const scratchDir = path.join(this.config.workspacesRoot, 'scratch', safeSessionId);
-          await fs.mkdir(scratchDir, { recursive: true });
-          resolvedWorktreePath = scratchDir;
-          resolvedBranchName = '';
+          if (this.autoPrepareWorktree) {
+            const direct = await this.worktreeManager.ensureDirectCheckout({
+              repoSlug,
+              cloneUrl: cloneSource,
+              baseBranch: message.baseBranch ?? 'main',
+              pat,
+            });
+            resolvedWorktreePath = direct.worktreePath;
+            resolvedBranchName = direct.branchName;
+          } else {
+            resolvedWorktreePath = this.worktreeManager.getDirectCheckoutPath(repoSlug);
+            resolvedBranchName = message.baseBranch ?? resolvedBranchName;
+          }
+        } else if (this.autoPrepareWorktree) {
+          if (cloneSource) {
+            const repoSlug = deriveRepoSlug(cloneSource);
+            const pat = message.githubPat ?? message.env?.AGENTMESH_GIT_PAT;
+            const targetWorktreePath = await this.resolveExistingOrPersistentWorktreePath(
+              message.sessionId,
+              message.worktreePath,
+            );
+            const wt = await this.worktreeManager.ensureWorktree({
+              sessionId: message.sessionId,
+              repoSlug,
+              cloneUrl: cloneSource,
+              baseBranch: message.baseBranch ?? 'main',
+              branchName: message.branchName ?? `agentmesh/${message.sessionId.slice(0, 8)}`,
+              worktreePath: targetWorktreePath,
+              pat,
+            });
+            resolvedWorktreePath = wt.worktreePath;
+            resolvedBranchName = wt.branchName;
+          } else {
+            // Repo-less session: prepare isolated scratch directory under workspacesRoot/scratch/<sessionId>
+            const safeSessionId = message.sessionId.replace(/[^a-zA-Z0-9._-]+/g, '_');
+            const scratchDir = path.join(this.config.workspacesRoot, 'scratch', safeSessionId);
+            await fs.mkdir(scratchDir, { recursive: true });
+            resolvedWorktreePath = scratchDir;
+            resolvedBranchName = '';
+          }
         }
-      }
 
-      if (controller.signal.aborted) {
-        throw new Error(
-          typeof controller.signal.reason === 'string'
-            ? controller.signal.reason
-            : 'Turn cancelled before execution',
-        );
-      }
+        if (controller.signal.aborted) {
+          throw new Error(
+            typeof controller.signal.reason === 'string'
+              ? controller.signal.reason
+              : 'Turn cancelled before execution',
+          );
+        }
 
-      const { githubPat: _omitPat, env: rawEnv, ...turnMessage } = message;
-      let sanitizedEnv: Record<string, string> | undefined;
-      if (rawEnv) {
-        const { AGENTMESH_GIT_PAT: _omitEnvPat, ...restEnv } = rawEnv;
-        sanitizedEnv = restEnv;
-      }
+        const { githubPat: _omitPat, env: rawEnv, ...turnMessage } = message;
+        let sanitizedEnv: Record<string, string> | undefined;
+        if (rawEnv) {
+          const { AGENTMESH_GIT_PAT: _omitEnvPat, ...restEnv } = rawEnv;
+          sanitizedEnv = restEnv;
+        }
 
-      const execReq: TurnExecutionRequest = {
-        ...turnMessage,
-        ...(sanitizedEnv !== undefined ? { env: sanitizedEnv } : {}),
-        worktreePath: resolvedWorktreePath,
-        branchName: resolvedBranchName,
-        runnerId: this.config.runnerId,
+        const execReq: TurnExecutionRequest = {
+          ...turnMessage,
+          ...(sanitizedEnv !== undefined ? { env: sanitizedEnv } : {}),
+          worktreePath: resolvedWorktreePath,
+          branchName: resolvedBranchName,
+          runnerId: this.config.runnerId,
+        };
+
+        return this.turnExecutor.executeTurn(execReq, onEvent, controller.signal);
       };
 
-      const outcome = await this.turnExecutor.executeTurn(execReq, onEvent, controller.signal);
+      const outcome =
+        useDirectCheckout && cloneSource
+          ? await this.withDirectRepoTurnLock(
+              deriveRepoSlug(cloneSource),
+              controller.signal,
+              runTurnInsideLock,
+            )
+          : await runTurnInsideLock();
       const durationMs = Math.max(0, Date.now() - startedAt);
       const finalStatus = controller.signal.aborted ? 'cancelled' : outcome.status;
 
@@ -819,7 +921,11 @@ export class RunnerDaemon {
             ? controller.signal.reason
             : errMessage
           : errMessage,
-        errorCode: wasAborted ? 'TURN_CANCELLED' : 'TURN_EXECUTION_ERROR',
+        errorCode: wasAborted
+          ? 'TURN_CANCELLED'
+          : err instanceof DirectCheckoutDirtyError
+            ? err.code
+            : 'TURN_EXECUTION_ERROR',
         durationMs,
       });
     } finally {
@@ -881,7 +987,28 @@ export class RunnerDaemon {
     baseBranch: string;
     branchName?: string | null;
     pat?: string;
+    useWorktrees?: boolean;
   }): Promise<string> {
+    if (options.useWorktrees === false && options.repoRemoteUrl) {
+      const repoSlug = deriveRepoSlug(options.repoRemoteUrl);
+      const directPath = this.worktreeManager.getDirectCheckoutPath(repoSlug);
+      try {
+        await fs.access(directPath);
+        return directPath;
+      } catch {
+        if (this.autoPrepareWorktree) {
+          const direct = await this.worktreeManager.ensureDirectCheckout({
+            repoSlug,
+            cloneUrl: options.repoRemoteUrl,
+            baseBranch: options.baseBranch,
+            pat: options.pat,
+          });
+          return direct.worktreePath;
+        }
+      }
+      return directPath;
+    }
+
     const targetPath = await this.resolveExistingOrPersistentWorktreePath(
       options.sessionId,
       options.requestedPath,
@@ -928,6 +1055,7 @@ export class RunnerDaemon {
         baseBranch: message.baseBranch,
         branchName: message.branchName,
         pat: message.githubPat,
+        useWorktrees: message.useWorktrees,
       });
       const diff = await this.worktreeManager.getWorktreeDiff(
         worktreePath,
@@ -1033,6 +1161,7 @@ export class RunnerDaemon {
         baseBranch: message.baseBranch,
         branchName: message.branchName,
         pat: message.githubPat,
+        useWorktrees: message.useWorktrees,
       });
       const outcome = await this.shipActionHandler(
         {
@@ -1075,6 +1204,40 @@ export class RunnerDaemon {
       const cloneSource = message.repoRemoteUrl || message.repoLocalPath;
       if (!cloneSource) {
         throw new Error('prepare_branch requires repoRemoteUrl or repoLocalPath');
+      }
+
+      if (message.useWorktrees === false) {
+        try {
+          const direct = await this.worktreeManager.ensureDirectCheckout({
+            repoSlug: deriveRepoSlug(cloneSource),
+            cloneUrl: cloneSource,
+            baseBranch: message.baseBranch,
+            pat: message.githubPat,
+          });
+          this.wsClient.send({
+            type: 'branch_prepared_result',
+            requestId: message.requestId,
+            sessionId: message.sessionId,
+            branchName: direct.branchName,
+            worktreePath: direct.worktreePath,
+            headCommit: direct.headCommit,
+            dirtyWorktree: false,
+          });
+        } catch (err) {
+          if (err instanceof DirectCheckoutDirtyError) {
+            this.wsClient.send({
+              type: 'branch_prepared_result',
+              requestId: message.requestId,
+              sessionId: message.sessionId,
+              branchName: message.baseBranch,
+              worktreePath: err.checkoutPath,
+              dirtyWorktree: true,
+            });
+            return;
+          }
+          throw err;
+        }
+        return;
       }
 
       const targetWorktreePath = await this.resolveExistingOrPersistentWorktreePath(

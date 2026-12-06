@@ -474,4 +474,73 @@ describe('ApiClient', () => {
     await client.deleteProject('proj-1', { deleteSessions: true });
     expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('/api/projects/proj-1?deleteSessions=true');
   });
+
+  it('calls listRunners and setRunnerAccepting endpoints', async () => {
+    const sampleRunner = {
+      runnerId: 'win-godot-1',
+      hostname: 'DESKTOP-GODOT',
+      platform: 'win32',
+      version: '3.6.3',
+      role: 'local',
+      labels: ['godot', 'windows'],
+      acceptingWork: true,
+      capabilities: [],
+      activeTurnIds: [],
+      connectedAt: '2026-12-01T00:00:00.000Z',
+      lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/runners') && (!init?.method || init.method === 'GET')) {
+        return mockJsonResponse({ runners: [{ ...sampleRunner, acceptingWork: false }] });
+      }
+      if (url.endsWith('/api/runners/win-godot-1/accepting') && init?.method === 'PUT') {
+        expect(init.body).toBe(JSON.stringify({ acceptingWork: true }));
+        return mockJsonResponse({ runner: sampleRunner });
+      }
+      return mockJsonResponse({ error: 'unexpected' }, 404);
+    });
+
+    const client = new ApiClient({ fetchImpl: fetchMock });
+    const runners = await client.listRunners();
+    expect(runners).toHaveLength(1);
+    expect(runners[0]?.acceptingWork).toBe(false);
+
+    const toggled = await client.setRunnerAccepting('win-godot-1', true);
+    expect(toggled.acceptingWork).toBe(true);
+  });
+
+  it('calls listRunnerTokens, createRunnerToken, and deleteRunnerToken endpoints', async () => {
+    const sampleToken = {
+      id: 'rtok_1',
+      name: 'win-godot-pc',
+      tokenPrefix: 'amr_abcdefgh…',
+      lastUsedAt: null,
+      lastRunnerId: null,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/runner-tokens') && (!init?.method || init.method === 'GET')) {
+        return mockJsonResponse({ runnerTokens: [sampleToken] });
+      }
+      if (url.endsWith('/api/runner-tokens') && init?.method === 'POST') {
+        expect(init.body).toBe(JSON.stringify({ name: 'win-godot-pc' }));
+        return mockJsonResponse({ runnerToken: sampleToken, token: 'amr_plain_secret' }, 201);
+      }
+      if (url.endsWith('/api/runner-tokens/rtok_1') && init?.method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      return mockJsonResponse({ error: 'unexpected' }, 404);
+    });
+
+    const client = new ApiClient({ fetchImpl: fetchMock });
+    expect(await client.listRunnerTokens()).toEqual([sampleToken]);
+    const created = await client.createRunnerToken('win-godot-pc');
+    expect(created.token).toBe('amr_plain_secret');
+    await client.deleteRunnerToken('rtok_1');
+    expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBe('DELETE');
+  });
 });

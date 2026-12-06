@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { RunnerToServerMessageSchema } from '@agentmesh/shared';
 import type {
   CliHarnessAuthStatus,
   CompanionAuthStatus,
@@ -11,16 +10,23 @@ import type {
   ProviderQuotaProbeTarget,
   ProviderQuotaSnapshot,
   RunnerCapability,
+  RunnerInfo,
+  RunnerRole,
   RunnerToServerMessage,
   RunnerTurnEvent,
   ServerToRunnerMessage,
   SkillInfo,
 } from '@agentmesh/shared';
+import {
+  RunnerToServerMessageSchema,
+  SetRunnerAcceptingInputSchema,
+} from '@agentmesh/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import type { WebSocket } from 'ws';
+import type { RawData, WebSocket } from 'ws';
 import type { QuotaHealthTracker } from '../routing/quota-health.js';
-import { verifyRunnerSecret } from '../security/auth.js';
+import { verifyRunnerAuth, type RunnerTokenConfig } from '../security/auth.js';
 import type { SessionEventBus } from '../sessions/event-bus.js';
+import type { RunnerTokenStore } from './runner-token-store.js';
 
 export type RunnerTurnResultMessage = Extract<RunnerToServerMessage, { type: 'turn_result' }>;
 export type RunnerDiffResultMessage = Extract<RunnerToServerMessage, { type: 'diff_result' }>;
@@ -87,18 +93,13 @@ export type ServerTerminalOpenInput = Omit<
   rows?: number;
 };
 
-export interface RunnerConnectionInfo {
-  runnerId: string;
-  hostname: string;
-  platform: string;
-  version: string;
-  capabilities: RunnerCapability[];
-  activeTurnIds: string[];
-  connectedAt: string;
-  lastHeartbeatAt: string;
-  cpuLoad?: number;
-  freeMemoryMb?: number;
-  diskFreeMb?: number;
+export type RunnerConnectionInfo = RunnerInfo;
+
+export interface SelectRunnerOptions {
+  harness?: HarnessType;
+  requiredLabels?: readonly string[];
+  requireAcceptingWork?: boolean;
+  minFreeDiskMb?: number;
 }
 
 export type TerminalStreamEvent =
@@ -120,7 +121,8 @@ export interface DispatchTurnOptions {
 
 export interface RunnerDispatcher {
   listRunners(): RunnerConnectionInfo[];
-  hasOnlineRunner(harness?: HarnessType): boolean;
+  hasOnlineRunner(harness?: HarnessType, requiredLabels?: readonly string[]): boolean;
+  setRunnerAcceptingWork?(runnerId: string, acceptingWork: boolean): RunnerConnectionInfo | null;
   dispatchTurn(
     input: ServerDispatchTurnInput,
     options?: DispatchTurnOptions,
@@ -199,13 +201,23 @@ export interface RunnerDispatcher {
   ): Promise<RunnerBranchPreparedResultMessage>;
 }
 
+export type RunnerUnavailableReason =
+  | 'no_runner'
+  | 'missing_labels'
+  | 'not_accepting_work'
+  | 'insufficient_disk'
+  | 'missing_harness'
+  | 'disconnected';
+
 export class RunnerUnavailableError extends Error {
   readonly code = 'companion_offline';
   readonly httpStatus = 503;
+  readonly reason?: RunnerUnavailableReason;
 
-  constructor(message = 'No online runner available') {
+  constructor(message = 'No online runner available', reason?: RunnerUnavailableReason) {
     super(message);
     this.name = 'RunnerUnavailableError';
+    this.reason = reason;
   }
 }
 
@@ -223,6 +235,7 @@ interface ConnectedRunner {
   info: RunnerConnectionInfo;
   socket: WebSocket;
   activeTurns: Set<string>;
+  authTokenDbId?: string | null;
 }
 
 interface PendingRpc<T> {
@@ -241,6 +254,10 @@ export interface ServerStructuredLogger {
 
 export interface RunnerHubOptions {
   runnerSharedSecret?: string;
+  runnerTokens?: RunnerTokenConfig[];
+  runnerTokenStore?: RunnerTokenStore;
+  minFreeDiskMb?: number;
+  directMinFreeDiskMb?: number;
   eventBus?: SessionEventBus;
   quotaHealth?: QuotaHealthTracker;
   onProviderHealthReports?: (
@@ -318,8 +335,17 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly turnRunnerMap = new Map<string, string>();
   private readonly terminalRunnerMap = new Map<string, string>();
   private readonly terminalListeners = new Map<string, Set<TerminalEventListener>>();
+  /**
+   * In-memory per-runner accepting-work toggle (single-user; resets on server restart).
+   * Pooled runners default to `true`; local runners default to `false` until toggled on.
+   */
+  private readonly acceptingWorkMap = new Map<string, boolean>();
 
   private readonly runnerSharedSecret?: string;
+  private readonly runnerTokens: RunnerTokenConfig[];
+  private readonly runnerTokenStore?: RunnerTokenStore;
+  private readonly minFreeDiskMb: number;
+  private readonly directMinFreeDiskMb: number;
   private readonly eventBus?: SessionEventBus;
   private readonly quotaHealth?: QuotaHealthTracker;
   private readonly onProviderHealthReports?: RunnerHubOptions['onProviderHealthReports'];
@@ -331,6 +357,10 @@ export class RunnerHub implements RunnerDispatcher {
 
   constructor(options: RunnerHubOptions = {}) {
     this.runnerSharedSecret = options.runnerSharedSecret;
+    this.runnerTokens = options.runnerTokens ?? [];
+    this.runnerTokenStore = options.runnerTokenStore;
+    this.minFreeDiskMb = options.minFreeDiskMb ?? 2048;
+    this.directMinFreeDiskMb = options.directMinFreeDiskMb ?? 512;
     this.eventBus = options.eventBus;
     this.quotaHealth = options.quotaHealth;
     this.onProviderHealthReports = options.onProviderHealthReports;
@@ -345,31 +375,114 @@ export class RunnerHub implements RunnerDispatcher {
   }
 
   /**
-   * Registers the `/ws/runner` Fastify WebSocket endpoint and `/api/runners` inspection route.
+   * Registers `/ws/runner` WebSocket endpoint, `GET /api/runners`, and `PUT /api/runners/:runnerId/accepting`.
    */
   registerRoutes(app: FastifyInstance): void {
     app.get('/ws/runner', { websocket: true }, (socket, request) => {
       const providedSecret = extractRunnerSecret(request);
-      if (!verifyRunnerSecret(providedSecret, this.runnerSharedSecret)) {
+      const authResult = verifyRunnerAuth(providedSecret, {
+        sharedSecret: this.runnerSharedSecret,
+        runnerTokens: this.runnerTokens,
+      });
+
+      if (
+        providedSecret &&
+        this.runnerTokenStore &&
+        (!authResult.authenticated || authResult.authMethod === 'none')
+      ) {
+        const pendingFrames: RawData[] = [];
+        let closedEarly = false;
+        const onPendingMessage = (rawData: RawData) => {
+          pendingFrames.push(rawData);
+        };
+        const onEarlyClose = () => {
+          closedEarly = true;
+        };
+        socket.on('message', onPendingMessage);
+        socket.once('close', onEarlyClose);
+        socket.once('error', onEarlyClose);
+
+        void this.runnerTokenStore
+          .verifyToken(providedSecret)
+          .then((dbToken) => {
+            socket.off('message', onPendingMessage);
+            socket.off('close', onEarlyClose);
+            socket.off('error', onEarlyClose);
+            if (closedEarly) {
+              return;
+            }
+            if (dbToken) {
+              this.attachSocket(socket, {
+                authTokenId: dbToken.name,
+                authTokenDbId: dbToken.id,
+                initialFrames: pendingFrames,
+              });
+              return;
+            }
+            if (!authResult.authenticated) {
+              socket.close(4401, 'Unauthorized runner secret');
+              return;
+            }
+            this.attachSocket(socket, {
+              authTokenId: null,
+              initialFrames: pendingFrames,
+            });
+          })
+          .catch(() => {
+            socket.off('message', onPendingMessage);
+            socket.off('close', onEarlyClose);
+            socket.off('error', onEarlyClose);
+            if (!closedEarly) {
+              socket.close(1011, 'Runner authentication check failed');
+            }
+          });
+        return;
+      }
+
+      if (!authResult.authenticated) {
         socket.close(4401, 'Unauthorized runner secret');
         return;
       }
 
-      this.attachSocket(socket);
+      this.attachSocket(socket, { authTokenId: authResult.tokenId });
     });
 
     app.get('/api/runners', async () => ({
       runners: this.listRunners(),
     }));
+
+    app.put<{ Params: { runnerId: string } }>(
+      '/api/runners/:runnerId/accepting',
+      async (request, reply) => {
+        const parsed = SetRunnerAcceptingInputSchema.parse(request.body);
+        const updated = this.setRunnerAcceptingWork(request.params.runnerId, parsed.acceptingWork);
+        if (!updated) {
+          return reply.code(404).send({
+            error: 'not_found',
+            message: `Runner "${request.params.runnerId}" is not connected`,
+          });
+        }
+        return { runner: updated };
+      },
+    );
   }
 
   /**
    * Attaches a newly authenticated runner WebSocket connection.
    */
-  attachSocket(socket: WebSocket): void {
+  attachSocket(
+    socket: WebSocket,
+    meta: {
+      authTokenId?: string | null;
+      authTokenDbId?: string | null;
+      initialFrames?: RawData[];
+    } = {},
+  ): void {
     let boundRunnerId: string | null = null;
+    const authTokenId = meta.authTokenId ?? null;
+    const authTokenDbId = meta.authTokenDbId ?? null;
 
-    socket.on('message', (rawData) => {
+    const processFrame = (rawData: RawData) => {
       let json: unknown;
       try {
         const text = typeof rawData === 'string' ? rawData : rawData.toString('utf8');
@@ -387,8 +500,10 @@ export class RunnerHub implements RunnerDispatcher {
       if (message.type === 'runner_hello') {
         boundRunnerId = message.runnerId;
       }
-      this.handleMessage(socket, message, boundRunnerId);
-    });
+      this.handleMessage(socket, message, boundRunnerId, authTokenId, authTokenDbId);
+    };
+
+    socket.on('message', processFrame);
 
     const cleanup = () => {
       if (boundRunnerId) {
@@ -398,12 +513,38 @@ export class RunnerHub implements RunnerDispatcher {
 
     socket.on('close', cleanup);
     socket.on('error', cleanup);
+
+    if (meta.initialFrames && meta.initialFrames.length > 0) {
+      for (const frame of meta.initialFrames) {
+        processFrame(frame);
+      }
+    }
+  }
+
+  /**
+   * Immediately disconnects any active runners authenticated with a revoked DB token.
+   */
+  disconnectByTokenId(tokenDbId: string): number {
+    let count = 0;
+    for (const [runnerId, runner] of Array.from(this.runners.entries())) {
+      if (runner.authTokenDbId !== tokenDbId) continue;
+      count += 1;
+      try {
+        runner.socket.close(4401, 'Runner token revoked');
+      } catch {
+        // ignore
+      }
+      this.handleRunnerDisconnect(runnerId, runner.socket);
+    }
+    return count;
   }
 
   private handleMessage(
     socket: WebSocket,
     message: RunnerToServerMessage,
     boundRunnerId: string | null,
+    authTokenId: string | null = null,
+    authTokenDbId: string | null = null,
   ): void {
     switch (message.type) {
       case 'runner_hello': {
@@ -416,21 +557,54 @@ export class RunnerHub implements RunnerDispatcher {
             // ignore
           }
         }
+        const role: RunnerRole = message.role ?? 'pooled';
+        const labels = Array.from(
+          new Set((message.labels ?? []).map((l) => l.trim()).filter(Boolean)),
+        );
+        const acceptingWork = this.acceptingWorkMap.has(message.runnerId)
+          ? this.acceptingWorkMap.get(message.runnerId)!
+          : role !== 'local';
+        this.acceptingWorkMap.set(message.runnerId, acceptingWork);
+
         const activeTurns = new Set(message.activeTurnIds);
         this.runners.set(message.runnerId, {
           socket,
           activeTurns,
+          authTokenDbId,
           info: {
             runnerId: message.runnerId,
             hostname: message.hostname,
             platform: message.platform,
             version: message.version,
+            role,
+            labels,
+            acceptingWork,
+            authTokenId,
             capabilities: message.capabilities,
             activeTurnIds: Array.from(activeTurns),
             connectedAt: nowIso,
             lastHeartbeatAt: nowIso,
           },
         });
+        if (authTokenDbId && this.runnerTokenStore) {
+          void this.runnerTokenStore.recordUsage(authTokenDbId, message.runnerId).catch(() => {
+            // ignore usage recording failures
+          });
+        }
+        this.logger?.info(
+          {
+            event: 'runner_connected',
+            runnerId: message.runnerId,
+            hostname: message.hostname,
+            platform: message.platform,
+            version: message.version,
+            role,
+            labels,
+            acceptingWork,
+            authTokenId,
+          },
+          'runner_connected',
+        );
         if (this.onRunnerConnected) {
           void Promise.resolve(this.onRunnerConnected(message.runnerId)).catch(() => {
             // ignore connect hook errors
@@ -685,20 +859,70 @@ export class RunnerHub implements RunnerDispatcher {
     }));
   }
 
-  hasOnlineRunner(harness?: HarnessType): boolean {
-    return this.selectLeastLoadedRunner(harness) !== null;
+  setRunnerAcceptingWork(runnerId: string, acceptingWork: boolean): RunnerConnectionInfo | null {
+    const runner = this.runners.get(runnerId);
+    if (!runner) {
+      return null;
+    }
+    this.acceptingWorkMap.set(runnerId, acceptingWork);
+    runner.info.acceptingWork = acceptingWork;
+    return {
+      ...runner.info,
+      activeTurnIds: Array.from(runner.activeTurns),
+    };
   }
 
-  selectLeastLoadedRunner(harness?: HarnessType): ConnectedRunner | null {
+  hasOnlineRunner(harness?: HarnessType, requiredLabels?: readonly string[]): boolean {
+    return (
+      this.selectLeastLoadedRunner({
+        harness,
+        requiredLabels,
+        requireAcceptingWork: false,
+      }) !== null
+    );
+  }
+
+  private normalizeSelectOptions(
+    harnessOrOptions?: HarnessType | SelectRunnerOptions,
+  ): SelectRunnerOptions {
+    if (typeof harnessOrOptions === 'string') {
+      return { harness: harnessOrOptions };
+    }
+    return harnessOrOptions ?? {};
+  }
+
+  private runnerHasLabels(runner: ConnectedRunner, requiredLabels: readonly string[]): boolean {
+    if (requiredLabels.length === 0) return true;
+    const labelSet = new Set(runner.info.labels);
+    return requiredLabels.every((label) => labelSet.has(label));
+  }
+
+  private runnerHasHarness(runner: ConnectedRunner, harness?: HarnessType): boolean {
+    if (!harness || runner.info.capabilities.length === 0) return true;
+    const cap = runner.info.capabilities.find((c) => c.harness === harness);
+    return Boolean(cap && cap.available);
+  }
+
+  private runnerHasDiskSpace(runner: ConnectedRunner, minFreeDiskMb?: number): boolean {
+    if (!minFreeDiskMb || minFreeDiskMb <= 0) return true;
+    if (runner.info.diskFreeMb === undefined) return true;
+    return runner.info.diskFreeMb >= minFreeDiskMb;
+  }
+
+  selectLeastLoadedRunner(
+    harnessOrOptions?: HarnessType | SelectRunnerOptions,
+  ): ConnectedRunner | null {
+    const opts = this.normalizeSelectOptions(harnessOrOptions);
+    const requiredLabels = (opts.requiredLabels ?? []).map((l) => l.trim()).filter(Boolean);
+    const requireAcceptingWork = opts.requireAcceptingWork ?? true;
     const candidates: ConnectedRunner[] = [];
 
     for (const runner of this.runners.values()) {
       if (runner.socket.readyState !== WS_OPEN) continue;
-
-      if (harness && runner.info.capabilities.length > 0) {
-        const cap = runner.info.capabilities.find((c) => c.harness === harness);
-        if (!cap || !cap.available) continue;
-      }
+      if (requireAcceptingWork && !runner.info.acceptingWork) continue;
+      if (!this.runnerHasLabels(runner, requiredLabels)) continue;
+      if (!this.runnerHasHarness(runner, opts.harness)) continue;
+      if (!this.runnerHasDiskSpace(runner, opts.minFreeDiskMb)) continue;
 
       candidates.push(runner);
     }
@@ -716,9 +940,85 @@ export class RunnerHub implements RunnerDispatcher {
     return candidates[0] ?? null;
   }
 
+  private buildSelectionUnavailableError(
+    opts: SelectRunnerOptions,
+    fallbackMessage: string,
+  ): RunnerUnavailableError {
+    const requiredLabels = (opts.requiredLabels ?? []).map((l) => l.trim()).filter(Boolean);
+    const online = Array.from(this.runners.values()).filter((r) => r.socket.readyState === WS_OPEN);
+
+    if (online.length === 0) {
+      if (requiredLabels.length > 0) {
+        return new RunnerUnavailableError(
+          `No online runner with labels [${requiredLabels.join(', ')}] — runners offline or missing labels`,
+          'missing_labels',
+        );
+      }
+      return new RunnerUnavailableError(fallbackMessage, 'no_runner');
+    }
+
+    const labelMatches =
+      requiredLabels.length > 0
+        ? online.filter((r) => this.runnerHasLabels(r, requiredLabels))
+        : online;
+    if (requiredLabels.length > 0 && labelMatches.length === 0) {
+      return new RunnerUnavailableError(
+        `No online runner with labels [${requiredLabels.join(', ')}] — runners offline or missing labels`,
+        'missing_labels',
+      );
+    }
+
+    const requireAccepting = opts.requireAcceptingWork ?? true;
+    const acceptingMatches = requireAccepting
+      ? labelMatches.filter((r) => r.info.acceptingWork)
+      : labelMatches;
+    if (requireAccepting && acceptingMatches.length === 0) {
+      const labelSuffix =
+        requiredLabels.length > 0 ? ` with labels [${requiredLabels.join(', ')}]` : '';
+      return new RunnerUnavailableError(
+        `No runner${labelSuffix} is currently accepting work — enable "Accepting work" in Runners`,
+        'not_accepting_work',
+      );
+    }
+
+    const harnessMatches = acceptingMatches.filter((r) => this.runnerHasHarness(r, opts.harness));
+    if (opts.harness && harnessMatches.length === 0) {
+      return new RunnerUnavailableError(
+        `No online runner supports harness "${opts.harness}"`,
+        'missing_harness',
+      );
+    }
+
+    const diskMatches = harnessMatches.filter((r) =>
+      this.runnerHasDiskSpace(r, opts.minFreeDiskMb),
+    );
+    if (opts.minFreeDiskMb && opts.minFreeDiskMb > 0 && diskMatches.length === 0) {
+      return new RunnerUnavailableError(
+        `No online runner has at least ${opts.minFreeDiskMb} MB free disk space`,
+        'insufficient_disk',
+      );
+    }
+
+    return new RunnerUnavailableError(fallbackMessage, 'no_runner');
+  }
+
+  private getRequiredDiskForCheckout(
+    hasRepo: boolean,
+    useWorktrees?: boolean,
+  ): number | undefined {
+    if (!hasRepo) return undefined;
+    if (useWorktrees === false) {
+      return Math.min(this.minFreeDiskMb, this.directMinFreeDiskMb);
+    }
+    return this.minFreeDiskMb;
+  }
+
   private sendToRunner(runner: ConnectedRunner, payload: ServerToRunnerMessage): void {
     if (runner.socket.readyState !== WS_OPEN) {
-      throw new RunnerUnavailableError(`Runner "${runner.info.runnerId}" socket is not open`);
+      throw new RunnerUnavailableError(
+        `Runner "${runner.info.runnerId}" socket is not open`,
+        'disconnected',
+      );
     }
     runner.socket.send(JSON.stringify(payload));
   }
@@ -727,9 +1027,19 @@ export class RunnerHub implements RunnerDispatcher {
     input: ServerDispatchTurnInput,
     options: DispatchTurnOptions = {},
   ): Promise<RunnerTurnResultMessage> {
-    const runner = this.selectLeastLoadedRunner(input.harness);
+    const selectOpts: SelectRunnerOptions = {
+      harness: input.harness,
+      requiredLabels: input.requiredLabels,
+      requireAcceptingWork: true,
+      minFreeDiskMb: this.getRequiredDiskForCheckout(
+        Boolean(input.repoRemoteUrl || input.repoLocalPath),
+        input.useWorktrees,
+      ),
+    };
+    const runner = this.selectLeastLoadedRunner(selectOpts);
     if (!runner) {
-      throw new RunnerUnavailableError(
+      throw this.buildSelectionUnavailableError(
+        selectOpts,
         `No online runner supports harness "${input.harness}"`,
       );
     }
@@ -807,9 +1117,16 @@ export class RunnerHub implements RunnerDispatcher {
     input: ServerRequestDiffInput,
     timeoutMs: number = this.defaultRpcTimeoutMs,
   ): Promise<RunnerDiffResultMessage> {
-    const runner = this.selectLeastLoadedRunner();
+    const selectOpts: SelectRunnerOptions = {
+      requiredLabels: input.requiredLabels,
+      requireAcceptingWork: false,
+    };
+    const runner = this.selectLeastLoadedRunner(selectOpts);
     if (!runner) {
-      throw new RunnerUnavailableError('No online runner available for diff request');
+      throw this.buildSelectionUnavailableError(
+        selectOpts,
+        'No online runner available for diff request',
+      );
     }
 
     const requestId = randomUUID();
@@ -844,9 +1161,16 @@ export class RunnerHub implements RunnerDispatcher {
     input: ServerRequestShipActionInput,
     timeoutMs: number = 120_000,
   ): Promise<RunnerCommandResultMessage> {
-    const runner = this.selectLeastLoadedRunner();
+    const selectOpts: SelectRunnerOptions = {
+      requiredLabels: input.requiredLabels,
+      requireAcceptingWork: true,
+    };
+    const runner = this.selectLeastLoadedRunner(selectOpts);
     if (!runner) {
-      throw new RunnerUnavailableError('No online runner available for ship action');
+      throw this.buildSelectionUnavailableError(
+        selectOpts,
+        'No online runner available for ship action',
+      );
     }
 
     const requestId = randomUUID();
@@ -922,7 +1246,10 @@ export class RunnerHub implements RunnerDispatcher {
       }
       return null;
     }
-    return this.selectLeastLoadedRunner(harness);
+    return (
+      this.selectLeastLoadedRunner({ harness, requireAcceptingWork: true }) ??
+      this.selectLeastLoadedRunner({ harness, requireAcceptingWork: false })
+    );
   }
 
   async requestCliAuthStatus(
@@ -1111,7 +1438,9 @@ export class RunnerHub implements RunnerDispatcher {
   }> {
     const runner = params.runnerId
       ? this.resolveRunner(params.runnerId)
-      : (this.selectLeastLoadedRunner(params.harness) ?? this.selectLeastLoadedRunner());
+      : (this.selectLeastLoadedRunner({ harness: params.harness, requireAcceptingWork: true }) ??
+        this.selectLeastLoadedRunner({ harness: params.harness, requireAcceptingWork: false }) ??
+        this.selectLeastLoadedRunner({ requireAcceptingWork: false }));
     if (!runner) {
       throw new RunnerUnavailableError('No online runner available for model discovery');
     }
@@ -1265,9 +1594,17 @@ export class RunnerHub implements RunnerDispatcher {
     input: ServerPrepareBranchInput,
     timeoutMs: number = 120_000,
   ): Promise<RunnerBranchPreparedResultMessage> {
-    const runner = this.selectLeastLoadedRunner();
+    const selectOpts: SelectRunnerOptions = {
+      requiredLabels: input.requiredLabels,
+      requireAcceptingWork: true,
+      minFreeDiskMb: this.getRequiredDiskForCheckout(true, input.useWorktrees),
+    };
+    const runner = this.selectLeastLoadedRunner(selectOpts);
     if (!runner) {
-      throw new RunnerUnavailableError('No online runner available to prepare follow-up branch');
+      throw this.buildSelectionUnavailableError(
+        selectOpts,
+        'No online runner available to prepare follow-up branch',
+      );
     }
 
     const requestId = randomUUID();
@@ -1300,8 +1637,8 @@ export class RunnerHub implements RunnerDispatcher {
 
   openTerminal(input: ServerTerminalOpenInput): string {
     const runner = input.cliLoginHarness
-      ? (this.selectLeastLoadedRunner(input.cliLoginHarness) ?? this.selectLeastLoadedRunner())
-      : this.selectLeastLoadedRunner();
+      ? (this.resolveRunner(undefined, input.cliLoginHarness) ?? this.resolveRunner())
+      : this.resolveRunner();
     if (!runner) {
       throw new RunnerUnavailableError('No online runner available to open terminal');
     }

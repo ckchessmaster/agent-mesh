@@ -20,6 +20,8 @@ import type {
   ProviderStatusItem,
   RepoDto,
   RoutingPolicyDto,
+  RunnerDto,
+  RunnerTokenDto,
   SessionArtifactDto,
   SessionDto,
   ShipStatusResponse,
@@ -155,6 +157,8 @@ function WorkspaceShell() {
 
   // Providers & Routing policy
   const [providerStatuses, setProviderStatuses] = useState<ProviderStatusItem[]>([]);
+  const [runners, setRunners] = useState<RunnerDto[]>([]);
+  const [runnerTokens, setRunnerTokens] = useState<RunnerTokenDto[]>([]);
   const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicyDto | null>(null);
   const [workHoursOverride, setWorkHoursOverride] = useState<WorkHoursOverride>('auto');
   const [workHoursBusy, setWorkHoursBusy] = useState(false);
@@ -221,11 +225,72 @@ function WorkspaceShell() {
     return () => navigator.serviceWorker.removeEventListener('message', handler);
   }, []);
 
+  const refreshRunners = useCallback(async () => {
+    try {
+      const [list, tokens] = await Promise.all([
+        apiClient.listRunners(),
+        apiClient.listRunnerTokens().catch(() => null),
+      ]);
+      setRunners(list);
+      if (tokens) {
+        setRunnerTokens(tokens);
+      }
+    } catch {
+      // keep existing runners snapshot on transient poll errors
+    }
+  }, []);
+
+  const handleToggleRunnerAccepting = useCallback(
+    async (runnerId: string, acceptingWork: boolean) => {
+      const updated = await apiClient.setRunnerAccepting(runnerId, acceptingWork);
+      setRunners((prev) =>
+        prev.map((r) => (r.runnerId === updated.runnerId ? updated : r)),
+      );
+    },
+    [],
+  );
+
+  const handleCreateRunnerToken = useCallback(async (name: string) => {
+    const created = await apiClient.createRunnerToken(name);
+    setRunnerTokens((prev) =>
+      [...prev, created.runnerToken].sort((a, b) => a.name.localeCompare(b.name)),
+    );
+    return created;
+  }, []);
+
+  const handleDeleteRunnerToken = useCallback(async (id: string) => {
+    await apiClient.deleteRunnerToken(id);
+    setRunnerTokens((prev) => prev.filter((t) => t.id !== id));
+    const list = await apiClient.listRunners().catch(() => null);
+    if (list) {
+      setRunners(list);
+    }
+  }, []);
+
+  const availableRunnerLabels = useMemo(() => {
+    const set = new Set<string>();
+    for (const runner of runners) {
+      for (const label of runner.labels ?? []) {
+        if (label.trim()) set.add(label.trim());
+      }
+    }
+    return Array.from(set).sort();
+  }, [runners]);
+
   const refreshRoutingAndProviders = useCallback(async (refreshBalance = false) => {
-    const [statusResult, policyResult] = await Promise.allSettled([
+    const [statusResult, policyResult, runnersResult, tokensResult] = await Promise.allSettled([
       apiClient.getProvidersStatus({ refreshBalance }),
       apiClient.getRoutingPolicy(),
+      apiClient.listRunners(),
+      apiClient.listRunnerTokens(),
     ]);
+
+    if (runnersResult.status === 'fulfilled') {
+      setRunners(runnersResult.value);
+    }
+    if (tokensResult.status === 'fulfilled') {
+      setRunnerTokens(tokensResult.value);
+    }
 
     if (policyResult.status === 'fulfilled') {
       setRoutingPolicy(policyResult.value);
@@ -1004,6 +1069,12 @@ function WorkspaceShell() {
             onPolicySaved={setRoutingPolicy}
             githubPats={githubPats}
             onRefreshGitHubPats={refreshGitHubPats}
+            runners={runners}
+            onToggleRunnerAccepting={handleToggleRunnerAccepting}
+            onRefreshRunners={refreshRunners}
+            runnerTokens={runnerTokens}
+            onCreateRunnerToken={handleCreateRunnerToken}
+            onDeleteRunnerToken={handleDeleteRunnerToken}
           />
         ) : activeView === 'skills' ? (
           <SkillsView
@@ -1063,6 +1134,7 @@ function WorkspaceShell() {
             }
             onUpdateProject={handleUpdateProject}
             onDeleteProject={handleDeleteProject}
+            availableRunnerLabels={availableRunnerLabels}
             onRefreshDetail={async () => {
               if (activeProjectId) {
                 await Promise.all([loadProjectDetail(activeProjectId), refreshProjectsList()]);
@@ -1179,6 +1251,7 @@ function WorkspaceShell() {
       {newProjectOpen && (
         <ProjectModal
           repos={repos}
+          availableRunnerLabels={availableRunnerLabels}
           onClose={() => setNewProjectOpen(false)}
           onCreated={(created) => {
             setProjects((prev) => [...prev, created]);

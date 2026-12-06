@@ -8,6 +8,8 @@ import {
   CreateProjectInputSchema,
   CreateProviderAccountInputSchema,
   CreateRepoInputSchema,
+  CreateRunnerTokenInputSchema,
+  CreateRunnerTokenResponseSchema,
   CreateSessionInputSchema,
   demotePendingTextToNote,
   DiscoveredModelSchema,
@@ -30,13 +32,25 @@ import {
   ProviderQuotaSnapshotSchema,
   resolveProviderKind,
   RoutingTierInputSchema,
+  RunnerHelloMessageSchema,
+  RunnerHeartbeatMessageSchema,
+  RunnerInfoSchema,
+  RunnerLabelSchema,
+  RunnerListResponseSchema,
+  RunnerRoleSchema,
   RunnerToServerMessageSchema,
+  RunnerTokenListResponseSchema,
+  RunnerTokenSchema,
   RunnerTurnEventSchema,
+  ServerDispatchTurnMessageSchema,
   ServerToRunnerMessageSchema,
   SessionSchema,
+  SetRunnerAcceptingInputSchema,
+  SetRunnerAcceptingResponseSchema,
   ShipPolicySchema,
   shouldCheckOpenRouterBalance,
   SkillInfoSchema,
+  UpdateProjectInputSchema,
   upsertActivityToolCall,
   upsertActivityToolResult,
 } from '../index.js';
@@ -685,5 +699,132 @@ describe('shared Zod contracts', () => {
         quotaConfigJson: { openRouterKeyCheck: false },
       }),
     ).toBe(false);
+  });
+
+  it('validates local runner role, labels, heartbeat diskFreeMb, dispatch flags, project runner fields, and runner REST schemas', () => {
+    const now = new Date().toISOString();
+
+    expect(RunnerRoleSchema.options).toEqual(['pooled', 'local']);
+
+    const defaultHello = RunnerHelloMessageSchema.parse({
+      type: 'runner_hello',
+      runnerId: 'runner-1',
+      hostname: 'homelab-node',
+      platform: 'linux',
+      version: '3.6.3',
+      capabilities: [],
+      timestamp: now,
+    });
+    expect(defaultHello.role).toBe('pooled');
+    expect(defaultHello.labels).toEqual([]);
+
+    const localHello = RunnerToServerMessageSchema.parse({
+      type: 'runner_hello',
+      runnerId: 'win-godot-1',
+      hostname: 'DESKTOP-GAMEDEV',
+      platform: 'win32',
+      version: '3.6.3',
+      role: 'local',
+      labels: ['godot', 'windows', 'gpu:rtx4080'],
+      capabilities: [{ harness: 'claude', available: true, version: '1.0.0' }],
+      timestamp: now,
+    });
+    expect(localHello.type).toBe('runner_hello');
+    if (localHello.type === 'runner_hello') {
+      expect(localHello.role).toBe('local');
+      expect(localHello.labels).toEqual(['godot', 'windows', 'gpu:rtx4080']);
+    }
+
+    expect(() => RunnerLabelSchema.parse('bad label with spaces')).toThrow();
+    expect(() => RunnerLabelSchema.parse('../escape')).toThrow();
+
+    const heartbeat = RunnerHeartbeatMessageSchema.parse({
+      type: 'runner_heartbeat',
+      runnerId: 'win-godot-1',
+      activeTurnIds: [],
+      diskFreeMb: 42_000,
+      timestamp: now,
+    });
+    expect(heartbeat.diskFreeMb).toBe(42_000);
+
+    const dispatch = ServerDispatchTurnMessageSchema.parse({
+      type: 'dispatch_turn',
+      requestId: 'req_1',
+      sessionId: 'sess_1',
+      turnId: 'turn_1',
+      worktreePath: '/workspaces/sessions/sess_1',
+      harness: 'claude',
+      accountId: 'acct_1',
+      model: 'claude-sonnet-4-5',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'Build Godot scene',
+      requiredLabels: ['godot', 'windows'],
+      useWorktrees: false,
+    });
+    expect(dispatch.requiredLabels).toEqual(['godot', 'windows']);
+    expect(dispatch.useWorktrees).toBe(false);
+
+    const project = ProjectSchema.parse({
+      id: 'proj_1',
+      slug: 'godot-rpg',
+      name: 'Godot RPG',
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(project.requiredLabels).toEqual([]);
+    expect(project.useWorktrees).toBe(true);
+
+    const createProj = CreateProjectInputSchema.parse({
+      name: 'Godot RPG',
+      requiredLabels: ['godot'],
+      useWorktrees: false,
+    });
+    expect(createProj.requiredLabels).toEqual(['godot']);
+    expect(createProj.useWorktrees).toBe(false);
+
+    const updateProj = UpdateProjectInputSchema.parse({
+      requiredLabels: ['godot', 'windows'],
+      useWorktrees: true,
+    });
+    expect(updateProj.requiredLabels).toEqual(['godot', 'windows']);
+    expect(updateProj.useWorktrees).toBe(true);
+
+    const runnerInfo = RunnerInfoSchema.parse({
+      runnerId: 'win-godot-1',
+      hostname: 'DESKTOP-GAMEDEV',
+      platform: 'win32',
+      version: '3.6.3',
+      role: 'local',
+      labels: ['godot'],
+      acceptingWork: false,
+      authTokenId: 'desktop-win',
+      capabilities: [],
+      activeTurnIds: [],
+      connectedAt: now,
+      lastHeartbeatAt: now,
+      diskFreeMb: 80_000,
+    });
+    expect(RunnerListResponseSchema.parse({ runners: [runnerInfo] }).runners).toHaveLength(1);
+    expect(SetRunnerAcceptingInputSchema.parse({ acceptingWork: true }).acceptingWork).toBe(true);
+    expect(SetRunnerAcceptingResponseSchema.parse({ runner: runnerInfo }).runner.acceptingWork).toBe(false);
+
+    const tokenDto = RunnerTokenSchema.parse({
+      id: 'rtok_1',
+      name: 'win-godot-pc',
+      tokenPrefix: 'amr_abcdefgh…',
+      lastUsedAt: now,
+      lastRunnerId: 'win-godot-1',
+      createdAt: now,
+    });
+    expect(CreateRunnerTokenInputSchema.parse({ name: '  win-godot-pc  ' }).name).toBe('win-godot-pc');
+    expect(() => CreateRunnerTokenInputSchema.parse({ name: '   ' })).toThrow();
+    expect(
+      CreateRunnerTokenResponseSchema.parse({ runnerToken: tokenDto, token: 'amr_secret' }).token,
+    ).toBe('amr_secret');
+    expect(
+      RunnerTokenListResponseSchema.parse({ runnerTokens: [tokenDto] }).runnerTokens,
+    ).toHaveLength(1);
   });
 });

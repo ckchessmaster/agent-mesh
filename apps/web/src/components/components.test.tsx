@@ -10,6 +10,8 @@ import type {
   ProviderStatusItem,
   RepoDto,
   RoutingPolicyDto,
+  RunnerDto,
+  RunnerTokenDto,
   SessionDto,
   ShipStatusResponse,
 } from '../api/types';
@@ -37,6 +39,8 @@ import {
   RoutingConsole,
   shouldSyncPolicyFromProp,
 } from './RoutingConsole';
+import { RunnerSettingsFields } from './RunnerSettingsFields';
+import { RunnersPanel } from './RunnersPanel';
 import { SideDrawer } from './SideDrawer';
 import { Sidebar } from './Sidebar';
 import { SkillsView } from './SkillsView';
@@ -956,6 +960,8 @@ describe('UI component render checks', () => {
       links: [{ id: 'lnk-1', title: 'Grafana', url: 'https://grafana.local' }],
       defaultRoutingPreset: 'medium',
       homelabNamespaces: ['kube-system'],
+      requiredLabels: [],
+      useWorktrees: true,
       pinned: true,
       archivedAt: null,
       repoIds: ['repo-1'],
@@ -1623,5 +1629,113 @@ describe('UI component render checks', () => {
     expect(openRouterModalHtml).toContain('OpenRouter API Key');
     expect(openRouterModalHtml).toContain('Poll OpenRouter API Balance');
     expect(openRouterModalHtml).not.toContain('Sign in to claude');
+  });
+
+  it('renders RunnersPanel with local/pooled badges, version, disk free, labels, accepting-work switch, and empty state', () => {
+    const emptyHtml = renderToStaticMarkup(<RunnersPanel runners={[]} />);
+    expect(emptyHtml).toContain('No runners connected');
+
+    const runners: RunnerDto[] = [
+      {
+        runnerId: 'homelab-runner-1',
+        hostname: 'homelab-runner-1',
+        platform: 'linux',
+        version: '3.6.3',
+        role: 'pooled',
+        labels: ['linux', 'k8s'],
+        acceptingWork: true,
+        capabilities: [{ harness: 'claude', available: true }],
+        activeTurnIds: ['turn-1'],
+        connectedAt: '2026-12-01T00:00:00.000Z',
+        lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+        diskFreeMb: 12_288,
+      },
+      {
+        runnerId: 'win-godot-01',
+        hostname: 'DESKTOP-GODOT',
+        platform: 'win32',
+        version: '3.6.3',
+        role: 'local',
+        labels: ['godot', 'windows'],
+        acceptingWork: false,
+        authTokenId: 'desktop-win',
+        capabilities: [{ harness: 'claude', available: true }],
+        activeTurnIds: [],
+        connectedAt: '2026-12-01T00:00:00.000Z',
+        lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+        diskFreeMb: 800,
+      },
+    ];
+
+    const panelHtml = renderToStaticMarkup(
+      <RunnersPanel
+        runners={runners}
+        onToggleAccepting={vi.fn(async () => {})}
+        runnerTokens={[
+          {
+            id: 'rtok_1',
+            name: 'win-godot-pc',
+            tokenPrefix: 'amr_abcdefgh…',
+            lastUsedAt: '2026-12-01T00:00:00.000Z',
+            lastRunnerId: 'win-godot-01',
+            createdAt: '2026-12-01T00:00:00.000Z',
+          } satisfies RunnerTokenDto,
+        ]}
+        onCreateRunnerToken={vi.fn(async () => ({
+          runnerToken: {
+            id: 'rtok_2',
+            name: 'laptop',
+            tokenPrefix: 'amr_xyz…',
+            createdAt: '2026-12-01T00:00:00.000Z',
+          },
+          token: 'amr_xyz_plain',
+        }))}
+        onDeleteRunnerToken={vi.fn(async () => {})}
+        initialRevealedToken={{ name: 'win-godot-pc', token: 'amr_one_time_secret' }}
+      />,
+    );
+    expect(panelHtml).toContain('2 online');
+    expect(panelHtml).toContain('homelab-runner-1');
+    expect(panelHtml).toContain('pooled');
+    expect(panelHtml).toContain('DESKTOP-GODOT');
+    expect(panelHtml).toContain('win-godot-01');
+    expect(panelHtml).toContain('local');
+    expect(panelHtml).toContain('win32');
+    expect(panelHtml).toContain('v3.6.3');
+    expect(panelHtml).toContain('godot');
+    expect(panelHtml).toContain('windows');
+    expect(panelHtml).toContain('12.0 GB free');
+    expect(panelHtml).toContain('800 MB free');
+    expect(panelHtml).toContain('token:desktop-win');
+    expect(panelHtml).toContain('role="switch"');
+    expect(panelHtml).toContain('Paused');
+    expect(panelHtml).toContain('Accepting work');
+    expect(panelHtml).toContain('Local Runner Tokens');
+    expect(panelHtml).toContain('win-godot-pc');
+    expect(panelHtml).toContain('amr_abcdefgh…');
+    expect(panelHtml).toContain('Revoke');
+    expect(panelHtml).toContain('amr_one_time_secret');
+    expect(panelHtml).toContain('RUNNER_TOKEN=amr_one_time_secret');
+  });
+
+  it('renders project runner label input, advertised label suggestions, and useWorktrees toggle with helper text', () => {
+    const html = renderToStaticMarkup(
+      <RunnerSettingsFields
+        requiredLabels={['godot']}
+        onChangeRequiredLabels={vi.fn()}
+        useWorktrees={false}
+        onChangeUseWorktrees={vi.fn()}
+        availableRunnerLabels={['godot', 'windows', 'gpu:rtx']}
+      />,
+    );
+
+    expect(html).toContain('Required runner labels');
+    expect(html).toContain('godot');
+    expect(html).toContain('+ windows');
+    expect(html).toContain('+ gpu:rtx');
+    expect(html).toContain('Use git worktrees');
+    expect(html).toContain(
+      'Off = agents work directly in one persistent checkout; good for game projects opened in an editor',
+    );
   });
 });

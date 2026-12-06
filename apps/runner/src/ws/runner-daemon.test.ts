@@ -10,7 +10,10 @@ import {
   type ServerToRunnerMessage,
 } from '@agentmesh/shared';
 import { loadRunnerConfig } from '../config.js';
-import type { GitWorktreeManager } from '../git/worktree-manager.js';
+import {
+  DirectCheckoutDirtyError,
+  type GitWorktreeManager,
+} from '../git/worktree-manager.js';
 import {
   RunnerDaemon,
   type TurnExecutor,
@@ -1142,5 +1145,219 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
         },
       ],
     ]);
+  });
+
+  it('reports local role and labels in runner_hello and uses RUNNER_TOKEN as Bearer auth', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'fallback-secret',
+      RUNNER_TOKEN: 'local-runner-token-xyz',
+      RUNNER_ID: 'win-godot-01',
+      RUNNER_ROLE: 'local',
+      RUNNER_LABELS: 'godot,windows',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+    });
+    daemon.start();
+
+    const hello = await server.waitForMessage('runner_hello');
+    expect(hello.role).toBe('local');
+    expect(hello.labels).toEqual(['godot', 'windows']);
+    expect(server.authHeaders[0]).toBe('Bearer local-runner-token-xyz');
+  });
+
+  it('runs direct-checkout turns serially per repo, allows different repos in parallel, and surfaces DIRECT_CHECKOUT_DIRTY', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-direct-mutex',
+      RUNNER_ROLE: 'local',
+      RUNNER_LABELS: 'godot',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      MAX_CONCURRENT_TURNS: '4',
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    const timeline: string[] = [];
+    let releaseRepoAFirstTurn!: () => void;
+    const repoAFirstTurnStarted = new Promise<void>((resolve) => {
+      releaseRepoAFirstTurn = resolve;
+    });
+    let unblockRepoAFirstTurn!: () => void;
+    const repoAFirstTurnGate = new Promise<void>((resolve) => {
+      unblockRepoAFirstTurn = resolve;
+    });
+
+    const mockWorktreeManager = {
+      getSessionWorktreePath: vi.fn((sessionId: string) =>
+        path.join(testWorkspaceRoot, 'sessions', sessionId),
+      ),
+      getDirectCheckoutPath: vi.fn((repoSlug: string) =>
+        path.join(testWorkspaceRoot, 'direct', repoSlug.replace('/', '__')),
+      ),
+      ensureDirectCheckout: vi.fn(async (opts: { repoSlug: string; cloneUrl: string; baseBranch: string }) => {
+        if (opts.cloneUrl.includes('dirty-repo')) {
+          throw new DirectCheckoutDirtyError(
+            path.join(testWorkspaceRoot, 'direct', 'org__dirty-repo'),
+            'M scene.tscn',
+          );
+        }
+        return {
+          repoSlug: opts.repoSlug,
+          worktreePath: path.join(testWorkspaceRoot, 'direct', opts.repoSlug),
+          branchName: opts.baseBranch,
+          baseBranch: opts.baseBranch,
+          headCommit: 'head-1',
+          created: false,
+        };
+      }),
+      listSessionWorktrees: vi.fn(async () => []),
+    } as unknown as GitWorktreeManager;
+
+    const turnExecutor: TurnExecutor = {
+      async executeTurn(req: TurnExecutionRequest) {
+        timeline.push(`start:${req.turnId}:${req.worktreePath}`);
+        if (req.turnId === 'turn-a-1') {
+          releaseRepoAFirstTurn();
+          await repoAFirstTurnGate;
+        }
+        timeline.push(`end:${req.turnId}`);
+        return {
+          status: 'completed',
+          finalText: `done ${req.turnId}`,
+        };
+      },
+    };
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: true,
+      worktreeManager: mockWorktreeManager,
+      turnExecutor,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    // 1. Dirty direct checkout fails with DIRECT_CHECKOUT_DIRTY
+    server.sendToLatest({
+      type: 'dispatch_turn',
+      requestId: 'req-dirty',
+      sessionId: 'sess-dirty',
+      turnId: 'turn-dirty',
+      repoRemoteUrl: 'https://github.com/org/dirty-repo.git',
+      worktreePath: '/workspaces/sessions/sess-dirty',
+      baseBranch: 'main',
+      useWorktrees: false,
+      harness: 'claude',
+      accountId: 'claude-1',
+      model: 'claude-sonnet-4-5',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'Edit scene',
+      attachmentPaths: [],
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+    });
+    const dirtyResult = await server.waitForMessage(
+      'turn_result',
+      (m) => m.turnId === 'turn-dirty',
+    );
+    expect(dirtyResult.status).toBe('failed');
+    expect(dirtyResult.errorCode).toBe('DIRECT_CHECKOUT_DIRTY');
+
+    // 2. Start turn-a-1 on repo-a (holds direct repo-a lock)
+    server.sendToLatest({
+      type: 'dispatch_turn',
+      requestId: 'req-a-1',
+      sessionId: 'sess-a-1',
+      turnId: 'turn-a-1',
+      repoRemoteUrl: 'https://github.com/org/repo-a.git',
+      worktreePath: '/workspaces/sessions/sess-a-1',
+      baseBranch: 'main',
+      useWorktrees: false,
+      harness: 'claude',
+      accountId: 'claude-1',
+      model: 'claude-sonnet-4-5',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'First turn on repo-a',
+      attachmentPaths: [],
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+    });
+    await repoAFirstTurnStarted;
+
+    // 3. Dispatch turn-a-2 on SAME repo-a (must wait for turn-a-1) and turn-b-1 on repo-b (runs in parallel)
+    server.sendToLatest({
+      type: 'dispatch_turn',
+      requestId: 'req-a-2',
+      sessionId: 'sess-a-2',
+      turnId: 'turn-a-2',
+      repoRemoteUrl: 'https://github.com/org/repo-a.git',
+      worktreePath: '/workspaces/sessions/sess-a-2',
+      baseBranch: 'main',
+      useWorktrees: false,
+      harness: 'claude',
+      accountId: 'claude-1',
+      model: 'claude-sonnet-4-5',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'Second turn on repo-a',
+      attachmentPaths: [],
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+    });
+    server.sendToLatest({
+      type: 'dispatch_turn',
+      requestId: 'req-b-1',
+      sessionId: 'sess-b-1',
+      turnId: 'turn-b-1',
+      repoRemoteUrl: 'https://github.com/org/repo-b.git',
+      worktreePath: '/workspaces/sessions/sess-b-1',
+      baseBranch: 'main',
+      useWorktrees: false,
+      harness: 'claude',
+      accountId: 'claude-1',
+      model: 'claude-sonnet-4-5',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'Turn on repo-b',
+      attachmentPaths: [],
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+    });
+
+    const b1Res = await server.waitForMessage('turn_result', (m) => m.turnId === 'turn-b-1');
+    expect(b1Res.status).toBe('completed');
+    // turn-a-2 must NOT have started while turn-a-1 is blocked
+    expect(timeline.some((entry) => entry.startsWith('start:turn-a-2'))).toBe(false);
+
+    unblockRepoAFirstTurn();
+    const [a1Res, a2Res] = await Promise.all([
+      server.waitForMessage('turn_result', (m) => m.turnId === 'turn-a-1'),
+      server.waitForMessage('turn_result', (m) => m.turnId === 'turn-a-2'),
+    ]);
+    expect(a1Res.status).toBe('completed');
+    expect(a2Res.status).toBe('completed');
+
+    const endA1Idx = timeline.indexOf('end:turn-a-1');
+    const startA2Idx = timeline.findIndex((e) => e.startsWith('start:turn-a-2'));
+    expect(endA1Idx).toBeGreaterThanOrEqual(0);
+    expect(startA2Idx).toBeGreaterThan(endA1Idx);
   });
 });

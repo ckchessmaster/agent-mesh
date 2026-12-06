@@ -5,6 +5,7 @@ import type {
   ShipRunStatus,
 } from '@agentmesh/shared';
 import type { WebPushService } from '../notifications/webpush.js';
+import type { ProjectStore } from '../projects/project-store.js';
 import type { RepoDto, RepoStore } from '../repos/repo-service.js';
 import {
   RunnerRpcTimeoutError,
@@ -42,6 +43,7 @@ export interface ShipRunnerOptions {
   shipStore: ShipRunStore;
   sessionStore: SessionStore;
   repoStore: RepoStore;
+  projectStore?: ProjectStore;
   runnerDispatcher: RunnerDispatcher;
   sessionOrchestrator: SessionOrchestrator;
   eventBus: SessionEventBus;
@@ -542,6 +544,23 @@ export class ShipRunner {
     return cancelled;
   }
 
+  private async resolveProjectRunnerOptions(session: SessionDto): Promise<{
+    requiredLabels?: string[];
+    useWorktrees: boolean;
+  }> {
+    if (!session.projectId || !this.deps.projectStore) {
+      return { useWorktrees: true };
+    }
+    const project = await this.deps.projectStore.getById(session.projectId);
+    if (!project) {
+      return { useWorktrees: true };
+    }
+    return {
+      ...(project.requiredLabels.length > 0 ? { requiredLabels: project.requiredLabels } : {}),
+      useWorktrees: project.useWorktrees,
+    };
+  }
+
   private async executePushAndOpenPr(
     run: ShipRunDto,
     session: SessionDto,
@@ -554,6 +573,7 @@ export class ShipRunner {
     const prTitle = opts.prTitle?.trim() || session.title || `Ship ${run.branchName}`;
     const commitMsg = opts.commitMessage?.trim() || prTitle;
     const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
+    const runnerOpts = await this.resolveProjectRunnerOptions(session);
 
     try {
       // 1. Commit & push branch on runner
@@ -567,6 +587,7 @@ export class ShipRunner {
         action: 'push',
         policy,
         ...(pat ? { githubPat: pat } : {}),
+        ...runnerOpts,
         prTitle: commitMsg,
       });
 
@@ -587,6 +608,7 @@ export class ShipRunner {
         action: 'create_pr',
         policy,
         ...(pat ? { githubPat: pat } : {}),
+        ...runnerOpts,
         prTitle,
         ...(opts.prBody ? { prBody: opts.prBody } : {}),
       });
@@ -863,6 +885,7 @@ export class ShipRunner {
 
     const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
     const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
+    const runnerOpts = await this.resolveProjectRunnerOptions(session);
     const pushRes = await this.deps.runnerDispatcher.requestShipAction({
       shipRunId: run.id,
       sessionId: session.id,
@@ -873,6 +896,7 @@ export class ShipRunner {
       action: 'push',
       policy,
       ...(pat ? { githubPat: pat } : {}),
+      ...runnerOpts,
       prTitle: `fix: automated ship fix attempt ${run.ciFixAttempts}`,
     });
 
@@ -1065,6 +1089,7 @@ export class ShipRunner {
   ): Promise<ShipRunDto> {
     const baseBranch = policy.releaseBranch || policy.defaultBaseBranch || repo.defaultBranch || 'main';
     const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
+    const runnerOpts = await this.resolveProjectRunnerOptions(session);
 
     const releaseRes = await this.deps.runnerDispatcher.requestShipAction({
       shipRunId: run.id,
@@ -1076,6 +1101,7 @@ export class ShipRunner {
       action: 'create_release',
       policy,
       ...(pat ? { githubPat: pat } : {}),
+      ...runnerOpts,
       ...(run.prNumber ? { prNumber: run.prNumber } : {}),
     });
 

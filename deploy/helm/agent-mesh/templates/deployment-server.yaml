@@ -61,6 +61,12 @@ spec:
                 secretKeyRef:
                   name: {{ include "agent-mesh.secretName" . }}
                   key: RUNNER_SHARED_SECRET
+            - name: RUNNER_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agent-mesh.secretName" . }}
+                  key: RUNNER_TOKENS
+                  optional: true
             - name: STATIC_API_KEY
               valueFrom:
                 secretKeyRef:

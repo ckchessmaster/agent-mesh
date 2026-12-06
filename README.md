@@ -5,6 +5,7 @@ AgentMesh v3 is a lean, TypeScript-native multi-harness AI coding workspace runn
 - **Control Plane (`server`)**: Node 22 + Fastify + Drizzle PostgreSQL + S3 attachments + Authentik OIDC + Smart Model Router (503/429 failover & scheduled work-hours windows) + Ship Loop + Web Push.
 - **Chat PWA (`web`)**: React 19 + Vite + Tailwind served by unprivileged, read-only-rootfs `nginx` with SSE streaming (`proxy_buffering off`), WebSocket proxy, and Service Worker push notifications.
 - **Warm Pooled Runner (`runner`)**: Always-warm single pod with a shared 30Gi Longhorn PVC, per-session git worktrees, all 4 coding CLIs (`agy`, `copilot`, `claude`, `codex`), optional Tailscale sidecar, DB-managed CLI companions, and strict read-only Homelab K8s diagnostics (`homelab-pods`, `homelab-logs`, `homelab-loki`).
+- **Local Workstation Runners**: Connect a personal Windows machine via native executable with label-based routing (`RUNNER_LABELS`), an **Accepting work** switch, and optional persistent direct checkouts (`useWorktrees=false`) for game engines like Godot — see [Running a Local Runner on Windows](docs/local-runner-windows.md).
 
 ---
 

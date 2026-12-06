@@ -30,6 +30,8 @@ export interface ProjectDto {
   links: ProjectLink[];
   defaultRoutingPreset: string | null;
   homelabNamespaces: string[];
+  requiredLabels: string[];
+  useWorktrees: boolean;
   pinned: boolean;
   archivedAt: string | null;
   createdAt: string;
@@ -90,6 +92,8 @@ export interface CreateProjectInput {
   links?: ProjectLink[];
   defaultRoutingPreset?: string | null;
   homelabNamespaces?: string[];
+  requiredLabels?: string[];
+  useWorktrees?: boolean;
   repoIds?: string[];
 }
 
@@ -103,6 +107,8 @@ export interface UpdateProjectInput {
   links?: ProjectLink[];
   defaultRoutingPreset?: string | null;
   homelabNamespaces?: string[];
+  requiredLabels?: string[];
+  useWorktrees?: boolean;
   pinned?: boolean;
   archivedAt?: string | null;
 }
@@ -182,6 +188,19 @@ export function slugifyProjectName(name: string): string {
   return base || `project-${randomUUID().slice(0, 8)}`;
 }
 
+export function normalizeProjectLabels(labels?: readonly string[]): string[] {
+  if (!labels || labels.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of labels) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 function projectRowToDto(row: ProjectRow): ProjectDto {
   return {
     id: row.id,
@@ -194,6 +213,8 @@ function projectRowToDto(row: ProjectRow): ProjectDto {
     links: row.links ?? [],
     defaultRoutingPreset: row.defaultRoutingPreset ?? null,
     homelabNamespaces: row.homelabNamespaces ?? [],
+    requiredLabels: normalizeProjectLabels(row.requiredLabels),
+    useWorktrees: row.useWorktrees ?? true,
     pinned: row.pinned,
     archivedAt: row.archivedAt ? row.archivedAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
@@ -321,6 +342,8 @@ export class DrizzleProjectStore implements ProjectStore {
           links: input.links ?? [],
           defaultRoutingPreset: input.defaultRoutingPreset ?? null,
           homelabNamespaces: input.homelabNamespaces ?? [],
+          requiredLabels: normalizeProjectLabels(input.requiredLabels),
+          useWorktrees: input.useWorktrees ?? true,
           pinned: false,
           archivedAt: null,
           createdAt: now,
@@ -363,6 +386,10 @@ export class DrizzleProjectStore implements ProjectStore {
       patch.defaultRoutingPreset = input.defaultRoutingPreset;
     }
     if (input.homelabNamespaces !== undefined) patch.homelabNamespaces = input.homelabNamespaces;
+    if (input.requiredLabels !== undefined) {
+      patch.requiredLabels = normalizeProjectLabels(input.requiredLabels);
+    }
+    if (input.useWorktrees !== undefined) patch.useWorktrees = input.useWorktrees;
     if (input.pinned !== undefined) patch.pinned = input.pinned;
     if (input.archivedAt !== undefined) {
       patch.archivedAt = input.archivedAt ? new Date(input.archivedAt) : null;
@@ -710,6 +737,8 @@ export class InMemoryProjectStore implements ProjectStore {
       links: input.links ? structuredClone(input.links) : [],
       defaultRoutingPreset: input.defaultRoutingPreset ?? null,
       homelabNamespaces: input.homelabNamespaces ? [...input.homelabNamespaces] : [],
+      requiredLabels: normalizeProjectLabels(input.requiredLabels),
+      useWorktrees: input.useWorktrees ?? true,
       pinned: false,
       archivedAt: null,
       createdAt: now,
@@ -762,6 +791,12 @@ export class InMemoryProjectStore implements ProjectStore {
         input.homelabNamespaces !== undefined
           ? [...input.homelabNamespaces]
           : existing.homelabNamespaces,
+      requiredLabels:
+        input.requiredLabels !== undefined
+          ? normalizeProjectLabels(input.requiredLabels)
+          : existing.requiredLabels,
+      useWorktrees:
+        input.useWorktrees !== undefined ? input.useWorktrees : existing.useWorktrees,
       pinned: input.pinned !== undefined ? input.pinned : existing.pinned,
       archivedAt: input.archivedAt !== undefined ? input.archivedAt : existing.archivedAt,
       updatedAt: new Date().toISOString(),

@@ -78,6 +78,17 @@ export function constantTimeEqual(a: string, b: string): boolean {
   return timingSafeEqual(hashA, hashB);
 }
 
+export interface RunnerTokenConfig {
+  id: string;
+  token: string;
+}
+
+export interface RunnerAuthResult {
+  authenticated: boolean;
+  authMethod: 'none' | 'shared_secret' | 'runner_token';
+  tokenId: string | null;
+}
+
 /**
  * Constant-time verification for Runner WebSocket shared secret authentication.
  */
@@ -92,6 +103,40 @@ export function verifyRunnerSecret(
     return false;
   }
   return constantTimeEqual(providedSecret, expectedSecret);
+}
+
+/**
+ * Authenticates a runner WebSocket connection against configured `RUNNER_TOKENS`
+ * and/or legacy `RUNNER_SHARED_SECRET`, returning safe token identity metadata.
+ */
+export function verifyRunnerAuth(
+  providedSecret: string | undefined,
+  options: {
+    sharedSecret?: string;
+    runnerTokens?: readonly RunnerTokenConfig[];
+  },
+): RunnerAuthResult {
+  const tokens = (options.runnerTokens ?? []).filter((t) => t.token.length > 0);
+  const sharedSecret = options.sharedSecret;
+
+  if (!sharedSecret && tokens.length === 0) {
+    return { authenticated: true, authMethod: 'none', tokenId: null };
+  }
+  if (!providedSecret) {
+    return { authenticated: false, authMethod: 'none', tokenId: null };
+  }
+
+  for (const entry of tokens) {
+    if (constantTimeEqual(providedSecret, entry.token)) {
+      return { authenticated: true, authMethod: 'runner_token', tokenId: entry.id };
+    }
+  }
+
+  if (sharedSecret && constantTimeEqual(providedSecret, sharedSecret)) {
+    return { authenticated: true, authMethod: 'shared_secret', tokenId: null };
+  }
+
+  return { authenticated: false, authMethod: 'none', tokenId: null };
 }
 
 function getPathname(url: string): string {

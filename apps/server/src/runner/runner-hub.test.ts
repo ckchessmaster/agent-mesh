@@ -1,0 +1,455 @@
+import { randomBytes } from 'node:crypto';
+import type { AddressInfo } from 'node:net';
+import type { ServerToRunnerMessage } from '@agentmesh/shared';
+import { afterEach, describe, expect, it } from 'vitest';
+import WebSocket from 'ws';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import { OpenRouterBalancePoller } from '../routing/quota-health.js';
+import { RunnerHub, RunnerUnavailableError } from './runner-hub.js';
+
+interface ConnectedTestRunner {
+  ws: WebSocket;
+  received: ServerToRunnerMessage[];
+  close: () => Promise<void>;
+}
+
+async function connectTestRunner(
+  wsUrl: string,
+  options: {
+    secret?: string;
+    runnerId: string;
+    hostname?: string;
+    platform?: string;
+    version?: string;
+    role?: 'pooled' | 'local';
+    labels?: string[];
+    capabilities?: Array<{ harness: 'agy' | 'copilot' | 'claude' | 'codex'; available: boolean }>;
+    diskFreeMb?: number;
+  },
+): Promise<ConnectedTestRunner> {
+  const ws = new WebSocket(wsUrl, {
+    headers: options.secret ? { Authorization: `Bearer ${options.secret}` } : {},
+  });
+  const received: ServerToRunnerMessage[] = [];
+
+  await new Promise<void>((resolve, reject) => {
+    ws.once('open', () => resolve());
+    ws.once('error', (err) => reject(err));
+  });
+
+  ws.on('message', (raw) => {
+    const parsed = JSON.parse(raw.toString('utf8')) as ServerToRunnerMessage;
+    received.push(parsed);
+    if (parsed.type === 'dispatch_turn') {
+      ws.send(
+        JSON.stringify({
+          type: 'turn_result',
+          requestId: parsed.requestId,
+          sessionId: parsed.sessionId,
+          turnId: parsed.turnId,
+          status: 'completed',
+          finalText: `ok from ${options.runnerId}`,
+          durationMs: 10,
+        }),
+      );
+    }
+  });
+
+  ws.send(
+    JSON.stringify({
+      type: 'runner_hello',
+      runnerId: options.runnerId,
+      hostname: options.hostname ?? options.runnerId,
+      platform: options.platform ?? (options.role === 'local' ? 'win32' : 'linux'),
+      version: options.version ?? '3.6.3',
+      role: options.role ?? 'pooled',
+      labels: options.labels ?? [],
+      capabilities: options.capabilities ?? [
+        { harness: 'claude', available: true },
+        { harness: 'codex', available: true },
+      ],
+      activeTurnIds: [],
+      timestamp: new Date().toISOString(),
+    }),
+  );
+
+  if (options.diskFreeMb !== undefined) {
+    ws.send(
+      JSON.stringify({
+        type: 'runner_heartbeat',
+        runnerId: options.runnerId,
+        activeTurnIds: [],
+        diskFreeMb: options.diskFreeMb,
+        timestamp: new Date().toISOString(),
+      }),
+    );
+  }
+
+  return {
+    ws,
+    received,
+    async close() {
+      if (ws.readyState === WebSocket.CLOSED) return;
+      await new Promise<void>((resolve) => {
+        ws.once('close', () => resolve());
+        ws.close();
+      });
+    },
+  };
+}
+
+function makeDispatchInput(overrides: Record<string, unknown> = {}) {
+  return {
+    sessionId: 'sess-1',
+    turnId: `turn-${Math.random().toString(36).slice(2, 8)}`,
+    repoLocalPath: '/repos/acme__game',
+    repoRemoteUrl: 'https://github.com/acme/game.git',
+    worktreePath: '/workspaces/sessions/sess-1',
+    branchName: 'agentmesh/sess-1',
+    baseBranch: 'main',
+    harness: 'claude' as const,
+    accountId: 'claude-1',
+    model: 'claude-sonnet-4-5',
+    tier: 'high' as const,
+    phase: 'implement' as const,
+    mode: 'autopilot' as const,
+    prompt: 'Build scene',
+    attachmentPaths: [],
+    homelabContextEnabled: false,
+    homelabNamespaces: [],
+    ...overrides,
+  };
+}
+
+describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairing tokens', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+  });
+
+  async function startHubApp(envOverrides: Record<string, string> = {}) {
+    const config = loadConfig({
+      NODE_ENV: 'test',
+      STATIC_API_KEY: 'web-admin-key',
+      RUNNER_SHARED_SECRET: 'legacy-shared-secret',
+      MASTER_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
+      ...envOverrides,
+    });
+    const app = await buildApp({
+      config,
+      openRouterPoller: new OpenRouterBalancePoller({ fetchFn: async () => new Response('{}') }),
+      startShipPoller: false,
+      logger: false,
+    });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const addr = app.server.address() as AddressInfo;
+    const wsUrl = `ws://127.0.0.1:${addr.port}/ws/runner`;
+    cleanups.push(() => app.close());
+    return { app, wsUrl, headers: { authorization: 'Bearer web-admin-key' } };
+  }
+
+  it('defaults local runners to acceptingWork=false and pooled runners to acceptingWork=true, and routes by all requiredLabels', async () => {
+    const { app, wsUrl, headers } = await startHubApp();
+
+    const pooled = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'homelab-pooled-1',
+      role: 'pooled',
+      labels: ['linux', 'k8s'],
+      diskFreeMb: 25_000,
+    });
+    const localWin = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'win-godot-1',
+      hostname: 'WIN-GAMEDEV',
+      role: 'local',
+      labels: ['godot', 'windows'],
+      diskFreeMb: 50_000,
+    });
+    cleanups.push(() => pooled.close(), () => localWin.close());
+
+    await new Promise((r) => setTimeout(r, 40));
+
+    const listRes = await app.inject({ method: 'GET', url: '/api/runners', headers });
+    expect(listRes.statusCode).toBe(200);
+    const runners = listRes.json().runners as Array<{
+      runnerId: string;
+      role: string;
+      labels: string[];
+      acceptingWork: boolean;
+    }>;
+    expect(runners.find((r) => r.runnerId === 'homelab-pooled-1')).toMatchObject({
+      role: 'pooled',
+      labels: ['linux', 'k8s'],
+      acceptingWork: true,
+    });
+    expect(runners.find((r) => r.runnerId === 'win-godot-1')).toMatchObject({
+      role: 'local',
+      labels: ['godot', 'windows'],
+      acceptingWork: false,
+    });
+
+    // Missing label must hard-error with missing_labels (no silent fallback to pooled)
+    await expect(
+      app.ctx.runnerHub.dispatchTurn(
+        makeDispatchInput({ requiredLabels: ['godot', 'unreal'] }),
+      ),
+    ).rejects.toMatchObject({
+      name: 'RunnerUnavailableError',
+      reason: 'missing_labels',
+      message: expect.stringContaining('No online runner with labels [godot, unreal]'),
+    });
+
+    // Local runner matches labels but is paused -> not_accepting_work
+    await expect(
+      app.ctx.runnerHub.dispatchTurn(
+        makeDispatchInput({ requiredLabels: ['godot', 'windows'] }),
+      ),
+    ).rejects.toMatchObject({
+      name: 'RunnerUnavailableError',
+      reason: 'not_accepting_work',
+    });
+
+    // PUT /api/runners/:runnerId/accepting requires auth
+    const unauthToggle = await app.inject({
+      method: 'PUT',
+      url: '/api/runners/win-godot-1/accepting',
+      payload: { acceptingWork: true },
+    });
+    expect(unauthToggle.statusCode).toBe(401);
+
+    // Unknown runner -> 404
+    const missingToggle = await app.inject({
+      method: 'PUT',
+      url: '/api/runners/does-not-exist/accepting',
+      headers,
+      payload: { acceptingWork: true },
+    });
+    expect(missingToggle.statusCode).toBe(404);
+
+    // Enable accepting work on local runner -> dispatch succeeds on win-godot-1
+    const enableRes = await app.inject({
+      method: 'PUT',
+      url: '/api/runners/win-godot-1/accepting',
+      headers,
+      payload: { acceptingWork: true },
+    });
+    expect(enableRes.statusCode).toBe(200);
+    expect(enableRes.json().runner.acceptingWork).toBe(true);
+
+    const okResult = await app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ requiredLabels: ['godot', 'windows'], useWorktrees: false }),
+    );
+    expect(okResult.finalText).toBe('ok from win-godot-1');
+    expect(pooled.received.filter((m) => m.type === 'dispatch_turn')).toHaveLength(0);
+    expect(localWin.received.filter((m) => m.type === 'dispatch_turn')).toHaveLength(1);
+  });
+
+  it('enforces disk guard: 2048 MB default for worktrees and 512 MB for direct checkouts', async () => {
+    const { app, wsUrl } = await startHubApp({ RUNNER_MIN_FREE_DISK_MB: '2048' });
+
+    const lowDiskRunner = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'low-disk-runner',
+      role: 'pooled',
+      labels: ['godot'],
+      diskFreeMb: 800,
+    });
+    cleanups.push(() => lowDiskRunner.close());
+
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Worktree checkout needs >= 2048 MB -> rejected
+    await expect(
+      app.ctx.runnerHub.dispatchTurn(
+        makeDispatchInput({ requiredLabels: ['godot'], useWorktrees: true }),
+      ),
+    ).rejects.toMatchObject({
+      name: 'RunnerUnavailableError',
+      reason: 'insufficient_disk',
+    });
+
+    // Direct checkout only needs >= 512 MB -> 800 MB succeeds
+    const directRes = await app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ requiredLabels: ['godot'], useWorktrees: false }),
+    );
+    expect(directRes.finalText).toBe('ok from low-disk-runner');
+  });
+
+  it('accepts RUNNER_TOKENS alongside RUNNER_SHARED_SECRET and reports token identity in /api/runners', async () => {
+    const { app, wsUrl, headers } = await startHubApp({
+      RUNNER_TOKENS: 'win-desktop:token-alpha,bare-token-beta',
+    });
+
+    const namedRunner = await connectTestRunner(wsUrl, {
+      secret: 'token-alpha',
+      runnerId: 'runner-named',
+      role: 'local',
+      labels: ['godot'],
+    });
+    const sharedRunner = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'runner-shared',
+      role: 'pooled',
+    });
+    cleanups.push(() => namedRunner.close(), () => sharedRunner.close());
+
+    // Invalid token must be rejected (4401)
+    const badWs = new WebSocket(wsUrl, {
+      headers: { Authorization: 'Bearer wrong-token' },
+    });
+    const closeCode = await new Promise<number>((resolve) => {
+      badWs.once('close', (code) => resolve(code));
+    });
+    expect(closeCode).toBe(4401);
+
+    await new Promise((r) => setTimeout(r, 40));
+    const res = await app.inject({ method: 'GET', url: '/api/runners', headers });
+    const runners = res.json().runners as Array<{
+      runnerId: string;
+      authTokenId?: string | null;
+    }>;
+    expect(runners.find((r) => r.runnerId === 'runner-named')?.authTokenId).toBe('win-desktop');
+    expect(runners.find((r) => r.runnerId === 'runner-shared')?.authTokenId).toBeNull();
+    // Raw token must never leak in API response
+    expect(JSON.stringify(runners)).not.toContain('token-alpha');
+  });
+
+  it('preserves acceptingWork toggle across runner reconnects', async () => {
+    const { app, wsUrl, headers } = await startHubApp();
+
+    const firstConn = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'win-reconnect-1',
+      role: 'local',
+      labels: ['godot'],
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    await app.inject({
+      method: 'PUT',
+      url: '/api/runners/win-reconnect-1/accepting',
+      headers,
+      payload: { acceptingWork: true },
+    });
+    await firstConn.close();
+
+    const secondConn = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'win-reconnect-1',
+      role: 'local',
+      labels: ['godot'],
+    });
+    cleanups.push(() => secondConn.close());
+    await new Promise((r) => setTimeout(r, 40));
+
+    const runners = app.ctx.runnerHub.listRunners();
+    expect(runners.find((r) => r.runnerId === 'win-reconnect-1')?.acceptingWork).toBe(true);
+    expect(RunnerUnavailableError).toBeDefined();
+  });
+
+  it('supports UI-managed DB runner tokens: create, list without leaking, authenticate WS, track usage, and revoke immediately', async () => {
+    const { app, wsUrl, headers } = await startHubApp();
+
+    // Auth required on /api/runner-tokens
+    const unauthRes = await app.inject({ method: 'GET', url: '/api/runner-tokens' });
+    expect(unauthRes.statusCode).toBe(401);
+
+    // Create token for Windows machine
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/runner-tokens',
+      headers,
+      payload: { name: 'win-godot-pc' },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = createRes.json() as {
+      runnerToken: {
+        id: string;
+        name: string;
+        tokenPrefix: string;
+        lastUsedAt: string | null;
+        lastRunnerId: string | null;
+      };
+      token: string;
+    };
+    expect(created.token.startsWith('amr_')).toBe(true);
+    expect(created.runnerToken.name).toBe('win-godot-pc');
+    expect(created.runnerToken.lastUsedAt).toBeNull();
+
+    // Duplicate name returns 409
+    const dupRes = await app.inject({
+      method: 'POST',
+      url: '/api/runner-tokens',
+      headers,
+      payload: { name: 'win-godot-pc' },
+    });
+    expect(dupRes.statusCode).toBe(409);
+
+    // List tokens never leaks plaintext token or hash
+    const listBefore = await app.inject({
+      method: 'GET',
+      url: '/api/runner-tokens',
+      headers,
+    });
+    expect(listBefore.statusCode).toBe(200);
+    expect(JSON.stringify(listBefore.json())).not.toContain(created.token);
+
+    // Connect runner using the UI-created token
+    const localRunner = await connectTestRunner(wsUrl, {
+      secret: created.token,
+      runnerId: 'win-godot-1',
+      role: 'local',
+      labels: ['godot', 'windows'],
+    });
+    cleanups.push(() => localRunner.close());
+
+    await new Promise((r) => setTimeout(r, 40));
+
+    const runnersRes = await app.inject({ method: 'GET', url: '/api/runners', headers });
+    expect(runnersRes.json().runners).toHaveLength(1);
+    expect(runnersRes.json().runners[0]).toMatchObject({
+      runnerId: 'win-godot-1',
+      authTokenId: 'win-godot-pc',
+    });
+
+    const listAfterConnect = await app.inject({
+      method: 'GET',
+      url: '/api/runner-tokens',
+      headers,
+    });
+    const usedToken = listAfterConnect.json().runnerTokens[0] as {
+      lastUsedAt: string | null;
+      lastRunnerId: string | null;
+    };
+    expect(usedToken.lastRunnerId).toBe('win-godot-1');
+    expect(usedToken.lastUsedAt).toBeTruthy();
+
+    // Revoke token -> immediately disconnects live runner and blocks reconnect
+    const closedPromise = new Promise<number>((resolve) => {
+      localRunner.ws.once('close', (code) => resolve(code));
+    });
+    const delRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/runner-tokens/${created.runnerToken.id}`,
+      headers,
+    });
+    expect(delRes.statusCode).toBe(204);
+    expect(await closedPromise).toBe(4401);
+    expect(app.ctx.runnerHub.listRunners()).toHaveLength(0);
+
+    // Reconnecting with revoked token fails with 4401
+    const retryWs = new WebSocket(wsUrl, {
+      headers: { Authorization: `Bearer ${created.token}` },
+    });
+    const retryCloseCode = await new Promise<number>((resolve) => {
+      retryWs.once('close', (code) => resolve(code));
+    });
+    expect(retryCloseCode).toBe(4401);
+  });
+});

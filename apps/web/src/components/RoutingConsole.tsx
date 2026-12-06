@@ -47,12 +47,15 @@ import type {
   CliCompanionDto,
   CreateCliCompanionInput,
   CreateProviderInput,
+  CreateRunnerTokenResponse,
   DiscoverModelsResponse,
   GitHubPatDto,
   ProviderAccountDto,
   ProviderQuotaWindow,
   ProviderStatusItem,
   RoutingPolicyDto,
+  RunnerDto,
+  RunnerTokenDto,
   UpdateCliCompanionInput,
   UpdateProviderInput,
   UsageRollupResult,
@@ -67,6 +70,7 @@ import {
 } from '../utils/format';
 import { resolveProvider } from '../utils/providers';
 import { CliLoginModal } from './CliLoginModal';
+import { RunnersPanel } from './RunnersPanel';
 
 export function shouldSyncPolicyFromProp(isDirty: boolean, isSaving: boolean): boolean {
   return !isDirty && !isSaving;
@@ -103,6 +107,18 @@ export interface RoutingConsoleProps {
   initialCliAuthStatus?: CliAuthStatusResponse | null;
   /** Optional initial DB companions list (useful for SSR/tests). */
   initialCompanions?: CliCompanionDto[];
+  /** Connected runners snapshot. */
+  runners?: RunnerDto[];
+  /** Toggle accepting-work state for a runner. */
+  onToggleRunnerAccepting?: (runnerId: string, acceptingWork: boolean) => Promise<void>;
+  /** Refresh connected runners list. */
+  onRefreshRunners?: () => Promise<void>;
+  /** Managed local runner tokens. */
+  runnerTokens?: RunnerTokenDto[];
+  /** Create a new local runner token. */
+  onCreateRunnerToken?: (name: string) => Promise<CreateRunnerTokenResponse>;
+  /** Revoke a local runner token. */
+  onDeleteRunnerToken?: (id: string) => Promise<void>;
 }
 
 const HARNESS_LABELS: Record<HarnessType, string> = {
@@ -222,6 +238,12 @@ export function RoutingConsole({
   onRefreshGitHubPats,
   initialCliAuthStatus = null,
   initialCompanions = [],
+  runners = [],
+  onToggleRunnerAccepting,
+  onRefreshRunners,
+  runnerTokens = [],
+  onCreateRunnerToken,
+  onDeleteRunnerToken,
 }: RoutingConsoleProps) {
   const [usageDays, setUsageDays] = useState<number>(7);
   const [usage, setUsage] = useState<UsageRollupResult | null>(null);
@@ -732,6 +754,16 @@ export function RoutingConsole({
             <span>{error}</span>
           </div>
         )}
+
+        {/* Connected Runners */}
+        <RunnersPanel
+          runners={runners}
+          onToggleAccepting={onToggleRunnerAccepting}
+          onRefresh={onRefreshRunners}
+          runnerTokens={runnerTokens}
+          onCreateRunnerToken={onCreateRunnerToken}
+          onDeleteRunnerToken={onDeleteRunnerToken}
+        />
 
         {/* Section 0: CLI Authentication */}
         <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">

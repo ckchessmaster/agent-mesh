@@ -83,6 +83,35 @@ export interface WorktreeGcResult {
   errors: Array<{ path: string; error: string }>;
 }
 
+export interface EnsureDirectCheckoutOptions {
+  repoSlug: string;
+  cloneUrl: string;
+  baseBranch: string;
+  pat?: string;
+}
+
+export interface DirectCheckoutInfo {
+  repoSlug: string;
+  worktreePath: string;
+  branchName: string;
+  baseBranch: string;
+  headCommit: string;
+  created: boolean;
+}
+
+export class DirectCheckoutDirtyError extends Error {
+  readonly code = 'DIRECT_CHECKOUT_DIRTY';
+  readonly checkoutPath: string;
+
+  constructor(checkoutPath: string, detail?: string) {
+    super(
+      `Direct checkout at "${checkoutPath}" has uncommitted changes${detail ? ` (${detail})` : ''}. Commit, stash, or discard changes in your workspace before running an agent turn.`,
+    );
+    this.name = 'DirectCheckoutDirtyError';
+    this.checkoutPath = checkoutPath;
+  }
+}
+
 const DEFAULT_MAX_DIFF_BYTES = 256 * 1024;
 const DEFAULT_GIT_TIMEOUT_MS = 120_000;
 
@@ -245,6 +274,7 @@ export class GitWorktreeManager {
   readonly workspacesRoot: string;
   readonly mirrorsDir: string;
   readonly sessionsDir: string;
+  readonly directDir: string;
   private readonly gitTimeoutMs: number;
   private readonly defaultAuthorName: string;
   private readonly defaultAuthorEmail: string;
@@ -254,6 +284,7 @@ export class GitWorktreeManager {
     this.workspacesRoot = path.resolve(options.workspacesRoot);
     this.mirrorsDir = path.join(this.workspacesRoot, 'mirrors');
     this.sessionsDir = path.join(this.workspacesRoot, 'sessions');
+    this.directDir = path.join(this.workspacesRoot, 'direct');
     this.gitTimeoutMs = options.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
     this.defaultAuthorName = options.defaultAuthorName ?? 'AgentMesh Runner';
     this.defaultAuthorEmail = options.defaultAuthorEmail ?? 'runner@agentmesh.local';
@@ -265,6 +296,10 @@ export class GitWorktreeManager {
 
   getSessionWorktreePath(sessionId: string): string {
     return path.join(this.sessionsDir, sanitizeSessionId(sessionId));
+  }
+
+  getDirectCheckoutPath(repoSlug: string): string {
+    return path.join(this.directDir, sanitizeRepoSlug(repoSlug));
   }
 
   /**
@@ -528,6 +563,135 @@ export class GitWorktreeManager {
         dirtyWorktree: false,
       };
     });
+  }
+
+  /**
+   * Ensures a persistent direct checkout exists at `<workspacesRoot>/direct/<repoSlug>`.
+   * First use clones the repository; subsequent uses refuse to clobber a dirty tree,
+   * fetch origin, and hard-reset `baseBranch` to the latest remote head.
+   */
+  async ensureDirectCheckout(options: EnsureDirectCheckoutOptions): Promise<DirectCheckoutInfo> {
+    const sanitizedSlug = sanitizeRepoSlug(options.repoSlug);
+    const directPath = this.getDirectCheckoutPath(sanitizedSlug);
+    const cleanUrl = stripCredentialsFromUrl(options.cloneUrl);
+    const lockKey = `direct:${sanitizedSlug}`;
+
+    return this.withRepoLock(lockKey, async () => {
+      await fs.mkdir(this.directDir, { recursive: true });
+
+      if (await this.isValidWorktree(directPath)) {
+        const statusRes = await this.runGit(['-C', directPath, 'status', '--porcelain']);
+        if (statusRes.stdout.trim().length > 0) {
+          const preview = statusRes.stdout
+            .trim()
+            .split(/\r?\n/)
+            .slice(0, 3)
+            .map((l) => l.trim())
+            .join(', ');
+          throw new DirectCheckoutDirtyError(directPath, preview);
+        }
+
+        const currentUrlRes = await this.runGit(
+          ['-C', directPath, 'remote', 'get-url', 'origin'],
+          { allowNonZero: true },
+        );
+        if (currentUrlRes.exitCode !== 0) {
+          await this.runGit(['-C', directPath, 'remote', 'add', 'origin', cleanUrl]);
+        } else if (currentUrlRes.stdout.trim() !== cleanUrl) {
+          await this.runGit(['-C', directPath, 'remote', 'set-url', 'origin', cleanUrl]);
+        }
+
+        await this.runGit(['-C', directPath, 'fetch', '--prune', 'origin'], {
+          remoteUrl: cleanUrl,
+          pat: options.pat,
+        });
+
+        const targetRef = await this.resolveDirectTargetRef(directPath, options.baseBranch);
+        await this.runGit([
+          '-C',
+          directPath,
+          'checkout',
+          '-B',
+          options.baseBranch,
+          targetRef,
+        ]);
+        await this.runGit(['-C', directPath, 'reset', '--hard', targetRef]);
+
+        const headCommit = (
+          await this.runGit(['-C', directPath, 'rev-parse', 'HEAD'])
+        ).stdout.trim();
+
+        return {
+          repoSlug: options.repoSlug,
+          worktreePath: directPath,
+          branchName: options.baseBranch,
+          baseBranch: options.baseBranch,
+          headCommit,
+          created: false,
+        };
+      }
+
+      if (await pathExists(directPath)) {
+        const entries = await fs.readdir(directPath);
+        if (entries.length > 0) {
+          throw new Error(
+            `Direct checkout path "${directPath}" exists and is not an empty or valid git repository`,
+          );
+        }
+        await fs.rm(directPath, { recursive: true, force: true });
+      }
+
+      const branchCloneRes = await this.runGit(
+        ['clone', '--branch', options.baseBranch, cleanUrl, directPath],
+        {
+          remoteUrl: cleanUrl,
+          pat: options.pat,
+          allowNonZero: true,
+        },
+      );
+      if (branchCloneRes.exitCode !== 0) {
+        if (await pathExists(directPath)) {
+          await fs.rm(directPath, { recursive: true, force: true });
+        }
+        await this.runGit(['clone', cleanUrl, directPath], {
+          remoteUrl: cleanUrl,
+          pat: options.pat,
+        });
+      }
+
+      const currentBranch = (
+        await this.runGit(['-C', directPath, 'rev-parse', '--abbrev-ref', 'HEAD'])
+      ).stdout.trim();
+      const headCommit = (
+        await this.runGit(['-C', directPath, 'rev-parse', 'HEAD'])
+      ).stdout.trim();
+
+      return {
+        repoSlug: options.repoSlug,
+        worktreePath: directPath,
+        branchName: currentBranch || options.baseBranch,
+        baseBranch: options.baseBranch,
+        headCommit,
+        created: true,
+      };
+    });
+  }
+
+  private async resolveDirectTargetRef(directPath: string, baseBranch: string): Promise<string> {
+    const candidates = [
+      `refs/remotes/origin/${baseBranch}`,
+      `refs/heads/${baseBranch}`,
+      'HEAD',
+    ];
+    for (const ref of candidates) {
+      const res = await this.runGit(['-C', directPath, 'rev-parse', '--verify', '--quiet', ref], {
+        allowNonZero: true,
+      });
+      if (res.exitCode === 0) {
+        return ref;
+      }
+    }
+    throw new Error(`Unable to resolve baseBranch "${baseBranch}" in checkout "${directPath}"`);
   }
 
   private async isValidWorktree(worktreePath: string): Promise<boolean> {

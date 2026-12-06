@@ -167,6 +167,8 @@ export const projects = pgTable('projects', {
   links: jsonb('links').$type<ProjectLink[]>().notNull().default([]),
   defaultRoutingPreset: text('default_routing_preset'),
   homelabNamespaces: jsonb('homelab_namespaces').$type<string[]>().notNull().default([]),
+  requiredLabels: jsonb('required_labels').$type<string[]>().notNull().default([]),
+  useWorktrees: boolean('use_worktrees').notNull().default(true),
   pinned: boolean('pinned').notNull().default(false),
   archivedAt: timestamp('archived_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
@@ -383,8 +385,23 @@ export const pushSubscriptions = pgTable('push_subscriptions', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const runnerTokens = pgTable(
+  'runner_tokens',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull().unique(),
+    tokenHash: text('token_hash').notNull().unique(),
+    tokenPrefix: text('token_prefix').notNull(),
+    lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
+    lastRunnerId: text('last_runner_id'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_runner_tokens_token_hash').on(table.tokenHash)],
+);
+
 export const schema = {
   githubPats,
+  runnerTokens,
   repos,
   projects,
   projectRepos,
@@ -434,3 +451,5 @@ export type ShipRunRow = typeof shipRuns.$inferSelect;
 export type NewShipRunRow = typeof shipRuns.$inferInsert;
 export type PushSubscriptionRow = typeof pushSubscriptions.$inferSelect;
 export type NewPushSubscriptionRow = typeof pushSubscriptions.$inferInsert;
+export type RunnerTokenRow = typeof runnerTokens.$inferSelect;
+export type NewRunnerTokenRow = typeof runnerTokens.$inferInsert;

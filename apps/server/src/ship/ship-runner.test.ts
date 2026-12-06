@@ -7,6 +7,7 @@ import {
   InMemoryPushSubscriptionStore,
   WebPushService,
 } from '../notifications/webpush.js';
+import { InMemoryProjectStore } from '../projects/project-store.js';
 import { InMemoryRepoStore } from '../repos/repo-service.js';
 import { registerShipRoutes } from '../routes/ship.js';
 import { InMemoryRoutingPolicyStore } from '../routing/policy-store.js';
@@ -44,6 +45,7 @@ interface HarnessContext {
   shipStore: InMemoryShipRunStore;
   sessionStore: InMemorySessionStore;
   repoStore: InMemoryRepoStore;
+  projectStore: InMemoryProjectStore;
   eventBus: SessionEventBus;
   orchestrator: SessionOrchestrator;
   webPushService: WebPushService;
@@ -71,6 +73,7 @@ async function createTestHarness(options?: {
 }): Promise<HarnessContext> {
   const encryptionKey = randomBytes(32);
   const repoStore = new InMemoryRepoStore(encryptionKey);
+  const projectStore = new InMemoryProjectStore(encryptionKey);
   const sessionStore = new InMemorySessionStore();
   const shipStore = new InMemoryShipRunStore();
   const providerStore = new InMemoryProviderAccountStore(encryptionKey);
@@ -297,6 +300,7 @@ async function createTestHarness(options?: {
     shipStore,
     sessionStore,
     repoStore,
+    projectStore,
     runnerDispatcher,
     sessionOrchestrator: orchestrator,
     eventBus,
@@ -309,6 +313,7 @@ async function createTestHarness(options?: {
     shipStore,
     sessionStore,
     repoStore,
+    projectStore,
     eventBus,
     orchestrator,
     webPushService,
@@ -977,5 +982,29 @@ describe('ShipRunner durable state machine', () => {
     });
     const second = await h.shipRunner.startShip(h.sessionId, { mode: 'pr_only' });
     expect(second.branchName).toBe('agentmesh/ship-1-patch-1');
+  });
+
+  it('threads project requiredLabels and useWorktrees into requestShipAction', async () => {
+    const h = await createTestHarness();
+    const project = await h.projectStore.create({
+      name: 'Godot Ship Project',
+      requiredLabels: ['godot', 'windows'],
+      useWorktrees: false,
+      repoIds: [h.repoId],
+    });
+    await h.sessionStore.update(h.sessionId, { projectId: project.id });
+
+    await h.shipRunner.startShip(h.sessionId, { mode: 'pr_only' });
+    expect(h.shipActions).toHaveLength(2);
+    expect(h.shipActions[0]).toMatchObject({
+      action: 'push',
+      requiredLabels: ['godot', 'windows'],
+      useWorktrees: false,
+    });
+    expect(h.shipActions[1]).toMatchObject({
+      action: 'create_pr',
+      requiredLabels: ['godot', 'windows'],
+      useWorktrees: false,
+    });
   });
 });

@@ -5,6 +5,7 @@ import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { InMemoryPushSubscriptionStore, WebPushService } from '../notifications/webpush.js';
 import { OpenRouterBalancePoller } from '../routing/quota-health.js';
+import { RunnerUnavailableError } from '../runner/runner-hub.js';
 import { stripNullBytes } from './session-store.js';
 import type {
   DispatchTurnOptions,
@@ -24,6 +25,7 @@ interface RecordedDispatch {
 
 class MockRunnerDispatcher implements RunnerDispatcher {
   readonly dispatches: RecordedDispatch[] = [];
+  readonly diffRequests: Array<{ sessionId: string; baseBranch: string; requiredLabels?: string[]; useWorktrees?: boolean }> = [];
   readonly preparedBranches: ServerPrepareBranchInput[] = [];
   readonly cancelledTurnIds: string[] = [];
   private handler: (
@@ -74,6 +76,9 @@ class MockRunnerDispatcher implements RunnerDispatcher {
         hostname: 'spence-dev',
         platform: 'linux',
         version: '3.0.0',
+        role: 'pooled' as const,
+        labels: [],
+        acceptingWork: true,
         capabilities: [
           { harness: 'agy' as const, available: true },
           { harness: 'copilot' as const, available: true },
@@ -105,6 +110,7 @@ class MockRunnerDispatcher implements RunnerDispatcher {
   }
 
   async requestDiff(input: { sessionId: string; baseBranch: string }): Promise<RunnerDiffResultMessage> {
+    this.diffRequests.push(input);
     return {
       type: 'diff_result',
       requestId: 'mock-diff',
@@ -2297,6 +2303,103 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
       .json()
       .messages.find((m: { role: string }) => m.role === 'assistant');
     expect(assistantMsg.modelId).toBe('gemini-2.5-pro');
+
+    await app.close();
+  });
+
+  it('threads project requiredLabels & useWorktrees into dispatchTurn and requestDiff, and surfaces missing-label errors without provider failover', async () => {
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      if (input.prompt.includes('missing-label-trigger')) {
+        throw new RunnerUnavailableError(
+          'No online runner with labels [godot] — runners offline or missing labels',
+          'missing_labels',
+        );
+      }
+      return {
+        type: 'turn_result',
+        requestId: 'req-ok',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'Scene updated',
+        durationMs: 40,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    await app.ready();
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const project = await app.ctx.projectStore.create({
+      name: 'Godot Arena',
+      requiredLabels: ['godot', 'windows'],
+      useWorktrees: false,
+      repoIds: [repo.id],
+    });
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        projectId: project.id,
+        repoId: repo.id,
+        title: 'Build player controller',
+        mode: 'autopilot',
+        phase: 'implement',
+      },
+    });
+    const sessionId = sessRes.json().session.id as string;
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Add jump physics' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    expect(mockRunner.dispatches).toHaveLength(1);
+    expect(mockRunner.dispatches[0]!.input.requiredLabels).toEqual(['godot', 'windows']);
+    expect(mockRunner.dispatches[0]!.input.useWorktrees).toBe(false);
+
+    const diffRes = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}/diff`,
+      headers,
+    });
+    expect(diffRes.statusCode).toBe(200);
+    expect(mockRunner.diffRequests.at(-1)).toMatchObject({
+      requiredLabels: ['godot', 'windows'],
+      useWorktrees: false,
+    });
+
+    // Missing-label RunnerUnavailableError fails immediately without penalizing provider health or triggering failover
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'missing-label-trigger' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    // Only 1 dispatch attempt (no failover across providers)
+    expect(mockRunner.dispatches).toHaveLength(2);
+    const detail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    expect(detail.json().session.status).toBe('error');
+    const systemFailureMsg = (detail.json().messages as Array<{ role: string; content: string }>)
+      .filter((m) => m.role === 'system')
+      .at(-1);
+    expect(systemFailureMsg?.content).toContain('No online runner with labels [godot]');
+    const activeProvider = await app.ctx.providerStore.getById('antigravity');
+    expect(activeProvider?.healthState).toBe('healthy');
 
     await app.close();
   });
