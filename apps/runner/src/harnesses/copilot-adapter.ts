@@ -211,7 +211,7 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
   readonly defaultBinary = 'copilot';
 
   async buildInvocation(ctx: HarnessInvocationContext): Promise<HarnessInvocation> {
-    const { request, prompt, stateRoot, baseEnv, binaryOverride } = ctx;
+    const { request, prompt, stateRoot, baseEnv, binaryOverride, mcpConfig } = ctx;
     const command = binaryOverride ?? request.env?.COPILOT_BIN ?? this.defaultBinary;
 
     const args: string[] = [];
@@ -235,6 +235,10 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
       }
     } else {
       args.push('--mode', 'plan');
+    }
+
+    if (mcpConfig?.copilotConfigPath) {
+      args.push('--additional-mcp-config', `@${mcpConfig.copilotConfigPath}`);
     }
 
     args.push('--no-color', '--output-format', 'json', '--stream', 'on', '-p', prompt);

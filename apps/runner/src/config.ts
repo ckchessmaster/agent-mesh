@@ -45,6 +45,17 @@ const optionalBooleanTrueDefault = z.preprocess((value) => {
   return value;
 }, z.boolean().default(true));
 
+const optionalBooleanFalseDefault = z.preprocess((value) => {
+  if (value === undefined || value === null || value === '') return false;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true;
+    if (normalized === 'false' || normalized === '0' || normalized === 'no') return false;
+  }
+  return value;
+}, z.boolean().default(false));
+
 export const RunnerEnvSchema = z.object({
   SERVER_WS_URL: wsUrlSchema.optional(),
   RUNNER_SERVER_URL: wsUrlSchema.optional(),
@@ -61,6 +72,9 @@ export const RunnerEnvSchema = z.object({
   HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(15_000),
   ALLOWED_WRAPPER_BINARIES: optionalNonEmptyString,
   ALLOW_DB_COMPANIONS: optionalBooleanTrueDefault,
+  RUNNER_PLAYWRIGHT_HEADLESS: optionalBooleanFalseDefault,
+  RUNNER_PLAYWRIGHT_MCP_COMMAND: optionalNonEmptyString,
+  RUNNER_DESKTOP_ALLOW_VISION_FALLBACK: optionalBooleanTrueDefault,
 });
 
 export type RunnerEnv = z.infer<typeof RunnerEnvSchema>;
@@ -80,6 +94,9 @@ export interface RunnerConfig {
   allowedWrapperBinaries: string[];
   allowDbCompanions: boolean;
   hasExplicitWrapperAllowlist: boolean;
+  playwrightHeadless?: boolean;
+  playwrightMcpCommand?: string;
+  allowVisionFallback?: boolean;
 }
 
 export function parseRunnerLabels(raw: string | undefined): string[] {
@@ -187,5 +204,10 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
     allowedWrapperBinaries: Array.from(allowSet),
     allowDbCompanions: parsed.ALLOW_DB_COMPANIONS,
     hasExplicitWrapperAllowlist,
+    playwrightHeadless: parsed.RUNNER_PLAYWRIGHT_HEADLESS,
+    ...(parsed.RUNNER_PLAYWRIGHT_MCP_COMMAND
+      ? { playwrightMcpCommand: parsed.RUNNER_PLAYWRIGHT_MCP_COMMAND }
+      : {}),
+    allowVisionFallback: parsed.RUNNER_DESKTOP_ALLOW_VISION_FALLBACK,
   };
 }

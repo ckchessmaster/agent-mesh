@@ -530,6 +530,12 @@ describe('ApiClient', () => {
         expect(init.body).toBe(JSON.stringify({ name: 'win-godot-pc' }));
         return mockJsonResponse({ runnerToken: sampleToken, token: 'amr_plain_secret' }, 201);
       }
+      if (url.endsWith('/api/runner-tokens/rtok_1') && init?.method === 'PATCH') {
+        expect(init.body).toBe(JSON.stringify({ labels: ['computer-use', 'windows'] }));
+        return mockJsonResponse({
+          runnerToken: { ...sampleToken, labels: ['computer-use', 'windows'] },
+        });
+      }
       if (url.endsWith('/api/runner-tokens/rtok_1') && init?.method === 'DELETE') {
         return new Response(null, { status: 204 });
       }
@@ -540,6 +546,10 @@ describe('ApiClient', () => {
     expect(await client.listRunnerTokens()).toEqual([sampleToken]);
     const created = await client.createRunnerToken('win-godot-pc');
     expect(created.token).toBe('amr_plain_secret');
+    const updated = await client.updateRunnerToken('rtok_1', {
+      labels: ['computer-use', 'windows'],
+    });
+    expect(updated.labels).toEqual(['computer-use', 'windows']);
     await client.deleteRunnerToken('rtok_1');
     expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBe('DELETE');
   });

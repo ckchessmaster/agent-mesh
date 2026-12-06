@@ -659,6 +659,7 @@ export class ApiClient {
       archivedAt?: string | null;
       routingOverride?: string | null;
       homelabContextEnabled?: boolean;
+      computerUse?: boolean;
       shipPolicy?: Partial<ShipPolicy> | null;
       projectContextSelection?: Partial<ProjectContextSelection> | null;
     },
@@ -921,11 +922,28 @@ export class ApiClient {
     return res.runnerTokens;
   }
 
-  async createRunnerToken(name: string): Promise<CreateRunnerTokenResponse> {
+  async createRunnerToken(
+    name: string,
+    labels?: string[] | null,
+  ): Promise<CreateRunnerTokenResponse> {
     return this.request<CreateRunnerTokenResponse>('/api/runner-tokens', {
       method: 'POST',
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(labels !== undefined ? { name, labels } : { name }),
     });
+  }
+
+  async updateRunnerToken(
+    id: string,
+    input: { labels: string[] | null },
+  ): Promise<RunnerTokenDto> {
+    const res = await this.request<{ runnerToken: RunnerTokenDto }>(
+      `/api/runner-tokens/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.runnerToken;
   }
 
   async deleteRunnerToken(id: string): Promise<void> {

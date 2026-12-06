@@ -1,4 +1,7 @@
-import { CreateRunnerTokenInputSchema } from '@agentmesh/shared';
+import {
+  CreateRunnerTokenInputSchema,
+  UpdateRunnerTokenInputSchema,
+} from '@agentmesh/shared';
 import type { FastifyInstance } from 'fastify';
 import type { RunnerHub } from '../runner/runner-hub.js';
 import {
@@ -23,7 +26,7 @@ export function registerRunnerTokenRoutes(
   app.post('/api/runner-tokens', async (request, reply) => {
     const parsed = CreateRunnerTokenInputSchema.parse(request.body);
     try {
-      const created = await deps.runnerTokenStore.create(parsed.name);
+      const created = await deps.runnerTokenStore.create(parsed.name, parsed.labels);
       return reply.code(201).send(created);
     } catch (err) {
       if (err instanceof RunnerTokenConflictError) {
@@ -32,6 +35,25 @@ export function registerRunnerTokenRoutes(
       throw err;
     }
   });
+
+  app.patch<{ Params: { id: string } }>(
+    '/api/runner-tokens/:id',
+    async (request, reply) => {
+      const parsed = UpdateRunnerTokenInputSchema.parse(request.body);
+      const updated = await deps.runnerTokenStore.updateLabels(
+        request.params.id,
+        parsed.labels,
+      );
+      if (!updated) {
+        return reply.code(404).send({
+          error: 'not_found',
+          message: 'Runner token not found',
+        });
+      }
+      deps.runnerHub?.applyTokenLabelsOverride(updated.id, updated.labels ?? null);
+      return { runnerToken: updated };
+    },
+  );
 
   app.delete<{ Params: { id: string } }>(
     '/api/runner-tokens/:id',

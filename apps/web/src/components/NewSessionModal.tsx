@@ -8,6 +8,7 @@ import {
   Loader2,
   MessageSquare,
   MessageSquarePlus,
+  Monitor,
   Server,
   Sparkles,
   X,
@@ -59,6 +60,7 @@ export function NewSessionModal({
   const [routingOverride, setRoutingOverride] = useState<string>('');
   const [shipMode, setShipMode] = useState<ShipPolicyMode>('pr_only');
   const [homelabEnabled, setHomelabEnabled] = useState(false);
+  const [computerUse, setComputerUse] = useState(false);
   const [initialMessage, setInitialMessage] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
@@ -231,6 +233,7 @@ export function NewSessionModal({
         phase: mode === 'autopilot' ? 'chat' : 'grill_me',
         routingOverride: routingOverride || null,
         homelabContextEnabled: homelabEnabled,
+        computerUse,
         shipPolicy: repoId ? { mode: shipMode } : null,
         projectContextSelection: projectId ? contextSelection : undefined,
         initialMessage: rawPrompt || undefined,
@@ -590,6 +593,22 @@ export function NewSessionModal({
             />
             <Server className="h-3.5 w-3.5 text-emerald-400" />
             <span>Enable Homelab K8s (RO) context</span>
+          </label>
+
+          <label className="flex items-start gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2 text-[var(--text-primary)]">
+            <input
+              type="checkbox"
+              checked={computerUse}
+              onChange={(e) => setComputerUse(e.target.checked)}
+              className="mt-0.5 accent-amber-500"
+            />
+            <Monitor className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span className="min-w-0">
+              <span className="block font-medium">Enable Computer Use (Desktop &amp; Browser)</span>
+              <span className="block text-[11px] text-[var(--text-muted)]">
+                Allows screen capture, native Windows UI Automation, and an isolated browser window on an un-paused <code className="font-mono">computer-use</code> runner.
+              </span>
+            </span>
           </label>
 
           <div>

@@ -6,7 +6,11 @@ import WebSocket from 'ws';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { OpenRouterBalancePoller } from '../routing/quota-health.js';
-import { RunnerHub, RunnerUnavailableError } from './runner-hub.js';
+import {
+  resolveEffectiveRunnerLabels,
+  RunnerHub,
+  RunnerUnavailableError,
+} from './runner-hub.js';
 
 interface ConnectedTestRunner {
   ws: WebSocket;
@@ -451,5 +455,117 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       retryWs.once('close', (code) => resolve(code));
     });
     expect(retryCloseCode).toBe(4401);
+  });
+
+  it('resolves and live-updates server-editable runner token label overrides', async () => {
+    expect(resolveEffectiveRunnerLabels(['godot', 'windows'], null)).toEqual({
+      labels: ['godot', 'windows'],
+      labelSource: 'runner',
+    });
+    expect(
+      resolveEffectiveRunnerLabels(['godot', 'windows'], ['computer-use', 'windows']),
+    ).toEqual({
+      labels: ['computer-use', 'windows'],
+      labelSource: 'token',
+    });
+    expect(resolveEffectiveRunnerLabels(['godot'], [])).toEqual({
+      labels: [],
+      labelSource: 'token',
+    });
+
+    const { app, wsUrl, headers } = await startHubApp();
+
+    // Create token with an initial server-side label override
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/runner-tokens',
+      headers,
+      payload: { name: 'win-cu-pc', labels: ['computer-use', 'windows'] },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = createRes.json() as {
+      runnerToken: { id: string; labels: string[] | null };
+      token: string;
+    };
+    expect(created.runnerToken.labels).toEqual(['computer-use', 'windows']);
+
+    // Runner connects reporting only ['godot'] in its .env -> token override wins
+    const cuRunner = await connectTestRunner(wsUrl, {
+      secret: created.token,
+      runnerId: 'win-cu-1',
+      role: 'local',
+      labels: ['godot'],
+    });
+    cleanups.push(() => cuRunner.close());
+    await new Promise((r) => setTimeout(r, 40));
+
+    const initialList = await app.inject({ method: 'GET', url: '/api/runners', headers });
+    expect(initialList.json().runners[0]).toMatchObject({
+      runnerId: 'win-cu-1',
+      labels: ['computer-use', 'windows'],
+      reportedLabels: ['godot'],
+      labelSource: 'token',
+    });
+
+    // Enable accepting work and verify dispatch with requiredLabels: ['computer-use'] succeeds
+    await app.inject({
+      method: 'PUT',
+      url: '/api/runners/win-cu-1/accepting',
+      headers,
+      payload: { acceptingWork: true },
+    });
+    const cuResult = await app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ requiredLabels: ['computer-use'], computerUse: true }),
+    );
+    expect(cuResult.finalText).toBe('ok from win-cu-1');
+    expect(cuRunner.received.find((m) => m.type === 'dispatch_turn')).toMatchObject({
+      computerUse: true,
+    });
+
+    // Clear override via PATCH -> reverts immediately to runner's reported labels ['godot']
+    const patchNullRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/runner-tokens/${created.runnerToken.id}`,
+      headers,
+      payload: { labels: null },
+    });
+    expect(patchNullRes.statusCode).toBe(200);
+    expect(patchNullRes.json().runnerToken.labels).toBeNull();
+
+    const afterNullList = await app.inject({ method: 'GET', url: '/api/runners', headers });
+    expect(afterNullList.json().runners[0]).toMatchObject({
+      labels: ['godot'],
+      labelSource: 'runner',
+    });
+
+    // Update override again -> immediately re-enables ['computer-use'] without runner restart
+    const patchSetRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/runner-tokens/${created.runnerToken.id}`,
+      headers,
+      payload: { labels: ['computer-use'] },
+    });
+    expect(patchSetRes.statusCode).toBe(200);
+    expect(app.ctx.runnerHub.listRunners()[0]).toMatchObject({
+      labels: ['computer-use'],
+      labelSource: 'token',
+    });
+
+    // Unknown token -> 404, invalid label -> error
+    const missingPatch = await app.inject({
+      method: 'PATCH',
+      url: '/api/runner-tokens/rtok_missing',
+      headers,
+      payload: { labels: ['computer-use'] },
+    });
+    expect(missingPatch.statusCode).toBe(404);
+
+    const invalidPatch = await app.inject({
+      method: 'PATCH',
+      url: `/api/runner-tokens/${created.runnerToken.id}`,
+      headers,
+      payload: { labels: ['invalid label with spaces'] },
+    });
+    expect(invalidPatch.statusCode).toBeGreaterThanOrEqual(400);
   });
 });

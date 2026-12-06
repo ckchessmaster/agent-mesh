@@ -70,6 +70,7 @@ export interface CreateSessionInput {
   branchName?: string | null;
   worktreePath?: string | null;
   homelabContextEnabled?: boolean;
+  computerUse?: boolean;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
   initialMessage?: string;
@@ -396,6 +397,7 @@ export class SessionOrchestrator {
       branchName,
       worktreePath,
       homelabContextEnabled: input.homelabContextEnabled ?? false,
+      computerUse: input.computerUse ?? false,
       shipPolicy: input.shipPolicy ?? null,
       projectContextSelection: input.projectContextSelection ?? null,
     });
@@ -806,6 +808,7 @@ export class SessionOrchestrator {
       phase: input.phase ?? 'implement',
       routingOverride: parent.routingOverride,
       homelabContextEnabled: parent.homelabContextEnabled,
+      computerUse: parent.computerUse,
       shipPolicy: parent.shipPolicy,
       projectContextSelection: parent.projectContextSelection,
     });
@@ -1587,6 +1590,13 @@ export class SessionOrchestrator {
         'turn_dispatch',
       );
 
+      const effectiveRequiredLabels = Array.from(
+        new Set([
+          ...(project?.requiredLabels ?? []),
+          ...(session.computerUse ? ['computer-use'] : []),
+        ]),
+      );
+
       try {
         result = await this.deps.runnerDispatcher.dispatchTurn(
           {
@@ -1628,10 +1638,11 @@ export class SessionOrchestrator {
             projectContext,
             homelabContextEnabled: session.homelabContextEnabled,
             homelabNamespaces: mergedHomelabNamespaces,
-            ...(project && project.requiredLabels.length > 0
-              ? { requiredLabels: project.requiredLabels }
+            ...(effectiveRequiredLabels.length > 0
+              ? { requiredLabels: effectiveRequiredLabels }
               : {}),
             useWorktrees: project ? project.useWorktrees : true,
+            computerUse: session.computerUse,
           },
           { onEvent: onRunnerEvent },
         );

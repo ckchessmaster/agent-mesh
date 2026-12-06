@@ -258,6 +258,19 @@ function WorkspaceShell() {
     return created;
   }, []);
 
+  const handleUpdateRunnerToken = useCallback(
+    async (id: string, labels: string[] | null) => {
+      const updated = await apiClient.updateRunnerToken(id, { labels });
+      setRunnerTokens((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      const list = await apiClient.listRunners().catch(() => null);
+      if (list) {
+        setRunners(list);
+      }
+      return updated;
+    },
+    [],
+  );
+
   const handleDeleteRunnerToken = useCallback(async (id: string) => {
     await apiClient.deleteRunnerToken(id);
     setRunnerTokens((prev) => prev.filter((t) => t.id !== id));
@@ -777,6 +790,18 @@ function WorkspaceShell() {
     }
   };
 
+  const handleToggleComputerUse = async (enabled: boolean) => {
+    if (!activeSession) return;
+    try {
+      const updated = await apiClient.updateSession(activeSession.id, {
+        computerUse: enabled,
+      });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to toggle computer use');
+    }
+  };
+
   const handleCancelTurn = async () => {
     if (!activeSession) return;
     try {
@@ -1074,6 +1099,7 @@ function WorkspaceShell() {
             onRefreshRunners={refreshRunners}
             runnerTokens={runnerTokens}
             onCreateRunnerToken={handleCreateRunnerToken}
+            onUpdateRunnerToken={handleUpdateRunnerToken}
             onDeleteRunnerToken={handleDeleteRunnerToken}
           />
         ) : activeView === 'skills' ? (
@@ -1150,6 +1176,7 @@ function WorkspaceShell() {
                 repo={activeRepo}
                 reposCount={repos.length}
                 messages={messages}
+                artifacts={artifacts}
                 streamState={streamState}
                 loading={sessionLoading}
                 isRunning={isRunning}
@@ -1199,6 +1226,7 @@ function WorkspaceShell() {
                 onChangeMode={handleChangeMode}
                 onChangeRouting={handleChangeRouting}
                 onToggleHomelab={handleToggleHomelab}
+                onToggleComputerUse={handleToggleComputerUse}
                 onCancel={handleCancelTurn}
               />
             </div>
@@ -1222,6 +1250,7 @@ function WorkspaceShell() {
                   projectContextSelection: selection,
                 });
               }}
+              onToggleComputerUse={handleToggleComputerUse}
               onPromoteArtifactToProject={handlePromoteArtifactToProject}
               artifacts={artifacts}
               onSaveArtifact={handleSaveArtifact}

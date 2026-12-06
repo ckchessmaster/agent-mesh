@@ -59,7 +59,8 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
   readonly defaultBinary = 'codex';
 
   async buildInvocation(ctx: HarnessInvocationContext): Promise<HarnessInvocation> {
-    const { request, prompt, stagedAttachments, stateRoot, baseEnv, binaryOverride } = ctx;
+    const { request, prompt, stagedAttachments, stateRoot, baseEnv, binaryOverride, mcpConfig } =
+      ctx;
     const command = binaryOverride ?? request.env?.CODEX_BIN ?? this.defaultBinary;
 
     const args: string[] = ['exec', '--json'];
@@ -80,6 +81,10 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
       args.push('--sandbox', 'workspace-write');
     } else {
       args.push('--sandbox', 'read-only');
+    }
+
+    if (mcpConfig && mcpConfig.codexConfigArgs.length > 0) {
+      args.push(...mcpConfig.codexConfigArgs);
     }
 
     const imageAttachments = stagedAttachments.filter(isImageFilePath);

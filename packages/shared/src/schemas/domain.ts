@@ -174,6 +174,7 @@ export const ArtifactKindSchema = z.enum([
   'diff',
   'qa_report',
   'release_notes',
+  'screenshot',
   'custom',
 ]);
 export type ArtifactKind = z.infer<typeof ArtifactKindSchema>;
@@ -564,6 +565,7 @@ export const SessionSchema = z.object({
     artifactIds: [],
     envKeys: [],
   }),
+  computerUse: z.boolean().default(false),
   prNumber: z.number().int().positive().nullable().optional(),
   prUrl: z.string().url().nullable().optional(),
   lastError: z.string().nullable().optional(),
@@ -589,6 +591,7 @@ export const CreateSessionInputSchema = z.object({
   preferredTier: RoutingTierSchema.nullable().optional(),
   shipPolicyOverride: ShipPolicySchema.partial().nullable().optional(),
   projectContextSelection: ProjectContextSelectionSchema.partial().optional(),
+  computerUse: z.boolean().optional(),
   pinned: z.boolean().optional(),
   initialMessage: z.string().min(1).optional(),
 });

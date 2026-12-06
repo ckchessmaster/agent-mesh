@@ -204,6 +204,20 @@ export function classifyHarnessError(
     };
   }
 
+  // 5c. Desktop / computer-use automation errors
+  if (
+    /\bDESKTOP_(?:UNSUPPORTED_PLATFORM|WINDOW_NOT_FOUND|ELEMENT_NOT_FOUND|ACTION_FAILED|VISION_FALLBACK_DISABLED|WORKER_TIMEOUT|CAPTURE_FAILED)\b/.test(
+      combined,
+    )
+  ) {
+    return {
+      errorCode: 'desktop_error',
+      httpStatus: null,
+      retryable: false,
+      message,
+    };
+  }
+
   // 6. Generic process error
   return {
     errorCode: 'process_error',

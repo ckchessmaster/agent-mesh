@@ -37,6 +37,11 @@ import {
   stageProjectFiles,
   stageTurnAttachments,
 } from './attachments.js';
+import {
+  buildComputerUseSystemPrompt,
+  stageMcpConfigForTurn,
+  type StagedMcpConfig,
+} from './mcp-config.js';
 import { ClaudeHarnessAdapter } from './claude-adapter.js';
 import { CodexHarnessAdapter } from './codex-adapter.js';
 import { CopilotHarnessAdapter } from './copilot-adapter.js';
@@ -74,6 +79,7 @@ export * from './types.js';
 export * from './error-classifier.js';
 export * from './attachments.js';
 export * from './artifacts.js';
+export * from './mcp-config.js';
 export * from './agy-adapter.js';
 export * from './copilot-adapter.js';
 export * from './claude-adapter.js';
@@ -220,6 +226,10 @@ export class HarnessTurnExecutor implements TurnExecutor {
   private readonly preflightTimeoutMs: number;
   private readonly preflightExecImpl?: typeof execInProcessGroup;
   private readonly logger: HarnessExecutorLogger;
+  private readonly platform?: NodeJS.Platform;
+  private readonly playwrightHeadless: boolean;
+  private readonly playwrightMcpCommand?: string;
+  private readonly allowVisionFallback: boolean;
   private readonly artifactVersions = new Map<string, number>();
 
   constructor(options: HarnessExecutorOptions) {
@@ -238,6 +248,10 @@ export class HarnessTurnExecutor implements TurnExecutor {
     this.enableBaseUrlPreflight = options.enableBaseUrlPreflight ?? false;
     this.preflightTimeoutMs = options.preflightTimeoutMs ?? 3_000;
     this.preflightExecImpl = options.preflightExecImpl;
+    this.platform = options.platform;
+    this.playwrightHeadless = options.playwrightHeadless ?? false;
+    this.playwrightMcpCommand = options.playwrightMcpCommand;
+    this.allowVisionFallback = options.allowVisionFallback ?? true;
     const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
     this.logger = options.logger ?? (isTestEnv ? NOOP_LOGGER : DEFAULT_RUNNER_LOGGER);
   }
@@ -532,6 +546,31 @@ export class HarnessTurnExecutor implements TurnExecutor {
     );
 
     const beforeArtifacts = await snapshotArtifacts(req.worktreePath, this.artifactFiles);
+    const computerUseEnabled = req.computerUse === true;
+    const mcpConfig: StagedMcpConfig | undefined = computerUseEnabled
+      ? await stageMcpConfigForTurn({
+          computerUse: true,
+          harness: req.harness,
+          sessionId: req.sessionId,
+          turnId: req.turnId,
+          stateRoot: this.stateRoot,
+          worktreePath: req.worktreePath,
+          platform: this.platform,
+          playwrightHeadless: this.playwrightHeadless,
+          playwrightMcpCommand: this.playwrightMcpCommand,
+          allowVisionFallback: this.allowVisionFallback,
+        })
+      : undefined;
+
+    const computerUseNote =
+      mcpConfig && Object.keys(mcpConfig.servers).length > 0
+        ? buildComputerUseSystemPrompt({
+            hasDesktop: Boolean(mcpConfig.servers['agentmesh-desktop']),
+            hasBrowser: Boolean(mcpConfig.servers.playwright),
+            browserProfileDir: mcpConfig.browserProfileDir,
+          })
+        : '';
+
     const homelabNote = req.homelabContextEnabled
       ? buildHomelabContextPrompt({
           homelabContextEnabled: true,
@@ -540,10 +579,13 @@ export class HarnessTurnExecutor implements TurnExecutor {
           prometheusUrl: this.baseEnv.PROMETHEUS_URL,
         })
       : '';
-    const promptWithHomelab = homelabNote ? `${homelabNote}\n\n${req.prompt}` : req.prompt;
+    const promptPrefixNotes = [computerUseNote, homelabNote].filter(Boolean).join('\n\n');
+    const promptWithContextNotes = promptPrefixNotes
+      ? `${promptPrefixNotes}\n\n${req.prompt}`
+      : req.prompt;
     const modeWrappedPrompt = !isAutopilotMode(req.mode)
-      ? buildPlanModePrompt(promptWithHomelab)
-      : promptWithHomelab;
+      ? buildPlanModePrompt(promptWithContextNotes)
+      : promptWithContextNotes;
     const composedPrompt = formatPromptWithContext(
       modeWrappedPrompt,
       req.handoffBrief,
@@ -555,17 +597,19 @@ export class HarnessTurnExecutor implements TurnExecutor {
       },
     );
 
-    const rawInvocation = await adapter.buildInvocation({
-      request: req,
-      prompt: composedPrompt,
-      stagedAttachments,
-      stateRoot: this.stateRoot,
-      baseEnv: this.baseEnv,
-      binaryOverride: this.binaryOverrides[req.harness],
-    });
-
+    let rawInvocation: HarnessInvocation;
     let invocation: HarnessInvocation;
     try {
+      rawInvocation = await adapter.buildInvocation({
+        request: req,
+        prompt: composedPrompt,
+        stagedAttachments,
+        stateRoot: this.stateRoot,
+        baseEnv: this.baseEnv,
+        binaryOverride: this.binaryOverrides[req.harness],
+        mcpConfig,
+      });
+
       invocation = applyCommandPrefix(
         rawInvocation,
         req.commandPrefix,
@@ -574,6 +618,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
           : this.allowedWrapperBinaries,
       );
     } catch (err) {
+      await mcpConfig?.cleanup().catch(() => undefined);
       const msg = err instanceof Error ? err.message : String(err);
       this.logger.warn(
         `[runner] turn failed session=${req.sessionId} turn=${req.turnId} harness=${req.harness} account=${req.accountId} errorCode=process_error error=${msg.slice(0, 300)}`,
@@ -614,103 +659,107 @@ export class HarnessTurnExecutor implements TurnExecutor {
     let spawnError: Error | null = null;
     let killPromise: Promise<unknown> | null = null;
 
-    const child = spawnInProcessGroup(invocation.command, invocation.args, {
-      cwd: invocation.cwd,
-      env: invocation.env,
-      stdio: [invocation.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-    });
+    try {
+      const child = spawnInProcessGroup(invocation.command, invocation.args, {
+        cwd: invocation.cwd,
+        env: invocation.env,
+        stdio: [invocation.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      });
 
-    if (invocation.stdin !== undefined && child.stdin) {
-      child.stdin.write(invocation.stdin);
-      child.stdin.end();
-    }
-
-    const onAbort = () => {
-      if (!killPromise) {
-        killPromise = killProcessTree(child, { graceMs: this.killGraceMs }).catch(
-          () => undefined,
-        );
+      if (invocation.stdin !== undefined && child.stdin) {
+        child.stdin.write(invocation.stdin);
+        child.stdin.end();
       }
-    };
 
-    if (signal.aborted) {
-      onAbort();
-    } else {
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-
-    const flushStdoutLines = (isFinal: boolean) => {
-      const lines = stdoutBuffer.split(/\r?\n/);
-      if (!isFinal) {
-        stdoutBuffer = lines.pop() ?? '';
-      } else {
-        stdoutBuffer = '';
-      }
-      for (const line of lines) {
-        if (line.length > 0) {
-          parser.feedStdoutLine(line);
+      const onAbort = () => {
+        if (!killPromise) {
+          killPromise = killProcessTree(child, { graceMs: this.killGraceMs }).catch(
+            () => undefined,
+          );
         }
-      }
-    };
-
-    const flushStderrLines = (isFinal: boolean) => {
-      const lines = stderrBuffer.split(/\r?\n/);
-      if (!isFinal) {
-        stderrBuffer = lines.pop() ?? '';
-      } else {
-        stderrBuffer = '';
-      }
-      if (parser.feedStderrLine) {
-        for (const line of lines) {
-          if (line.length > 0) {
-            parser.feedStderrLine(line);
-          }
-        }
-      }
-    };
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
-      capturedStdout = appendBounded(capturedStdout, text);
-      stdoutBuffer += text;
-      flushStdoutLines(false);
-    });
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
-      capturedStderr = appendBounded(capturedStderr, text);
-      stderrBuffer += text;
-      flushStderrLines(false);
-    });
-
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        resolve();
       };
 
-      child.once('error', (err) => {
-        spawnError = err;
-        done();
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      const flushStdoutLines = (isFinal: boolean) => {
+        const lines = stdoutBuffer.split(/\r?\n/);
+        if (!isFinal) {
+          stdoutBuffer = lines.pop() ?? '';
+        } else {
+          stdoutBuffer = '';
+        }
+        for (const line of lines) {
+          if (line.length > 0) {
+            parser.feedStdoutLine(line);
+          }
+        }
+      };
+
+      const flushStderrLines = (isFinal: boolean) => {
+        const lines = stderrBuffer.split(/\r?\n/);
+        if (!isFinal) {
+          stderrBuffer = lines.pop() ?? '';
+        } else {
+          stderrBuffer = '';
+        }
+        if (parser.feedStderrLine) {
+          for (const line of lines) {
+            if (line.length > 0) {
+              parser.feedStderrLine(line);
+            }
+          }
+        }
+      };
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        const text = chunk.toString('utf8');
+        capturedStdout = appendBounded(capturedStdout, text);
+        stdoutBuffer += text;
+        flushStdoutLines(false);
       });
 
-      child.once('close', (code, sig) => {
-        exitCode = code;
-        exitSignal = sig;
-        done();
+      child.stderr?.on('data', (chunk: Buffer) => {
+        const text = chunk.toString('utf8');
+        capturedStderr = appendBounded(capturedStderr, text);
+        stderrBuffer += text;
+        flushStderrLines(false);
       });
-    });
 
-    signal.removeEventListener('abort', onAbort);
-    if (killPromise) {
-      await killPromise;
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+
+        child.once('error', (err) => {
+          spawnError = err;
+          done();
+        });
+
+        child.once('close', (code, sig) => {
+          exitCode = code;
+          exitSignal = sig;
+          done();
+        });
+      });
+
+      signal.removeEventListener('abort', onAbort);
+      if (killPromise) {
+        await killPromise;
+      }
+
+      // Flush any remaining buffered output without trailing newline
+      flushStdoutLines(true);
+      flushStderrLines(true);
+    } finally {
+      await mcpConfig?.cleanup().catch(() => undefined);
     }
-
-    // Flush any remaining buffered output without trailing newline
-    flushStdoutLines(true);
-    flushStderrLines(true);
 
     const summary = parser.finalize(exitCode, exitSignal);
     const durationMs = Math.max(0, Date.now() - startedAt);
@@ -724,14 +773,17 @@ export class HarnessTurnExecutor implements TurnExecutor {
     );
     for (const artifact of changedArtifacts) {
       emittedArtifactNames.add(path.basename(artifact.relativePath).toLowerCase());
-      const versionKey = `${req.sessionId}:${artifact.kind}`;
-      const nextVersion = (this.artifactVersions.get(versionKey) ?? 0) + 1;
-      this.artifactVersions.set(versionKey, nextVersion);
+      const artifactKey =
+        artifact.kind === 'screenshot'
+          ? `${req.sessionId}:screenshot:${artifact.title}`
+          : `${req.sessionId}:${artifact.kind}`;
+      const nextVersion = (this.artifactVersions.get(artifactKey) ?? 0) + 1;
+      this.artifactVersions.set(artifactKey, nextVersion);
       emit({
         type: 'artifact_updated',
         sessionId: req.sessionId,
         turnId: req.turnId,
-        artifactId: `${req.sessionId}:${artifact.kind}`,
+        artifactId: artifactKey,
         kind: artifact.kind,
         title: artifact.title,
         content: artifact.content,

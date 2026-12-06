@@ -37,6 +37,7 @@ export interface SessionDto {
   branchName: string | null;
   worktreePath: string | null;
   homelabContextEnabled: boolean;
+  computerUse: boolean;
   shipPolicy: Partial<ShipPolicy> | null;
   projectContextSelection: ProjectContextSelection;
   queuedPrompts: QueuedPromptItem[];
@@ -84,6 +85,7 @@ export interface CreateSessionRecordInput {
   branchName?: string | null;
   worktreePath?: string | null;
   homelabContextEnabled?: boolean;
+  computerUse?: boolean;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
 }
@@ -103,6 +105,7 @@ export interface UpdateSessionRecordInput {
   branchName?: string | null;
   worktreePath?: string | null;
   homelabContextEnabled?: boolean;
+  computerUse?: boolean;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
   queuedPrompts?: QueuedPromptItem[];
@@ -222,6 +225,7 @@ function sessionRowToDto(row: SessionRow): SessionDto {
     branchName: row.branchName ?? null,
     worktreePath: row.worktreePath ?? null,
     homelabContextEnabled: row.homelabContextEnabled,
+    computerUse: row.computerUse ?? false,
     shipPolicy: row.shipPolicy ?? null,
     projectContextSelection: normalizeContextSelection(row.projectContextSelection),
     queuedPrompts: row.queuedPrompts ?? [],
@@ -268,6 +272,15 @@ export function inferArtifactKind(name: string): ArtifactKind {
   if (lower.includes('diff')) return 'diff';
   if (lower.includes('qa')) return 'qa_report';
   if (lower.includes('release')) return 'release_notes';
+  if (
+    lower.includes('screenshot') ||
+    lower.endsWith('.png') ||
+    lower.endsWith('.jpg') ||
+    lower.endsWith('.jpeg') ||
+    lower.endsWith('.webp')
+  ) {
+    return 'screenshot';
+  }
   return 'custom';
 }
 
@@ -332,6 +345,7 @@ export class DrizzleSessionStore implements SessionStore {
         branchName: input.branchName ?? null,
         worktreePath: input.worktreePath ?? null,
         homelabContextEnabled: input.homelabContextEnabled ?? false,
+        computerUse: input.computerUse ?? false,
         shipPolicy: input.shipPolicy ?? null,
         projectContextSelection: normalizeContextSelection(input.projectContextSelection),
         queuedPrompts: [],
@@ -372,6 +386,9 @@ export class DrizzleSessionStore implements SessionStore {
     if (input.worktreePath !== undefined) patch.worktreePath = input.worktreePath;
     if (input.homelabContextEnabled !== undefined) {
       patch.homelabContextEnabled = input.homelabContextEnabled;
+    }
+    if (input.computerUse !== undefined) {
+      patch.computerUse = input.computerUse;
     }
     if (input.shipPolicy !== undefined) patch.shipPolicy = input.shipPolicy;
     if (input.projectContextSelection !== undefined) {
@@ -583,6 +600,7 @@ export class InMemorySessionStore implements SessionStore {
       branchName: input.branchName ?? null,
       worktreePath: input.worktreePath ?? null,
       homelabContextEnabled: input.homelabContextEnabled ?? false,
+      computerUse: input.computerUse ?? false,
       shipPolicy: input.shipPolicy ?? null,
       projectContextSelection: normalizeContextSelection(input.projectContextSelection),
       queuedPrompts: [],
@@ -622,6 +640,7 @@ export class InMemorySessionStore implements SessionStore {
       branchName: input.branchName !== undefined ? input.branchName : existing.branchName,
       worktreePath: input.worktreePath !== undefined ? input.worktreePath : existing.worktreePath,
       homelabContextEnabled: input.homelabContextEnabled ?? existing.homelabContextEnabled,
+      computerUse: input.computerUse ?? existing.computerUse,
       shipPolicy: input.shipPolicy !== undefined ? input.shipPolicy : existing.shipPolicy,
       projectContextSelection:
         input.projectContextSelection !== undefined

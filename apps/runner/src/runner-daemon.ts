@@ -381,7 +381,7 @@ export class RunnerDaemon {
   private readonly activeTurnPromises = new Set<Promise<void>>();
   private readonly activeShipControllers = new Map<string, AbortController>();
   private readonly installingCompanions = new Set<string>();
-  private readonly directRepoLocks = new Map<string, Promise<void>>();
+  private readonly executionLocks = new Map<string, Promise<void>>();
   private syncedCompanions: CompanionProbeSpec[] = [];
   private cachedCapabilities: RunnerCapability[] | null = null;
 
@@ -649,25 +649,27 @@ export class RunnerDaemon {
     }
   }
 
-  private async withDirectRepoTurnLock<T>(
-    repoSlug: string,
+  private async withExecutionLock<T>(
+    lockKey: string,
+    cancelContext: string,
     signal: AbortSignal,
     fn: () => Promise<T>,
   ): Promise<T> {
-    const key = sanitizeRepoSlug(repoSlug);
-    const previous = this.directRepoLocks.get(key) ?? Promise.resolve();
+    const previous = this.executionLocks.get(lockKey) ?? Promise.resolve();
     let release!: () => void;
     const current = new Promise<void>((resolve) => {
       release = resolve;
     });
     const chained = previous.then(() => current);
-    this.directRepoLocks.set(key, chained);
+    this.executionLocks.set(lockKey, chained);
 
     await new Promise<void>((resolve, reject) => {
       if (signal.aborted) {
         reject(
           new Error(
-            typeof signal.reason === 'string' ? signal.reason : 'Turn cancelled while waiting for repo lock',
+            typeof signal.reason === 'string'
+              ? signal.reason
+              : `Turn cancelled while waiting for ${cancelContext}`,
           ),
         );
         return;
@@ -675,7 +677,9 @@ export class RunnerDaemon {
       const onAbort = () => {
         reject(
           new Error(
-            typeof signal.reason === 'string' ? signal.reason : 'Turn cancelled while waiting for repo lock',
+            typeof signal.reason === 'string'
+              ? signal.reason
+              : `Turn cancelled while waiting for ${cancelContext}`,
           ),
         );
       };
@@ -686,8 +690,8 @@ export class RunnerDaemon {
       });
     }).catch((err) => {
       release();
-      if (this.directRepoLocks.get(key) === chained) {
-        this.directRepoLocks.delete(key);
+      if (this.executionLocks.get(lockKey) === chained) {
+        this.executionLocks.delete(lockKey);
       }
       throw err;
     });
@@ -696,10 +700,22 @@ export class RunnerDaemon {
       return await fn();
     } finally {
       release();
-      if (this.directRepoLocks.get(key) === chained) {
-        this.directRepoLocks.delete(key);
+      if (this.executionLocks.get(lockKey) === chained) {
+        this.executionLocks.delete(lockKey);
       }
     }
+  }
+
+  private withDirectRepoTurnLock<T>(
+    repoSlug: string,
+    signal: AbortSignal,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    return this.withExecutionLock(`repo:${sanitizeRepoSlug(repoSlug)}`, 'repo lock', signal, fn);
+  }
+
+  private withDesktopTurnLock<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+    return this.withExecutionLock('desktop:global', 'desktop lock', signal, fn);
   }
 
   private async handleDispatchTurn(message: ServerDispatchTurnMessage): Promise<void> {
@@ -839,14 +855,19 @@ export class RunnerDaemon {
         return this.turnExecutor.executeTurn(execReq, onEvent, controller.signal);
       };
 
-      const outcome =
+      const runWithRepoLock = () =>
         useDirectCheckout && cloneSource
-          ? await this.withDirectRepoTurnLock(
+          ? this.withDirectRepoTurnLock(
               deriveRepoSlug(cloneSource),
               controller.signal,
               runTurnInsideLock,
             )
-          : await runTurnInsideLock();
+          : runTurnInsideLock();
+
+      const outcome =
+        message.computerUse === true
+          ? await this.withDesktopTurnLock(controller.signal, runWithRepoLock)
+          : await runWithRepoLock();
       const durationMs = Math.max(0, Date.now() - startedAt);
       const finalStatus = controller.signal.aborted ? 'cancelled' : outcome.status;
 

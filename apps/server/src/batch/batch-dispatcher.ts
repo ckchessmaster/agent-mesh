@@ -30,6 +30,7 @@ export interface BatchCommonOptions {
   routingOverride?: string | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   homelabContextEnabled?: boolean;
+  computerUse?: boolean;
   autoStart?: boolean;
   maxConcurrency?: number;
   promptPrefix?: string;
@@ -194,6 +195,7 @@ export class BatchDispatcher {
         ? input.routingOverride
         : project?.defaultRoutingPreset ?? repo.defaultRoutingPreset ?? null;
     const homelabContextEnabled = input.homelabContextEnabled ?? false;
+    const computerUse = input.computerUse ?? false;
     const shipPolicy = input.shipPolicy ?? null;
 
     // Resolve or create the lightweight parent tracking session
@@ -221,6 +223,7 @@ export class BatchDispatcher {
         branchName: null,
         worktreePath: null,
         homelabContextEnabled,
+        computerUse,
         shipPolicy,
       });
     }
@@ -252,6 +255,7 @@ export class BatchDispatcher {
         branchName,
         worktreePath,
         homelabContextEnabled,
+        computerUse,
         shipPolicy,
       });
 

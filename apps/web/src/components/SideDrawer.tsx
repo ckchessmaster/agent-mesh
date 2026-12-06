@@ -15,9 +15,11 @@ import {
   GitPullRequest,
   Loader2,
   Lock,
+  Monitor,
   RefreshCw,
   Rocket,
   Save,
+  ShieldAlert,
   Tag,
   UploadCloud,
   X,
@@ -35,7 +37,12 @@ import type {
 } from '../api/types';
 import { parseUnifiedDiff } from '../utils/diff';
 import { formatRelativeTime } from '../utils/format';
+import { ImageLightbox } from './AttachmentImage';
 import { MarkdownContent } from './MarkdownContent';
+
+export function isScreenshotArtifact(artifact: Pick<SessionArtifactDto, 'kind' | 'content'>): boolean {
+  return artifact.kind === 'screenshot' || artifact.content.startsWith('data:image/');
+}
 
 export type DrawerTab = 'spec' | 'changes' | 'ship' | 'context';
 
@@ -47,6 +54,7 @@ export interface SideDrawerProps {
   session: SessionDto | null;
   projectDetail?: ProjectDetailResponse | null;
   onUpdateProjectContextSelection?: (selection: ProjectContextSelection) => Promise<void>;
+  onToggleComputerUse?: (enabled: boolean) => Promise<void>;
   onPromoteArtifactToProject?: (artifactName: string) => Promise<void>;
   artifacts: SessionArtifactDto[];
   onSaveArtifact: (name: string, kind: SessionArtifactDto['kind'], content: string) => Promise<void>;
@@ -117,6 +125,7 @@ export function SideDrawer({
   session,
   projectDetail = null,
   onUpdateProjectContextSelection,
+  onToggleComputerUse,
   onPromoteArtifactToProject,
   artifacts,
   onSaveArtifact,
@@ -145,6 +154,10 @@ export function SideDrawer({
   const [autopilotShipMode, setAutopilotShipMode] = useState<ShipPolicyMode>('pr_only');
   const [launchingAutopilot, setLaunchingAutopilot] = useState(false);
   const [savingContextSelection, setSavingContextSelection] = useState(false);
+  const [savingComputerUse, setSavingComputerUse] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; filename: string } | null>(
+    null,
+  );
 
   // Changes tab state
   const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
@@ -249,9 +262,7 @@ export function SideDrawer({
               { id: 'spec' as const, label: 'Spec', icon: FileText },
               { id: 'changes' as const, label: 'Changes', icon: FileCode2 },
               { id: 'ship' as const, label: 'Ship', icon: Rocket },
-              ...(session.projectId
-                ? [{ id: 'context' as const, label: 'Context', icon: FolderKanban }]
-                : []),
+              { id: 'context' as const, label: 'Context', icon: FolderKanban },
             ].map((tab) => {
               const Icon = tab.icon;
               const active = activeTab === tab.id;
@@ -383,7 +394,7 @@ export function SideDrawer({
               </div>
 
               <div className="flex items-center gap-1">
-                {editingArtifact ? (
+                {activeArtifact && isScreenshotArtifact(activeArtifact) ? null : editingArtifact ? (
                   <>
                     <button
                       type="button"
@@ -441,7 +452,7 @@ export function SideDrawer({
                     v{activeArtifact.version}
                   </span>
                   <div className="flex items-center gap-2">
-                    {session.projectId && onPromoteArtifactToProject && (
+                    {session.projectId && onPromoteArtifactToProject && !isScreenshotArtifact(activeArtifact) && (
                       <button
                         type="button"
                         disabled={promotingArtifact}
@@ -469,7 +480,38 @@ export function SideDrawer({
                     {promotedNotice}
                   </div>
                 )}
-                <MarkdownContent content={activeArtifact.content} />
+                {isScreenshotArtifact(activeArtifact) ? (
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLightboxImage({
+                          src: activeArtifact.content,
+                          filename: activeArtifact.name,
+                        })
+                      }
+                      className="block w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] transition hover:border-indigo-500/60"
+                    >
+                      <img
+                        src={activeArtifact.content}
+                        alt={activeArtifact.name}
+                        className="max-h-72 w-full object-contain"
+                      />
+                    </button>
+                    <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                      <span className="truncate font-mono">{activeArtifact.name}</span>
+                      <a
+                        href={activeArtifact.content}
+                        download={activeArtifact.name.replace(/^.*\//, '') || 'screenshot.png'}
+                        className="text-indigo-400 hover:underline"
+                      >
+                        Download
+                      </a>
+                    </div>
+                  </div>
+                ) : (
+                  <MarkdownContent content={activeArtifact.content} />
+                )}
               </div>
             ) : (
               <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] p-6 text-center text-xs text-[var(--text-muted)]">
@@ -987,28 +1029,77 @@ export function SideDrawer({
           </div>
         )}
 
-        {/* ================= PROJECT CONTEXT TAB ================= */}
-        {activeTab === 'context' && session.projectId && (
+        {/* ================= CONTEXT & SETTINGS TAB ================= */}
+        {activeTab === 'context' && (
           <div className="space-y-4 text-xs">
+            {/* Computer Use Session Opt-In */}
             <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3.5">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-[var(--text-primary)]">
-                  Custom Instructions
-                </span>
-                <span className="text-[10px] text-emerald-400">Auto-applied</span>
-              </div>
-              {projectDetail?.project.instructions.trim() ? (
-                <div className="mt-2 max-h-40 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-[11px]">
-                  <MarkdownContent content={projectDetail.project.instructions} />
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Monitor className="h-4 w-4 text-amber-400" />
+                  <span className="font-semibold text-[var(--text-primary)]">
+                    Computer Use (Desktop &amp; Browser)
+                  </span>
                 </div>
-              ) : (
-                <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
-                  No custom instructions configured for this project.
-                </p>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(session.computerUse)}
+                  aria-label="Enable Computer Use for this session"
+                  disabled={savingComputerUse || !onToggleComputerUse}
+                  onClick={async () => {
+                    if (!onToggleComputerUse) return;
+                    setSavingComputerUse(true);
+                    try {
+                      await onToggleComputerUse(!session.computerUse);
+                    } finally {
+                      setSavingComputerUse(false);
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition ${
+                    session.computerUse
+                      ? 'border-amber-500/45 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                      : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  } disabled:opacity-50`}
+                >
+                  {savingComputerUse && <Loader2 className="h-3 w-3 animate-spin" />}
+                  <span>{session.computerUse ? 'Enabled' : 'Disabled'}</span>
+                </button>
+              </div>
+              <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
+                Injects native Windows UI Automation (<code className="font-mono">agentmesh-desktop</code>) and an isolated Playwright browser profile, and routes turns to runners labeled <code className="font-mono">computer-use</code>.
+              </p>
+              {session.computerUse && (
+                <div className="mt-2 flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-300">
+                  <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    Warning: The agent can view your screen and control native desktop apps and an isolated browser window. Local runners also require <strong>Accepting work</strong> to be enabled.
+                  </span>
+                </div>
               )}
             </div>
 
-            {projectDetail && onUpdateProjectContextSelection && (
+            {session.projectId && (
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[var(--text-primary)]">
+                    Custom Instructions
+                  </span>
+                  <span className="text-[10px] text-emerald-400">Auto-applied</span>
+                </div>
+                {projectDetail?.project.instructions.trim() ? (
+                  <div className="mt-2 max-h-40 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-[11px]">
+                    <MarkdownContent content={projectDetail.project.instructions} />
+                  </div>
+                ) : (
+                  <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
+                    No custom instructions configured for this project.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {session.projectId && projectDetail && onUpdateProjectContextSelection && (
               <>
                 {/* Project Files Opt-In */}
                 <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5">
@@ -1267,6 +1358,8 @@ export function SideDrawer({
         <div className="fixed inset-0 bg-black/60 backdrop-blur-xs" onClick={onClose} />
         <div className="relative z-10 h-full w-full shadow-2xl sm:w-[92vw] sm:max-w-md">{drawerBody}</div>
       </div>
+
+      <ImageLightbox image={lightboxImage} onClose={() => setLightboxImage(null)} />
     </>
   );
 }

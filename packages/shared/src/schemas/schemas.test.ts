@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   appendActivityThought,
+  ArtifactKindSchema,
   BUILTIN_AGENTMESH_SKILLS,
   buildPlanModePrompt,
   CliHarnessAuthStatusSchema,
@@ -51,6 +52,8 @@ import {
   shouldCheckOpenRouterBalance,
   SkillInfoSchema,
   UpdateProjectInputSchema,
+  UpdateRunnerTokenInputSchema,
+  UpdateRunnerTokenResponseSchema,
   upsertActivityToolCall,
   upsertActivityToolResult,
 } from '../index.js';
@@ -826,5 +829,79 @@ describe('shared Zod contracts', () => {
     expect(
       RunnerTokenListResponseSchema.parse({ runnerTokens: [tokenDto] }).runnerTokens,
     ).toHaveLength(1);
+  });
+
+  it('validates computerUse session/dispatch schemas, screenshot artifact kind, and runner token label overrides', () => {
+    const now = new Date().toISOString();
+
+    expect(ArtifactKindSchema.parse('screenshot')).toBe('screenshot');
+
+    const defaultSession = SessionSchema.parse({
+      id: 'sess_default',
+      title: 'Default session',
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(defaultSession.computerUse).toBe(false);
+
+    const cuSession = SessionSchema.parse({
+      id: 'sess_cu',
+      title: 'Desktop control',
+      computerUse: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(cuSession.computerUse).toBe(true);
+
+    expect(CreateSessionInputSchema.parse({ computerUse: true }).computerUse).toBe(true);
+
+    const cuDispatch = ServerDispatchTurnMessageSchema.parse({
+      type: 'dispatch_turn',
+      requestId: 'req_cu',
+      sessionId: 'sess_cu',
+      turnId: 'turn_cu',
+      worktreePath: '/workspaces/sessions/sess_cu',
+      harness: 'claude',
+      accountId: 'acct_1',
+      model: 'claude-sonnet-4-5',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'Open Notepad',
+      requiredLabels: ['computer-use'],
+      computerUse: true,
+    });
+    expect(cuDispatch.computerUse).toBe(true);
+
+    const labeledToken = RunnerTokenSchema.parse({
+      id: 'rtok_cu',
+      name: 'win-desktop',
+      tokenPrefix: 'amr_cu…',
+      labels: ['computer-use', 'windows'],
+      createdAt: now,
+    });
+    expect(labeledToken.labels).toEqual(['computer-use', 'windows']);
+
+    const nullLabeledToken = RunnerTokenSchema.parse({
+      id: 'rtok_inherit',
+      name: 'win-inherit',
+      tokenPrefix: 'amr_in…',
+      labels: null,
+      createdAt: now,
+    });
+    expect(nullLabeledToken.labels).toBeNull();
+
+    expect(
+      CreateRunnerTokenInputSchema.parse({ name: 'win-cu', labels: ['computer-use'] }).labels,
+    ).toEqual(['computer-use']);
+
+    expect(
+      UpdateRunnerTokenInputSchema.parse({ labels: ['computer-use', 'windows'] }).labels,
+    ).toEqual(['computer-use', 'windows']);
+    expect(UpdateRunnerTokenInputSchema.parse({ labels: null }).labels).toBeNull();
+    expect(() => UpdateRunnerTokenInputSchema.parse({ labels: ['bad label!'] })).toThrow();
+    expect(
+      UpdateRunnerTokenResponseSchema.parse({ runnerToken: labeledToken }).runnerToken.labels,
+    ).toEqual(['computer-use', 'windows']);
   });
 });

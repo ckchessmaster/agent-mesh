@@ -23,9 +23,12 @@ export interface RunnersPanelProps {
   onRefresh?: () => Promise<void>;
   runnerTokens?: RunnerTokenDto[];
   onCreateRunnerToken?: (name: string) => Promise<CreateRunnerTokenResponse>;
+  onUpdateRunnerToken?: (id: string, labels: string[] | null) => Promise<RunnerTokenDto>;
   onDeleteRunnerToken?: (id: string) => Promise<void>;
   initialRevealedToken?: { name: string; token: string } | null;
 }
+
+const SUGGESTED_TOKEN_LABELS = ['computer-use', 'windows', 'godot'] as const;
 
 export function formatDiskFreeMb(diskFreeMb?: number): string {
   if (diskFreeMb === undefined || !Number.isFinite(diskFreeMb)) {
@@ -63,6 +66,7 @@ export function RunnersPanel({
   onRefresh,
   runnerTokens = [],
   onCreateRunnerToken,
+  onUpdateRunnerToken,
   onDeleteRunnerToken,
   initialRevealedToken = null,
 }: RunnersPanelProps) {
@@ -73,10 +77,52 @@ export function RunnersPanel({
   const [newTokenName, setNewTokenName] = useState('');
   const [creatingToken, setCreatingToken] = useState(false);
   const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
+  const [editingTokenId, setEditingTokenId] = useState<string | null>(null);
+  const [draftLabels, setDraftLabels] = useState<string[]>([]);
+  const [labelInput, setLabelInput] = useState('');
+  const [savingLabelsId, setSavingLabelsId] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<{ name: string; token: string } | null>(
     initialRevealedToken,
   );
   const [copiedField, setCopiedField] = useState<'token' | 'env' | null>(null);
+
+  const startEditingLabels = (tok: RunnerTokenDto) => {
+    setEditingTokenId(tok.id);
+    setDraftLabels(tok.labels ? [...tok.labels] : []);
+    setLabelInput('');
+    setError(null);
+  };
+
+  const addDraftLabels = (raw: string) => {
+    const parts = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    setDraftLabels((prev) => {
+      const next = [...prev];
+      for (const p of parts) {
+        if (!next.includes(p)) next.push(p);
+      }
+      return next;
+    });
+    setLabelInput('');
+  };
+
+  const handleSaveTokenLabels = async (id: string, labels: string[] | null) => {
+    if (!onUpdateRunnerToken) return;
+    setSavingLabelsId(id);
+    setError(null);
+    try {
+      await onUpdateRunnerToken(id, labels);
+      setEditingTokenId(null);
+      setLabelInput('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update token labels');
+    } finally {
+      setSavingLabelsId(null);
+    }
+  };
 
   const handleToggle = async (runner: RunnerDto) => {
     if (!onToggleAccepting) return;
@@ -261,6 +307,11 @@ export function RunnersPanel({
                               {label}
                             </span>
                           ))}
+                          {runner.labelSource === 'token' && (
+                            <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">
+                              token override
+                            </span>
+                          )}
                         </span>
                       )}
                     </div>
@@ -409,39 +460,186 @@ export function RunnersPanel({
 
           {runnerTokens.length > 0 && (
             <div className="space-y-1.5">
-              {runnerTokens.map((tok) => (
-                <div
-                  key={tok.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3 py-2 text-xs"
-                >
-                  <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    <span className="font-medium text-[var(--text-primary)]">{tok.name}</span>
-                    <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                      {tok.tokenPrefix}
-                    </span>
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      {tok.lastUsedAt
-                        ? `Last used ${formatRelativeTime(tok.lastUsedAt)}${tok.lastRunnerId ? ` by ${tok.lastRunnerId}` : ''}`
-                        : 'Never used'}
-                    </span>
+              {runnerTokens.map((tok) => {
+                const isEditing = editingTokenId === tok.id;
+                const isSavingLabels = savingLabelsId === tok.id;
+                const hasOverride = tok.labels !== null && tok.labels !== undefined;
+                return (
+                  <div
+                    key={tok.id}
+                    className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3 py-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span className="font-medium text-[var(--text-primary)]">{tok.name}</span>
+                        <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                          {tok.tokenPrefix}
+                        </span>
+                        <span className="text-[11px] text-[var(--text-muted)]">
+                          {tok.lastUsedAt
+                            ? `Last used ${formatRelativeTime(tok.lastUsedAt)}${tok.lastRunnerId ? ` by ${tok.lastRunnerId}` : ''}`
+                            : 'Never used'}
+                        </span>
+                        {hasOverride ? (
+                          <span className="inline-flex flex-wrap items-center gap-1">
+                            {tok.labels!.length > 0 ? (
+                              tok.labels!.map((label) => (
+                                <span
+                                  key={label}
+                                  className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300"
+                                >
+                                  {label}
+                                </span>
+                              ))
+                            ) : (
+                              <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                No labels (override)
+                              </span>
+                            )}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-[var(--text-muted)]">
+                            Uses runner .env labels
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {onUpdateRunnerToken && !isEditing && (
+                          <button
+                            type="button"
+                            onClick={() => startEditingLabels(tok)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          >
+                            <Tag className="h-3 w-3 text-indigo-400" />
+                            Edit labels
+                          </button>
+                        )}
+                        {onDeleteRunnerToken && (
+                          <button
+                            type="button"
+                            disabled={revokingTokenId === tok.id}
+                            onClick={() => void handleRevokeToken(tok.id)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                          >
+                            {revokingTokenId === tok.id ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-3 w-3" />
+                            )}
+                            Revoke
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {isEditing && (
+                      <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+                        <div className="flex flex-wrap gap-1.5">
+                          <input
+                            type="text"
+                            value={labelInput}
+                            onChange={(e) => setLabelInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ',') {
+                                e.preventDefault();
+                                addDraftLabels(labelInput);
+                              }
+                            }}
+                            placeholder="Add label (e.g. computer-use, windows)"
+                            className="min-w-[180px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={!labelInput.trim()}
+                            onClick={() => addDraftLabels(labelInput)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] disabled:opacity-45"
+                          >
+                            <Plus className="h-3 w-3" />
+                            Add
+                          </button>
+                        </div>
+
+                        {draftLabels.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {draftLabels.map((label) => (
+                              <span
+                                key={label}
+                                className="inline-flex items-center gap-1 rounded-md border border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300"
+                              >
+                                {label}
+                                <button
+                                  type="button"
+                                  aria-label={`Remove token label ${label}`}
+                                  onClick={() =>
+                                    setDraftLabels((prev) => prev.filter((item) => item !== label))
+                                  }
+                                  className="rounded p-0.5 hover:bg-indigo-500/25 hover:text-white"
+                                >
+                                  <X className="h-2.5 w-2.5" />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1 text-[10px] text-[var(--text-muted)]">
+                            <span>Quick add:</span>
+                            {SUGGESTED_TOKEN_LABELS.filter((s) => !draftLabels.includes(s)).map(
+                              (s) => (
+                                <button
+                                  key={s}
+                                  type="button"
+                                  onClick={() => addDraftLabels(s)}
+                                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
+                                >
+                                  + {s}
+                                </button>
+                              ),
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isSavingLabels}
+                              onClick={() => void handleSaveTokenLabels(tok.id, null)}
+                              className="rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                              title="Clear server override and inherit labels from runner .env"
+                            >
+                              Use .env
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSavingLabels}
+                              onClick={() => setEditingTokenId(null)}
+                              className="rounded-lg px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSavingLabels}
+                              onClick={() => {
+                                const pending = labelInput
+                                  .split(',')
+                                  .map((s) => s.trim())
+                                  .filter(Boolean);
+                                const merged = Array.from(new Set([...draftLabels, ...pending]));
+                                void handleSaveTokenLabels(tok.id, merged);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                            >
+                              {isSavingLabels && <Loader2 className="h-3 w-3 animate-spin" />}
+                              Save
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  {onDeleteRunnerToken && (
-                    <button
-                      type="button"
-                      disabled={revokingTokenId === tok.id}
-                      onClick={() => void handleRevokeToken(tok.id)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
-                    >
-                      {revokingTokenId === tok.id ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : (
-                        <Trash2 className="h-3 w-3" />
-                      )}
-                      Revoke
-                    </button>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
