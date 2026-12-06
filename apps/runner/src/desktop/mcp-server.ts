@@ -185,6 +185,39 @@ export const DESKTOP_MCP_TOOLS: readonly DesktopMcpToolDefinition[] = [
     },
   },
   {
+    name: 'launch_app',
+    description:
+      'Launch a desktop GUI application directly on the interactive Windows desktop (WinSta0\\Default), bypassing CLI sandbox desktops, and optionally wait for its window.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        executable: {
+          type: 'string',
+          minLength: 1,
+          description: 'Executable path or command name (e.g. "notepad.exe" or "C:\\\\Program Files\\\\...\\\\Logos.exe").',
+        },
+        args: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional command-line arguments.',
+        },
+        workingDirectory: {
+          type: 'string',
+          description: 'Optional working directory for the launched process.',
+        },
+        waitForWindowMs: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 15000,
+          default: 3000,
+          description: 'Milliseconds to wait for a visible top-level window from the launched app.',
+        },
+      },
+      required: ['executable'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'click_at',
     description:
       'Vision-loop fallback: click raw screen coordinates (x, y). Only use when UIA get_ui_tree does not expose the target element (e.g. canvas/game viewports) and explain why in fallbackReason.',
@@ -319,9 +352,12 @@ export class DesktopMcpServer {
       switch (name) {
         case 'list_windows': {
           const filter = typeof args.filter === 'string' ? args.filter : undefined;
-          const windows = await this.controller.listWindows(filter);
+          const [windows, desktopLocked] = await Promise.all([
+            this.controller.listWindows(filter),
+            this.controller.isDesktopLocked().catch(() => false),
+          ]);
           return {
-            content: [{ type: 'text', text: JSON.stringify({ windows }) }],
+            content: [{ type: 'text', text: JSON.stringify({ windows, desktopLocked }) }],
           };
         }
 
@@ -462,6 +498,35 @@ export class DesktopMcpServer {
                 }),
               },
             ],
+          };
+        }
+
+        case 'launch_app': {
+          const executable = typeof args.executable === 'string' ? args.executable.trim() : '';
+          if (!executable) {
+            throw new DesktopError(
+              'DESKTOP_ACTION_FAILED',
+              'launch_app requires a non-empty executable string.',
+            );
+          }
+          const launchArgs = Array.isArray(args.args)
+            ? args.args.filter((item): item is string => typeof item === 'string')
+            : undefined;
+          const workingDirectory =
+            typeof args.workingDirectory === 'string' && args.workingDirectory.trim()
+              ? args.workingDirectory.trim()
+              : undefined;
+          const waitForWindowMs =
+            typeof args.waitForWindowMs === 'number' ? args.waitForWindowMs : undefined;
+
+          const launched = await this.controller.launchApp({
+            executable,
+            args: launchArgs,
+            workingDirectory,
+            waitForWindowMs,
+          });
+          return {
+            content: [{ type: 'text', text: JSON.stringify(launched) }],
           };
         }
 

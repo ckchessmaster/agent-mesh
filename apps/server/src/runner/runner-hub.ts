@@ -18,14 +18,19 @@ import type {
   SkillInfo,
 } from '@agentmesh/shared';
 import {
+  compareSemver,
   RunnerToServerMessageSchema,
   SetRunnerAcceptingInputSchema,
+  TriggerRunnerUpdateInputSchema,
+  type RunnerUpdateStatus,
 } from '@agentmesh/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { RawData, WebSocket } from 'ws';
+import type { WebPushService } from '../notifications/webpush.js';
 import type { QuotaHealthTracker } from '../routing/quota-health.js';
 import { verifyRunnerAuth, type RunnerTokenConfig } from '../security/auth.js';
 import type { SessionEventBus } from '../sessions/event-bus.js';
+import { RunnerReleaseError, type RunnerReleaseResolver } from './release-resolver.js';
 import type { RunnerTokenStore } from './runner-token-store.js';
 
 export type RunnerTurnResultMessage = Extract<RunnerToServerMessage, { type: 'turn_result' }>;
@@ -295,6 +300,10 @@ export interface RunnerHubOptions {
   directMinFreeDiskMb?: number;
   eventBus?: SessionEventBus;
   quotaHealth?: QuotaHealthTracker;
+  releaseResolver?: RunnerReleaseResolver;
+  webPushService?: WebPushService;
+  desktopLockAlertCooldownMs?: number;
+  pendingUpdateTtlMs?: number;
   onProviderHealthReports?: (
     runnerId: string,
     reports: ProviderHealthReportItem[],
@@ -383,12 +392,21 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly directMinFreeDiskMb: number;
   private readonly eventBus?: SessionEventBus;
   private readonly quotaHealth?: QuotaHealthTracker;
+  private readonly releaseResolver?: RunnerReleaseResolver;
+  private readonly webPushService?: WebPushService;
+  private readonly desktopLockAlertCooldownMs: number;
+  private readonly pendingUpdateTtlMs: number;
   private readonly onProviderHealthReports?: RunnerHubOptions['onProviderHealthReports'];
   private onRunnerConnected?: RunnerHubOptions['onRunnerConnected'];
   private readonly defaultTurnTimeoutMs: number;
   private readonly defaultRpcTimeoutMs: number;
   private readonly logger?: ServerStructuredLogger;
   private readonly lastLoggedProviderStates = new Map<string, string>();
+  private readonly pendingUpdateTargets = new Map<
+    string,
+    { targetVersion: string; priorAcceptingWork: boolean; startedAt: number }
+  >();
+  private readonly lastLockAlertAt = new Map<string, number>();
 
   constructor(options: RunnerHubOptions = {}) {
     this.runnerSharedSecret = options.runnerSharedSecret;
@@ -398,6 +416,10 @@ export class RunnerHub implements RunnerDispatcher {
     this.directMinFreeDiskMb = options.directMinFreeDiskMb ?? 512;
     this.eventBus = options.eventBus;
     this.quotaHealth = options.quotaHealth;
+    this.releaseResolver = options.releaseResolver;
+    this.webPushService = options.webPushService;
+    this.desktopLockAlertCooldownMs = options.desktopLockAlertCooldownMs ?? 60_000;
+    this.pendingUpdateTtlMs = options.pendingUpdateTtlMs ?? 5 * 60 * 1000;
     this.onProviderHealthReports = options.onProviderHealthReports;
     this.onRunnerConnected = options.onRunnerConnected;
     this.defaultTurnTimeoutMs = options.defaultTurnTimeoutMs ?? 30 * 60 * 1000;
@@ -486,6 +508,44 @@ export class RunnerHub implements RunnerDispatcher {
     app.get('/api/runners', async () => ({
       runners: this.listRunners(),
     }));
+
+    app.get('/api/runners/latest-release', async (request) => {
+      const checkedAt = new Date().toISOString();
+      if (!this.releaseResolver) {
+        return {
+          release: null,
+          checkedAt,
+          error: 'Runner release resolver is not configured',
+        };
+      }
+      const query = request.query as Record<string, unknown> | undefined;
+      const refresh = query?.['refresh'] === 'true' || query?.['refresh'] === '1';
+      try {
+        const release = await this.releaseResolver.getLatestRelease({ refresh });
+        return { release, checkedAt };
+      } catch (err) {
+        return {
+          release: null,
+          checkedAt,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    });
+
+    app.post<{ Params: { runnerId: string } }>(
+      '/api/runners/:runnerId/update',
+      async (request, reply) => {
+        const parsed = TriggerRunnerUpdateInputSchema.parse(request.body ?? {});
+        const result = await this.triggerRunnerUpdate(request.params.runnerId, parsed);
+        if (!result.ok) {
+          return reply.code(result.statusCode).send({
+            error: result.error,
+            message: result.message,
+          });
+        }
+        return result.payload;
+      },
+    );
 
     app.put<{ Params: { runnerId: string } }>(
       '/api/runners/:runnerId/accepting',
@@ -638,13 +698,37 @@ export class RunnerHub implements RunnerDispatcher {
           reportedLabels,
           tokenLabelsOverride,
         );
+
+        let updateStatus: RunnerUpdateStatus | null | undefined = undefined;
+        const pendingUpdate = this.pendingUpdateTargets.get(message.runnerId);
+        if (pendingUpdate) {
+          this.pendingUpdateTargets.delete(message.runnerId);
+          if (Date.now() - pendingUpdate.startedAt <= this.pendingUpdateTtlMs) {
+            this.acceptingWorkMap.set(message.runnerId, pendingUpdate.priorAcceptingWork);
+            const matchedTarget =
+              compareSemver(message.version, pendingUpdate.targetVersion) === 0 ||
+              message.version.trim().replace(/^v/i, '') ===
+                pendingUpdate.targetVersion.trim().replace(/^v/i, '');
+            if (matchedTarget) {
+              updateStatus = null;
+            } else {
+              updateStatus = {
+                state: 'failed',
+                targetVersion: pendingUpdate.targetVersion,
+                message: 'Runner reconnected on previous version (update may have rolled back)',
+                updatedAt: nowIso,
+              };
+            }
+          }
+        }
+
         const acceptingWork = this.acceptingWorkMap.has(message.runnerId)
           ? this.acceptingWorkMap.get(message.runnerId)!
           : role !== 'local';
         this.acceptingWorkMap.set(message.runnerId, acceptingWork);
 
         const activeTurns = new Set(message.activeTurnIds);
-        this.runners.set(message.runnerId, {
+        const connectedRunner: ConnectedRunner = {
           socket,
           activeTurns,
           authTokenDbId,
@@ -655,6 +739,7 @@ export class RunnerHub implements RunnerDispatcher {
             runnerId: message.runnerId,
             hostname: message.hostname,
             platform: message.platform,
+            ...(message.arch ? { arch: message.arch } : {}),
             version: message.version,
             role,
             labels: effective.labels,
@@ -666,8 +751,24 @@ export class RunnerHub implements RunnerDispatcher {
             activeTurnIds: Array.from(activeTurns),
             connectedAt: nowIso,
             lastHeartbeatAt: nowIso,
+            selfUpdateSupported: message.selfUpdateSupported ?? false,
+            ...(updateStatus !== undefined ? { updateStatus } : {}),
+            ...(message.desktopLocked !== undefined
+              ? { desktopLocked: message.desktopLocked }
+              : {}),
           },
-        });
+        };
+        this.runners.set(message.runnerId, connectedRunner);
+
+        try {
+          this.sendToRunner(connectedRunner, {
+            type: 'sync_runner_state',
+            acceptingWork,
+          });
+        } catch {
+          // ignore send errors on closing socket
+        }
+
         if (authTokenDbId && this.runnerTokenStore) {
           void this.runnerTokenStore.recordUsage(authTokenDbId, message.runnerId).catch(() => {
             // ignore usage recording failures
@@ -679,12 +780,15 @@ export class RunnerHub implements RunnerDispatcher {
             runnerId: message.runnerId,
             hostname: message.hostname,
             platform: message.platform,
+            arch: message.arch,
             version: message.version,
             role,
             labels: effective.labels,
             reportedLabels,
             labelSource: effective.labelSource,
             acceptingWork,
+            selfUpdateSupported: message.selfUpdateSupported ?? false,
+            desktopLocked: message.desktopLocked,
             authTokenId,
           },
           'runner_connected',
@@ -706,6 +810,52 @@ export class RunnerHub implements RunnerDispatcher {
         runner.info.cpuLoad = message.cpuLoad;
         runner.info.freeMemoryMb = message.freeMemoryMb;
         runner.info.diskFreeMb = message.diskFreeMb;
+        if (message.desktopLocked !== undefined) {
+          runner.info.desktopLocked = message.desktopLocked;
+        }
+        break;
+      }
+
+      case 'runner_update_status': {
+        const runner = this.runners.get(message.runnerId);
+        if (!runner) return;
+        runner.info.updateStatus = {
+          state: message.state,
+          ...(message.targetVersion ? { targetVersion: message.targetVersion } : {}),
+          ...(message.message ? { message: message.message } : {}),
+          ...(message.progressPct !== undefined ? { progressPct: message.progressPct } : {}),
+          updatedAt: message.timestamp,
+        };
+        if (message.state === 'failed') {
+          const pendingUpdate = this.pendingUpdateTargets.get(message.runnerId);
+          if (pendingUpdate) {
+            this.pendingUpdateTargets.delete(message.runnerId);
+            this.acceptingWorkMap.set(message.runnerId, pendingUpdate.priorAcceptingWork);
+            runner.info.acceptingWork = pendingUpdate.priorAcceptingWork;
+            try {
+              this.sendToRunner(runner, {
+                type: 'sync_runner_state',
+                acceptingWork: pendingUpdate.priorAcceptingWork,
+              });
+            } catch {
+              // ignore send error
+            }
+          }
+        }
+        break;
+      }
+
+      case 'desktop_lock_alert': {
+        const runnerId = message.runnerId || boundRunnerId;
+        if (!runnerId) return;
+        const runner = this.runners.get(runnerId);
+        if (!runner) return;
+        runner.info.desktopLocked = true;
+        this.sendDesktopLockPushAlert(runner, {
+          sessionId: message.sessionId,
+          turnId: message.turnId,
+          detail: message.detail,
+        });
         break;
       }
 
@@ -950,9 +1100,179 @@ export class RunnerHub implements RunnerDispatcher {
     }
     this.acceptingWorkMap.set(runnerId, acceptingWork);
     runner.info.acceptingWork = acceptingWork;
+    try {
+      this.sendToRunner(runner, {
+        type: 'sync_runner_state',
+        acceptingWork,
+      });
+    } catch {
+      // ignore send errors on closing socket
+    }
     return {
       ...runner.info,
       activeTurnIds: Array.from(runner.activeTurns),
+    };
+  }
+
+  private sendDesktopLockPushAlert(
+    runner: ConnectedRunner,
+    opts: { sessionId?: string; turnId?: string; detail?: string } = {},
+  ): void {
+    if (!this.webPushService) return;
+    const now = Date.now();
+    const last = this.lastLockAlertAt.get(runner.info.runnerId) ?? 0;
+    if (now - last < this.desktopLockAlertCooldownMs) {
+      return;
+    }
+    this.lastLockAlertAt.set(runner.info.runnerId, now);
+
+    void this.webPushService
+      .sendNotification({
+        title: 'Windows Desktop Locked',
+        body: `Unlock ${runner.info.hostname} to continue computer-use automation.`,
+        tag: `desktop-locked-${runner.info.runnerId}`,
+        ...(opts.sessionId ? { sessionId: opts.sessionId, url: `/sessions/${opts.sessionId}` } : {}),
+      })
+      .catch(() => {
+        // Never fail turn dispatch or WS handling if Web Push fails
+      });
+  }
+
+  async triggerRunnerUpdate(
+    runnerId: string,
+    opts: { targetVersion?: string; force?: boolean } = {},
+  ): Promise<
+    | {
+        ok: true;
+        payload: { runner: RunnerConnectionInfo; requestId: string; targetVersion: string };
+      }
+    | { ok: false; statusCode: number; error: string; message: string }
+  > {
+    const runner = this.runners.get(runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
+      return {
+        ok: false,
+        statusCode: 404,
+        error: 'not_found',
+        message: `Runner "${runnerId}" is not connected`,
+      };
+    }
+
+    if (!runner.info.selfUpdateSupported) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'update_not_supported',
+        message: `Runner "${runnerId}" does not support remote self-update (standalone executable required)`,
+      };
+    }
+
+    const activeStates = new Set([
+      'downloading',
+      'verifying',
+      'draining',
+      'applying',
+      'restarting',
+    ]);
+    if (
+      this.pendingUpdateTargets.has(runnerId) ||
+      (runner.info.updateStatus && activeStates.has(runner.info.updateStatus.state))
+    ) {
+      return {
+        ok: false,
+        statusCode: 409,
+        error: 'update_in_progress',
+        message: `An update is already in progress for runner "${runnerId}"`,
+      };
+    }
+
+    if (!this.releaseResolver) {
+      return {
+        ok: false,
+        statusCode: 503,
+        error: 'release_resolver_unavailable',
+        message: 'Runner release resolver is not configured on this server',
+      };
+    }
+
+    const target = `${runner.info.platform}-${runner.info.arch ?? 'x64'}`;
+    let resolved: Awaited<ReturnType<RunnerReleaseResolver['resolveAssetForTarget']>>;
+    try {
+      resolved = await this.releaseResolver.resolveAssetForTarget({
+        target,
+        targetVersion: opts.targetVersion,
+        refresh: true,
+      });
+    } catch (err) {
+      if (err instanceof RunnerReleaseError) {
+        return {
+          ok: false,
+          statusCode: err.httpStatus,
+          error: err.code,
+          message: err.message,
+        };
+      }
+      return {
+        ok: false,
+        statusCode: 502,
+        error: 'release_resolution_failed',
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    const priorAcceptingWork = runner.info.acceptingWork;
+    const requestId = randomUUID();
+    const nowIso = new Date().toISOString();
+
+    this.acceptingWorkMap.set(runnerId, false);
+    runner.info.acceptingWork = false;
+    this.pendingUpdateTargets.set(runnerId, {
+      targetVersion: resolved.release.version,
+      priorAcceptingWork,
+      startedAt: Date.now(),
+    });
+    runner.info.updateStatus = {
+      state: 'downloading',
+      targetVersion: resolved.release.version,
+      updatedAt: nowIso,
+    };
+
+    try {
+      this.sendToRunner(runner, {
+        type: 'sync_runner_state',
+        acceptingWork: false,
+      });
+      this.sendToRunner(runner, {
+        type: 'update_runner',
+        requestId,
+        targetVersion: resolved.release.version,
+        downloadUrl: resolved.asset.downloadUrl,
+        sha256: resolved.asset.sha256,
+        ...(opts.force !== undefined ? { force: opts.force } : {}),
+      });
+    } catch (err) {
+      this.pendingUpdateTargets.delete(runnerId);
+      this.acceptingWorkMap.set(runnerId, priorAcceptingWork);
+      runner.info.acceptingWork = priorAcceptingWork;
+      runner.info.updateStatus = null;
+      return {
+        ok: false,
+        statusCode: 503,
+        error: 'runner_disconnected',
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    return {
+      ok: true,
+      payload: {
+        runner: {
+          ...runner.info,
+          activeTurnIds: Array.from(runner.activeTurns),
+        },
+        requestId,
+        targetVersion: resolved.release.version,
+      },
     };
   }
 
@@ -1126,6 +1446,13 @@ export class RunnerHub implements RunnerDispatcher {
         selectOpts,
         `No online runner supports harness "${input.harness}"`,
       );
+    }
+
+    if (input.computerUse && runner.info.desktopLocked) {
+      this.sendDesktopLockPushAlert(runner, {
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+      });
     }
 
     const requestId = randomUUID();

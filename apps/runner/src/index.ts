@@ -1,4 +1,3 @@
-import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -12,6 +11,11 @@ import { HarnessTurnExecutor } from './harnesses/index.js';
 import { CompanionMonitor } from './health/companion-monitor.js';
 import { RunnerDaemon, type RunnerDaemonOptions } from './runner-daemon.js';
 import { createRunnerShipHandler } from './ship/index.js';
+import {
+  cleanupStaleUpdateArtifacts,
+  isStandaloneRunnerBinary,
+  runApplyUpdateHelper,
+} from './updater/self-updater.js';
 
 export * from './config.js';
 export * from './process/kill-tree.js';
@@ -23,6 +27,7 @@ export * from './health/companion-monitor.js';
 export * from './homelab/index.js';
 export * from './ship/index.js';
 export * from './desktop/index.js';
+export * from './updater/self-updater.js';
 export * from './runner-daemon.js';
 
 export interface RunnerRuntime {
@@ -112,8 +117,6 @@ export function createRunnerHello(runnerId: string): RunnerToServerMessage {
   };
 }
 
-declare const __AGENTMESH_STANDALONE_BINARY__: boolean | undefined;
-
 export interface DetectEntryPointOptions {
   standaloneBinary?: boolean;
   isSea?: boolean;
@@ -124,32 +127,17 @@ export interface DetectEntryPointOptions {
 }
 
 export function detectIsEntryPoint(options: DetectEntryPointOptions = {}): boolean {
-  const standalone =
-    options.standaloneBinary ??
-    (typeof __AGENTMESH_STANDALONE_BINARY__ === 'boolean' && __AGENTMESH_STANDALONE_BINARY__);
-  if (standalone) {
+  if (
+    isStandaloneRunnerBinary({
+      standaloneBinary: options.standaloneBinary,
+      isSea: options.isSea,
+      argv1: options.argv1,
+    })
+  ) {
     return true;
-  }
-
-  if (options.isSea === true) {
-    return true;
-  }
-  if (options.isSea === undefined) {
-    try {
-      const sea = createRequire(import.meta.url)('node:sea') as { isSea?: () => boolean };
-      if (typeof sea?.isSea === 'function' && sea.isSea()) {
-        return true;
-      }
-    } catch {
-      // node:sea unavailable or not running inside Node SEA
-    }
   }
 
   const argv1 = options.argv1 ?? process.argv[1];
-  if (typeof argv1 === 'string' && /(?:^|[\\/])(?:\$bunfs|~BUN)(?:[\\/]|$)/i.test(argv1)) {
-    return true;
-  }
-
   if (options.metaMain !== undefined) {
     return options.metaMain;
   }
@@ -179,6 +167,12 @@ export function detectIsEntryPoint(options: DetectEntryPointOptions = {}): boole
 }
 
 export async function runRunnerCli(argv: string[] = process.argv): Promise<void> {
+  if (argv.includes('--apply-update')) {
+    const exitCode = await runApplyUpdateHelper(argv);
+    process.exit(exitCode);
+    return;
+  }
+
   if (argv.includes('--desktop-mcp-server')) {
     const mcpArgs = parseDesktopMcpCliArgs(argv.slice(2));
     await runDesktopMcpServerStdio({
@@ -187,6 +181,10 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
     });
     process.exit(0);
     return;
+  }
+
+  if (isStandaloneRunnerBinary()) {
+    void cleanupStaleUpdateArtifacts(path.dirname(process.execPath));
   }
 
   const envCandidates = [

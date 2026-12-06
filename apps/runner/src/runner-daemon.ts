@@ -15,6 +15,10 @@ import {
 } from '@agentmesh/shared';
 import type { RunnerConfig } from './config.js';
 import {
+  Win32SessionMonitor,
+  computeShouldKeepAwake,
+} from './desktop/win32-session.js';
+import {
   DirectCheckoutDirtyError,
   GitWorktreeManager,
   deriveRepoSlug,
@@ -36,6 +40,12 @@ import {
 } from './harnesses/index.js';
 import { execInProcessGroup } from './process/kill-tree.js';
 import { TerminalManager } from './process/terminal-manager.js';
+import {
+  buildStagedBinaryPath,
+  downloadAndVerifyBinary,
+  isStandaloneRunnerBinary,
+  spawnDetachedApplyHelper,
+} from './updater/self-updater.js';
 import { RunnerWsClient, type RunnerWsClientLogger } from './ws/runner-client.js';
 
 export type ServerDispatchTurnMessage = Extract<
@@ -101,6 +111,14 @@ export type ServerSyncProviderProbesMessage = Extract<
 export type ServerInstallCompanionMessage = Extract<
   ServerToRunnerMessage,
   { type: 'install_companion' }
+>;
+export type ServerUpdateRunnerMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'update_runner' }
+>;
+export type ServerSyncRunnerStateMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'sync_runner_state' }
 >;
 
 export interface TurnExecutionRequest extends ServerDispatchTurnMessage {
@@ -180,6 +198,12 @@ export interface RunnerDaemonOptions {
     reconnectJitterRatio?: number;
   };
   runnerVersion?: string;
+  sessionMonitor?: Win32SessionMonitor;
+  selfUpdateSupported?: boolean;
+  execPath?: string;
+  downloadAndVerifyBinaryImpl?: typeof downloadAndVerifyBinary;
+  spawnDetachedApplyHelperImpl?: typeof spawnDetachedApplyHelper;
+  exitProcessImpl?: (code: number) => void;
   onConnected?: () => void;
   onDisconnected?: (code: number, reason: string) => void;
   onSyncProviderProbes?: (targets: ProviderHealthProbeTarget[]) => void;
@@ -376,14 +400,24 @@ export class RunnerDaemon {
   private readonly discoverRunnerSkillsImpl: typeof discoverRunnerSkills;
   private readonly autoPrepareWorktree: boolean;
   private readonly runnerVersion: string;
+  private readonly sessionMonitor: Win32SessionMonitor;
+  private readonly selfUpdateSupported: boolean;
+  private readonly execPath: string;
+  private readonly downloadAndVerifyBinaryImpl: typeof downloadAndVerifyBinary;
+  private readonly spawnDetachedApplyHelperImpl: typeof spawnDetachedApplyHelper;
+  private readonly exitProcessImpl: (code: number) => void;
   private readonly onSyncProviderProbes?: (targets: ProviderHealthProbeTarget[]) => void;
   private readonly activeTurns = new Map<string, ActiveTurnRecord>();
   private readonly activeTurnPromises = new Set<Promise<void>>();
+  private readonly activeComputerUseTurnIds = new Set<string>();
   private readonly activeShipControllers = new Map<string, AbortController>();
   private readonly installingCompanions = new Set<string>();
   private readonly executionLocks = new Map<string, Promise<void>>();
   private syncedCompanions: CompanionProbeSpec[] = [];
   private cachedCapabilities: RunnerCapability[] | null = null;
+  private serverAcceptingWork: boolean;
+  private drainingForUpdate = false;
+  private updateInProgress = false;
 
   constructor(options: RunnerDaemonOptions) {
     this.config = options.config;
@@ -426,6 +460,15 @@ export class RunnerDaemon {
       options.discoverRunnerSkillsImpl ?? discoverRunnerSkills;
     this.autoPrepareWorktree = options.autoPrepareWorktree ?? true;
     this.runnerVersion = options.runnerVersion ?? resolveDefaultRunnerVersion();
+    this.sessionMonitor = options.sessionMonitor ?? new Win32SessionMonitor();
+    this.selfUpdateSupported = options.selfUpdateSupported ?? isStandaloneRunnerBinary();
+    this.execPath = options.execPath ?? process.execPath;
+    this.downloadAndVerifyBinaryImpl =
+      options.downloadAndVerifyBinaryImpl ?? downloadAndVerifyBinary;
+    this.spawnDetachedApplyHelperImpl =
+      options.spawnDetachedApplyHelperImpl ?? spawnDetachedApplyHelper;
+    this.exitProcessImpl = options.exitProcessImpl ?? ((code: number) => process.exit(code));
+    this.serverAcceptingWork = this.config.role !== 'local';
     this.onSyncProviderProbes = options.onSyncProviderProbes;
 
     this.wsClient = new RunnerWsClient({
@@ -530,8 +573,18 @@ export class RunnerDaemon {
     };
   }
 
+  private async reconcileKeepAwake(): Promise<void> {
+    const enabled = computeShouldKeepAwake({
+      policy: this.config.keepAwakePolicy,
+      acceptingWork: this.serverAcceptingWork,
+      computerUseActive: this.activeComputerUseTurnIds.size > 0,
+    });
+    await this.sessionMonitor.setKeepAwake(enabled).catch(() => {});
+  }
+
   start(): void {
     this.wsClient.start();
+    void this.reconcileKeepAwake();
   }
 
   async stop(): Promise<void> {
@@ -545,6 +598,7 @@ export class RunnerDaemon {
       await Promise.allSettled(Array.from(this.activeTurnPromises));
     }
     await this.terminalManager.closeAll();
+    await this.sessionMonitor.dispose().catch(() => undefined);
     await this.syncCliAuthStateImpl(
       this.config.stateRoot,
       undefined,
@@ -559,16 +613,22 @@ export class RunnerDaemon {
     if (!this.cachedCapabilities) {
       this.cachedCapabilities = await this.detectCapabilities();
     }
+    const desktopLocked = this.sessionMonitor.isSupported
+      ? await this.sessionMonitor.isDesktopLocked().catch(() => undefined)
+      : undefined;
     return {
       type: 'runner_hello',
       runnerId: this.config.runnerId,
       hostname: os.hostname() || 'localhost',
       platform: process.platform,
+      arch: process.arch,
       version: this.runnerVersion,
       role: this.config.role,
       labels: this.config.labels,
       capabilities: this.cachedCapabilities,
       activeTurnIds: this.getActiveTurnIds(),
+      selfUpdateSupported: this.selfUpdateSupported,
+      ...(desktopLocked !== undefined ? { desktopLocked } : {}),
       timestamp: new Date().toISOString(),
     };
   }
@@ -578,7 +638,12 @@ export class RunnerDaemon {
   > {
     const load1m = os.loadavg()[0] ?? 0;
     const freeMemoryMb = Math.floor(os.freemem() / (1024 * 1024));
-    const diskFreeMb = await getDiskFreeMb(this.config.workspacesRoot);
+    const [diskFreeMb, desktopLocked] = await Promise.all([
+      getDiskFreeMb(this.config.workspacesRoot),
+      this.sessionMonitor.isSupported
+        ? this.sessionMonitor.isDesktopLocked().catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]);
 
     return {
       type: 'runner_heartbeat',
@@ -587,6 +652,7 @@ export class RunnerDaemon {
       cpuLoad: Math.max(0, Number(load1m.toFixed(2))),
       freeMemoryMb: Math.max(0, freeMemoryMb),
       ...(diskFreeMb !== undefined ? { diskFreeMb } : {}),
+      ...(desktopLocked !== undefined ? { desktopLocked } : {}),
       timestamp: new Date().toISOString(),
     };
   }
@@ -646,6 +712,101 @@ export class RunnerDaemon {
       case 'install_companion':
         void this.handleInstallCompanion(message);
         break;
+      case 'sync_runner_state':
+        this.serverAcceptingWork = message.acceptingWork;
+        void this.reconcileKeepAwake();
+        break;
+      case 'update_runner':
+        void this.handleUpdateRunner(message);
+        break;
+    }
+  }
+
+  private async handleUpdateRunner(message: ServerUpdateRunnerMessage): Promise<void> {
+    const emitStatus = (
+      state: Extract<RunnerToServerMessage, { type: 'runner_update_status' }>['state'],
+      extra: { message?: string; progressPct?: number } = {},
+    ) => {
+      this.wsClient.send({
+        type: 'runner_update_status',
+        runnerId: this.config.runnerId,
+        requestId: message.requestId,
+        state,
+        targetVersion: message.targetVersion,
+        ...(extra.message !== undefined ? { message: extra.message } : {}),
+        ...(extra.progressPct !== undefined ? { progressPct: extra.progressPct } : {}),
+        timestamp: new Date().toISOString(),
+      });
+    };
+
+    if (!this.selfUpdateSupported) {
+      emitStatus('failed', {
+        message: 'Runner is not running as a standalone executable',
+      });
+      return;
+    }
+
+    if (this.updateInProgress) {
+      emitStatus('failed', {
+        message: 'An update is already in progress on this runner',
+      });
+      return;
+    }
+
+    this.updateInProgress = true;
+    this.drainingForUpdate = true;
+    const stagedPath = buildStagedBinaryPath(this.execPath);
+
+    try {
+      emitStatus('downloading', { progressPct: 0 });
+      let verifyingEmitted = false;
+      await this.downloadAndVerifyBinaryImpl({
+        url: message.downloadUrl,
+        expectedSha256: message.sha256,
+        stagedPath,
+        allowedHosts: this.config.updateAllowedHosts,
+        onProgress: (progressPct) => {
+          emitStatus('downloading', { progressPct });
+        },
+        onVerifying: () => {
+          verifyingEmitted = true;
+          emitStatus('verifying', { progressPct: 100 });
+        },
+      });
+
+      if (!verifyingEmitted) {
+        emitStatus('verifying', { progressPct: 100 });
+      }
+      emitStatus('draining');
+
+      if (message.force) {
+        for (const record of this.activeTurns.values()) {
+          record.controller.abort('Runner restarting for forced update');
+        }
+      }
+
+      while (this.activeTurnPromises.size > 0) {
+        await Promise.allSettled(Array.from(this.activeTurnPromises));
+      }
+
+      emitStatus('applying');
+      this.spawnDetachedApplyHelperImpl({
+        stagedPath,
+        targetPath: this.execPath,
+        backupPath: `${this.execPath}.bak`,
+        parentPid: process.pid,
+      });
+
+      emitStatus('restarting');
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await this.stop();
+      this.exitProcessImpl(0);
+    } catch (err) {
+      this.updateInProgress = false;
+      this.drainingForUpdate = false;
+      emitStatus('failed', {
+        message: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -719,6 +880,20 @@ export class RunnerDaemon {
   }
 
   private async handleDispatchTurn(message: ServerDispatchTurnMessage): Promise<void> {
+    if (this.drainingForUpdate) {
+      this.wsClient.send({
+        type: 'turn_result',
+        requestId: message.requestId,
+        sessionId: message.sessionId,
+        turnId: message.turnId,
+        status: 'failed',
+        error: `Runner "${this.config.runnerId}" is draining for an update and cannot accept new turns`,
+        errorCode: 'RUNNER_DRAINING_FOR_UPDATE',
+        durationMs: 0,
+      });
+      return;
+    }
+
     if (this.activeTurns.has(message.turnId)) {
       this.wsClient.send({
         type: 'turn_result',
@@ -757,6 +932,24 @@ export class RunnerDaemon {
       startedAt,
     };
     this.activeTurns.set(message.turnId, record);
+
+    if (message.computerUse === true) {
+      this.activeComputerUseTurnIds.add(message.turnId);
+      void this.reconcileKeepAwake();
+      if (this.sessionMonitor.isSupported) {
+        const locked = await this.sessionMonitor.isDesktopLocked().catch(() => false);
+        if (locked) {
+          this.wsClient.send({
+            type: 'desktop_lock_alert',
+            runnerId: this.config.runnerId,
+            sessionId: message.sessionId,
+            turnId: message.turnId,
+            detail: 'Windows desktop session is locked',
+            timestamp: new Date().toISOString(),
+          });
+        }
+      }
+    }
 
     const timeoutHandle =
       message.timeoutMs && message.timeoutMs > 0
@@ -955,6 +1148,9 @@ export class RunnerDaemon {
       }
       if (this.activeTurns.get(message.turnId) === record) {
         this.activeTurns.delete(message.turnId);
+      }
+      if (this.activeComputerUseTurnIds.delete(message.turnId)) {
+        void this.reconcileKeepAwake();
       }
     }
   }

@@ -1868,4 +1868,118 @@ describe('UI component render checks', () => {
     expect(chatHtml).toContain('Captured Screenshots (1)');
     expect(chatHtml).toContain('screenshots/notepad.png');
   });
+
+  it('renders RunnersPanel Desktop Locked badge, Update button, live update progress, and failure state', () => {
+    const html = renderToStaticMarkup(
+      <RunnersPanel
+        runners={[
+          {
+            runnerId: 'win-update-ready',
+            hostname: 'WIN-UPDATE',
+            platform: 'win32',
+            arch: 'x64',
+            version: '3.6.3',
+            role: 'local',
+            labels: ['computer-use'],
+            acceptingWork: true,
+            capabilities: [],
+            activeTurnIds: [],
+            connectedAt: '2026-12-01T00:00:00.000Z',
+            lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+            selfUpdateSupported: true,
+            desktopLocked: true,
+          },
+          {
+            runnerId: 'win-updating',
+            hostname: 'WIN-BUSY',
+            platform: 'win32',
+            arch: 'x64',
+            version: '3.6.3',
+            role: 'local',
+            labels: [],
+            acceptingWork: false,
+            capabilities: [],
+            activeTurnIds: ['turn-1'],
+            connectedAt: '2026-12-01T00:00:00.000Z',
+            lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+            selfUpdateSupported: true,
+            updateStatus: {
+              state: 'downloading',
+              targetVersion: '3.6.4',
+              progressPct: 65,
+              updatedAt: '2026-12-01T00:00:00.000Z',
+            },
+          },
+          {
+            runnerId: 'win-failed',
+            hostname: 'WIN-FAIL',
+            platform: 'win32',
+            arch: 'x64',
+            version: '3.6.3',
+            role: 'local',
+            labels: [],
+            acceptingWork: true,
+            capabilities: [],
+            activeTurnIds: [],
+            connectedAt: '2026-12-01T00:00:00.000Z',
+            lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+            selfUpdateSupported: true,
+            updateStatus: {
+              state: 'failed',
+              targetVersion: '3.6.4',
+              message: 'SHA-256 verification failed',
+              updatedAt: '2026-12-01T00:00:00.000Z',
+            },
+          },
+        ]}
+        latestRelease={{
+          tag: 'v3.6.4',
+          version: '3.6.4',
+          assets: [],
+        }}
+        onTriggerRunnerUpdate={vi.fn(async () => {})}
+      />,
+    );
+
+    expect(html).toContain('Desktop Locked');
+    expect(html).toContain('Update to v3.6.4');
+    expect(html).toContain('Downloading 65%');
+    expect(html).toContain('SHA-256 verification failed');
+    expect(html).toContain('Retry v3.6.4');
+
+    const mismatchHtml = renderToStaticMarkup(
+      <RunnersPanel
+        runners={[
+          {
+            runnerId: 'win-only',
+            hostname: 'WIN-ONLY',
+            platform: 'win32',
+            arch: 'x64',
+            version: '3.6.3',
+            role: 'local',
+            labels: [],
+            acceptingWork: true,
+            capabilities: [],
+            activeTurnIds: [],
+            connectedAt: '2026-12-01T00:00:00.000Z',
+            lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+            selfUpdateSupported: true,
+          },
+        ]}
+        latestRelease={{
+          tag: 'v3.6.4',
+          version: '3.6.4',
+          assets: [
+            {
+              target: 'linux-x64',
+              filename: 'agentmesh-runner-linux-x64',
+              downloadUrl: 'https://github.com/ckchessmaster/agent-mesh/releases/download/v3.6.4/agentmesh-runner-linux-x64',
+            },
+          ],
+        }}
+        onTriggerRunnerUpdate={vi.fn(async () => {})}
+      />,
+    );
+    expect(mismatchHtml).not.toContain('Update to v3.6.4');
+  });
 });

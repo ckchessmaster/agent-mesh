@@ -1479,4 +1479,158 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     expect(cu2.status).toBe('completed');
     expect(timeline.indexOf('start:turn-cu-2')).toBeGreaterThan(timeline.indexOf('end:turn-cu-1'));
   });
+
+  it('reconciles keep-awake on sync_runner_state, emits desktop_lock_alert on computerUse turns, and drains cleanly on update_runner', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-update-1',
+      RUNNER_ROLE: 'local',
+      RUNNER_KEEP_AWAKE: 'accepting_work',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    const keepAwakeCalls: boolean[] = [];
+    const mockSessionMonitor = {
+      isSupported: true,
+      setKeepAwake: vi.fn(async (enabled: boolean) => {
+        keepAwakeCalls.push(enabled);
+      }),
+      isDesktopLocked: vi.fn(async () => true),
+      dispose: vi.fn(async () => {}),
+    } as unknown as import('../desktop/win32-session.js').Win32SessionMonitor;
+
+    let releaseActiveTurn!: () => void;
+    const activeTurnGate = new Promise<void>((resolve) => {
+      releaseActiveTurn = resolve;
+    });
+    let markActiveStarted!: () => void;
+    const activeStarted = new Promise<void>((resolve) => {
+      markActiveStarted = resolve;
+    });
+
+    const turnExecutor: TurnExecutor = {
+      async executeTurn(req) {
+        if (req.turnId === 'turn-inflight') {
+          markActiveStarted();
+          await activeTurnGate;
+        }
+        return { status: 'completed', finalText: 'done' };
+      },
+    };
+
+    const downloadSpy = vi.fn(async ({ onProgress }) => {
+      onProgress?.(50);
+      onProgress?.(100);
+    });
+    const spawnHelperSpy = vi.fn(() => ({}) as import('node:child_process').ChildProcess);
+    const exitCodes: number[] = [];
+
+    daemon = new RunnerDaemon({
+      config,
+      turnExecutor,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+      sessionMonitor: mockSessionMonitor,
+      selfUpdateSupported: true,
+      execPath: path.join(testWorkspaceRoot, 'agentmesh-runner-win32-x64.exe'),
+      downloadAndVerifyBinaryImpl: downloadSpy as unknown as typeof import('../updater/self-updater.js').downloadAndVerifyBinary,
+      spawnDetachedApplyHelperImpl: spawnHelperSpy,
+      exitProcessImpl: (code) => exitCodes.push(code),
+    });
+    daemon.start();
+
+    const hello = await server.waitForMessage('runner_hello');
+    expect(hello.selfUpdateSupported).toBe(true);
+    expect(hello.desktopLocked).toBe(true);
+    expect(hello.arch).toBe(process.arch);
+
+    // Server enables acceptingWork -> keep-awake enabled
+    server.sendToLatest({ type: 'sync_runner_state', acceptingWork: true });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(keepAwakeCalls).toContain(true);
+
+    // Dispatch a computerUse turn while locked -> emits desktop_lock_alert
+    server.sendToLatest({
+      type: 'dispatch_turn',
+      requestId: 'req-inflight',
+      sessionId: 'sess-lock',
+      turnId: 'turn-inflight',
+      worktreePath: path.join(testWorkspaceRoot, 's-lock'),
+      harness: 'claude',
+      accountId: 'claude-1',
+      model: 'claude-sonnet-4-5',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'Check desktop',
+      attachmentPaths: [],
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+      computerUse: true,
+    });
+    await activeStarted;
+    const lockAlert = await server.waitForMessage('desktop_lock_alert');
+    expect(lockAlert.sessionId).toBe('sess-lock');
+    expect(lockAlert.turnId).toBe('turn-inflight');
+
+    // Server triggers update_runner while turn-inflight is active -> enters draining and rejects new dispatches
+    server.sendToLatest({
+      type: 'update_runner',
+      requestId: 'upd-req-1',
+      targetVersion: '3.6.4',
+      downloadUrl: 'https://github.com/ckchessmaster/agent-mesh/releases/download/v3.6.4/agentmesh-runner-win32-x64.exe',
+      sha256: 'a'.repeat(64),
+      force: false,
+    });
+
+    const drainingMsg = await server.waitForMessage(
+      'runner_update_status',
+      (m) => m.state === 'draining',
+    );
+    expect(drainingMsg.targetVersion).toBe('3.6.4');
+    expect(exitCodes).toEqual([]); // Waiting on turn-inflight
+
+    // New turn dispatched while draining is rejected immediately
+    server.sendToLatest({
+      type: 'dispatch_turn',
+      requestId: 'req-rejected',
+      sessionId: 'sess-2',
+      turnId: 'turn-rejected',
+      worktreePath: path.join(testWorkspaceRoot, 's2'),
+      harness: 'claude',
+      accountId: 'claude-1',
+      model: 'claude-sonnet-4-5',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'Too late',
+      attachmentPaths: [],
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+    });
+    const rejectedRes = await server.waitForMessage(
+      'turn_result',
+      (m) => m.turnId === 'turn-rejected',
+    );
+    expect(rejectedRes.status).toBe('failed');
+    expect(rejectedRes.errorCode).toBe('RUNNER_DRAINING_FOR_UPDATE');
+
+    // Finish in-flight turn -> helper spawns, restarting emitted, process exits 0
+    releaseActiveTurn();
+    const restartingMsg = await server.waitForMessage(
+      'runner_update_status',
+      (m) => m.state === 'restarting',
+    );
+    expect(restartingMsg.targetVersion).toBe('3.6.4');
+
+    await new Promise((r) => setTimeout(r, 250));
+    expect(downloadSpy).toHaveBeenCalledTimes(1);
+    expect(spawnHelperSpy).toHaveBeenCalledTimes(1);
+    expect(exitCodes).toEqual([0]);
+    expect(mockSessionMonitor.dispose).toHaveBeenCalled();
+  });
 });

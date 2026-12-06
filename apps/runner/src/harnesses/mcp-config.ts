@@ -347,8 +347,10 @@ export function buildComputerUseSystemPrompt(opts: {
   if (opts.hasDesktop) {
     lines.push(
       '- Native Desktop (`agentmesh-desktop` MCP): ALWAYS prefer Windows UI Automation first (`list_windows` -> `focus_window` -> `get_ui_tree` -> `click_element` / `type_text` / `key_press` / `scroll`).',
+      '- Use `launch_app` to open GUI desktop applications directly on the interactive Windows desktop instead of spawning them from shell `run_command` (which may run inside an isolated sandbox desktop).',
       '- Use `screenshot` to capture visual verification (saved automatically to `.agentmesh/screenshots/` for the user).',
       '- Only use coordinate `click_at` as a fallback when `get_ui_tree` cannot expose the control (for example canvas or game viewports), and always provide a clear `fallbackReason`.',
+      '- If any desktop tool returns `DESKTOP_SESSION_LOCKED`, stop retrying input/screenshot calls and ask the user to unlock their Windows desktop.',
     );
   } else {
     lines.push(

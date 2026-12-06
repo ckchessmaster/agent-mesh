@@ -33,6 +33,12 @@ export const EnvSchema = z.object({
   RUNNER_SHARED_SECRET: optionalTrimmedString,
   RUNNER_TOKENS: optionalTrimmedString,
   RUNNER_MIN_FREE_DISK_MB: z.coerce.number().int().nonnegative().default(2048),
+  RUNNER_UPDATE_GITHUB_REPO: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+    z.string().trim().min(1).default('ckchessmaster/agent-mesh'),
+  ),
+  RUNNER_UPDATE_GITHUB_TOKEN: optionalTrimmedString,
+  RUNNER_UPDATE_CACHE_TTL_MS: z.coerce.number().int().nonnegative().default(300_000),
 
   OIDC_ISSUER: optionalUrlString,
   OIDC_AUDIENCE: optionalTrimmedString,
@@ -77,6 +83,9 @@ export interface AppConfig {
   runnerSharedSecret?: string;
   runnerTokens: RunnerTokenConfig[];
   runnerMinFreeDiskMb: number;
+  runnerUpdateGithubRepo: string;
+  runnerUpdateGithubToken?: string;
+  runnerUpdateCacheTtlMs: number;
 
   oidcIssuer?: string;
   oidcAudience?: string;
@@ -163,6 +172,9 @@ export function loadConfig(
     runnerSharedSecret: parsed.RUNNER_SHARED_SECRET,
     runnerTokens: parseRunnerTokensEnv(parsed.RUNNER_TOKENS),
     runnerMinFreeDiskMb: parsed.RUNNER_MIN_FREE_DISK_MB,
+    runnerUpdateGithubRepo: parsed.RUNNER_UPDATE_GITHUB_REPO,
+    runnerUpdateGithubToken: parsed.RUNNER_UPDATE_GITHUB_TOKEN,
+    runnerUpdateCacheTtlMs: parsed.RUNNER_UPDATE_CACHE_TTL_MS,
 
     oidcIssuer: parsed.OIDC_ISSUER,
     oidcAudience: parsed.OIDC_AUDIENCE,

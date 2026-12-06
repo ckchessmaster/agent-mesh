@@ -86,7 +86,22 @@ Alternative: place a shortcut to `agentmesh-runner-win32-x64.exe` (with **Start 
 
 ---
 
-## 6. Manual Updates
+## 6. Remote & Manual Updates
+
+### One-Click Remote Updates (Recommended)
+
+Standalone compiled runners (`agentmesh-runner-win32-x64.exe`) support remote updates directly from **Routing Console -> Runners**:
+
+1. The server resolves the latest GitHub Release (`agentmesh-runner-win32-x64.exe` and its `.sha256` checksum).
+2. When a newer version is available, an **Update to vX.Y.Z** button appears next to the runner.
+3. Clicking **Update** safely:
+   - Pauses `acceptingWork` and waits for any in-flight turns to finish (`draining`).
+   - Streams the release binary to `<exe>.new.exe` and enforces mandatory SHA-256 verification.
+   - Spawns a detached `--apply-update` helper from the staged binary, cleanly exits the old runner (`exit 0`), rotates the previous binary to `.bak`, swaps the new executable into place (preserving `.env`), and relaunches in the same directory/session.
+   - Automatically rolls back to `.bak` if the new binary crashes during its 5-second startup health window.
+   - Restores the runner's previous `acceptingWork` state once it reconnects on the new version.
+
+### Manual Updates
 
 1. Stop the running task or process (`Stop-ScheduledTask -TaskName "AgentMeshLocalRunner"` or `Ctrl+C`).
 2. Replace `agentmesh-runner-win32-x64.exe` with the newly built/downloaded executable (`.env` stays intact).
@@ -113,9 +128,16 @@ When a session has **Computer Use** enabled:
 
 - **Native Windows Desktop (`agentmesh-desktop` MCP, `win32` only)**:
   - Runs over stdio inside the runner executable (`--desktop-mcp-server`) backed by Windows UI Automation (`System.Windows.Automation`), `SendInput`, and `System.Drawing` screen capture.
+  - Agents are instructed to use `launch_app` to open GUI desktop applications directly on your interactive Windows desktop (`WinSta0\Default`) instead of shell commands that may run inside an isolated CLI sandbox.
   - Agents are instructed to use UIA first (`list_windows` -> `focus_window` -> `get_ui_tree` -> `click_element` / `type_text` / `key_press` / `scroll`).
   - `screenshot` saves PNGs into `<worktree>/.agentmesh/screenshots/` and returns MCP image content; AgentMesh automatically publishes those screenshots as `screenshot` artifacts visible inline in the chat timeline and Spec/Artifacts drawer.
   - `click_at` (coordinate fallback for canvas/game viewports without UIA trees) requires an explicit `fallbackReason` and can be disabled entirely by setting `RUNNER_DESKTOP_ALLOW_VISION_FALLBACK=false` in `.env`.
+- **Keep-Awake & Windows Lock Screen Handling**:
+  - `RUNNER_KEEP_AWAKE` controls Win32 `SetThreadExecutionState` (`ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED`) on a persistent worker thread:
+    - `accepting_work` *(default for `win32` `local` runners)*: prevents idle display/sleep locks while **Accepting work** is enabled, and releases the request immediately when paused or stopped (manual `Win+L` and GPO inactivity locks are always respected).
+    - `computer_use`: only holds keep-awake while a `computerUse` turn is executing.
+    - `always` / `off`: always hold or never hold keep-awake.
+  - When Windows is locked, the runner reports `desktopLocked: true` (shown as a **Desktop Locked** badge in **Runners**), `agentmesh-desktop` returns a structured `DESKTOP_SESSION_LOCKED` error instead of raw GDI exceptions, and `computerUse` turns trigger a rate-limited Web Push alert reminding you to unlock Windows.
 - **Browser Automation (`playwright` MCP)**:
   - Launches `@playwright/mcp` against an isolated persistent automation profile under `<STATE_ROOT>\browser-profiles\<sessionId>` (never your personal Edge/Chrome profile).
   - Runs **headed** by default so you can watch actions on screen; set `RUNNER_PLAYWRIGHT_HEADLESS=true` to run headless, or `RUNNER_PLAYWRIGHT_MCP_COMMAND` to override the launcher command.

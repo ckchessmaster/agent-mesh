@@ -63,6 +63,13 @@ export interface DesktopScreenshotResult {
   mimeType: 'image/png';
 }
 
+export interface DesktopLaunchAppResult {
+  pid: number | null;
+  executable: string;
+  window?: DesktopWindowInfo | null;
+  desktopLocked: boolean;
+}
+
 /**
  * Platform-agnostic native desktop automation contract.
  * Windows implements UI Automation + Win32 input (`Win32UiaDesktopController`);
@@ -131,6 +138,15 @@ export interface DesktopController {
     region?: DesktopBounds;
   }): Promise<DesktopScreenshotResult>;
 
+  launchApp(opts: {
+    executable: string;
+    args?: string[];
+    workingDirectory?: string;
+    waitForWindowMs?: number;
+  }): Promise<DesktopLaunchAppResult>;
+
+  isDesktopLocked(): Promise<boolean>;
+
   dispose(): Promise<void>;
 }
 
@@ -184,6 +200,14 @@ export class UnsupportedDesktopController implements DesktopController {
 
   async screenshot(): Promise<DesktopScreenshotResult> {
     this.unsupported('screenshot');
+  }
+
+  async launchApp(): Promise<DesktopLaunchAppResult> {
+    this.unsupported('launch_app');
+  }
+
+  async isDesktopLocked(): Promise<boolean> {
+    this.unsupported('is_desktop_locked');
   }
 
   async dispose(): Promise<void> {}

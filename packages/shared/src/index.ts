@@ -5,3 +5,4 @@ export * from './prompts/handoff.js';
 export * from './skills/builtin-skills.js';
 export * from './activity.js';
 export * from './provider-url.js';
+export * from './version.js';

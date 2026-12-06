@@ -39,6 +39,7 @@ server:
     defaultTimezone: "America/New_York"
     maxAttachmentBytes: 26214400
     runnerMinFreeDiskMb: 2048
+    runnerUpdateGithubRepo: "ckchessmaster/agent-mesh"
     corsOrigin: ""
     oidc:
       # Authentik OIDC issuer URL, e.g. "https://auth.local.chriskingdon.com/application/o/agent-mesh/"
