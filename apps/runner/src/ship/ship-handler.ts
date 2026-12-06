@@ -224,6 +224,14 @@ function extractFirstUrl(text: string): string | null {
   return match?.[0] ?? null;
 }
 
+function parseGitHubOwnerRepoFromRemote(remoteUrl?: string): { owner: string; repo: string } | null {
+  if (!remoteUrl) return null;
+  const trimmed = remoteUrl.trim().replace(/\.git$/i, '');
+  const match = /github\.com[:/]([^/]+)\/([^/]+)$/i.exec(trimmed);
+  if (!match?.[1] || !match[2]) return null;
+  return { owner: match[1], repo: match[2] };
+}
+
 function isEnoentError(err: unknown): boolean {
   return Boolean(
     err &&
@@ -594,7 +602,39 @@ async function handleCutRelease(ctx: ActionContext): Promise<ShipActionOutcome> 
 
   if (shouldCreateGhRelease) {
     const ghEnv = buildShipGhEnv(pat, baseEnv);
+    let isDraft = req.policy.draftGithubRelease ?? false;
+    if (req.policy.draftGithubRelease === undefined) {
+      const ghSlug = parseGitHubOwnerRepoFromRemote(req.repoRemoteUrl);
+      if (ghSlug) {
+        try {
+          const immRes = await execCommand(
+            'gh',
+            [
+              'api',
+              `repos/${ghSlug.owner}/${ghSlug.repo}/immutable-releases`,
+              '--jq',
+              '.enabled',
+            ],
+            {
+              cwd: worktreePath,
+              env: ghEnv,
+              timeoutMs: Math.min(timeoutMs, 15_000),
+              signal,
+            },
+          );
+          if (immRes.exitCode === 0 && immRes.stdout.trim() === 'true') {
+            isDraft = true;
+          }
+        } catch {
+          // Ignore probe errors (e.g. older gh / ENOENT / restricted permissions)
+        }
+      }
+    }
+
     const ghArgs = ['release', 'create', nextTag, '--title', nextTag];
+    if (isDraft) {
+      ghArgs.push('--draft');
+    }
     if (req.releaseNotes?.trim()) {
       ghArgs.push('--notes', req.releaseNotes.trim());
     } else {

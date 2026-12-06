@@ -306,8 +306,7 @@ export function RunnersPanel({
               const runnerTarget = `${runner.platform}-${runner.arch ?? 'x64'}`.toLowerCase();
               const hasMatchingAsset = Boolean(
                 latestRelease &&
-                  (latestRelease.assets.length === 0 ||
-                    latestRelease.assets.some((a) => a.target.toLowerCase() === runnerTarget)),
+                  latestRelease.assets.some((a) => a.target.toLowerCase() === runnerTarget),
               );
               const hasNewerRelease = Boolean(
                 runner.selfUpdateSupported &&

@@ -467,4 +467,57 @@ describe('createRunnerShipHandler', () => {
     expect(ghRelCall?.env?.GH_TOKEN).toBe('ghp_from_rpc_rel');
     expect(ghRelCall?.env?.COPILOT_GITHUB_TOKEN).toBeUndefined();
   });
+
+  it('creates a draft GitHub Release when repository immutable-releases is enabled', async () => {
+    const ghCalls: string[][] = [];
+    const execCommand: ShipCommandRunner = async (cmd, args) => {
+      if (cmd === 'git' && args.includes('get-url')) {
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: 'https://github.com/ckingdon/agent-mesh.git\n',
+          stderr: '',
+          timedOut: false,
+          aborted: false,
+        };
+      }
+      if (cmd === 'git' && args.includes('--list')) {
+        return { exitCode: 0, signal: null, stdout: 'v0.1.0\n', stderr: '', timedOut: false, aborted: false };
+      }
+      if (cmd === 'git' && args.includes('rev-parse')) {
+        return { exitCode: 0, signal: null, stdout: 'deadbeef\n', stderr: '', timedOut: false, aborted: false };
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1]?.includes('/immutable-releases')) {
+        ghCalls.push([...args]);
+        return { exitCode: 0, signal: null, stdout: 'true\n', stderr: '', timedOut: false, aborted: false };
+      }
+      if (cmd === 'gh' && args[0] === 'release' && args[1] === 'create') {
+        ghCalls.push([...args]);
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: 'https://github.com/ckingdon/agent-mesh/releases/tag/v0.1.1\n',
+          stderr: '',
+          timedOut: false,
+          aborted: false,
+        };
+      }
+      return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+    };
+
+    const handler = createRunnerShipHandler({ execCommand, getRepoPat: () => 'ghp_test' });
+    const outcome = await handler(
+      makeShipRequest({
+        action: 'create_release',
+        repoRemoteUrl: 'https://github.com/ckingdon/agent-mesh.git',
+        policy: ShipPolicySchema.parse({ mode: 'merge_and_release', createGithubRelease: true }),
+      }),
+      makeMockWorktreeManager(),
+      new AbortController().signal,
+    );
+
+    expect(outcome.exitCode).toBe(0);
+    const createCall = ghCalls.find((args) => args[0] === 'release' && args[1] === 'create');
+    expect(createCall).toContain('--draft');
+  });
 });

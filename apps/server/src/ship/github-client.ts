@@ -478,17 +478,33 @@ export class GitHubClient {
     );
   }
 
+  async areImmutableReleasesEnabled(owner: string, repo: string): Promise<boolean> {
+    try {
+      const { data } = await this.requestJson<{ enabled?: boolean }>(
+        'GET',
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/immutable-releases`,
+      );
+      return Boolean(data?.enabled);
+    } catch {
+      return false;
+    }
+  }
+
   async createGitHubRelease(
     owner: string,
     repo: string,
     tagName: string,
     targetCommitish?: string,
     notes?: string,
+    options?: { draft?: boolean },
   ): Promise<GitHubReleaseResult> {
     const body: Record<string, unknown> = {
       tag_name: tagName,
       name: tagName,
     };
+    if (options?.draft) {
+      body.draft = true;
+    }
     if (targetCommitish) {
       body.target_commitish = targetCommitish;
     }

@@ -169,6 +169,9 @@ function resolveEffectiveShipPolicy(
     ...(overrides.createGithubRelease !== undefined
       ? { createGithubRelease: overrides.createGithubRelease }
       : {}),
+    ...(overrides.draftGithubRelease !== undefined
+      ? { draftGithubRelease: overrides.draftGithubRelease }
+      : {}),
     ...(overrides.releaseBranch !== undefined ? { releaseBranch: overrides.releaseBranch } : {}),
   };
 
@@ -1131,12 +1134,26 @@ export class ShipRunner {
       try {
         const github = await this.getGitHubClient(repo);
         const { owner, repo: repoName } = parseGitHubOwnerRepo(repo.cloneUrl);
-        const createdRelease = await github.createGitHubRelease(
-          owner,
-          repoName,
-          releaseTag,
-          parsed?.targetCommitish,
-        );
+        const shouldDraft =
+          policy.draftGithubRelease ??
+          (typeof github.areImmutableReleasesEnabled === 'function'
+            ? await github.areImmutableReleasesEnabled(owner, repoName)
+            : false);
+        const createdRelease = shouldDraft
+          ? await github.createGitHubRelease(
+              owner,
+              repoName,
+              releaseTag,
+              parsed?.targetCommitish,
+              undefined,
+              { draft: true },
+            )
+          : await github.createGitHubRelease(
+              owner,
+              repoName,
+              releaseTag,
+              parsed?.targetCommitish,
+            );
         releaseUrl = sanitizeOptionalUrl(createdRelease.htmlUrl);
       } catch (err) {
         return this.failRun(
