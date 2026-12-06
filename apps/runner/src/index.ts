@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { HarnessTypeSchema, type RunnerToServerMessage } from '@agentmesh/shared';
 import {
   parseDesktopMcpCliArgs,
@@ -112,43 +112,96 @@ export function createRunnerHello(runnerId: string): RunnerToServerMessage {
   };
 }
 
-function detectIsEntryPoint(): boolean {
-  try {
-    const sea = createRequire(import.meta.url)('node:sea') as { isSea?: () => boolean };
-    if (typeof sea?.isSea === 'function' && sea.isSea()) {
-      return true;
-    }
-  } catch {
-    // node:sea unavailable or not running inside Node SEA
-  }
+declare const __AGENTMESH_STANDALONE_BINARY__: boolean | undefined;
 
-  const meta = import.meta as ImportMeta & { main?: boolean };
-  if (typeof meta.main === 'boolean') {
-    return meta.main;
-  }
-
-  return (
-    typeof process.argv[1] === 'string' &&
-    import.meta.url === pathToFileURL(process.argv[1]).href
-  );
+export interface DetectEntryPointOptions {
+  standaloneBinary?: boolean;
+  isSea?: boolean;
+  argv1?: string;
+  metaMain?: boolean;
+  metaUrl?: string;
+  platform?: NodeJS.Platform;
 }
 
-const isEntryPoint = detectIsEntryPoint();
+export function detectIsEntryPoint(options: DetectEntryPointOptions = {}): boolean {
+  const standalone =
+    options.standaloneBinary ??
+    (typeof __AGENTMESH_STANDALONE_BINARY__ === 'boolean' && __AGENTMESH_STANDALONE_BINARY__);
+  if (standalone) {
+    return true;
+  }
 
-if (isEntryPoint) {
-  if (process.argv.includes('--desktop-mcp-server')) {
-    const mcpArgs = parseDesktopMcpCliArgs(process.argv.slice(2));
+  if (options.isSea === true) {
+    return true;
+  }
+  if (options.isSea === undefined) {
+    try {
+      const sea = createRequire(import.meta.url)('node:sea') as { isSea?: () => boolean };
+      if (typeof sea?.isSea === 'function' && sea.isSea()) {
+        return true;
+      }
+    } catch {
+      // node:sea unavailable or not running inside Node SEA
+    }
+  }
+
+  const argv1 = options.argv1 ?? process.argv[1];
+  if (typeof argv1 === 'string' && /(?:^|[\\/])(?:\$bunfs|~BUN)(?:[\\/]|$)/i.test(argv1)) {
+    return true;
+  }
+
+  if (options.metaMain !== undefined) {
+    return options.metaMain;
+  }
+  if (options.metaUrl === undefined && options.argv1 === undefined) {
+    const metaMain = (import.meta as ImportMeta & { main?: boolean }).main;
+    if (typeof metaMain === 'boolean') {
+      return metaMain;
+    }
+  }
+
+  if (typeof argv1 !== 'string' || !argv1) {
+    return false;
+  }
+
+  const metaUrl = options.metaUrl ?? import.meta.url;
+  try {
+    const metaPath = path.resolve(fileURLToPath(metaUrl));
+    const argvPath = path.resolve(argv1);
+    const platform = options.platform ?? process.platform;
+    if (platform === 'win32') {
+      return metaPath.toLowerCase() === argvPath.toLowerCase();
+    }
+    return metaPath === argvPath;
+  } catch {
+    return metaUrl === pathToFileURL(argv1).href;
+  }
+}
+
+export async function runRunnerCli(argv: string[] = process.argv): Promise<void> {
+  if (argv.includes('--desktop-mcp-server')) {
+    const mcpArgs = parseDesktopMcpCliArgs(argv.slice(2));
     await runDesktopMcpServerStdio({
       worktreePath: mcpArgs.worktreePath,
       allowVisionFallback: mcpArgs.allowVisionFallback,
     });
     process.exit(0);
+    return;
   }
 
-  loadEnvFileIfPresent([
+  const envCandidates = [
     path.join(path.dirname(process.execPath), '.env'),
     path.resolve('.env'),
-  ]);
+  ];
+  const loadedEnvPath = loadEnvFileIfPresent(envCandidates);
+  if (loadedEnvPath) {
+    console.log(`[runner] Loaded environment from ${loadedEnvPath}`);
+  } else {
+    console.log(
+      `[runner] No .env file found (checked ${envCandidates.join(', ')}); using process environment`,
+    );
+  }
+
   const config = loadRunnerConfig();
   const runtime = createRunnerRuntime(config);
 
@@ -171,5 +224,13 @@ if (isEntryPoint) {
     `[runner] Starting AgentMesh v3 runner "${config.runnerId}" role=${config.role} labels=[${config.labels.join(',')}] -> ${config.serverWsUrl} (maxConcurrentTurns=${config.maxConcurrentTurns})`,
   );
   runtime.start();
+}
+
+if (detectIsEntryPoint()) {
+  void runRunnerCli().catch((err: unknown) => {
+    const message = err instanceof Error ? (err.stack ?? err.message) : String(err);
+    console.error(`[runner] Fatal startup error: ${message}`);
+    process.exit(1);
+  });
 }
 

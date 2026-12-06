@@ -6,13 +6,14 @@ Connect your Windows workstation (where Godot, Unity, Unreal, or local GPU tooli
 
 ## 1. Build or Download the Runner Executable
 
-Build the standalone Windows executable (`bun build --compile` primary, Node 22 SEA fallback):
+Download `agentmesh-runner-win32-x64.exe` (and its `.sha256` checksum) directly from the [GitHub Releases](../../releases) assets (or from the **AgentMesh Release Pipeline** workflow artifacts), **or** build the standalone Windows executable locally (`bun build --compile` primary, Node 22 SEA fallback):
 
-```bash
-npm run build:binary -w @agentmesh/runner -- --target=win32-x64
+```powershell
+npm ci
+node scripts/build-runner-binary.mjs --target=win32-x64
 ```
 
-This produces `apps/runner/dist/bin/agentmesh-runner-win32-x64.exe` (or download it from your release artifacts).
+This automatically builds `@agentmesh/shared` and produces `apps/runner/dist/bin/agentmesh-runner-win32-x64.exe` (pass `--version x.y.z` to stamp a specific version string).
 
 > For local source development instead of the compiled `.exe`, run `npm run dev -w @agentmesh/runner` with Node 22+.
 

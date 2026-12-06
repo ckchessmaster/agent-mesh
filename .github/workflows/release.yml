@@ -109,7 +109,72 @@ jobs:
             sleep 5
           done
 
-      - name: Create or Update GitHub Release
+  build-windows-runner:
+    name: Build Windows Local Runner Executable
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Determine Version
+        id: version
+        shell: pwsh
+        run: |
+          $rawTag = "${{ github.event.inputs.tag }}"
+          if (-not $rawTag) { $rawTag = "${{ github.ref_name }}" }
+          $version = $rawTag.TrimStart('v')
+          "TAG=$rawTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install Workspace Dependencies
+        run: npm ci --include=dev
+
+      - name: Build Windows Runner Binary
+        run: node scripts/build-runner-binary.mjs --target=win32-x64 --mode=bun --version "${{ steps.version.outputs.VERSION }}"
+
+      - name: Generate SHA256 Checksum
+        shell: pwsh
+        run: |
+          $binPath = "apps/runner/dist/bin/agentmesh-runner-win32-x64.exe"
+          $hash = (Get-FileHash -Path $binPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  agentmesh-runner-win32-x64.exe" | Out-File -FilePath "$binPath.sha256" -Encoding ascii -NoNewline
+
+      - name: Upload Windows Runner Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentmesh-runner-win32-x64
+          path: |
+            apps/runner/dist/bin/agentmesh-runner-win32-x64.exe
+            apps/runner/dist/bin/agentmesh-runner-win32-x64.exe.sha256
+          if-no-files-found: error
+
+  publish-github-release:
+    name: Create GitHub Release & Attach Runner Binary
+    needs: [publish-containers-and-helm, build-windows-runner]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine Tag
+        id: version
+        run: |
+          RAW_TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "TAG=${RAW_TAG}" >> $GITHUB_OUTPUT
+
+      - name: Download Windows Runner Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: agentmesh-runner-win32-x64
+          path: release-assets
+
+      - name: Create or Update GitHub Release & Upload Assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.version.outputs.TAG }}
@@ -119,3 +184,7 @@ jobs:
               --title "AgentMesh ${TAG}" \
               --generate-notes
           fi
+          gh release upload "$TAG" \
+            release-assets/agentmesh-runner-win32-x64.exe \
+            release-assets/agentmesh-runner-win32-x64.exe.sha256 \
+            --clobber

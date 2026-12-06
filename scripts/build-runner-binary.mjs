@@ -7,7 +7,7 @@
  * and injects it into a `node` binary copy with `postject`.
  *
  * Usage:
- *   node scripts/build-runner-binary.mjs [--target win32-x64] [--mode auto|bun|sea] [--outfile path] [--dry-run]
+ *   node scripts/build-runner-binary.mjs [--target win32-x64] [--mode auto|bun|sea] [--outfile path] [--version x.y.z] [--dry-run]
  */
 
 import { spawnSync } from 'node:child_process';
@@ -22,7 +22,8 @@ const runnerDir = path.join(repoRoot, 'apps', 'runner');
 const runnerPkg = JSON.parse(
   fs.readFileSync(path.join(runnerDir, 'package.json'), 'utf8'),
 );
-const runnerVersion = String(runnerPkg.version ?? '3.0.0');
+const defaultRunnerVersion =
+  process.env.RUNNER_VERSION?.trim() || String(runnerPkg.version ?? '3.0.0');
 
 const BUN_TARGETS = {
   'win32-x64': 'bun-windows-x64',
@@ -36,6 +37,7 @@ function parseArgs(argv) {
     target: 'win32-x64',
     mode: 'auto',
     outfile: '',
+    version: defaultRunnerVersion,
     nodeBinary: process.execPath,
     dryRun: false,
   };
@@ -56,17 +58,26 @@ function parseArgs(argv) {
       opts.outfile = argv[++i];
     } else if (arg.startsWith('--outfile=')) {
       opts.outfile = arg.slice('--outfile='.length);
+    } else if (arg === '--version' && argv[i + 1]) {
+      opts.version = argv[++i];
+    } else if (arg.startsWith('--version=')) {
+      opts.version = arg.slice('--version='.length);
     } else if (arg === '--node-binary' && argv[i + 1]) {
       opts.nodeBinary = argv[++i];
     } else if (arg.startsWith('--node-binary=')) {
       opts.nodeBinary = arg.slice('--node-binary='.length);
     } else if (arg === '--help' || arg === '-h') {
       console.log(
-        'Usage: build-runner-binary.mjs [--target win32-x64|linux-x64|darwin-arm64|darwin-x64] [--mode auto|bun|sea] [--outfile path] [--node-binary path] [--dry-run]',
+        'Usage: build-runner-binary.mjs [--target win32-x64|linux-x64|darwin-arm64|darwin-x64] [--mode auto|bun|sea] [--outfile path] [--version x.y.z] [--node-binary path] [--dry-run]',
       );
       process.exit(0);
     }
   }
+
+  if (!opts.version || !opts.version.trim()) {
+    throw new Error('Runner --version must be a non-empty string.');
+  }
+  opts.version = opts.version.trim();
 
   if (!BUN_TARGETS[opts.target]) {
     throw new Error(
@@ -90,22 +101,46 @@ function parseArgs(argv) {
   return opts;
 }
 
+const useWinShell = process.platform === 'win32';
+
 function commandExists(cmd) {
-  const probe = spawnSync(cmd, ['--version'], { stdio: 'ignore' });
+  const probe = spawnSync(cmd, ['--version'], {
+    stdio: 'ignore',
+    shell: useWinShell,
+  });
   return probe.status === 0;
 }
 
 function runStep(cmd, args, cwd, dryRun) {
-  const rendered = `${cmd} ${args.join(' ')}`;
+  const useShell = useWinShell && (cmd === 'npm' || cmd === 'npx');
+  const formatArg = (arg) =>
+    useShell && (/"/.test(arg) || /\s/.test(arg))
+      ? `"${arg.replace(/"/g, '\\"')}"`
+      : arg;
+  const rendered = `${cmd} ${args.map(formatArg).join(' ')}`;
   console.log(`[build-runner-binary] ${dryRun ? '(dry-run) ' : ''}${rendered}`);
   if (dryRun) return;
-  const res = spawnSync(cmd, args, { cwd, stdio: 'inherit' });
+  const res = spawnSync(cmd, useShell ? args.map(formatArg) : args, {
+    cwd,
+    stdio: 'inherit',
+    shell: useShell,
+  });
   if (res.status !== 0) {
     throw new Error(`Command failed with exit code ${res.status ?? 1}: ${rendered}`);
   }
 }
 
+function ensureSharedBuilt(opts) {
+  if (!opts.dryRun && !fs.existsSync(path.join(repoRoot, 'node_modules', '@agentmesh', 'shared'))) {
+    throw new Error(
+      'Workspace dependencies are not installed (missing node_modules/@agentmesh/shared). Run "npm ci" from the repository root first.',
+    );
+  }
+  runStep('npm', ['run', 'build', '-w', '@agentmesh/shared'], repoRoot, opts.dryRun);
+}
+
 function buildWithBun(opts) {
+  ensureSharedBuilt(opts);
   const entry = path.join(runnerDir, 'src', 'index.ts');
   const args = [
     'build',
@@ -113,7 +148,8 @@ function buildWithBun(opts) {
     '--compile',
     `--target=${BUN_TARGETS[opts.target]}`,
     `--outfile=${opts.outfile}`,
-    `--define=__AGENTMESH_RUNNER_VERSION__=${JSON.stringify(runnerVersion)}`,
+    `--define=__AGENTMESH_RUNNER_VERSION__=${JSON.stringify(opts.version)}`,
+    '--define=__AGENTMESH_STANDALONE_BINARY__=true',
   ];
   if (!opts.dryRun) {
     fs.mkdirSync(path.dirname(opts.outfile), { recursive: true });
@@ -139,12 +175,7 @@ function buildWithNodeSea(opts) {
     fs.mkdirSync(path.dirname(opts.outfile), { recursive: true });
   }
 
-  runStep(
-    'npm',
-    ['run', 'build', '-w', '@agentmesh/shared'],
-    repoRoot,
-    opts.dryRun,
-  );
+  ensureSharedBuilt(opts);
   runStep(
     'npx',
     [
@@ -155,7 +186,8 @@ function buildWithNodeSea(opts) {
       '--format=cjs',
       '--target=node22',
       `--outfile=${bundlePath}`,
-      `--define:__AGENTMESH_RUNNER_VERSION__=${JSON.stringify(runnerVersion)}`,
+      `--define:__AGENTMESH_RUNNER_VERSION__=${JSON.stringify(opts.version)}`,
+      '--define:__AGENTMESH_STANDALONE_BINARY__=true',
     ],
     repoRoot,
     opts.dryRun,
@@ -213,7 +245,7 @@ function main() {
   }
 
   console.log(
-    `[build-runner-binary] Building @agentmesh/runner v${runnerVersion} target=${opts.target} mode=${mode} -> ${opts.outfile}`,
+    `[build-runner-binary] Building @agentmesh/runner v${opts.version} target=${opts.target} mode=${mode} -> ${opts.outfile}`,
   );
   if (mode === 'bun') {
     buildWithBun(opts);
