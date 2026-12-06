@@ -1360,4 +1360,123 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     expect(endA1Idx).toBeGreaterThanOrEqual(0);
     expect(startA2Idx).toBeGreaterThan(endA1Idx);
   });
+
+  it('serializes concurrent computerUse turns across different repos via the desktop turn lock', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-desktop-mutex',
+      RUNNER_ROLE: 'local',
+      RUNNER_LABELS: 'computer-use,windows',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      MAX_CONCURRENT_TURNS: '4',
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    const timeline: string[] = [];
+    let releaseFirstDesktopTurn!: () => void;
+    const firstTurnGate = new Promise<void>((resolve) => {
+      releaseFirstDesktopTurn = resolve;
+    });
+    let markFirstStarted!: () => void;
+    const firstTurnStarted = new Promise<void>((resolve) => {
+      markFirstStarted = resolve;
+    });
+
+    const turnExecutor: TurnExecutor = {
+      async executeTurn(req: TurnExecutionRequest) {
+        timeline.push(`start:${req.turnId}`);
+        if (req.turnId === 'turn-cu-1') {
+          markFirstStarted();
+          await firstTurnGate;
+        }
+        timeline.push(`end:${req.turnId}`);
+        return { status: 'completed', finalText: `done:${req.turnId}` };
+      },
+    };
+
+    daemon = new RunnerDaemon({
+      config,
+      turnExecutor,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest({
+      type: 'dispatch_turn',
+      requestId: 'req-cu-1',
+      sessionId: 'sess-cu-1',
+      turnId: 'turn-cu-1',
+      worktreePath: path.join(testWorkspaceRoot, 's1'),
+      harness: 'claude',
+      accountId: 'claude-1',
+      model: 'claude-sonnet-4-5',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'Desktop task 1',
+      attachmentPaths: [],
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+      computerUse: true,
+    });
+    await firstTurnStarted;
+
+    // Second computerUse turn on a different repo/session must wait for turn-cu-1
+    server.sendToLatest({
+      type: 'dispatch_turn',
+      requestId: 'req-cu-2',
+      sessionId: 'sess-cu-2',
+      turnId: 'turn-cu-2',
+      worktreePath: path.join(testWorkspaceRoot, 's2'),
+      harness: 'claude',
+      accountId: 'claude-1',
+      model: 'claude-sonnet-4-5',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'Desktop task 2',
+      attachmentPaths: [],
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+      computerUse: true,
+    });
+
+    // Non-computerUse turn runs concurrently without waiting on the desktop lock
+    server.sendToLatest({
+      type: 'dispatch_turn',
+      requestId: 'req-plain',
+      sessionId: 'sess-plain',
+      turnId: 'turn-plain',
+      worktreePath: path.join(testWorkspaceRoot, 'plain'),
+      harness: 'claude',
+      accountId: 'claude-1',
+      model: 'claude-sonnet-4-5',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'Plain task',
+      attachmentPaths: [],
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+      computerUse: false,
+    });
+
+    const plainRes = await server.waitForMessage('turn_result', (m) => m.turnId === 'turn-plain');
+    expect(plainRes.status).toBe('completed');
+    expect(timeline).not.toContain('start:turn-cu-2');
+
+    releaseFirstDesktopTurn();
+    const [cu1, cu2] = await Promise.all([
+      server.waitForMessage('turn_result', (m) => m.turnId === 'turn-cu-1'),
+      server.waitForMessage('turn_result', (m) => m.turnId === 'turn-cu-2'),
+    ]);
+    expect(cu1.status).toBe('completed');
+    expect(cu2.status).toBe('completed');
+    expect(timeline.indexOf('start:turn-cu-2')).toBeGreaterThan(timeline.indexOf('end:turn-cu-1'));
+  });
 });

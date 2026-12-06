@@ -25,10 +25,25 @@ export class RunnerTokenConflictError extends Error {
 export interface RunnerTokenStore {
   list(): Promise<RunnerTokenDto[]>;
   getById(id: string): Promise<RunnerTokenDto | null>;
-  create(name: string): Promise<CreateRunnerTokenResult>;
+  create(name: string, labels?: string[] | null): Promise<CreateRunnerTokenResult>;
+  updateLabels(id: string, labels: string[] | null): Promise<RunnerTokenDto | null>;
   delete(id: string): Promise<boolean>;
   verifyToken(rawToken: string): Promise<RunnerTokenDto | null>;
   recordUsage(id: string, runnerId: string): Promise<void>;
+}
+
+function normalizeTokenLabels(labels: readonly string[] | null | undefined): string[] | null {
+  if (labels === undefined || labels === null) return null;
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const label of labels) {
+    const trimmed = label.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      normalized.push(trimmed);
+    }
+  }
+  return normalized;
 }
 
 function hashRunnerToken(rawToken: string): string {
@@ -53,6 +68,7 @@ function rowToDto(row: RunnerTokenRow): RunnerTokenDto {
     id: row.id,
     name: row.name,
     tokenPrefix: row.tokenPrefix,
+    labels: row.labels ?? null,
     lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : null,
     lastRunnerId: row.lastRunnerId ?? null,
     createdAt: row.createdAt.toISOString(),
@@ -85,11 +101,12 @@ export class DrizzleRunnerTokenStore implements RunnerTokenStore {
     return rows[0] ? rowToDto(rows[0]) : null;
   }
 
-  async create(name: string): Promise<CreateRunnerTokenResult> {
+  async create(name: string, labels?: string[] | null): Promise<CreateRunnerTokenResult> {
     const trimmedName = name.trim();
     const id = `rtok_${randomUUID()}`;
     const now = new Date();
     const { token, tokenHash, tokenPrefix } = generateRunnerToken();
+    const normalizedLabels = normalizeTokenLabels(labels);
 
     try {
       const inserted = await this.db
@@ -99,6 +116,7 @@ export class DrizzleRunnerTokenStore implements RunnerTokenStore {
           name: trimmedName,
           tokenHash,
           tokenPrefix,
+          labels: normalizedLabels,
           lastUsedAt: null,
           lastRunnerId: null,
           createdAt: now,
@@ -119,6 +137,16 @@ export class DrizzleRunnerTokenStore implements RunnerTokenStore {
       }
       throw err;
     }
+  }
+
+  async updateLabels(id: string, labels: string[] | null): Promise<RunnerTokenDto | null> {
+    const normalizedLabels = normalizeTokenLabels(labels);
+    const updated = await this.db
+      .update(runnerTokens)
+      .set({ labels: normalizedLabels })
+      .where(eq(runnerTokens.id, id))
+      .returning();
+    return updated[0] ? rowToDto(updated[0]) : null;
   }
 
   async delete(id: string): Promise<boolean> {
@@ -170,7 +198,7 @@ export class InMemoryRunnerTokenStore implements RunnerTokenStore {
     return row ? rowToDto(row) : null;
   }
 
-  async create(name: string): Promise<CreateRunnerTokenResult> {
+  async create(name: string, labels?: string[] | null): Promise<CreateRunnerTokenResult> {
     const trimmedName = name.trim();
     for (const existing of this.items.values()) {
       if (existing.name.toLowerCase() === trimmedName.toLowerCase()) {
@@ -186,6 +214,7 @@ export class InMemoryRunnerTokenStore implements RunnerTokenStore {
       name: trimmedName,
       tokenHash,
       tokenPrefix,
+      labels: normalizeTokenLabels(labels),
       lastUsedAt: null,
       lastRunnerId: null,
       createdAt: now,
@@ -195,6 +224,13 @@ export class InMemoryRunnerTokenStore implements RunnerTokenStore {
       runnerToken: rowToDto(row),
       token,
     };
+  }
+
+  async updateLabels(id: string, labels: string[] | null): Promise<RunnerTokenDto | null> {
+    const existing = this.items.get(id);
+    if (!existing) return null;
+    existing.labels = normalizeTokenLabels(labels);
+    return rowToDto(existing);
   }
 
   async delete(id: string): Promise<boolean> {

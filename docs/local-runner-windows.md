@@ -91,3 +91,35 @@ Alternative: place a shortcut to `agentmesh-runner-win32-x64.exe` (with **Start 
 2. Replace `agentmesh-runner-win32-x64.exe` with the newly built/downloaded executable (`.env` stays intact).
 3. Restart the task (`Start-ScheduledTask -TaskName "AgentMeshLocalRunner"`).
 4. Confirm the updated `vX.Y.Z` string appears in the **Runners** panel.
+
+---
+
+## 7. Computer Use (Native Desktop & Browser Control)
+
+AgentMesh v3 can optionally let an agent inspect and control your native Windows desktop (UI Automation first, screenshot-driven vision fallback) alongside an isolated browser window via Playwright MCP.
+
+### Enabling `computer-use` on Your Local Runner
+
+1. **Label the runner**:
+   - Either add `computer-use` to `RUNNER_LABELS` in your runner `.env` (for example `RUNNER_LABELS=computer-use,windows,godot`), **or**
+   - Edit the token's labels remotely in the web UI: **Routing Console -> Runners -> Local Runner Tokens -> Edit labels** and add `computer-use` (takes effect immediately for connected runners without restarting the `.exe`; see [ADR: Runner Label System](./adr-runner-labels.md)).
+2. **Project routing**: Optionally add `computer-use` to **Required runner labels** in a project's **Context & Settings**. Any session with **Computer Use** enabled automatically appends `computer-use` to `requiredLabels` at dispatch time.
+3. **Un-pause the runner (Double Gate)**: Local runners always connect **Paused** (`acceptingWork: false`). Desktop/browser turns will not execute until you toggle **Accepting work** ON in **Runners** *and* enable **Computer Use** on the session (in New Session, Composer, or the Inspector **Context** tab).
+
+### How Desktop & Browser Tools Work
+
+When a session has **Computer Use** enabled:
+
+- **Native Windows Desktop (`agentmesh-desktop` MCP, `win32` only)**:
+  - Runs over stdio inside the runner executable (`--desktop-mcp-server`) backed by Windows UI Automation (`System.Windows.Automation`), `SendInput`, and `System.Drawing` screen capture.
+  - Agents are instructed to use UIA first (`list_windows` -> `focus_window` -> `get_ui_tree` -> `click_element` / `type_text` / `key_press` / `scroll`).
+  - `screenshot` saves PNGs into `<worktree>/.agentmesh/screenshots/` and returns MCP image content; AgentMesh automatically publishes those screenshots as `screenshot` artifacts visible inline in the chat timeline and Spec/Artifacts drawer.
+  - `click_at` (coordinate fallback for canvas/game viewports without UIA trees) requires an explicit `fallbackReason` and can be disabled entirely by setting `RUNNER_DESKTOP_ALLOW_VISION_FALLBACK=false` in `.env`.
+- **Browser Automation (`playwright` MCP)**:
+  - Launches `@playwright/mcp` against an isolated persistent automation profile under `<STATE_ROOT>\browser-profiles\<sessionId>` (never your personal Edge/Chrome profile).
+  - Runs **headed** by default so you can watch actions on screen; set `RUNNER_PLAYWRIGHT_HEADLESS=true` to run headless, or `RUNNER_PLAYWRIGHT_MCP_COMMAND` to override the launcher command.
+
+### Concurrency & Safety Notes
+
+- **Desktop turn serialization**: Concurrent `computerUse` turns on the same local runner are serialized by an in-daemon desktop mutex so two sessions never fight over the mouse/keyboard/display simultaneously (even across different repositories). Non-`computerUse` turns continue running concurrently up to `MAX_CONCURRENT_TURNS`.
+- **Scope & risk**: An enabled `computerUse` turn can see the active display and interact with any open desktop window in your logged-in Windows session. No credential vaulting is provided; keep local runners paused when unattended and only enable Computer Use per session when needed.

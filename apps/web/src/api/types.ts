@@ -545,6 +545,7 @@ export interface SessionDto {
   branchName: string | null;
   worktreePath: string | null;
   homelabContextEnabled: boolean;
+  computerUse: boolean;
   shipPolicy: Partial<ShipPolicy> | null;
   projectContextSelection: ProjectContextSelection;
   queuedPrompts: QueuedPromptItem[];
@@ -595,6 +596,7 @@ export interface CreateSessionInput {
   routingOverride?: string | null;
   branchName?: string | null;
   homelabContextEnabled?: boolean;
+  computerUse?: boolean;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
   initialMessage?: string;
@@ -696,6 +698,7 @@ export interface BatchDispatchInput {
   routingOverride?: string | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   homelabContextEnabled?: boolean;
+  computerUse?: boolean;
   autoStart?: boolean;
 }
 

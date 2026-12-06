@@ -10,6 +10,7 @@ import {
   Loader2,
   Lock,
   MessageSquare,
+  Monitor,
   Rocket,
   Send,
   Server,
@@ -46,6 +47,7 @@ export interface ComposerProps {
   onChangeMode: (mode: SessionMode) => Promise<void>;
   onChangeRouting: (routingOverride: string | null) => Promise<void>;
   onToggleHomelab: (enabled: boolean) => Promise<void>;
+  onToggleComputerUse?: (enabled: boolean) => Promise<void>;
   onCancel: () => Promise<void>;
 }
 
@@ -96,6 +98,7 @@ export function Composer({
   onChangeMode,
   onChangeRouting,
   onToggleHomelab,
+  onToggleComputerUse,
   onCancel,
 }: ComposerProps) {
   const [text, setText] = useState('');
@@ -435,6 +438,23 @@ export function Composer({
               <Server className="h-3.5 w-3.5 shrink-0" />
               <span>Homelab K8s (RO)</span>
             </button>
+
+            {/* Computer Use Toggle */}
+            {onToggleComputerUse && (
+              <button
+                type="button"
+                onClick={() => void onToggleComputerUse(!session.computerUse)}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
+                  session.computerUse
+                    ? 'border-amber-500/45 bg-amber-500/15 text-amber-300'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+                title="Opt-in: allow agent to view screen and control native desktop apps + isolated browser on a computer-use runner"
+              >
+                <Monitor className="h-3.5 w-3.5 shrink-0" />
+                <span>Computer Use</span>
+              </button>
+            )}
           </div>
 
           {modelMenuOpen && (

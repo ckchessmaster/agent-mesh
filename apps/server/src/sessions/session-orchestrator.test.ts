@@ -2403,4 +2403,101 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
 
     await app.close();
   });
+
+  it('threads computerUse flag, merges computer-use into requiredLabels, and persists screenshot artifacts', async () => {
+    const mockRunner = new MockRunnerDispatcher(async (input, opts) => {
+      await opts?.onEvent?.({
+        type: 'artifact_updated',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: new Date().toISOString(),
+        artifactId: `${input.sessionId}:screenshot:screenshots/notepad.png`,
+        kind: 'screenshot',
+        title: 'screenshots/notepad.png',
+        content: 'data:image/png;base64,iVBORw0KGgo=',
+        version: 1,
+      });
+      return {
+        type: 'turn_result',
+        requestId: 'req-cu',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'Captured screenshot of Notepad.',
+        durationMs: 35,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    await app.ready();
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const project = await app.ctx.projectStore.create({
+      name: 'Desktop QA',
+      requiredLabels: ['windows'],
+      repoIds: [repo.id],
+    });
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        projectId: project.id,
+        repoId: repo.id,
+        title: 'Desktop test',
+        mode: 'autopilot',
+        phase: 'implement',
+        computerUse: true,
+      },
+    });
+    expect(sessRes.statusCode).toBe(201);
+    const sessionId = sessRes.json().session.id as string;
+    expect(sessRes.json().session.computerUse).toBe(true);
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Open Notepad and take a screenshot' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    expect(mockRunner.dispatches).toHaveLength(1);
+    expect(mockRunner.dispatches[0]!.input.computerUse).toBe(true);
+    expect(mockRunner.dispatches[0]!.input.requiredLabels).toEqual([
+      'windows',
+      'computer-use',
+    ]);
+
+    const detail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    expect(detail.statusCode).toBe(200);
+    const screenshotArtifact = (
+      detail.json().artifacts as Array<{ name: string; kind: string; content: string }>
+    ).find((a) => a.kind === 'screenshot');
+    expect(screenshotArtifact).toMatchObject({
+      name: 'screenshots/notepad.png',
+      kind: 'screenshot',
+      content: 'data:image/png;base64,iVBORw0KGgo=',
+    });
+
+    // Toggling computerUse off via PATCH updates session state
+    const patchRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+      payload: { computerUse: false },
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json().session.computerUse).toBe(false);
+
+    await app.close();
+  });
 });

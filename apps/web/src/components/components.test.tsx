@@ -78,6 +78,7 @@ const sampleSession: SessionDto = {
   branchName: 'agentmesh/v3-pwa',
   worktreePath: '/worktrees/agent-mesh/sess-1',
   homelabContextEnabled: true,
+  computerUse: false,
   shipPolicy: { mode: 'auto_merge' },
   projectContextSelection: { fileIds: [], artifactIds: [], envKeys: [] },
   queuedPrompts: [],
@@ -1737,5 +1738,134 @@ describe('UI component render checks', () => {
     expect(html).toContain(
       'Off = agents work directly in one persistent checkout; good for game projects opened in an editor',
     );
+  });
+
+  it('renders RunnersPanel token label overrides, SideDrawer computerUse toggle + screenshot viewer, and ChatView screenshot gallery', () => {
+    const runnersHtml = renderToStaticMarkup(
+      <RunnersPanel
+        runners={[
+          {
+            runnerId: 'win-cu-1',
+            hostname: 'DESKTOP-CU',
+            platform: 'win32',
+            version: '3.7.0',
+            role: 'local',
+            labels: ['computer-use', 'windows'],
+            reportedLabels: ['godot'],
+            labelSource: 'token',
+            acceptingWork: true,
+            authTokenId: 'win-cu-pc',
+            capabilities: [{ harness: 'claude', available: true }],
+            activeTurnIds: [],
+            connectedAt: '2026-12-01T00:00:00.000Z',
+            lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+          },
+        ]}
+        runnerTokens={[
+          {
+            id: 'rtok_cu',
+            name: 'win-cu-pc',
+            tokenPrefix: 'amr_cu…',
+            labels: ['computer-use', 'windows'],
+            createdAt: '2026-12-01T00:00:00.000Z',
+          },
+        ]}
+        onUpdateRunnerToken={vi.fn(async () => ({
+          id: 'rtok_cu',
+          name: 'win-cu-pc',
+          tokenPrefix: 'amr_cu…',
+          labels: ['computer-use'],
+          createdAt: '2026-12-01T00:00:00.000Z',
+        }))}
+      />,
+    );
+    expect(runnersHtml).toContain('token override');
+    expect(runnersHtml).toContain('Edit labels');
+    expect(runnersHtml).toContain('computer-use');
+
+    const cuSession: SessionDto = {
+      ...sampleSession,
+      computerUse: true,
+    };
+
+    const contextDrawerHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="context"
+        onChangeTab={vi.fn()}
+        session={cuSession}
+        onToggleComputerUse={vi.fn(async () => {})}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={null}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(contextDrawerHtml).toContain('Computer Use (Desktop &amp; Browser)');
+    expect(contextDrawerHtml).toContain('aria-checked="true"');
+    expect(contextDrawerHtml).toContain('view your screen');
+
+    const screenshotArtifact = {
+      id: 'art-shot-1',
+      sessionId: cuSession.id,
+      name: 'screenshots/notepad.png',
+      kind: 'screenshot' as const,
+      content: 'data:image/png;base64,iVBORw0KGgo=',
+      version: 1,
+      updatedAt: '2026-12-06T12:00:00.000Z',
+    };
+
+    const specScreenshotHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="spec"
+        onChangeTab={vi.fn()}
+        session={cuSession}
+        artifacts={[screenshotArtifact]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={null}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(specScreenshotHtml).toContain('<img src="data:image/png;base64,iVBORw0KGgo="');
+    expect(specScreenshotHtml).toContain('Download');
+
+    const chatHtml = renderToStaticMarkup(
+      <ChatView
+        session={cuSession}
+        repo={sampleRepo}
+        reposCount={1}
+        messages={[]}
+        artifacts={[screenshotArtifact]}
+        streamState={createInitialStreamState()}
+        loading={false}
+        onQuickPrompt={vi.fn()}
+        onOpenNewSession={vi.fn()}
+        onOpenNewRepo={vi.fn()}
+        onOpenBatchDispatch={vi.fn()}
+      />,
+    );
+    expect(chatHtml).toContain('Captured Screenshots (1)');
+    expect(chatHtml).toContain('screenshots/notepad.png');
   });
 });

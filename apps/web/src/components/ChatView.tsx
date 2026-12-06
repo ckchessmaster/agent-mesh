@@ -32,7 +32,7 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
-import type { MessageDto, RepoDto, SessionDto } from '../api/types';
+import type { MessageDto, RepoDto, SessionArtifactDto, SessionDto } from '../api/types';
 import type { LiveNotice, LiveStreamState } from '../hooks/streamReducer';
 import {
   consolidateToolEvents,
@@ -54,6 +54,7 @@ export interface ChatViewProps {
   repo: RepoDto | null;
   reposCount: number;
   messages: MessageDto[];
+  artifacts?: SessionArtifactDto[];
   streamState: LiveStreamState;
   loading: boolean;
   isRunning?: boolean;
@@ -79,14 +80,72 @@ function resolveProviderName(
   return providerId;
 }
 
+function sanitizeJsonForPreview(val: unknown): unknown {
+  if (val === null || val === undefined) return val;
+  if (typeof val === 'string') {
+    if (val.length > 512 && /^[A-Za-z0-9+/=]+$/.test(val.slice(0, 128))) {
+      return `[base64 data omitted (${val.length} chars)]`;
+    }
+    return val;
+  }
+  if (Array.isArray(val)) {
+    return val.map(sanitizeJsonForPreview);
+  }
+  if (typeof val === 'object') {
+    const rec = val as Record<string, unknown>;
+    if (rec.type === 'image' && typeof rec.data === 'string') {
+      return {
+        ...rec,
+        data: `[image data omitted (${rec.data.length} chars)]`,
+      };
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      out[k] = sanitizeJsonForPreview(v);
+    }
+    return out;
+  }
+  return val;
+}
+
 function formatJsonPreview(val: unknown): string {
   if (val === undefined || val === null) return '';
   if (typeof val === 'string') return val;
   try {
-    return JSON.stringify(val, null, 2);
+    return JSON.stringify(sanitizeJsonForPreview(val), null, 2);
   } catch {
     return String(val);
   }
+}
+
+function extractMcpImagesFromOutput(
+  output: unknown,
+): Array<{ src: string; mimeType: string }> {
+  const candidates = Array.isArray(output)
+    ? output
+    : output &&
+        typeof output === 'object' &&
+        Array.isArray((output as { content?: unknown[] }).content)
+      ? (output as { content: unknown[] }).content
+      : [];
+  const images: Array<{ src: string; mimeType: string }> = [];
+  for (const item of candidates) {
+    if (
+      item &&
+      typeof item === 'object' &&
+      (item as { type?: unknown }).type === 'image' &&
+      typeof (item as { data?: unknown }).data === 'string'
+    ) {
+      const mime =
+        typeof (item as { mimeType?: unknown }).mimeType === 'string'
+          ? (item as { mimeType: string }).mimeType
+          : 'image/png';
+      const data = (item as { data: string }).data;
+      const src = data.startsWith('data:') ? data : `data:${mime};base64,${data}`;
+      images.push({ src, mimeType: mime });
+    }
+  }
+  return images;
 }
 
 function deriveLiveActivity(streamState: LiveStreamState): MessageActivityItem[] {
@@ -160,15 +219,18 @@ function ToolIcon({ toolName }: { toolName: string }) {
 function ToolCallRow({
   tool,
   compact = false,
+  onOpenLightbox,
 }: {
   tool: Pick<MessageActivityTool, 'toolName' | 'status' | 'input' | 'output' | 'error' | 'durationMs'>;
   compact?: boolean;
+  onOpenLightbox?: (src: string, filename: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const summary = useMemo(
     () => summarizeToolInput(tool.toolName, tool.input),
     [tool.toolName, tool.input],
   );
+  const mcpImages = useMemo(() => extractMcpImagesFromOutput(tool.output), [tool.output]);
   const hasDetails =
     tool.input !== undefined || tool.output !== undefined || Boolean(tool.error);
 
@@ -219,6 +281,25 @@ function ToolCallRow({
         </span>
       </button>
 
+      {mcpImages.length > 0 && (
+        <div className="flex flex-wrap gap-2 border-t border-[var(--border-subtle)]/50 px-3 py-2">
+          {mcpImages.map((img, idx) => (
+            <button
+              key={`${tool.toolName}-img-${idx}`}
+              type="button"
+              onClick={() => onOpenLightbox?.(img.src, `${tool.toolName}-${idx + 1}.png`)}
+              className="overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] transition hover:border-indigo-500/60"
+            >
+              <img
+                src={img.src}
+                alt={`${tool.toolName} screenshot`}
+                className="max-h-36 w-auto object-contain"
+              />
+            </button>
+          ))}
+        </div>
+      )}
+
       {expanded && hasDetails && (
         <div className="space-y-2 border-t border-[var(--border-subtle)]/70 px-3 py-2 font-mono text-[11px]">
           {tool.input !== undefined && (
@@ -252,7 +333,13 @@ function ToolCallRow({
   );
 }
 
-function ToolGroupRow({ group }: { group: DisplayActivityToolGroup }) {
+function ToolGroupRow({
+  group,
+  onOpenLightbox,
+}: {
+  group: DisplayActivityToolGroup;
+  onOpenLightbox?: (src: string, filename: string) => void;
+}) {
   const [expanded, setExpanded] = useState(false);
 
   const previewTargets = useMemo(() => {
@@ -294,7 +381,7 @@ function ToolGroupRow({ group }: { group: DisplayActivityToolGroup }) {
       {expanded && (
         <div className="space-y-1 border-t border-[var(--border-subtle)]/60 px-2 py-1.5 pl-4">
           {group.tools.map((tool) => (
-            <ToolCallRow key={tool.id} tool={tool} compact />
+            <ToolCallRow key={tool.id} tool={tool} compact onOpenLightbox={onOpenLightbox} />
           ))}
         </div>
       )}
@@ -349,11 +436,21 @@ function NoteRow({ note }: { note: MessageActivityNote }) {
   );
 }
 
-function ActivityEntryRow({ entry, streaming }: { entry: DisplayActivityEntry; streaming: boolean }) {
+function ActivityEntryRow({
+  entry,
+  streaming,
+  onOpenLightbox,
+}: {
+  entry: DisplayActivityEntry;
+  streaming: boolean;
+  onOpenLightbox?: (src: string, filename: string) => void;
+}) {
   if (entry.kind === 'note') return <NoteRow note={entry} />;
   if (entry.kind === 'thought') return <ThoughtRow thought={entry} streaming={streaming} />;
-  if (entry.kind === 'tool_group') return <ToolGroupRow group={entry} />;
-  return <ToolCallRow tool={entry} />;
+  if (entry.kind === 'tool_group') {
+    return <ToolGroupRow group={entry} onOpenLightbox={onOpenLightbox} />;
+  }
+  return <ToolCallRow tool={entry} onOpenLightbox={onOpenLightbox} />;
 }
 
 export interface ActivityBlockProps {
@@ -362,6 +459,7 @@ export interface ActivityBlockProps {
   durationMs?: number | null;
   turnStartedAt?: string | null;
   defaultExpanded?: boolean;
+  onOpenLightbox?: (src: string, filename: string) => void;
 }
 
 const STREAMING_PREVIEW_LIMIT = 4;
@@ -372,6 +470,7 @@ export function ActivityBlock({
   durationMs,
   turnStartedAt,
   defaultExpanded = false,
+  onOpenLightbox,
 }: ActivityBlockProps) {
   const [viewMode, setViewMode] = useState<'collapsed' | 'preview' | 'expanded'>(() => {
     if (defaultExpanded) return 'expanded';
@@ -516,7 +615,12 @@ export function ActivityBlock({
             </button>
           )}
           {visibleEntries.map((entry) => (
-            <ActivityEntryRow key={entry.id} entry={entry} streaming={streaming} />
+            <ActivityEntryRow
+              key={entry.id}
+              entry={entry}
+              streaming={streaming}
+              onOpenLightbox={onOpenLightbox}
+            />
           ))}
         </div>
       )}
@@ -563,6 +667,7 @@ export function ChatView({
   repo,
   reposCount,
   messages,
+  artifacts = [],
   streamState,
   loading,
   isRunning: isRunningProp,
@@ -816,6 +921,7 @@ export function ChatView({
                   items={messageActivity}
                   streaming={false}
                   durationMs={msg.turnDurationMs}
+                  onOpenLightbox={(src, filename) => setLightboxImage({ src, filename })}
                 />
 
                 {hasBubbleContent && (
@@ -877,6 +983,7 @@ export function ChatView({
                 items={liveActivity}
                 streaming={true}
                 turnStartedAt={streamState.turnStartedAt}
+                onOpenLightbox={(src, filename) => setLightboxImage({ src, filename })}
               />
 
               <div className="rounded-2xl rounded-tl-md border border-indigo-500/30 bg-[var(--bg-surface)] px-4 py-3 text-[var(--text-primary)]">
@@ -892,6 +999,43 @@ export function ChatView({
             </div>
           </div>
         )}
+
+        {/* Captured Screenshot Artifacts */}
+        {(() => {
+          const screenshotArtifacts = artifacts.filter(
+            (a) => a.kind === 'screenshot' || a.content.startsWith('data:image/'),
+          );
+          if (screenshotArtifacts.length === 0) return null;
+          return (
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+              <div className="mb-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                <span>Captured Screenshots ({screenshotArtifacts.length})</span>
+              </div>
+              <div className="flex flex-wrap gap-2.5">
+                {screenshotArtifacts.map((shot) => (
+                  <button
+                    key={shot.id}
+                    type="button"
+                    onClick={() =>
+                      setLightboxImage({ src: shot.content, filename: shot.name })
+                    }
+                    className="group overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-left transition hover:border-indigo-500/60"
+                    title={shot.name}
+                  >
+                    <img
+                      src={shot.content}
+                      alt={shot.name}
+                      className="h-28 w-44 object-cover"
+                    />
+                    <div className="max-w-[176px] truncate px-2 py-1 font-mono text-[10px] text-[var(--text-secondary)]">
+                      {shot.name}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Queued mid-flight steering prompts */}
         {session.queuedPrompts.length > 0 && (

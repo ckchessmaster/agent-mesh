@@ -145,6 +145,15 @@ function inferArtifactKind(name: string): ArtifactKind {
   if (lower.includes('handoff')) return 'handoff_brief';
   if (lower.includes('qa')) return 'qa_report';
   if (lower.includes('release')) return 'release_notes';
+  if (
+    lower.includes('screenshot') ||
+    lower.endsWith('.png') ||
+    lower.endsWith('.jpg') ||
+    lower.endsWith('.jpeg') ||
+    lower.endsWith('.webp')
+  ) {
+    return 'screenshot';
+  }
   return 'custom';
 }
 

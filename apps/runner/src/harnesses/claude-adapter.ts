@@ -80,7 +80,7 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
   readonly defaultBinary = 'claude';
 
   async buildInvocation(ctx: HarnessInvocationContext): Promise<HarnessInvocation> {
-    const { request, prompt, stateRoot, baseEnv, binaryOverride } = ctx;
+    const { request, prompt, stateRoot, baseEnv, binaryOverride, mcpConfig } = ctx;
     const command = binaryOverride ?? request.env?.CLAUDE_BIN ?? this.defaultBinary;
 
     const args: string[] = ['-p', '--output-format', 'stream-json', '--verbose'];
@@ -98,6 +98,15 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       args.push('--dangerously-skip-permissions');
     } else {
       args.push('--permission-mode', 'plan');
+    }
+
+    const strictMcpConfig =
+      (request.env?.AGENTMESH_STRICT_MCP_CONFIG ?? baseEnv.AGENTMESH_STRICT_MCP_CONFIG) === 'true';
+    if (mcpConfig?.claudeConfigPath) {
+      args.push('--mcp-config', mcpConfig.claudeConfigPath);
+      if (strictMcpConfig) {
+        args.push('--strict-mcp-config');
+      }
     }
 
     if (prompt.startsWith('-')) {

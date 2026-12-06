@@ -236,6 +236,41 @@ interface ConnectedRunner {
   socket: WebSocket;
   activeTurns: Set<string>;
   authTokenDbId?: string | null;
+  reportedLabels: string[];
+  tokenLabelsOverride: string[] | null;
+}
+
+function normalizeLabelList(labels: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const label of labels) {
+    const trimmed = label.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+/**
+ * Resolves effective runner labels by preferring a server-side token override
+ * (when non-null) over the runner's `.env` / hello baseline labels.
+ */
+export function resolveEffectiveRunnerLabels(
+  reportedLabels: readonly string[],
+  tokenLabelsOverride: readonly string[] | null | undefined,
+): { labels: string[]; labelSource: 'runner' | 'token' } {
+  if (tokenLabelsOverride !== null && tokenLabelsOverride !== undefined) {
+    return {
+      labels: normalizeLabelList(tokenLabelsOverride),
+      labelSource: 'token',
+    };
+  }
+  return {
+    labels: normalizeLabelList(reportedLabels),
+    labelSource: 'runner',
+  };
 }
 
 interface PendingRpc<T> {
@@ -415,6 +450,7 @@ export class RunnerHub implements RunnerDispatcher {
               this.attachSocket(socket, {
                 authTokenId: dbToken.name,
                 authTokenDbId: dbToken.id,
+                tokenLabelsOverride: dbToken.labels ?? null,
                 initialFrames: pendingFrames,
               });
               return;
@@ -475,12 +511,14 @@ export class RunnerHub implements RunnerDispatcher {
     meta: {
       authTokenId?: string | null;
       authTokenDbId?: string | null;
+      tokenLabelsOverride?: string[] | null;
       initialFrames?: RawData[];
     } = {},
   ): void {
     let boundRunnerId: string | null = null;
     const authTokenId = meta.authTokenId ?? null;
     const authTokenDbId = meta.authTokenDbId ?? null;
+    const tokenLabelsOverride = meta.tokenLabelsOverride ?? null;
 
     const processFrame = (rawData: RawData) => {
       let json: unknown;
@@ -500,7 +538,14 @@ export class RunnerHub implements RunnerDispatcher {
       if (message.type === 'runner_hello') {
         boundRunnerId = message.runnerId;
       }
-      this.handleMessage(socket, message, boundRunnerId, authTokenId, authTokenDbId);
+      this.handleMessage(
+        socket,
+        message,
+        boundRunnerId,
+        authTokenId,
+        authTokenDbId,
+        tokenLabelsOverride,
+      );
     };
 
     socket.on('message', processFrame);
@@ -539,12 +584,42 @@ export class RunnerHub implements RunnerDispatcher {
     return count;
   }
 
+  /**
+   * Updates effective labels for all connected runners authenticated with `tokenDbId`.
+   * Pass `null` to fall back to each runner's `.env` / `runner_hello` labels.
+   */
+  applyTokenLabelsOverride(
+    tokenDbId: string,
+    labels: string[] | null,
+  ): RunnerConnectionInfo[] {
+    const normalizedOverride =
+      labels === null ? null : normalizeLabelList(labels);
+    const updated: RunnerConnectionInfo[] = [];
+    for (const runner of this.runners.values()) {
+      if (runner.authTokenDbId !== tokenDbId) continue;
+      runner.tokenLabelsOverride = normalizedOverride;
+      const resolved = resolveEffectiveRunnerLabels(
+        runner.reportedLabels,
+        normalizedOverride,
+      );
+      runner.info.labels = resolved.labels;
+      runner.info.reportedLabels = [...runner.reportedLabels];
+      runner.info.labelSource = resolved.labelSource;
+      updated.push({
+        ...runner.info,
+        activeTurnIds: Array.from(runner.activeTurns),
+      });
+    }
+    return updated;
+  }
+
   private handleMessage(
     socket: WebSocket,
     message: RunnerToServerMessage,
     boundRunnerId: string | null,
     authTokenId: string | null = null,
     authTokenDbId: string | null = null,
+    tokenLabelsOverride: string[] | null = null,
   ): void {
     switch (message.type) {
       case 'runner_hello': {
@@ -558,8 +633,10 @@ export class RunnerHub implements RunnerDispatcher {
           }
         }
         const role: RunnerRole = message.role ?? 'pooled';
-        const labels = Array.from(
-          new Set((message.labels ?? []).map((l) => l.trim()).filter(Boolean)),
+        const reportedLabels = normalizeLabelList(message.labels ?? []);
+        const effective = resolveEffectiveRunnerLabels(
+          reportedLabels,
+          tokenLabelsOverride,
         );
         const acceptingWork = this.acceptingWorkMap.has(message.runnerId)
           ? this.acceptingWorkMap.get(message.runnerId)!
@@ -571,13 +648,18 @@ export class RunnerHub implements RunnerDispatcher {
           socket,
           activeTurns,
           authTokenDbId,
+          reportedLabels,
+          tokenLabelsOverride:
+            tokenLabelsOverride === null ? null : normalizeLabelList(tokenLabelsOverride),
           info: {
             runnerId: message.runnerId,
             hostname: message.hostname,
             platform: message.platform,
             version: message.version,
             role,
-            labels,
+            labels: effective.labels,
+            reportedLabels,
+            labelSource: effective.labelSource,
             acceptingWork,
             authTokenId,
             capabilities: message.capabilities,
@@ -599,7 +681,9 @@ export class RunnerHub implements RunnerDispatcher {
             platform: message.platform,
             version: message.version,
             role,
-            labels,
+            labels: effective.labels,
+            reportedLabels,
+            labelSource: effective.labelSource,
             acceptingWork,
             authTokenId,
           },

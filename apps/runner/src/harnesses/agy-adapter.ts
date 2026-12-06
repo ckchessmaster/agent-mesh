@@ -39,7 +39,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
   readonly defaultBinary = 'agy';
 
   async buildInvocation(ctx: HarnessInvocationContext): Promise<HarnessInvocation> {
-    const { request, prompt, stateRoot, baseEnv, binaryOverride } = ctx;
+    const { request, prompt, stateRoot, baseEnv, binaryOverride, mcpConfig } = ctx;
     const command = binaryOverride ?? request.env?.AGY_BIN ?? this.defaultBinary;
 
     const args: string[] = [];
@@ -67,6 +67,9 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
       AGENTMESH_TURN_ID: request.turnId,
       AGENTMESH_ACCOUNT_ID: request.accountId,
       AGENTMESH_HARNESS: this.harness,
+      ...(mcpConfig?.agyMcpConfigPath
+        ? { AGENTMESH_MCP_CONFIG_PATH: mcpConfig.agyMcpConfigPath }
+        : {}),
     };
 
     if (request.cliProfile?.trim()) {

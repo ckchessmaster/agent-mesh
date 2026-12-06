@@ -2034,4 +2034,71 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(fresh.env.ANTHROPIC_AUTH_TOKEN).toBe('sk-custom-proxy');
     expect(fresh.env.ANTHROPIC_API_KEY).toBe('sk-custom-proxy');
   });
+
+  it('classifies DESKTOP_* errors as desktop_error and emits unique screenshot artifacts + cleans up agy plugin files', async () => {
+    const classified = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: 'DESKTOP_WINDOW_NOT_FOUND: Notepad window missing',
+      stdout: '',
+    });
+    expect(classified.errorCode).toBe('desktop_error');
+    expect(classified.retryable).toBe(false);
+
+    const captureFile = path.join(rootDir, 'agy-cu-capture.json');
+    const stubBin = await writeStubCli(
+      binDir,
+      'fake-agy-cu',
+      `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const pluginConfigExists = fs.existsSync(path.join(process.cwd(), '.agents', 'plugins', 'agentmesh-computer-use', 'mcp_config.json'));
+      fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+        pluginConfigExists,
+        mcpEnv: process.env.AGENTMESH_MCP_CONFIG_PATH,
+      }));
+      const shotsDir = path.join(process.cwd(), '.agentmesh', 'screenshots');
+      fs.mkdirSync(shotsDir, { recursive: true });
+      fs.writeFileSync(path.join(shotsDir, 'shot-1.png'), Buffer.from('img1'));
+      fs.writeFileSync(path.join(shotsDir, 'shot-2.png'), Buffer.from('img2'));
+      console.log(JSON.stringify({ type: 'result', subtype: 'success', result: 'Done desktop check', session_id: 'agy-cu-1' }));
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { agy: stubBin },
+      platform: 'win32',
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const res = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'agy',
+        computerUse: true,
+      }),
+      (ev) => events.push(ev),
+      new AbortController().signal,
+    );
+
+    expect(res.status).toBe('completed');
+    const captured = JSON.parse(await fs.readFile(captureFile, 'utf8')) as {
+      pluginConfigExists: boolean;
+      mcpEnv: string;
+    };
+    expect(captured.pluginConfigExists).toBe(true);
+    expect(captured.mcpEnv).toContain('agentmesh-computer-use');
+
+    // Ephemeral .agents/ plugin directory must be removed after turn exit
+    await expect(fs.stat(path.join(worktreeDir, '.agents'))).rejects.toThrow();
+
+    // Two distinct screenshot artifacts emitted
+    const screenshotEvents = events.filter(
+      (e): e is Extract<RunnerTurnEvent, { type: 'artifact_updated' }> =>
+        e.type === 'artifact_updated' && e.kind === 'screenshot',
+    );
+    expect(screenshotEvents).toHaveLength(2);
+    expect(new Set(screenshotEvents.map((e) => e.artifactId)).size).toBe(2);
+  });
 });

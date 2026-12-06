@@ -44,6 +44,7 @@ const BatchCommonFieldsSchema = z.object({
   routingOverride: z.string().min(1).nullable().optional(),
   shipPolicy: ShipPolicySchema.partial().nullable().optional(),
   homelabContextEnabled: z.boolean().optional(),
+  computerUse: z.boolean().optional(),
   autoStart: z.boolean().default(true),
   maxConcurrency: z.number().int().min(1).max(32).optional(),
   promptPrefix: z.string().optional(),

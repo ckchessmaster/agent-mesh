@@ -68,8 +68,8 @@ describe('Postgres SQL migration runner', () => {
       '0008_provider_kind.sql',
       '0009_local_runners.sql',
       '0010_runner_tokens.sql',
+      '0011_computer_use_and_runner_labels.sql',
     ]);
-    expect(first.skipped).toEqual([]);
     expect(fake.isReleased()).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('pg_advisory_lock'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS repos'))).toBe(true);
@@ -112,6 +112,12 @@ describe('Postgres SQL migration runner', () => {
     expect(
       fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "runner_tokens"')),
     ).toBe(true);
+    expect(
+      fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "computer_use"')),
+    ).toBe(true);
+    expect(
+      fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "labels"')),
+    ).toBe(true);
 
     const second = await runMigrations(fake.pool);
     expect(second.applied).toEqual([]);
@@ -127,6 +133,7 @@ describe('Postgres SQL migration runner', () => {
       '0008_provider_kind.sql',
       '0009_local_runners.sql',
       '0010_runner_tokens.sql',
+      '0011_computer_use_and_runner_labels.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
   });

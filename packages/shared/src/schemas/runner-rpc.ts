@@ -163,6 +163,8 @@ export const RunnerInfoSchema = z.object({
   version: z.string().min(1),
   role: RunnerRoleSchema,
   labels: z.array(RunnerLabelSchema).default([]),
+  reportedLabels: z.array(RunnerLabelSchema).optional(),
+  labelSource: z.enum(['runner', 'token']).optional(),
   acceptingWork: z.boolean(),
   authTokenId: z.string().min(1).nullable().optional(),
   capabilities: z.array(RunnerCapabilitySchema),
@@ -194,6 +196,7 @@ export const RunnerTokenSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   tokenPrefix: z.string().min(1),
+  labels: z.array(RunnerLabelSchema).max(32).nullable().optional(),
   lastUsedAt: z.string().datetime().nullable().optional(),
   lastRunnerId: z.string().min(1).nullable().optional(),
   createdAt: z.string().datetime(),
@@ -202,8 +205,19 @@ export type RunnerToken = z.infer<typeof RunnerTokenSchema>;
 
 export const CreateRunnerTokenInputSchema = z.object({
   name: z.string().trim().min(1, 'Token name is required').max(80),
+  labels: z.array(RunnerLabelSchema).max(32).nullable().optional(),
 });
 export type CreateRunnerTokenInput = z.infer<typeof CreateRunnerTokenInputSchema>;
+
+export const UpdateRunnerTokenInputSchema = z.object({
+  labels: z.array(RunnerLabelSchema).max(32).nullable(),
+});
+export type UpdateRunnerTokenInput = z.infer<typeof UpdateRunnerTokenInputSchema>;
+
+export const UpdateRunnerTokenResponseSchema = z.object({
+  runnerToken: RunnerTokenSchema,
+});
+export type UpdateRunnerTokenResponse = z.infer<typeof UpdateRunnerTokenResponseSchema>;
 
 export const CreateRunnerTokenResponseSchema = z.object({
   runnerToken: RunnerTokenSchema,
@@ -446,6 +460,7 @@ export const ServerDispatchTurnMessageSchema = z.object({
   homelabNamespaces: z.array(z.string()).default([]),
   requiredLabels: z.array(RunnerLabelSchema).optional(),
   useWorktrees: z.boolean().optional(),
+  computerUse: z.boolean().optional(),
   timeoutMs: z.number().int().positive().optional(),
 });
 

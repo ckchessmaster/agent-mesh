@@ -117,6 +117,8 @@ export interface RoutingConsoleProps {
   runnerTokens?: RunnerTokenDto[];
   /** Create a new local runner token. */
   onCreateRunnerToken?: (name: string) => Promise<CreateRunnerTokenResponse>;
+  /** Update server-side label overrides for a runner token. */
+  onUpdateRunnerToken?: (id: string, labels: string[] | null) => Promise<RunnerTokenDto>;
   /** Revoke a local runner token. */
   onDeleteRunnerToken?: (id: string) => Promise<void>;
 }
@@ -243,6 +245,7 @@ export function RoutingConsole({
   onRefreshRunners,
   runnerTokens = [],
   onCreateRunnerToken,
+  onUpdateRunnerToken,
   onDeleteRunnerToken,
 }: RoutingConsoleProps) {
   const [usageDays, setUsageDays] = useState<number>(7);
@@ -762,6 +765,7 @@ export function RoutingConsole({
           onRefresh={onRefreshRunners}
           runnerTokens={runnerTokens}
           onCreateRunnerToken={onCreateRunnerToken}
+          onUpdateRunnerToken={onUpdateRunnerToken}
           onDeleteRunnerToken={onDeleteRunnerToken}
         />
 

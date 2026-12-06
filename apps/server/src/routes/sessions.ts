@@ -39,6 +39,7 @@ const CreateSessionBodySchema = z.object({
   branchName: z.string().min(1).nullable().optional(),
   worktreePath: z.string().min(1).nullable().optional(),
   homelabContextEnabled: z.boolean().optional(),
+  computerUse: z.boolean().optional(),
   shipPolicy: ShipPolicySchema.partial().nullable().optional(),
   projectContextSelection: ProjectContextSelectionSchema.partial().nullable().optional(),
   initialMessage: z.string().min(1).optional(),
@@ -58,6 +59,7 @@ const PatchSessionBodySchema = z.object({
   branchName: z.string().min(1).nullable().optional(),
   worktreePath: z.string().min(1).nullable().optional(),
   homelabContextEnabled: z.boolean().optional(),
+  computerUse: z.boolean().optional(),
   shipPolicy: ShipPolicySchema.partial().nullable().optional(),
   projectContextSelection: ProjectContextSelectionSchema.partial().nullable().optional(),
 });

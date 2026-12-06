@@ -8,6 +8,7 @@ import type {
   TurnEventCallback,
   TurnExecutionRequest,
 } from '../runner-daemon.js';
+import type { StagedMcpConfig } from './mcp-config.js';
 
 export type HarnessErrorCode =
   | 'rate_limited'
@@ -16,6 +17,7 @@ export type HarnessErrorCode =
   | 'companion_offline'
   | 'auth_failed'
   | 'session_not_found'
+  | 'desktop_error'
   | 'cancelled'
   | 'process_error';
 
@@ -59,6 +61,7 @@ export interface HarnessInvocationContext {
   stateRoot: string;
   baseEnv: NodeJS.ProcessEnv;
   binaryOverride?: string;
+  mcpConfig?: StagedMcpConfig;
 }
 
 export interface HarnessParserContext {
@@ -94,6 +97,8 @@ export interface ArtifactWatchEntry {
   relativePath: string;
   kind: ArtifactKind;
   defaultTitle: string;
+  isDirectory?: boolean;
+  extensions?: readonly string[];
 }
 
 export interface HarnessExecutorLogger {
@@ -116,6 +121,10 @@ export interface HarnessExecutorOptions {
   preflightTimeoutMs?: number;
   preflightExecImpl?: typeof execInProcessGroup;
   logger?: HarnessExecutorLogger;
+  platform?: NodeJS.Platform;
+  playwrightHeadless?: boolean;
+  playwrightMcpCommand?: string;
+  allowVisionFallback?: boolean;
 }
 
 export function sanitizeProfileSegment(input: string): string {

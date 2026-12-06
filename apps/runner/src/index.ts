@@ -3,6 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { HarnessTypeSchema, type RunnerToServerMessage } from '@agentmesh/shared';
+import {
+  parseDesktopMcpCliArgs,
+  runDesktopMcpServerStdio,
+} from './desktop/index.js';
 import { loadEnvFileIfPresent, loadRunnerConfig, type RunnerConfig } from './config.js';
 import { HarnessTurnExecutor } from './harnesses/index.js';
 import { CompanionMonitor } from './health/companion-monitor.js';
@@ -18,6 +22,7 @@ export * from './harnesses/index.js';
 export * from './health/companion-monitor.js';
 export * from './homelab/index.js';
 export * from './ship/index.js';
+export * from './desktop/index.js';
 export * from './runner-daemon.js';
 
 export interface RunnerRuntime {
@@ -42,6 +47,9 @@ export function createRunnerRuntime(
           getAllowedWrapperBinaries: () =>
             daemonRef?.getEffectiveAllowedWrapperBinaries() ?? config.allowedWrapperBinaries,
           enableBaseUrlPreflight: true,
+          playwrightHeadless: config.playwrightHeadless,
+          playwrightMcpCommand: config.playwrightMcpCommand,
+          allowVisionFallback: config.allowVisionFallback,
         });
   const companionMonitor = new CompanionMonitor({
     runnerId: config.runnerId,
@@ -128,6 +136,15 @@ function detectIsEntryPoint(): boolean {
 const isEntryPoint = detectIsEntryPoint();
 
 if (isEntryPoint) {
+  if (process.argv.includes('--desktop-mcp-server')) {
+    const mcpArgs = parseDesktopMcpCliArgs(process.argv.slice(2));
+    await runDesktopMcpServerStdio({
+      worktreePath: mcpArgs.worktreePath,
+      allowVisionFallback: mcpArgs.allowVisionFallback,
+    });
+    process.exit(0);
+  }
+
   loadEnvFileIfPresent([
     path.join(path.dirname(process.execPath), '.env'),
     path.resolve('.env'),
