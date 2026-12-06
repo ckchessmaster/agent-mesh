@@ -1,7 +1,8 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { loadRunnerConfig } from './config.js';
+import { loadEnvFileIfPresent, loadRunnerConfig } from './config.js';
 
 describe('loadRunnerConfig', () => {
   it('loads sensible defaults when env is empty', () => {
@@ -16,6 +17,9 @@ describe('loadRunnerConfig', () => {
     expect(config.heartbeatIntervalMs).toBe(15_000);
     expect(config.allowDbCompanions).toBe(true);
     expect(config.allowedWrapperBinaries).toEqual([]);
+    expect(config.role).toBe('pooled');
+    expect(config.labels).toEqual([]);
+    expect(config.runnerToken).toBeUndefined();
   });
 
   it('parses and coerces explicit env variables', () => {
@@ -49,5 +53,63 @@ describe('loadRunnerConfig', () => {
         SERVER_WS_URL: 'https://mesh.example.com/ws/runner',
       }),
     ).toThrow(/ws:\/\/ or wss:\/\//);
+  });
+
+  it('parses local role, deduplicated labels, runner token, and RUNNER_* aliases', () => {
+    const config = loadRunnerConfig({
+      RUNNER_SERVER_URL: 'wss://mesh.example.com/ws/runner',
+      RUNNER_TOKEN: 'per-runner-token',
+      RUNNER_ROLE: 'local',
+      RUNNER_LABELS: 'godot, windows, godot, gpu:rtx4080',
+      RUNNER_WORKSPACES_ROOT: 'C:\\AgentMesh\\workspaces',
+    });
+
+    expect(config.serverWsUrl).toBe('wss://mesh.example.com/ws/runner');
+    expect(config.runnerToken).toBe('per-runner-token');
+    expect(config.role).toBe('local');
+    expect(config.labels).toEqual(['godot', 'windows', 'gpu:rtx4080']);
+    expect(config.workspacesRoot).toBe('C:\\AgentMesh\\workspaces');
+    expect(config.stateRoot).toBe(path.join('C:\\AgentMesh\\workspaces', '.state'));
+  });
+
+  it('rejects invalid RUNNER_LABELS tokens', () => {
+    expect(() =>
+      loadRunnerConfig({
+        RUNNER_LABELS: 'godot, bad label',
+      }),
+    ).toThrow(/Invalid RUNNER_LABELS/);
+
+    expect(() =>
+      loadRunnerConfig({
+        RUNNER_LABELS: '../escape',
+      }),
+    ).toThrow(/Invalid RUNNER_LABELS/);
+  });
+
+  it('loads .env file values without overwriting already-set env vars', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-env-test-'));
+    try {
+      const envPath = path.join(tmpDir, '.env');
+      fs.writeFileSync(
+        envPath,
+        [
+          '# Local runner settings',
+          'RUNNER_ROLE=local',
+          'RUNNER_LABELS="godot,windows"',
+          'RUNNER_SERVER_URL=wss://from-dotenv.example.com/ws/runner',
+        ].join('\n'),
+      );
+
+      const targetEnv: NodeJS.ProcessEnv = {
+        RUNNER_SERVER_URL: 'wss://already-set.example.com/ws/runner',
+      };
+      const loaded = loadEnvFileIfPresent([path.join(tmpDir, 'missing.env'), envPath], targetEnv);
+      expect(loaded).toBe(envPath);
+      expect(targetEnv.RUNNER_ROLE).toBe('local');
+      expect(targetEnv.RUNNER_LABELS).toBe('godot,windows');
+      expect(targetEnv.RUNNER_SERVER_URL).toBe('wss://already-set.example.com/ws/runner');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

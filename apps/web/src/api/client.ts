@@ -19,6 +19,7 @@ import type {
   CreateProjectInput,
   CreateProviderInput,
   CreateRepoInput,
+  CreateRunnerTokenResponse,
   CreateSessionInput,
   DiffResultDto,
   DiscoverModelsInput,
@@ -39,6 +40,8 @@ import type {
   PublicAuthConfig,
   RepoDto,
   RoutingPolicyDto,
+  RunnerDto,
+  RunnerTokenDto,
   SendMessageResponse,
   SessionArtifactDto,
   SessionDetailResponse,
@@ -893,6 +896,42 @@ export class ApiClient {
         body: JSON.stringify(input),
       },
     );
+  }
+
+  // ---- Runners ----
+
+  async listRunners(): Promise<RunnerDto[]> {
+    const res = await this.request<{ runners: RunnerDto[] }>('/api/runners');
+    return res.runners;
+  }
+
+  async setRunnerAccepting(runnerId: string, acceptingWork: boolean): Promise<RunnerDto> {
+    const res = await this.request<{ runner: RunnerDto }>(
+      `/api/runners/${encodeURIComponent(runnerId)}/accepting`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ acceptingWork }),
+      },
+    );
+    return res.runner;
+  }
+
+  async listRunnerTokens(): Promise<RunnerTokenDto[]> {
+    const res = await this.request<{ runnerTokens: RunnerTokenDto[] }>('/api/runner-tokens');
+    return res.runnerTokens;
+  }
+
+  async createRunnerToken(name: string): Promise<CreateRunnerTokenResponse> {
+    return this.request<CreateRunnerTokenResponse>('/api/runner-tokens', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+  }
+
+  async deleteRunnerToken(id: string): Promise<void> {
+    await this.request<void>(`/api/runner-tokens/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
   }
 
   // ---- Batch / Issues ----

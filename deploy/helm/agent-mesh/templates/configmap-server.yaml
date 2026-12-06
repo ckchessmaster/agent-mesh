@@ -11,6 +11,9 @@ data:
   PORT: {{ .Values.server.port | quote }}
   DEFAULT_TIMEZONE: {{ .Values.server.config.defaultTimezone | quote }}
   MAX_ATTACHMENT_BYTES: {{ .Values.server.config.maxAttachmentBytes | quote }}
+  {{- if ne (.Values.server.config.runnerMinFreeDiskMb | toString) "" }}
+  RUNNER_MIN_FREE_DISK_MB: {{ .Values.server.config.runnerMinFreeDiskMb | quote }}
+  {{- end }}
   {{- if .Values.server.config.corsOrigin }}
   CORS_ORIGIN: {{ .Values.server.config.corsOrigin | quote }}
   {{- end }}

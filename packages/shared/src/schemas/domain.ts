@@ -7,6 +7,22 @@ import { z } from 'zod';
 export const HarnessTypeSchema = z.enum(['agy', 'copilot', 'claude', 'codex']);
 export type HarnessType = z.infer<typeof HarnessTypeSchema>;
 
+export const RunnerRoleSchema = z.enum(['pooled', 'local']);
+export type RunnerRole = z.infer<typeof RunnerRoleSchema>;
+
+export const RUNNER_LABEL_RE = /^[a-zA-Z0-9._:@/-]+$/;
+
+export const RunnerLabelSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(RUNNER_LABEL_RE, 'Runner label contains invalid characters')
+  .refine(
+    (val) => !val.split('/').includes('..') && !val.split('\\').includes('..'),
+    'Runner label must not contain path traversal segments',
+  );
+
 export const ProviderKindSchema = z.enum(['cli', 'openrouter', 'custom']);
 export type ProviderKind = z.infer<typeof ProviderKindSchema>;
 
@@ -476,6 +492,8 @@ export const ProjectSchema = z.object({
   links: z.array(ProjectLinkSchema).default([]),
   defaultRoutingPreset: z.string().min(1).nullable().optional(),
   homelabNamespaces: z.array(z.string()).default([]),
+  requiredLabels: z.array(RunnerLabelSchema).default([]),
+  useWorktrees: z.boolean().default(true),
   pinned: z.boolean().default(false),
   archivedAt: z.string().datetime().nullable().optional(),
   createdAt: z.string().datetime(),
@@ -493,6 +511,8 @@ export const CreateProjectInputSchema = z.object({
   links: z.array(ProjectLinkSchema).optional(),
   defaultRoutingPreset: z.string().min(1).nullable().optional(),
   homelabNamespaces: z.array(z.string()).optional(),
+  requiredLabels: z.array(RunnerLabelSchema).max(32).optional(),
+  useWorktrees: z.boolean().optional(),
   repoIds: z.array(z.string().min(1)).optional(),
 });
 export type CreateProjectInput = z.infer<typeof CreateProjectInputSchema>;
@@ -507,6 +527,8 @@ export const UpdateProjectInputSchema = z.object({
   links: z.array(ProjectLinkSchema).optional(),
   defaultRoutingPreset: z.string().min(1).nullable().optional(),
   homelabNamespaces: z.array(z.string()).optional(),
+  requiredLabels: z.array(RunnerLabelSchema).max(32).optional(),
+  useWorktrees: z.boolean().optional(),
   pinned: z.boolean().optional(),
   archivedAt: z.string().datetime().nullable().optional(),
 });

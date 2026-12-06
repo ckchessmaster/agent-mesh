@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { RunnerLabelSchema, RunnerRoleSchema, type RunnerRole } from '@agentmesh/shared';
 import { z } from 'zod';
 
 const optionalNonEmptyString = z.preprocess(
@@ -44,10 +46,15 @@ const optionalBooleanTrueDefault = z.preprocess((value) => {
 }, z.boolean().default(true));
 
 export const RunnerEnvSchema = z.object({
-  SERVER_WS_URL: wsUrlSchema.default('ws://127.0.0.1:3001/ws/runner'),
+  SERVER_WS_URL: wsUrlSchema.optional(),
+  RUNNER_SERVER_URL: wsUrlSchema.optional(),
   RUNNER_SHARED_SECRET: z.string().min(1).default('dev-runner-secret'),
+  RUNNER_TOKEN: optionalNonEmptyString,
   RUNNER_ID: z.string().min(1).optional(),
-  WORKSPACES_ROOT: z.string().min(1).default('/workspaces'),
+  RUNNER_ROLE: RunnerRoleSchema.default('pooled'),
+  RUNNER_LABELS: optionalNonEmptyString,
+  WORKSPACES_ROOT: optionalNonEmptyString,
+  RUNNER_WORKSPACES_ROOT: optionalNonEmptyString,
   STATE_ROOT: z.string().min(1).optional(),
   MAX_CONCURRENT_TURNS: z.coerce.number().int().positive().default(4),
   WORKTREE_TTL_HOURS: z.coerce.number().nonnegative().default(72),
@@ -61,7 +68,10 @@ export type RunnerEnv = z.infer<typeof RunnerEnvSchema>;
 export interface RunnerConfig {
   serverWsUrl: string;
   runnerSharedSecret: string;
+  runnerToken?: string;
   runnerId: string;
+  role: RunnerRole;
+  labels: string[];
   workspacesRoot: string;
   stateRoot: string;
   maxConcurrentTurns: number;
@@ -72,15 +82,84 @@ export interface RunnerConfig {
   hasExplicitWrapperAllowlist: boolean;
 }
 
+export function parseRunnerLabels(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const labels: string[] = [];
+  for (const entry of raw.split(',')) {
+    const token = entry.trim();
+    if (!token) continue;
+    if (!isValidCommandToken(token)) {
+      throw new Error(`Invalid RUNNER_LABELS entry "${token}"`);
+    }
+    const validated = RunnerLabelSchema.parse(token);
+    if (!seen.has(validated)) {
+      seen.add(validated);
+      labels.push(validated);
+    }
+  }
+  return labels;
+}
+
+/**
+ * Loads KEY=VALUE pairs from the first readable `.env` file in `candidatePaths`
+ * into `targetEnv` without overriding variables already present in the environment.
+ */
+export function loadEnvFileIfPresent(
+  candidatePaths: readonly string[],
+  targetEnv: NodeJS.ProcessEnv = process.env,
+): string | null {
+  for (const candidate of candidatePaths) {
+    let raw: string;
+    try {
+      raw = fs.readFileSync(candidate, 'utf8');
+    } catch {
+      continue;
+    }
+
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const withoutExport = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed;
+      const eqIdx = withoutExport.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = withoutExport.slice(0, eqIdx).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+      if (targetEnv[key] !== undefined && targetEnv[key] !== '') continue;
+
+      let value = withoutExport.slice(eqIdx + 1).trim();
+      if (
+        (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+        (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+      ) {
+        value = value.slice(1, -1);
+      } else {
+        const hashIdx = value.indexOf(' #');
+        if (hashIdx >= 0) {
+          value = value.slice(0, hashIdx).trim();
+        }
+      }
+      targetEnv[key] = value;
+    }
+
+    return candidate;
+  }
+  return null;
+}
+
 export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
   const parsed = RunnerEnvSchema.parse(env);
-  const workspacesRoot = parsed.WORKSPACES_ROOT;
+  const serverWsUrl =
+    parsed.SERVER_WS_URL ?? parsed.RUNNER_SERVER_URL ?? 'ws://127.0.0.1:3001/ws/runner';
+  const workspacesRoot =
+    parsed.WORKSPACES_ROOT ?? parsed.RUNNER_WORKSPACES_ROOT ?? '/workspaces';
   const stateRoot =
     parsed.STATE_ROOT ??
     (workspacesRoot === '/workspaces'
       ? '/workspaces/.state'
       : path.join(workspacesRoot, '.state'));
   const runnerId = parsed.RUNNER_ID ?? (os.hostname() || 'runner-local');
+  const labels = parseRunnerLabels(parsed.RUNNER_LABELS);
 
   const hasExplicitWrapperAllowlist = Boolean(parsed.ALLOWED_WRAPPER_BINARIES);
   const allowSet = new Set<string>();
@@ -94,9 +173,12 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
   }
 
   return {
-    serverWsUrl: parsed.SERVER_WS_URL,
+    serverWsUrl,
     runnerSharedSecret: parsed.RUNNER_SHARED_SECRET,
+    ...(parsed.RUNNER_TOKEN ? { runnerToken: parsed.RUNNER_TOKEN } : {}),
     runnerId,
+    role: parsed.RUNNER_ROLE,
+    labels,
     workspacesRoot,
     stateRoot,
     maxConcurrentTurns: parsed.MAX_CONCURRENT_TURNS,

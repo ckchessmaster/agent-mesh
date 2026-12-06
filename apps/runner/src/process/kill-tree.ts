@@ -182,9 +182,11 @@ export function spawnInProcessGroup(
   args: readonly string[] = [],
   options: SpawnOptions = {},
 ): ChildProcess {
+  const isWin32 = process.platform === 'win32';
   return spawn(command, [...args], {
     ...options,
-    detached: process.platform !== 'win32' ? true : (options.detached ?? false),
+    detached: isWin32 ? (options.detached ?? false) : true,
+    ...(isWin32 ? { windowsHide: options.windowsHide ?? true } : {}),
   });
 }
 
@@ -254,7 +256,9 @@ export async function killProcessTree(
 
   if (process.platform === 'win32') {
     try {
-      await execFileAsync('taskkill', ['/pid', String(pid), '/T', '/F']);
+      await execFileAsync('taskkill', ['/pid', String(pid), '/T', '/F'], {
+        windowsHide: true,
+      });
       return { killed: true, escalatedToSigkill: true, alreadyExited: false };
     } catch {
       try {

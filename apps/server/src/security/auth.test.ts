@@ -7,6 +7,7 @@ import {
   constantTimeEqual,
   createAuthVerifier,
   registerAuthHook,
+  verifyRunnerAuth,
   verifyRunnerSecret,
 } from './auth.js';
 
@@ -242,12 +243,57 @@ describe('Authentication middleware (dual static API key + Authentik OIDC JWT)',
     await app.close();
   });
 
-  it('validates constantTimeEqual and verifyRunnerSecret helpers', () => {
+  it('validates constantTimeEqual, verifyRunnerSecret, and verifyRunnerAuth helpers', () => {
     expect(constantTimeEqual('abc', 'abc')).toBe(true);
     expect(constantTimeEqual('abc', 'abcd')).toBe(false);
     expect(verifyRunnerSecret('runner-token', 'runner-token')).toBe(true);
     expect(verifyRunnerSecret('wrong', 'runner-token')).toBe(false);
     expect(verifyRunnerSecret(undefined, 'runner-token')).toBe(false);
     expect(verifyRunnerSecret(undefined, undefined)).toBe(true);
+
+    expect(verifyRunnerAuth(undefined, {})).toEqual({
+      authenticated: true,
+      authMethod: 'none',
+      tokenId: null,
+    });
+    expect(
+      verifyRunnerAuth(undefined, {
+        runnerTokens: [{ id: 'win-desktop', token: 'tok-123' }],
+      }),
+    ).toEqual({
+      authenticated: false,
+      authMethod: 'none',
+      tokenId: null,
+    });
+    expect(
+      verifyRunnerAuth('tok-123', {
+        sharedSecret: 'legacy-secret',
+        runnerTokens: [{ id: 'win-desktop', token: 'tok-123' }],
+      }),
+    ).toEqual({
+      authenticated: true,
+      authMethod: 'runner_token',
+      tokenId: 'win-desktop',
+    });
+    expect(
+      verifyRunnerAuth('legacy-secret', {
+        sharedSecret: 'legacy-secret',
+        runnerTokens: [{ id: 'win-desktop', token: 'tok-123' }],
+      }),
+    ).toEqual({
+      authenticated: true,
+      authMethod: 'shared_secret',
+      tokenId: null,
+    });
+    expect(
+      verifyRunnerAuth('wrong-secret', {
+        sharedSecret: 'legacy-secret',
+        runnerTokens: [{ id: 'win-desktop', token: 'tok-123' }],
+      }),
+    ).toEqual({
+      authenticated: false,
+      authMethod: 'none',
+      tokenId: null,
+    });
   });
 });

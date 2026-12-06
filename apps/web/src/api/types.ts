@@ -5,6 +5,7 @@ import type {
   CliCompanion,
   CliHarnessAuthStatus,
   CompanionAuthStatus,
+  CreateRunnerTokenResponse,
   DiscoveredModel,
   GitFileChange,
   HarnessType,
@@ -20,6 +21,9 @@ import type {
   QuotaConfig,
   ReleaseBump,
   RoutingTier,
+  RunnerInfo,
+  RunnerRole,
+  RunnerToken,
   ScheduleWindow,
   SessionMode,
   SessionPhase,
@@ -36,15 +40,22 @@ import type {
 export type {
   CliHarnessAuthStatus,
   CompanionAuthStatus,
+  CreateRunnerTokenResponse,
   DiscoveredModel,
   HarnessType,
   ProjectContextSelection,
   ProjectLink,
   ProviderKind,
+  RunnerInfo,
+  RunnerRole,
+  RunnerToken,
   SkillInfo,
   SkillScope,
   SkillSource,
 };
+
+export type RunnerDto = RunnerInfo;
+export type RunnerTokenDto = RunnerToken;
 
 export interface SkillsListResponse {
   runnerOnline: boolean;
@@ -139,6 +150,8 @@ export interface ProjectDto {
   links: ProjectLink[];
   defaultRoutingPreset: string | null;
   homelabNamespaces: string[];
+  requiredLabels: string[];
+  useWorktrees: boolean;
   pinned: boolean;
   archivedAt: string | null;
   repoIds: string[];
@@ -209,6 +222,8 @@ export interface CreateProjectInput {
   links?: ProjectLink[];
   defaultRoutingPreset?: string | null;
   homelabNamespaces?: string[];
+  requiredLabels?: string[];
+  useWorktrees?: boolean;
   repoIds?: string[];
 }
 
@@ -222,6 +237,8 @@ export interface UpdateProjectInput {
   links?: ProjectLink[];
   defaultRoutingPreset?: string | null;
   homelabNamespaces?: string[];
+  requiredLabels?: string[];
+  useWorktrees?: boolean;
   pinned?: boolean;
   archivedAt?: string | null;
 }

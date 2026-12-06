@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { parseEncryptionKey } from './security/crypto.js';
+import type { RunnerTokenConfig } from './security/auth.js';
 
 const optionalTrimmedString = z.preprocess(
   (value) => {
@@ -30,6 +31,8 @@ export const EnvSchema = z.object({
 
   STATIC_API_KEY: optionalTrimmedString,
   RUNNER_SHARED_SECRET: optionalTrimmedString,
+  RUNNER_TOKENS: optionalTrimmedString,
+  RUNNER_MIN_FREE_DISK_MB: z.coerce.number().int().nonnegative().default(2048),
 
   OIDC_ISSUER: optionalUrlString,
   OIDC_AUDIENCE: optionalTrimmedString,
@@ -72,6 +75,8 @@ export interface AppConfig {
 
   staticApiKey?: string;
   runnerSharedSecret?: string;
+  runnerTokens: RunnerTokenConfig[];
+  runnerMinFreeDiskMb: number;
 
   oidcIssuer?: string;
   oidcAudience?: string;
@@ -95,6 +100,30 @@ export interface AppConfig {
 
 export interface LoadConfigOptions {
   warn?: (message: string) => void;
+}
+
+export function parseRunnerTokensEnv(raw: string | undefined): RunnerTokenConfig[] {
+  if (!raw) return [];
+  const entries: RunnerTokenConfig[] = [];
+  const seenTokens = new Set<string>();
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const colonIdx = trimmed.indexOf(':');
+    let id: string;
+    let token: string;
+    if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
+      id = trimmed.slice(0, colonIdx).trim();
+      token = trimmed.slice(colonIdx + 1).trim();
+    } else {
+      token = trimmed;
+      id = `tok_${createHash('sha256').update(token, 'utf8').digest('hex').slice(0, 8)}`;
+    }
+    if (!id || !token || seenTokens.has(token)) continue;
+    seenTokens.add(token);
+    entries.push({ id, token });
+  }
+  return entries;
 }
 
 export function loadConfig(
@@ -132,6 +161,8 @@ export function loadConfig(
 
     staticApiKey: parsed.STATIC_API_KEY,
     runnerSharedSecret: parsed.RUNNER_SHARED_SECRET,
+    runnerTokens: parseRunnerTokensEnv(parsed.RUNNER_TOKENS),
+    runnerMinFreeDiskMb: parsed.RUNNER_MIN_FREE_DISK_MB,
 
     oidcIssuer: parsed.OIDC_ISSUER,
     oidcAudience: parsed.OIDC_AUDIENCE,

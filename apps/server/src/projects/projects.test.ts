@@ -417,4 +417,49 @@ describe('Projects API, context delivery, and repo-less sessions', () => {
       await app.close();
     }
   });
+
+  it('persists and updates project requiredLabels and useWorktrees with defaults', async () => {
+    const { app, headers } = await createTestApp();
+    try {
+      const defaultProjRes = await app.inject({
+        method: 'POST',
+        url: '/api/projects',
+        headers,
+        payload: { name: 'Standard Web App' },
+      });
+      expect(defaultProjRes.statusCode).toBe(201);
+      expect(defaultProjRes.json().project.requiredLabels).toEqual([]);
+      expect(defaultProjRes.json().project.useWorktrees).toBe(true);
+
+      const gameProjRes = await app.inject({
+        method: 'POST',
+        url: '/api/projects',
+        headers,
+        payload: {
+          name: 'Godot RPG',
+          requiredLabels: ['godot', 'windows', 'godot'],
+          useWorktrees: false,
+        },
+      });
+      expect(gameProjRes.statusCode).toBe(201);
+      const gameProj = gameProjRes.json().project;
+      expect(gameProj.requiredLabels).toEqual(['godot', 'windows']);
+      expect(gameProj.useWorktrees).toBe(false);
+
+      const patchRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/projects/${gameProj.id}`,
+        headers,
+        payload: {
+          requiredLabels: ['godot', 'gpu:rtx'],
+          useWorktrees: true,
+        },
+      });
+      expect(patchRes.statusCode).toBe(200);
+      expect(patchRes.json().project.requiredLabels).toEqual(['godot', 'gpu:rtx']);
+      expect(patchRes.json().project.useWorktrees).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
 });

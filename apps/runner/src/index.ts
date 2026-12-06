@@ -1,7 +1,9 @@
-import { pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
 import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { HarnessTypeSchema, type RunnerToServerMessage } from '@agentmesh/shared';
-import { loadRunnerConfig, type RunnerConfig } from './config.js';
+import { loadEnvFileIfPresent, loadRunnerConfig, type RunnerConfig } from './config.js';
 import { HarnessTurnExecutor } from './harnesses/index.js';
 import { CompanionMonitor } from './health/companion-monitor.js';
 import { RunnerDaemon, type RunnerDaemonOptions } from './runner-daemon.js';
@@ -90,7 +92,9 @@ export function createRunnerHello(runnerId: string): RunnerToServerMessage {
     runnerId,
     hostname: process.env.HOSTNAME ?? (os.hostname() || 'localhost'),
     platform: process.platform,
-    version: '3.0.0',
+    version: process.env.RUNNER_VERSION?.trim() || '3.0.0',
+    role: 'pooled',
+    labels: [],
     capabilities: HarnessTypeSchema.options.map((harness) => ({
       harness,
       available: false,
@@ -100,11 +104,34 @@ export function createRunnerHello(runnerId: string): RunnerToServerMessage {
   };
 }
 
-const isEntryPoint =
-  typeof process.argv[1] === 'string' &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+function detectIsEntryPoint(): boolean {
+  try {
+    const sea = createRequire(import.meta.url)('node:sea') as { isSea?: () => boolean };
+    if (typeof sea?.isSea === 'function' && sea.isSea()) {
+      return true;
+    }
+  } catch {
+    // node:sea unavailable or not running inside Node SEA
+  }
+
+  const meta = import.meta as ImportMeta & { main?: boolean };
+  if (typeof meta.main === 'boolean') {
+    return meta.main;
+  }
+
+  return (
+    typeof process.argv[1] === 'string' &&
+    import.meta.url === pathToFileURL(process.argv[1]).href
+  );
+}
+
+const isEntryPoint = detectIsEntryPoint();
 
 if (isEntryPoint) {
+  loadEnvFileIfPresent([
+    path.join(path.dirname(process.execPath), '.env'),
+    path.resolve('.env'),
+  ]);
   const config = loadRunnerConfig();
   const runtime = createRunnerRuntime(config);
 
@@ -124,7 +151,7 @@ if (isEntryPoint) {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
   console.log(
-    `[runner] Starting AgentMesh v3 runner "${config.runnerId}" -> ${config.serverWsUrl} (maxConcurrentTurns=${config.maxConcurrentTurns})`,
+    `[runner] Starting AgentMesh v3 runner "${config.runnerId}" role=${config.role} labels=[${config.labels.join(',')}] -> ${config.serverWsUrl} (maxConcurrentTurns=${config.maxConcurrentTurns})`,
   );
   runtime.start();
 }

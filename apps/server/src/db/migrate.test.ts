@@ -66,6 +66,8 @@ describe('Postgres SQL migration runner', () => {
       '0006_provider_max_autopilot_continues.sql',
       '0007_companion_models_and_health_commands.sql',
       '0008_provider_kind.sql',
+      '0009_local_runners.sql',
+      '0010_runner_tokens.sql',
     ]);
     expect(first.skipped).toEqual([]);
     expect(fake.isReleased()).toBe(true);
@@ -101,6 +103,15 @@ describe('Postgres SQL migration runner', () => {
     expect(
       fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "kind"')),
     ).toBe(true);
+    expect(
+      fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "required_labels"')),
+    ).toBe(true);
+    expect(
+      fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "use_worktrees"')),
+    ).toBe(true);
+    expect(
+      fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "runner_tokens"')),
+    ).toBe(true);
 
     const second = await runMigrations(fake.pool);
     expect(second.applied).toEqual([]);
@@ -114,6 +125,8 @@ describe('Postgres SQL migration runner', () => {
       '0006_provider_max_autopilot_continues.sql',
       '0007_companion_models_and_health_commands.sql',
       '0008_provider_kind.sql',
+      '0009_local_runners.sql',
+      '0010_runner_tokens.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
   });

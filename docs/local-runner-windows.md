@@ -1,0 +1,93 @@
+# Running a Local Runner on Windows
+
+Connect your Windows workstation (where Godot, Unity, Unreal, or local GPU tooling lives) as a first-class AgentMesh runner so agents run directly against your native Windows filesystem and authenticated CLI tools.
+
+---
+
+## 1. Build or Download the Runner Executable
+
+Build the standalone Windows executable (`bun build --compile` primary, Node 22 SEA fallback):
+
+```bash
+npm run build:binary -w @agentmesh/runner -- --target=win32-x64
+```
+
+This produces `apps/runner/dist/bin/agentmesh-runner-win32-x64.exe` (or download it from your release artifacts).
+
+> For local source development instead of the compiled `.exe`, run `npm run dev -w @agentmesh/runner` with Node 22+.
+
+---
+
+## 2. Create a Runner Token & Configure `.env`
+
+1. Open the AgentMesh web UI -> **Routing Console** -> **Runners** -> **Local Runner Tokens**.
+2. Enter a machine name (for example `win-godot-pc`) and click **Create Token**.
+3. Copy the generated `.env` snippet (shown once) and save it as `.env` in the **same folder** as `agentmesh-runner-win32-x64.exe` (for example `C:\AgentMesh\runner\.env`):
+
+```dotenv
+RUNNER_SERVER_URL=wss://agents.local.chriskingdon.com/ws/runner
+RUNNER_TOKEN=amr_replace-with-generated-token
+RUNNER_ID=win-godot-pc
+RUNNER_ROLE=local
+RUNNER_LABELS=godot,windows
+RUNNER_WORKSPACES_ROOT=C:\AgentMesh\workspaces
+MAX_CONCURRENT_TURNS=2
+```
+
+Notes:
+- `RUNNER_SERVER_URL` (alias for `SERVER_WS_URL`) must use `ws://` or `wss://`.
+- `RUNNER_TOKEN` is sent as `Authorization: Bearer <token>` and tied to that machine in the **Runners** panel (`token:win-godot-pc`). Clicking **Revoke** in **Local Runner Tokens** immediately disconnects that runner and invalidates its token.
+- For headless/cluster setups, `RUNNER_TOKENS="id:secret"` env var and `RUNNER_SHARED_SECRET` are also supported.
+- Ensure `git` and your coding CLI harnesses (`claude`, `codex`, `copilot`, `agy`) are installed and already authenticated in your Windows user profile. No container or WSL boundary exists, so existing CLI logins work directly.
+
+---
+
+## 3. First-Run Checklist
+
+1. Run `C:\AgentMesh\runner\agentmesh-runner-win32-x64.exe` in PowerShell and confirm it logs `Starting AgentMesh v3 runner ... role=local labels=[godot,windows]`.
+2. Open the AgentMesh web UI -> **Routing Console** -> **Runners** panel.
+3. Verify your Windows runner appears with:
+   - `LOCAL` role badge, `win32` platform, version (e.g. `v3.0.0`), free disk space, and your configured labels (`godot`, `windows`).
+4. Toggle **Accepting work** ON.
+   - Local runners default to **Paused** (`acceptingWork: false`) when they first connect (and after a server restart) so your personal machine does not unexpectedly pick up background turns until you enable it.
+5. Open your game project -> **Context & Settings**:
+   - Add `godot` (and/or `windows`) to **Required runner labels**.
+   - Turn **Use git worktrees** **Off** so agents edit a single persistent directory that you can keep open in Godot.
+
+---
+
+## 4. Direct Checkout Semantics (`useWorktrees = false`)
+
+When a project has **Use git worktrees** turned **Off**:
+
+- **Persistent directory**: The runner clones once into `<RUNNER_WORKSPACES_ROOT>\direct\<repoSlug>` (e.g. `C:\AgentMesh\workspaces\direct\org__my-godot-game`).
+- **Open in Godot**: Because the path never changes between turns or sessions, you can keep that exact folder open in the Godot editor and see live file updates immediately.
+- **Sync before turn**: On subsequent turns, the runner runs `git fetch --prune origin` and hard-resets `baseBranch` to the latest `origin/<baseBranch>` head.
+- **Dirty-tree protection**: If the direct checkout has uncommitted changes (modified or untracked files, including unsaved editor state), the runner **refuses the turn with `DIRECT_CHECKOUT_DIRTY`** instead of clobbering your work. Commit, stash, or discard local changes before starting the next turn.
+- **Per-repo serialization**: Concurrent turns targeting the same repository on the same runner are serialized by an in-daemon mutex keyed by `repoSlug` (different repositories still run in parallel).
+- **No worktree GC**: Worktree garbage collection only cleans `<workspacesRoot>\sessions\`; `direct\` checkouts are never auto-deleted.
+
+---
+
+## 5. Auto-Start at Windows Login (Task Scheduler)
+
+Register a scheduled task that starts the runner silently in your user session at login (replace paths as needed):
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "C:\AgentMesh\runner\agentmesh-runner-win32-x64.exe" -WorkingDirectory "C:\AgentMesh\runner"
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName "AgentMeshLocalRunner" -Action $action -Trigger $trigger -Settings $settings -Description "AgentMesh local workstation runner" -Force
+Start-ScheduledTask -TaskName "AgentMeshLocalRunner"
+```
+
+Alternative: place a shortcut to `agentmesh-runner-win32-x64.exe` (with **Start in** set to `C:\AgentMesh\runner`) inside `shell:startup`.
+
+---
+
+## 6. Manual Updates
+
+1. Stop the running task or process (`Stop-ScheduledTask -TaskName "AgentMeshLocalRunner"` or `Ctrl+C`).
+2. Replace `agentmesh-runner-win32-x64.exe` with the newly built/downloaded executable (`.env` stays intact).
+3. Restart the task (`Start-ScheduledTask -TaskName "AgentMeshLocalRunner"`).
+4. Confirm the updated `vX.Y.Z` string appears in the **Runners** panel.

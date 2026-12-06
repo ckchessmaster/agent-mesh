@@ -38,6 +38,7 @@ server:
   config:
     defaultTimezone: "America/New_York"
     maxAttachmentBytes: 26214400
+    runnerMinFreeDiskMb: 2048
     corsOrigin: ""
     oidc:
       # Authentik OIDC issuer URL, e.g. "https://auth.local.chriskingdon.com/application/o/agent-mesh/"

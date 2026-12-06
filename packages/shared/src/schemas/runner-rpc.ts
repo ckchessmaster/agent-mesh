@@ -4,6 +4,8 @@ import {
   ProviderHealthStateSchema,
   ProviderQuotaSnapshotSchema,
   RoutingTierSchema,
+  RunnerLabelSchema,
+  RunnerRoleSchema,
   SessionModeSchema,
   SessionPhaseSchema,
   ShipPolicySchema,
@@ -147,10 +149,72 @@ export const RunnerHelloMessageSchema = z.object({
   hostname: z.string().min(1),
   platform: z.string().min(1),
   version: z.string().min(1),
+  role: RunnerRoleSchema.default('pooled'),
+  labels: z.array(RunnerLabelSchema).default([]),
   capabilities: z.array(RunnerCapabilitySchema),
   activeTurnIds: z.array(z.string().min(1)).default([]),
   timestamp: z.string().datetime(),
 });
+
+export const RunnerInfoSchema = z.object({
+  runnerId: z.string().min(1),
+  hostname: z.string().min(1),
+  platform: z.string().min(1),
+  version: z.string().min(1),
+  role: RunnerRoleSchema,
+  labels: z.array(RunnerLabelSchema).default([]),
+  acceptingWork: z.boolean(),
+  authTokenId: z.string().min(1).nullable().optional(),
+  capabilities: z.array(RunnerCapabilitySchema),
+  activeTurnIds: z.array(z.string().min(1)).default([]),
+  connectedAt: z.string().datetime(),
+  lastHeartbeatAt: z.string().datetime(),
+  cpuLoad: z.number().nonnegative().optional(),
+  freeMemoryMb: z.number().nonnegative().optional(),
+  diskFreeMb: z.number().nonnegative().optional(),
+});
+export type RunnerInfo = z.infer<typeof RunnerInfoSchema>;
+
+export const RunnerListResponseSchema = z.object({
+  runners: z.array(RunnerInfoSchema),
+});
+export type RunnerListResponse = z.infer<typeof RunnerListResponseSchema>;
+
+export const SetRunnerAcceptingInputSchema = z.object({
+  acceptingWork: z.boolean(),
+});
+export type SetRunnerAcceptingInput = z.infer<typeof SetRunnerAcceptingInputSchema>;
+
+export const SetRunnerAcceptingResponseSchema = z.object({
+  runner: RunnerInfoSchema,
+});
+export type SetRunnerAcceptingResponse = z.infer<typeof SetRunnerAcceptingResponseSchema>;
+
+export const RunnerTokenSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  tokenPrefix: z.string().min(1),
+  lastUsedAt: z.string().datetime().nullable().optional(),
+  lastRunnerId: z.string().min(1).nullable().optional(),
+  createdAt: z.string().datetime(),
+});
+export type RunnerToken = z.infer<typeof RunnerTokenSchema>;
+
+export const CreateRunnerTokenInputSchema = z.object({
+  name: z.string().trim().min(1, 'Token name is required').max(80),
+});
+export type CreateRunnerTokenInput = z.infer<typeof CreateRunnerTokenInputSchema>;
+
+export const CreateRunnerTokenResponseSchema = z.object({
+  runnerToken: RunnerTokenSchema,
+  token: z.string().min(1),
+});
+export type CreateRunnerTokenResponse = z.infer<typeof CreateRunnerTokenResponseSchema>;
+
+export const RunnerTokenListResponseSchema = z.object({
+  runnerTokens: z.array(RunnerTokenSchema),
+});
+export type RunnerTokenListResponse = z.infer<typeof RunnerTokenListResponseSchema>;
 
 export const RunnerHeartbeatMessageSchema = z.object({
   type: z.literal('runner_heartbeat'),
@@ -380,6 +444,8 @@ export const ServerDispatchTurnMessageSchema = z.object({
   projectContext: TurnProjectContextSchema.nullable().optional(),
   homelabContextEnabled: z.boolean().default(false),
   homelabNamespaces: z.array(z.string()).default([]),
+  requiredLabels: z.array(RunnerLabelSchema).optional(),
+  useWorktrees: z.boolean().optional(),
   timeoutMs: z.number().int().positive().optional(),
 });
 
@@ -400,6 +466,8 @@ export const ServerRequestDiffMessageSchema = z.object({
   branchName: z.string().min(1).optional(),
   baseBranch: z.string().min(1),
   githubPat: z.string().min(1).optional(),
+  requiredLabels: z.array(RunnerLabelSchema).optional(),
+  useWorktrees: z.boolean().optional(),
   includeUntracked: z.boolean().default(true),
   maxBytes: z.number().int().positive().optional(),
 });
@@ -425,6 +493,8 @@ export const ServerRequestShipActionMessageSchema = z.object({
   action: ShipActionTypeSchema,
   policy: ShipPolicySchema,
   githubPat: z.string().min(1).optional(),
+  requiredLabels: z.array(RunnerLabelSchema).optional(),
+  useWorktrees: z.boolean().optional(),
   prTitle: z.string().optional(),
   prBody: z.string().optional(),
   prNumber: z.number().int().positive().optional(),
@@ -527,6 +597,8 @@ export const ServerPrepareBranchMessageSchema = z.object({
   newBranchName: z.string().min(1),
   previousBranchName: z.string().min(1).optional(),
   githubPat: z.string().min(1).optional(),
+  requiredLabels: z.array(RunnerLabelSchema).optional(),
+  useWorktrees: z.boolean().optional(),
 });
 
 export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [

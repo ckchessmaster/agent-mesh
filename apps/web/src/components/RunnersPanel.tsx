@@ -1,0 +1,451 @@
+import { useState } from 'react';
+import {
+  Check,
+  Copy,
+  HardDrive,
+  KeyRound,
+  Laptop,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Server,
+  ShieldAlert,
+  Tag,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { CreateRunnerTokenResponse, RunnerDto, RunnerTokenDto } from '../api/types';
+import { formatRelativeTime } from '../utils/format';
+
+export interface RunnersPanelProps {
+  runners: RunnerDto[];
+  onToggleAccepting?: (runnerId: string, acceptingWork: boolean) => Promise<void>;
+  onRefresh?: () => Promise<void>;
+  runnerTokens?: RunnerTokenDto[];
+  onCreateRunnerToken?: (name: string) => Promise<CreateRunnerTokenResponse>;
+  onDeleteRunnerToken?: (id: string) => Promise<void>;
+  initialRevealedToken?: { name: string; token: string } | null;
+}
+
+export function formatDiskFreeMb(diskFreeMb?: number): string {
+  if (diskFreeMb === undefined || !Number.isFinite(diskFreeMb)) {
+    return '—';
+  }
+  if (diskFreeMb >= 1024) {
+    return `${(diskFreeMb / 1024).toFixed(1)} GB free`;
+  }
+  return `${Math.round(diskFreeMb)} MB free`;
+}
+
+export function buildRunnerEnvSnippet(params: {
+  name: string;
+  token: string;
+  wsUrl?: string;
+}): string {
+  const defaultWsUrl =
+    typeof window !== 'undefined' && window.location
+      ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/runner`
+      : 'wss://agents.example.com/ws/runner';
+  const wsUrl = params.wsUrl ?? defaultWsUrl;
+  return [
+    `RUNNER_SERVER_URL=${wsUrl}`,
+    `RUNNER_TOKEN=${params.token}`,
+    `RUNNER_ID=${params.name}`,
+    'RUNNER_ROLE=local',
+    'RUNNER_LABELS=godot,windows',
+    'RUNNER_WORKSPACES_ROOT=C:\\AgentMesh\\workspaces',
+  ].join('\n');
+}
+
+export function RunnersPanel({
+  runners,
+  onToggleAccepting,
+  onRefresh,
+  runnerTokens = [],
+  onCreateRunnerToken,
+  onDeleteRunnerToken,
+  initialRevealedToken = null,
+}: RunnersPanelProps) {
+  const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [newTokenName, setNewTokenName] = useState('');
+  const [creatingToken, setCreatingToken] = useState(false);
+  const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
+  const [revealedToken, setRevealedToken] = useState<{ name: string; token: string } | null>(
+    initialRevealedToken,
+  );
+  const [copiedField, setCopiedField] = useState<'token' | 'env' | null>(null);
+
+  const handleToggle = async (runner: RunnerDto) => {
+    if (!onToggleAccepting) return;
+    setTogglingId(runner.runnerId);
+    setError(null);
+    try {
+      await onToggleAccepting(runner.runnerId, !runner.acceptingWork);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update runner state');
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
+  const handleRefresh = async () => {
+    if (!onRefresh) return;
+    setRefreshing(true);
+    setError(null);
+    try {
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to refresh runners');
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleCreateToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onCreateRunnerToken) return;
+    const trimmed = newTokenName.trim();
+    if (!trimmed) return;
+    setCreatingToken(true);
+    setError(null);
+    try {
+      const res = await onCreateRunnerToken(trimmed);
+      setRevealedToken({ name: res.runnerToken.name, token: res.token });
+      setNewTokenName('');
+      setCopiedField(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create runner token');
+    } finally {
+      setCreatingToken(false);
+    }
+  };
+
+  const handleRevokeToken = async (id: string) => {
+    if (!onDeleteRunnerToken) return;
+    setRevokingTokenId(id);
+    setError(null);
+    try {
+      await onDeleteRunnerToken(id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to revoke runner token');
+    } finally {
+      setRevokingTokenId(null);
+    }
+  };
+
+  const copyText = async (field: 'token' | 'env', value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedField(field);
+      setTimeout(() => setCopiedField((prev) => (prev === field ? null : prev)), 2000);
+    } catch {
+      // Clipboard API unavailable in non-HTTPS/headless context
+    }
+  };
+
+  return (
+    <section
+      className="space-y-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4"
+      aria-label="Connected Runners"
+    >
+      <div>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+              <Server className="h-4 w-4 text-emerald-400" />
+              Runners
+              <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                {runners.length} online
+              </span>
+            </h3>
+            <p className="text-xs text-[var(--text-secondary)]">
+              Pooled cluster and local workstation runners. Local runners start paused until enabled.
+            </p>
+          </div>
+          {onRefresh && (
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => void handleRefresh()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          )}
+        </div>
+
+        {error && (
+          <div className="mb-3 flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {runners.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-5 text-center text-xs text-[var(--text-muted)]">
+            No runners connected. Start the cluster runner or connect a local runner to dispatch turns.
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {runners.map((runner) => {
+              const isLocal = runner.role === 'local';
+              const busy = togglingId === runner.runnerId;
+              return (
+                <div
+                  key={runner.runnerId}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 px-3.5 py-2.5 text-xs"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                          runner.acceptingWork ? 'bg-emerald-400' : 'bg-amber-400'
+                        }`}
+                        title={runner.acceptingWork ? 'Online & accepting work' : 'Online (paused)'}
+                      />
+                      {isLocal ? (
+                        <Laptop className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                      ) : (
+                        <Server className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                      )}
+                      <span className="font-semibold text-[var(--text-primary)]">
+                        {runner.hostname}
+                      </span>
+                      {runner.runnerId !== runner.hostname && (
+                        <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                          ({runner.runnerId})
+                        </span>
+                      )}
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                          isLocal
+                            ? 'border-indigo-500/35 bg-indigo-500/15 text-indigo-300'
+                            : 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+                        }`}
+                      >
+                        {runner.role}
+                      </span>
+                      <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                        {runner.platform}
+                      </span>
+                      <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                        v{runner.version}
+                      </span>
+                      {runner.authTokenId && (
+                        <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                          token:{runner.authTokenId}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)]">
+                      <span>
+                        Active turns: <strong className="text-[var(--text-primary)]">{runner.activeTurnIds.length}</strong>
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <HardDrive className="h-3 w-3 text-[var(--text-muted)]" />
+                        {formatDiskFreeMb(runner.diskFreeMb)}
+                      </span>
+                      {runner.labels.length > 0 && (
+                        <span className="inline-flex flex-wrap items-center gap-1">
+                          <Tag className="h-3 w-3 text-[var(--text-muted)]" />
+                          {runner.labels.map((label) => (
+                            <span
+                              key={label}
+                              className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300"
+                            >
+                              {label}
+                            </span>
+                          ))}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {isLocal ? (
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={runner.acceptingWork}
+                        aria-label={`Accepting work for ${runner.hostname}`}
+                        disabled={busy || !onToggleAccepting}
+                        onClick={() => void handleToggle(runner)}
+                        className={`inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                          runner.acceptingWork
+                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                            : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        } disabled:opacity-50`}
+                      >
+                        {busy && <Loader2 className="h-3 w-3 animate-spin" />}
+                        <span>{runner.acceptingWork ? 'Accepting work' : 'Paused'}</span>
+                      </button>
+                    ) : (
+                      <span className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300">
+                        {runner.acceptingWork ? 'Accepting work' : 'Paused'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {(onCreateRunnerToken || onDeleteRunnerToken || runnerTokens.length > 0 || revealedToken) && (
+        <div className="border-t border-[var(--border-subtle)] pt-3">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
+                Local Runner Tokens
+              </h4>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Issue per-machine tokens for local <code className="font-mono">.exe</code> runners instead of sharing the cluster secret. Revoking immediately disconnects that runner.
+              </p>
+            </div>
+          </div>
+
+          {onCreateRunnerToken && (
+            <form
+              onSubmit={(e) => void handleCreateToken(e)}
+              className="mb-3 flex flex-wrap items-center gap-2 text-xs"
+            >
+              <input
+                type="text"
+                value={newTokenName}
+                onChange={(e) => setNewTokenName(e.target.value)}
+                placeholder="Machine name (e.g. win-godot-pc)"
+                className="min-w-[200px] flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={creatingToken || !newTokenName.trim()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-45"
+              >
+                {creatingToken ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Plus className="h-3.5 w-3.5" />
+                )}
+                Create Token
+              </button>
+            </form>
+          )}
+
+          {revealedToken && (
+            <div className="mb-3 space-y-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-emerald-300">
+                  Token created for "{revealedToken.name}" — copy it now (shown once)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setRevealedToken(null)}
+                  aria-label="Dismiss token"
+                  className="rounded p-0.5 text-emerald-300 hover:bg-emerald-500/20"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <code className="flex-1 break-all rounded-lg border border-emerald-500/25 bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)]">
+                  {revealedToken.token}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void copyText('token', revealedToken.token)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20"
+                >
+                  {copiedField === 'token' ? (
+                    <Check className="h-3 w-3" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  {copiedField === 'token' ? 'Copied' : 'Copy token'}
+                </button>
+              </div>
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] text-emerald-200/90">
+                    Sample <code className="font-mono">.env</code> next to{' '}
+                    <code className="font-mono">agentmesh-runner-win32-x64.exe</code>:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyText(
+                        'env',
+                        buildRunnerEnvSnippet({
+                          name: revealedToken.name,
+                          token: revealedToken.token,
+                        }),
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-[var(--bg-surface)] px-2 py-1 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/20"
+                  >
+                    {copiedField === 'env' ? (
+                      <Check className="h-3 w-3" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    {copiedField === 'env' ? 'Copied .env' : 'Copy .env'}
+                  </button>
+                </div>
+                <pre className="overflow-x-auto rounded-lg border border-emerald-500/25 bg-[var(--bg-surface)] p-2 font-mono text-[10px] text-[var(--text-secondary)]">
+                  {buildRunnerEnvSnippet({
+                    name: revealedToken.name,
+                    token: revealedToken.token,
+                  })}
+                </pre>
+              </div>
+            </div>
+          )}
+
+          {runnerTokens.length > 0 && (
+            <div className="space-y-1.5">
+              {runnerTokens.map((tok) => (
+                <div
+                  key={tok.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3 py-2 text-xs"
+                >
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="font-medium text-[var(--text-primary)]">{tok.name}</span>
+                    <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                      {tok.tokenPrefix}
+                    </span>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      {tok.lastUsedAt
+                        ? `Last used ${formatRelativeTime(tok.lastUsedAt)}${tok.lastRunnerId ? ` by ${tok.lastRunnerId}` : ''}`
+                        : 'Never used'}
+                    </span>
+                  </div>
+                  {onDeleteRunnerToken && (
+                    <button
+                      type="button"
+                      disabled={revokingTokenId === tok.id}
+                      onClick={() => void handleRevokeToken(tok.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      {revokingTokenId === tok.id ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3 w-3" />
+                      )}
+                      Revoke
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

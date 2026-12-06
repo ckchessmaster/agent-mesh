@@ -3,19 +3,28 @@ import { Check, FolderPlus, Loader2, X } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type { ProjectDto, RepoDto } from '../api/types';
 import { PROJECT_COLORS, PROJECT_ICONS, ProjectIcon } from './ProjectIcon';
+import { RunnerSettingsFields } from './RunnerSettingsFields';
 
 export interface ProjectModalProps {
   repos: RepoDto[];
+  availableRunnerLabels?: string[];
   onClose: () => void;
   onCreated: (project: ProjectDto) => void;
 }
 
-export function ProjectModal({ repos, onClose, onCreated }: ProjectModalProps) {
+export function ProjectModal({
+  repos,
+  availableRunnerLabels = [],
+  onClose,
+  onCreated,
+}: ProjectModalProps) {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [icon, setIcon] = useState('folder');
   const [color, setColor] = useState<string>(PROJECT_COLORS[0]);
   const [selectedRepoIds, setSelectedRepoIds] = useState<string[]>([]);
+  const [requiredLabels, setRequiredLabels] = useState<string[]>([]);
+  const [useWorktrees, setUseWorktrees] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -39,6 +48,8 @@ export function ProjectModal({ repos, onClose, onCreated }: ProjectModalProps) {
         description: description.trim() || undefined,
         icon,
         color,
+        requiredLabels,
+        useWorktrees,
         repoIds: selectedRepoIds,
       });
       onCreated(created);
@@ -178,6 +189,14 @@ export function ProjectModal({ repos, onClose, onCreated }: ProjectModalProps) {
               </div>
             </div>
           )}
+
+          <RunnerSettingsFields
+            requiredLabels={requiredLabels}
+            onChangeRequiredLabels={setRequiredLabels}
+            useWorktrees={useWorktrees}
+            onChangeUseWorktrees={setUseWorktrees}
+            availableRunnerLabels={availableRunnerLabels}
+          />
 
           <div className="flex justify-end gap-2 pt-2">
             <button

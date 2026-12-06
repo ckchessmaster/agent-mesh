@@ -38,6 +38,7 @@ import { registerProviderRoutes } from './routes/providers.js';
 import { registerPushRoutes } from './routes/push.js';
 import { registerRepoRoutes } from './routes/repos.js';
 import { registerRoutingRoutes } from './routes/routing.js';
+import { registerRunnerTokenRoutes } from './routes/runner-tokens.js';
 import { registerSessionRoutes } from './routes/sessions.js';
 import { registerShipRoutes } from './routes/ship.js';
 import { registerSkillRoutes } from './routes/skills.js';
@@ -76,6 +77,11 @@ import {
 import type { UsageLedgerStore } from './routing/usage-store.js';
 import { RunnerHub } from './runner/runner-hub.js';
 import type { RunnerDispatcher } from './runner/runner-hub.js';
+import {
+  DrizzleRunnerTokenStore,
+  InMemoryRunnerTokenStore,
+  type RunnerTokenStore,
+} from './runner/runner-token-store.js';
 import { createAuthVerifier, registerAuthHook } from './security/auth.js';
 import type { AuthVerifier, CreateAuthVerifierOptions } from './security/auth.js';
 import { SessionEventBus } from './sessions/event-bus.js';
@@ -107,6 +113,7 @@ export interface AppContext {
   quotaHealth: QuotaHealthTracker;
   openRouterPoller: OpenRouterBalancePoller;
   providerQuotaService: ProviderQuotaService;
+  runnerTokenStore: RunnerTokenStore;
   runnerHub: RunnerHub;
   sessionStore: SessionStore;
   sessionEventBus: SessionEventBus;
@@ -137,6 +144,7 @@ export interface AppDependencies {
   quotaHealth?: QuotaHealthTracker;
   openRouterPoller?: OpenRouterBalancePoller;
   providerQuotaService?: ProviderQuotaService;
+  runnerTokenStore?: RunnerTokenStore;
   runnerHub?: RunnerHub;
   runnerDispatcher?: RunnerDispatcher;
   sessionStore?: SessionStore;
@@ -244,10 +252,19 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   const providerQuotaService = deps.providerQuotaService ?? new ProviderQuotaService();
   const sessionEventBus = deps.sessionEventBus ?? new SessionEventBus();
 
+  const runnerTokenStore =
+    deps.runnerTokenStore ??
+    (deps.db
+      ? new DrizzleRunnerTokenStore(deps.db)
+      : new InMemoryRunnerTokenStore());
+
   const runnerHub =
     deps.runnerHub ??
     new RunnerHub({
       runnerSharedSecret: config.runnerSharedSecret,
+      runnerTokens: config.runnerTokens,
+      runnerTokenStore,
+      minFreeDiskMb: config.runnerMinFreeDiskMb,
       eventBus: sessionEventBus,
       quotaHealth,
       logger: app.log,
@@ -318,6 +335,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       shipStore,
       sessionStore,
       repoStore,
+      projectStore,
       runnerDispatcher: resolvedRunnerDispatcher,
       sessionOrchestrator,
       eventBus: sessionEventBus,
@@ -353,6 +371,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     quotaHealth,
     openRouterPoller,
     providerQuotaService,
+    runnerTokenStore,
     runnerHub,
     sessionStore,
     sessionEventBus,
@@ -444,6 +463,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
 
   // Runner WebSocket hub + Model Router + Session Orchestrator routes
   runnerHub.registerRoutes(app);
+  registerRunnerTokenRoutes(app, {
+    runnerTokenStore,
+    runnerHub,
+  });
   registerCompanionRoutes(app, {
     companionStore,
     providerStore,

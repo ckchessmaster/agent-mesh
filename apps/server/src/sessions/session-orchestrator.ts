@@ -699,6 +699,11 @@ export class SessionOrchestrator {
       input.branchName?.trim() ||
       computeNextPatchBranchName(previousBranchName, session.id, runs);
 
+    const project =
+      session.projectId && this.deps.projectStore
+        ? await this.deps.projectStore.getById(session.projectId)
+        : null;
+
     if (this.deps.runnerDispatcher.prepareBranch) {
       const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
       const prepared = await this.deps.runnerDispatcher.prepareBranch({
@@ -710,6 +715,10 @@ export class SessionOrchestrator {
         newBranchName,
         ...(previousBranchName ? { previousBranchName } : {}),
         ...(pat ? { githubPat: pat } : {}),
+        ...(project && project.requiredLabels.length > 0
+          ? { requiredLabels: project.requiredLabels }
+          : {}),
+        useWorktrees: project ? project.useWorktrees : true,
       });
 
       if (prepared.dirtyWorktree) {
@@ -1028,6 +1037,10 @@ export class SessionOrchestrator {
     }
 
     const repoPat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
+    const project =
+      session.projectId && this.deps.projectStore
+        ? await this.deps.projectStore.getById(session.projectId)
+        : null;
 
     return this.deps.runnerDispatcher.requestDiff({
       sessionId: session.id,
@@ -1036,6 +1049,10 @@ export class SessionOrchestrator {
       ...(session.branchName ? { branchName: session.branchName } : {}),
       baseBranch: repo.defaultBranch,
       ...(repoPat ? { githubPat: repoPat } : {}),
+      ...(project && project.requiredLabels.length > 0
+        ? { requiredLabels: project.requiredLabels }
+        : {}),
+      useWorktrees: project ? project.useWorktrees : true,
       includeUntracked: options.includeUntracked ?? true,
       maxBytes: options.maxBytes,
     });
@@ -1611,10 +1628,32 @@ export class SessionOrchestrator {
             projectContext,
             homelabContextEnabled: session.homelabContextEnabled,
             homelabNamespaces: mergedHomelabNamespaces,
+            ...(project && project.requiredLabels.length > 0
+              ? { requiredLabels: project.requiredLabels }
+              : {}),
+            useWorktrees: project ? project.useWorktrees : true,
           },
           { onEvent: onRunnerEvent },
         );
       } catch (err) {
+        if (
+          err instanceof RunnerUnavailableError &&
+          err.reason &&
+          (err.reason === 'missing_labels' ||
+            err.reason === 'not_accepting_work' ||
+            err.reason === 'insufficient_disk')
+        ) {
+          await this.handleUnrecoverableFailure(
+            session,
+            work.turnId,
+            err.message,
+            err.code,
+            err.httpStatus,
+            provider.id,
+            provider.harnessType,
+          );
+          return 'failed';
+        }
         const durationMs = Math.max(0, this.getNow().getTime() - attemptStartMs);
         const httpStatus =
           err instanceof RunnerUnavailableError || err instanceof RunnerRpcTimeoutError
