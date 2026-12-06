@@ -93,7 +93,8 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       args.push('--model', request.model.trim());
     }
 
-    if (isAutopilotMode(request.mode)) {
+    const autopilot = isAutopilotMode(request.mode);
+    if (autopilot) {
       args.push('--dangerously-skip-permissions');
     } else {
       args.push('--permission-mode', 'plan');
@@ -131,11 +132,26 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       request.env?.OPENROUTER_API_KEY?.trim() ||
       request.env?.API_KEY?.trim();
 
-    if (fallbackApiKey && !env.ANTHROPIC_AUTH_TOKEN && !env.ANTHROPIC_API_KEY) {
-      env.ANTHROPIC_AUTH_TOKEN = fallbackApiKey;
+    if (openRouterTarget) {
       // OpenRouter requires ANTHROPIC_API_KEY="" alongside ANTHROPIC_AUTH_TOKEN so Claude Code
-      // does not attempt direct Anthropic API key authentication.
-      env.ANTHROPIC_API_KEY = openRouterTarget ? '' : fallbackApiKey;
+      // never attempts direct Anthropic API key authentication, regardless of what the runner
+      // process environment or provider config already carried.
+      if (fallbackApiKey) {
+        env.ANTHROPIC_AUTH_TOKEN = request.env?.ANTHROPIC_AUTH_TOKEN?.trim() || fallbackApiKey;
+        env.ANTHROPIC_API_KEY = '';
+      } else if (env.ANTHROPIC_AUTH_TOKEN?.trim()) {
+        env.ANTHROPIC_API_KEY = '';
+      }
+    } else if (fallbackApiKey && !env.ANTHROPIC_AUTH_TOKEN && !env.ANTHROPIC_API_KEY) {
+      env.ANTHROPIC_AUTH_TOKEN = fallbackApiKey;
+      env.ANTHROPIC_API_KEY = fallbackApiKey;
+    }
+
+    // Claude Code refuses --dangerously-skip-permissions under uid 0 unless it believes it is
+    // already inside a sandbox; the runner container runs as root by design.
+    const isRootUser = typeof process.getuid === 'function' && process.getuid() === 0;
+    if (autopilot && isRootUser && env.IS_SANDBOX === undefined) {
+      env.IS_SANDBOX = '1';
     }
 
     if (request.cliProfile?.trim() && !request.env?.CLAUDE_CONFIG_DIR) {

@@ -147,6 +147,11 @@ const silentLogger = {
   error() {},
 };
 
+// The real `syncCliAuthState` copies the host's actual home (`~/.codex`, `~/.local/bin`, ...)
+// into STATE_ROOT. Unit tests must stay hermetic and fast, so daemons that do not assert on
+// the sync opt out explicitly instead of copying the developer's home on every teardown.
+const skipCliAuthSync = async (): Promise<void> => {};
+
 describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
   let server: TestServerHarness;
   let daemon: RunnerDaemon | null = null;
@@ -185,6 +190,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
         { harness: 'codex', available: false, version: null, binaryPath: null },
         { harness: 'agy', available: false, version: null, binaryPath: null },
       ],
+      syncCliAuthStateImpl: skipCliAuthSync,
     });
     daemon.start();
 
@@ -247,6 +253,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       autoPrepareWorktree: false,
       logger: silentLogger,
       detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
     });
     daemon.start();
     await server.waitForMessage('runner_hello');
@@ -314,6 +321,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       autoPrepareWorktree: false,
       logger: silentLogger,
       detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
     });
     daemon.start();
     await server.waitForMessage('runner_hello');
@@ -364,6 +372,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
         reconnectFactor: 2,
         reconnectJitterRatio: 0,
       },
+      syncCliAuthStateImpl: skipCliAuthSync,
     });
     daemon.start();
 
@@ -401,6 +410,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
         stdout: `shipped:${req.action}:${req.branchName}`,
         stderr: '',
       }),
+      syncCliAuthStateImpl: skipCliAuthSync,
     });
     daemon.start();
     await server.waitForMessage('runner_hello');
@@ -495,6 +505,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       autoPrepareWorktree: false,
       logger: silentLogger,
       detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
     });
     daemon.start();
     await server.waitForMessage('runner_hello');
@@ -710,6 +721,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
           content: '# Swarm',
         },
       ],
+      syncCliAuthStateImpl: skipCliAuthSync,
     });
     daemon.start();
     await server.waitForMessage('runner_hello');
@@ -750,6 +762,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
           return { status: 'completed', finalText: 'Scratch done' };
         },
       },
+      syncCliAuthStateImpl: skipCliAuthSync,
     });
     daemon.start();
     await server.waitForMessage('runner_hello');
@@ -831,6 +844,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
           return { status: 'completed', finalText: 'PAT isolated' };
         },
       },
+      syncCliAuthStateImpl: skipCliAuthSync,
     });
     daemon.start();
     await server.waitForMessage('runner_hello');
@@ -934,6 +948,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       worktreeManager: mockWorktreeManager,
       logger: silentLogger,
       detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
     });
     daemon.start();
     await server.waitForMessage('runner_hello');
