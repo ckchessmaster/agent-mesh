@@ -4,6 +4,7 @@ import {
   type ChildProcess,
   type SpawnOptions,
 } from 'node:child_process';
+import fs from 'node:fs';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -51,11 +52,92 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Parsed subset of `/proc/<pid>/stat` used for liveness decisions. */
+interface ProcStat {
+  state: string;
+  pgrp: number;
+}
+
 /**
- * Checks whether a single PID is currently alive.
+ * Reads `state` (3rd) and `pgrp` (5th) fields from `/proc/<pid>/stat`.
+ * Returns `null` when `/proc` is unavailable (non-Linux) or the PID is gone.
+ */
+function readProcStat(pid: number): ProcStat | null {
+  if (process.platform === 'win32') {
+    return null;
+  }
+  let raw: string;
+  try {
+    raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+  } catch {
+    return null;
+  }
+  // `comm` is parenthesized and may itself contain spaces or parentheses,
+  // so parse everything after the last closing parenthesis.
+  const closeParen = raw.lastIndexOf(')');
+  if (closeParen === -1) {
+    return null;
+  }
+  const fields = raw.slice(closeParen + 2).trim().split(/\s+/);
+  const pgrp = Number.parseInt(fields[2] ?? '', 10);
+  return {
+    state: fields[0] ?? '',
+    pgrp: Number.isFinite(pgrp) ? pgrp : 0,
+  };
+}
+
+/**
+ * A zombie has already terminated and is only awaiting reaping by its parent.
+ * Containers whose PID 1 does not reap orphans keep them around indefinitely,
+ * and `process.kill(pid, 0)` still succeeds for them, so they must be treated
+ * as dead rather than as a live descendant.
+ */
+function isZombiePid(pid: number): boolean {
+  const stat = readProcStat(pid);
+  return stat !== null && stat.state === 'Z';
+}
+
+/**
+ * True when at least one non-zombie process still belongs to `-pgid`.
+ * Falls back to `true` when `/proc` is unavailable so callers keep the
+ * conservative "assume alive" behavior on platforms without procfs.
+ */
+function hasLiveProcessGroupMember(pgid: number): boolean {
+  const leader = readProcStat(pgid);
+  if (leader !== null && leader.state !== 'Z') {
+    return true;
+  }
+  let entries: string[];
+  try {
+    entries = fs.readdirSync('/proc');
+  } catch {
+    return true;
+  }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) {
+      continue;
+    }
+    const pid = Number.parseInt(entry, 10);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+      continue;
+    }
+    const stat = readProcStat(pid);
+    if (stat !== null && stat.state !== 'Z' && stat.pgrp === pgid) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether a single PID is currently alive. Zombies (already terminated,
+ * awaiting reaping) are reported as not alive.
  */
 export function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  if (isZombiePid(pid)) {
     return false;
   }
   try {
@@ -71,6 +153,7 @@ export function isProcessAlive(pid: number): boolean {
 
 /**
  * Checks whether any process remains in the POSIX process group `-pgid`.
+ * Members that are merely zombies awaiting reaping do not count as alive.
  */
 export function isProcessGroupAlive(pgid: number): boolean {
   if (!Number.isInteger(pgid) || pgid <= 0) {
@@ -81,13 +164,13 @@ export function isProcessGroupAlive(pgid: number): boolean {
   }
   try {
     process.kill(-pgid, 0);
-    return true;
   } catch (err) {
     if (isErrnoError(err) && err.code === 'EPERM') {
       return true;
     }
     return false;
   }
+  return hasLiveProcessGroupMember(pgid);
 }
 
 /**

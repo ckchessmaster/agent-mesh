@@ -1903,4 +1903,135 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(inv.env.ANTHROPIC_AUTH_TOKEN).toBe('sk-or-test-123');
     expect(inv.env.ANTHROPIC_API_KEY).toBe('');
   });
+
+  async function buildClaudeInvocation(
+    executor: HarnessTurnExecutor,
+    overrides: Partial<HarnessTurnRequest> = {},
+    baseEnv: NodeJS.ProcessEnv = {},
+  ) {
+    return executor.getAdapter('claude').buildInvocation({
+      request: makeTurnRequest(worktreeDir, { harness: 'claude', ...overrides }),
+      prompt: 'hi',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv,
+    });
+  }
+
+  function withUid<T>(uid: number, fn: () => Promise<T>): Promise<T> {
+    const spy = vi.spyOn(process, 'getuid').mockReturnValue(uid);
+    return fn().finally(() => spy.mockRestore());
+  }
+
+  it('claude adapter: sets IS_SANDBOX=1 for Autopilot invocations running as root only', async () => {
+    const executor = new HarnessTurnExecutor({ stateRoot: stateDir });
+
+    const asRoot = await withUid(0, () =>
+      buildClaudeInvocation(executor, { mode: 'autopilot' }),
+    );
+    expect(asRoot.args).toContain('--dangerously-skip-permissions');
+    expect(asRoot.env.IS_SANDBOX).toBe('1');
+
+    const asNonRoot = await withUid(1000, () =>
+      buildClaudeInvocation(executor, { mode: 'autopilot' }),
+    );
+    expect(asNonRoot.args).toContain('--dangerously-skip-permissions');
+    expect(asNonRoot.env.IS_SANDBOX).toBeUndefined();
+  });
+
+  it('claude adapter: never sets IS_SANDBOX in Plan mode', async () => {
+    const executor = new HarnessTurnExecutor({ stateRoot: stateDir });
+
+    const inv = await withUid(0, () =>
+      buildClaudeInvocation(executor, { mode: 'grill_me' }),
+    );
+    expect(inv.args).toContain('--permission-mode');
+    expect(inv.args).toContain('plan');
+    expect(inv.args).not.toContain('--dangerously-skip-permissions');
+    expect(inv.env.IS_SANDBOX).toBeUndefined();
+  });
+
+  it('claude adapter: respects an explicit IS_SANDBOX override from baseEnv or request env', async () => {
+    const executor = new HarnessTurnExecutor({ stateRoot: stateDir });
+
+    const fromBaseEnv = await withUid(0, () =>
+      buildClaudeInvocation(
+        executor,
+        { mode: 'autopilot' },
+        { IS_SANDBOX: '0' },
+      ),
+    );
+    expect(fromBaseEnv.env.IS_SANDBOX).toBe('0');
+
+    const fromRequestEnv = await withUid(0, () =>
+      buildClaudeInvocation(executor, {
+        mode: 'autopilot',
+        env: { IS_SANDBOX: 'false' },
+      }),
+    );
+    expect(fromRequestEnv.env.IS_SANDBOX).toBe('false');
+  });
+
+  it('claude adapter: forces ANTHROPIC_API_KEY empty for OpenRouter even when auth vars are pre-populated', async () => {
+    const executor = new HarnessTurnExecutor({ stateRoot: stateDir });
+
+    const strayKey = await buildClaudeInvocation(
+      executor,
+      {
+        harness: 'claude',
+        mode: 'autopilot',
+        baseUrl: 'https://openrouter.ai/api',
+        env: { OPENROUTER_API_KEY: 'sk-or-test-456' },
+      },
+      { ANTHROPIC_API_KEY: 'sk-ant-stray-from-host' },
+    );
+    expect(strayKey.env.ANTHROPIC_AUTH_TOKEN).toBe('sk-or-test-456');
+    expect(strayKey.env.ANTHROPIC_API_KEY).toBe('');
+
+    const explicitToken = await buildClaudeInvocation(executor, {
+      harness: 'claude',
+      mode: 'autopilot',
+      baseUrl: 'https://openrouter.ai/api',
+      env: { ANTHROPIC_AUTH_TOKEN: 'sk-or-explicit-token' },
+    });
+    expect(explicitToken.env.ANTHROPIC_AUTH_TOKEN).toBe('sk-or-explicit-token');
+    expect(explicitToken.env.ANTHROPIC_API_KEY).toBe('');
+
+    const inheritedToken = await buildClaudeInvocation(
+      executor,
+      {
+        harness: 'claude',
+        mode: 'autopilot',
+        baseUrl: 'https://openrouter.ai/api',
+      },
+      { ANTHROPIC_AUTH_TOKEN: 'sk-or-inherited-token' },
+    );
+    expect(inheritedToken.env.ANTHROPIC_AUTH_TOKEN).toBe('sk-or-inherited-token');
+    expect(inheritedToken.env.ANTHROPIC_API_KEY).toBe('');
+  });
+
+  it('claude adapter: leaves non-OpenRouter fallback auth behavior unchanged', async () => {
+    const executor = new HarnessTurnExecutor({ stateRoot: stateDir });
+
+    const inv = await buildClaudeInvocation(
+      executor,
+      {
+        harness: 'claude',
+        mode: 'autopilot',
+        env: { API_KEY: 'sk-custom-proxy' },
+      },
+      { ANTHROPIC_API_KEY: 'sk-ant-existing' },
+    );
+    // Existing auth vars win: no fallback injection happens at all.
+    expect(inv.env.ANTHROPIC_API_KEY).toBe('sk-ant-existing');
+    expect(inv.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+
+    const fresh = await buildClaudeInvocation(executor, {
+      harness: 'claude',
+      mode: 'autopilot',
+      env: { API_KEY: 'sk-custom-proxy' },
+    });
+    expect(fresh.env.ANTHROPIC_AUTH_TOKEN).toBe('sk-custom-proxy');
+    expect(fresh.env.ANTHROPIC_API_KEY).toBe('sk-custom-proxy');
+  });
 });
