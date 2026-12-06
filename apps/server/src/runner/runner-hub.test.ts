@@ -1,11 +1,14 @@
 import { randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import type { ServerToRunnerMessage } from '@agentmesh/shared';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import webpush from 'web-push';
 import WebSocket from 'ws';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
+import { InMemoryPushSubscriptionStore, WebPushService } from '../notifications/webpush.js';
 import { OpenRouterBalancePoller } from '../routing/quota-health.js';
+import { RunnerReleaseResolver } from './release-resolver.js';
 import {
   resolveEffectiveRunnerLabels,
   RunnerHub,
@@ -25,11 +28,14 @@ async function connectTestRunner(
     runnerId: string;
     hostname?: string;
     platform?: string;
+    arch?: string;
     version?: string;
     role?: 'pooled' | 'local';
     labels?: string[];
     capabilities?: Array<{ harness: 'agy' | 'copilot' | 'claude' | 'codex'; available: boolean }>;
     diskFreeMb?: number;
+    selfUpdateSupported?: boolean;
+    desktopLocked?: boolean;
   },
 ): Promise<ConnectedTestRunner> {
   const ws = new WebSocket(wsUrl, {
@@ -66,6 +72,7 @@ async function connectTestRunner(
       runnerId: options.runnerId,
       hostname: options.hostname ?? options.runnerId,
       platform: options.platform ?? (options.role === 'local' ? 'win32' : 'linux'),
+      ...(options.arch ? { arch: options.arch } : {}),
       version: options.version ?? '3.6.3',
       role: options.role ?? 'pooled',
       labels: options.labels ?? [],
@@ -74,6 +81,10 @@ async function connectTestRunner(
         { harness: 'codex', available: true },
       ],
       activeTurnIds: [],
+      ...(options.selfUpdateSupported !== undefined
+        ? { selfUpdateSupported: options.selfUpdateSupported }
+        : {}),
+      ...(options.desktopLocked !== undefined ? { desktopLocked: options.desktopLocked } : {}),
       timestamp: new Date().toISOString(),
     }),
   );
@@ -567,5 +578,219 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       payload: { labels: ['invalid label with spaces'] },
     });
     expect(invalidPatch.statusCode).toBeGreaterThanOrEqual(400);
+  });
+
+  it('supports remote runner updates, sync_runner_state, rollback detection, and desktop lock push alerts', async () => {
+    const sha = 'f'.repeat(64);
+    const releaseResolver = new RunnerReleaseResolver({
+      repo: 'ckchessmaster/agent-mesh',
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('.sha256')) {
+          return new Response(`${sha}  agentmesh-runner-win32-x64.exe`, { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v3.6.4',
+            published_at: '2026-04-10T12:00:00Z',
+            assets: [
+              {
+                name: 'agentmesh-runner-win32-x64.exe',
+                browser_download_url:
+                  'https://github.com/ckchessmaster/agent-mesh/releases/download/v3.6.4/agentmesh-runner-win32-x64.exe',
+              },
+              {
+                name: 'agentmesh-runner-win32-x64.exe.sha256',
+                browser_download_url:
+                  'https://github.com/ckchessmaster/agent-mesh/releases/download/v3.6.4/agentmesh-runner-win32-x64.exe.sha256',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const pushStore = new InMemoryPushSubscriptionStore();
+    await pushStore.upsert({
+      endpoint: 'https://push.example.com/sub-1',
+      p256dh: 'key',
+      auth: 'auth',
+    });
+    const sendFn = vi.fn(async () => ({ statusCode: 201, body: '', headers: {} }));
+    const vapid = webpush.generateVAPIDKeys();
+    const webPushService = new WebPushService({
+      vapidPublicKey: vapid.publicKey,
+      vapidPrivateKey: vapid.privateKey,
+      store: pushStore,
+      sendFn: sendFn as unknown as typeof webpush.sendNotification,
+    });
+
+    const config = loadConfig({
+      NODE_ENV: 'test',
+      STATIC_API_KEY: 'web-admin-key',
+      RUNNER_SHARED_SECRET: 'legacy-shared-secret',
+      MASTER_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
+    });
+    const app = await buildApp({
+      config,
+      runnerReleaseResolver: releaseResolver,
+      webPushService,
+      openRouterPoller: new OpenRouterBalancePoller({ fetchFn: async () => new Response('{}') }),
+      startShipPoller: false,
+      logger: false,
+    });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const addr = app.server.address() as AddressInfo;
+    const wsUrl = `ws://127.0.0.1:${addr.port}/ws/runner`;
+    const headers = { authorization: 'Bearer web-admin-key' };
+    cleanups.push(() => app.close());
+
+    // GET /api/runners/latest-release resolves release info
+    const releaseRes = await app.inject({
+      method: 'GET',
+      url: '/api/runners/latest-release',
+      headers,
+    });
+    expect(releaseRes.statusCode).toBe(200);
+    expect(releaseRes.json().release.version).toBe('3.6.4');
+
+    // Non-standalone runner cannot be updated
+    const pooled = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'pooled-1',
+      role: 'pooled',
+      selfUpdateSupported: false,
+    });
+    cleanups.push(() => pooled.close());
+    await new Promise((r) => setTimeout(r, 30));
+
+    const unsupportedRes = await app.inject({
+      method: 'POST',
+      url: '/api/runners/pooled-1/update',
+      headers,
+      payload: {},
+    });
+    expect(unsupportedRes.statusCode).toBe(400);
+    expect(unsupportedRes.json().error).toBe('update_not_supported');
+
+    // Standalone Windows runner connects & enables accepting work
+    const localWin = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'win-standalone',
+      hostname: 'WIN-PC',
+      role: 'local',
+      platform: 'win32',
+      arch: 'x64',
+      version: '3.6.3',
+      labels: ['computer-use'],
+      selfUpdateSupported: true,
+      desktopLocked: false,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    await app.inject({
+      method: 'PUT',
+      url: '/api/runners/win-standalone/accepting',
+      headers,
+      payload: { acceptingWork: true },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(localWin.received.some((m) => m.type === 'sync_runner_state' && m.acceptingWork === true)).toBe(
+      true,
+    );
+
+    // Desktop lock alert triggers Web Push (and is rate-limited)
+    localWin.ws.send(
+      JSON.stringify({
+        type: 'desktop_lock_alert',
+        runnerId: 'win-standalone',
+        sessionId: 'sess_lock',
+        turnId: 'turn_lock',
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    localWin.ws.send(
+      JSON.stringify({
+        type: 'desktop_lock_alert',
+        runnerId: 'win-standalone',
+        sessionId: 'sess_lock',
+        turnId: 'turn_lock_2',
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(sendFn).toHaveBeenCalledTimes(1);
+    expect(
+      app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'win-standalone')?.desktopLocked,
+    ).toBe(true);
+
+    // Trigger remote update -> pauses acceptingWork, emits update_runner
+    const updateRes = await app.inject({
+      method: 'POST',
+      url: '/api/runners/win-standalone/update',
+      headers,
+      payload: {},
+    });
+    expect(updateRes.statusCode).toBe(200);
+    expect(updateRes.json().targetVersion).toBe('3.6.4');
+    expect(updateRes.json().runner.acceptingWork).toBe(false);
+    expect(updateRes.json().runner.updateStatus.state).toBe('downloading');
+
+    await new Promise((r) => setTimeout(r, 30));
+    const updateMsg = localWin.received.find((m) => m.type === 'update_runner');
+    expect(updateMsg).toMatchObject({
+      type: 'update_runner',
+      targetVersion: '3.6.4',
+      sha256: sha,
+    });
+
+    // Duplicate update while in progress returns 409
+    const dupRes = await app.inject({
+      method: 'POST',
+      url: '/api/runners/win-standalone/update',
+      headers,
+      payload: {},
+    });
+    expect(dupRes.statusCode).toBe(409);
+
+    // Status progression from runner
+    localWin.ws.send(
+      JSON.stringify({
+        type: 'runner_update_status',
+        runnerId: 'win-standalone',
+        state: 'draining',
+        targetVersion: '3.6.4',
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'win-standalone')?.updateStatus?.state).toBe(
+      'draining',
+    );
+
+    // Simulate disconnect and reconnect on new version -> clears updateStatus and restores acceptingWork=true
+    await localWin.close();
+    const updatedWin = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'win-standalone',
+      hostname: 'WIN-PC',
+      role: 'local',
+      platform: 'win32',
+      arch: 'x64',
+      version: '3.6.4',
+      labels: ['computer-use'],
+      selfUpdateSupported: true,
+      desktopLocked: false,
+    });
+    cleanups.push(() => updatedWin.close());
+    await new Promise((r) => setTimeout(r, 40));
+
+    const reconnected = app.ctx.runnerHub
+      .listRunners()
+      .find((r) => r.runnerId === 'win-standalone');
+    expect(reconnected?.version).toBe('3.6.4');
+    expect(reconnected?.acceptingWork).toBe(true);
+    expect(reconnected?.updateStatus).toBeNull();
   });
 });

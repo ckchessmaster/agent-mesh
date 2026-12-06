@@ -143,16 +143,64 @@ export type ShipActionType = z.infer<typeof ShipActionTypeSchema>;
 // Runner -> Server WebSocket RPC Messages
 // ---------------------------------------------------------------------------
 
+export const RunnerUpdateStateSchema = z.enum([
+  'idle',
+  'downloading',
+  'verifying',
+  'draining',
+  'applying',
+  'restarting',
+  'failed',
+]);
+export type RunnerUpdateState = z.infer<typeof RunnerUpdateStateSchema>;
+
+export const RunnerUpdateStatusSchema = z.object({
+  state: RunnerUpdateStateSchema,
+  targetVersion: z.string().min(1).optional(),
+  message: z.string().optional(),
+  progressPct: z.number().min(0).max(100).optional(),
+  updatedAt: z.string().datetime(),
+});
+export type RunnerUpdateStatus = z.infer<typeof RunnerUpdateStatusSchema>;
+
+export const RunnerReleaseAssetSchema = z.object({
+  target: z.string().min(1),
+  filename: z.string().min(1),
+  downloadUrl: z.string().url(),
+  sha256Url: z.string().url().optional(),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+});
+export type RunnerReleaseAsset = z.infer<typeof RunnerReleaseAssetSchema>;
+
+export const RunnerReleaseInfoSchema = z.object({
+  tag: z.string().min(1),
+  version: z.string().min(1),
+  publishedAt: z.string().datetime().optional(),
+  htmlUrl: z.string().url().optional(),
+  assets: z.array(RunnerReleaseAssetSchema).default([]),
+});
+export type RunnerReleaseInfo = z.infer<typeof RunnerReleaseInfoSchema>;
+
+export const RunnerLatestReleaseResponseSchema = z.object({
+  release: RunnerReleaseInfoSchema.nullable(),
+  checkedAt: z.string().datetime(),
+  error: z.string().optional(),
+});
+export type RunnerLatestReleaseResponse = z.infer<typeof RunnerLatestReleaseResponseSchema>;
+
 export const RunnerHelloMessageSchema = z.object({
   type: z.literal('runner_hello'),
   runnerId: z.string().min(1),
   hostname: z.string().min(1),
   platform: z.string().min(1),
+  arch: z.string().min(1).optional(),
   version: z.string().min(1),
   role: RunnerRoleSchema.default('pooled'),
   labels: z.array(RunnerLabelSchema).default([]),
   capabilities: z.array(RunnerCapabilitySchema),
   activeTurnIds: z.array(z.string().min(1)).default([]),
+  selfUpdateSupported: z.boolean().optional(),
+  desktopLocked: z.boolean().optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -160,6 +208,7 @@ export const RunnerInfoSchema = z.object({
   runnerId: z.string().min(1),
   hostname: z.string().min(1),
   platform: z.string().min(1),
+  arch: z.string().min(1).optional(),
   version: z.string().min(1),
   role: RunnerRoleSchema,
   labels: z.array(RunnerLabelSchema).default([]),
@@ -174,8 +223,24 @@ export const RunnerInfoSchema = z.object({
   cpuLoad: z.number().nonnegative().optional(),
   freeMemoryMb: z.number().nonnegative().optional(),
   diskFreeMb: z.number().nonnegative().optional(),
+  selfUpdateSupported: z.boolean().optional(),
+  updateStatus: RunnerUpdateStatusSchema.nullable().optional(),
+  desktopLocked: z.boolean().optional(),
 });
 export type RunnerInfo = z.infer<typeof RunnerInfoSchema>;
+
+export const TriggerRunnerUpdateInputSchema = z.object({
+  targetVersion: z.string().min(1).optional(),
+  force: z.boolean().optional(),
+});
+export type TriggerRunnerUpdateInput = z.infer<typeof TriggerRunnerUpdateInputSchema>;
+
+export const TriggerRunnerUpdateResponseSchema = z.object({
+  runner: RunnerInfoSchema,
+  requestId: z.string().min(1),
+  targetVersion: z.string().min(1),
+});
+export type TriggerRunnerUpdateResponse = z.infer<typeof TriggerRunnerUpdateResponseSchema>;
 
 export const RunnerListResponseSchema = z.object({
   runners: z.array(RunnerInfoSchema),
@@ -237,6 +302,7 @@ export const RunnerHeartbeatMessageSchema = z.object({
   cpuLoad: z.number().nonnegative().optional(),
   freeMemoryMb: z.number().nonnegative().optional(),
   diskFreeMb: z.number().nonnegative().optional(),
+  desktopLocked: z.boolean().optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -375,6 +441,26 @@ export const RunnerBranchPreparedResultMessageSchema = z.object({
   error: z.string().nullable().optional(),
 });
 
+export const RunnerUpdateStatusMessageSchema = z.object({
+  type: z.literal('runner_update_status'),
+  runnerId: z.string().min(1),
+  requestId: z.string().min(1).optional(),
+  state: RunnerUpdateStateSchema,
+  targetVersion: z.string().min(1).optional(),
+  message: z.string().optional(),
+  progressPct: z.number().min(0).max(100).optional(),
+  timestamp: z.string().datetime(),
+});
+
+export const RunnerDesktopLockAlertMessageSchema = z.object({
+  type: z.literal('desktop_lock_alert'),
+  runnerId: z.string().min(1),
+  sessionId: z.string().min(1).optional(),
+  turnId: z.string().min(1).optional(),
+  detail: z.string().optional(),
+  timestamp: z.string().datetime(),
+});
+
 export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHelloMessageSchema,
   RunnerHeartbeatMessageSchema,
@@ -392,6 +478,8 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerProviderQuotaResultMessageSchema,
   RunnerListSkillsResultMessageSchema,
   RunnerBranchPreparedResultMessageSchema,
+  RunnerUpdateStatusMessageSchema,
+  RunnerDesktopLockAlertMessageSchema,
 ]);
 
 export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
@@ -616,6 +704,20 @@ export const ServerPrepareBranchMessageSchema = z.object({
   useWorktrees: z.boolean().optional(),
 });
 
+export const ServerUpdateRunnerMessageSchema = z.object({
+  type: z.literal('update_runner'),
+  requestId: z.string().min(1),
+  targetVersion: z.string().min(1),
+  downloadUrl: z.string().url(),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/i),
+  force: z.boolean().optional(),
+});
+
+export const ServerSyncRunnerStateMessageSchema = z.object({
+  type: z.literal('sync_runner_state'),
+  acceptingWork: z.boolean(),
+});
+
 export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerDispatchTurnMessageSchema,
   ServerCancelTurnMessageSchema,
@@ -633,6 +735,8 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerProviderQuotaRequestMessageSchema,
   ServerListSkillsRequestMessageSchema,
   ServerPrepareBranchMessageSchema,
+  ServerUpdateRunnerMessageSchema,
+  ServerSyncRunnerStateMessageSchema,
 ]);
 
 export type ServerToRunnerMessage = z.infer<typeof ServerToRunnerMessageSchema>;

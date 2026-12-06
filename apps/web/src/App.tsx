@@ -21,11 +21,13 @@ import type {
   RepoDto,
   RoutingPolicyDto,
   RunnerDto,
+  RunnerReleaseInfo,
   RunnerTokenDto,
   SessionArtifactDto,
   SessionDto,
   ShipStatusResponse,
   StartShipInput,
+  TriggerRunnerUpdateInput,
   UpdateProjectInput,
   WorkHoursOverride,
 } from './api/types';
@@ -158,6 +160,8 @@ function WorkspaceShell() {
   // Providers & Routing policy
   const [providerStatuses, setProviderStatuses] = useState<ProviderStatusItem[]>([]);
   const [runners, setRunners] = useState<RunnerDto[]>([]);
+  const [latestRunnerRelease, setLatestRunnerRelease] = useState<RunnerReleaseInfo | null>(null);
+  const [pendingRestartRunners, setPendingRestartRunners] = useState<Record<string, number>>({});
   const [runnerTokens, setRunnerTokens] = useState<RunnerTokenDto[]>([]);
   const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicyDto | null>(null);
   const [workHoursOverride, setWorkHoursOverride] = useState<WorkHoursOverride>('auto');
@@ -227,13 +231,17 @@ function WorkspaceShell() {
 
   const refreshRunners = useCallback(async () => {
     try {
-      const [list, tokens] = await Promise.all([
+      const [list, tokens, releaseRes] = await Promise.all([
         apiClient.listRunners(),
         apiClient.listRunnerTokens().catch(() => null),
+        apiClient.getLatestRunnerRelease(true).catch(() => null),
       ]);
       setRunners(list);
       if (tokens) {
         setRunnerTokens(tokens);
+      }
+      if (releaseRes?.release !== undefined) {
+        setLatestRunnerRelease(releaseRes.release);
       }
     } catch {
       // keep existing runners snapshot on transient poll errors
@@ -249,6 +257,102 @@ function WorkspaceShell() {
     },
     [],
   );
+
+  const handleTriggerRunnerUpdate = useCallback(
+    async (runnerId: string, opts?: TriggerRunnerUpdateInput) => {
+      const res = await apiClient.triggerRunnerUpdate(runnerId, opts);
+      setRunners((prev) =>
+        prev.map((r) => (r.runnerId === res.runner.runnerId ? res.runner : r)),
+      );
+      setPendingRestartRunners((prev) => ({
+        ...prev,
+        [runnerId]: Date.now() + 90_000,
+      }));
+    },
+    [],
+  );
+
+  // Track runners with active updates so polling continues across restart disconnects
+  useEffect(() => {
+    const activeStates = new Set([
+      'downloading',
+      'verifying',
+      'draining',
+      'applying',
+      'restarting',
+    ]);
+    const activeIds = runners
+      .filter((r) => r.updateStatus && activeStates.has(r.updateStatus.state))
+      .map((r) => r.runnerId);
+    if (activeIds.length === 0) return;
+    setPendingRestartRunners((prev) => {
+      const now = Date.now();
+      let changed = false;
+      const next = { ...prev };
+      for (const id of activeIds) {
+        if (!next[id] || next[id] - now < 60_000) {
+          next[id] = now + 90_000;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [runners]);
+
+  const hasActiveRunnerUpdate = useMemo(() => {
+    const activeStates = new Set([
+      'downloading',
+      'verifying',
+      'draining',
+      'applying',
+      'restarting',
+    ]);
+    if (runners.some((r) => r.updateStatus && activeStates.has(r.updateStatus.state))) {
+      return true;
+    }
+    const now = Date.now();
+    return Object.values(pendingRestartRunners).some((expiresAt) => expiresAt > now);
+  }, [runners, pendingRestartRunners]);
+
+  // Auto-poll connected runners every 2s while any runner has an active update or pending restart
+  useEffect(() => {
+    if (!hasActiveRunnerUpdate) return;
+    const activeStates = new Set([
+      'downloading',
+      'verifying',
+      'draining',
+      'applying',
+      'restarting',
+    ]);
+    const timer = window.setInterval(() => {
+      void apiClient
+        .listRunners()
+        .then((list) => {
+          setRunners(list);
+          const now = Date.now();
+          const byId = new Map(list.map((r) => [r.runnerId, r]));
+          setPendingRestartRunners((prev) => {
+            let changed = false;
+            const next: Record<string, number> = {};
+            for (const [id, expiresAt] of Object.entries(prev)) {
+              if (expiresAt <= now) {
+                changed = true;
+                continue;
+              }
+              const current = byId.get(id);
+              if (current && (!current.updateStatus || !activeStates.has(current.updateStatus.state))) {
+                changed = true;
+                continue;
+              }
+              next[id] = expiresAt;
+            }
+            return changed ? next : prev;
+          });
+        })
+        .catch(() => {});
+    }, 2_000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveRunnerUpdate]);
 
   const handleCreateRunnerToken = useCallback(async (name: string) => {
     const created = await apiClient.createRunnerToken(name);
@@ -291,18 +395,23 @@ function WorkspaceShell() {
   }, [runners]);
 
   const refreshRoutingAndProviders = useCallback(async (refreshBalance = false) => {
-    const [statusResult, policyResult, runnersResult, tokensResult] = await Promise.allSettled([
-      apiClient.getProvidersStatus({ refreshBalance }),
-      apiClient.getRoutingPolicy(),
-      apiClient.listRunners(),
-      apiClient.listRunnerTokens(),
-    ]);
+    const [statusResult, policyResult, runnersResult, tokensResult, releaseResult] =
+      await Promise.allSettled([
+        apiClient.getProvidersStatus({ refreshBalance }),
+        apiClient.getRoutingPolicy(),
+        apiClient.listRunners(),
+        apiClient.listRunnerTokens(),
+        apiClient.getLatestRunnerRelease(false),
+      ]);
 
     if (runnersResult.status === 'fulfilled') {
       setRunners(runnersResult.value);
     }
     if (tokensResult.status === 'fulfilled') {
       setRunnerTokens(tokensResult.value);
+    }
+    if (releaseResult.status === 'fulfilled') {
+      setLatestRunnerRelease(releaseResult.value.release);
     }
 
     if (policyResult.status === 'fulfilled') {
@@ -1095,7 +1204,9 @@ function WorkspaceShell() {
             githubPats={githubPats}
             onRefreshGitHubPats={refreshGitHubPats}
             runners={runners}
+            latestRunnerRelease={latestRunnerRelease}
             onToggleRunnerAccepting={handleToggleRunnerAccepting}
+            onTriggerRunnerUpdate={handleTriggerRunnerUpdate}
             onRefreshRunners={refreshRunners}
             runnerTokens={runnerTokens}
             onCreateRunnerToken={handleCreateRunnerToken}

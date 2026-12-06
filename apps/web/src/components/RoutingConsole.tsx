@@ -55,7 +55,9 @@ import type {
   ProviderStatusItem,
   RoutingPolicyDto,
   RunnerDto,
+  RunnerReleaseInfo,
   RunnerTokenDto,
+  TriggerRunnerUpdateInput,
   UpdateCliCompanionInput,
   UpdateProviderInput,
   UsageRollupResult,
@@ -109,8 +111,12 @@ export interface RoutingConsoleProps {
   initialCompanions?: CliCompanionDto[];
   /** Connected runners snapshot. */
   runners?: RunnerDto[];
+  /** Latest published runner release metadata. */
+  latestRunnerRelease?: RunnerReleaseInfo | null;
   /** Toggle accepting-work state for a runner. */
   onToggleRunnerAccepting?: (runnerId: string, acceptingWork: boolean) => Promise<void>;
+  /** Trigger remote self-update for a standalone runner. */
+  onTriggerRunnerUpdate?: (runnerId: string, opts?: TriggerRunnerUpdateInput) => Promise<void>;
   /** Refresh connected runners list. */
   onRefreshRunners?: () => Promise<void>;
   /** Managed local runner tokens. */
@@ -241,7 +247,9 @@ export function RoutingConsole({
   initialCliAuthStatus = null,
   initialCompanions = [],
   runners = [],
+  latestRunnerRelease = null,
   onToggleRunnerAccepting,
+  onTriggerRunnerUpdate,
   onRefreshRunners,
   runnerTokens = [],
   onCreateRunnerToken,
@@ -761,7 +769,9 @@ export function RoutingConsole({
         {/* Connected Runners */}
         <RunnersPanel
           runners={runners}
+          latestRelease={latestRunnerRelease}
           onToggleAccepting={onToggleRunnerAccepting}
+          onTriggerRunnerUpdate={onTriggerRunnerUpdate}
           onRefresh={onRefreshRunners}
           runnerTokens={runnerTokens}
           onCreateRunnerToken={onCreateRunnerToken}

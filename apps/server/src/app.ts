@@ -75,6 +75,7 @@ import {
   InMemoryUsageLedgerStore,
 } from './routing/usage-store.js';
 import type { UsageLedgerStore } from './routing/usage-store.js';
+import { RunnerReleaseResolver } from './runner/release-resolver.js';
 import { RunnerHub } from './runner/runner-hub.js';
 import type { RunnerDispatcher } from './runner/runner-hub.js';
 import {
@@ -145,6 +146,7 @@ export interface AppDependencies {
   openRouterPoller?: OpenRouterBalancePoller;
   providerQuotaService?: ProviderQuotaService;
   runnerTokenStore?: RunnerTokenStore;
+  runnerReleaseResolver?: RunnerReleaseResolver;
   runnerHub?: RunnerHub;
   runnerDispatcher?: RunnerDispatcher;
   sessionStore?: SessionStore;
@@ -258,6 +260,15 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       ? new DrizzleRunnerTokenStore(deps.db)
       : new InMemoryRunnerTokenStore());
 
+  const runnerReleaseResolver =
+    deps.runnerReleaseResolver ??
+    new RunnerReleaseResolver({
+      repo: config.runnerUpdateGithubRepo,
+      token: config.runnerUpdateGithubToken,
+      getFallbackToken: () => githubPatStore.getDecryptedDefaultToken(),
+      cacheTtlMs: config.runnerUpdateCacheTtlMs,
+    });
+
   const runnerHub =
     deps.runnerHub ??
     new RunnerHub({
@@ -267,6 +278,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       minFreeDiskMb: config.runnerMinFreeDiskMb,
       eventBus: sessionEventBus,
       quotaHealth,
+      releaseResolver: runnerReleaseResolver,
+      webPushService,
       logger: app.log,
     });
 

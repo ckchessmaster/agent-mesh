@@ -6,6 +6,7 @@ import {
   buildPlanModePrompt,
   CliHarnessAuthStatusSchema,
   CompanionAuthStatusSchema,
+  compareSemver,
   CreateProjectInputSchema,
   CreateProviderAccountInputSchema,
   CreateRepoInputSchema,
@@ -20,12 +21,14 @@ import {
   getDefaultOpenRouterBaseUrl,
   isAutopilotMode,
   isCustomEndpointBaseUrl,
+  isNewerVersion,
   isOpenRouterBaseUrl,
   isOpenRouterProvider,
   MessageActivityItemSchema,
   normalizeRoutingTier,
   normalizeSessionMode,
   parseRoutingOverride,
+  parseSemver,
   ProjectContextSelectionSchema,
   ProjectSchema,
   ProviderHealthReportItemSchema,
@@ -37,12 +40,15 @@ import {
   RunnerHeartbeatMessageSchema,
   RunnerInfoSchema,
   RunnerLabelSchema,
+  RunnerLatestReleaseResponseSchema,
   RunnerListResponseSchema,
+  RunnerReleaseInfoSchema,
   RunnerRoleSchema,
   RunnerToServerMessageSchema,
   RunnerTokenListResponseSchema,
   RunnerTokenSchema,
   RunnerTurnEventSchema,
+  RunnerUpdateStatusSchema,
   ServerDispatchTurnMessageSchema,
   ServerToRunnerMessageSchema,
   SessionSchema,
@@ -51,6 +57,8 @@ import {
   ShipPolicySchema,
   shouldCheckOpenRouterBalance,
   SkillInfoSchema,
+  TriggerRunnerUpdateInputSchema,
+  TriggerRunnerUpdateResponseSchema,
   UpdateProjectInputSchema,
   UpdateRunnerTokenInputSchema,
   UpdateRunnerTokenResponseSchema,
@@ -903,5 +911,139 @@ describe('shared Zod contracts', () => {
     expect(
       UpdateRunnerTokenResponseSchema.parse({ runnerToken: labeledToken }).runnerToken.labels,
     ).toEqual(['computer-use', 'windows']);
+  });
+
+  it('validates runner update & desktop lock RPC schemas and semver helpers', () => {
+    const now = new Date().toISOString();
+    const sha = 'a'.repeat(64);
+
+    const hello = RunnerHelloMessageSchema.parse({
+      type: 'runner_hello',
+      runnerId: 'win-1',
+      hostname: 'HOST-1',
+      platform: 'win32',
+      arch: 'x64',
+      version: '3.6.3',
+      role: 'local',
+      capabilities: [],
+      selfUpdateSupported: true,
+      desktopLocked: false,
+      timestamp: now,
+    });
+    expect(hello.arch).toBe('x64');
+    expect(hello.selfUpdateSupported).toBe(true);
+    expect(hello.desktopLocked).toBe(false);
+
+    const heartbeat = RunnerHeartbeatMessageSchema.parse({
+      type: 'runner_heartbeat',
+      runnerId: 'win-1',
+      desktopLocked: true,
+      timestamp: now,
+    });
+    expect(heartbeat.desktopLocked).toBe(true);
+
+    const updateStatus = RunnerUpdateStatusSchema.parse({
+      state: 'downloading',
+      targetVersion: '3.6.4',
+      progressPct: 42,
+      updatedAt: now,
+    });
+
+    const runnerInfo = RunnerInfoSchema.parse({
+      runnerId: 'win-1',
+      hostname: 'HOST-1',
+      platform: 'win32',
+      arch: 'x64',
+      version: '3.6.3',
+      role: 'local',
+      acceptingWork: true,
+      capabilities: [],
+      connectedAt: now,
+      lastHeartbeatAt: now,
+      selfUpdateSupported: true,
+      updateStatus,
+      desktopLocked: true,
+    });
+    expect(runnerInfo.updateStatus?.state).toBe('downloading');
+    expect(runnerInfo.desktopLocked).toBe(true);
+
+    const updateCmd = ServerToRunnerMessageSchema.parse({
+      type: 'update_runner',
+      requestId: 'upd_1',
+      targetVersion: '3.6.4',
+      downloadUrl: 'https://github.com/ckchessmaster/agent-mesh/releases/download/v3.6.4/agentmesh-runner-win32-x64.exe',
+      sha256: sha,
+      force: false,
+    });
+    expect(updateCmd.type).toBe('update_runner');
+
+    const syncState = ServerToRunnerMessageSchema.parse({
+      type: 'sync_runner_state',
+      acceptingWork: false,
+    });
+    expect(syncState.type).toBe('sync_runner_state');
+
+    const statusMsg = RunnerToServerMessageSchema.parse({
+      type: 'runner_update_status',
+      runnerId: 'win-1',
+      requestId: 'upd_1',
+      state: 'verifying',
+      targetVersion: '3.6.4',
+      progressPct: 100,
+      timestamp: now,
+    });
+    expect(statusMsg.type).toBe('runner_update_status');
+
+    const lockAlert = RunnerToServerMessageSchema.parse({
+      type: 'desktop_lock_alert',
+      runnerId: 'win-1',
+      sessionId: 'sess_1',
+      turnId: 'turn_1',
+      detail: 'LogonUI active',
+      timestamp: now,
+    });
+    expect(lockAlert.type).toBe('desktop_lock_alert');
+
+    const release = RunnerReleaseInfoSchema.parse({
+      tag: 'v3.6.4',
+      version: '3.6.4',
+      publishedAt: now,
+      htmlUrl: 'https://github.com/ckchessmaster/agent-mesh/releases/tag/v3.6.4',
+      assets: [
+        {
+          target: 'win32-x64',
+          filename: 'agentmesh-runner-win32-x64.exe',
+          downloadUrl: 'https://github.com/ckchessmaster/agent-mesh/releases/download/v3.6.4/agentmesh-runner-win32-x64.exe',
+          sha256Url: 'https://github.com/ckchessmaster/agent-mesh/releases/download/v3.6.4/agentmesh-runner-win32-x64.exe.sha256',
+          sha256: sha,
+        },
+      ],
+    });
+    expect(
+      RunnerLatestReleaseResponseSchema.parse({ release, checkedAt: now }).release?.version,
+    ).toBe('3.6.4');
+    expect(TriggerRunnerUpdateInputSchema.parse({ targetVersion: '3.6.4', force: true }).force).toBe(true);
+    expect(
+      TriggerRunnerUpdateResponseSchema.parse({
+        runner: runnerInfo,
+        requestId: 'upd_1',
+        targetVersion: '3.6.4',
+      }).targetVersion,
+    ).toBe('3.6.4');
+
+    expect(parseSemver('v3.6.4-beta.1+build42')).toEqual({
+      major: 3,
+      minor: 6,
+      patch: 4,
+      prerelease: ['beta', '1'],
+    });
+    expect(parseSemver('not-a-version')).toBeNull();
+    expect(compareSemver('3.6.4', '3.6.3')).toBe(1);
+    expect(compareSemver('v3.6.3', '3.6.3')).toBe(0);
+    expect(compareSemver('3.6.4-alpha.1', '3.6.4')).toBe(-1);
+    expect(compareSemver('3.6.4-alpha.2', '3.6.4-alpha.10')).toBe(-1);
+    expect(isNewerVersion('v3.7.0', '3.6.9')).toBe(true);
+    expect(isNewerVersion('3.6.3', '3.6.3')).toBe(false);
+    expect(isNewerVersion('invalid', '3.6.3')).toBe(false);
   });
 });

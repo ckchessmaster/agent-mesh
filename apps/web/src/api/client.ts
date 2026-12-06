@@ -41,6 +41,7 @@ import type {
   RepoDto,
   RoutingPolicyDto,
   RunnerDto,
+  RunnerLatestReleaseResponse,
   RunnerTokenDto,
   SendMessageResponse,
   SessionArtifactDto,
@@ -52,6 +53,8 @@ import type {
   StartFollowUpPatchInput,
   StartFollowUpPatchResponse,
   StartShipInput,
+  TriggerRunnerUpdateInput,
+  TriggerRunnerUpdateResponse,
   UpdateCliCompanionInput,
   UpdateGitHubPatInput,
   UpdateProjectInput,
@@ -904,6 +907,24 @@ export class ApiClient {
   async listRunners(): Promise<RunnerDto[]> {
     const res = await this.request<{ runners: RunnerDto[] }>('/api/runners');
     return res.runners;
+  }
+
+  getLatestRunnerRelease(refresh = false): Promise<RunnerLatestReleaseResponse> {
+    const qs = refresh ? '?refresh=true' : '';
+    return this.request<RunnerLatestReleaseResponse>(`/api/runners/latest-release${qs}`);
+  }
+
+  triggerRunnerUpdate(
+    runnerId: string,
+    input: TriggerRunnerUpdateInput = {},
+  ): Promise<TriggerRunnerUpdateResponse> {
+    return this.request<TriggerRunnerUpdateResponse>(
+      `/api/runners/${encodeURIComponent(runnerId)}/update`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
   }
 
   async setRunnerAccepting(runnerId: string, acceptingWork: boolean): Promise<RunnerDto> {

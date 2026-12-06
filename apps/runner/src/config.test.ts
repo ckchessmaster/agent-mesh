@@ -112,4 +112,20 @@ describe('loadRunnerConfig', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('parses RUNNER_KEEP_AWAKE policy and RUNNER_UPDATE_ALLOWED_HOSTS', () => {
+    const explicit = loadRunnerConfig({
+      RUNNER_KEEP_AWAKE: 'computer_use',
+      RUNNER_UPDATE_ALLOWED_HOSTS: 'github.com, mirror.internal',
+    });
+    expect(explicit.keepAwakePolicy).toBe('computer_use');
+    expect(explicit.updateAllowedHosts).toEqual(['github.com', 'mirror.internal']);
+
+    const localDefault = loadRunnerConfig({
+      RUNNER_ROLE: 'local',
+    });
+    expect(localDefault.keepAwakePolicy).toBe(
+      process.platform === 'win32' ? 'accepting_work' : 'off',
+    );
+  });
 });

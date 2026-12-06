@@ -5,7 +5,8 @@ export type DesktopErrorCode =
   | 'DESKTOP_ACTION_FAILED'
   | 'DESKTOP_VISION_FALLBACK_DISABLED'
   | 'DESKTOP_WORKER_TIMEOUT'
-  | 'DESKTOP_CAPTURE_FAILED';
+  | 'DESKTOP_CAPTURE_FAILED'
+  | 'DESKTOP_SESSION_LOCKED';
 
 export interface DesktopErrorOptions {
   hint?: string;

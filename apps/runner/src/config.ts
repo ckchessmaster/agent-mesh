@@ -56,6 +56,14 @@ const optionalBooleanFalseDefault = z.preprocess((value) => {
   return value;
 }, z.boolean().default(false));
 
+export const RunnerKeepAwakePolicySchema = z.enum([
+  'accepting_work',
+  'computer_use',
+  'always',
+  'off',
+]);
+export type RunnerKeepAwakePolicy = z.infer<typeof RunnerKeepAwakePolicySchema>;
+
 export const RunnerEnvSchema = z.object({
   SERVER_WS_URL: wsUrlSchema.optional(),
   RUNNER_SERVER_URL: wsUrlSchema.optional(),
@@ -75,6 +83,11 @@ export const RunnerEnvSchema = z.object({
   RUNNER_PLAYWRIGHT_HEADLESS: optionalBooleanFalseDefault,
   RUNNER_PLAYWRIGHT_MCP_COMMAND: optionalNonEmptyString,
   RUNNER_DESKTOP_ALLOW_VISION_FALLBACK: optionalBooleanTrueDefault,
+  RUNNER_KEEP_AWAKE: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+    RunnerKeepAwakePolicySchema.optional(),
+  ),
+  RUNNER_UPDATE_ALLOWED_HOSTS: optionalNonEmptyString,
 });
 
 export type RunnerEnv = z.infer<typeof RunnerEnvSchema>;
@@ -97,6 +110,8 @@ export interface RunnerConfig {
   playwrightHeadless?: boolean;
   playwrightMcpCommand?: string;
   allowVisionFallback?: boolean;
+  keepAwakePolicy: RunnerKeepAwakePolicy;
+  updateAllowedHosts?: string[];
 }
 
 export function parseRunnerLabels(raw: string | undefined): string[] {
@@ -189,6 +204,15 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
     }
   }
 
+  const keepAwakePolicy: RunnerKeepAwakePolicy =
+    parsed.RUNNER_KEEP_AWAKE ??
+    (process.platform === 'win32' && parsed.RUNNER_ROLE === 'local' ? 'accepting_work' : 'off');
+  const updateAllowedHosts = parsed.RUNNER_UPDATE_ALLOWED_HOSTS
+    ? parsed.RUNNER_UPDATE_ALLOWED_HOSTS.split(',')
+        .map((h) => h.trim())
+        .filter(Boolean)
+    : undefined;
+
   return {
     serverWsUrl,
     runnerSharedSecret: parsed.RUNNER_SHARED_SECRET,
@@ -209,5 +233,7 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
       ? { playwrightMcpCommand: parsed.RUNNER_PLAYWRIGHT_MCP_COMMAND }
       : {}),
     allowVisionFallback: parsed.RUNNER_DESKTOP_ALLOW_VISION_FALLBACK,
+    keepAwakePolicy,
+    ...(updateAllowedHosts && updateAllowedHosts.length > 0 ? { updateAllowedHosts } : {}),
   };
 }

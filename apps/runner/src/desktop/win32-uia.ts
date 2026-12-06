@@ -1,9 +1,13 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type {
   DesktopBounds,
   DesktopClickElementResult,
   DesktopController,
+  DesktopLaunchAppResult,
   DesktopMouseButton,
   DesktopScreenshotResult,
   DesktopScrollResult,
@@ -112,6 +116,8 @@ public static class AgentMeshWin32 {
   public const uint KEYEVENTF_KEYUP = 0x0002;
   public const uint KEYEVENTF_UNICODE = 0x0004;
   public const int SW_RESTORE = 9;
+  public const uint DESKTOP_SWITCHDESKTOP = 0x0100;
+  public const int UOI_NAME = 2;
 
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
@@ -125,6 +131,37 @@ public static class AgentMeshWin32 {
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
   [DllImport("user32.dll")] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+  [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+  [DllImport("user32.dll", SetLastError = true)] public static extern bool CloseDesktop(IntPtr hDesktop);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool GetUserObjectInformationW(IntPtr hObj, int nIndex, IntPtr pvInfo, uint nLength, out uint lpnLengthNeeded);
+
+  public static string GetInputDesktopName() {
+    IntPtr hDesk = OpenInputDesktop(0, false, DESKTOP_SWITCHDESKTOP);
+    if (hDesk == IntPtr.Zero) return null;
+    try {
+      uint needed = 0;
+      GetUserObjectInformationW(hDesk, UOI_NAME, IntPtr.Zero, 0, out needed);
+      if (needed == 0) return "";
+      IntPtr buf = Marshal.AllocHGlobal((int)needed);
+      try {
+        uint outLen = 0;
+        if (!GetUserObjectInformationW(hDesk, UOI_NAME, buf, needed, out outLen)) return "";
+        return Marshal.PtrToStringUni(buf) ?? "";
+      } finally {
+        Marshal.FreeHGlobal(buf);
+      }
+    } finally {
+      CloseDesktop(hDesk);
+    }
+  }
+
+  public static bool IsDesktopLocked() {
+    string deskName = GetInputDesktopName();
+    if (deskName == null || !string.Equals(deskName, "Default", StringComparison.OrdinalIgnoreCase)) {
+      return true;
+    }
+    return false;
+  }
 
   public static List<IntPtr> ListTopLevelWindows() {
     var handles = new List<IntPtr>();
@@ -201,6 +238,34 @@ $script:RefMap = @{}
 
 function New-DesktopException([string]$code, [string]$message, [string]$hint = '') {
   throw [System.Exception]::new("$code|$message|$hint")
+}
+
+function Test-DesktopLocked {
+  if ([AgentMeshWin32]::IsDesktopLocked()) {
+    return $true
+  }
+  try {
+    $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+    $logonUi = Get-Process -Name 'LogonUI' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId }
+    if ($null -ne $logonUi) {
+      return $true
+    }
+  } catch {}
+  return $false
+}
+
+function Assert-DesktopUnlocked {
+  if (Test-DesktopLocked) {
+    New-DesktopException 'DESKTOP_SESSION_LOCKED' 'The Windows desktop session is currently locked.' 'The Windows desktop session is currently locked (LogonUI/Winlogon active). Unlock Windows to take screenshots, focus windows, or send mouse/keyboard input.'
+  }
+}
+
+function Format-Win32Arg([string]$arg) {
+  if ([string]::IsNullOrEmpty($arg)) { return '""' }
+  if ($arg -notmatch '[\s"]') { return $arg }
+  $escaped = $arg -replace '(\\*)"', '$1$1\"'
+  $escaped = $escaped -replace '(\\+)$', '$1$1'
+  return '"' + $escaped + '"'
 }
 
 function Convert-Rect($rect) {
@@ -377,7 +442,62 @@ while ($true) {
         }
         $res = $list
       }
+      'desktop_status' {
+        $res = @{ desktopLocked = [bool](Test-DesktopLocked) }
+      }
+      'launch_app' {
+        $exe = if ($null -ne $p.executable) { [string]$p.executable } else { '' }
+        if ([string]::IsNullOrWhiteSpace($exe) -or $exe.IndexOf([char]13) -ge 0 -or $exe.IndexOf([char]10) -ge 0) {
+          New-DesktopException 'DESKTOP_ACTION_FAILED' 'executable must be a non-empty single-line path or command.'
+        }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $exe.Trim()
+        if ($p.workingDirectory) {
+          $wd = [string]$p.workingDirectory
+          if ($wd.Trim()) { $psi.WorkingDirectory = $wd.Trim() }
+        }
+        $argList = @()
+        if ($null -ne $p.args) {
+          foreach ($a in $p.args) {
+            $argList += [string]$a
+          }
+        }
+        if ($argList.Count -gt 0) {
+          $psi.Arguments = (($argList | ForEach-Object { Format-Win32Arg $_ }) -join ' ')
+          $psi.UseShellExecute = $false
+        } else {
+          $psi.UseShellExecute = $true
+        }
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $launchedPid = if ($null -ne $proc) { [int]$proc.Id } else { $null }
+        $baseProcName = [System.IO.Path]::GetFileNameWithoutExtension($psi.FileName)
+        $waitMs = if ($null -ne $p.waitForWindowMs) { [Math]::Min(15000, [Math]::Max(0, [int]$p.waitForWindowMs)) } else { 3000 }
+        $foundWindow = $null
+        if ($waitMs -gt 0) {
+          $deadline = [DateTime]::UtcNow.AddMilliseconds($waitMs)
+          while ([DateTime]::UtcNow -lt $deadline) {
+            $fg = [AgentMeshWin32]::GetForegroundWindow()
+            foreach ($hWnd in [AgentMeshWin32]::ListTopLevelWindows()) {
+              $meta = Get-WindowMetadata $hWnd $fg
+              if (-not $meta.title) { continue }
+              if (($null -ne $launchedPid -and $meta.pid -eq $launchedPid) -or ($baseProcName -and [string]::Equals($meta.processName, $baseProcName, [System.StringComparison]::OrdinalIgnoreCase))) {
+                $foundWindow = $meta
+                break
+              }
+            }
+            if ($null -ne $foundWindow) { break }
+            Start-Sleep -Milliseconds 150
+          }
+        }
+        $res = @{
+          pid = $launchedPid
+          executable = $psi.FileName
+          window = $foundWindow
+          desktopLocked = [bool](Test-DesktopLocked)
+        }
+      }
       'focus_window' {
+        Assert-DesktopUnlocked
         $hWnd = Resolve-TargetWindow $p
         if ([AgentMeshWin32]::IsIconic($hWnd)) {
           [void][AgentMeshWin32]::ShowWindow($hWnd, [AgentMeshWin32]::SW_RESTORE)
@@ -452,6 +572,7 @@ while ($true) {
         }
       }
       'click_element' {
+        Assert-DesktopUnlocked
         $el = Resolve-TargetElement $p
         $btn = if ($p.button) { [string]$p.button } else { 'left' }
         $bounds = Convert-Rect $el.Current.BoundingRectangle
@@ -479,6 +600,7 @@ while ($true) {
         }
       }
       'type_text' {
+        Assert-DesktopUnlocked
         $text = [string]$p.text
         $clearFirst = [bool]$p.clearFirst
         $submit = [bool]$p.submit
@@ -519,6 +641,7 @@ while ($true) {
         }
       }
       'key_press' {
+        Assert-DesktopUnlocked
         if ($p.handle -or $p.title) {
           $hWnd = Resolve-TargetWindow $p
           [void][AgentMeshWin32]::SetForegroundWindow($hWnd)
@@ -538,6 +661,7 @@ while ($true) {
         $res = @{ keys = [string]$p.keys }
       }
       'scroll' {
+        Assert-DesktopUnlocked
         $dy = if ($null -ne $p.deltaY) { [int]$p.deltaY } else { 0 }
         $dx = if ($null -ne $p.deltaX) { [int]$p.deltaX } else { 0 }
         if ($p.ref) {
@@ -558,11 +682,13 @@ while ($true) {
         $res = @{ scrolled = $true; method = 'mouse_wheel' }
       }
       'click_at' {
+        Assert-DesktopUnlocked
         $btn = if ($p.button) { [string]$p.button } else { 'left' }
         [AgentMeshWin32]::ClickAt([int]$p.x, [int]$p.y, $btn)
         $res = @{ x = [int]$p.x; y = [int]$p.y; button = $btn }
       }
       'screenshot' {
+        Assert-DesktopUnlocked
         $capX = 0; $capY = 0; $capW = 0; $capH = 0
         if ($p.region) {
           $capX = [int]$p.region.x; $capY = [int]$p.region.y
@@ -594,6 +720,11 @@ while ($true) {
             height = $capH
             mimeType = 'image/png'
           }
+        } catch {
+          if (Test-DesktopLocked) {
+            New-DesktopException 'DESKTOP_SESSION_LOCKED' 'The Windows desktop session is currently locked.' 'The Windows desktop session is currently locked (LogonUI/Winlogon active). Unlock Windows to take screenshots, focus windows, or send mouse/keyboard input.'
+          }
+          throw
         } finally {
           $ms.Dispose()
           $gfx.Dispose()
@@ -625,11 +756,28 @@ while ($true) {
 `;
 
 function createPowerShellWorkerTransport(powershellBinary = 'powershell.exe'): Win32WorkerTransport {
-  const child: ChildProcessWithoutNullStreams = spawn(
-    powershellBinary,
-    ['-NoProfile', '-NonInteractive', '-STA', '-Command', '-'],
-    { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
-  );
+  const scriptPath = path.join(os.tmpdir(), `agentmesh-uia-worker-${randomUUID()}.ps1`);
+  fs.writeFileSync(scriptPath, WIN32_UIA_WORKER_SCRIPT, 'utf8');
+
+  const cleanupScriptFile = () => {
+    try {
+      fs.rmSync(scriptPath, { force: true });
+    } catch {
+      // ignore temp file cleanup errors
+    }
+  };
+
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    child = spawn(
+      powershellBinary,
+      ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+    );
+  } catch (err) {
+    cleanupScriptFile();
+    throw err;
+  }
 
   const responseListeners = new Set<(res: Win32WorkerResponse) => void>();
   const exitListeners = new Set<
@@ -661,20 +809,19 @@ function createPowerShellWorkerTransport(powershellBinary = 'powershell.exe'): W
   });
 
   child.once('close', (code, signal) => {
+    cleanupScriptFile();
     for (const listener of exitListeners) {
       listener(code, signal, stderrTail);
     }
   });
 
   child.once('error', (err) => {
+    cleanupScriptFile();
     stderrTail = (stderrTail + '\n' + err.message).slice(-4096);
     for (const listener of exitListeners) {
       listener(1, null, stderrTail);
     }
   });
-
-  // Load the persistent worker loop script once
-  child.stdin.write(`${WIN32_UIA_WORKER_SCRIPT}\n`);
 
   return {
     send(req: Win32WorkerRequest) {
@@ -697,6 +844,7 @@ function createPowerShellWorkerTransport(powershellBinary = 'powershell.exe'): W
       if (!child.killed) {
         child.kill();
       }
+      cleanupScriptFile();
     },
   };
 }
@@ -709,6 +857,7 @@ const KNOWN_ERROR_CODES = new Set<DesktopErrorCode>([
   'DESKTOP_VISION_FALLBACK_DISABLED',
   'DESKTOP_WORKER_TIMEOUT',
   'DESKTOP_CAPTURE_FAILED',
+  'DESKTOP_SESSION_LOCKED',
 ]);
 
 function toDesktopErrorCode(raw: string | undefined): DesktopErrorCode {
@@ -759,12 +908,12 @@ export class Win32UiaDesktopController implements DesktopController {
       if (res.ok) {
         entry.resolve(res.result);
       } else {
+        const errorCode = toDesktopErrorCode(res.errorCode);
         entry.reject(
-          new DesktopError(
-            toDesktopErrorCode(res.errorCode),
-            res.error || 'Desktop action failed',
-            { hint: res.hint || undefined },
-          ),
+          new DesktopError(errorCode, res.error || 'Desktop action failed', {
+            hint: res.hint || undefined,
+            retryable: errorCode === 'DESKTOP_SESSION_LOCKED',
+          }),
         );
       }
     });
@@ -906,6 +1055,20 @@ export class Win32UiaDesktopController implements DesktopController {
     region?: DesktopBounds;
   }): Promise<DesktopScreenshotResult> {
     return this.invoke<DesktopScreenshotResult>('screenshot', opts);
+  }
+
+  launchApp(opts: {
+    executable: string;
+    args?: string[];
+    workingDirectory?: string;
+    waitForWindowMs?: number;
+  }): Promise<DesktopLaunchAppResult> {
+    return this.invoke<DesktopLaunchAppResult>('launch_app', opts);
+  }
+
+  async isDesktopLocked(): Promise<boolean> {
+    const res = await this.invoke<{ desktopLocked?: boolean }>('desktop_status', {});
+    return Boolean(res?.desktopLocked);
   }
 
   async dispose(): Promise<void> {

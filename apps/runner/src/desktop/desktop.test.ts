@@ -106,6 +106,21 @@ function createMockController(): DesktopController {
       height: 1080,
       mimeType: 'image/png' as const,
     })),
+    launchApp: vi.fn(async ({ executable }) => ({
+      pid: 9001,
+      executable,
+      window: {
+        handle: '0x2002',
+        title: 'Logos',
+        processName: 'Logos',
+        pid: 9001,
+        bounds: { x: 0, y: 0, width: 1280, height: 800 },
+        isForeground: true,
+        isMinimized: false,
+      },
+      desktopLocked: false,
+    })),
+    isDesktopLocked: vi.fn(async () => false),
     dispose: vi.fn(async () => {}),
   };
 }
@@ -166,6 +181,21 @@ describe('Desktop control MCP server & controllers', () => {
     expect(winRes.content[0]).toMatchObject({
       type: 'text',
       text: expect.stringContaining('Untitled - Notepad'),
+    });
+    expect(JSON.parse((winRes.content[0] as { type: 'text'; text: string }).text)).toMatchObject({
+      desktopLocked: false,
+    });
+
+    const launchRes = await server.callTool('launch_app', {
+      executable: 'C:\\Apps\\Logos.exe',
+      args: ['--workspace', 'study'],
+      waitForWindowMs: 2500,
+    });
+    expect(launchRes.isError).toBeUndefined();
+    expect(JSON.parse((launchRes.content[0] as { type: 'text'; text: string }).text)).toMatchObject({
+      pid: 9001,
+      executable: 'C:\\Apps\\Logos.exe',
+      desktopLocked: false,
     });
 
     const treeRes = await server.callTool('get_ui_tree', { title: 'Notepad', maxDepth: 4 });
@@ -296,6 +326,20 @@ describe('Desktop control MCP server & controllers', () => {
               ok: true,
               result: [{ handle: '0x2', title: 'Calc', processName: 'calc', pid: 1, bounds: { x: 0, y: 0, width: 100, height: 100 }, isForeground: true, isMinimized: false }],
             });
+          } else if (req.op === 'desktop_status') {
+            responseHandler?.({
+              id: req.id,
+              ok: true,
+              result: { desktopLocked: true },
+            });
+          } else if (req.op === 'screenshot') {
+            responseHandler?.({
+              id: req.id,
+              ok: false,
+              errorCode: 'DESKTOP_SESSION_LOCKED',
+              error: 'The Windows desktop session is currently locked.',
+              hint: 'Unlock Windows.',
+            });
           } else {
             responseHandler?.({
               id: req.id,
@@ -335,6 +379,12 @@ describe('Desktop control MCP server & controllers', () => {
     await expect(winController.focusWindow({ title: 'Missing' })).rejects.toMatchObject({
       code: 'DESKTOP_WINDOW_NOT_FOUND',
       hint: 'Call list_windows',
+    });
+
+    expect(await winController.isDesktopLocked()).toBe(true);
+    await expect(winController.screenshot({})).rejects.toMatchObject({
+      code: 'DESKTOP_SESSION_LOCKED',
+      retryable: true,
     });
 
     await winController.dispose();

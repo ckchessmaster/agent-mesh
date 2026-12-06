@@ -22,8 +22,13 @@ import type {
   ReleaseBump,
   RoutingTier,
   RunnerInfo,
+  RunnerLatestReleaseResponse,
+  RunnerReleaseAsset,
+  RunnerReleaseInfo,
   RunnerRole,
   RunnerToken,
+  RunnerUpdateState,
+  RunnerUpdateStatus,
   ScheduleWindow,
   SessionMode,
   SessionPhase,
@@ -35,6 +40,8 @@ import type {
   SkillScope,
   SkillSource,
   ToolEvent,
+  TriggerRunnerUpdateInput,
+  TriggerRunnerUpdateResponse,
 } from '@agentmesh/shared';
 
 export type {
@@ -47,11 +54,18 @@ export type {
   ProjectLink,
   ProviderKind,
   RunnerInfo,
+  RunnerLatestReleaseResponse,
+  RunnerReleaseAsset,
+  RunnerReleaseInfo,
   RunnerRole,
   RunnerToken,
+  RunnerUpdateState,
+  RunnerUpdateStatus,
   SkillInfo,
   SkillScope,
   SkillSource,
+  TriggerRunnerUpdateInput,
+  TriggerRunnerUpdateResponse,
 };
 
 export type RunnerDto = RunnerInfo;

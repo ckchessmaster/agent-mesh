@@ -1,11 +1,14 @@
 import { useState } from 'react';
+import { isNewerVersion } from '@agentmesh/shared';
 import {
+  ArrowUpCircle,
   Check,
   Copy,
   HardDrive,
   KeyRound,
   Laptop,
   Loader2,
+  Lock,
   Plus,
   RefreshCw,
   Server,
@@ -14,18 +17,56 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { CreateRunnerTokenResponse, RunnerDto, RunnerTokenDto } from '../api/types';
+import type {
+  CreateRunnerTokenResponse,
+  RunnerDto,
+  RunnerReleaseInfo,
+  RunnerTokenDto,
+  RunnerUpdateStatus,
+  TriggerRunnerUpdateInput,
+} from '../api/types';
 import { formatRelativeTime } from '../utils/format';
 
 export interface RunnersPanelProps {
   runners: RunnerDto[];
   onToggleAccepting?: (runnerId: string, acceptingWork: boolean) => Promise<void>;
   onRefresh?: () => Promise<void>;
+  latestRelease?: RunnerReleaseInfo | null;
+  onTriggerRunnerUpdate?: (runnerId: string, opts?: TriggerRunnerUpdateInput) => Promise<void>;
   runnerTokens?: RunnerTokenDto[];
   onCreateRunnerToken?: (name: string) => Promise<CreateRunnerTokenResponse>;
   onUpdateRunnerToken?: (id: string, labels: string[] | null) => Promise<RunnerTokenDto>;
   onDeleteRunnerToken?: (id: string) => Promise<void>;
   initialRevealedToken?: { name: string; token: string } | null;
+}
+
+const ACTIVE_UPDATE_STATES = new Set([
+  'downloading',
+  'verifying',
+  'draining',
+  'applying',
+  'restarting',
+]);
+
+function formatUpdateStatusLabel(status: RunnerUpdateStatus): string {
+  switch (status.state) {
+    case 'downloading':
+      return status.progressPct !== undefined
+        ? `Downloading ${Math.round(status.progressPct)}%`
+        : 'Downloading';
+    case 'verifying':
+      return 'Verifying';
+    case 'draining':
+      return 'Draining turns';
+    case 'applying':
+      return 'Applying';
+    case 'restarting':
+      return 'Restarting';
+    case 'failed':
+      return 'Update failed';
+    default:
+      return status.state;
+  }
 }
 
 const SUGGESTED_TOKEN_LABELS = ['computer-use', 'windows', 'godot'] as const;
@@ -64,6 +105,8 @@ export function RunnersPanel({
   runners,
   onToggleAccepting,
   onRefresh,
+  latestRelease = null,
+  onTriggerRunnerUpdate,
   runnerTokens = [],
   onCreateRunnerToken,
   onUpdateRunnerToken,
@@ -71,6 +114,7 @@ export function RunnersPanel({
   initialRevealedToken = null,
 }: RunnersPanelProps) {
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -134,6 +178,21 @@ export function RunnersPanel({
       setError(err instanceof Error ? err.message : 'Failed to update runner state');
     } finally {
       setTogglingId(null);
+    }
+  };
+
+  const handleTriggerUpdate = async (runner: RunnerDto) => {
+    if (!onTriggerRunnerUpdate) return;
+    setUpdatingId(runner.runnerId);
+    setError(null);
+    try {
+      await onTriggerRunnerUpdate(runner.runnerId, {
+        ...(latestRelease?.version ? { targetVersion: latestRelease.version } : {}),
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to trigger runner update');
+    } finally {
+      setUpdatingId(null);
     }
   };
 
@@ -240,6 +299,23 @@ export function RunnersPanel({
             {runners.map((runner) => {
               const isLocal = runner.role === 'local';
               const busy = togglingId === runner.runnerId;
+              const updateStatus = runner.updateStatus ?? null;
+              const isUpdating =
+                updatingId === runner.runnerId ||
+                Boolean(updateStatus && ACTIVE_UPDATE_STATES.has(updateStatus.state));
+              const runnerTarget = `${runner.platform}-${runner.arch ?? 'x64'}`.toLowerCase();
+              const hasMatchingAsset = Boolean(
+                latestRelease &&
+                  (latestRelease.assets.length === 0 ||
+                    latestRelease.assets.some((a) => a.target.toLowerCase() === runnerTarget)),
+              );
+              const hasNewerRelease = Boolean(
+                runner.selfUpdateSupported &&
+                  latestRelease &&
+                  hasMatchingAsset &&
+                  isNewerVersion(latestRelease.version, runner.version),
+              );
+              const updateFailed = updateStatus?.state === 'failed';
               return (
                 <div
                   key={runner.runnerId}
@@ -281,6 +357,15 @@ export function RunnersPanel({
                       <span className="font-mono text-[10px] text-[var(--text-muted)]">
                         v{runner.version}
                       </span>
+                      {runner.desktopLocked && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300"
+                          title="Windows desktop session is locked; computer-use screenshots and input are paused until unlocked."
+                        >
+                          <Lock className="h-2.5 w-2.5" />
+                          Desktop Locked
+                        </span>
+                      )}
                       {runner.authTokenId && (
                         <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                           token:{runner.authTokenId}
@@ -315,16 +400,48 @@ export function RunnersPanel({
                         </span>
                       )}
                     </div>
+
+                    {updateFailed && (
+                      <div className="mt-1 flex items-center gap-1.5 text-[11px] text-rose-400">
+                        <ShieldAlert className="h-3 w-3 shrink-0" />
+                        <span>
+                          {updateStatus.message || `Failed to update to v${updateStatus.targetVersion ?? 'latest'}`}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {updateStatus && ACTIVE_UPDATE_STATES.has(updateStatus.state) ? (
+                      <span className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1.5 text-[11px] font-medium text-indigo-300">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        <span>{formatUpdateStatusLabel(updateStatus)}</span>
+                      </span>
+                    ) : (
+                      hasNewerRelease &&
+                      onTriggerRunnerUpdate && (
+                        <button
+                          type="button"
+                          disabled={isUpdating}
+                          onClick={() => void handleTriggerUpdate(runner)}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-600/20 px-2.5 py-1.5 text-[11px] font-medium text-indigo-300 transition hover:bg-indigo-600/30 disabled:opacity-50"
+                        >
+                          <ArrowUpCircle className="h-3 w-3" />
+                          <span>
+                            {updateFailed
+                              ? `Retry v${latestRelease!.version}`
+                              : `Update to v${latestRelease!.version}`}
+                          </span>
+                        </button>
+                      )
+                    )}
                     {isLocal ? (
                       <button
                         type="button"
                         role="switch"
                         aria-checked={runner.acceptingWork}
                         aria-label={`Accepting work for ${runner.hostname}`}
-                        disabled={busy || !onToggleAccepting}
+                        disabled={busy || isUpdating || !onToggleAccepting}
                         onClick={() => void handleToggle(runner)}
                         className={`inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition ${
                           runner.acceptingWork
