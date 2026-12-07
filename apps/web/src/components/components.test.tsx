@@ -24,7 +24,8 @@ import {
   extractLoginHints,
   stripAnsi,
 } from './CliLoginModal';
-import { Composer } from './Composer';
+import { buildSlashMenuOptions, Composer } from './Composer';
+import { CustomSkillModal } from './CustomSkillModal';
 import { MarkdownContent } from './MarkdownContent';
 import { NewSessionModal } from './NewSessionModal';
 import { ProjectDashboard } from './ProjectDashboard';
@@ -2017,5 +2018,126 @@ describe('UI component render checks', () => {
       />,
     );
     expect(mismatchHtml).not.toContain('Update to v3.6.4');
+  });
+
+  it('renders SkillsView custom skill controls, CustomSkillModal, and Composer slash-command menu options', () => {
+    const projectA: ProjectDto = {
+      id: 'proj-a',
+      slug: 'alpha',
+      name: 'Alpha App',
+      description: '',
+      icon: 'folder',
+      color: '#6366f1',
+      instructions: '',
+      links: [],
+      defaultRoutingPreset: null,
+      homelabNamespaces: [],
+      requiredLabels: [],
+      useWorktrees: true,
+      pinned: false,
+      archivedAt: null,
+      repoIds: [],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const customSkillInfo = {
+      id: 'custom:cs-1',
+      name: 'Security Audit',
+      description: 'Audit auth checks',
+      source: 'agentmesh' as const,
+      sourceLabel: 'AgentMesh (Custom)',
+      scope: 'custom' as const,
+      filePath: null,
+      slashCommand: '/sec-audit',
+      content: '# Security Audit\nCheck routes.',
+      editable: true,
+      customSkillId: 'cs-1',
+      projectId: 'proj-a',
+      modeHint: 'grill_me' as const,
+      autoInject: true,
+      enabled: true,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const skillsHtml = renderToStaticMarkup(
+      <SkillsView
+        projects={[projectA]}
+        activeProjectId="proj-a"
+        initialData={{
+          runnerOnline: false,
+          runnerError: null,
+          skills: [
+            customSkillInfo,
+            {
+              id: 'agentmesh:grill-me',
+              name: 'grill-me',
+              description: 'Plan mode interview',
+              source: 'agentmesh',
+              sourceLabel: 'AgentMesh',
+              scope: 'builtin',
+              filePath: null,
+              slashCommand: '/grill-me',
+              content: '# Plan Mode',
+            },
+          ],
+        }}
+        onStartWithSkill={vi.fn()}
+      />,
+    );
+
+    expect(skillsHtml).toContain('New Skill');
+    expect(skillsHtml).toContain('Custom (1)');
+    expect(skillsHtml).toContain('Security Audit');
+    expect(skillsHtml).toContain('Alpha App');
+    expect(skillsHtml).toContain('Auto-inject');
+    expect(skillsHtml).toContain('Export SKILL.md');
+    expect(skillsHtml).toContain('Edit');
+    expect(skillsHtml).toContain('Delete');
+
+    const modalHtml = renderToStaticMarkup(
+      <CustomSkillModal
+        projects={[projectA]}
+        defaultProjectId="proj-a"
+        editingSkill={customSkillInfo}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    expect(modalHtml).toContain('Edit Custom Skill');
+    expect(modalHtml).toContain('Import SKILL.md');
+    expect(modalHtml).toContain('Security Audit');
+    expect(modalHtml).toContain('/sec-audit');
+    expect(modalHtml).toContain('Auto-inject into every turn');
+
+    const slashOptions = buildSlashMenuOptions(
+      [
+        customSkillInfo,
+        {
+          ...customSkillInfo,
+          id: 'custom:cs-other',
+          name: 'Other Project Skill',
+          slashCommand: '/other-only',
+          projectId: 'proj-other',
+        },
+        {
+          ...customSkillInfo,
+          id: 'custom:cs-disabled',
+          name: 'Disabled Skill',
+          slashCommand: '/disabled-cmd',
+          projectId: null,
+          enabled: false,
+        },
+      ],
+      'proj-a',
+      [projectA],
+    );
+    expect(slashOptions.map((o) => o.command)).toContain('/grill-me');
+    expect(slashOptions.map((o) => o.command)).toContain('/ship');
+    expect(slashOptions.map((o) => o.command)).toContain('/patch');
+    expect(slashOptions.map((o) => o.command)).toContain('/sec-audit');
+    expect(slashOptions.map((o) => o.command)).not.toContain('/other-only');
+    expect(slashOptions.map((o) => o.command)).not.toContain('/disabled-cmd');
+    expect(slashOptions.find((o) => o.command === '/sec-audit')?.scopeLabel).toBe('Alpha App');
   });
 });

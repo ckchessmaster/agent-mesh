@@ -1,23 +1,32 @@
 import { useEffect, useMemo, useState } from 'react';
+import { formatSkillMarkdown } from '@agentmesh/shared';
 import {
   ArrowLeft,
   BookOpen,
   Check,
   Copy,
+  Download,
   FileCode2,
   Loader2,
+  Pencil,
+  Plus,
   RefreshCw,
   Search,
   Sparkles,
   Terminal,
+  Trash2,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
-import type { SkillInfo, SkillSource, SkillsListResponse } from '../api/types';
+import type { ProjectDto, SkillInfo, SkillSource, SkillsListResponse } from '../api/types';
+import { CustomSkillModal } from './CustomSkillModal';
 import { MarkdownContent } from './MarkdownContent';
 
 export interface SkillsViewProps {
   initialData?: SkillsListResponse | null;
+  projects?: ProjectDto[];
+  activeProjectId?: string | null;
   onStartWithSkill?: (skill: SkillInfo) => void;
+  onSkillsChanged?: () => void;
 }
 
 const SOURCE_ORDER: readonly SkillSource[] = [
@@ -55,25 +64,49 @@ function sourceBadgeClass(source: SkillSource): string {
   }
 }
 
-export function SkillsView({ initialData = null, onStartWithSkill }: SkillsViewProps) {
+export function SkillsView({
+  initialData = null,
+  projects = [],
+  activeProjectId = null,
+  onStartWithSkill,
+  onSkillsChanged,
+}: SkillsViewProps) {
   const [data, setData] = useState<SkillsListResponse | null>(initialData);
   const [loading, setLoading] = useState(!initialData);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
-  const [sourceFilter, setSourceFilter] = useState<SkillSource | 'all'>('all');
+  const [sourceFilter, setSourceFilter] = useState<SkillSource | 'all' | 'custom'>('all');
   const [selectedId, setSelectedId] = useState<string | null>(
     initialData?.skills[0]?.id ?? null,
   );
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [modalState, setModalState] = useState<{
+    open: boolean;
+    editingSkill?: SkillInfo | null;
+    cloneFromSkill?: SkillInfo | null;
+  }>({ open: false });
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const loadSkills = async () => {
+  const projectNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of projects) {
+      map.set(p.id, p.name);
+    }
+    return map;
+  }, [projects]);
+
+  const loadSkills = async (selectSkillId?: string) => {
     setLoading(true);
     setError(null);
     try {
       const res = await apiClient.listSkills();
       setData(res);
       setSelectedId((prev) => {
+        if (selectSkillId && res.skills.some((s) => s.id === selectSkillId)) {
+          return selectSkillId;
+        }
         if (prev && res.skills.some((s) => s.id === prev)) return prev;
         return res.skills[0]?.id ?? null;
       });
@@ -92,6 +125,11 @@ export function SkillsView({ initialData = null, onStartWithSkill }: SkillsViewP
 
   const skills = data?.skills ?? [];
 
+  const customCount = useMemo(
+    () => skills.filter((s) => s.scope === 'custom').length,
+    [skills],
+  );
+
   const availableSources = useMemo(() => {
     const present = new Set(skills.map((s) => s.source));
     return SOURCE_ORDER.filter((s) => present.has(s));
@@ -100,7 +138,11 @@ export function SkillsView({ initialData = null, onStartWithSkill }: SkillsViewP
   const filteredSkills = useMemo(() => {
     const q = search.trim().toLowerCase();
     return skills.filter((s) => {
-      if (sourceFilter !== 'all' && s.source !== sourceFilter) return false;
+      if (sourceFilter === 'custom') {
+        if (s.scope !== 'custom') return false;
+      } else if (sourceFilter !== 'all' && s.source !== sourceFilter) {
+        return false;
+      }
       if (!q) return true;
       return (
         s.name.toLowerCase().includes(q) ||
@@ -122,6 +164,78 @@ export function SkillsView({ initialData = null, onStartWithSkill }: SkillsViewP
     } catch {
       // Clipboard unavailable in non-secure/SSR context
     }
+  };
+
+  const handleExportMarkdown = (skill: SkillInfo) => {
+    const md = formatSkillMarkdown({
+      name: skill.name,
+      description: skill.description,
+      content: skill.content,
+    });
+    const slug =
+      skill.name
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'skill';
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${slug}.SKILL.md`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDeleteCustomSkill = async (skill: SkillInfo) => {
+    if (!skill.customSkillId) return;
+    setDeletingId(skill.customSkillId);
+    setError(null);
+    try {
+      await apiClient.deleteCustomSkill(skill.customSkillId);
+      setConfirmDeleteId(null);
+      await loadSkills();
+      onSkillsChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete custom skill');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const renderCustomBadges = (skill: SkillInfo) => {
+    if (skill.scope !== 'custom') return null;
+    const scopeText = skill.projectId
+      ? projectNameById.get(skill.projectId) ?? 'Project'
+      : 'Global';
+    return (
+      <>
+        <span className="rounded-full border border-indigo-500/35 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
+          {scopeText}
+        </span>
+        {skill.autoInject && (
+          <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400">
+            Auto-inject
+          </span>
+        )}
+        {skill.modeHint === 'grill_me' && (
+          <span className="rounded-full border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
+            Plan
+          </span>
+        )}
+        {skill.modeHint === 'autopilot' && (
+          <span className="rounded-full border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-400">
+            Chat
+          </span>
+        )}
+        {skill.enabled === false && (
+          <span className="rounded-full border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-400">
+            Disabled
+          </span>
+        )}
+      </>
+    );
   };
 
   return (
@@ -146,7 +260,7 @@ export function SkillsView({ initialData = null, onStartWithSkill }: SkillsViewP
               </p>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {data && (
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
@@ -163,6 +277,15 @@ export function SkillsView({ initialData = null, onStartWithSkill }: SkillsViewP
                   {data.runnerOnline ? 'Runner online' : 'Runner offline (built-ins only)'}
                 </span>
               )}
+
+              <button
+                type="button"
+                onClick={() => setModalState({ open: true })}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                New Skill
+              </button>
 
               <button
                 type="button"
@@ -215,6 +338,17 @@ export function SkillsView({ initialData = null, onStartWithSkill }: SkillsViewP
                 }`}
               >
                 All ({skills.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setSourceFilter('custom')}
+                className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition sm:py-1 ${
+                  sourceFilter === 'custom'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                Custom ({customCount})
               </button>
               {availableSources.map((src) => {
                 const count = skills.filter((s) => s.source === src).length;
@@ -297,6 +431,11 @@ export function SkillsView({ initialData = null, onStartWithSkill }: SkillsViewP
                         {skill.description}
                       </p>
                     )}
+                    {skill.scope === 'custom' && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                        {renderCustomBadges(skill)}
+                      </div>
+                    )}
                   </button>
                 );
               })}
@@ -347,6 +486,7 @@ export function SkillsView({ initialData = null, onStartWithSkill }: SkillsViewP
                     <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]">
                       {selectedSkill.scope}
                     </span>
+                    {renderCustomBadges(selectedSkill)}
                   </div>
                   {selectedSkill.description && (
                     <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
@@ -392,16 +532,82 @@ export function SkillsView({ initialData = null, onStartWithSkill }: SkillsViewP
                     {copiedId === selectedSkill.id ? 'Copied' : 'Copy Markdown'}
                   </button>
 
-                  {onStartWithSkill && selectedSkill.slashCommand && (
+                  {selectedSkill.editable && selectedSkill.customSkillId ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleExportMarkdown(selectedSkill)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Export SKILL.md
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setModalState({ open: true, editingSkill: selectedSkill })
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        Edit
+                      </button>
+
+                      {confirmDeleteId === selectedSkill.customSkillId ? (
+                        <div className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-2.5 py-1">
+                          <span className="text-[11px] text-rose-300">Delete?</span>
+                          <button
+                            type="button"
+                            disabled={deletingId === selectedSkill.customSkillId}
+                            onClick={() => void handleDeleteCustomSkill(selectedSkill)}
+                            className="rounded-lg bg-rose-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                          >
+                            {deletingId === selectedSkill.customSkillId ? 'Deleting…' : 'Confirm'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="rounded-lg px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(selectedSkill.customSkillId!)}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-500/20"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Delete
+                        </button>
+                      )}
+                    </>
+                  ) : (
                     <button
                       type="button"
-                      onClick={() => onStartWithSkill(selectedSkill)}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                      onClick={() =>
+                        setModalState({ open: true, cloneFromSkill: selectedSkill })
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
                     >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      Run in Active Session
+                      <Copy className="h-3.5 w-3.5" />
+                      Clone as Custom Skill
                     </button>
                   )}
+
+                  {onStartWithSkill &&
+                    (selectedSkill.slashCommand || selectedSkill.scope === 'custom') && (
+                      <button
+                        type="button"
+                        onClick={() => onStartWithSkill(selectedSkill)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        Run in Active Session
+                      </button>
+                    )}
                 </div>
               </div>
 
@@ -412,6 +618,22 @@ export function SkillsView({ initialData = null, onStartWithSkill }: SkillsViewP
           )}
         </div>
       </div>
+
+      {modalState.open && (
+        <CustomSkillModal
+          projects={projects}
+          defaultProjectId={activeProjectId}
+          editingSkill={modalState.editingSkill ?? null}
+          cloneFromSkill={modalState.cloneFromSkill ?? null}
+          onClose={() => setModalState({ open: false })}
+          onSaved={(saved) => {
+            setModalState({ open: false });
+            setMobileDetailOpen(true);
+            void loadSkills(saved.skillInfo.id);
+            onSkillsChanged?.();
+          }}
+        />
+      )}
     </div>
   );
 }

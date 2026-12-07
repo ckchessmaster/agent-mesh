@@ -1,7 +1,14 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { SkillInfo, SkillScope, SkillSource } from '@agentmesh/shared';
+import {
+  parseSkillFrontmatter,
+  type SkillInfo,
+  type SkillScope,
+  type SkillSource,
+} from '@agentmesh/shared';
+
+export { parseSkillFrontmatter };
 
 export interface DiscoverRunnerSkillsOptions {
   stateRoot?: string;
@@ -17,84 +24,6 @@ const SOURCE_LABELS: Record<SkillSource, string> = {
   codex: 'OpenAI Codex',
   agents: 'Shared (.agents)',
 };
-
-function stripQuotes(value: string): string {
-  const trimmed = value.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1).trim();
-  }
-  return trimmed;
-}
-
-/**
- * Parses YAML frontmatter from SKILL.md / command Markdown files, supporting
- * single-line scalars and YAML folded/literal multiline strings (`>`, `>-`, `|`, `|-`).
- */
-export function parseSkillFrontmatter(raw: string): {
-  name?: string;
-  description?: string;
-  body: string;
-} {
-  const normalized = raw.replace(/\r\n/g, '\n');
-  if (!normalized.startsWith('---\n')) {
-    return { body: normalized.trim() };
-  }
-
-  const endIdx = normalized.indexOf('\n---', 4);
-  if (endIdx < 0) {
-    return { body: normalized.trim() };
-  }
-
-  const fmBlock = normalized.slice(4, endIdx);
-  const body = normalized.slice(endIdx + 4).replace(/^\n+/, '').trim();
-  const lines = fmBlock.split('\n');
-
-  const fields: Record<string, string> = {};
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i] ?? '';
-    const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
-    if (!match) {
-      i += 1;
-      continue;
-    }
-
-    const key = match[1]!;
-    const rest = match[2]!.trim();
-
-    if (rest === '>' || rest === '>-' || rest === '|' || rest === '|-') {
-      const multiline: string[] = [];
-      i += 1;
-      while (i < lines.length) {
-        const nextLine = lines[i] ?? '';
-        if (nextLine.trim() === '' || /^\s+/.test(nextLine)) {
-          multiline.push(nextLine.trim());
-          i += 1;
-        } else {
-          break;
-        }
-      }
-      const joined =
-        rest.startsWith('|')
-          ? multiline.join('\n').trim()
-          : multiline.filter((l) => l.length > 0).join(' ').trim();
-      fields[key] = joined;
-      continue;
-    }
-
-    fields[key] = stripQuotes(rest);
-    i += 1;
-  }
-
-  return {
-    name: fields.name || undefined,
-    description: fields.description || undefined,
-    body,
-  };
-}
 
 function extractFirstParagraph(markdown: string): string {
   const lines = markdown

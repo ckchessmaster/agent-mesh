@@ -1301,4 +1301,182 @@ describe('Config & Fastify App Factory', () => {
     await new Promise((r) => setTimeout(r, 20));
     await app.close();
   });
+
+  it('supports CRUD lifecycle for custom skills, conflict/validation guards, and project-scoped /api/skills', async () => {
+    const app = await buildApp({ config: createTestConfig() });
+    const headers = { 'x-api-key': 'test-api-key' };
+
+    const projA = await app.ctx.projectStore.create({ name: 'Project Alpha' });
+    const projB = await app.ctx.projectStore.create({ name: 'Project Beta' });
+
+    // Reject reserved slash command
+    const reservedRes = await app.inject({
+      method: 'POST',
+      url: '/api/skills/custom',
+      headers,
+      payload: {
+        name: 'Bad Ship',
+        slashCommand: '/ship',
+        content: 'Do not allow',
+      },
+    });
+    expect(reservedRes.statusCode).toBe(400);
+
+    // Reject unknown projectId
+    const missingProjRes = await app.inject({
+      method: 'POST',
+      url: '/api/skills/custom',
+      headers,
+      payload: {
+        name: 'Orphan Skill',
+        projectId: 'nonexistent-proj',
+        content: 'Instructions',
+      },
+    });
+    expect(missingProjRes.statusCode).toBe(404);
+
+    // Create global custom skill
+    const globalCreateRes = await app.inject({
+      method: 'POST',
+      url: '/api/skills/custom',
+      headers,
+      payload: {
+        name: 'Security Audit',
+        description: 'Audit auth checks',
+        slashCommand: 'sec-audit',
+        modeHint: 'grill_me',
+        autoInject: true,
+        content: '# Audit\nInspect every route.',
+      },
+    });
+    expect(globalCreateRes.statusCode).toBe(201);
+    const globalSkill = globalCreateRes.json().skill;
+    expect(globalSkill.slashCommand).toBe('/sec-audit');
+    expect(globalSkill.projectId).toBeNull();
+    expect(globalCreateRes.json().skillInfo).toMatchObject({
+      id: `custom:${globalSkill.id}`,
+      scope: 'custom',
+      editable: true,
+      customSkillId: globalSkill.id,
+      slashCommand: '/sec-audit',
+      modeHint: 'grill_me',
+      autoInject: true,
+    });
+
+    // Reject duplicate name or slash command in global scope (409)
+    const dupGlobalRes = await app.inject({
+      method: 'POST',
+      url: '/api/skills/custom',
+      headers,
+      payload: {
+        name: 'Another Name',
+        slashCommand: '/sec-audit',
+        content: 'Conflict',
+      },
+    });
+    expect(dupGlobalRes.statusCode).toBe(409);
+
+    // Same slash command IS allowed in a distinct project scope
+    const projACreateRes = await app.inject({
+      method: 'POST',
+      url: '/api/skills/custom',
+      headers,
+      payload: {
+        name: 'Alpha Audit',
+        projectId: projA.id,
+        slashCommand: '/sec-audit',
+        content: 'Project Alpha specific audit',
+      },
+    });
+    expect(projACreateRes.statusCode).toBe(201);
+
+    const projBCreateRes = await app.inject({
+      method: 'POST',
+      url: '/api/skills/custom',
+      headers,
+      payload: {
+        name: 'Beta Only',
+        projectId: projB.id,
+        slashCommand: '/beta-check',
+        content: 'Project Beta check',
+      },
+    });
+    expect(projBCreateRes.statusCode).toBe(201);
+
+    // Offline runner still returns built-ins + custom skills in GET /api/skills
+    const allSkillsRes = await app.inject({
+      method: 'GET',
+      url: '/api/skills',
+      headers,
+    });
+    expect(allSkillsRes.statusCode).toBe(200);
+    const allIds = (allSkillsRes.json().skills as Array<{ id: string }>).map((s) => s.id);
+    expect(allIds).toContain('agentmesh:grill-me');
+    expect(allIds).toContain(`custom:${globalSkill.id}`);
+    expect(allIds).toContain(`custom:${projACreateRes.json().skill.id}`);
+    expect(allIds).toContain(`custom:${projBCreateRes.json().skill.id}`);
+
+    // Filtering GET /api/skills?projectId=... includes global + projA but excludes projB
+    const projASkillsRes = await app.inject({
+      method: 'GET',
+      url: `/api/skills?projectId=${encodeURIComponent(projA.id)}`,
+      headers,
+    });
+    expect(projASkillsRes.statusCode).toBe(200);
+    const projAIds = (projASkillsRes.json().skills as Array<{ id: string }>).map((s) => s.id);
+    expect(projAIds).toContain(`custom:${globalSkill.id}`);
+    expect(projAIds).toContain(`custom:${projACreateRes.json().skill.id}`);
+    expect(projAIds).not.toContain(`custom:${projBCreateRes.json().skill.id}`);
+
+    // GET /api/skills/custom
+    const customListRes = await app.inject({
+      method: 'GET',
+      url: `/api/skills/custom?projectId=${encodeURIComponent(projA.id)}&includeGlobal=false`,
+      headers,
+    });
+    expect(customListRes.statusCode).toBe(200);
+    expect(customListRes.json().skills).toHaveLength(1);
+    expect(customListRes.json().skills[0].name).toBe('Alpha Audit');
+
+    // PATCH update
+    const patchRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/skills/custom/${globalSkill.id}`,
+      headers,
+      payload: {
+        description: 'Updated description',
+        enabled: false,
+      },
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json().skill.description).toBe('Updated description');
+    expect(patchRes.json().skill.enabled).toBe(false);
+
+    // PATCH missing -> 404
+    const missingPatchRes = await app.inject({
+      method: 'PATCH',
+      url: '/api/skills/custom/does-not-exist',
+      headers,
+      payload: { name: 'Nope' },
+    });
+    expect(missingPatchRes.statusCode).toBe(404);
+
+    // DELETE
+    const delRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/skills/custom/${globalSkill.id}`,
+      headers,
+    });
+    expect(delRes.statusCode).toBe(200);
+    expect(delRes.json().deleted).toBe(true);
+
+    const delMissingRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/skills/custom/${globalSkill.id}`,
+      headers,
+    });
+    expect(delMissingRes.statusCode).toBe(404);
+
+    await app.close();
+  });
 });

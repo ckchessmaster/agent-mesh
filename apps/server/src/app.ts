@@ -93,6 +93,11 @@ import {
   InMemorySessionStore,
 } from './sessions/session-store.js';
 import type { SessionStore } from './sessions/session-store.js';
+import {
+  DrizzleCustomSkillStore,
+  InMemoryCustomSkillStore,
+} from './skills/custom-skill-store.js';
+import type { CustomSkillStore } from './skills/custom-skill-store.js';
 import { createAttachmentStorage } from './storage/s3.js';
 import type { AttachmentStorage } from './storage/s3.js';
 
@@ -122,6 +127,7 @@ export interface AppContext {
   shipStore: ShipRunStore;
   shipRunner: ShipRunner;
   batchDispatcher: BatchDispatcher;
+  customSkillStore: CustomSkillStore;
 }
 
 export type ServerPlugin = (app: FastifyInstance, ctx: AppContext) => Promise<void> | void;
@@ -155,6 +161,7 @@ export interface AppDependencies {
   shipStore?: ShipRunStore;
   shipRunner?: ShipRunner;
   batchDispatcher?: BatchDispatcher;
+  customSkillStore?: CustomSkillStore;
   batchFetchFn?: typeof fetch;
   startShipPoller?: boolean;
   onShipRequested?: SessionOrchestratorOptions['onShipRequested'];
@@ -310,6 +317,12 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       ? new DrizzleShipRunStore(deps.db)
       : new InMemoryShipRunStore());
 
+  const customSkillStore =
+    deps.customSkillStore ??
+    (deps.db
+      ? new DrizzleCustomSkillStore(deps.db)
+      : new InMemoryCustomSkillStore());
+
   let shipRunnerRef: ShipRunner | undefined = deps.shipRunner;
   const resolvedRunnerDispatcher = deps.runnerDispatcher ?? runnerHub;
 
@@ -329,6 +342,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       runnerDispatcher: resolvedRunnerDispatcher,
       eventBus: sessionEventBus,
       webPushService,
+      customSkillStore,
       onShipRequested:
         deps.onShipRequested ??
         (async (session, args) => {
@@ -392,6 +406,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     shipStore,
     shipRunner,
     batchDispatcher,
+    customSkillStore,
   };
 
   app.decorate('ctx', ctx);
@@ -516,6 +531,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   });
   registerSkillRoutes(app, {
     runnerDispatcher: resolvedRunnerDispatcher,
+    customSkillStore,
+    projectStore,
   });
   registerBatchRoutes(app, {
     batchDispatcher,

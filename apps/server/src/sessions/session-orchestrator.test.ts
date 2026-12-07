@@ -2500,4 +2500,126 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
 
     await app.close();
   });
+
+  it('invokes custom skills via /command with project-scope precedence, modeHint transitions, and autoInject deduplication', async () => {
+    const mockRunner = new MockRunnerDispatcher();
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    await app.ready();
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const project = await app.ctx.projectStore.create({
+      name: 'Skill Project',
+      repoIds: [repo.id],
+    });
+
+    // Global skill with /review and modeHint: grill_me
+    await app.ctx.customSkillStore.create({
+      name: 'Global Review',
+      slashCommand: '/review',
+      modeHint: 'grill_me',
+      autoInject: false,
+      content: 'GLOBAL_REVIEW_INSTRUCTIONS',
+    });
+
+    // Project-scoped override for /review with modeHint: grill_me
+    await app.ctx.customSkillStore.create({
+      name: 'Project Review',
+      projectId: project.id,
+      slashCommand: '/review',
+      modeHint: 'grill_me',
+      autoInject: true,
+      content: 'PROJECT_REVIEW_OVERRIDE',
+    });
+
+    // Global auto-inject skill
+    await app.ctx.customSkillStore.create({
+      name: 'TypeScript Strict',
+      slashCommand: '/ts-strict',
+      modeHint: 'inherit',
+      autoInject: true,
+      content: 'TS_STRICT_ALWAYS',
+    });
+
+    // Disabled auto-inject skill should NOT be injected
+    await app.ctx.customSkillStore.create({
+      name: 'Disabled Skill',
+      slashCommand: '/disabled-cmd',
+      autoInject: true,
+      enabled: false,
+      content: 'NEVER_INJECT_ME',
+    });
+
+    // Skill that switches to autopilot mode
+    await app.ctx.customSkillStore.create({
+      name: 'Quick Fix',
+      slashCommand: '/quick-fix',
+      modeHint: 'autopilot',
+      content: 'QUICK_FIX_BODY',
+    });
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        projectId: project.id,
+        repoId: repo.id,
+        title: 'Custom skill session',
+        mode: 'autopilot',
+        phase: 'implement',
+      },
+    });
+    expect(sessRes.statusCode).toBe(201);
+    const sessionId = sessRes.json().session.id as string;
+
+    // 1. Invoke /review -> project override wins, switches modeHint to grill_me,
+    //    auto-injects TS_STRICT_ALWAYS, and deduplicates Project Review (not double-injected).
+    const reviewRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: '/review Check auth.ts' },
+    });
+    expect(reviewRes.statusCode).toBe(201);
+    expect(reviewRes.json().slashCommand).toBe('/review');
+    expect(reviewRes.json().session.mode).toBe('grill_me');
+    expect(reviewRes.json().session.phase).toBe('grill_me');
+    expect(reviewRes.json().message.content).toBe('/review Check auth.ts');
+
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    expect(mockRunner.dispatches).toHaveLength(1);
+    const firstPrompt = mockRunner.dispatches[0]!.input.prompt;
+    expect(firstPrompt).toContain('PROJECT_REVIEW_OVERRIDE');
+    expect(firstPrompt).not.toContain('GLOBAL_REVIEW_INSTRUCTIONS');
+    expect(firstPrompt).toContain('Check auth.ts');
+    expect(firstPrompt).toContain('TS_STRICT_ALWAYS');
+    expect(firstPrompt).not.toContain('NEVER_INJECT_ME');
+    // Deduplication: PROJECT_REVIEW_OVERRIDE appears only once (via slash command wrapper, not autoInject)
+    expect(firstPrompt.split('PROJECT_REVIEW_OVERRIDE')).toHaveLength(2);
+
+    // 2. Invoke /quick-fix -> switches modeHint back to autopilot, auto-injects both Project Review and TS_STRICT_ALWAYS
+    const fixRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: '/quick-fix' },
+    });
+    expect(fixRes.statusCode).toBe(201);
+    expect(fixRes.json().slashCommand).toBe('/quick-fix');
+    expect(fixRes.json().session.mode).toBe('autopilot');
+    expect(fixRes.json().session.phase).toBe('chat');
+
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    expect(mockRunner.dispatches).toHaveLength(2);
+    const secondPrompt = mockRunner.dispatches[1]!.input.prompt;
+    expect(secondPrompt).toContain('QUICK_FIX_BODY');
+    expect(secondPrompt).toContain('Follow the skill instructions above.');
+    expect(secondPrompt).toContain('PROJECT_REVIEW_OVERRIDE');
+    expect(secondPrompt).toContain('TS_STRICT_ALWAYS');
+
+    await app.close();
+  });
 });

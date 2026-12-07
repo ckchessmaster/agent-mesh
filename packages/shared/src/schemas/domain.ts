@@ -758,8 +758,11 @@ export const SkillSourceSchema = z.enum([
 ]);
 export type SkillSource = z.infer<typeof SkillSourceSchema>;
 
-export const SkillScopeSchema = z.enum(['builtin', 'user', 'plugin']);
+export const SkillScopeSchema = z.enum(['builtin', 'user', 'plugin', 'custom']);
 export type SkillScope = z.infer<typeof SkillScopeSchema>;
+
+export const CustomSkillModeHintSchema = z.enum(['inherit', 'grill_me', 'autopilot']);
+export type CustomSkillModeHint = z.infer<typeof CustomSkillModeHintSchema>;
 
 export const SkillInfoSchema = z.object({
   id: z.string().min(1),
@@ -771,5 +774,100 @@ export const SkillInfoSchema = z.object({
   filePath: z.string().nullable().optional(),
   slashCommand: z.string().nullable().optional(),
   content: z.string(),
+  editable: z.boolean().optional(),
+  customSkillId: z.string().nullable().optional(),
+  projectId: z.string().nullable().optional(),
+  modeHint: CustomSkillModeHintSchema.optional(),
+  autoInject: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+  updatedAt: z.string().nullable().optional(),
 });
 export type SkillInfo = z.infer<typeof SkillInfoSchema>;
+
+export const RESERVED_SKILL_SLASH_COMMANDS = ['/grill-me', '/ship', '/patch'] as const;
+export const SKILL_SLASH_COMMAND_TOKEN_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+
+/**
+ * Normalizes a custom skill slash command (e.g. `Review ` -> `/review`),
+ * validating characters and rejecting commands reserved by AgentMesh.
+ */
+export function normalizeSlashCommand(raw?: string | null): string | null {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  const withSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const token = withSlash.slice(1);
+  if (!SKILL_SLASH_COMMAND_TOKEN_RE.test(token)) {
+    throw new Error(
+      'Slash command must start with a letter or digit and contain only lowercase letters, digits, hyphens, or underscores (max 63 chars).',
+    );
+  }
+  if ((RESERVED_SKILL_SLASH_COMMANDS as readonly string[]).includes(withSlash)) {
+    throw new Error(`Slash command "${withSlash}" is reserved by AgentMesh.`);
+  }
+  return withSlash;
+}
+
+const OptionalSlashCommandSchema = z
+  .union([z.string(), z.null()])
+  .optional()
+  .transform((val, ctx) => {
+    if (val === undefined) return undefined;
+    if (val === null) return null;
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    try {
+      return normalizeSlashCommand(trimmed);
+    } catch (err) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: err instanceof Error ? err.message : 'Invalid slash command',
+      });
+      return z.NEVER;
+    }
+  });
+
+export const CustomSkillSchema = z.object({
+  id: z.string().min(1),
+  projectId: z.string().min(1).nullable().default(null),
+  name: z.string().min(1).max(120),
+  description: z.string().max(500).default(''),
+  slashCommand: z.string().min(2).max(64).nullable().default(null),
+  modeHint: CustomSkillModeHintSchema.default('inherit'),
+  autoInject: z.boolean().default(false),
+  enabled: z.boolean().default(true),
+  content: z.string().min(1).max(64_000),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type CustomSkill = z.infer<typeof CustomSkillSchema>;
+
+export const CreateCustomSkillSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(500).default(''),
+  slashCommand: OptionalSlashCommandSchema.transform((v) => v ?? null),
+  projectId: z
+    .union([z.string().trim().min(1), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (v === '' || v === undefined ? null : v)),
+  modeHint: CustomSkillModeHintSchema.default('inherit'),
+  autoInject: z.boolean().default(false),
+  enabled: z.boolean().default(true),
+  content: z.string().trim().min(1).max(64_000),
+});
+export type CreateCustomSkillInput = z.input<typeof CreateCustomSkillSchema>;
+
+export const UpdateCustomSkillSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(500).optional(),
+  slashCommand: OptionalSlashCommandSchema,
+  projectId: z
+    .union([z.string().trim().min(1), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (v === '' ? null : v)),
+  modeHint: CustomSkillModeHintSchema.optional(),
+  autoInject: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+  content: z.string().trim().min(1).max(64_000).optional(),
+});
+export type UpdateCustomSkillInput = z.input<typeof UpdateCustomSkillSchema>;
