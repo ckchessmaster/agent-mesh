@@ -162,6 +162,9 @@ RUN chmod 0755 \
     && chmod 600 /root/.copilot/settings.json \
     && git config --global --add safe.directory '*'
 
+ARG RUNNER_VERSION="3.0.0"
+ENV RUNNER_VERSION="${RUNNER_VERSION}"
+
 WORKDIR /workspaces
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.runner.sh"]
