@@ -12,6 +12,13 @@ export type RunnerRole = z.infer<typeof RunnerRoleSchema>;
 
 export const RUNNER_LABEL_RE = /^[a-zA-Z0-9._:@/-]+$/;
 
+/**
+ * Default scheduling priority for pooled cluster runners (higher = preferred first).
+ * Local workstation runners default lower so general work prefers the pool.
+ */
+export const DEFAULT_POOLED_RUNNER_PRIORITY = 100;
+export const DEFAULT_LOCAL_RUNNER_PRIORITY = 10;
+
 export const RunnerLabelSchema = z
   .string()
   .trim()
@@ -567,6 +574,8 @@ export const SessionSchema = z.object({
     envKeys: [],
   }),
   computerUse: z.boolean().default(false),
+  /** Session-specific runner labels; effective labels are the union with project labels (+ `computer-use`). */
+  requiredLabels: z.array(RunnerLabelSchema).max(32).default([]),
   prNumber: z.number().int().positive().nullable().optional(),
   prUrl: z.string().url().nullable().optional(),
   lastError: z.string().nullable().optional(),
@@ -593,6 +602,7 @@ export const CreateSessionInputSchema = z.object({
   shipPolicyOverride: ShipPolicySchema.partial().nullable().optional(),
   projectContextSelection: ProjectContextSelectionSchema.partial().optional(),
   computerUse: z.boolean().optional(),
+  requiredLabels: z.array(RunnerLabelSchema).max(32).optional(),
   pinned: z.boolean().optional(),
   initialMessage: z.string().min(1).optional(),
 });

@@ -667,6 +667,7 @@ export class ApiClient {
       routingOverride?: string | null;
       homelabContextEnabled?: boolean;
       computerUse?: boolean;
+      requiredLabels?: string[] | null;
       shipPolicy?: Partial<ShipPolicy> | null;
       projectContextSelection?: Partial<ProjectContextSelection> | null;
     },
@@ -994,7 +995,11 @@ export class ApiClient {
 
   async updateRunnerToken(
     id: string,
-    input: { labels: string[] | null },
+    input: {
+      labels?: string[] | null;
+      priority?: number | null;
+      dedicated?: boolean | null;
+    },
   ): Promise<RunnerTokenDto> {
     const res = await this.request<{ runnerToken: RunnerTokenDto }>(
       `/api/runner-tokens/${encodeURIComponent(id)}`,

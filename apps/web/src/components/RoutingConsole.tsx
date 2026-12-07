@@ -72,7 +72,7 @@ import {
 } from '../utils/format';
 import { resolveProvider } from '../utils/providers';
 import { CliLoginModal } from './CliLoginModal';
-import { RunnersPanel } from './RunnersPanel';
+import { RunnersPanel, type RunnerTokenOverridesPatch } from './RunnersPanel';
 
 export function shouldSyncPolicyFromProp(isDirty: boolean, isSaving: boolean): boolean {
   return !isDirty && !isSaving;
@@ -123,8 +123,8 @@ export interface RoutingConsoleProps {
   runnerTokens?: RunnerTokenDto[];
   /** Create a new local runner token. */
   onCreateRunnerToken?: (name: string) => Promise<CreateRunnerTokenResponse>;
-  /** Update server-side label overrides for a runner token. */
-  onUpdateRunnerToken?: (id: string, labels: string[] | null) => Promise<RunnerTokenDto>;
+  /** Update server-side overrides (labels / priority / dedicated) for a runner token. */
+  onUpdateRunnerToken?: (id: string, input: RunnerTokenOverridesPatch) => Promise<RunnerTokenDto>;
   /** Revoke a local runner token. */
   onDeleteRunnerToken?: (id: string) => Promise<void>;
 }

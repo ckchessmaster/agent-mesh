@@ -22,11 +22,25 @@ export class RunnerTokenConflictError extends Error {
   }
 }
 
+/**
+ * Per-token scheduling overrides. `undefined` leaves an override untouched
+ * (on update) or unset (on create); `null` clears the override back to the
+ * runner's `.env` / `runner_hello` default.
+ */
+export interface RunnerTokenOverridesInput {
+  labels?: readonly string[] | null;
+  priority?: number | null;
+  dedicated?: boolean | null;
+}
+
 export interface RunnerTokenStore {
   list(): Promise<RunnerTokenDto[]>;
   getById(id: string): Promise<RunnerTokenDto | null>;
-  create(name: string, labels?: string[] | null): Promise<CreateRunnerTokenResult>;
-  updateLabels(id: string, labels: string[] | null): Promise<RunnerTokenDto | null>;
+  create(
+    name: string,
+    overrides?: RunnerTokenOverridesInput,
+  ): Promise<CreateRunnerTokenResult>;
+  update(id: string, overrides: RunnerTokenOverridesInput): Promise<RunnerTokenDto | null>;
   delete(id: string): Promise<boolean>;
   verifyToken(rawToken: string): Promise<RunnerTokenDto | null>;
   recordUsage(id: string, runnerId: string): Promise<void>;
@@ -44,6 +58,22 @@ function normalizeTokenLabels(labels: readonly string[] | null | undefined): str
     }
   }
   return normalized;
+}
+
+function normalizeTokenPriority(priority: number | null | undefined): number | null | undefined {
+  if (priority === undefined) return undefined;
+  if (priority === null) return null;
+  if (!Number.isFinite(priority)) return undefined;
+  const clamped = Math.max(0, Math.min(1000, Math.trunc(priority)));
+  return clamped;
+}
+
+function normalizeTokenDedicated(
+  dedicated: boolean | null | undefined,
+): boolean | null | undefined {
+  if (dedicated === undefined) return undefined;
+  if (dedicated === null) return null;
+  return Boolean(dedicated);
 }
 
 function hashRunnerToken(rawToken: string): string {
@@ -69,6 +99,8 @@ function rowToDto(row: RunnerTokenRow): RunnerTokenDto {
     name: row.name,
     tokenPrefix: row.tokenPrefix,
     labels: row.labels ?? null,
+    priority: row.priority ?? null,
+    dedicated: row.dedicated ?? null,
     lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : null,
     lastRunnerId: row.lastRunnerId ?? null,
     createdAt: row.createdAt.toISOString(),
@@ -101,12 +133,17 @@ export class DrizzleRunnerTokenStore implements RunnerTokenStore {
     return rows[0] ? rowToDto(rows[0]) : null;
   }
 
-  async create(name: string, labels?: string[] | null): Promise<CreateRunnerTokenResult> {
+  async create(
+    name: string,
+    overrides: RunnerTokenOverridesInput = {},
+  ): Promise<CreateRunnerTokenResult> {
     const trimmedName = name.trim();
     const id = `rtok_${randomUUID()}`;
     const now = new Date();
     const { token, tokenHash, tokenPrefix } = generateRunnerToken();
-    const normalizedLabels = normalizeTokenLabels(labels);
+    const normalizedLabels = normalizeTokenLabels(overrides.labels);
+    const normalizedPriority = normalizeTokenPriority(overrides.priority) ?? null;
+    const normalizedDedicated = normalizeTokenDedicated(overrides.dedicated) ?? null;
 
     try {
       const inserted = await this.db
@@ -117,6 +154,8 @@ export class DrizzleRunnerTokenStore implements RunnerTokenStore {
           tokenHash,
           tokenPrefix,
           labels: normalizedLabels,
+          priority: normalizedPriority,
+          dedicated: normalizedDedicated,
           lastUsedAt: null,
           lastRunnerId: null,
           createdAt: now,
@@ -139,11 +178,26 @@ export class DrizzleRunnerTokenStore implements RunnerTokenStore {
     }
   }
 
-  async updateLabels(id: string, labels: string[] | null): Promise<RunnerTokenDto | null> {
-    const normalizedLabels = normalizeTokenLabels(labels);
+  async update(
+    id: string,
+    overrides: RunnerTokenOverridesInput,
+  ): Promise<RunnerTokenDto | null> {
+    const patch: Partial<typeof runnerTokens.$inferInsert> = {};
+    if (overrides.labels !== undefined) {
+      patch.labels = normalizeTokenLabels(overrides.labels);
+    }
+    if (overrides.priority !== undefined) {
+      patch.priority = normalizeTokenPriority(overrides.priority) ?? null;
+    }
+    if (overrides.dedicated !== undefined) {
+      patch.dedicated = normalizeTokenDedicated(overrides.dedicated) ?? null;
+    }
+    if (Object.keys(patch).length === 0) {
+      return this.getById(id);
+    }
     const updated = await this.db
       .update(runnerTokens)
-      .set({ labels: normalizedLabels })
+      .set(patch)
       .where(eq(runnerTokens.id, id))
       .returning();
     return updated[0] ? rowToDto(updated[0]) : null;
@@ -198,7 +252,10 @@ export class InMemoryRunnerTokenStore implements RunnerTokenStore {
     return row ? rowToDto(row) : null;
   }
 
-  async create(name: string, labels?: string[] | null): Promise<CreateRunnerTokenResult> {
+  async create(
+    name: string,
+    overrides: RunnerTokenOverridesInput = {},
+  ): Promise<CreateRunnerTokenResult> {
     const trimmedName = name.trim();
     for (const existing of this.items.values()) {
       if (existing.name.toLowerCase() === trimmedName.toLowerCase()) {
@@ -214,7 +271,9 @@ export class InMemoryRunnerTokenStore implements RunnerTokenStore {
       name: trimmedName,
       tokenHash,
       tokenPrefix,
-      labels: normalizeTokenLabels(labels),
+      labels: normalizeTokenLabels(overrides.labels),
+      priority: normalizeTokenPriority(overrides.priority) ?? null,
+      dedicated: normalizeTokenDedicated(overrides.dedicated) ?? null,
       lastUsedAt: null,
       lastRunnerId: null,
       createdAt: now,
@@ -226,10 +285,21 @@ export class InMemoryRunnerTokenStore implements RunnerTokenStore {
     };
   }
 
-  async updateLabels(id: string, labels: string[] | null): Promise<RunnerTokenDto | null> {
+  async update(
+    id: string,
+    overrides: RunnerTokenOverridesInput,
+  ): Promise<RunnerTokenDto | null> {
     const existing = this.items.get(id);
     if (!existing) return null;
-    existing.labels = normalizeTokenLabels(labels);
+    if (overrides.labels !== undefined) {
+      existing.labels = normalizeTokenLabels(overrides.labels);
+    }
+    if (overrides.priority !== undefined) {
+      existing.priority = normalizeTokenPriority(overrides.priority) ?? null;
+    }
+    if (overrides.dedicated !== undefined) {
+      existing.dedicated = normalizeTokenDedicated(overrides.dedicated) ?? null;
+    }
     return rowToDto(existing);
   }
 

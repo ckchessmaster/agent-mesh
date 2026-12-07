@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   appendActivityThought,
   ArtifactKindSchema,
+  DEFAULT_LOCAL_RUNNER_PRIORITY,
+  DEFAULT_POOLED_RUNNER_PRIORITY,
   BUILTIN_AGENTMESH_SKILLS,
   buildPlanModePrompt,
   CliHarnessAuthStatusSchema,
@@ -917,6 +919,154 @@ describe('shared Zod contracts', () => {
     expect(
       UpdateRunnerTokenResponseSchema.parse({ runnerToken: labeledToken }).runnerToken.labels,
     ).toEqual(['computer-use', 'windows']);
+  });
+
+  it('validates runner priority/dedicated fields, token override subsets, and session requiredLabels', () => {
+    const now = new Date().toISOString();
+
+    expect(DEFAULT_POOLED_RUNNER_PRIORITY).toBe(100);
+    expect(DEFAULT_LOCAL_RUNNER_PRIORITY).toBe(10);
+
+    const plainHello = RunnerHelloMessageSchema.parse({
+      type: 'runner_hello',
+      runnerId: 'runner-defaults',
+      hostname: 'homelab-node',
+      platform: 'linux',
+      version: '3.6.3',
+      capabilities: [],
+      timestamp: now,
+    });
+    expect(plainHello.priority).toBeUndefined();
+    expect(plainHello.dedicated).toBeUndefined();
+
+    const schedulingHello = RunnerHelloMessageSchema.parse({
+      type: 'runner_hello',
+      runnerId: 'chris-desktop',
+      hostname: 'CHRIS-DESKTOP',
+      platform: 'win32',
+      version: '3.6.3',
+      role: 'local',
+      labels: ['windows', 'godot'],
+      priority: 900,
+      dedicated: true,
+      capabilities: [],
+      timestamp: now,
+    });
+    if (schedulingHello.type === 'runner_hello') {
+      expect(schedulingHello.priority).toBe(900);
+      expect(schedulingHello.dedicated).toBe(true);
+    }
+    expect(() =>
+      RunnerHelloMessageSchema.parse({
+        type: 'runner_hello',
+        runnerId: 'runner-bad',
+        hostname: 'x',
+        platform: 'linux',
+        version: '3.6.3',
+        capabilities: [],
+        timestamp: now,
+        priority: 5000,
+      }),
+    ).toThrow();
+
+    const runnerInfo = RunnerInfoSchema.parse({
+      runnerId: 'chris-desktop',
+      hostname: 'CHRIS-DESKTOP',
+      platform: 'win32',
+      version: '3.6.3',
+      role: 'local',
+      labels: ['windows'],
+      acceptingWork: true,
+      capabilities: [],
+      activeTurnIds: [],
+      connectedAt: now,
+      lastHeartbeatAt: now,
+      diskFreeMb: 50_000,
+    });
+    expect(runnerInfo.priority).toBe(DEFAULT_POOLED_RUNNER_PRIORITY);
+    expect(runnerInfo.dedicated).toBe(false);
+    expect(runnerInfo.reportedPriority).toBeUndefined();
+    expect(runnerInfo.prioritySource).toBeUndefined();
+
+    const overriddenInfo = RunnerInfoSchema.parse({
+      ...runnerInfo,
+      priority: 10,
+      dedicated: true,
+      reportedPriority: 900,
+      reportedDedicated: true,
+      prioritySource: 'token',
+      dedicatedSource: 'token',
+    });
+    expect(overriddenInfo.priority).toBe(10);
+    expect(overriddenInfo.dedicated).toBe(true);
+    expect(overriddenInfo.prioritySource).toBe('token');
+
+    expect(RunnerTokenSchema.parse({
+      id: 'rtok_sched',
+      name: 'desktop-token',
+      tokenPrefix: 'amr_sched…',
+      priority: 500,
+      dedicated: true,
+      createdAt: now,
+    }).priority).toBe(500);
+
+    const clearedToken = RunnerTokenSchema.parse({
+      id: 'rtok_cleared',
+      name: 'cleared-token',
+      tokenPrefix: 'amr_clear…',
+      priority: null,
+      dedicated: null,
+      createdAt: now,
+    });
+    expect(clearedToken.priority).toBeNull();
+    expect(clearedToken.dedicated).toBeNull();
+
+    expect(CreateRunnerTokenInputSchema.parse({ name: 'desktop', priority: 500 }).priority).toBe(500);
+    expect(CreateRunnerTokenInputSchema.parse({ name: 'desktop', dedicated: true }).dedicated).toBe(
+      true,
+    );
+
+    expect(UpdateRunnerTokenInputSchema.parse({ priority: 500 }).priority).toBe(500);
+    expect(UpdateRunnerTokenInputSchema.parse({ dedicated: false }).dedicated).toBe(false);
+    expect(UpdateRunnerTokenInputSchema.parse({}).labels).toBeUndefined();
+    expect(UpdateRunnerTokenInputSchema.parse({ priority: null }).priority).toBeNull();
+    expect(UpdateRunnerTokenInputSchema.parse({ dedicated: null }).dedicated).toBeNull();
+    expect(
+      UpdateRunnerTokenInputSchema.parse({ labels: ['windows'], priority: 50, dedicated: true }),
+    ).toEqual({ labels: ['windows'], priority: 50, dedicated: true });
+    expect(() => UpdateRunnerTokenInputSchema.parse({ priority: -1 })).toThrow();
+    expect(() => UpdateRunnerTokenInputSchema.parse({ priority: 1001 })).toThrow();
+
+    const session = SessionSchema.parse({
+      id: 'sess_labels',
+      title: 'Session with labels',
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(session.requiredLabels).toEqual([]);
+
+    const labeledSession = SessionSchema.parse({
+      id: 'sess_labels',
+      title: 'Session with labels',
+      requiredLabels: ['windows', 'godot'],
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(labeledSession.requiredLabels).toEqual(['windows', 'godot']);
+    expect(() =>
+      SessionSchema.parse({
+        id: 'sess_bad',
+        title: 'Bad labels',
+        requiredLabels: ['BAD LABEL!'],
+        createdAt: now,
+        updatedAt: now,
+      }),
+    ).toThrow();
+
+    expect(CreateSessionInputSchema.parse({ requiredLabels: ['windows'] }).requiredLabels).toEqual([
+      'windows',
+    ]);
+    expect(CreateSessionInputSchema.parse({}).requiredLabels).toBeUndefined();
   });
 
   it('validates runner update & desktop lock RPC schemas and semver helpers', () => {

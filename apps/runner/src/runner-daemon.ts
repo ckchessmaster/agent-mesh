@@ -625,6 +625,8 @@ export class RunnerDaemon {
       version: this.runnerVersion,
       role: this.config.role,
       labels: this.config.labels,
+      priority: this.config.priority,
+      dedicated: this.config.dedicated,
       capabilities: this.cachedCapabilities,
       activeTurnIds: this.getActiveTurnIds(),
       selfUpdateSupported: this.selfUpdateSupported,

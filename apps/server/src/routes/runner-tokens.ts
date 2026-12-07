@@ -26,7 +26,11 @@ export function registerRunnerTokenRoutes(
   app.post('/api/runner-tokens', async (request, reply) => {
     const parsed = CreateRunnerTokenInputSchema.parse(request.body);
     try {
-      const created = await deps.runnerTokenStore.create(parsed.name, parsed.labels);
+      const created = await deps.runnerTokenStore.create(parsed.name, {
+        labels: parsed.labels,
+        priority: parsed.priority,
+        dedicated: parsed.dedicated,
+      });
       return reply.code(201).send(created);
     } catch (err) {
       if (err instanceof RunnerTokenConflictError) {
@@ -40,17 +44,22 @@ export function registerRunnerTokenRoutes(
     '/api/runner-tokens/:id',
     async (request, reply) => {
       const parsed = UpdateRunnerTokenInputSchema.parse(request.body);
-      const updated = await deps.runnerTokenStore.updateLabels(
-        request.params.id,
-        parsed.labels,
-      );
+      const updated = await deps.runnerTokenStore.update(request.params.id, {
+        labels: parsed.labels,
+        priority: parsed.priority,
+        dedicated: parsed.dedicated,
+      });
       if (!updated) {
         return reply.code(404).send({
           error: 'not_found',
           message: 'Runner token not found',
         });
       }
-      deps.runnerHub?.applyTokenLabelsOverride(updated.id, updated.labels ?? null);
+      deps.runnerHub?.applyTokenOverrides(updated.id, {
+        labels: updated.labels ?? null,
+        priority: updated.priority ?? null,
+        dedicated: updated.dedicated ?? null,
+      });
       return { runnerToken: updated };
     },
   );

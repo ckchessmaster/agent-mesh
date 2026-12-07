@@ -365,8 +365,11 @@ function WorkspaceShell() {
   }, []);
 
   const handleUpdateRunnerToken = useCallback(
-    async (id: string, labels: string[] | null) => {
-      const updated = await apiClient.updateRunnerToken(id, { labels });
+    async (
+      id: string,
+      input: { labels?: string[] | null; priority?: number | null; dedicated?: boolean | null },
+    ) => {
+      const updated = await apiClient.updateRunnerToken(id, input);
       setRunnerTokens((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
       const list = await apiClient.listRunners().catch(() => null);
       if (list) {
@@ -925,6 +928,18 @@ function WorkspaceShell() {
     }
   };
 
+  const handleUpdateSessionLabels = async (labels: string[]) => {
+    if (!activeSession) return;
+    try {
+      const updated = await apiClient.updateSession(activeSession.id, {
+        requiredLabels: labels,
+      });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to update session labels');
+    }
+  };
+
   const handleCancelTurn = async () => {
     if (!activeSession) return;
     try {
@@ -1362,6 +1377,7 @@ function WorkspaceShell() {
                 policy={routingPolicy}
                 skills={skills}
                 projects={projects}
+                availableRunnerLabels={availableRunnerLabels}
                 isRunning={isRunning}
                 latestShipRun={shipStatus?.shipRun ?? null}
                 canExecutePlan={
@@ -1379,6 +1395,7 @@ function WorkspaceShell() {
                 onChangeRouting={handleChangeRouting}
                 onToggleHomelab={handleToggleHomelab}
                 onToggleComputerUse={handleToggleComputerUse}
+                onChangeRequiredLabels={handleUpdateSessionLabels}
                 onCancel={handleCancelTurn}
               />
             </div>
@@ -1492,6 +1509,7 @@ function WorkspaceShell() {
           defaultRepoId={null}
           providerStatuses={providerStatuses}
           policy={routingPolicy}
+          availableRunnerLabels={availableRunnerLabels}
           onClose={() => setNewSessionState({ open: false, defaultProjectId: null })}
           onCreated={(session) => {
             setSessions((prev) => [session, ...prev]);

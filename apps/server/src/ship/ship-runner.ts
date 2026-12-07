@@ -16,6 +16,7 @@ import type { SessionEventBus } from '../sessions/event-bus.js';
 import {
   RepoNotFoundError,
   SessionNotFoundError,
+  computeEffectiveRequiredLabels,
 } from '../sessions/session-orchestrator.js';
 import type { SessionOrchestrator } from '../sessions/session-orchestrator.js';
 import type { SessionDto, SessionStore } from '../sessions/session-store.js';
@@ -551,16 +552,14 @@ export class ShipRunner {
     requiredLabels?: string[];
     useWorktrees: boolean;
   }> {
-    if (!session.projectId || !this.deps.projectStore) {
-      return { useWorktrees: true };
-    }
-    const project = await this.deps.projectStore.getById(session.projectId);
-    if (!project) {
-      return { useWorktrees: true };
-    }
+    const project =
+      session.projectId && this.deps.projectStore
+        ? await this.deps.projectStore.getById(session.projectId)
+        : null;
+    const effectiveLabels = computeEffectiveRequiredLabels(project, session);
     return {
-      ...(project.requiredLabels.length > 0 ? { requiredLabels: project.requiredLabels } : {}),
-      useWorktrees: project.useWorktrees,
+      ...(effectiveLabels.length > 0 ? { requiredLabels: effectiveLabels } : {}),
+      useWorktrees: project?.useWorktrees ?? true,
     };
   }
 

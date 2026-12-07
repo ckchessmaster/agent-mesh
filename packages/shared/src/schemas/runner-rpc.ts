@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  DEFAULT_POOLED_RUNNER_PRIORITY,
   HarnessTypeSchema,
   ProviderHealthStateSchema,
   ProviderQuotaSnapshotSchema,
@@ -197,6 +198,10 @@ export const RunnerHelloMessageSchema = z.object({
   version: z.string().min(1),
   role: RunnerRoleSchema.default('pooled'),
   labels: z.array(RunnerLabelSchema).default([]),
+  /** Scheduling priority reported by the runner (higher = preferred first). */
+  priority: z.number().int().min(0).max(1000).optional(),
+  /** When true the runner only accepts dispatches whose requiredLabels match (label-only mode). */
+  dedicated: z.boolean().optional(),
   capabilities: z.array(RunnerCapabilitySchema),
   activeTurnIds: z.array(z.string().min(1)).default([]),
   selfUpdateSupported: z.boolean().optional(),
@@ -214,6 +219,14 @@ export const RunnerInfoSchema = z.object({
   labels: z.array(RunnerLabelSchema).default([]),
   reportedLabels: z.array(RunnerLabelSchema).optional(),
   labelSource: z.enum(['runner', 'token']).optional(),
+  /** Effective scheduling priority (token override > runner-reported > role default). */
+  priority: z.number().int().min(0).max(1000).default(DEFAULT_POOLED_RUNNER_PRIORITY),
+  /** Effective label-only mode (token override > runner-reported > false). */
+  dedicated: z.boolean().default(false),
+  reportedPriority: z.number().int().min(0).max(1000).optional(),
+  reportedDedicated: z.boolean().optional(),
+  prioritySource: z.enum(['runner', 'token']).optional(),
+  dedicatedSource: z.enum(['runner', 'token']).optional(),
   acceptingWork: z.boolean(),
   authTokenId: z.string().min(1).nullable().optional(),
   capabilities: z.array(RunnerCapabilitySchema),
@@ -262,6 +275,10 @@ export const RunnerTokenSchema = z.object({
   name: z.string().min(1),
   tokenPrefix: z.string().min(1),
   labels: z.array(RunnerLabelSchema).max(32).nullable().optional(),
+  /** Server-side priority override for runners authenticating with this token (null = use runner default). */
+  priority: z.number().int().min(0).max(1000).nullable().optional(),
+  /** Server-side dedicated (label-only) override for runners authenticating with this token. */
+  dedicated: z.boolean().nullable().optional(),
   lastUsedAt: z.string().datetime().nullable().optional(),
   lastRunnerId: z.string().min(1).nullable().optional(),
   createdAt: z.string().datetime(),
@@ -271,11 +288,19 @@ export type RunnerToken = z.infer<typeof RunnerTokenSchema>;
 export const CreateRunnerTokenInputSchema = z.object({
   name: z.string().trim().min(1, 'Token name is required').max(80),
   labels: z.array(RunnerLabelSchema).max(32).nullable().optional(),
+  priority: z.number().int().min(0).max(1000).nullable().optional(),
+  dedicated: z.boolean().nullable().optional(),
 });
 export type CreateRunnerTokenInput = z.infer<typeof CreateRunnerTokenInputSchema>;
 
+/**
+ * Partial update for a runner token: any subset of `{ labels, priority, dedicated }`.
+ * Passing `null` for a field clears that override back to the runner `.env` / hello default.
+ */
 export const UpdateRunnerTokenInputSchema = z.object({
-  labels: z.array(RunnerLabelSchema).max(32).nullable(),
+  labels: z.array(RunnerLabelSchema).max(32).nullable().optional(),
+  priority: z.number().int().min(0).max(1000).nullable().optional(),
+  dedicated: z.boolean().nullable().optional(),
 });
 export type UpdateRunnerTokenInput = z.infer<typeof UpdateRunnerTokenInputSchema>;
 

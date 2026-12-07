@@ -58,6 +58,7 @@ import type {
 } from '../runner/runner-hub.js';
 import type { SessionEventBus } from './event-bus.js';
 import type { MessageDto, SessionArtifactDto, SessionDto, SessionStore } from './session-store.js';
+import { normalizeSessionLabels } from './session-store.js';
 import type { CustomSkillStore } from '../skills/custom-skill-store.js';
 
 export interface CreateSessionInput {
@@ -73,6 +74,7 @@ export interface CreateSessionInput {
   worktreePath?: string | null;
   homelabContextEnabled?: boolean;
   computerUse?: boolean;
+  requiredLabels?: readonly string[] | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
   initialMessage?: string;
@@ -259,6 +261,32 @@ export function computeNextPatchBranchName(
   return `${base}-patch-${candidateN}`;
 }
 
+interface EffectiveLabelProject {
+  requiredLabels?: readonly string[] | null;
+}
+
+interface EffectiveLabelSession {
+  requiredLabels?: readonly string[] | null;
+  computerUse?: boolean;
+}
+
+/**
+ * Computes the deduplicated union of runner labels required for any dispatch:
+ * project labels + session labels + `computer-use` when the session opts into Computer Use.
+ */
+export function computeEffectiveRequiredLabels(
+  project: EffectiveLabelProject | null | undefined,
+  session: EffectiveLabelSession | null | undefined,
+): string[] {
+  return Array.from(
+    new Set([
+      ...(project?.requiredLabels ?? []),
+      ...(session?.requiredLabels ?? []),
+      ...(session?.computerUse ? ['computer-use'] : []),
+    ]),
+  );
+}
+
 function parseSlashCommand(rawContent: string): ParsedSlashCommand {
   const trimmed = rawContent.trim();
   const grillMatch = /^\/grill-me(?:\s+([\s\S]*))?$/i.exec(trimmed);
@@ -405,6 +433,7 @@ export class SessionOrchestrator {
       worktreePath,
       homelabContextEnabled: input.homelabContextEnabled ?? false,
       computerUse: input.computerUse ?? false,
+      requiredLabels: normalizeSessionLabels(input.requiredLabels),
       shipPolicy: input.shipPolicy ?? null,
       projectContextSelection: input.projectContextSelection ?? null,
     });
@@ -733,6 +762,7 @@ export class SessionOrchestrator {
 
     if (this.deps.runnerDispatcher.prepareBranch) {
       const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
+      const effectiveLabels = computeEffectiveRequiredLabels(project, session);
       const prepared = await this.deps.runnerDispatcher.prepareBranch({
         sessionId: session.id,
         worktreePath: session.worktreePath ?? `/workspaces/sessions/${session.id}`,
@@ -742,9 +772,7 @@ export class SessionOrchestrator {
         newBranchName,
         ...(previousBranchName ? { previousBranchName } : {}),
         ...(pat ? { githubPat: pat } : {}),
-        ...(project && project.requiredLabels.length > 0
-          ? { requiredLabels: project.requiredLabels }
-          : {}),
+        ...(effectiveLabels.length > 0 ? { requiredLabels: effectiveLabels } : {}),
         useWorktrees: project ? project.useWorktrees : true,
       });
 
@@ -834,6 +862,7 @@ export class SessionOrchestrator {
       routingOverride: parent.routingOverride,
       homelabContextEnabled: parent.homelabContextEnabled,
       computerUse: parent.computerUse,
+      requiredLabels: parent.requiredLabels,
       shipPolicy: parent.shipPolicy,
       projectContextSelection: parent.projectContextSelection,
     });
@@ -1086,6 +1115,7 @@ export class SessionOrchestrator {
         ? await this.deps.projectStore.getById(session.projectId)
         : null;
 
+    const effectiveLabels = computeEffectiveRequiredLabels(project, session);
     return this.deps.runnerDispatcher.requestDiff({
       sessionId: session.id,
       worktreePath: session.worktreePath ?? `/workspaces/sessions/${session.id}`,
@@ -1093,9 +1123,7 @@ export class SessionOrchestrator {
       ...(session.branchName ? { branchName: session.branchName } : {}),
       baseBranch: repo.defaultBranch,
       ...(repoPat ? { githubPat: repoPat } : {}),
-      ...(project && project.requiredLabels.length > 0
-        ? { requiredLabels: project.requiredLabels }
-        : {}),
+      ...(effectiveLabels.length > 0 ? { requiredLabels: effectiveLabels } : {}),
       useWorktrees: project ? project.useWorktrees : true,
       includeUntracked: options.includeUntracked ?? true,
       maxBytes: options.maxBytes,
@@ -1636,12 +1664,7 @@ export class SessionOrchestrator {
         'turn_dispatch',
       );
 
-      const effectiveRequiredLabels = Array.from(
-        new Set([
-          ...(project?.requiredLabels ?? []),
-          ...(session.computerUse ? ['computer-use'] : []),
-        ]),
-      );
+      const effectiveRequiredLabels = computeEffectiveRequiredLabels(project, session);
 
       try {
         result = await this.deps.runnerDispatcher.dispatchTurn(

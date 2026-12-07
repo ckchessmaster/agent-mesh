@@ -254,6 +254,7 @@ export const sessions = pgTable(
     worktreePath: text('worktree_path'),
     homelabContextEnabled: boolean('homelab_context_enabled').notNull().default(false),
     computerUse: boolean('computer_use').notNull().default(false),
+    requiredLabels: jsonb('required_labels').$type<string[]>().notNull().default([]),
     shipPolicy: jsonb('ship_policy').$type<Partial<ShipPolicy>>(),
     projectContextSelection: jsonb('project_context_selection')
       .$type<ProjectContextSelection>()
@@ -395,6 +396,8 @@ export const runnerTokens = pgTable(
     tokenHash: text('token_hash').notNull().unique(),
     tokenPrefix: text('token_prefix').notNull(),
     labels: jsonb('labels').$type<string[] | null>(),
+    priority: integer('priority'),
+    dedicated: boolean('dedicated'),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
     lastRunnerId: text('last_runner_id'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),

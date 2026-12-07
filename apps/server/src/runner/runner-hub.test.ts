@@ -11,6 +11,7 @@ import { OpenRouterBalancePoller } from '../routing/quota-health.js';
 import { RunnerReleaseResolver } from './release-resolver.js';
 import {
   resolveEffectiveRunnerLabels,
+  resolveEffectiveRunnerScheduling,
   RunnerHub,
   RunnerUnavailableError,
 } from './runner-hub.js';
@@ -32,6 +33,8 @@ async function connectTestRunner(
     version?: string;
     role?: 'pooled' | 'local';
     labels?: string[];
+    priority?: number;
+    dedicated?: boolean;
     capabilities?: Array<{ harness: 'agy' | 'copilot' | 'claude' | 'codex'; available: boolean }>;
     diskFreeMb?: number;
     selfUpdateSupported?: boolean;
@@ -76,6 +79,8 @@ async function connectTestRunner(
       version: options.version ?? '3.6.3',
       role: options.role ?? 'pooled',
       labels: options.labels ?? [],
+      ...(options.priority !== undefined ? { priority: options.priority } : {}),
+      ...(options.dedicated !== undefined ? { dedicated: options.dedicated } : {}),
       capabilities: options.capabilities ?? [
         { harness: 'claude', available: true },
         { harness: 'codex', available: true },
@@ -792,5 +797,235 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
     expect(reconnected?.version).toBe('3.6.4');
     expect(reconnected?.acceptingWork).toBe(true);
     expect(reconnected?.updateStatus).toBeNull();
+  });
+
+  it('resolves effective runner scheduling: role defaults, reported values, and token overrides win', () => {
+    expect(resolveEffectiveRunnerScheduling('pooled', {}, {})).toEqual({
+      priority: 100,
+      dedicated: false,
+      prioritySource: 'runner',
+      dedicatedSource: 'runner',
+    });
+    expect(resolveEffectiveRunnerScheduling('local', {}, {})).toEqual({
+      priority: 10,
+      dedicated: false,
+      prioritySource: 'runner',
+      dedicatedSource: 'runner',
+    });
+    expect(
+      resolveEffectiveRunnerScheduling('pooled', { priority: 500, dedicated: true }, {}),
+    ).toEqual({
+      priority: 500,
+      dedicated: true,
+      prioritySource: 'runner',
+      dedicatedSource: 'runner',
+    });
+    expect(
+      resolveEffectiveRunnerScheduling('pooled', { priority: 500 }, { priority: 900, dedicated: null }),
+    ).toEqual({
+      priority: 900,
+      dedicated: false,
+      prioritySource: 'token',
+      dedicatedSource: 'runner',
+    });
+    expect(
+      resolveEffectiveRunnerScheduling('local', { dedicated: true }, { dedicated: false }),
+    ).toEqual({
+      priority: 10,
+      dedicated: false,
+      prioritySource: 'runner',
+      dedicatedSource: 'token',
+    });
+    // Out-of-range reported values clamp; null token overrides fall back to reported.
+    expect(resolveEffectiveRunnerScheduling('pooled', { priority: 5000 }, {}).priority).toBe(1000);
+    expect(resolveEffectiveRunnerScheduling('pooled', {}, { priority: -5 }).priority).toBe(0);
+    expect(
+      resolveEffectiveRunnerScheduling('pooled', { priority: 400 }, { priority: null }).priority,
+    ).toBe(400);
+  });
+
+  it('prefers higher-priority runners, skips dedicated runners for untagged dispatches, and errors when all online runners are dedicated', async () => {
+    const { app, wsUrl, headers } = await startHubApp();
+
+    const lowPrio = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'pooled-low',
+      role: 'pooled',
+      priority: 10,
+    });
+    const highPrio = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'pooled-high',
+      role: 'pooled',
+      priority: 900,
+    });
+    const dedicated = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'chris-desktop',
+      role: 'local',
+      labels: ['godot', 'windows'],
+      priority: 1000,
+      dedicated: true,
+    });
+    cleanups.push(() => lowPrio.close(), () => highPrio.close(), () => dedicated.close());
+    await new Promise((r) => setTimeout(r, 40));
+
+    const listRes = await app.inject({ method: 'GET', url: '/api/runners', headers });
+    expect(listRes.statusCode).toBe(200);
+    const listed = listRes.json().runners as Array<{
+      runnerId: string;
+      priority: number;
+      dedicated: boolean;
+      prioritySource?: string;
+      dedicatedSource?: string;
+    }>;
+    expect(listed.find((r) => r.runnerId === 'pooled-low')).toMatchObject({
+      priority: 10,
+      dedicated: false,
+    });
+    expect(listed.find((r) => r.runnerId === 'pooled-high')).toMatchObject({
+      priority: 900,
+      dedicated: false,
+    });
+    expect(listed.find((r) => r.runnerId === 'chris-desktop')).toMatchObject({
+      priority: 1000,
+      dedicated: true,
+      prioritySource: 'runner',
+      dedicatedSource: 'runner',
+    });
+
+    // The dedicated runner has the highest priority but must never win an untagged dispatch.
+    await app.inject({
+      method: 'PUT',
+      url: '/api/runners/chris-desktop/accepting',
+      headers,
+      payload: { acceptingWork: true },
+    });
+    const untagged = await app.ctx.runnerHub.dispatchTurn(makeDispatchInput({ useWorktrees: false }));
+    expect(untagged.finalText).toBe('ok from pooled-high');
+    expect(dedicated.received.filter((m) => m.type === 'dispatch_turn')).toHaveLength(0);
+    expect(lowPrio.received.filter((m) => m.type === 'dispatch_turn')).toHaveLength(0);
+
+    // A dispatch requiring the dedicated runner's labels routes to it.
+    const tagged = await app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ requiredLabels: ['godot', 'windows'], useWorktrees: false }),
+    );
+    expect(tagged.finalText).toBe('ok from chris-desktop');
+  });
+
+  it('surfaces a clear error when every online runner is dedicated and the dispatch has no labels', async () => {
+    const { app, wsUrl } = await startHubApp();
+
+    const dedicated = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'only-dedicated',
+      role: 'local',
+      labels: ['godot'],
+      dedicated: true,
+    });
+    cleanups.push(() => dedicated.close());
+    await new Promise((r) => setTimeout(r, 40));
+
+    await expect(app.ctx.runnerHub.dispatchTurn(makeDispatchInput({ useWorktrees: false }))).rejects.toMatchObject(
+      {
+        name: 'RunnerUnavailableError',
+        reason: 'missing_labels',
+        message: expect.stringContaining('dedicated (label-only)'),
+      },
+    );
+
+    // With the matching label the dedicated runner becomes eligible again.
+    await app.inject({
+      method: 'PUT',
+      url: '/api/runners/only-dedicated/accepting',
+      headers: { authorization: 'Bearer web-admin-key' },
+      payload: { acceptingWork: true },
+    });
+    const tagged = await app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ requiredLabels: ['godot'], useWorktrees: false }),
+    );
+    expect(tagged.finalText).toBe('ok from only-dedicated');
+  });
+
+  it('applies token priority/dedicated overrides live and reverts to runner-reported values when cleared', async () => {
+    const { app, wsUrl, headers } = await startHubApp();
+
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/runner-tokens',
+      headers,
+      payload: { name: 'desktop-sched', priority: 950, dedicated: true },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = createRes.json() as {
+      runnerToken: { id: string; priority: number | null; dedicated: boolean | null };
+      token: string;
+    };
+    expect(created.runnerToken.priority).toBe(950);
+    expect(created.runnerToken.dedicated).toBe(true);
+
+    // Runner reports a low priority in its .env; the token override must win.
+    const runner = await connectTestRunner(wsUrl, {
+      secret: created.token,
+      runnerId: 'win-desktop-1',
+      role: 'local',
+      labels: ['windows'],
+      priority: 20,
+    });
+    cleanups.push(() => runner.close());
+    await new Promise((r) => setTimeout(r, 40));
+
+    const listRes = await app.inject({ method: 'GET', url: '/api/runners', headers });
+    expect(listRes.json().runners[0]).toMatchObject({
+      runnerId: 'win-desktop-1',
+      priority: 950,
+      dedicated: true,
+      reportedPriority: 20,
+      prioritySource: 'token',
+      dedicatedSource: 'token',
+    });
+
+    // While the dedicated override is active, untagged dispatches cannot use this runner.
+    await expect(
+      app.ctx.runnerHub.dispatchTurn(makeDispatchInput({ useWorktrees: false })),
+    ).rejects.toMatchObject({
+      name: 'RunnerUnavailableError',
+      reason: 'missing_labels',
+    });
+
+    // Clear only the priority override -> falls back to the runner-reported 20; dedicated stays overridden.
+    const patchRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/runner-tokens/${created.runnerToken.id}`,
+      headers,
+      payload: { priority: null },
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json().runnerToken.priority).toBeNull();
+    expect(patchRes.json().runnerToken.dedicated).toBe(true);
+
+    const afterPatch = app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'win-desktop-1');
+    expect(afterPatch).toMatchObject({
+      priority: 20,
+      prioritySource: 'runner',
+      dedicated: true,
+      dedicatedSource: 'token',
+    });
+
+    // Clearing dedicated too -> runner .env values fully in control again.
+    const patchDedicatedRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/runner-tokens/${created.runnerToken.id}`,
+      headers,
+      payload: { dedicated: null },
+    });
+    expect(patchDedicatedRes.statusCode).toBe(200);
+    const afterBoth = app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'win-desktop-1');
+    expect(afterBoth).toMatchObject({
+      priority: 20,
+      prioritySource: 'runner',
+      dedicated: false,
+      dedicatedSource: 'runner',
+    });
   });
 });

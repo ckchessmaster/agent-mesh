@@ -19,6 +19,8 @@ import type {
 } from '@agentmesh/shared';
 import {
   compareSemver,
+  DEFAULT_LOCAL_RUNNER_PRIORITY,
+  DEFAULT_POOLED_RUNNER_PRIORITY,
   RunnerToServerMessageSchema,
   SetRunnerAcceptingInputSchema,
   TriggerRunnerUpdateInputSchema,
@@ -243,6 +245,10 @@ interface ConnectedRunner {
   authTokenDbId?: string | null;
   reportedLabels: string[];
   tokenLabelsOverride: string[] | null;
+  reportedPriority?: number;
+  reportedDedicated?: boolean;
+  tokenPriorityOverride: number | null;
+  tokenDedicatedOverride: boolean | null;
 }
 
 function normalizeLabelList(labels: readonly string[]): string[] {
@@ -275,6 +281,52 @@ export function resolveEffectiveRunnerLabels(
   return {
     labels: normalizeLabelList(reportedLabels),
     labelSource: 'runner',
+  };
+}
+
+function defaultPriorityForRole(role: RunnerRole): number {
+  return role === 'local' ? DEFAULT_LOCAL_RUNNER_PRIORITY : DEFAULT_POOLED_RUNNER_PRIORITY;
+}
+
+function normalizePriorityOverride(priority: number | null | undefined): number | null {
+  if (priority === null || priority === undefined) return null;
+  if (!Number.isFinite(priority)) return null;
+  return Math.max(0, Math.min(1000, Math.trunc(priority)));
+}
+
+function normalizeDedicatedOverride(dedicated: boolean | null | undefined): boolean | null {
+  if (dedicated === null || dedicated === undefined) return null;
+  return Boolean(dedicated);
+}
+
+/**
+ * Resolves effective runner scheduling settings by preferring server-side token
+ * overrides (when non-null) over runner-reported values, then role defaults.
+ */
+export function resolveEffectiveRunnerScheduling(
+  role: RunnerRole,
+  reported: { priority?: number | null; dedicated?: boolean | null },
+  tokenOverride: { priority?: number | null; dedicated?: boolean | null },
+): {
+  priority: number;
+  dedicated: boolean;
+  prioritySource: 'runner' | 'token';
+  dedicatedSource: 'runner' | 'token';
+} {
+  const tokenPriority = normalizePriorityOverride(tokenOverride.priority);
+  const tokenDedicated = normalizeDedicatedOverride(tokenOverride.dedicated);
+
+  const priority =
+    tokenPriority ??
+    normalizePriorityOverride(reported.priority) ??
+    defaultPriorityForRole(role);
+  const dedicated = tokenDedicated ?? reported.dedicated === true;
+
+  return {
+    priority,
+    dedicated,
+    prioritySource: tokenPriority !== null ? 'token' : 'runner',
+    dedicatedSource: tokenDedicated !== null ? 'token' : 'runner',
   };
 }
 
@@ -473,6 +525,8 @@ export class RunnerHub implements RunnerDispatcher {
                 authTokenId: dbToken.name,
                 authTokenDbId: dbToken.id,
                 tokenLabelsOverride: dbToken.labels ?? null,
+                tokenPriorityOverride: dbToken.priority ?? null,
+                tokenDedicatedOverride: dbToken.dedicated ?? null,
                 initialFrames: pendingFrames,
               });
               return;
@@ -572,6 +626,8 @@ export class RunnerHub implements RunnerDispatcher {
       authTokenId?: string | null;
       authTokenDbId?: string | null;
       tokenLabelsOverride?: string[] | null;
+      tokenPriorityOverride?: number | null;
+      tokenDedicatedOverride?: boolean | null;
       initialFrames?: RawData[];
     } = {},
   ): void {
@@ -579,6 +635,8 @@ export class RunnerHub implements RunnerDispatcher {
     const authTokenId = meta.authTokenId ?? null;
     const authTokenDbId = meta.authTokenDbId ?? null;
     const tokenLabelsOverride = meta.tokenLabelsOverride ?? null;
+    const tokenPriorityOverride = normalizePriorityOverride(meta.tokenPriorityOverride);
+    const tokenDedicatedOverride = normalizeDedicatedOverride(meta.tokenDedicatedOverride);
 
     const processFrame = (rawData: RawData) => {
       let json: unknown;
@@ -605,6 +663,8 @@ export class RunnerHub implements RunnerDispatcher {
         authTokenId,
         authTokenDbId,
         tokenLabelsOverride,
+        tokenPriorityOverride,
+        tokenDedicatedOverride,
       );
     };
 
@@ -645,32 +705,79 @@ export class RunnerHub implements RunnerDispatcher {
   }
 
   /**
-   * Updates effective labels for all connected runners authenticated with `tokenDbId`.
-   * Pass `null` to fall back to each runner's `.env` / `runner_hello` labels.
+   * Updates effective labels & scheduling overrides for all connected runners
+   * authenticated with `tokenDbId`. Pass `null` for a field to fall back to
+   * each runner's `.env` / `runner_hello` value.
    */
-  applyTokenLabelsOverride(
+  applyTokenOverrides(
     tokenDbId: string,
-    labels: string[] | null,
+    overrides: {
+      labels?: string[] | null;
+      priority?: number | null;
+      dedicated?: boolean | null;
+    },
   ): RunnerConnectionInfo[] {
-    const normalizedOverride =
-      labels === null ? null : normalizeLabelList(labels);
+    const hasAnyOverrideField =
+      overrides.labels !== undefined ||
+      overrides.priority !== undefined ||
+      overrides.dedicated !== undefined;
+    if (!hasAnyOverrideField) return [];
+
+    const normalizedLabels =
+      overrides.labels === undefined
+        ? undefined
+        : overrides.labels === null
+          ? null
+          : normalizeLabelList(overrides.labels);
+    const normalizedPriority =
+      overrides.priority === undefined ? undefined : normalizePriorityOverride(overrides.priority);
+    const normalizedDedicated =
+      overrides.dedicated === undefined
+        ? undefined
+        : normalizeDedicatedOverride(overrides.dedicated);
+
     const updated: RunnerConnectionInfo[] = [];
     for (const runner of this.runners.values()) {
       if (runner.authTokenDbId !== tokenDbId) continue;
-      runner.tokenLabelsOverride = normalizedOverride;
-      const resolved = resolveEffectiveRunnerLabels(
-        runner.reportedLabels,
-        normalizedOverride,
-      );
-      runner.info.labels = resolved.labels;
-      runner.info.reportedLabels = [...runner.reportedLabels];
-      runner.info.labelSource = resolved.labelSource;
+      if (normalizedLabels !== undefined) {
+        runner.tokenLabelsOverride = normalizedLabels;
+      }
+      if (normalizedPriority !== undefined) {
+        runner.tokenPriorityOverride = normalizedPriority;
+      }
+      if (normalizedDedicated !== undefined) {
+        runner.tokenDedicatedOverride = normalizedDedicated;
+      }
+      this.refreshRunnerSchedulingInfo(runner);
       updated.push({
         ...runner.info,
         activeTurnIds: Array.from(runner.activeTurns),
       });
     }
     return updated;
+  }
+
+  /** Re-resolves and writes effective labels/priority/dedicated onto a connected runner's info. */
+  private refreshRunnerSchedulingInfo(runner: ConnectedRunner): void {
+    const resolvedLabels = resolveEffectiveRunnerLabels(
+      runner.reportedLabels,
+      runner.tokenLabelsOverride,
+    );
+    runner.info.labels = resolvedLabels.labels;
+    runner.info.reportedLabels = [...runner.reportedLabels];
+    runner.info.labelSource = resolvedLabels.labelSource;
+
+    const scheduling = resolveEffectiveRunnerScheduling(
+      runner.info.role,
+      { priority: runner.reportedPriority, dedicated: runner.reportedDedicated },
+      { priority: runner.tokenPriorityOverride, dedicated: runner.tokenDedicatedOverride },
+    );
+    runner.info.priority = scheduling.priority;
+    runner.info.dedicated = scheduling.dedicated;
+    runner.info.reportedPriority = runner.reportedPriority ?? undefined;
+    runner.info.reportedDedicated = runner.reportedDedicated ?? undefined;
+    runner.info.prioritySource = scheduling.prioritySource;
+    runner.info.dedicatedSource = scheduling.dedicatedSource;
   }
 
   private handleMessage(
@@ -680,6 +787,8 @@ export class RunnerHub implements RunnerDispatcher {
     authTokenId: string | null = null,
     authTokenDbId: string | null = null,
     tokenLabelsOverride: string[] | null = null,
+    tokenPriorityOverride: number | null = null,
+    tokenDedicatedOverride: boolean | null = null,
   ): void {
     switch (message.type) {
       case 'runner_hello': {
@@ -697,6 +806,17 @@ export class RunnerHub implements RunnerDispatcher {
         const effective = resolveEffectiveRunnerLabels(
           reportedLabels,
           tokenLabelsOverride,
+        );
+        const reportedPriority =
+          message.priority !== undefined
+            ? (normalizePriorityOverride(message.priority) ?? undefined)
+            : undefined;
+        const reportedDedicated =
+          message.dedicated !== undefined ? Boolean(message.dedicated) : undefined;
+        const scheduling = resolveEffectiveRunnerScheduling(
+          role,
+          { priority: reportedPriority, dedicated: reportedDedicated },
+          { priority: tokenPriorityOverride, dedicated: tokenDedicatedOverride },
         );
 
         let updateStatus: RunnerUpdateStatus | null | undefined = undefined;
@@ -735,6 +855,10 @@ export class RunnerHub implements RunnerDispatcher {
           reportedLabels,
           tokenLabelsOverride:
             tokenLabelsOverride === null ? null : normalizeLabelList(tokenLabelsOverride),
+          reportedPriority,
+          reportedDedicated,
+          tokenPriorityOverride,
+          tokenDedicatedOverride,
           info: {
             runnerId: message.runnerId,
             hostname: message.hostname,
@@ -745,6 +869,12 @@ export class RunnerHub implements RunnerDispatcher {
             labels: effective.labels,
             reportedLabels,
             labelSource: effective.labelSource,
+            priority: scheduling.priority,
+            dedicated: scheduling.dedicated,
+            reportedPriority,
+            reportedDedicated,
+            prioritySource: scheduling.prioritySource,
+            dedicatedSource: scheduling.dedicatedSource,
             acceptingWork,
             authTokenId,
             capabilities: message.capabilities,
@@ -786,6 +916,10 @@ export class RunnerHub implements RunnerDispatcher {
             labels: effective.labels,
             reportedLabels,
             labelSource: effective.labelSource,
+            priority: scheduling.priority,
+            dedicated: scheduling.dedicated,
+            prioritySource: scheduling.prioritySource,
+            dedicatedSource: scheduling.dedicatedSource,
             acceptingWork,
             selfUpdateSupported: message.selfUpdateSupported ?? false,
             desktopLocked: message.desktopLocked,
@@ -1324,6 +1458,8 @@ export class RunnerHub implements RunnerDispatcher {
     for (const runner of this.runners.values()) {
       if (runner.socket.readyState !== WS_OPEN) continue;
       if (requireAcceptingWork && !runner.info.acceptingWork) continue;
+      // Dedicated (label-only) runners are never eligible for untagged dispatches.
+      if (runner.info.dedicated && requiredLabels.length === 0) continue;
       if (!this.runnerHasLabels(runner, requiredLabels)) continue;
       if (!this.runnerHasHarness(runner, opts.harness)) continue;
       if (!this.runnerHasDiskSpace(runner, opts.minFreeDiskMb)) continue;
@@ -1334,6 +1470,8 @@ export class RunnerHub implements RunnerDispatcher {
     if (candidates.length === 0) return null;
 
     candidates.sort((a, b) => {
+      const priorityDiff = b.info.priority - a.info.priority;
+      if (priorityDiff !== 0) return priorityDiff;
       const turnDiff = a.activeTurns.size - b.activeTurns.size;
       if (turnDiff !== 0) return turnDiff;
       const cpuA = a.info.cpuLoad ?? 0;
@@ -1370,6 +1508,18 @@ export class RunnerHub implements RunnerDispatcher {
         `No online runner with labels [${requiredLabels.join(', ')}] — runners offline or missing labels`,
         'missing_labels',
       );
+    }
+
+    if (requiredLabels.length === 0) {
+      const nonDedicated = labelMatches.filter((r) => !r.info.dedicated);
+      if (labelMatches.length > 0 && nonDedicated.length === 0) {
+        return new RunnerUnavailableError(
+          `All ${online.length} online runner${online.length === 1 ? '' : 's'} ${
+            online.length === 1 ? 'is' : 'are'
+          } dedicated (label-only) — add required labels to this session or project, or clear "Dedicated" on the runner token`,
+          'missing_labels',
+        );
+      }
     }
 
     const requireAccepting = opts.requireAcceptingWork ?? true;
