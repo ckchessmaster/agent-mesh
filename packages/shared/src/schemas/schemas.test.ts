@@ -7,17 +7,20 @@ import {
   CliHarnessAuthStatusSchema,
   CompanionAuthStatusSchema,
   compareSemver,
+  CreateCustomSkillSchema,
   CreateProjectInputSchema,
   CreateProviderAccountInputSchema,
   CreateRepoInputSchema,
   CreateRunnerTokenInputSchema,
   CreateRunnerTokenResponseSchema,
   CreateSessionInputSchema,
+  CustomSkillSchema,
   demotePendingTextToNote,
   DiscoveredModelSchema,
   extractAgentMeshArtifactsFromText,
   finalizeTurnActivity,
   formatProviderModelOverride,
+  formatSkillMarkdown,
   getDefaultOpenRouterBaseUrl,
   isAutopilotMode,
   isCustomEndpointBaseUrl,
@@ -27,8 +30,10 @@ import {
   MessageActivityItemSchema,
   normalizeRoutingTier,
   normalizeSessionMode,
+  normalizeSlashCommand,
   parseRoutingOverride,
   parseSemver,
+  parseSkillFrontmatter,
   ProjectContextSelectionSchema,
   ProjectSchema,
   ProviderHealthReportItemSchema,
@@ -59,6 +64,7 @@ import {
   SkillInfoSchema,
   TriggerRunnerUpdateInputSchema,
   TriggerRunnerUpdateResponseSchema,
+  UpdateCustomSkillSchema,
   UpdateProjectInputSchema,
   UpdateRunnerTokenInputSchema,
   UpdateRunnerTokenResponseSchema,
@@ -1045,5 +1051,97 @@ describe('shared Zod contracts', () => {
     expect(isNewerVersion('v3.7.0', '3.6.9')).toBe(true);
     expect(isNewerVersion('3.6.3', '3.6.3')).toBe(false);
     expect(isNewerVersion('invalid', '3.6.3')).toBe(false);
+  });
+
+  it('validates custom skill schemas, slash command normalization, and SKILL.md round-trips', () => {
+    const now = new Date().toISOString();
+
+    expect(normalizeSlashCommand('  Review-PR ')).toBe('/review-pr');
+    expect(normalizeSlashCommand('/sec_audit')).toBe('/sec_audit');
+    expect(normalizeSlashCommand('')).toBeNull();
+    expect(normalizeSlashCommand(null)).toBeNull();
+    expect(() => normalizeSlashCommand('/grill-me')).toThrow(/reserved/i);
+    expect(() => normalizeSlashCommand('/ship')).toThrow(/reserved/i);
+    expect(() => normalizeSlashCommand('/patch')).toThrow(/reserved/i);
+    expect(() => normalizeSlashCommand('/bad cmd!')).toThrow();
+
+    const created = CreateCustomSkillSchema.parse({
+      name: '  Security Audit  ',
+      description: 'Checks auth and secrets',
+      slashCommand: 'sec-audit',
+      content: 'Audit every route for auth checks.',
+    });
+    expect(created).toMatchObject({
+      name: 'Security Audit',
+      description: 'Checks auth and secrets',
+      slashCommand: '/sec-audit',
+      projectId: null,
+      modeHint: 'inherit',
+      autoInject: false,
+      enabled: true,
+      content: 'Audit every route for auth checks.',
+    });
+
+    expect(() =>
+      CreateCustomSkillSchema.parse({
+        name: 'Reserved Override',
+        slashCommand: '/ship',
+        content: 'Cannot override /ship',
+      }),
+    ).toThrow();
+
+    const updated = UpdateCustomSkillSchema.parse({
+      slashCommand: '  ',
+      modeHint: 'grill_me',
+      autoInject: true,
+    });
+    expect(updated.slashCommand).toBeNull();
+    expect(updated.modeHint).toBe('grill_me');
+    expect(updated.autoInject).toBe(true);
+
+    const customDto = CustomSkillSchema.parse({
+      id: 'cskill_1',
+      projectId: null,
+      name: 'Security Audit',
+      description: 'Checks auth',
+      slashCommand: '/sec-audit',
+      modeHint: 'autopilot',
+      autoInject: true,
+      enabled: true,
+      content: '# Security\nCheck everything.',
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(customDto.modeHint).toBe('autopilot');
+
+    const skillInfo = SkillInfoSchema.parse({
+      id: 'custom:cskill_1',
+      name: 'Security Audit',
+      description: 'Checks auth',
+      source: 'agentmesh',
+      sourceLabel: 'AgentMesh (Custom)',
+      scope: 'custom',
+      slashCommand: '/sec-audit',
+      content: '# Security',
+      editable: true,
+      customSkillId: 'cskill_1',
+      projectId: null,
+      modeHint: 'autopilot',
+      autoInject: true,
+      enabled: true,
+      updatedAt: now,
+    });
+    expect(skillInfo.scope).toBe('custom');
+    expect(skillInfo.editable).toBe(true);
+
+    const markdown = formatSkillMarkdown({
+      name: 'API: Review "Strict"',
+      description: 'Line one\nLine two',
+      content: '# Steps\n1. Inspect routes.',
+    });
+    const parsedMd = parseSkillFrontmatter(markdown);
+    expect(parsedMd.name).toBe('API: Review "Strict"');
+    expect(parsedMd.description).toBe('Line one\nLine two');
+    expect(parsedMd.body).toBe('# Steps\n1. Inspect routes.');
   });
 });

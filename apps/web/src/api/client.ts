@@ -15,12 +15,14 @@ import type {
   CliCompanionDto,
   CliLoginWsParams,
   CreateCliCompanionInput,
+  CreateCustomSkillInput,
   CreateGitHubPatInput,
   CreateProjectInput,
   CreateProviderInput,
   CreateRepoInput,
   CreateRunnerTokenResponse,
   CreateSessionInput,
+  CustomSkill,
   DiffResultDto,
   DiscoverModelsInput,
   DiscoverModelsResponse,
@@ -49,6 +51,7 @@ import type {
   SessionDto,
   ShipRunDto,
   ShipStatusResponse,
+  SkillInfo,
   SkillsListResponse,
   StartFollowUpPatchInput,
   StartFollowUpPatchResponse,
@@ -56,6 +59,7 @@ import type {
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
   UpdateCliCompanionInput,
+  UpdateCustomSkillInput,
   UpdateGitHubPatInput,
   UpdateProjectInput,
   UpdateProviderInput,
@@ -787,8 +791,43 @@ export class ApiClient {
 
   // ---- Skills ----
 
-  listSkills(): Promise<SkillsListResponse> {
-    return this.request<SkillsListResponse>('/api/skills');
+  listSkills(projectId?: string): Promise<SkillsListResponse> {
+    const qs = projectId?.trim() ? `?projectId=${encodeURIComponent(projectId.trim())}` : '';
+    return this.request<SkillsListResponse>(`/api/skills${qs}`);
+  }
+
+  async listCustomSkills(projectId?: string): Promise<CustomSkill[]> {
+    const qs = projectId?.trim() ? `?projectId=${encodeURIComponent(projectId.trim())}` : '';
+    const res = await this.request<{ skills: CustomSkill[] }>(`/api/skills/custom${qs}`);
+    return res.skills;
+  }
+
+  createCustomSkill(
+    input: CreateCustomSkillInput,
+  ): Promise<{ skill: CustomSkill; skillInfo: SkillInfo }> {
+    return this.request<{ skill: CustomSkill; skillInfo: SkillInfo }>('/api/skills/custom', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  updateCustomSkill(
+    id: string,
+    input: UpdateCustomSkillInput,
+  ): Promise<{ skill: CustomSkill; skillInfo: SkillInfo }> {
+    return this.request<{ skill: CustomSkill; skillInfo: SkillInfo }>(
+      `/api/skills/custom/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  async deleteCustomSkill(id: string): Promise<void> {
+    await this.request<{ deleted: boolean }>(`/api/skills/custom/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
   }
 
   // ---- Attachments ----

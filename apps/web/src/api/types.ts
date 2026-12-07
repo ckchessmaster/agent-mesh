@@ -5,7 +5,10 @@ import type {
   CliCompanion,
   CliHarnessAuthStatus,
   CompanionAuthStatus,
+  CreateCustomSkillInput,
   CreateRunnerTokenResponse,
+  CustomSkill,
+  CustomSkillModeHint,
   DiscoveredModel,
   GitFileChange,
   HarnessType,
@@ -42,12 +45,16 @@ import type {
   ToolEvent,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
+  UpdateCustomSkillInput,
 } from '@agentmesh/shared';
 
 export type {
   CliHarnessAuthStatus,
   CompanionAuthStatus,
+  CreateCustomSkillInput,
   CreateRunnerTokenResponse,
+  CustomSkill,
+  CustomSkillModeHint,
   DiscoveredModel,
   HarnessType,
   ProjectContextSelection,
@@ -66,6 +73,7 @@ export type {
   SkillSource,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
+  UpdateCustomSkillInput,
 };
 
 export type RunnerDto = RunnerInfo;
@@ -622,7 +630,7 @@ export interface SendMessageResponse {
   queued: boolean;
   turnId: string | null;
   session: SessionDto;
-  slashCommand?: 'grill_me' | 'ship';
+  slashCommand?: string;
 }
 
 export interface DiffResultDto {

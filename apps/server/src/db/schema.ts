@@ -15,6 +15,7 @@ import type {
   ArtifactKind,
   Attachment,
   CiStatus,
+  CustomSkillModeHint,
   HarnessType,
   MessageActivityItem,
   MessageRole,
@@ -401,9 +402,31 @@ export const runnerTokens = pgTable(
   (table) => [index('idx_runner_tokens_token_hash').on(table.tokenHash)],
 );
 
+export const customSkills = pgTable(
+  'custom_skills',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    description: text('description').notNull().default(''),
+    slashCommand: text('slash_command'),
+    modeHint: text('mode_hint').$type<CustomSkillModeHint>().notNull().default('inherit'),
+    autoInject: boolean('auto_inject').notNull().default(false),
+    enabled: boolean('enabled').notNull().default(true),
+    content: text('content').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_custom_skills_project_id').on(table.projectId),
+    index('idx_custom_skills_enabled').on(table.enabled),
+  ],
+);
+
 export const schema = {
   githubPats,
   runnerTokens,
+  customSkills,
   repos,
   projects,
   projectRepos,
@@ -455,3 +478,5 @@ export type PushSubscriptionRow = typeof pushSubscriptions.$inferSelect;
 export type NewPushSubscriptionRow = typeof pushSubscriptions.$inferInsert;
 export type RunnerTokenRow = typeof runnerTokens.$inferSelect;
 export type NewRunnerTokenRow = typeof runnerTokens.$inferInsert;
+export type CustomSkillRow = typeof customSkills.$inferSelect;
+export type NewCustomSkillRow = typeof customSkills.$inferInsert;

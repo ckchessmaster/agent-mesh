@@ -13,6 +13,7 @@ import {
 } from '@agentmesh/shared';
 import type {
   Attachment,
+  CustomSkill,
   HarnessType,
   MessageActivityItem,
   ProjectContextSelection,
@@ -57,6 +58,7 @@ import type {
 } from '../runner/runner-hub.js';
 import type { SessionEventBus } from './event-bus.js';
 import type { MessageDto, SessionArtifactDto, SessionDto, SessionStore } from './session-store.js';
+import type { CustomSkillStore } from '../skills/custom-skill-store.js';
 
 export interface CreateSessionInput {
   projectId?: string | null;
@@ -87,7 +89,7 @@ export interface SendMessageResult {
   queued: boolean;
   turnId: string | null;
   session: SessionDto;
-  slashCommand?: 'grill_me' | 'ship' | 'patch';
+  slashCommand?: string;
 }
 
 export interface StartFollowUpPatchInput {
@@ -138,6 +140,7 @@ export interface SessionOrchestratorOptions {
   runnerDispatcher: RunnerDispatcher;
   eventBus: SessionEventBus;
   webPushService?: WebPushService;
+  customSkillStore?: CustomSkillStore;
   /** Optional hook for v3-ship-loop when `/ship` slash command is sent. */
   onShipRequested?: (session: SessionDto, argsText: string) => Promise<boolean | void>;
   now?: () => Date;
@@ -206,12 +209,16 @@ interface TurnWorkItem {
   turnId: string;
   prompt: string;
   attachments: Attachment[];
+  invokedCustomSkillId?: string | null;
 }
 
 interface ParsedSlashCommand {
-  command?: 'grill_me' | 'ship' | 'patch';
+  command?: string;
   strippedPrompt: string;
+  matchedCustomSkill?: CustomSkill | null;
 }
+
+const CUSTOM_SLASH_PREFIX_RE = /^\/([a-z0-9][a-z0-9_-]{0,62})(?:[\s\r\n]+([\s\S]*))?$/i;
 
 const MISSING_NATIVE_SESSION_RE =
   /\b(?:conversation\s+(?:"[^"]+"\s+|'[^']+'\s+)?not\s+found|no\s+conversation\s+found\s+with\s+(?:session\s+)?id|(?:session|thread|conversation)\s+(?:"[^"]+"\s+|'[^']+'\s+|id\s+[^\s]+\s+)?(?:not\s+found|does\s+not\s+exist|missing)|could\s+not\s+find\s+(?:session|conversation|thread)|no\s+rollout\s+found\s+for\s+thread)\b/i;
@@ -437,7 +444,10 @@ export class SessionOrchestrator {
     }
 
     const attachments = input.attachments ?? [];
-    const parsedSlash = parseSlashCommand(input.content);
+    const parsedSlash = await this.resolveSlashCommand(input.content, session.projectId);
+    const matchedCustomSkill = parsedSlash.matchedCustomSkill ?? null;
+    const isPlanSlash =
+      parsedSlash.command === 'grill_me' || matchedCustomSkill?.modeHint === 'grill_me';
 
     // Handle explicit /patch or lazy rollover if editing a previously merged branch
     let rolloverNote = '';
@@ -463,7 +473,7 @@ export class SessionOrchestrator {
         };
       }
       rolloverNote = `[Git Branch Context: Now working on fresh branch "${rolled.branchName}" branched from updated "origin/${rolled.baseBranch}".]\n\n`;
-    } else if (parsedSlash.command !== 'grill_me' && parsedSlash.command !== 'ship' && session.mode === 'autopilot') {
+    } else if (!isPlanSlash && parsedSlash.command !== 'ship' && session.mode === 'autopilot') {
       const autoRolled = await this.maybeRolloverPostMergeBranch(session);
       if (autoRolled) {
         session = autoRolled.session;
@@ -504,6 +514,20 @@ export class SessionOrchestrator {
           };
         }
       }
+    } else if (matchedCustomSkill) {
+      if (matchedCustomSkill.modeHint === 'grill_me') {
+        session =
+          (await this.deps.sessionStore.update(sessionId, {
+            mode: 'grill_me',
+            phase: 'grill_me',
+          })) ?? session;
+      } else if (matchedCustomSkill.modeHint === 'autopilot') {
+        session =
+          (await this.deps.sessionStore.update(sessionId, {
+            mode: 'autopilot',
+            phase: session.phase === 'grill_me' ? 'chat' : session.phase,
+          })) ?? session;
+      }
     }
 
     const effectivePrompt = `${rolloverNote}${parsedSlash.strippedPrompt}`;
@@ -537,6 +561,7 @@ export class SessionOrchestrator {
       turnId,
       prompt: effectivePrompt,
       attachments,
+      invokedCustomSkillId: matchedCustomSkill?.id ?? null,
     });
 
     return {
@@ -941,14 +966,29 @@ export class SessionOrchestrator {
           ? input.routingOverride
           : existing.routingOverride;
 
-    const parsedSlash = parseSlashCommand(lastUserMessage.content);
+    const parsedSlash = await this.resolveSlashCommand(
+      lastUserMessage.content,
+      existing.projectId,
+    );
+    const matchedCustomSkill = parsedSlash.matchedCustomSkill ?? null;
     const effectivePrompt = parsedSlash.strippedPrompt || lastUserMessage.content;
     const attachments = lastUserMessage.attachments ?? [];
+
+    const modePatch =
+      matchedCustomSkill?.modeHint === 'grill_me'
+        ? { mode: 'grill_me' as const, phase: 'grill_me' as const }
+        : matchedCustomSkill?.modeHint === 'autopilot'
+          ? {
+              mode: 'autopilot' as const,
+              phase: existing.phase === 'grill_me' ? ('chat' as const) : existing.phase,
+            }
+          : {};
 
     const updated =
       (await this.deps.sessionStore.update(sessionId, {
         routingOverride: nextOverride,
         consecutiveFailures: 0,
+        ...modePatch,
       })) ?? existing;
 
     if (this.activeRuns.has(sessionId) || updated.status === 'running') {
@@ -977,6 +1017,7 @@ export class SessionOrchestrator {
       turnId,
       prompt: effectivePrompt,
       attachments,
+      invokedCustomSkillId: matchedCustomSkill?.id ?? null,
     });
 
     return {
@@ -1407,6 +1448,11 @@ export class SessionOrchestrator {
         session,
         project,
       );
+      const dispatchPrompt = await this.applyAutoInjectedSkills(
+        work.prompt,
+        session.projectId ?? null,
+        work.invokedCustomSkillId ?? null,
+      );
       const mergedEnv =
         projectEnv || providerEnv
           ? { ...(projectEnv ?? {}), ...(providerEnv ?? {}) }
@@ -1615,7 +1661,7 @@ export class SessionOrchestrator {
             tier: selection.tier,
             phase: session.phase,
             mode: session.mode,
-            prompt: work.prompt,
+            prompt: dispatchPrompt,
             handoffBrief,
             externalSessionId,
             cliProfile,
@@ -1987,6 +2033,73 @@ export class SessionOrchestrator {
       );
       return 'failed';
     }
+  }
+
+  private async resolveSlashCommand(
+    rawContent: string,
+    projectId: string | null | undefined,
+  ): Promise<ParsedSlashCommand> {
+    const builtin = parseSlashCommand(rawContent);
+    if (builtin.command) {
+      return builtin;
+    }
+
+    if (!this.deps.customSkillStore) {
+      return builtin;
+    }
+
+    const trimmed = rawContent.trim();
+    const match = CUSTOM_SLASH_PREFIX_RE.exec(trimmed);
+    if (!match?.[1]) {
+      return builtin;
+    }
+
+    const slashToken = `/${match[1].toLowerCase()}`;
+    const skill = await this.deps.customSkillStore.findBySlashCommand(
+      slashToken,
+      projectId ?? null,
+    );
+    if (!skill) {
+      return builtin;
+    }
+
+    const rest = (match[2] ?? '').trim();
+    const header = `[Custom Skill: ${skill.name}${skill.slashCommand ? ` (${skill.slashCommand})` : ''}\n${skill.content}\n]`;
+    const body = rest || 'Follow the skill instructions above.';
+    return {
+      command: skill.slashCommand ?? slashToken,
+      strippedPrompt: `${header}\n\n${body}`,
+      matchedCustomSkill: skill,
+    };
+  }
+
+  private async applyAutoInjectedSkills(
+    prompt: string,
+    projectId: string | null,
+    invokedCustomSkillId: string | null,
+  ): Promise<string> {
+    if (!this.deps.customSkillStore) {
+      return prompt;
+    }
+    const candidates = await this.deps.customSkillStore.list({
+      projectId,
+      includeGlobal: true,
+      enabledOnly: true,
+    });
+    const toInject = candidates.filter(
+      (s) =>
+        s.autoInject &&
+        s.id !== invokedCustomSkillId &&
+        !prompt.includes(`[Custom Skill: ${s.name}`),
+    );
+    if (toInject.length === 0) {
+      return prompt;
+    }
+
+    const blocks = toInject.map(
+      (s) => `### ${s.name}${s.slashCommand ? ` (${s.slashCommand})` : ''}\n${s.content}`,
+    );
+    return `[Auto-Injected Custom Skills:\n${blocks.join('\n\n')}\n]\n\n${prompt}`;
   }
 
   private async buildSessionHandoffBrief(

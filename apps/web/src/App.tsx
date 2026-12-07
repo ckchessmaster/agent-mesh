@@ -26,6 +26,7 @@ import type {
   SessionArtifactDto,
   SessionDto,
   ShipStatusResponse,
+  SkillInfo,
   StartShipInput,
   TriggerRunnerUpdateInput,
   UpdateProjectInput,
@@ -164,6 +165,7 @@ function WorkspaceShell() {
   const [pendingRestartRunners, setPendingRestartRunners] = useState<Record<string, number>>({});
   const [runnerTokens, setRunnerTokens] = useState<RunnerTokenDto[]>([]);
   const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicyDto | null>(null);
+  const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [workHoursOverride, setWorkHoursOverride] = useState<WorkHoursOverride>('auto');
   const [workHoursBusy, setWorkHoursBusy] = useState(false);
 
@@ -470,6 +472,15 @@ function WorkspaceShell() {
     return list;
   }, []);
 
+  const refreshSkillsList = useCallback(async () => {
+    try {
+      const res = await apiClient.listSkills();
+      setSkills(res.skills);
+    } catch {
+      // Best-effort refresh for composer autocomplete
+    }
+  }, []);
+
   const loadProjectDetail = useCallback(async (projectId: string) => {
     setProjectLoading(true);
     try {
@@ -514,7 +525,10 @@ function WorkspaceShell() {
           return projectList[0]?.id ?? null;
         });
 
-        await refreshRoutingAndProviders(false).catch(() => {});
+        await Promise.all([
+          refreshRoutingAndProviders(false).catch(() => {}),
+          refreshSkillsList(),
+        ]);
       } catch (err) {
         if (active) {
           setServerHealthy(false);
@@ -536,7 +550,7 @@ function WorkspaceShell() {
       active = false;
       window.clearInterval(interval);
     };
-  }, [authenticated, refreshRoutingAndProviders]);
+  }, [authenticated, refreshRoutingAndProviders, refreshSkillsList]);
 
   const refreshDiff = useCallback(async (sessionId: string) => {
     setDiffLoading(true);
@@ -1215,17 +1229,42 @@ function WorkspaceShell() {
           />
         ) : activeView === 'skills' ? (
           <SkillsView
+            projects={projects}
+            activeProjectId={activeSession?.projectId ?? activeProjectId}
+            onSkillsChanged={() => void refreshSkillsList()}
             onStartWithSkill={
               activeSession
                 ? (skill) => {
-                    if (!skill.slashCommand) return;
-                    setActiveView('chat');
-                    void handleSendMessage({
-                      content: skill.slashCommand,
-                      attachments: [],
-                      mode: activeSession.mode,
-                      routingOverride: activeSession.routingOverride,
-                    });
+                    if (skill.slashCommand) {
+                      setActiveView('chat');
+                      void handleSendMessage({
+                        content: skill.slashCommand,
+                        attachments: [],
+                        mode: activeSession.mode,
+                        routingOverride: activeSession.routingOverride,
+                      });
+                      return;
+                    }
+                    if (skill.scope === 'custom') {
+                      const targetMode =
+                        skill.modeHint === 'grill_me'
+                          ? 'grill_me'
+                          : skill.modeHint === 'autopilot'
+                            ? 'autopilot'
+                            : activeSession.mode;
+                      setActiveView('chat');
+                      void (async () => {
+                        if (targetMode !== activeSession.mode) {
+                          await handleChangeMode(targetMode);
+                        }
+                        await handleSendMessage({
+                          content: `[Custom Skill: ${skill.name}\n${skill.content}\n]\n\nFollow the skill instructions above.`,
+                          attachments: [],
+                          mode: targetMode,
+                          routingOverride: activeSession.routingOverride,
+                        });
+                      })();
+                    }
                   }
                 : undefined
             }
@@ -1321,6 +1360,8 @@ function WorkspaceShell() {
                 session={activeSession}
                 providerStatuses={providerStatuses}
                 policy={routingPolicy}
+                skills={skills}
+                projects={projects}
                 isRunning={isRunning}
                 latestShipRun={shipStatus?.shipRun ?? null}
                 canExecutePlan={

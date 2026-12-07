@@ -19,7 +19,14 @@ import {
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
-import type { ProviderStatusItem, RoutingPolicyDto, SessionDto, ShipRunDto } from '../api/types';
+import type {
+  ProjectDto,
+  ProviderStatusItem,
+  RoutingPolicyDto,
+  SessionDto,
+  ShipRunDto,
+  SkillInfo,
+} from '../api/types';
 import {
   ATTACHMENT_FILE_ACCEPT,
   buildRoutingOptions,
@@ -32,6 +39,8 @@ export interface ComposerProps {
   session: SessionDto | null;
   providerStatuses: ProviderStatusItem[];
   policy?: RoutingPolicyDto | null;
+  skills?: SkillInfo[];
+  projects?: ProjectDto[];
   isRunning: boolean;
   latestShipRun?: ShipRunDto | null;
   canExecutePlan?: boolean;
@@ -84,10 +93,86 @@ function healthDotClass(
   return 'bg-zinc-400';
 }
 
+interface SlashMenuOption {
+  command: string;
+  name: string;
+  description: string;
+  scopeLabel: string;
+}
+
+const BUILTIN_SLASH_OPTIONS: readonly SlashMenuOption[] = [
+  {
+    command: '/grill-me',
+    name: 'grill-me',
+    description: 'Plan mode (read-only design interview)',
+    scopeLabel: 'Built-in',
+  },
+  {
+    command: '/ship',
+    name: 'ship',
+    description: 'Push branch, open PR, monitor CI & merge/release',
+    scopeLabel: 'Built-in',
+  },
+  {
+    command: '/patch',
+    name: 'patch',
+    description: 'Start a follow-up patch branch from latest main',
+    scopeLabel: 'Built-in',
+  },
+];
+
+export function buildSlashMenuOptions(
+  skills: readonly SkillInfo[],
+  sessionProjectId: string | null | undefined,
+  projects: readonly ProjectDto[] = [],
+): SlashMenuOption[] {
+  const projectNameById = new Map(projects.map((p) => [p.id, p.name]));
+  const byCommand = new Map<string, SlashMenuOption>();
+
+  for (const builtin of BUILTIN_SLASH_OPTIONS) {
+    byCommand.set(builtin.command, builtin);
+  }
+
+  // First add matching global custom skills, then let project-scoped skills override
+  const eligibleCustom = skills.filter(
+    (s) =>
+      s.scope === 'custom' &&
+      s.enabled !== false &&
+      Boolean(s.slashCommand) &&
+      (!s.projectId || s.projectId === sessionProjectId),
+  );
+
+  for (const skill of eligibleCustom.filter((s) => !s.projectId)) {
+    const cmd = skill.slashCommand!.toLowerCase();
+    if (byCommand.has(cmd)) continue;
+    byCommand.set(cmd, {
+      command: cmd,
+      name: skill.name,
+      description: skill.description || 'Custom global skill',
+      scopeLabel: 'Global',
+    });
+  }
+
+  for (const skill of eligibleCustom.filter((s) => Boolean(s.projectId))) {
+    const cmd = skill.slashCommand!.toLowerCase();
+    if (BUILTIN_SLASH_OPTIONS.some((b) => b.command === cmd)) continue;
+    byCommand.set(cmd, {
+      command: cmd,
+      name: skill.name,
+      description: skill.description || 'Custom project skill',
+      scopeLabel: projectNameById.get(skill.projectId!) ?? 'Project',
+    });
+  }
+
+  return Array.from(byCommand.values());
+}
+
 export function Composer({
   session,
   providerStatuses,
   policy = null,
+  skills = [],
+  projects = [],
   isRunning,
   latestShipRun = null,
   canExecutePlan = false,
@@ -109,6 +194,8 @@ export function Composer({
   const [forkingSession, setForkingSession] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -256,7 +343,59 @@ export function Composer({
     }
   };
 
+  const slashOptions = buildSlashMenuOptions(skills, session.projectId, projects);
+  const slashQueryMatch = /^\/([a-z0-9_-]*)$/i.exec(text);
+  const slashQuery = slashQueryMatch?.[1]?.toLowerCase() ?? '';
+  const matchingSlashOptions = slashQueryMatch
+    ? slashOptions.filter(
+        (opt) =>
+          opt.command.slice(1).toLowerCase().includes(slashQuery) ||
+          opt.name.toLowerCase().includes(slashQuery),
+      )
+    : [];
+  const slashMenuOpen =
+    Boolean(slashQueryMatch) && !slashDismissed && matchingSlashOptions.length > 0;
+  const clampedSlashIndex =
+    matchingSlashOptions.length > 0
+      ? Math.min(slashActiveIndex, matchingSlashOptions.length - 1)
+      : 0;
+
+  const selectSlashOption = (opt: SlashMenuOption) => {
+    setText(`${opt.command} `);
+    setSlashDismissed(true);
+    setSlashActiveIndex(0);
+    textareaRef.current?.focus();
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashMenuOpen && matchingSlashOptions.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSlashActiveIndex((prev) => (prev + 1) % matchingSlashOptions.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSlashActiveIndex(
+          (prev) => (prev - 1 + matchingSlashOptions.length) % matchingSlashOptions.length,
+        );
+        return;
+      }
+      if ((e.key === 'Tab' || e.key === 'Enter') && !e.shiftKey && !e.nativeEvent.isComposing) {
+        const chosen = matchingSlashOptions[clampedSlashIndex] ?? matchingSlashOptions[0];
+        if (chosen) {
+          e.preventDefault();
+          selectSlashOption(chosen);
+          return;
+        }
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSlashDismissed(true);
+        return;
+      }
+    }
+
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void handleSubmit();
@@ -595,7 +734,59 @@ export function Composer({
         )}
 
         {/* Main Input Box */}
-        <div className="flex items-end gap-2 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-2 focus-within:border-indigo-500">
+        <div className="relative">
+          {slashMenuOpen && (
+            <div
+              role="listbox"
+              aria-label="Slash commands"
+              className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-64 overflow-y-auto rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 shadow-2xl"
+            >
+              <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                Slash Commands &amp; Custom Skills
+              </div>
+              {matchingSlashOptions.map((opt, idx) => {
+                const active = idx === clampedSlashIndex;
+                return (
+                  <button
+                    key={opt.command}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      selectSlashOption(opt);
+                    }}
+                    className={`flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition ${
+                      active
+                        ? 'bg-indigo-500/15 text-indigo-300'
+                        : 'hover:bg-[var(--bg-elevated)]'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <code className="font-mono text-xs font-semibold text-indigo-400">
+                          {opt.command}
+                        </code>
+                        <span className="truncate text-xs font-medium text-[var(--text-primary)]">
+                          {opt.name}
+                        </span>
+                      </div>
+                      {opt.description && (
+                        <p className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
+                          {opt.description}
+                        </p>
+                      )}
+                    </div>
+                    <span className="shrink-0 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                      {opt.scopeLabel}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex items-end gap-2 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-2 focus-within:border-indigo-500">
           <input
             ref={fileInputRef}
             type="file"
@@ -632,7 +823,11 @@ export function Composer({
               ref={textareaRef}
               rows={1}
               value={text}
-              onChange={(e) => setText(e.target.value)}
+              onChange={(e) => {
+                setText(e.target.value);
+                setSlashDismissed(false);
+                setSlashActiveIndex(0);
+              }}
               onPaste={handlePaste}
               onKeyDown={handleKeyDown}
               placeholder={placeholderText}
@@ -676,6 +871,7 @@ export function Composer({
               <span className="whitespace-nowrap text-[11px] font-semibold">Queue / Steer</span>
             )}
           </button>
+          </div>
         </div>
       </div>
     </div>
