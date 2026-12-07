@@ -80,6 +80,7 @@ const sampleSession: SessionDto = {
   worktreePath: '/worktrees/agent-mesh/sess-1',
   homelabContextEnabled: true,
   computerUse: false,
+  requiredLabels: [],
   shipPolicy: { mode: 'auto_merge' },
   projectContextSelection: { fileIds: [], artifactIds: [], envKeys: [] },
   queuedPrompts: [],
@@ -424,6 +425,69 @@ describe('UI component render checks', () => {
     expect(modalHtml).toContain('Plan');
     expect(modalHtml).toContain('Chat');
     expect(modalHtml).not.toContain('>Autopilot<');
+  });
+
+  it('renders session runner-labels controls in Composer and NewSessionModal', () => {
+    const labelProject: ProjectDto = {
+      id: 'proj-1',
+      slug: 'godot-rpg',
+      name: 'Godot RPG',
+      description: 'Godot game project',
+      icon: 'gamepad',
+      color: '#6366f1',
+      instructions: '',
+      links: [],
+      defaultRoutingPreset: null,
+      homelabNamespaces: [],
+      requiredLabels: ['windows'],
+      useWorktrees: true,
+      pinned: false,
+      archivedAt: null,
+      repoIds: ['repo-1'],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+    const labelSession: SessionDto = {
+      ...sampleSession,
+      projectId: 'proj-1',
+      repoId: null,
+      requiredLabels: ['godot'],
+    };
+    const composerHtml = renderToStaticMarkup(
+      <Composer
+        session={labelSession}
+        projects={[labelProject]}
+        providerStatuses={[sampleProviderStatus]}
+        isRunning={false}
+        onSend={vi.fn(async () => {})}
+        onChangeMode={vi.fn(async () => {})}
+        onChangeRouting={vi.fn(async () => {})}
+        onToggleHomelab={vi.fn(async () => {})}
+        onCancel={vi.fn(async () => {})}
+        availableRunnerLabels={['gpu', 'windows']}
+        onChangeRequiredLabels={vi.fn(async () => {})}
+      />,
+    );
+    // Labels chip is active and shows the union count (project 'windows' + session 'godot')
+    expect(composerHtml).toContain('Labels');
+    expect(composerHtml).toContain('>2<');
+
+    const modalHtml = renderToStaticMarkup(
+      <NewSessionModal
+        projects={[labelProject]}
+        defaultProjectId="proj-1"
+        repos={[sampleRepo]}
+        defaultRepoId={sampleRepo.id}
+        providerStatuses={[sampleProviderStatus]}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onRequestAddRepo={vi.fn()}
+        availableRunnerLabels={['gpu', 'computer-use']}
+      />,
+    );
+    expect(modalHtml).toContain('Runner Labels (optional)');
+    expect(modalHtml).toContain('Inherited from project:');
+    expect(modalHtml).toContain('windows');
   });
 
   it('renders SideDrawer Ship stepper and Spec Approve & Execute Plan card', () => {
@@ -1645,6 +1709,8 @@ describe('UI component render checks', () => {
         version: '3.6.3',
         role: 'pooled',
         labels: ['linux', 'k8s'],
+        priority: 100,
+        dedicated: false,
         acceptingWork: true,
         capabilities: [{ harness: 'claude', available: true }],
         activeTurnIds: ['turn-1'],
@@ -1659,6 +1725,8 @@ describe('UI component render checks', () => {
         version: '3.6.3',
         role: 'local',
         labels: ['godot', 'windows'],
+        priority: 10,
+        dedicated: false,
         acceptingWork: false,
         authTokenId: 'desktop-win',
         capabilities: [{ harness: 'claude', available: true }],
@@ -1754,6 +1822,9 @@ describe('UI component render checks', () => {
             labels: ['computer-use', 'windows'],
             reportedLabels: ['godot'],
             labelSource: 'token',
+            priority: 50,
+            prioritySource: 'token',
+            dedicated: true,
             acceptingWork: true,
             authTokenId: 'win-cu-pc',
             capabilities: [{ harness: 'claude', available: true }],
@@ -1781,7 +1852,7 @@ describe('UI component render checks', () => {
       />,
     );
     expect(runnersHtml).toContain('token override');
-    expect(runnersHtml).toContain('Edit labels');
+    expect(runnersHtml).toContain('Edit overrides');
     expect(runnersHtml).toContain('computer-use');
 
     const cuSession: SessionDto = {
@@ -1870,6 +1941,77 @@ describe('UI component render checks', () => {
     expect(chatHtml).toContain('screenshots/notepad.png');
   });
 
+  it('renders RunnersPanel priority badges, dedicated (label-only) badges, and token override chips', () => {
+    const html = renderToStaticMarkup(
+      <RunnersPanel
+        runners={[
+          {
+            runnerId: 'chris-desktop',
+            hostname: 'CHRIS-DESKTOP',
+            platform: 'win32',
+            version: '3.7.0',
+            role: 'local',
+            labels: ['windows', 'godot'],
+            priority: 900,
+            prioritySource: 'token',
+            dedicated: true,
+            dedicatedSource: 'token',
+            reportedPriority: 10,
+            acceptingWork: true,
+            authTokenId: 'desktop-token',
+            capabilities: [{ harness: 'claude', available: true }],
+            activeTurnIds: [],
+            connectedAt: '2026-12-01T00:00:00.000Z',
+            lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+          },
+          {
+            runnerId: 'homelab-runner-1',
+            hostname: 'homelab-runner-1',
+            platform: 'linux',
+            version: '3.7.0',
+            role: 'pooled',
+            labels: ['linux'],
+            priority: 100,
+            dedicated: false,
+            acceptingWork: true,
+            capabilities: [{ harness: 'claude', available: true }],
+            activeTurnIds: [],
+            connectedAt: '2026-12-01T00:00:00.000Z',
+            lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+          },
+        ]}
+        runnerTokens={[
+          {
+            id: 'rtok_desktop',
+            name: 'desktop-token',
+            tokenPrefix: 'amr_desk…',
+            priority: 900,
+            dedicated: true,
+            createdAt: '2026-12-01T00:00:00.000Z',
+          },
+        ]}
+        onUpdateRunnerToken={vi.fn(async () => ({
+          id: 'rtok_desktop',
+          name: 'desktop-token',
+          tokenPrefix: 'amr_desk…',
+          priority: 900,
+          dedicated: true,
+          createdAt: '2026-12-01T00:00:00.000Z',
+        }))}
+      />,
+    );
+
+    // Runner card badges (token-sourced overrides get a "· token" suffix)
+    expect(html).toContain('Priority 900');
+    expect(html).toContain('· token');
+    expect(html).toContain('Dedicated (label-only)');
+    // Pooled runner shows its role default priority without an override marker
+    expect(html).toContain('Priority 100');
+    // Token row surfaces the stored overrides
+    expect(html).toContain('Edit overrides');
+    expect(html).toContain('desktop-token');
+  });
+
   it('renders RunnersPanel Desktop Locked badge, Update button, live update progress, and failure state', () => {
     const html = renderToStaticMarkup(
       <RunnersPanel
@@ -1882,6 +2024,8 @@ describe('UI component render checks', () => {
             version: '3.6.3',
             role: 'local',
             labels: ['computer-use'],
+            priority: 10,
+            dedicated: false,
             acceptingWork: true,
             capabilities: [],
             activeTurnIds: [],
@@ -1898,6 +2042,8 @@ describe('UI component render checks', () => {
             version: '3.6.3',
             role: 'local',
             labels: [],
+            priority: 10,
+            dedicated: false,
             acceptingWork: false,
             capabilities: [],
             activeTurnIds: ['turn-1'],
@@ -1919,6 +2065,8 @@ describe('UI component render checks', () => {
             version: '3.6.3',
             role: 'local',
             labels: [],
+            priority: 10,
+            dedicated: false,
             acceptingWork: true,
             capabilities: [],
             activeTurnIds: [],
@@ -1966,6 +2114,8 @@ describe('UI component render checks', () => {
             version: '3.6.3',
             role: 'local',
             labels: [],
+            priority: 10,
+            dedicated: false,
             acceptingWork: true,
             capabilities: [],
             activeTurnIds: [],
@@ -1995,6 +2145,8 @@ describe('UI component render checks', () => {
             version: '3.6.3',
             role: 'local',
             labels: [],
+            priority: 10,
+            dedicated: false,
             acceptingWork: true,
             capabilities: [],
             activeTurnIds: [],

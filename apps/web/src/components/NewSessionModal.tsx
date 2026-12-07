@@ -9,8 +9,10 @@ import {
   MessageSquare,
   MessageSquarePlus,
   Monitor,
+  Plus,
   Server,
   Sparkles,
+  Tag,
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
@@ -37,6 +39,7 @@ export interface NewSessionModalProps {
   defaultRepoId: string | null;
   providerStatuses: ProviderStatusItem[];
   policy?: RoutingPolicyDto | null;
+  availableRunnerLabels?: string[];
   onClose: () => void;
   onCreated: (session: SessionDto) => void;
   onRequestAddRepo: () => void;
@@ -49,6 +52,7 @@ export function NewSessionModal({
   defaultRepoId,
   providerStatuses,
   policy = null,
+  availableRunnerLabels = [],
   onClose,
   onCreated,
   onRequestAddRepo,
@@ -61,6 +65,8 @@ export function NewSessionModal({
   const [shipMode, setShipMode] = useState<ShipPolicyMode>('pr_only');
   const [homelabEnabled, setHomelabEnabled] = useState(false);
   const [computerUse, setComputerUse] = useState(false);
+  const [sessionLabels, setSessionLabels] = useState<string[]>([]);
+  const [labelInput, setLabelInput] = useState('');
   const [initialMessage, setInitialMessage] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
@@ -86,6 +92,31 @@ export function NewSessionModal({
   }, []);
 
   const selectedProject = projects.find((p) => p.id === projectId) ?? null;
+  const projectLabels = selectedProject?.requiredLabels ?? [];
+
+  const addSessionLabels = (raw: string) => {
+    const parts = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    setSessionLabels((prev) => {
+      const next = [...prev];
+      for (const part of parts) {
+        if (!next.includes(part) && !projectLabels.includes(part)) next.push(part);
+      }
+      return next;
+    });
+    setLabelInput('');
+  };
+
+  const removeSessionLabel = (label: string) => {
+    setSessionLabels((prev) => prev.filter((item) => item !== label));
+  };
+
+  const suggestedLabels = availableRunnerLabels.filter(
+    (l) => !sessionLabels.includes(l) && !projectLabels.includes(l),
+  );
 
   useEffect(() => {
     if (!projectId) {
@@ -234,6 +265,7 @@ export function NewSessionModal({
         routingOverride: routingOverride || null,
         homelabContextEnabled: homelabEnabled,
         computerUse,
+        requiredLabels: sessionLabels.length > 0 ? sessionLabels : undefined,
         shipPolicy: repoId ? { mode: shipMode } : null,
         projectContextSelection: projectId ? contextSelection : undefined,
         initialMessage: rawPrompt || undefined,
@@ -423,6 +455,93 @@ export function NewSessionModal({
                 <option value="merge_and_release">Merge + Release</option>
               </select>
             </label>
+          </div>
+
+          <div>
+            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+              <Tag className="mr-1 inline h-3 w-3 text-indigo-400" />
+              Runner Labels (optional)
+            </span>
+            {projectLabels.length > 0 && (
+              <div className="mb-1.5">
+                <span className="text-[10px] text-[var(--text-muted)]">
+                  Inherited from project:
+                </span>
+                <div className="mt-0.5 flex flex-wrap gap-1">
+                  {projectLabels.map((label) => (
+                    <span
+                      key={label}
+                      className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300"
+                      title="Project-level label — always applied to this session's dispatches"
+                    >
+                      {label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={labelInput}
+                onChange={(e) => setLabelInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ',') {
+                    e.preventDefault();
+                    addSessionLabels(labelInput);
+                  }
+                }}
+                placeholder="e.g. godot, windows"
+                className="min-w-0 flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => addSessionLabels(labelInput)}
+                disabled={!labelInput.trim()}
+                className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)] disabled:opacity-45"
+              >
+                <Plus className="h-3 w-3" />
+                Add
+              </button>
+            </div>
+            {sessionLabels.length > 0 && (
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {sessionLabels.map((label) => (
+                  <span
+                    key={label}
+                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/35 bg-indigo-500/15 px-2 py-0.5 font-mono text-[11px] text-indigo-300"
+                  >
+                    {label}
+                    <button
+                      type="button"
+                      onClick={() => removeSessionLabel(label)}
+                      aria-label={`Remove label ${label}`}
+                      className="rounded p-0.5 text-indigo-300 hover:bg-indigo-500/25 hover:text-white"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            {suggestedLabels.length > 0 && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px] text-[var(--text-muted)]">
+                <span>Advertised:</span>
+                {suggestedLabels.map((label) => (
+                  <button
+                    key={label}
+                    type="button"
+                    onClick={() => addSessionLabels(label)}
+                    className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
+                  >
+                    + {label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+              Only runners with all required labels receive this session's turns (union with project labels).
+            </p>
           </div>
 
           {hasContextItems && projectDetail && (

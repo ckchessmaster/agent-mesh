@@ -70,6 +70,7 @@ describe('Postgres SQL migration runner', () => {
       '0010_runner_tokens.sql',
       '0011_computer_use_and_runner_labels.sql',
       '0012_custom_skills.sql',
+      '0013_session_labels_and_runner_priority.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('pg_advisory_lock'))).toBe(true);
@@ -122,6 +123,21 @@ describe('Postgres SQL migration runner', () => {
     expect(
       fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "custom_skills"')),
     ).toBe(true);
+    expect(
+      fake.executedSql.some((q) =>
+        q.includes(`ALTER TABLE "sessions" ADD COLUMN IF NOT EXISTS "required_labels" jsonb`),
+      ),
+    ).toBe(true);
+    expect(
+      fake.executedSql.some((q) =>
+        q.includes(`ALTER TABLE "runner_tokens" ADD COLUMN IF NOT EXISTS "priority" integer`),
+      ),
+    ).toBe(true);
+    expect(
+      fake.executedSql.some((q) =>
+        q.includes(`ALTER TABLE "runner_tokens" ADD COLUMN IF NOT EXISTS "dedicated" boolean`),
+      ),
+    ).toBe(true);
 
     const second = await runMigrations(fake.pool);
     expect(second.applied).toEqual([]);
@@ -139,6 +155,7 @@ describe('Postgres SQL migration runner', () => {
       '0010_runner_tokens.sql',
       '0011_computer_use_and_runner_labels.sql',
       '0012_custom_skills.sql',
+      '0013_session_labels_and_runner_priority.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
   });

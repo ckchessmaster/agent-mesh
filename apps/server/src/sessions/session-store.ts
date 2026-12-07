@@ -38,6 +38,7 @@ export interface SessionDto {
   worktreePath: string | null;
   homelabContextEnabled: boolean;
   computerUse: boolean;
+  requiredLabels: string[];
   shipPolicy: Partial<ShipPolicy> | null;
   projectContextSelection: ProjectContextSelection;
   queuedPrompts: QueuedPromptItem[];
@@ -86,6 +87,7 @@ export interface CreateSessionRecordInput {
   worktreePath?: string | null;
   homelabContextEnabled?: boolean;
   computerUse?: boolean;
+  requiredLabels?: readonly string[] | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
 }
@@ -106,6 +108,7 @@ export interface UpdateSessionRecordInput {
   worktreePath?: string | null;
   homelabContextEnabled?: boolean;
   computerUse?: boolean;
+  requiredLabels?: readonly string[] | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
   queuedPrompts?: QueuedPromptItem[];
@@ -208,6 +211,23 @@ function normalizeContextSelection(
   };
 }
 
+/** Trims, drops empties, and de-duplicates session runner labels while preserving order. */
+export function normalizeSessionLabels(
+  labels: readonly string[] | null | undefined,
+): string[] {
+  if (!labels) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const label of labels) {
+    const trimmed = typeof label === 'string' ? label.trim() : '';
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
 function sessionRowToDto(row: SessionRow): SessionDto {
   return {
     id: row.id,
@@ -226,6 +246,7 @@ function sessionRowToDto(row: SessionRow): SessionDto {
     worktreePath: row.worktreePath ?? null,
     homelabContextEnabled: row.homelabContextEnabled,
     computerUse: row.computerUse ?? false,
+    requiredLabels: normalizeSessionLabels(row.requiredLabels),
     shipPolicy: row.shipPolicy ?? null,
     projectContextSelection: normalizeContextSelection(row.projectContextSelection),
     queuedPrompts: row.queuedPrompts ?? [],
@@ -346,6 +367,7 @@ export class DrizzleSessionStore implements SessionStore {
         worktreePath: input.worktreePath ?? null,
         homelabContextEnabled: input.homelabContextEnabled ?? false,
         computerUse: input.computerUse ?? false,
+        requiredLabels: normalizeSessionLabels(input.requiredLabels),
         shipPolicy: input.shipPolicy ?? null,
         projectContextSelection: normalizeContextSelection(input.projectContextSelection),
         queuedPrompts: [],
@@ -389,6 +411,9 @@ export class DrizzleSessionStore implements SessionStore {
     }
     if (input.computerUse !== undefined) {
       patch.computerUse = input.computerUse;
+    }
+    if (input.requiredLabels !== undefined) {
+      patch.requiredLabels = normalizeSessionLabels(input.requiredLabels);
     }
     if (input.shipPolicy !== undefined) patch.shipPolicy = input.shipPolicy;
     if (input.projectContextSelection !== undefined) {
@@ -601,6 +626,7 @@ export class InMemorySessionStore implements SessionStore {
       worktreePath: input.worktreePath ?? null,
       homelabContextEnabled: input.homelabContextEnabled ?? false,
       computerUse: input.computerUse ?? false,
+      requiredLabels: normalizeSessionLabels(input.requiredLabels),
       shipPolicy: input.shipPolicy ?? null,
       projectContextSelection: normalizeContextSelection(input.projectContextSelection),
       queuedPrompts: [],
@@ -641,6 +667,10 @@ export class InMemorySessionStore implements SessionStore {
       worktreePath: input.worktreePath !== undefined ? input.worktreePath : existing.worktreePath,
       homelabContextEnabled: input.homelabContextEnabled ?? existing.homelabContextEnabled,
       computerUse: input.computerUse ?? existing.computerUse,
+      requiredLabels:
+        input.requiredLabels !== undefined
+          ? normalizeSessionLabels(input.requiredLabels)
+          : existing.requiredLabels,
       shipPolicy: input.shipPolicy !== undefined ? input.shipPolicy : existing.shipPolicy,
       projectContextSelection:
         input.projectContextSelection !== undefined

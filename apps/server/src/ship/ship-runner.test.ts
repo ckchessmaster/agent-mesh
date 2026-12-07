@@ -1008,6 +1008,25 @@ describe('ShipRunner durable state machine', () => {
     });
   });
 
+  it('merges session requiredLabels with project labels into ship actions', async () => {
+    const h = await createTestHarness();
+    const project = await h.projectStore.create({
+      name: 'Ship Labels Project',
+      requiredLabels: ['godot'],
+      repoIds: [h.repoId],
+    });
+    await h.sessionStore.update(h.sessionId, {
+      projectId: project.id,
+      requiredLabels: ['windows'],
+    });
+
+    await h.shipRunner.startShip(h.sessionId, { mode: 'pr_only' });
+    expect(h.shipActions.length).toBeGreaterThan(0);
+    for (const action of h.shipActions) {
+      expect(action).toMatchObject({ requiredLabels: ['godot', 'windows'] });
+    }
+  });
+
   it('creates a draft GitHub Release via REST fallback when immutable releases are enabled', async () => {
     const h = await createTestHarness();
     (h.githubMock as Record<string, unknown>).areImmutableReleasesEnabled = vi.fn(async () => true);

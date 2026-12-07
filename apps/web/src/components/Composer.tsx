@@ -11,11 +11,13 @@ import {
   Lock,
   MessageSquare,
   Monitor,
+  Plus,
   Rocket,
   Send,
   Server,
   Sparkles,
   Square,
+  Tag,
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
@@ -41,6 +43,7 @@ export interface ComposerProps {
   policy?: RoutingPolicyDto | null;
   skills?: SkillInfo[];
   projects?: ProjectDto[];
+  availableRunnerLabels?: string[];
   isRunning: boolean;
   latestShipRun?: ShipRunDto | null;
   canExecutePlan?: boolean;
@@ -57,6 +60,7 @@ export interface ComposerProps {
   onChangeRouting: (routingOverride: string | null) => Promise<void>;
   onToggleHomelab: (enabled: boolean) => Promise<void>;
   onToggleComputerUse?: (enabled: boolean) => Promise<void>;
+  onChangeRequiredLabels?: (labels: string[]) => Promise<void>;
   onCancel: () => Promise<void>;
 }
 
@@ -173,6 +177,7 @@ export function Composer({
   policy = null,
   skills = [],
   projects = [],
+  availableRunnerLabels = [],
   isRunning,
   latestShipRun = null,
   canExecutePlan = false,
@@ -184,6 +189,7 @@ export function Composer({
   onChangeRouting,
   onToggleHomelab,
   onToggleComputerUse,
+  onChangeRequiredLabels,
   onCancel,
 }: ComposerProps) {
   const [text, setText] = useState('');
@@ -194,6 +200,9 @@ export function Composer({
   const [forkingSession, setForkingSession] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [labelsMenuOpen, setLabelsMenuOpen] = useState(false);
+  const [labelInput, setLabelInput] = useState('');
+  const [savingLabels, setSavingLabels] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -215,16 +224,20 @@ export function Composer({
     return () => observer.disconnect();
   }, [text]);
 
-  // Close model menu on outside pointerdown / Escape
+  // Close model & labels menus on outside pointerdown / Escape
   useEffect(() => {
-    if (!modelMenuOpen) return;
+    if (!modelMenuOpen && !labelsMenuOpen) return;
     const onDocPointerDown = (e: PointerEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setModelMenuOpen(false);
+        setLabelsMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setModelMenuOpen(false);
+      if (e.key === 'Escape') {
+        setModelMenuOpen(false);
+        setLabelsMenuOpen(false);
+      }
     };
     document.addEventListener('pointerdown', onDocPointerDown);
     document.addEventListener('keydown', onKeyDown);
@@ -232,7 +245,7 @@ export function Composer({
       document.removeEventListener('pointerdown', onDocPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [modelMenuOpen]);
+  }, [modelMenuOpen, labelsMenuOpen]);
 
   // Cleanup preview object URLs on unmount
   const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
@@ -404,6 +417,41 @@ export function Composer({
 
   const routingOptions = buildRoutingOptions(providerStatuses, policy);
   const currentRoutingLabel = resolveRoutingLabel(session.routingOverride, providerStatuses);
+  const sessionProjectLabels =
+    projects.find((p) => p.id === session.projectId)?.requiredLabels ?? [];
+  const sessionLabels = session.requiredLabels ?? [];
+  const labelsActive = sessionProjectLabels.length > 0 || sessionLabels.length > 0;
+  const labelSuggestions = availableRunnerLabels.filter(
+    (l) => !sessionLabels.includes(l) && !sessionProjectLabels.includes(l),
+  );
+
+  const persistLabels = async (next: string[]) => {
+    if (!onChangeRequiredLabels) return;
+    setSavingLabels(true);
+    try {
+      await onChangeRequiredLabels(next);
+    } finally {
+      setSavingLabels(false);
+    }
+  };
+
+  const addLabelFromInput = () => {
+    const parts = labelInput
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    const next = [...sessionLabels];
+    for (const part of parts) {
+      if (!next.includes(part)) next.push(part);
+    }
+    setLabelInput('');
+    void persistLabels(next);
+  };
+
+  const removeSessionLabel = (label: string) => {
+    void persistLabels(sessionLabels.filter((item) => item !== label));
+  };
   const placeholderText = isRunning
     ? 'Steer or queue follow-up while agent runs… (paste screenshots anytime)'
     : normalizedMode === 'grill_me'
@@ -594,7 +642,135 @@ export function Composer({
                 <span>Computer Use</span>
               </button>
             )}
+
+            {/* Runner Labels Chip */}
+            {onChangeRequiredLabels && (
+              <button
+                type="button"
+                onClick={() => {
+                  setLabelsMenuOpen((prev) => !prev);
+                  setModelMenuOpen(false);
+                }}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
+                  labelsActive
+                    ? 'border-indigo-500/45 bg-indigo-500/15 text-indigo-300'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+                title="Runner labels required for this session's dispatches"
+              >
+                <Tag className="h-3.5 w-3.5 shrink-0" />
+                <span>Labels</span>
+                {labelsActive && (
+                  <span className="rounded-full bg-indigo-500/25 px-1.5 text-[10px] font-semibold text-indigo-200">
+                    {new Set([...sessionProjectLabels, ...sessionLabels]).size}
+                  </span>
+                )}
+              </button>
+            )}
           </div>
+
+          {labelsMenuOpen && onChangeRequiredLabels && (
+            <div className="absolute bottom-full left-0 z-30 mb-2 w-80 max-w-[calc(100vw-1.25rem)] overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 shadow-2xl">
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Runner Labels
+                </span>
+                {savingLabels && <Loader2 className="h-3 w-3 animate-spin text-indigo-400" />}
+              </div>
+
+              {sessionProjectLabels.length > 0 && (
+                <div className="mb-2">
+                  <div className="mb-1 text-[10px] font-medium text-[var(--text-secondary)]">
+                    Inherited from project
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {sessionProjectLabels.map((label) => (
+                      <span
+                        key={label}
+                        className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300"
+                      >
+                        {label}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="mb-2">
+                <div className="mb-1 text-[10px] font-medium text-[var(--text-secondary)]">
+                  Session labels
+                </div>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={labelInput}
+                    onChange={(e) => setLabelInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ',') {
+                        e.preventDefault();
+                        addLabelFromInput();
+                      }
+                    }}
+                    placeholder="Add label…"
+                    disabled={savingLabels}
+                    className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={addLabelFromInput}
+                    disabled={!labelInput.trim() || savingLabels}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] disabled:opacity-45"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Add
+                  </button>
+                </div>
+                {sessionLabels.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {sessionLabels.map((label) => (
+                      <span
+                        key={label}
+                        className="inline-flex items-center gap-1 rounded-md border border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300"
+                      >
+                        {label}
+                        <button
+                          type="button"
+                          aria-label={`Remove label ${label}`}
+                          disabled={savingLabels}
+                          onClick={() => removeSessionLabel(label)}
+                          className="rounded p-0.5 hover:bg-indigo-500/25 hover:text-white"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {labelSuggestions.length > 0 && (
+                <div className="mb-2 flex flex-wrap items-center gap-1 text-[10px] text-[var(--text-muted)]">
+                  <span>Advertised:</span>
+                  {labelSuggestions.map((label) => (
+                    <button
+                      key={label}
+                      type="button"
+                      disabled={savingLabels}
+                      onClick={() => void persistLabels([...sessionLabels, label])}
+                      className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
+                    >
+                      + {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <p className="text-[10px] text-[var(--text-muted)]">
+                Applies on the next turn. Only runners with all required labels receive this
+                session's work.
+              </p>
+            </div>
+          )}
 
           {modelMenuOpen && (
             <div className="absolute bottom-full left-0 z-30 mb-2 w-72 max-w-[calc(100vw-1.25rem)] overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl">

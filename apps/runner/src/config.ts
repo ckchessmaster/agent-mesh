@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { RunnerLabelSchema, RunnerRoleSchema, type RunnerRole } from '@agentmesh/shared';
+import {
+  DEFAULT_LOCAL_RUNNER_PRIORITY,
+  DEFAULT_POOLED_RUNNER_PRIORITY,
+  RunnerLabelSchema,
+  RunnerRoleSchema,
+  type RunnerRole,
+} from '@agentmesh/shared';
 import { z } from 'zod';
 
 const optionalNonEmptyString = z.preprocess(
@@ -72,6 +78,8 @@ export const RunnerEnvSchema = z.object({
   RUNNER_ID: z.string().min(1).optional(),
   RUNNER_ROLE: RunnerRoleSchema.default('pooled'),
   RUNNER_LABELS: optionalNonEmptyString,
+  RUNNER_PRIORITY: z.coerce.number().int().min(0).max(1000).optional(),
+  RUNNER_DEDICATED: optionalBooleanFalseDefault,
   WORKSPACES_ROOT: optionalNonEmptyString,
   RUNNER_WORKSPACES_ROOT: optionalNonEmptyString,
   STATE_ROOT: z.string().min(1).optional(),
@@ -99,6 +107,10 @@ export interface RunnerConfig {
   runnerId: string;
   role: RunnerRole;
   labels: string[];
+  /** Scheduling priority (higher = preferred first); defaults pooled=100, local=10. */
+  priority: number;
+  /** When true, this runner only accepts dispatches whose requiredLabels match. */
+  dedicated: boolean;
   workspacesRoot: string;
   stateRoot: string;
   maxConcurrentTurns: number;
@@ -220,6 +232,12 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
     runnerId,
     role: parsed.RUNNER_ROLE,
     labels,
+    priority:
+      parsed.RUNNER_PRIORITY ??
+      (parsed.RUNNER_ROLE === 'local'
+        ? DEFAULT_LOCAL_RUNNER_PRIORITY
+        : DEFAULT_POOLED_RUNNER_PRIORITY),
+    dedicated: parsed.RUNNER_DEDICATED,
     workspacesRoot,
     stateRoot,
     maxConcurrentTurns: parsed.MAX_CONCURRENT_TURNS,

@@ -6,6 +6,7 @@ import { loadConfig } from '../config.js';
 import { InMemoryPushSubscriptionStore, WebPushService } from '../notifications/webpush.js';
 import { OpenRouterBalancePoller } from '../routing/quota-health.js';
 import { RunnerUnavailableError } from '../runner/runner-hub.js';
+import { computeEffectiveRequiredLabels } from './session-orchestrator.js';
 import { stripNullBytes } from './session-store.js';
 import type {
   DispatchTurnOptions,
@@ -78,6 +79,8 @@ class MockRunnerDispatcher implements RunnerDispatcher {
         version: '3.0.0',
         role: 'pooled' as const,
         labels: [],
+        priority: 100,
+        dedicated: false,
         acceptingWork: true,
         capabilities: [
           { harness: 'agy' as const, available: true },
@@ -2497,6 +2500,119 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     });
     expect(patchRes.statusCode).toBe(200);
     expect(patchRes.json().session.computerUse).toBe(false);
+
+    await app.close();
+  });
+
+  it('computes effective required labels as the deduplicated project ∪ session ∪ computer-use union', () => {
+    expect(computeEffectiveRequiredLabels(null, null)).toEqual([]);
+    expect(computeEffectiveRequiredLabels(undefined, { requiredLabels: null })).toEqual([]);
+    expect(
+      computeEffectiveRequiredLabels(
+        { requiredLabels: ['godot', 'windows'] },
+        { requiredLabels: ['windows', 'gpu'] },
+      ),
+    ).toEqual(['godot', 'windows', 'gpu']);
+    expect(
+      computeEffectiveRequiredLabels(
+        { requiredLabels: ['windows'] },
+        { requiredLabels: [], computerUse: true },
+      ),
+    ).toEqual(['windows', 'computer-use']);
+    expect(computeEffectiveRequiredLabels({ requiredLabels: ['godot'] }, null)).toEqual(['godot']);
+  });
+
+  it('unions session requiredLabels with project labels for dispatch/diff, updates them via PATCH, and preserves them on fork', async () => {
+    const mockRunner = new MockRunnerDispatcher();
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    await app.ready();
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const project = await app.ctx.projectStore.create({
+      name: 'Mixed Labels',
+      requiredLabels: ['godot'],
+      repoIds: [repo.id],
+    });
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        projectId: project.id,
+        repoId: repo.id,
+        title: 'Session-level labels',
+        mode: 'autopilot',
+        phase: 'implement',
+        requiredLabels: ['windows', 'gpu'],
+      },
+    });
+    expect(sessRes.statusCode).toBe(201);
+    const sessionId = sessRes.json().session.id as string;
+    expect(sessRes.json().session.requiredLabels).toEqual(['windows', 'gpu']);
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Build scene' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    expect(mockRunner.dispatches).toHaveLength(1);
+    expect(mockRunner.dispatches[0]!.input.requiredLabels).toEqual(['godot', 'windows', 'gpu']);
+
+    const diffRes = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}/diff`,
+      headers,
+    });
+    expect(diffRes.statusCode).toBe(200);
+    expect(mockRunner.diffRequests.at(-1)).toMatchObject({
+      requiredLabels: ['godot', 'windows', 'gpu'],
+    });
+
+    // PATCH replaces the session's labels
+    const patchRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+      payload: { requiredLabels: ['gpu'] },
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json().session.requiredLabels).toEqual(['gpu']);
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Another turn' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    expect(mockRunner.dispatches[1]!.input.requiredLabels).toEqual(['godot', 'gpu']);
+
+    // Forking preserves the parent's session-level labels
+    const forkRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/fork`,
+      headers,
+      payload: { title: 'Forked with labels' },
+    });
+    expect(forkRes.statusCode).toBe(201);
+    expect(forkRes.json().session.requiredLabels).toEqual(['gpu']);
+
+    // Clearing session labels falls back to project labels only
+    const patchClear = await app.inject({
+      method: 'PATCH',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+      payload: { requiredLabels: null },
+    });
+    expect(patchClear.statusCode).toBe(200);
+    expect(patchClear.json().session.requiredLabels).toEqual([]);
 
     await app.close();
   });

@@ -568,6 +568,7 @@ export interface SessionDto {
   worktreePath: string | null;
   homelabContextEnabled: boolean;
   computerUse: boolean;
+  requiredLabels: string[];
   shipPolicy: Partial<ShipPolicy> | null;
   projectContextSelection: ProjectContextSelection;
   queuedPrompts: QueuedPromptItem[];
@@ -619,6 +620,7 @@ export interface CreateSessionInput {
   branchName?: string | null;
   homelabContextEnabled?: boolean;
   computerUse?: boolean;
+  requiredLabels?: string[] | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
   initialMessage?: string;

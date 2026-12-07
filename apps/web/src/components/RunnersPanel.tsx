@@ -1,5 +1,9 @@
 import { useState } from 'react';
-import { isNewerVersion } from '@agentmesh/shared';
+import {
+  DEFAULT_LOCAL_RUNNER_PRIORITY,
+  DEFAULT_POOLED_RUNNER_PRIORITY,
+  isNewerVersion,
+} from '@agentmesh/shared';
 import {
   ArrowUpCircle,
   Check,
@@ -27,6 +31,12 @@ import type {
 } from '../api/types';
 import { formatRelativeTime } from '../utils/format';
 
+export interface RunnerTokenOverridesPatch {
+  labels?: string[] | null;
+  priority?: number | null;
+  dedicated?: boolean | null;
+}
+
 export interface RunnersPanelProps {
   runners: RunnerDto[];
   onToggleAccepting?: (runnerId: string, acceptingWork: boolean) => Promise<void>;
@@ -35,7 +45,10 @@ export interface RunnersPanelProps {
   onTriggerRunnerUpdate?: (runnerId: string, opts?: TriggerRunnerUpdateInput) => Promise<void>;
   runnerTokens?: RunnerTokenDto[];
   onCreateRunnerToken?: (name: string) => Promise<CreateRunnerTokenResponse>;
-  onUpdateRunnerToken?: (id: string, labels: string[] | null) => Promise<RunnerTokenDto>;
+  onUpdateRunnerToken?: (
+    id: string,
+    input: RunnerTokenOverridesPatch,
+  ) => Promise<RunnerTokenDto>;
   onDeleteRunnerToken?: (id: string) => Promise<void>;
   initialRevealedToken?: { name: string; token: string } | null;
 }
@@ -123,6 +136,8 @@ export function RunnersPanel({
   const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
   const [editingTokenId, setEditingTokenId] = useState<string | null>(null);
   const [draftLabels, setDraftLabels] = useState<string[]>([]);
+  const [draftPriority, setDraftPriority] = useState<string>('');
+  const [draftDedicated, setDraftDedicated] = useState(false);
   const [labelInput, setLabelInput] = useState('');
   const [savingLabelsId, setSavingLabelsId] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<{ name: string; token: string } | null>(
@@ -133,6 +148,8 @@ export function RunnersPanel({
   const startEditingLabels = (tok: RunnerTokenDto) => {
     setEditingTokenId(tok.id);
     setDraftLabels(tok.labels ? [...tok.labels] : []);
+    setDraftPriority(tok.priority !== null && tok.priority !== undefined ? String(tok.priority) : '');
+    setDraftDedicated(Boolean(tok.dedicated));
     setLabelInput('');
     setError(null);
   };
@@ -153,19 +170,49 @@ export function RunnersPanel({
     setLabelInput('');
   };
 
-  const handleSaveTokenLabels = async (id: string, labels: string[] | null) => {
+  const handleSaveTokenLabels = async (id: string, patch: RunnerTokenOverridesPatch) => {
     if (!onUpdateRunnerToken) return;
     setSavingLabelsId(id);
     setError(null);
     try {
-      await onUpdateRunnerToken(id, labels);
+      await onUpdateRunnerToken(id, patch);
       setEditingTokenId(null);
       setLabelInput('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update token labels');
+      setError(err instanceof Error ? err.message : 'Failed to update token overrides');
     } finally {
       setSavingLabelsId(null);
     }
+  };
+
+  const parseDraftPriority = (): number | null | undefined => {
+    const trimmed = draftPriority.trim();
+    if (!trimmed) return null;
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isFinite(parsed)) return undefined;
+    return Math.max(0, Math.min(1000, parsed));
+  };
+
+  const saveTokenOverrides = (tok: RunnerTokenDto) => {
+    const pending = labelInput
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const merged = Array.from(new Set([...draftLabels, ...pending]));
+    const priority = parseDraftPriority();
+    void handleSaveTokenLabels(tok.id, {
+      labels: merged,
+      priority: priority === undefined ? tok.priority ?? null : priority,
+      dedicated: draftDedicated,
+    });
+  };
+
+  const resetTokenOverrides = (tok: RunnerTokenDto) => {
+    void handleSaveTokenLabels(tok.id, {
+      labels: null,
+      priority: null,
+      dedicated: null,
+    });
   };
 
   const handleToggle = async (runner: RunnerDto) => {
@@ -368,6 +415,26 @@ export function RunnersPanel({
                       {runner.authTokenId && (
                         <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                           token:{runner.authTokenId}
+                        </span>
+                      )}
+                      <span
+                        className="rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-300"
+                        title={`Scheduling priority ${runner.priority}${
+                          runner.prioritySource === 'token'
+                            ? ' (token override)'
+                            : ` (runner default for ${runner.role})`
+                        } — higher numbers are scheduled first`}
+                      >
+                        Priority {runner.priority}
+                        {runner.prioritySource === 'token' && ' · token'}
+                      </span>
+                      {runner.dedicated && (
+                        <span
+                          className="rounded-md border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
+                          title="Dedicated (label-only): only receives dispatches whose required labels match"
+                        >
+                          Dedicated (label-only)
+                          {runner.dedicatedSource === 'token' && ' · token'}
                         </span>
                       )}
                     </div>
@@ -613,11 +680,31 @@ export function RunnersPanel({
                               </span>
                             )}
                           </span>
-                        ) : (
-                          <span className="text-[10px] text-[var(--text-muted)]">
-                            Uses runner .env labels
+                        ) : null}
+                        {tok.priority !== null && tok.priority !== undefined && (
+                          <span className="rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                            Priority {tok.priority}
                           </span>
                         )}
+                        {tok.dedicated === true && (
+                          <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">
+                            Dedicated (label-only)
+                          </span>
+                        )}
+                        {tok.dedicated === false && (
+                          <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                            Dedicated: off
+                          </span>
+                        )}
+                        {!hasOverride &&
+                          (tok.priority === null ||
+                            tok.priority === undefined) &&
+                          tok.dedicated !== true &&
+                          tok.dedicated !== false && (
+                            <span className="text-[10px] text-[var(--text-muted)]">
+                              Uses runner .env labels
+                            </span>
+                          )}
                       </div>
                       <div className="flex items-center gap-1.5">
                         {onUpdateRunnerToken && !isEditing && (
@@ -627,7 +714,7 @@ export function RunnersPanel({
                             className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                           >
                             <Tag className="h-3 w-3 text-indigo-400" />
-                            Edit labels
+                            Edit overrides
                           </button>
                         )}
                         {onDeleteRunnerToken && (
@@ -698,6 +785,41 @@ export function RunnersPanel({
                           </div>
                         )}
 
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                            Priority
+                            <input
+                              type="number"
+                              min={0}
+                              max={1000}
+                              value={draftPriority}
+                              onChange={(e) => setDraftPriority(e.target.value)}
+                              placeholder={`${DEFAULT_POOLED_RUNNER_PRIORITY} pooled / ${DEFAULT_LOCAL_RUNNER_PRIORITY} local`}
+                              className="w-[190px] rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+                              title="Higher numbers are scheduled first. Empty = use the runner's default."
+                            />
+                          </label>
+                          {draftPriority.trim() !== '' && (
+                            <button
+                              type="button"
+                              onClick={() => setDraftPriority('')}
+                              className="rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+                              title="Clear priority override"
+                            >
+                              Reset
+                            </button>
+                          )}
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                            <input
+                              type="checkbox"
+                              checked={draftDedicated}
+                              onChange={(e) => setDraftDedicated(e.target.checked)}
+                              className="accent-amber-500"
+                            />
+                            Dedicated (label-only)
+                          </label>
+                        </div>
+
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-1 text-[10px] text-[var(--text-muted)]">
                             <span>Quick add:</span>
@@ -719,9 +841,9 @@ export function RunnersPanel({
                             <button
                               type="button"
                               disabled={isSavingLabels}
-                              onClick={() => void handleSaveTokenLabels(tok.id, null)}
+                              onClick={() => resetTokenOverrides(tok)}
                               className="rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-50"
-                              title="Clear server override and inherit labels from runner .env"
+                              title="Clear all server overrides and inherit labels, priority & dedicated mode from runner .env"
                             >
                               Use .env
                             </button>
@@ -736,14 +858,7 @@ export function RunnersPanel({
                             <button
                               type="button"
                               disabled={isSavingLabels}
-                              onClick={() => {
-                                const pending = labelInput
-                                  .split(',')
-                                  .map((s) => s.trim())
-                                  .filter(Boolean);
-                                const merged = Array.from(new Set([...draftLabels, ...pending]));
-                                void handleSaveTokenLabels(tok.id, merged);
-                              }}
+                              onClick={() => saveTokenOverrides(tok)}
                               className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
                             >
                               {isSavingLabels && <Loader2 className="h-3 w-3 animate-spin" />}

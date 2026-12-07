@@ -20,6 +20,8 @@ describe('loadRunnerConfig', () => {
     expect(config.role).toBe('pooled');
     expect(config.labels).toEqual([]);
     expect(config.runnerToken).toBeUndefined();
+    expect(config.priority).toBe(100);
+    expect(config.dedicated).toBe(false);
   });
 
   it('parses and coerces explicit env variables', () => {
@@ -70,6 +72,32 @@ describe('loadRunnerConfig', () => {
     expect(config.labels).toEqual(['godot', 'windows', 'gpu:rtx4080']);
     expect(config.workspacesRoot).toBe('C:\\AgentMesh\\workspaces');
     expect(config.stateRoot).toBe(path.join('C:\\AgentMesh\\workspaces', '.state'));
+  });
+
+  it('parses RUNNER_PRIORITY and RUNNER_DEDICATED with role-based defaults', () => {
+    expect(loadRunnerConfig({ RUNNER_ROLE: 'pooled' }).priority).toBe(100);
+    expect(loadRunnerConfig({ RUNNER_ROLE: 'local' }).priority).toBe(10);
+
+    const explicit = loadRunnerConfig({
+      RUNNER_ROLE: 'local',
+      RUNNER_PRIORITY: '900',
+      RUNNER_DEDICATED: 'true',
+    });
+    expect(explicit.priority).toBe(900);
+    expect(explicit.dedicated).toBe(true);
+
+    const notDedicated = loadRunnerConfig({
+      RUNNER_ROLE: 'local',
+      RUNNER_PRIORITY: '0',
+      RUNNER_DEDICATED: 'false',
+    });
+    expect(notDedicated.priority).toBe(0);
+    expect(notDedicated.dedicated).toBe(false);
+
+    expect(() => loadRunnerConfig({ RUNNER_PRIORITY: 'abc' })).toThrow();
+    expect(() => loadRunnerConfig({ RUNNER_PRIORITY: '-1' })).toThrow();
+    expect(() => loadRunnerConfig({ RUNNER_PRIORITY: '1001' })).toThrow();
+    expect(() => loadRunnerConfig({ RUNNER_DEDICATED: 'maybe' })).toThrow();
   });
 
   it('rejects invalid RUNNER_LABELS tokens', () => {
