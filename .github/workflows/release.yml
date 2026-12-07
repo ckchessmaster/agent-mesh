@@ -80,6 +80,8 @@ jobs:
           file: deploy/docker/Dockerfile.runner
           network: host
           push: true
+          build-args: |
+            RUNNER_VERSION=${{ steps.version.outputs.VERSION }}
           tags: |
             ghcr.io/${{ steps.version.outputs.OWNER_LC }}/agent-mesh-runner:${{ steps.version.outputs.VERSION }}
             ghcr.io/${{ steps.version.outputs.OWNER_LC }}/agent-mesh-runner:latest
