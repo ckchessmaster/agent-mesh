@@ -177,14 +177,40 @@ jobs:
       - name: Create or Update GitHub Release & Upload Assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.version.outputs.TAG }}
         run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
+          DRAFT_STATE=$(gh release view "$TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft' 2>/dev/null || echo "missing")
+          if [ "$DRAFT_STATE" = "missing" ]; then
+            echo "Creating draft release $TAG so assets can be attached before publishing..."
             gh release create "$TAG" \
+              --repo "$GH_REPO" \
+              --draft \
               --title "AgentMesh ${TAG}" \
               --generate-notes
+            gh release upload "$TAG" \
+              --repo "$GH_REPO" \
+              release-assets/agentmesh-runner-win32-x64.exe \
+              release-assets/agentmesh-runner-win32-x64.exe.sha256 \
+              --clobber
+            gh release edit "$TAG" --repo "$GH_REPO" --draft=false
+          elif [ "$DRAFT_STATE" = "true" ]; then
+            echo "Uploading assets to existing draft release $TAG and publishing..."
+            gh release upload "$TAG" \
+              --repo "$GH_REPO" \
+              release-assets/agentmesh-runner-win32-x64.exe \
+              release-assets/agentmesh-runner-win32-x64.exe.sha256 \
+              --clobber
+            gh release edit "$TAG" --repo "$GH_REPO" --draft=false
+          else
+            IS_IMMUTABLE=$(gh api "repos/${GH_REPO}/releases/tags/${TAG}" --jq '.immutable' 2>/dev/null || echo "false")
+            if [ "$IS_IMMUTABLE" = "true" ]; then
+              echo "::error::Release $TAG is already published and immutable on $GH_REPO; cannot upload assets after publishing."
+              exit 1
+            fi
+            gh release upload "$TAG" \
+              --repo "$GH_REPO" \
+              release-assets/agentmesh-runner-win32-x64.exe \
+              release-assets/agentmesh-runner-win32-x64.exe.sha256 \
+              --clobber
           fi
-          gh release upload "$TAG" \
-            release-assets/agentmesh-runner-win32-x64.exe \
-            release-assets/agentmesh-runner-win32-x64.exe.sha256 \
-            --clobber

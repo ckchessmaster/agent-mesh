@@ -1935,7 +1935,14 @@ describe('UI component render checks', () => {
         latestRelease={{
           tag: 'v3.6.4',
           version: '3.6.4',
-          assets: [],
+          assets: [
+            {
+              target: 'win32-x64',
+              filename: 'agentmesh-runner-win32-x64.exe',
+              downloadUrl:
+                'https://github.com/ckchessmaster/agent-mesh/releases/download/v3.6.4/agentmesh-runner-win32-x64.exe',
+            },
+          ],
         }}
         onTriggerRunnerUpdate={vi.fn(async () => {})}
       />,
@@ -1946,6 +1953,35 @@ describe('UI component render checks', () => {
     expect(html).toContain('Downloading 65%');
     expect(html).toContain('SHA-256 verification failed');
     expect(html).toContain('Retry v3.6.4');
+
+    const emptyAssetsHtml = renderToStaticMarkup(
+      <RunnersPanel
+        runners={[
+          {
+            runnerId: 'win-empty-assets',
+            hostname: 'WIN-EMPTY',
+            platform: 'win32',
+            arch: 'x64',
+            version: '3.6.3',
+            role: 'local',
+            labels: [],
+            acceptingWork: true,
+            capabilities: [],
+            activeTurnIds: [],
+            connectedAt: '2026-12-01T00:00:00.000Z',
+            lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+            selfUpdateSupported: true,
+          },
+        ]}
+        latestRelease={{
+          tag: 'v3.6.4',
+          version: '3.6.4',
+          assets: [],
+        }}
+        onTriggerRunnerUpdate={vi.fn(async () => {})}
+      />,
+    );
+    expect(emptyAssetsHtml).not.toContain('Update to v3.6.4');
 
     const mismatchHtml = renderToStaticMarkup(
       <RunnersPanel

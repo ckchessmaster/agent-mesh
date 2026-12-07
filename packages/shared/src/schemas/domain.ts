@@ -317,6 +317,7 @@ export const ShipPolicySchema = z.object({
   releaseBump: ReleaseBumpSchema.default('patch'),
   tagPrefix: z.string().default('v'),
   createGithubRelease: z.boolean().default(false),
+  draftGithubRelease: z.boolean().optional(),
   releaseBranch: z.string().min(1).optional(),
 });
 export type ShipPolicy = z.infer<typeof ShipPolicySchema>;

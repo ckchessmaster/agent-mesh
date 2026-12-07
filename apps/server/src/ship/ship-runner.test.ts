@@ -1007,4 +1007,75 @@ describe('ShipRunner durable state machine', () => {
       useWorktrees: false,
     });
   });
+
+  it('creates a draft GitHub Release via REST fallback when immutable releases are enabled', async () => {
+    const h = await createTestHarness();
+    (h.githubMock as Record<string, unknown>).areImmutableReleasesEnabled = vi.fn(async () => true);
+    h.shipActionMock.mockImplementation(async (input) => {
+      h.shipActions.push(input);
+      if (input.action === 'push') {
+        return {
+          type: 'command_result',
+          requestId: 'cmd-push',
+          sessionId: input.sessionId,
+          command: 'ship:push',
+          exitCode: 0,
+          stdout: JSON.stringify({ committed: true, pushed: true, headCommit: 'aaa', branchName: input.branchName }),
+          stderr: '',
+          durationMs: 10,
+        };
+      }
+      if (input.action === 'create_pr') {
+        return {
+          type: 'command_result',
+          requestId: 'cmd-pr',
+          sessionId: input.sessionId,
+          command: 'ship:create_pr',
+          exitCode: 0,
+          stdout: JSON.stringify({
+            prNumber: 42,
+            prUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+            branchName: input.branchName,
+            existing: false,
+          }),
+          stderr: '',
+          durationMs: 10,
+        };
+      }
+      return {
+        type: 'command_result',
+        requestId: 'cmd-rel',
+        sessionId: input.sessionId,
+        command: 'ship:create_release',
+        exitCode: 0,
+        stdout: JSON.stringify({
+          releaseTag: 'v1.2.4',
+          releaseUrl: null,
+          targetCommitish: 'bbb2222',
+          previousTag: 'v1.2.3',
+          ghReleaseCreated: false,
+        }),
+        stderr: '',
+        durationMs: 10,
+      };
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, {
+      mode: 'merge_and_release',
+      releaseBump: 'patch',
+    });
+    const merging = await h.shipRunner.tickRun(started);
+    const releasing = await h.shipRunner.tickRun(merging);
+    const completed = await h.shipRunner.tickRun(releasing);
+
+    expect(completed.status).toBe('completed');
+    expect(h.githubMock.createGitHubRelease).toHaveBeenCalledWith(
+      'ckingdon',
+      'agent-mesh',
+      'v1.2.4',
+      'bbb2222',
+      undefined,
+      { draft: true },
+    );
+  });
 });
