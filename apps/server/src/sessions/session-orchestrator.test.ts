@@ -2744,7 +2744,7 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
 describe('Session memory context dispatch', () => {
   const headers = { authorization: 'Bearer test-api-key' };
 
-  it('attaches memoryContext with a scoped turn token when memory is enabled, and omits it when disabled', async () => {
+  it('attaches memoryContext with a scoped turn token for every session (persistent memory is always on)', async () => {
     const mockRunner = new MockRunnerDispatcher(async (input) => ({
       type: 'turn_result',
       requestId: 'req-1',
@@ -2813,14 +2813,16 @@ describe('Session memory context dispatch', () => {
     expect(tokenPayload!.turnId).toBe(dispatchInput.turnId);
     expect(tokenPayload!.projectId).toBeNull();
 
-    // Session with memory disabled gets no memory context
+    // Persistent memory is always on: even a session whose legacy
+    // `memoryEnabled` flag is false still receives memory context. The
+    // column is kept in Postgres for backwards compatibility only.
     const createOff = await app.inject({
       method: 'POST',
       url: '/api/sessions',
       headers,
       payload: {
         repoId: repo.id,
-        title: 'No memory session',
+        title: 'Legacy memory-flag session',
         memoryEnabled: false,
         initialMessage: 'Hello',
       },
@@ -2833,9 +2835,11 @@ describe('Session memory context dispatch', () => {
 
     expect(mockRunner.dispatches).toHaveLength(2);
     const offContext = mockRunner.dispatches[1]!.input.memoryContext;
-    expect(offContext === null || offContext === undefined).toBe(true);
+    expect(offContext).toBeDefined();
+    expect(offContext!.enabled).toBe(true);
+    expect(offContext!.promptBlock).toContain('Pinned rule');
 
-    // Toggling memoryEnabled via PATCH takes effect for later turns
+    // The memoryEnabled field remains patchable for API backwards compatibility
     const patchRes = await app.inject({
       method: 'PATCH',
       url: `/api/sessions/${offSessionId}`,
@@ -2844,6 +2848,115 @@ describe('Session memory context dispatch', () => {
     });
     expect(patchRes.statusCode).toBe(200);
     expect(patchRes.json().session.memoryEnabled).toBe(true);
+
+    await app.close();
+  });
+});
+
+describe('Session context usage tracking', () => {
+  const headers = { authorization: 'Bearer test-api-key' };
+
+  it('records per-turn context usage and hydrates SessionContextUsage on GET /api/sessions/:id', async () => {
+    let turnSeq = 0;
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      turnSeq += 1;
+      return {
+        type: 'turn_result',
+        requestId: `req-ctx-${turnSeq}`,
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'Done',
+        usage:
+          turnSeq === 1
+            ? {
+                inputTokens: 1200,
+                outputTokens: 340,
+                cacheReadTokens: 40_000,
+                cacheWriteTokens: 2_000,
+                estimatedCostUsd: 0.05,
+                contextTokens: 43_520,
+                contextWindowTokens: 200_000,
+              }
+            : {
+                inputTokens: 800,
+                outputTokens: 160,
+                cacheReadTokens: 43_000,
+                cacheWriteTokens: 0,
+                estimatedCostUsd: 0.03,
+                contextTokens: 44_200,
+                contextWindowTokens: 200_000,
+              },
+        durationMs: 100,
+      };
+    });
+
+    const config = createTestConfig();
+    const app = await buildApp({
+      config,
+      runnerDispatcher: mockRunner,
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Context usage session',
+        initialMessage: 'Hello',
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const sessionId = createRes.json().session.id;
+
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    const detail1 = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    expect(detail1.statusCode).toBe(200);
+    const usage1 = detail1.json().contextUsage;
+    expect(usage1).not.toBeNull();
+    expect(usage1.currentContextTokens).toBe(43_520);
+    // Harness-reported limit wins over the built-in model map
+    expect(usage1.contextWindowTokens).toBe(200_000);
+    expect(usage1.lastInputTokens).toBe(1_200);
+    expect(usage1.lastOutputTokens).toBe(340);
+    expect(usage1.lastCacheReadTokens).toBe(40_000);
+    expect(usage1.lastCacheWriteTokens).toBe(2_000);
+    expect(usage1.turnCount).toBe(1);
+    expect(usage1.model).toBeTruthy();
+    expect(usage1.providerId).toBeTruthy();
+    expect(usage1.updatedAt).toBeTruthy();
+
+    // Second turn accumulates session totals and refreshes the latest snapshot
+    const msgRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Again' },
+    });
+    expect([200, 201, 202]).toContain(msgRes.statusCode);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    const detail2 = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    const usage2 = detail2.json().contextUsage;
+    expect(usage2.currentContextTokens).toBe(44_200);
+    expect(usage2.turnCount).toBe(2);
+    expect(usage2.totalInputTokens).toBe(2_000);
+    expect(usage2.totalOutputTokens).toBe(500);
+    expect(usage2.totalCacheReadTokens).toBe(83_000);
+    expect(usage2.totalCacheWriteTokens).toBe(2_000);
+    expect(usage2.totalCostUsd).toBeCloseTo(0.08, 6);
 
     await app.close();
   });

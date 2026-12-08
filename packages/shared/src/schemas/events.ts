@@ -112,6 +112,8 @@ export const UsageRecordedEventSchema = BaseTurnEventSchema.extend({
   outputTokens: z.number().int().nonnegative(),
   cacheReadTokens: z.number().int().nonnegative().optional(),
   cacheWriteTokens: z.number().int().nonnegative().optional(),
+  contextTokens: z.number().int().nonnegative().optional(),
+  contextWindowTokens: z.number().int().positive().optional(),
   estimatedCostUsd: z.number().nonnegative().optional(),
   durationMs: z.number().int().nonnegative().optional(),
 });

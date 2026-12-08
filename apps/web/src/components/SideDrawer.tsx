@@ -1,7 +1,11 @@
 import { useEffect, useState } from 'react';
-import type { ReleaseBump, RoutingTier, ShipPolicyMode } from '@agentmesh/shared';
+import type {
+  ReleaseBump,
+  RoutingTier,
+  SessionContextUsage,
+  ShipPolicyMode,
+} from '@agentmesh/shared';
 import {
-  Brain,
   CheckCircle2,
   Clock,
   Edit3,
@@ -10,6 +14,7 @@ import {
   FileCode2,
   FileText,
   FolderKanban,
+  Gauge,
   GitBranch,
   GitFork,
   GitMerge,
@@ -36,8 +41,14 @@ import type {
   ShipStatusResponse,
   StartShipInput,
 } from '../api/types';
+import {
+  contextUsageFillRatio,
+  contextUsageTone,
+  formatContextTokens,
+  hasContextUsage,
+} from '../utils/context-usage';
 import { parseUnifiedDiff } from '../utils/diff';
-import { formatRelativeTime } from '../utils/format';
+import { formatRelativeTime, formatUsd } from '../utils/format';
 import { ImageLightbox } from './AttachmentImage';
 import { MarkdownContent } from './MarkdownContent';
 
@@ -56,7 +67,7 @@ export interface SideDrawerProps {
   projectDetail?: ProjectDetailResponse | null;
   onUpdateProjectContextSelection?: (selection: ProjectContextSelection) => Promise<void>;
   onToggleComputerUse?: (enabled: boolean) => Promise<void>;
-  onToggleMemoryEnabled?: (enabled: boolean) => Promise<void>;
+  contextUsage?: SessionContextUsage | null;
   onPromoteArtifactToProject?: (artifactName: string) => Promise<void>;
   artifacts: SessionArtifactDto[];
   onSaveArtifact: (name: string, kind: SessionArtifactDto['kind'], content: string) => Promise<void>;
@@ -87,6 +98,27 @@ const AUTOPILOT_TIERS: Array<{ value: string; label: string }> = [
 ];
 
 const SHIP_STEP_ORDER = ['pr', 'ci', 'merged', 'released'] as const;
+
+function contextUsageToneClasses(tone: 'ok' | 'warn' | 'danger' | null): {
+  text: string;
+  track: string;
+  fill: string;
+} {
+  switch (tone) {
+    case 'ok':
+      return { text: 'text-emerald-400', track: 'bg-emerald-500/20', fill: 'bg-emerald-400' };
+    case 'warn':
+      return { text: 'text-amber-300', track: 'bg-amber-500/20', fill: 'bg-amber-400' };
+    case 'danger':
+      return { text: 'text-rose-300', track: 'bg-rose-500/20', fill: 'bg-rose-400' };
+    default:
+      return {
+        text: 'text-indigo-400',
+        track: 'bg-[var(--bg-subtle)]',
+        fill: 'bg-indigo-400',
+      };
+  }
+}
 
 function computeShipStepState(run: ShipRunDto | null, step: (typeof SHIP_STEP_ORDER)[number]) {
   if (!run) return 'idle' as const;
@@ -128,7 +160,7 @@ export function SideDrawer({
   projectDetail = null,
   onUpdateProjectContextSelection,
   onToggleComputerUse,
-  onToggleMemoryEnabled,
+  contextUsage = null,
   onPromoteArtifactToProject,
   artifacts,
   onSaveArtifact,
@@ -158,7 +190,6 @@ export function SideDrawer({
   const [launchingAutopilot, setLaunchingAutopilot] = useState(false);
   const [savingContextSelection, setSavingContextSelection] = useState(false);
   const [savingComputerUse, setSavingComputerUse] = useState(false);
-  const [savingMemory, setSavingMemory] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; filename: string } | null>(
     null,
   );
@@ -1036,6 +1067,11 @@ export function SideDrawer({
         {/* ================= CONTEXT & SETTINGS TAB ================= */}
         {activeTab === 'context' && (
           <div className="space-y-4 text-xs">
+            {/* Context Usage */}
+            {hasContextUsage(contextUsage) && contextUsage && (
+              <ContextUsageCard usage={contextUsage} />
+            )}
+
             {/* Computer Use Session Opt-In */}
             <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3.5">
               <div className="flex items-center justify-between gap-2">
@@ -1081,47 +1117,6 @@ export function SideDrawer({
                   </span>
                 </div>
               )}
-            </div>
-
-            {/* Persistent Memory Session Opt-In */}
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Brain className="h-4 w-4 text-violet-400" />
-                  <span className="font-semibold text-[var(--text-primary)]">
-                    Persistent Memory
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={Boolean(session.memoryEnabled)}
-                  aria-label="Enable persistent memory for this session"
-                  disabled={savingMemory || !onToggleMemoryEnabled}
-                  onClick={async () => {
-                    if (!onToggleMemoryEnabled) return;
-                    setSavingMemory(true);
-                    try {
-                      await onToggleMemoryEnabled(!session.memoryEnabled);
-                    } finally {
-                      setSavingMemory(false);
-                    }
-                  }}
-                  className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition ${
-                    session.memoryEnabled
-                      ? 'border-violet-500/45 bg-violet-500/15 text-violet-300 hover:bg-violet-500/25'
-                      : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  } disabled:opacity-50`}
-                >
-                  {savingMemory && <Loader2 className="h-3 w-3 animate-spin" />}
-                  <span>{session.memoryEnabled ? 'Enabled' : 'Disabled'}</span>
-                </button>
-              </div>
-              <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
-                Injects pinned + recent global/project memories into each turn and gives the agent{' '}
-                <code className="font-mono">agentmesh-memory</code> search/save/update/delete tools.
-                Pinned and user-created memories are protected from model deletion.
-              </p>
             </div>
 
             {session.projectId && (
@@ -1406,5 +1401,94 @@ export function SideDrawer({
 
       <ImageLightbox image={lightboxImage} onClose={() => setLightboxImage(null)} />
     </>
+  );
+}
+
+function ContextUsageCard({ usage }: { usage: SessionContextUsage }) {
+  const ratio = contextUsageFillRatio(usage);
+  const tone = contextUsageTone(usage);
+  const toneClasses = contextUsageToneClasses(tone);
+  const totalTokens =
+    usage.totalInputTokens +
+    usage.totalOutputTokens +
+    usage.totalCacheReadTokens +
+    usage.totalCacheWriteTokens;
+
+  return (
+    <div
+      className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3.5"
+      data-testid="context-usage-card"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Gauge className="h-4 w-4 text-indigo-400" />
+          <span className="font-semibold text-[var(--text-primary)]">Context Usage</span>
+        </div>
+        {usage.model && (
+          <span
+            className="max-w-[150px] truncate text-[10px] text-[var(--text-muted)]"
+            title={usage.model}
+          >
+            {usage.model}
+          </span>
+        )}
+      </div>
+
+      <div className="mt-2.5 flex items-center justify-between text-[11px]">
+        <span className="font-medium text-[var(--text-primary)]">
+          {formatContextTokens(usage.currentContextTokens)}
+          {usage.contextWindowTokens ? ` / ${formatContextTokens(usage.contextWindowTokens)}` : ''} tokens
+        </span>
+        {ratio !== null && (
+          <span className={`font-semibold ${toneClasses.text}`}>
+            {Math.round(ratio * 100)}%
+          </span>
+        )}
+      </div>
+      <div className={`mt-1 h-1.5 w-full overflow-hidden rounded-full ${toneClasses.track}`}>
+        <div
+          className={`h-full rounded-full ${toneClasses.fill}`}
+          style={{ width: `${ratio === null ? 0 : Math.max(2, Math.round(ratio * 100))}%` }}
+        />
+      </div>
+      {ratio === null && (
+        <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+          Context window limit unknown — set a Context Window override on the provider account.
+        </p>
+      )}
+
+      <div className="mt-2.5 grid grid-cols-2 gap-1.5 text-[10px]">
+        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5">
+          <div className="text-[var(--text-muted)]">Last turn input</div>
+          <div className="font-mono text-[var(--text-primary)]">
+            {formatContextTokens(usage.lastInputTokens)}
+          </div>
+        </div>
+        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5">
+          <div className="text-[var(--text-muted)]">Last turn output</div>
+          <div className="font-mono text-[var(--text-primary)]">
+            {formatContextTokens(usage.lastOutputTokens)}
+          </div>
+        </div>
+        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5">
+          <div className="text-[var(--text-muted)]">Cache read</div>
+          <div className="font-mono text-[var(--text-primary)]">
+            {formatContextTokens(usage.lastCacheReadTokens)}
+          </div>
+        </div>
+        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5">
+          <div className="text-[var(--text-muted)]">Cache write</div>
+          <div className="font-mono text-[var(--text-primary)]">
+            {formatContextTokens(usage.lastCacheWriteTokens)}
+          </div>
+        </div>
+      </div>
+
+      <p className="mt-2 border-t border-[var(--border-subtle)] pt-2 text-[10px] text-[var(--text-muted)]">
+        Session totals: {formatContextTokens(totalTokens)} tokens across {usage.turnCount} turn
+        {usage.turnCount === 1 ? '' : 's'}
+        {usage.totalCostUsd > 0 && ` · est. ${formatUsd(usage.totalCostUsd)}`}
+      </p>
+    </div>
   );
 }

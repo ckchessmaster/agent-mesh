@@ -45,6 +45,9 @@ export const MaxAutopilotContinuesSchema = z.number().int().min(1).max(200);
 
 export const MaxConcurrentTurnsSchema = z.number().int().min(1).max(1000);
 
+/** Manual per-provider context-window override (tokens); null/omitted = resolve by model. */
+export const ContextWindowTokensSchema = z.number().int().min(1024).max(10_000_000);
+
 export const ProviderCredentialsSchema = z
   .object({
     apiKey: z.string().min(1).optional(),
@@ -79,6 +82,7 @@ export const CreateProviderBodySchema = z.object({
   commandPrefix: CommandPrefixSchema.default([]),
   maxAutopilotContinues: MaxAutopilotContinuesSchema.nullable().optional(),
   maxConcurrentTurns: MaxConcurrentTurnsSchema.nullable().optional(),
+  contextWindowTokens: ContextWindowTokensSchema.nullable().optional(),
   companionId: z.string().min(1).max(100).nullable().optional(),
   credentials: ProviderCredentialsSchema.nullable().optional(),
   scheduleJson: z.array(ScheduleWindowSchema).default([]),
@@ -97,6 +101,7 @@ export const UpdateProviderBodySchema = z.object({
   commandPrefix: CommandPrefixSchema.optional(),
   maxAutopilotContinues: MaxAutopilotContinuesSchema.nullable().optional(),
   maxConcurrentTurns: MaxConcurrentTurnsSchema.nullable().optional(),
+  contextWindowTokens: ContextWindowTokensSchema.nullable().optional(),
   companionId: z.string().min(1).max(100).nullable().optional(),
   credentials: ProviderCredentialsUpdateSchema.nullable().optional(),
   scheduleJson: z.array(ScheduleWindowSchema).optional(),
@@ -128,6 +133,7 @@ export interface ProviderAccountDto {
   commandPrefix: string[];
   maxAutopilotContinues: number | null;
   maxConcurrentTurns: number | null;
+  contextWindowTokens: number | null;
   companionId: string | null;
   hasCredentials: boolean;
   envKeys: string[];
@@ -272,6 +278,10 @@ function rowToDto(row: ProviderAccountRow, encryptionKey: Buffer): ProviderAccou
       typeof row.maxConcurrentTurns === 'number' && Number.isInteger(row.maxConcurrentTurns)
         ? row.maxConcurrentTurns
         : null,
+    contextWindowTokens:
+      typeof row.contextWindowTokens === 'number' && Number.isInteger(row.contextWindowTokens)
+        ? row.contextWindowTokens
+        : null,
     companionId: row.companionId ?? null,
     hasCredentials: Boolean(row.encryptedCreds),
     envKeys: extractEnvKeys(row.encryptedCreds, encryptionKey),
@@ -340,6 +350,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
           commandPrefix: input.commandPrefix ?? [],
           maxAutopilotContinues: input.maxAutopilotContinues ?? null,
           maxConcurrentTurns: input.maxConcurrentTurns ?? null,
+          contextWindowTokens: input.contextWindowTokens ?? null,
           companionId: input.companionId ?? null,
           encryptedCreds,
           scheduleJson: input.scheduleJson ?? [],
@@ -382,6 +393,9 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
     }
     if (input.maxConcurrentTurns !== undefined) {
       patch.maxConcurrentTurns = input.maxConcurrentTurns;
+    }
+    if (input.contextWindowTokens !== undefined) {
+      patch.contextWindowTokens = input.contextWindowTokens;
     }
     if (input.companionId !== undefined) patch.companionId = input.companionId;
     if (input.scheduleJson !== undefined) patch.scheduleJson = input.scheduleJson;
@@ -492,6 +506,7 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
       commandPrefix: input.commandPrefix ?? [],
       maxAutopilotContinues: input.maxAutopilotContinues ?? null,
       maxConcurrentTurns: input.maxConcurrentTurns ?? null,
+      contextWindowTokens: input.contextWindowTokens ?? null,
       companionId: input.companionId ?? null,
       encryptedCreds: input.credentials
         ? encryptJson(input.credentials, this.encryptionKey)
@@ -543,6 +558,10 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
         input.maxConcurrentTurns !== undefined
           ? input.maxConcurrentTurns
           : existing.maxConcurrentTurns,
+      contextWindowTokens:
+        input.contextWindowTokens !== undefined
+          ? input.contextWindowTokens
+          : existing.contextWindowTokens,
       companionId: input.companionId !== undefined ? input.companionId : existing.companionId,
       scheduleJson: input.scheduleJson ?? existing.scheduleJson,
       quotaConfigJson: input.quotaConfigJson ?? existing.quotaConfigJson,

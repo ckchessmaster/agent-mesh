@@ -42,6 +42,14 @@ export const TurnUsageSummarySchema = z.object({
   cacheReadTokens: z.number().int().nonnegative().default(0),
   cacheWriteTokens: z.number().int().nonnegative().default(0),
   estimatedCostUsd: z.number().nonnegative().default(0),
+  /**
+   * Context-window fill for the turn's last model step (input + cache read + cache write).
+   * Differs from `inputTokens` when a turn spans multiple tool-use steps, since
+   * per-step usage reflects the true prompt size sent to the model.
+   */
+  contextTokens: z.number().int().nonnegative().optional(),
+  /** Context-window limit for the turn's model, when the harness reports one. */
+  contextWindowTokens: z.number().int().positive().optional(),
 });
 export type TurnUsageSummary = z.infer<typeof TurnUsageSummarySchema>;
 

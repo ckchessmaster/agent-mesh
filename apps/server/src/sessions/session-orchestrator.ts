@@ -8,6 +8,7 @@ import {
   getDefaultOpenRouterBaseUrl,
   isOpenRouterProvider,
   parseRoutingOverride,
+  resolveModelContextWindow,
   upsertActivityToolCall,
   upsertActivityToolResult,
 } from '@agentmesh/shared';
@@ -19,6 +20,7 @@ import type {
   ProjectContextSelection,
   RoutingTier,
   RunnerTurnEvent,
+  SessionContextUsage,
   SessionMode,
   SessionPhase,
   ShipPolicy,
@@ -27,6 +29,7 @@ import type {
   TurnMemoryContext,
   TurnProjectContext,
   TurnProjectFileInput,
+  TurnUsageSummary,
 } from '@agentmesh/shared';
 import { createMemoryTurnToken } from '../memories/memory-token.js';
 import type { MemoryStore } from '../memories/memory-store.js';
@@ -54,7 +57,10 @@ import type {
 } from '../routing/provider-store.js';
 import { classifyProviderFailure } from '../routing/quota-health.js';
 import type { QuotaHealthTracker } from '../routing/quota-health.js';
-import type { UsageLedgerStore } from '../routing/usage-store.js';
+import {
+  computeSessionContextUsage,
+  type UsageLedgerStore,
+} from '../routing/usage-store.js';
 import {
   RunnerRpcTimeoutError,
   RunnerUnavailableError,
@@ -486,16 +492,23 @@ export class SessionOrchestrator {
     session: SessionDto;
     messages: MessageDto[];
     artifacts: SessionArtifactDto[];
+    contextUsage: SessionContextUsage | null;
   }> {
     const session = await this.deps.sessionStore.getById(sessionId);
     if (!session) {
       throw new SessionNotFoundError(sessionId);
     }
-    const [messages, artifacts] = await Promise.all([
+    const [messages, artifacts, usageEntries] = await Promise.all([
       this.deps.sessionStore.listMessages(sessionId),
       this.deps.sessionStore.listArtifacts(sessionId),
+      this.deps.usageStore.list({ sessionIds: [sessionId] }),
     ]);
-    return { session, messages, artifacts };
+    return {
+      session,
+      messages,
+      artifacts,
+      contextUsage: computeSessionContextUsage(usageEntries),
+    };
   }
 
   async sendMessage(sessionId: string, input: SendMessageInput): Promise<SendMessageResult> {
@@ -1865,6 +1878,11 @@ export class SessionOrchestrator {
       }
 
       if (result.status === 'cancelled' || this.cancelledSessions.has(sessionId)) {
+        const cancelledContext = this.resolveContextUsageFields(
+          effectiveModel,
+          provider,
+          result.usage,
+        );
         await this.deps.usageStore.record({
           sessionId: session.id,
           providerId: provider.id,
@@ -1872,6 +1890,10 @@ export class SessionOrchestrator {
           phase: session.phase,
           inputTokens: result.usage?.inputTokens ?? 0,
           outputTokens: result.usage?.outputTokens ?? 0,
+          cacheReadTokens: result.usage?.cacheReadTokens ?? 0,
+          cacheWriteTokens: result.usage?.cacheWriteTokens ?? 0,
+          contextTokens: cancelledContext.contextTokens,
+          contextWindowTokens: cancelledContext.contextWindowTokens,
           costUsd: result.usage?.estimatedCostUsd ?? 0,
           durationMs: result.durationMs,
           outcome: 'cancelled',
@@ -1915,6 +1937,11 @@ export class SessionOrchestrator {
         const inputTokens = result.usage?.inputTokens ?? 0;
         const outputTokens = result.usage?.outputTokens ?? 0;
         const costUsd = result.usage?.estimatedCostUsd ?? 0;
+        const contextUsageFields = this.resolveContextUsageFields(
+          effectiveModel,
+          provider,
+          result.usage,
+        );
 
         await this.deps.usageStore.record({
           sessionId: session.id,
@@ -1923,6 +1950,10 @@ export class SessionOrchestrator {
           phase: session.phase,
           inputTokens,
           outputTokens,
+          cacheReadTokens: result.usage?.cacheReadTokens ?? 0,
+          cacheWriteTokens: result.usage?.cacheWriteTokens ?? 0,
+          contextTokens: contextUsageFields.contextTokens,
+          contextWindowTokens: contextUsageFields.contextWindowTokens,
           costUsd,
           durationMs: result.durationMs,
           outcome: 'success',
@@ -1942,6 +1973,8 @@ export class SessionOrchestrator {
           outputTokens,
           cacheReadTokens: result.usage?.cacheReadTokens,
           cacheWriteTokens: result.usage?.cacheWriteTokens,
+          contextTokens: contextUsageFields.contextTokens ?? undefined,
+          contextWindowTokens: contextUsageFields.contextWindowTokens ?? undefined,
           estimatedCostUsd: costUsd,
           durationMs: result.durationMs,
         });
@@ -2037,6 +2070,11 @@ export class SessionOrchestrator {
         failureTime,
       );
 
+      const failedContext = this.resolveContextUsageFields(
+        effectiveModel,
+        provider,
+        result.usage,
+      );
       await this.deps.usageStore.record({
         sessionId: session.id,
         providerId: provider.id,
@@ -2044,6 +2082,10 @@ export class SessionOrchestrator {
         phase: session.phase,
         inputTokens: result.usage?.inputTokens ?? 0,
         outputTokens: result.usage?.outputTokens ?? 0,
+        cacheReadTokens: result.usage?.cacheReadTokens ?? 0,
+        cacheWriteTokens: result.usage?.cacheWriteTokens ?? 0,
+        contextTokens: failedContext.contextTokens,
+        contextWindowTokens: failedContext.contextWindowTokens,
         costUsd: result.usage?.estimatedCostUsd ?? 0,
         durationMs: result.durationMs,
         outcome: recorded.outcome,
@@ -2325,17 +2367,40 @@ export class SessionOrchestrator {
   }
 
   /**
+   * Resolves the context-window fields persisted with a usage-ledger row:
+   * the runner-reported context fill (when present) plus the effective
+   * context-window limit using harness-reported → provider override →
+   * built-in model map precedence.
+   */
+  private resolveContextUsageFields(
+    model: string,
+    provider: ProviderAccountDto,
+    usage: TurnUsageSummary | undefined,
+  ): { contextTokens: number | null; contextWindowTokens: number | null } {
+    const reported = usage?.contextTokens;
+    const contextTokens =
+      typeof reported === 'number' && Number.isFinite(reported) && reported >= 0
+        ? Math.floor(reported)
+        : null;
+    const contextWindowTokens = resolveModelContextWindow(model, {
+      reported: usage?.contextWindowTokens ?? null,
+      providerOverride: provider.contextWindowTokens ?? null,
+    });
+    return { contextTokens, contextWindowTokens };
+  }
+
+  /**
    * Builds the per-turn memory context: a bounded block of pinned + recent
    * global/project memories plus a short-lived scoped turn token for the
-   * runner's `agentmesh-memory` MCP server. Returns null when the session has
-   * memory disabled or no memory store is configured.
+   * runner's `agentmesh-memory` MCP server. Persistent memory is always on
+   * for every session; returns null only when no memory store is configured.
    */
   private async buildTurnMemoryContext(
     session: SessionDto,
     turnId: string,
     now: Date,
   ): Promise<TurnMemoryContext | null> {
-    if (!session.memoryEnabled || !this.deps.memoryStore) {
+    if (!this.deps.memoryStore) {
       return null;
     }
 

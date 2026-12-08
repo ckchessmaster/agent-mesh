@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import type { SessionPhase } from '@agentmesh/shared';
+import {
+  resolveModelContextWindow,
+  type SessionContextUsage,
+  type SessionPhase,
+} from '@agentmesh/shared';
 import { and, desc, eq, gte, inArray, lte } from 'drizzle-orm';
 import type { Database } from '../db/index.js';
 import { usageLedger } from '../db/schema.js';
@@ -14,6 +18,10 @@ export interface CreateUsageEntryInput {
   phase: SessionPhase;
   inputTokens?: number;
   outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  contextTokens?: number | null;
+  contextWindowTokens?: number | null;
   costUsd?: number;
   durationMs?: number;
   outcome?: UsageOutcome;
@@ -28,6 +36,10 @@ export interface UsageLedgerEntryDto {
   phase: SessionPhase;
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  contextTokens: number | null;
+  contextWindowTokens: number | null;
   costUsd: number;
   durationMs: number;
   outcome: UsageOutcome;
@@ -95,6 +107,10 @@ function rowToDto(row: UsageLedgerRow): UsageLedgerEntryDto {
     phase: row.phase,
     inputTokens: row.inputTokens,
     outputTokens: row.outputTokens,
+    cacheReadTokens: row.cacheReadTokens,
+    cacheWriteTokens: row.cacheWriteTokens,
+    contextTokens: row.contextTokens ?? null,
+    contextWindowTokens: row.contextWindowTokens ?? null,
     costUsd: row.costUsd,
     durationMs: row.durationMs,
     outcome: row.outcome,
@@ -242,6 +258,69 @@ export function computeRollupFromEntries(
   };
 }
 
+/**
+ * Summarizes a session's usage-ledger rows into the `SessionContextUsage` DTO:
+ * cumulative totals across all recorded turns plus the latest context-window
+ * snapshot (most recent turn that reported a context fill). Returns null for
+ * sessions with no ledger rows.
+ */
+export function computeSessionContextUsage(
+  entries: UsageLedgerEntryDto[],
+): SessionContextUsage | null {
+  if (entries.length === 0) {
+    return null;
+  }
+
+  // Normalize to chronological order regardless of input ordering.
+  const sorted = [...entries].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const latest = sorted[sorted.length - 1]!;
+
+  let latestWithContext: UsageLedgerEntryDto | null = null;
+  for (let i = sorted.length - 1; i >= 0; i -= 1) {
+    const entry = sorted[i]!;
+    if (entry.contextTokens !== null && entry.contextTokens > 0) {
+      latestWithContext = entry;
+      break;
+    }
+  }
+
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCacheReadTokens = 0;
+  let totalCacheWriteTokens = 0;
+  let totalCostUsd = 0;
+  for (const entry of sorted) {
+    totalInputTokens += entry.inputTokens;
+    totalOutputTokens += entry.outputTokens;
+    totalCacheReadTokens += entry.cacheReadTokens;
+    totalCacheWriteTokens += entry.cacheWriteTokens;
+    totalCostUsd += entry.costUsd;
+  }
+
+  const contextWindowTokens =
+    latestWithContext?.contextWindowTokens ??
+    latest.contextWindowTokens ??
+    resolveModelContextWindow(latest.modelId);
+
+  return {
+    currentContextTokens: latestWithContext?.contextTokens ?? 0,
+    contextWindowTokens,
+    lastInputTokens: latest.inputTokens,
+    lastOutputTokens: latest.outputTokens,
+    lastCacheReadTokens: latest.cacheReadTokens,
+    lastCacheWriteTokens: latest.cacheWriteTokens,
+    totalInputTokens,
+    totalOutputTokens,
+    totalCacheReadTokens,
+    totalCacheWriteTokens,
+    totalCostUsd,
+    turnCount: sorted.length,
+    model: latest.modelId,
+    providerId: latest.providerId,
+    updatedAt: latest.createdAt,
+  };
+}
+
 export class DrizzleUsageLedgerStore implements UsageLedgerStore {
   constructor(private readonly db: Database) {}
 
@@ -256,6 +335,10 @@ export class DrizzleUsageLedgerStore implements UsageLedgerStore {
         phase: input.phase,
         inputTokens: input.inputTokens ?? 0,
         outputTokens: input.outputTokens ?? 0,
+        cacheReadTokens: input.cacheReadTokens ?? 0,
+        cacheWriteTokens: input.cacheWriteTokens ?? 0,
+        contextTokens: input.contextTokens ?? null,
+        contextWindowTokens: input.contextWindowTokens ?? null,
         costUsd: input.costUsd ?? 0,
         durationMs: input.durationMs ?? 0,
         outcome: input.outcome ?? 'success',
@@ -318,6 +401,10 @@ export class InMemoryUsageLedgerStore implements UsageLedgerStore {
       phase: input.phase,
       inputTokens: input.inputTokens ?? 0,
       outputTokens: input.outputTokens ?? 0,
+      cacheReadTokens: input.cacheReadTokens ?? 0,
+      cacheWriteTokens: input.cacheWriteTokens ?? 0,
+      contextTokens: input.contextTokens ?? null,
+      contextWindowTokens: input.contextWindowTokens ?? null,
       costUsd: input.costUsd ?? 0,
       durationMs: input.durationMs ?? 0,
       outcome: input.outcome ?? 'success',

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   normalizeSessionMode,
   type Attachment,
   type ProjectContextSelection,
   type RoutingTier,
+  type SessionContextUsage,
   type SessionMode,
   type ShipPolicyMode,
 } from '@agentmesh/shared';
@@ -50,6 +51,7 @@ import { TopBar, type WorkspaceView } from './components/TopBar';
 import { usePushNotifications } from './hooks/usePushNotifications';
 import { useSessionStream } from './hooks/useSessionStream';
 import { useTheme } from './hooks/useTheme';
+import { mergeSessionContextUsage } from './utils/context-usage';
 
 export function providerToFallbackStatus(provider: ProviderAccountDto): ProviderStatusItem {
   const effectiveHealthState = !provider.enabled
@@ -153,6 +155,11 @@ function WorkspaceShell() {
   const [messages, setMessages] = useState<MessageDto[]>([]);
   const [artifacts, setArtifacts] = useState<SessionArtifactDto[]>([]);
   const [sessionLoading, setSessionLoading] = useState(false);
+  // Server-hydrated context usage snapshot (all turns up to the last detail fetch);
+  // merged with the live SSE accumulator from streamState.contextUsage.
+  const [hydratedContextUsage, setHydratedContextUsage] = useState<SessionContextUsage | null>(null);
+  // Bound after useSessionStream is initialized (below); loadSessionDetail may run first.
+  const resetLiveContextUsageRef = useRef<(() => void) | null>(null);
 
   // Diff & Ship state
   const [diff, setDiff] = useState<DiffResultDto | null>(null);
@@ -597,6 +604,10 @@ function WorkspaceShell() {
         const detail = await apiClient.getSession(sessionId);
         setMessages(detail.messages);
         setArtifacts(detail.artifacts);
+        setHydratedContextUsage(detail.contextUsage ?? null);
+        // The hydrated snapshot now includes every recorded turn, so restart
+        // the live SSE accumulator to avoid double-counting totals.
+        resetLiveContextUsageRef.current?.();
         setSessions((prev) =>
           prev.map((s) => (s.id === detail.session.id ? detail.session : s)),
         );
@@ -619,6 +630,7 @@ function WorkspaceShell() {
     if (!activeSessionId) {
       setMessages([]);
       setArtifacts([]);
+      setHydratedContextUsage(null);
       setDiff(null);
       setShipStatus(null);
       return;
@@ -641,7 +653,7 @@ function WorkspaceShell() {
   }, [rightDrawerOpen, rightDrawerTab, activeSessionId, refreshDiff, refreshShip]);
 
   // Live SSE Stream
-  const { streamState, connectionState } = useSessionStream(
+  const { streamState, connectionState, resetContextUsage } = useSessionStream(
     authenticated ? activeSessionId : null,
     token,
     {
@@ -752,6 +764,14 @@ function WorkspaceShell() {
       void refreshRoutingAndProviders(false).catch(() => {});
     },
   });
+
+  resetLiveContextUsageRef.current = resetContextUsage;
+
+  // Effective context usage: server-hydrated totals + live SSE turns since hydration.
+  const contextUsage = useMemo(
+    () => mergeSessionContextUsage(hydratedContextUsage, streamState.contextUsage),
+    [hydratedContextUsage, streamState.contextUsage],
+  );
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
 
@@ -930,18 +950,6 @@ function WorkspaceShell() {
       setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Failed to toggle computer use');
-    }
-  };
-
-  const handleToggleMemoryEnabled = async (enabled: boolean) => {
-    if (!activeSession) return;
-    try {
-      const updated = await apiClient.updateSession(activeSession.id, {
-        memoryEnabled: enabled,
-      });
-      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Failed to toggle memory');
     }
   };
 
@@ -1409,6 +1417,7 @@ function WorkspaceShell() {
                 projects={projects}
                 availableRunnerLabels={availableRunnerLabels}
                 isRunning={isRunning}
+                contextUsage={contextUsage}
                 latestShipRun={shipStatus?.shipRun ?? null}
                 canExecutePlan={
                   artifacts.length > 0 || messages.some((m) => m.role === 'assistant')
@@ -1450,7 +1459,7 @@ function WorkspaceShell() {
                 });
               }}
               onToggleComputerUse={handleToggleComputerUse}
-              onToggleMemoryEnabled={handleToggleMemoryEnabled}
+              contextUsage={contextUsage}
               onPromoteArtifactToProject={handlePromoteArtifactToProject}
               artifacts={artifacts}
               onSaveArtifact={handleSaveArtifact}

@@ -39,6 +39,7 @@ import type {
   RunnerUpdateState,
   RunnerUpdateStatus,
   ScheduleWindow,
+  SessionContextUsage,
   SessionMode,
   SessionPhase,
   SessionStatus,
@@ -81,6 +82,7 @@ export type {
   RunnerToken,
   RunnerUpdateState,
   RunnerUpdateStatus,
+  SessionContextUsage,
   SkillInfo,
   SkillScope,
   SkillSource,
@@ -315,6 +317,7 @@ export interface ProviderAccountDto {
   commandPrefix?: string[];
   maxAutopilotContinues?: number | null;
   maxConcurrentTurns?: number | null;
+  contextWindowTokens?: number | null;
   companionId?: string | null;
   hasCredentials: boolean;
   envKeys?: string[];
@@ -338,6 +341,7 @@ export interface CreateProviderInput {
   commandPrefix?: string[];
   maxAutopilotContinues?: number | null;
   maxConcurrentTurns?: number | null;
+  contextWindowTokens?: number | null;
   companionId?: string | null;
   credentials?: ProviderCredentialsInput | null;
   scheduleJson?: ScheduleWindow[];
@@ -354,6 +358,7 @@ export interface UpdateProviderInput {
   commandPrefix?: string[];
   maxAutopilotContinues?: number | null;
   maxConcurrentTurns?: number | null;
+  contextWindowTokens?: number | null;
   companionId?: string | null;
   credentials?: ProviderCredentialsUpdateInput | null;
   scheduleJson?: ScheduleWindow[];
@@ -629,6 +634,7 @@ export interface SessionDetailResponse {
   session: SessionDto;
   messages: MessageDto[];
   artifacts: SessionArtifactDto[];
+  contextUsage?: SessionContextUsage | null;
 }
 
 export interface CreateSessionInput {

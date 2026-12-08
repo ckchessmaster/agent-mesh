@@ -8,8 +8,10 @@ import {
   type RoutingTier,
   type RunnerTurnEvent,
   type RunnerTurnEventType,
+  type SessionContextUsage,
   type SessionPhase,
 } from '@agentmesh/shared';
+import { applyUsageEventToContextUsage } from '../utils/context-usage';
 
 export interface LiveToolCall {
   toolCallId: string;
@@ -52,10 +54,20 @@ export interface LiveStreamState {
   lastUsage: {
     inputTokens: number;
     outputTokens: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+    contextTokens?: number;
+    contextWindowTokens?: number;
     estimatedCostUsd?: number;
     model: string;
     accountId: string;
   } | null;
+  /**
+   * Live context-usage accumulator built from `usage_recorded` SSE events
+   * since the last server hydration. Merged with the hydrated snapshot from
+   * `GET /api/sessions/:id` in App via `mergeSessionContextUsage`.
+   */
+  contextUsage: SessionContextUsage | null;
 }
 
 const MAX_SEEN_EVENT_IDS = 500;
@@ -103,6 +115,7 @@ export function createInitialStreamState(): LiveStreamState {
     notices: [],
     lastError: null,
     lastUsage: null,
+    contextUsage: null,
   };
 }
 
@@ -299,10 +312,15 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         lastUsage: {
           inputTokens: event.inputTokens,
           outputTokens: event.outputTokens,
+          cacheReadTokens: event.cacheReadTokens,
+          cacheWriteTokens: event.cacheWriteTokens,
+          contextTokens: event.contextTokens,
+          contextWindowTokens: event.contextWindowTokens,
           estimatedCostUsd: event.estimatedCostUsd,
           model: event.model,
           accountId: event.accountId,
         },
+        contextUsage: applyUsageEventToContextUsage(state.contextUsage, event),
         seenEventIds,
       };
 
