@@ -109,7 +109,9 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       }
     }
 
-    if (prompt.startsWith('-')) {
+    // `--mcp-config <configs...>` is variadic in Claude CLI; terminate options with `--`
+    // so the positional prompt is never parsed as a second MCP config path.
+    if (mcpConfig?.claudeConfigPath || prompt.startsWith('-')) {
       args.push('--', prompt);
     } else {
       args.push(prompt);
