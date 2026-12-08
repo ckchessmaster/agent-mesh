@@ -17,6 +17,7 @@ import type {
   CreateCliCompanionInput,
   CreateCustomSkillInput,
   CreateGitHubPatInput,
+  CreateMemoryInput,
   CreateProjectInput,
   CreateProviderInput,
   CreateRepoInput,
@@ -32,6 +33,9 @@ import type {
   GitHubPatDto,
   HealthResponse,
   InstallCompanionResult,
+  MemoryDto,
+  MemoryFilters,
+  MemoryListResponse,
   ProjectArtifactDto,
   ProjectDetailResponse,
   ProjectDto,
@@ -61,6 +65,7 @@ import type {
   UpdateCliCompanionInput,
   UpdateCustomSkillInput,
   UpdateGitHubPatInput,
+  UpdateMemoryInput,
   UpdateProjectInput,
   UpdateProviderInput,
   UpdateRoutingPolicyInput,
@@ -667,6 +672,7 @@ export class ApiClient {
       routingOverride?: string | null;
       homelabContextEnabled?: boolean;
       computerUse?: boolean;
+      memoryEnabled?: boolean;
       requiredLabels?: string[] | null;
       shipPolicy?: Partial<ShipPolicy> | null;
       projectContextSelection?: Partial<ProjectContextSelection> | null;
@@ -827,6 +833,55 @@ export class ApiClient {
 
   async deleteCustomSkill(id: string): Promise<void> {
     await this.request<{ deleted: boolean }>(`/api/skills/custom/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // ---- Memories ----
+
+  async listMemories(filters: MemoryFilters = {}): Promise<MemoryListResponse> {
+    const params = new URLSearchParams();
+    if (filters.q?.trim()) params.set('q', filters.q.trim());
+    if (filters.scope && filters.scope !== 'all') params.set('scope', filters.scope);
+    if (filters.projectId) params.set('projectId', filters.projectId);
+    if (filters.category) params.set('category', filters.category);
+    if (filters.tag) params.set('tag', filters.tag);
+    if (filters.source) params.set('source', filters.source);
+    if (filters.pinned !== undefined) params.set('pinned', String(filters.pinned));
+    if (filters.limit !== undefined) params.set('limit', String(filters.limit));
+    if (filters.offset !== undefined) params.set('offset', String(filters.offset));
+    const qs = params.toString();
+    return this.request<MemoryListResponse>(`/api/memories${qs ? `?${qs}` : ''}`);
+  }
+
+  async getMemory(id: string): Promise<MemoryDto> {
+    const res = await this.request<{ memory: MemoryDto }>(
+      `/api/memories/${encodeURIComponent(id)}`,
+    );
+    return res.memory;
+  }
+
+  async createMemory(input: CreateMemoryInput): Promise<MemoryDto> {
+    const res = await this.request<{ memory: MemoryDto }>('/api/memories', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return res.memory;
+  }
+
+  async updateMemory(id: string, input: UpdateMemoryInput): Promise<MemoryDto> {
+    const res = await this.request<{ memory: MemoryDto }>(
+      `/api/memories/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.memory;
+  }
+
+  async deleteMemory(id: string): Promise<void> {
+    await this.request<{ deleted: boolean }>(`/api/memories/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
   }

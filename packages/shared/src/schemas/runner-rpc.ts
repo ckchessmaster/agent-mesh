@@ -540,6 +540,23 @@ export const TurnProjectContextSchema = z.object({
 });
 export type TurnProjectContext = z.infer<typeof TurnProjectContextSchema>;
 
+/**
+ * Per-turn persistent memory context. When `enabled`, the runner stages the
+ * built-in `agentmesh-memory` MCP server and injects `promptBlock` (a compact,
+ * bounded block of pinned + recent global/project memories) into the turn prompt.
+ */
+export const TurnMemoryContextSchema = z.object({
+  enabled: z.boolean(),
+  projectId: z.string().min(1).nullable(),
+  /** Pre-rendered compact core memory block for prompt injection (may be null when no memories exist). */
+  promptBlock: z.string().nullable(),
+  /** Optional explicit API base URL; the runner can also derive it from the server WS URL. */
+  apiBaseUrl: z.string().min(1).nullable(),
+  /** Short-lived HMAC token scoped to { sessionId, projectId, turnId, exp } for the memory MCP server. */
+  turnToken: z.string().min(1).nullable(),
+});
+export type TurnMemoryContext = z.infer<typeof TurnMemoryContextSchema>;
+
 export const ServerDispatchTurnMessageSchema = z.object({
   type: z.literal('dispatch_turn'),
   requestId: z.string().min(1),
@@ -569,6 +586,7 @@ export const ServerDispatchTurnMessageSchema = z.object({
   attachmentPaths: z.array(z.string()).default([]),
   attachments: z.array(TurnAttachmentInputSchema).optional(),
   projectContext: TurnProjectContextSchema.nullable().optional(),
+  memoryContext: TurnMemoryContextSchema.nullable().optional(),
   homelabContextEnabled: z.boolean().default(false),
   homelabNamespaces: z.array(z.string()).default([]),
   requiredLabels: z.array(RunnerLabelSchema).optional(),

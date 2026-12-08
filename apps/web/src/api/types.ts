@@ -6,12 +6,18 @@ import type {
   CliHarnessAuthStatus,
   CompanionAuthStatus,
   CreateCustomSkillInput,
+  CreateMemoryInput,
   CreateRunnerTokenResponse,
   CustomSkill,
   CustomSkillModeHint,
   DiscoveredModel,
   GitFileChange,
   HarnessType,
+  MemoryCategory,
+  MemoryDto,
+  MemoryScope,
+  MemorySearchQuery,
+  MemorySource,
   MessageActivityItem,
   MessageRole,
   ProjectContextSelection,
@@ -46,17 +52,24 @@ import type {
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
   UpdateCustomSkillInput,
+  UpdateMemoryInput,
 } from '@agentmesh/shared';
 
 export type {
   CliHarnessAuthStatus,
   CompanionAuthStatus,
   CreateCustomSkillInput,
+  CreateMemoryInput,
   CreateRunnerTokenResponse,
   CustomSkill,
   CustomSkillModeHint,
   DiscoveredModel,
   HarnessType,
+  MemoryCategory,
+  MemoryDto,
+  MemoryScope,
+  MemorySearchQuery,
+  MemorySource,
   ProjectContextSelection,
   ProjectLink,
   ProviderKind,
@@ -74,6 +87,7 @@ export type {
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
   UpdateCustomSkillInput,
+  UpdateMemoryInput,
 };
 
 export type RunnerDto = RunnerInfo;
@@ -568,6 +582,7 @@ export interface SessionDto {
   worktreePath: string | null;
   homelabContextEnabled: boolean;
   computerUse: boolean;
+  memoryEnabled: boolean;
   requiredLabels: string[];
   shipPolicy: Partial<ShipPolicy> | null;
   projectContextSelection: ProjectContextSelection;
@@ -620,6 +635,7 @@ export interface CreateSessionInput {
   branchName?: string | null;
   homelabContextEnabled?: boolean;
   computerUse?: boolean;
+  memoryEnabled?: boolean;
   requiredLabels?: string[] | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
@@ -734,4 +750,25 @@ export interface BatchDispatchResponse {
 export interface VapidKeyResponse {
   enabled: boolean;
   publicKey: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Memory (global + project scoped)
+// ---------------------------------------------------------------------------
+
+export interface MemoryListResponse {
+  memories: MemoryDto[];
+  total: number;
+}
+
+export interface MemoryFilters {
+  q?: string;
+  scope?: 'all' | MemoryScope;
+  projectId?: string | null;
+  category?: MemoryCategory;
+  tag?: string;
+  source?: MemorySource;
+  pinned?: boolean;
+  limit?: number;
+  offset?: number;
 }

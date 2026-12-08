@@ -24,9 +24,12 @@ import type {
   ShipPolicy,
   ToolEvent,
   TurnAttachmentInput,
+  TurnMemoryContext,
   TurnProjectContext,
   TurnProjectFileInput,
 } from '@agentmesh/shared';
+import { createMemoryTurnToken } from '../memories/memory-token.js';
+import type { MemoryStore } from '../memories/memory-store.js';
 import type { WebPushService } from '../notifications/webpush.js';
 import type { ProjectDto, ProjectStore } from '../projects/project-store.js';
 import type { RepoDto, RepoStore } from '../repos/repo-service.js';
@@ -74,6 +77,7 @@ export interface CreateSessionInput {
   worktreePath?: string | null;
   homelabContextEnabled?: boolean;
   computerUse?: boolean;
+  memoryEnabled?: boolean;
   requiredLabels?: readonly string[] | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
@@ -143,6 +147,14 @@ export interface SessionOrchestratorOptions {
   eventBus: SessionEventBus;
   webPushService?: WebPushService;
   customSkillStore?: CustomSkillStore;
+  /** Persistent memory store used to build per-turn memory context (optional). */
+  memoryStore?: MemoryStore;
+  /** HMAC secret for signing scoped memory turn tokens handed to the runner MCP server. */
+  memoryTurnTokenSecret?: string | Buffer;
+  /** Character budget for the injected core memory prompt block (default ~4,000). */
+  memoryPromptBudgetChars?: number;
+  /** TTL for memory turn tokens (default 2h). */
+  memoryTurnTokenTtlMs?: number;
   /** Optional hook for v3-ship-loop when `/ship` slash command is sent. */
   onShipRequested?: (session: SessionDto, argsText: string) => Promise<boolean | void>;
   now?: () => Date;
@@ -433,6 +445,7 @@ export class SessionOrchestrator {
       worktreePath,
       homelabContextEnabled: input.homelabContextEnabled ?? false,
       computerUse: input.computerUse ?? false,
+      memoryEnabled: input.memoryEnabled ?? true,
       requiredLabels: normalizeSessionLabels(input.requiredLabels),
       shipPolicy: input.shipPolicy ?? null,
       projectContextSelection: input.projectContextSelection ?? null,
@@ -862,6 +875,7 @@ export class SessionOrchestrator {
       routingOverride: parent.routingOverride,
       homelabContextEnabled: parent.homelabContextEnabled,
       computerUse: parent.computerUse,
+      memoryEnabled: parent.memoryEnabled,
       requiredLabels: parent.requiredLabels,
       shipPolicy: parent.shipPolicy,
       projectContextSelection: parent.projectContextSelection,
@@ -1490,6 +1504,8 @@ export class SessionOrchestrator {
         new Set([...(project?.homelabNamespaces ?? []), ...(repo?.homelabNamespaces ?? [])]),
       );
 
+      const memoryContext = await this.buildTurnMemoryContext(session, work.turnId, now);
+
       // Emit turn_started
       this.deps.eventBus.publish(sessionId, {
         type: 'turn_started',
@@ -1705,6 +1721,7 @@ export class SessionOrchestrator {
               ? { attachments: resolvedAttachments.turnAttachments }
               : {}),
             projectContext,
+            memoryContext,
             homelabContextEnabled: session.homelabContextEnabled,
             homelabNamespaces: mergedHomelabNamespaces,
             ...(effectiveRequiredLabels.length > 0
@@ -2123,6 +2140,67 @@ export class SessionOrchestrator {
       (s) => `### ${s.name}${s.slashCommand ? ` (${s.slashCommand})` : ''}\n${s.content}`,
     );
     return `[Auto-Injected Custom Skills:\n${blocks.join('\n\n')}\n]\n\n${prompt}`;
+  }
+
+  /**
+   * Builds the per-turn memory context: a bounded block of pinned + recent
+   * global/project memories plus a short-lived scoped turn token for the
+   * runner's `agentmesh-memory` MCP server. Returns null when the session has
+   * memory disabled or no memory store is configured.
+   */
+  private async buildTurnMemoryContext(
+    session: SessionDto,
+    turnId: string,
+    now: Date,
+  ): Promise<TurnMemoryContext | null> {
+    if (!session.memoryEnabled || !this.deps.memoryStore) {
+      return null;
+    }
+
+    try {
+      const core = await this.deps.memoryStore.getCoreMemoriesForPrompt(
+        session.projectId ?? null,
+        this.deps.memoryPromptBudgetChars,
+      );
+
+      let turnToken: string | null = null;
+      if (this.deps.memoryTurnTokenSecret) {
+        turnToken = createMemoryTurnToken(
+          this.deps.memoryTurnTokenSecret,
+          {
+            sessionId: session.id,
+            projectId: session.projectId ?? null,
+            turnId,
+          },
+          {
+            nowMs: now.getTime(),
+            ...(this.deps.memoryTurnTokenTtlMs !== undefined
+              ? { ttlMs: this.deps.memoryTurnTokenTtlMs }
+              : {}),
+          },
+        );
+      }
+
+      return {
+        enabled: true,
+        projectId: session.projectId ?? null,
+        promptBlock: core.promptBlock,
+        apiBaseUrl: null,
+        turnToken,
+      };
+    } catch (err) {
+      // Memory context is best-effort: never fail a turn because of it.
+      this.deps.logger?.warn(
+        {
+          event: 'memory_context_failed',
+          sessionId: session.id,
+          turnId,
+          error: err instanceof Error ? err.message : String(err),
+        },
+        'memory_context_failed',
+      );
+      return null;
+    }
   }
 
   private async buildSessionHandoffBrief(

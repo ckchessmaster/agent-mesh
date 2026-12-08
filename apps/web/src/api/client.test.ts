@@ -553,4 +553,96 @@ describe('ApiClient', () => {
     await client.deleteRunnerToken('rtok_1');
     expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBe('DELETE');
   });
+  it('supports memory CRUD with filter query construction', async () => {
+    const sampleMemory = {
+      id: 'mem-1',
+      scope: 'project',
+      projectId: 'proj-1',
+      title: 'Deploy flow',
+      content: 'helm upgrade',
+      category: 'workflow',
+      tags: ['deploy'],
+      pinned: false,
+      source: 'agent',
+      sourceSessionId: 'sess-9',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-02T00:00:00.000Z',
+      lastAccessedAt: null,
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/memories?') && init?.method === undefined) {
+        const parsed = new URL(url);
+        expect(parsed.searchParams.get('q')).toBe('helm');
+        expect(parsed.searchParams.get('scope')).toBe('project');
+        expect(parsed.searchParams.get('projectId')).toBe('proj-1');
+        expect(parsed.searchParams.get('category')).toBe('workflow');
+        expect(parsed.searchParams.get('tag')).toBe('deploy');
+        expect(parsed.searchParams.get('source')).toBe('agent');
+        expect(parsed.searchParams.get('pinned')).toBe('false');
+        expect(parsed.searchParams.get('limit')).toBe('30');
+        expect(parsed.searchParams.get('offset')).toBe('0');
+        return mockJsonResponse({ memories: [sampleMemory], total: 1 });
+      }
+      if (url.endsWith('/api/memories') && init?.method === 'POST') {
+        expect(init.body).toBe(
+          JSON.stringify({
+            scope: 'global',
+            projectId: null,
+            title: 'Prefers pnpm',
+            content: 'repo uses pnpm',
+            category: 'preference',
+            tags: ['node'],
+            pinned: false,
+          }),
+        );
+        return mockJsonResponse({ memory: { ...sampleMemory, id: 'mem-2', scope: 'global', projectId: null } }, 201);
+      }
+      if (url.endsWith('/api/memories/mem-1') && init?.method === 'PATCH') {
+        expect(init.body).toBe(JSON.stringify({ pinned: true }));
+        return mockJsonResponse({ memory: { ...sampleMemory, pinned: true } });
+      }
+      if (url.endsWith('/api/memories/mem-1') && init?.method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      return mockJsonResponse({ error: 'unexpected' }, 404);
+    });
+
+    const client = new ApiClient({
+      baseUrl: 'http://localhost:3000',
+      fetchImpl: fetchMock,
+    });
+
+    const listed = await client.listMemories({
+      q: 'helm',
+      scope: 'project',
+      projectId: 'proj-1',
+      category: 'workflow',
+      tag: 'deploy',
+      source: 'agent',
+      pinned: false,
+      limit: 30,
+      offset: 0,
+    });
+    expect(listed.total).toBe(1);
+    expect(listed.memories[0]?.id).toBe('mem-1');
+
+    const created = await client.createMemory({
+      scope: 'global',
+      projectId: null,
+      title: 'Prefers pnpm',
+      content: 'repo uses pnpm',
+      category: 'preference',
+      tags: ['node'],
+      pinned: false,
+    });
+    expect(created.id).toBe('mem-2');
+
+    const updated = await client.updateMemory('mem-1', { pinned: true });
+    expect(updated.pinned).toBe(true);
+
+    await client.deleteMemory('mem-1');
+    expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBe('DELETE');
+  });
 });

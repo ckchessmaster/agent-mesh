@@ -33,6 +33,10 @@ import { registerBatchRoutes } from './routes/batch.js';
 import { registerCompanionRoutes } from './routes/companions.js';
 import { registerGitHubPatRoutes } from './routes/github-pats.js';
 import { registerHealthRoutes } from './routes/health.js';
+import {
+  registerMemoryRoutes,
+  RUNNER_MEMORY_PUBLIC_PATH,
+} from './routes/memories.js';
 import { registerProjectRoutes } from './routes/projects.js';
 import { registerProviderRoutes } from './routes/providers.js';
 import { registerPushRoutes } from './routes/push.js';
@@ -83,8 +87,13 @@ import {
   InMemoryRunnerTokenStore,
   type RunnerTokenStore,
 } from './runner/runner-token-store.js';
-import { createAuthVerifier, registerAuthHook } from './security/auth.js';
+import { createAuthVerifier, registerAuthHook, DEFAULT_PUBLIC_PATHS } from './security/auth.js';
 import type { AuthVerifier, CreateAuthVerifierOptions } from './security/auth.js';
+import {
+  DrizzleMemoryStore,
+  InMemoryMemoryStore,
+} from './memories/memory-store.js';
+import type { MemoryStore } from './memories/memory-store.js';
 import { SessionEventBus } from './sessions/event-bus.js';
 import { SessionOrchestrator } from './sessions/session-orchestrator.js';
 import type { SessionOrchestratorOptions } from './sessions/session-orchestrator.js';
@@ -128,6 +137,7 @@ export interface AppContext {
   shipRunner: ShipRunner;
   batchDispatcher: BatchDispatcher;
   customSkillStore: CustomSkillStore;
+  memoryStore: MemoryStore;
 }
 
 export type ServerPlugin = (app: FastifyInstance, ctx: AppContext) => Promise<void> | void;
@@ -162,6 +172,7 @@ export interface AppDependencies {
   shipRunner?: ShipRunner;
   batchDispatcher?: BatchDispatcher;
   customSkillStore?: CustomSkillStore;
+  memoryStore?: MemoryStore;
   batchFetchFn?: typeof fetch;
   startShipPoller?: boolean;
   onShipRequested?: SessionOrchestratorOptions['onShipRequested'];
@@ -229,7 +240,15 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
         oidcClientId: config.oidcClientId,
         oidcJwksUri: config.oidcJwksUri,
       },
-      deps.authOptions,
+      {
+        ...deps.authOptions,
+        // Runner memory MCP routes bypass user auth; they are guarded by the
+        // scoped HMAC turn token issued per dispatch_turn.
+        publicPathPrefixes: [
+          ...(deps.authOptions?.publicPathPrefixes ?? DEFAULT_PUBLIC_PATHS),
+          RUNNER_MEMORY_PUBLIC_PATH,
+        ],
+      },
     );
 
   const companionStore =
@@ -323,6 +342,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       ? new DrizzleCustomSkillStore(deps.db)
       : new InMemoryCustomSkillStore());
 
+  const memoryStore =
+    deps.memoryStore ??
+    (deps.db ? new DrizzleMemoryStore(deps.db) : new InMemoryMemoryStore());
+
   let shipRunnerRef: ShipRunner | undefined = deps.shipRunner;
   const resolvedRunnerDispatcher = deps.runnerDispatcher ?? runnerHub;
 
@@ -343,6 +366,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       eventBus: sessionEventBus,
       webPushService,
       customSkillStore,
+      memoryStore,
+      memoryTurnTokenSecret: config.masterEncryptionKey,
       onShipRequested:
         deps.onShipRequested ??
         (async (session, args) => {
@@ -407,6 +432,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     shipRunner,
     batchDispatcher,
     customSkillStore,
+    memoryStore,
   };
 
   app.decorate('ctx', ctx);
@@ -533,6 +559,12 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     runnerDispatcher: resolvedRunnerDispatcher,
     customSkillStore,
     projectStore,
+  });
+  registerMemoryRoutes(app, {
+    memoryStore,
+    memoryTokenSecret: config.masterEncryptionKey,
+    projectStore,
+    now: deps.now,
   });
   registerBatchRoutes(app, {
     batchDispatcher,

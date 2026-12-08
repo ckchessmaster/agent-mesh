@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Attachment, SessionMode, ShipPolicyMode } from '@agentmesh/shared';
 import {
+  Brain,
   ChevronDown,
   ChevronRight,
   FileText,
@@ -65,6 +66,7 @@ export function NewSessionModal({
   const [shipMode, setShipMode] = useState<ShipPolicyMode>('pr_only');
   const [homelabEnabled, setHomelabEnabled] = useState(false);
   const [computerUse, setComputerUse] = useState(false);
+  const [memoryEnabled, setMemoryEnabled] = useState(true);
   const [sessionLabels, setSessionLabels] = useState<string[]>([]);
   const [labelInput, setLabelInput] = useState('');
   const [initialMessage, setInitialMessage] = useState('');
@@ -265,6 +267,7 @@ export function NewSessionModal({
         routingOverride: routingOverride || null,
         homelabContextEnabled: homelabEnabled,
         computerUse,
+        memoryEnabled,
         requiredLabels: sessionLabels.length > 0 ? sessionLabels : undefined,
         shipPolicy: repoId ? { mode: shipMode } : null,
         projectContextSelection: projectId ? contextSelection : undefined,
@@ -726,6 +729,23 @@ export function NewSessionModal({
               <span className="block font-medium">Enable Computer Use (Desktop &amp; Browser)</span>
               <span className="block text-[11px] text-[var(--text-muted)]">
                 Allows screen capture, native Windows UI Automation, and an isolated browser window on an un-paused <code className="font-mono">computer-use</code> runner.
+              </span>
+            </span>
+          </label>
+
+          <label className="flex items-start gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2 text-[var(--text-primary)]">
+            <input
+              type="checkbox"
+              checked={memoryEnabled}
+              onChange={(e) => setMemoryEnabled(e.target.checked)}
+              className="mt-0.5 accent-violet-600"
+            />
+            <Brain className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-400" />
+            <span className="min-w-0">
+              <span className="block font-medium">Enable Persistent Memory</span>
+              <span className="block text-[11px] text-[var(--text-muted)]">
+                Injects pinned + recent global/project memories into each turn and gives the agent{' '}
+                <code className="font-mono">agentmesh-memory</code> tools to search and save knowledge.
               </span>
             </span>
           </label>

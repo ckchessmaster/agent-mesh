@@ -5,6 +5,7 @@ import {
   Archive,
   ArchiveRestore,
   Bookmark,
+  Brain,
   Check,
   Coins,
   Download,
@@ -56,10 +57,11 @@ import {
 } from '../utils/composer';
 import { formatRelativeTime, formatTokens, formatUsd } from '../utils/format';
 import { MarkdownContent } from './MarkdownContent';
+import { MemoriesView } from './MemoriesView';
 import { PROJECT_COLORS, PROJECT_ICONS, ProjectIcon } from './ProjectIcon';
 import { RunnerSettingsFields } from './RunnerSettingsFields';
 
-export type ProjectDashboardTab = 'overview' | 'files' | 'settings';
+export type ProjectDashboardTab = 'overview' | 'files' | 'memory' | 'settings';
 
 export interface ProjectDashboardProps {
   detail: ProjectDetailResponse;
@@ -625,6 +627,7 @@ export function ProjectDashboard({
               label: `Files & Artifacts (${files.length + artifacts.length})`,
               icon: FileText,
             },
+            { id: 'memory' as const, label: 'Memory', icon: Brain },
             { id: 'settings' as const, label: 'Context & Settings', icon: KeyRound },
           ].map((tab) => {
             const Icon = tab.icon;
@@ -1555,6 +1558,16 @@ export function ProjectDashboard({
               )}
             </div>
           </div>
+        )}
+
+        {/* ================= MEMORY TAB ================= */}
+        {activeTab === 'memory' && (
+          <MemoriesView
+            projects={[project]}
+            projectId={project.id}
+            hideScopeFilter
+            defaultScope="project"
+          />
         )}
 
         {/* ================= CONTEXT & SETTINGS TAB ================= */}

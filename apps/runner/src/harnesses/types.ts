@@ -109,6 +109,8 @@ export interface HarnessExecutorLogger {
 
 export interface HarnessExecutorOptions {
   stateRoot: string;
+  /** Server WebSocket URL used to derive the memory API base URL for the agentmesh-memory MCP server. */
+  serverWsUrl?: string;
   binaryOverrides?: Partial<Record<HarnessType, string>>;
   allowedWrapperBinaries?: readonly string[];
   getAllowedWrapperBinaries?: () => readonly string[];

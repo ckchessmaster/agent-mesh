@@ -574,6 +574,8 @@ export const SessionSchema = z.object({
     envKeys: [],
   }),
   computerUse: z.boolean().default(false),
+  /** Whether persistent memory context + the `agentmesh-memory` MCP server are active for this session. */
+  memoryEnabled: z.boolean().default(true),
   /** Session-specific runner labels; effective labels are the union with project labels (+ `computer-use`). */
   requiredLabels: z.array(RunnerLabelSchema).max(32).default([]),
   prNumber: z.number().int().positive().nullable().optional(),
@@ -602,6 +604,7 @@ export const CreateSessionInputSchema = z.object({
   shipPolicyOverride: ShipPolicySchema.partial().nullable().optional(),
   projectContextSelection: ProjectContextSelectionSchema.partial().optional(),
   computerUse: z.boolean().optional(),
+  memoryEnabled: z.boolean().optional(),
   requiredLabels: z.array(RunnerLabelSchema).max(32).optional(),
   pinned: z.boolean().optional(),
   initialMessage: z.string().min(1).optional(),
@@ -881,3 +884,117 @@ export const UpdateCustomSkillSchema = z.object({
   content: z.string().trim().min(1).max(64_000).optional(),
 });
 export type UpdateCustomSkillInput = z.input<typeof UpdateCustomSkillSchema>;
+
+// ---------------------------------------------------------------------------
+// Persistent Memory (Global & Project scoped)
+// ---------------------------------------------------------------------------
+
+export const MemoryScopeSchema = z.enum(['global', 'project']);
+export type MemoryScope = z.infer<typeof MemoryScopeSchema>;
+
+export const MemoryCategorySchema = z.enum([
+  'preference',
+  'architecture',
+  'convention',
+  'fact',
+  'workflow',
+  'troubleshooting',
+  'other',
+]);
+export type MemoryCategory = z.infer<typeof MemoryCategorySchema>;
+
+export const MemorySourceSchema = z.enum(['user', 'agent']);
+export type MemorySource = z.infer<typeof MemorySourceSchema>;
+
+export const MEMORY_TITLE_MAX_LENGTH = 200;
+export const MEMORY_CONTENT_MAX_LENGTH = 32_000;
+export const MEMORY_TAG_MAX_LENGTH = 48;
+export const MEMORY_TAGS_MAX_COUNT = 16;
+
+const MemoryTagsSchema = z
+  .array(z.string().trim().min(1).max(MEMORY_TAG_MAX_LENGTH))
+  .max(MEMORY_TAGS_MAX_COUNT);
+
+/** Normalizes a raw tag list: trims, drops empties, lowercases, de-duplicates, and caps the count. */
+export function normalizeMemoryTags(
+  tags: readonly (string | null | undefined)[] | null | undefined,
+): string[] {
+  if (!tags) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tag of tags) {
+    if (typeof tag !== 'string') continue;
+    const normalized = tag.trim().toLowerCase().replace(/\s+/g, '-');
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized.slice(0, MEMORY_TAG_MAX_LENGTH));
+    if (out.length >= MEMORY_TAGS_MAX_COUNT) break;
+  }
+  return out;
+}
+
+export const MemoryDtoSchema = z.object({
+  id: z.string().min(1),
+  scope: MemoryScopeSchema,
+  projectId: z.string().min(1).nullable(),
+  title: z.string().min(1).max(MEMORY_TITLE_MAX_LENGTH),
+  content: z.string().max(MEMORY_CONTENT_MAX_LENGTH),
+  category: MemoryCategorySchema.default('other'),
+  tags: MemoryTagsSchema.default([]),
+  pinned: z.boolean().default(false),
+  source: MemorySourceSchema.default('user'),
+  sourceSessionId: z.string().min(1).nullable().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+  lastAccessedAt: z.string().datetime().nullable().optional(),
+});
+export type MemoryDto = z.infer<typeof MemoryDtoSchema>;
+
+export const CreateMemoryInputSchema = z.object({
+  scope: MemoryScopeSchema.default('global'),
+  projectId: z
+    .union([z.string().trim().min(1), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (v === '' || v === undefined ? null : v)),
+  title: z.string().trim().min(1).max(MEMORY_TITLE_MAX_LENGTH),
+  content: z.string().trim().min(1).max(MEMORY_CONTENT_MAX_LENGTH),
+  category: MemoryCategorySchema.default('other'),
+  tags: MemoryTagsSchema.optional(),
+  pinned: z.boolean().default(false),
+  source: MemorySourceSchema.default('user'),
+  sourceSessionId: z.string().min(1).nullable().optional(),
+});
+export type CreateMemoryInput = z.input<typeof CreateMemoryInputSchema>;
+
+export const UpdateMemoryInputSchema = z.object({
+  scope: MemoryScopeSchema.optional(),
+  projectId: z
+    .union([z.string().trim().min(1), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (v === '' ? null : v)),
+  title: z.string().trim().min(1).max(MEMORY_TITLE_MAX_LENGTH).optional(),
+  content: z.string().trim().min(1).max(MEMORY_CONTENT_MAX_LENGTH).optional(),
+  category: MemoryCategorySchema.optional(),
+  tags: MemoryTagsSchema.optional(),
+  pinned: z.boolean().optional(),
+});
+export type UpdateMemoryInput = z.input<typeof UpdateMemoryInputSchema>;
+
+const QueryBooleanSchema = z
+  .union([z.boolean(), z.enum(['true', 'false'])])
+  .transform((v) => (typeof v === 'boolean' ? v : v === 'true'));
+
+export const MemorySearchQuerySchema = z.object({
+  q: z.string().trim().max(500).optional(),
+  scope: z
+    .union([MemoryScopeSchema, z.literal('all')])
+    .optional(),
+  projectId: z.string().trim().min(1).nullable().optional(),
+  category: MemoryCategorySchema.optional(),
+  tag: z.string().trim().min(1).max(MEMORY_TAG_MAX_LENGTH).optional(),
+  source: MemorySourceSchema.optional(),
+  pinned: QueryBooleanSchema.optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+export type MemorySearchQuery = z.infer<typeof MemorySearchQuerySchema>;

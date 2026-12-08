@@ -57,7 +57,7 @@ declare module 'fastify' {
   }
 }
 
-const DEFAULT_PUBLIC_PATHS = [
+export const DEFAULT_PUBLIC_PATHS = [
   '/healthz',
   '/readyz',
   '/health',

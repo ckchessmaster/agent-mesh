@@ -80,6 +80,7 @@ const sampleSession: SessionDto = {
   worktreePath: '/worktrees/agent-mesh/sess-1',
   homelabContextEnabled: true,
   computerUse: false,
+  memoryEnabled: true,
   requiredLabels: [],
   shipPolicy: { mode: 'auto_merge' },
   projectContextSelection: { fileIds: [], artifactIds: [], envKeys: [] },

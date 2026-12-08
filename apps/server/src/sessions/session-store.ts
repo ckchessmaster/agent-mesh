@@ -38,6 +38,7 @@ export interface SessionDto {
   worktreePath: string | null;
   homelabContextEnabled: boolean;
   computerUse: boolean;
+  memoryEnabled: boolean;
   requiredLabels: string[];
   shipPolicy: Partial<ShipPolicy> | null;
   projectContextSelection: ProjectContextSelection;
@@ -87,6 +88,7 @@ export interface CreateSessionRecordInput {
   worktreePath?: string | null;
   homelabContextEnabled?: boolean;
   computerUse?: boolean;
+  memoryEnabled?: boolean;
   requiredLabels?: readonly string[] | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
@@ -108,6 +110,7 @@ export interface UpdateSessionRecordInput {
   worktreePath?: string | null;
   homelabContextEnabled?: boolean;
   computerUse?: boolean;
+  memoryEnabled?: boolean;
   requiredLabels?: readonly string[] | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
@@ -246,6 +249,7 @@ function sessionRowToDto(row: SessionRow): SessionDto {
     worktreePath: row.worktreePath ?? null,
     homelabContextEnabled: row.homelabContextEnabled,
     computerUse: row.computerUse ?? false,
+    memoryEnabled: row.memoryEnabled ?? true,
     requiredLabels: normalizeSessionLabels(row.requiredLabels),
     shipPolicy: row.shipPolicy ?? null,
     projectContextSelection: normalizeContextSelection(row.projectContextSelection),
@@ -367,6 +371,7 @@ export class DrizzleSessionStore implements SessionStore {
         worktreePath: input.worktreePath ?? null,
         homelabContextEnabled: input.homelabContextEnabled ?? false,
         computerUse: input.computerUse ?? false,
+        memoryEnabled: input.memoryEnabled ?? true,
         requiredLabels: normalizeSessionLabels(input.requiredLabels),
         shipPolicy: input.shipPolicy ?? null,
         projectContextSelection: normalizeContextSelection(input.projectContextSelection),
@@ -411,6 +416,9 @@ export class DrizzleSessionStore implements SessionStore {
     }
     if (input.computerUse !== undefined) {
       patch.computerUse = input.computerUse;
+    }
+    if (input.memoryEnabled !== undefined) {
+      patch.memoryEnabled = input.memoryEnabled;
     }
     if (input.requiredLabels !== undefined) {
       patch.requiredLabels = normalizeSessionLabels(input.requiredLabels);
@@ -626,6 +634,7 @@ export class InMemorySessionStore implements SessionStore {
       worktreePath: input.worktreePath ?? null,
       homelabContextEnabled: input.homelabContextEnabled ?? false,
       computerUse: input.computerUse ?? false,
+      memoryEnabled: input.memoryEnabled ?? true,
       requiredLabels: normalizeSessionLabels(input.requiredLabels),
       shipPolicy: input.shipPolicy ?? null,
       projectContextSelection: normalizeContextSelection(input.projectContextSelection),
@@ -667,6 +676,7 @@ export class InMemorySessionStore implements SessionStore {
       worktreePath: input.worktreePath !== undefined ? input.worktreePath : existing.worktreePath,
       homelabContextEnabled: input.homelabContextEnabled ?? existing.homelabContextEnabled,
       computerUse: input.computerUse ?? existing.computerUse,
+      memoryEnabled: input.memoryEnabled ?? existing.memoryEnabled,
       requiredLabels:
         input.requiredLabels !== undefined
           ? normalizeSessionLabels(input.requiredLabels)

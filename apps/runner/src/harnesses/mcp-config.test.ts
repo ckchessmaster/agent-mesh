@@ -6,11 +6,14 @@ import {
   AgyHarnessAdapter,
   buildComputerUseMcpServers,
   buildComputerUseSystemPrompt,
+  buildMemorySystemPrompt,
   ClaudeHarnessAdapter,
   CodexHarnessAdapter,
   CopilotHarnessAdapter,
   formatCodexMcpConfigOverrides,
+  memoryApiBaseUrlFromServerUrl,
   resolveDesktopMcpCommand,
+  resolveMemoryMcpCommand,
   stageMcpConfigForTurn,
   type HarnessTurnRequest,
 } from './index.js';
@@ -270,5 +273,162 @@ describe('MCP config injection for computerUse', () => {
     expect(sysPrompt).toContain('Windows UI Automation first');
     expect(sysPrompt).toContain('click_at');
     expect(sysPrompt).toContain('/state/browser-profiles/sess-1');
+  });
+});
+
+describe('agentmesh-memory MCP staging', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  async function makeTempDir(): Promise<string> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-mem-mcp-'));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  it('resolves the memory MCP entrypoint for compiled binaries, tsx, and node scripts', () => {
+    const compiled = resolveMemoryMcpCommand({
+      execPath: '/opt/bin/agentmesh-runner',
+      argv1: undefined,
+      isSea: false,
+    });
+    expect(compiled.command).toBe('/opt/bin/agentmesh-runner');
+    expect(compiled.args).toEqual(['--memory-mcp-server']);
+
+    const tsxRun = resolveMemoryMcpCommand({
+      execPath: '/usr/bin/node',
+      argv1: '/repo/apps/runner/src/index.ts',
+      isSea: false,
+    });
+    expect(tsxRun.args.slice(0, 3)).toEqual(['--import', 'tsx', '/repo/apps/runner/src/index.ts']);
+    expect(tsxRun.args).toContain('--memory-mcp-server');
+
+    const bunRun = resolveMemoryMcpCommand({
+      execPath: '/usr/bin/node',
+      argv1: '/repo/apps/runner/dist/$bunfs/root/runner',
+      isSea: false,
+    });
+    expect(bunRun.args).toEqual(['--memory-mcp-server']);
+  });
+
+  it('derives the memory API base URL from server WS URLs', () => {
+    expect(memoryApiBaseUrlFromServerUrl('ws://server.local:5000/ws/runner')).toBe(
+      'http://server.local:5000/ws/runner',
+    );
+    expect(memoryApiBaseUrlFromServerUrl('wss://mesh.example.com/ws/runner')).toBe(
+      'https://mesh.example.com/ws/runner',
+    );
+    expect(memoryApiBaseUrlFromServerUrl('https://mesh.example.com')).toBe('https://mesh.example.com');
+    expect(memoryApiBaseUrlFromServerUrl(undefined)).toBeNull();
+    expect(memoryApiBaseUrlFromServerUrl('ftp://x')).toBeNull();
+  });
+
+  it('stages the memory server alongside (and without) computer-use servers', async () => {
+    const stateRoot = await makeTempDir();
+    const worktree = await makeTempDir();
+
+    // Memory-only turn (computerUse disabled) still stages a config file
+    const memoryOnly = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'claude',
+      sessionId: 'sess-mem',
+      turnId: 'turn-mem',
+      stateRoot,
+      worktreePath: worktree,
+      memoryServer: {
+        command: '/usr/bin/node',
+        args: ['--memory-mcp-server'],
+        env: {
+          AGENTMESH_MEMORY_API_URL: 'http://server.local:5000',
+          AGENTMESH_MEMORY_TURN_TOKEN: 'tok-123',
+        },
+      },
+    });
+    expect(Object.keys(memoryOnly.servers)).toEqual(['agentmesh-memory']);
+    expect(memoryOnly.claudeConfigPath).not.toBeNull();
+    const claudeConfig = JSON.parse(
+      await fs.readFile(memoryOnly.claudeConfigPath!, 'utf8'),
+    ) as { mcpServers: Record<string, { command: string; env?: Record<string, string> }> };
+    expect(claudeConfig.mcpServers['agentmesh-memory']?.command).toBe('/usr/bin/node');
+    expect(claudeConfig.mcpServers['agentmesh-memory']?.env?.AGENTMESH_MEMORY_TURN_TOKEN).toBe(
+      'tok-123',
+    );
+    await memoryOnly.cleanup();
+
+    // Computer-use + memory merge into one server map for every harness
+    for (const harness of ['claude', 'copilot', 'codex', 'agy'] as const) {
+      const staged = await stageMcpConfigForTurn({
+        computerUse: true,
+        harness,
+        sessionId: 'sess-mem-2',
+        turnId: 'turn-mem-2',
+        stateRoot,
+        worktreePath: worktree,
+        platform: 'linux',
+        memoryServer: { command: 'node', args: ['--memory-mcp-server'] },
+      });
+      expect(staged.servers['agentmesh-memory']).toBeDefined();
+      expect(staged.servers.playwright).toBeDefined();
+      await staged.cleanup();
+    }
+
+    // Codex renders the memory server as TOML -c overrides
+    const codexStaged = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'codex',
+      sessionId: 'sess-mem-3',
+      turnId: 'turn-mem-3',
+      stateRoot,
+      worktreePath: worktree,
+      memoryServer: { command: 'node', args: ['--memory-mcp-server'] },
+    });
+    expect(
+      codexStaged.codexConfigArgs.some((arg) =>
+        arg.includes('mcp_servers.agentmesh-memory.command'),
+      ),
+    ).toBe(true);
+    expect(
+      codexStaged.codexConfigArgs.some((arg) =>
+        arg.includes('mcp_servers.agentmesh-memory.args'),
+      ),
+    ).toBe(true);
+    await codexStaged.cleanup();
+
+    // Nothing staged when both memory and computer-use are off
+    const none = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'claude',
+      sessionId: 'sess-mem-4',
+      turnId: 'turn-mem-4',
+      stateRoot,
+      worktreePath: worktree,
+    });
+    expect(none.servers).toEqual({});
+    expect(none.claudeConfigPath).toBeNull();
+  });
+
+  it('builds the memory system prompt with and without a loaded block', () => {
+    const withBlock = buildMemorySystemPrompt({
+      promptBlock: '[AgentMesh Memory]\n- (mem-1) [global · pinned] Rule: x\n[/AgentMesh Memory]',
+      hasProject: true,
+    });
+    expect(withBlock).toContain('[AgentMesh Memory Enabled]');
+    expect(withBlock).toContain('memory_search');
+    expect(withBlock).toContain('memory_save');
+    expect(withBlock).toContain('memory_delete');
+    expect(withBlock).toContain('Never save secrets');
+    expect(withBlock).toContain('- (mem-1)');
+
+    const withoutBlock = buildMemorySystemPrompt({ promptBlock: null, hasProject: false });
+    expect(withoutBlock).toContain('No pinned or recent memories are loaded yet');
+    expect(withoutBlock).not.toContain('Project-scoped memories');
   });
 });
