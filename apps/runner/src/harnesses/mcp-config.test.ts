@@ -168,6 +168,18 @@ describe('MCP config injection for computerUse', () => {
     expect(claudeInv.args).toContain('--mcp-config');
     expect(claudeInv.args).toContain(claudeStaged.claudeConfigPath);
     expect(claudeInv.args).not.toContain('--strict-mcp-config');
+    expect(claudeInv.args.slice(-2)).toEqual(['--', 'test']);
+
+    const claudeNoMcpInv = await new ClaudeHarnessAdapter().buildInvocation({
+      request: makeBaseRequest(worktree, { harness: 'claude' }),
+      prompt: 'test',
+      stagedAttachments: [],
+      stateRoot,
+      baseEnv: {},
+    });
+    expect(claudeNoMcpInv.args).not.toContain('--');
+    expect(claudeNoMcpInv.args.at(-1)).toBe('test');
+
     await claudeStaged.cleanup();
     await expect(fs.stat(claudeStaged.claudeConfigPath!)).rejects.toThrow();
 
