@@ -104,6 +104,7 @@ export {
   CreateProviderBodySchema,
   DrizzleProviderAccountStore,
   InMemoryProviderAccountStore,
+  MaxConcurrentTurnsSchema,
   ProviderConflictError,
   ProviderCredentialsSchema,
   UpdateProviderBodySchema,
@@ -116,6 +117,16 @@ export type {
   ProviderHealthPatch,
   UpdateProviderBody,
 } from './routing/provider-store.js';
+export {
+  ProviderConcurrencyAbortedError,
+  ProviderConcurrencyLimiter,
+} from './routing/provider-concurrency.js';
+export type {
+  ProviderConcurrencyLease,
+  ProviderConcurrencySnapshot,
+  SlotGrant,
+  WaitForSlotOptions,
+} from './routing/provider-concurrency.js';
 export {
   DEFAULT_POLICY_ID,
   DEFAULT_ROUTING_POLICY_CONFIG,
@@ -176,6 +187,7 @@ export type {
 } from './routing/quota-health.js';
 export { ModelRouter, selectProvider } from './routing/model-router.js';
 export type {
+  AtCapacityCandidate,
   SelectProviderInput,
   SelectProviderResult,
   SkippedProvider,

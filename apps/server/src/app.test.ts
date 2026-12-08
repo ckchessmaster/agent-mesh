@@ -816,6 +816,94 @@ describe('Config & Fastify App Factory', () => {
     await app.close();
   });
 
+  it('supports maxConcurrentTurns on provider create/update and exposes live concurrency in /api/providers/status', async () => {
+    const app = await buildApp({ config: createTestConfig() });
+    const headers = { authorization: 'Bearer test-api-key' };
+
+    // Create with a concurrency cap
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'friend-qwen',
+        name: "Friend's Qwen Server",
+        harnessType: 'claude',
+        baseUrl: 'http://friend.local:8080/v1',
+        modelId: 'qwen3-coder-32b',
+        maxConcurrentTurns: 2,
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    expect(createRes.json().provider.maxConcurrentTurns).toBe(2);
+
+    // Reject out-of-range caps at write time
+    const badRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'bad-cap',
+        name: 'Bad Cap',
+        harnessType: 'codex',
+        modelId: 'gpt-5',
+        maxConcurrentTurns: 0,
+      },
+    });
+    expect(badRes.statusCode).toBe(400);
+
+    // Update: raise the cap, then clear it
+    const raiseRes = await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/friend-qwen',
+      headers,
+      payload: { maxConcurrentTurns: 4 },
+    });
+    expect(raiseRes.statusCode).toBe(200);
+    expect(raiseRes.json().provider.maxConcurrentTurns).toBe(4);
+
+    const clearRes = await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/friend-qwen',
+      headers,
+      payload: { maxConcurrentTurns: null },
+    });
+    expect(clearRes.statusCode).toBe(200);
+    expect(clearRes.json().provider.maxConcurrentTurns).toBeNull();
+
+    // Status endpoint exposes live concurrency stats (zeroed when idle)
+    const statusRes = await app.inject({
+      method: 'GET',
+      url: '/api/providers/status',
+      headers,
+    });
+    expect(statusRes.statusCode).toBe(200);
+    const qwenEntry = statusRes
+      .json()
+      .providers.find((p: { provider: { id: string } }) => p.provider.id === 'friend-qwen');
+    expect(qwenEntry.concurrency).toEqual({
+      activeTurns: 0,
+      maxConcurrentTurns: null,
+      queuedTurns: 0,
+    });
+
+    // Simulate an active turn and verify the snapshot reflects it
+    const lease = app.ctx.providerConcurrency.tryAcquire('friend-qwen', null, 'turn-status-1');
+    expect(lease).not.toBeNull();
+    const busyRes = await app.inject({
+      method: 'GET',
+      url: '/api/providers/status',
+      headers,
+    });
+    const busyEntry = busyRes
+      .json()
+      .providers.find((p: { provider: { id: string } }) => p.provider.id === 'friend-qwen');
+    expect(busyEntry.concurrency.activeTurns).toBe(1);
+    lease!.release();
+
+    await app.close();
+  });
+
   it('supports /api/companions CRUD, runner sync, install RPC, and provider companionId linkage', async () => {
     const app = await buildApp({ config: createTestConfig() });
     const headers = { authorization: 'Bearer test-api-key' };

@@ -1267,6 +1267,23 @@ export function RoutingConsole({
                               ? ` · max continues: ${p.maxAutopilotContinues}`
                               : ''}
                           </div>
+                          {item.concurrency &&
+                            (item.concurrency.maxConcurrentTurns != null ||
+                              item.concurrency.activeTurns > 0) && (
+                              <div className="mt-1">
+                                <span className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-300">
+                                  {`${item.concurrency.activeTurns}${
+                                    item.concurrency.maxConcurrentTurns != null
+                                      ? ` / ${item.concurrency.maxConcurrentTurns}`
+                                      : ''
+                                  } active${
+                                    item.concurrency.queuedTurns > 0
+                                      ? ` · ${item.concurrency.queuedTurns} queued`
+                                      : ''
+                                  }`}
+                                </span>
+                              </div>
+                            )}
                           {assignedTiers.length > 0 && (
                             <div className="mt-1 flex flex-wrap gap-1">
                               {assignedTiers.map((t) => (
@@ -2223,6 +2240,9 @@ export function ProviderFormModal({
   const [maxAutopilotContinues, setMaxAutopilotContinues] = useState(
     provider?.maxAutopilotContinues != null ? String(provider.maxAutopilotContinues) : '',
   );
+  const [maxConcurrentTurns, setMaxConcurrentTurns] = useState(
+    provider?.maxConcurrentTurns != null ? String(provider.maxConcurrentTurns) : '',
+  );
   const [quotaCommand, setQuotaCommand] = useState(provider?.quotaConfigJson?.quotaCommand ?? '');
   const [quotaRegex, setQuotaRegex] = useState(provider?.quotaConfigJson?.quotaRegex ?? '');
   const [baseUrl, setBaseUrl] = useState(
@@ -2497,6 +2517,9 @@ export function ProviderFormModal({
         ? Number(maxAutopilotContinues.trim())
         : null;
 
+    const parsedMaxConcurrentTurns =
+      maxConcurrentTurns.trim() !== '' ? Number(maxConcurrentTurns.trim()) : null;
+
     try {
       if (isEdit && provider) {
         const updateCredentials =
@@ -2517,6 +2540,7 @@ export function ProviderFormModal({
           companionId: effectiveCompanionId || null,
           commandPrefix: effectiveCommandPrefix,
           maxAutopilotContinues: parsedMaxAutopilotContinues,
+          maxConcurrentTurns: parsedMaxConcurrentTurns,
           baseUrl: effectiveBaseUrl,
           scheduleJson,
           quotaConfigJson,
@@ -2544,6 +2568,9 @@ export function ProviderFormModal({
           ...(effectiveCommandPrefix.length > 0 ? { commandPrefix: effectiveCommandPrefix } : {}),
           ...(parsedMaxAutopilotContinues != null
             ? { maxAutopilotContinues: parsedMaxAutopilotContinues }
+            : {}),
+          ...(parsedMaxConcurrentTurns != null
+            ? { maxConcurrentTurns: parsedMaxConcurrentTurns }
             : {}),
           baseUrl: effectiveBaseUrl,
           scheduleJson,
@@ -2945,6 +2972,25 @@ export function ProviderFormModal({
               </span>
             </label>
           )}
+
+          <label className="block">
+            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+              Max Concurrent Turns (optional)
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={1000}
+              value={maxConcurrentTurns}
+              onChange={(e) => setMaxConcurrentTurns(e.target.value)}
+              placeholder="Unlimited"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+            />
+            <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+              Caps simultaneous turns against this provider account. Extra turns queue until a slot
+              frees up. Leave blank for unlimited.
+            </span>
+          </label>
 
           {providerKind !== 'cli' && (
             <label className="block">

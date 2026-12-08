@@ -36,6 +36,12 @@ import type { RepoDto, RepoStore } from '../repos/repo-service.js';
 import type { ShipRunDto, ShipRunStore } from '../ship/ship-store.js';
 import type { AttachmentStorage } from '../storage/s3.js';
 import { selectProvider } from '../routing/model-router.js';
+import type { AtCapacityCandidate } from '../routing/model-router.js';
+import {
+  ProviderConcurrencyAbortedError,
+  ProviderConcurrencyLimiter,
+  type SlotGrant,
+} from '../routing/provider-concurrency.js';
 import {
   resolveCompanionHealthCommand,
   type CliCompanionStore,
@@ -143,6 +149,8 @@ export interface SessionOrchestratorOptions {
   policyStore: RoutingPolicyStore;
   usageStore: UsageLedgerStore;
   quotaHealth: QuotaHealthTracker;
+  /** Central per-provider concurrency limiter (defaults to a new instance). */
+  providerConcurrency?: ProviderConcurrencyLimiter;
   runnerDispatcher: RunnerDispatcher;
   eventBus: SessionEventBus;
   webPushService?: WebPushService;
@@ -224,6 +232,13 @@ interface TurnWorkItem {
   prompt: string;
   attachments: Attachment[];
   invokedCustomSkillId?: string | null;
+}
+
+interface QueuedSlot {
+  provider: ProviderAccountDto;
+  modelId: string;
+  tier: RoutingTier;
+  release: () => void;
 }
 
 interface ParsedSlashCommand {
@@ -375,9 +390,13 @@ export class SessionOrchestrator {
   private readonly activeTurnIds = new Map<string, string>();
   private readonly cancelledSessions = new Set<string>();
   private readonly getNow: () => Date;
+  private readonly providerConcurrency: ProviderConcurrencyLimiter;
+  /** Per-session abort controllers for pending provider-slot queue waits. */
+  private readonly slotWaitAborts = new Map<string, AbortController>();
 
   constructor(private readonly deps: SessionOrchestratorOptions) {
     this.getNow = deps.now ?? (() => new Date());
+    this.providerConcurrency = deps.providerConcurrency ?? new ProviderConcurrencyLimiter();
   }
 
   async createSession(input: CreateSessionInput): Promise<{
@@ -1080,6 +1099,8 @@ export class SessionOrchestrator {
     }
 
     this.cancelledSessions.add(sessionId);
+    // Abort any pending provider-concurrency queue wait immediately
+    this.slotWaitAborts.get(sessionId)?.abort();
     const activeTurnId = this.activeTurnIds.get(sessionId);
     let cancelled = false;
 
@@ -1306,6 +1327,10 @@ export class SessionOrchestrator {
           ? await this.deps.projectStore.getById(session.projectId)
           : null;
 
+      // Keep the limiter's known caps fresh so queued waiters and capacity
+      // checks evaluate against the latest provider configuration.
+      this.providerConcurrency.syncLimits(providers);
+
       const selection = selectProvider({
         policy: currentPolicy,
         providers,
@@ -1314,10 +1339,75 @@ export class SessionOrchestrator {
         routingOverride: session.routingOverride,
         excludeTargets,
         dailyUsageMap,
+        activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
         now,
       });
 
-      if (!selection.selected) {
+      // --- Provider concurrency slot acquisition -------------------------
+      // Tries to acquire the selected provider's slot immediately. When the
+      // provider (pinned) or every hard-eligible provider (tier-routed) is at
+      // its `maxConcurrentTurns` cap, the turn queues FIFO with `queued`
+      // session status until a slot opens or the turn is cancelled.
+      let provider: ProviderAccountDto | null = null;
+      let effectiveModel = '';
+      let effectiveTier: RoutingTier = selection.tier;
+      let slotRelease: (() => void) | null = null;
+
+      const queueOnCandidates = async (
+        candidates: AtCapacityCandidate[],
+      ): Promise<QueuedSlot | null> => this.queueForProviderSlot(session, work, candidates);
+
+      if (selection.selected && !selection.atCapacity) {
+        const lease = this.providerConcurrency.tryAcquire(
+          selection.selected.id,
+          selection.selected.maxConcurrentTurns ?? null,
+          work.turnId,
+        );
+        if (lease) {
+          provider = selection.selected;
+          effectiveModel = selection.modelId;
+          effectiveTier = selection.tier;
+          slotRelease = lease.release;
+        } else {
+          // Race: capacity filled between selection and acquisition
+          const queued = await queueOnCandidates([
+            {
+              provider: selection.selected,
+              modelId: selection.modelId,
+              tier: selection.tier,
+            },
+          ]);
+          if (!queued) return 'cancelled';
+          provider = queued.provider;
+          effectiveModel = queued.modelId;
+          effectiveTier = queued.tier;
+          slotRelease = queued.release;
+        }
+      } else if (selection.selected && selection.atCapacity) {
+        // Pinned provider at capacity: queue FIFO on the pinned provider
+        const queued = await queueOnCandidates([
+          {
+            provider: selection.selected,
+            modelId: selection.modelId,
+            tier: selection.tier,
+          },
+        ]);
+        if (!queued) return 'cancelled';
+        provider = queued.provider;
+        effectiveModel = queued.modelId;
+        effectiveTier = queued.tier;
+        slotRelease = queued.release;
+      } else if (selection.atCapacityCandidates && selection.atCapacityCandidates.length > 0) {
+        // All hard-eligible providers at capacity: queue across the tier
+        const queued = await queueOnCandidates(selection.atCapacityCandidates);
+        if (!queued) return 'cancelled';
+        provider = queued.provider;
+        effectiveModel = queued.modelId;
+        effectiveTier = queued.tier;
+        slotRelease = queued.release;
+      }
+
+      if (!provider) {
         if (selection.pinnedProvider) {
           const parsedOverride = parseRoutingOverride(session.routingOverride);
           const overrideRef =
@@ -1387,9 +1477,10 @@ export class SessionOrchestrator {
         return 'failed';
       }
 
-      const provider = selection.selected;
-      const effectiveModel = selection.modelId;
-
+      // The provider concurrency slot is held for the whole attempt and always
+      // released in `finally` so failover, errors, timeouts, and cancellations
+      // never leak slots.
+      try {
       // Determine native resume vs cross-harness/cross-model handoff brief
       const previousProviderId = lastAttemptProvider?.id ?? session.activeProviderId;
       const previousProvider = lastAttemptProvider
@@ -1515,7 +1606,7 @@ export class SessionOrchestrator {
         harness: provider.harnessType,
         accountId: provider.id,
         model: effectiveModel,
-        tier: selection.tier,
+        tier: effectiveTier,
         phase: session.phase,
         resumedExternalSessionId: externalSessionId,
         usedHandoffBrief: Boolean(handoffBrief),
@@ -1670,7 +1761,7 @@ export class SessionOrchestrator {
           providerName: provider.name,
           harness: provider.harnessType,
           model: effectiveModel,
-          tier: selection.tier,
+          tier: effectiveTier,
           phase: session.phase,
           baseUrl: effectiveBaseUrl,
           resuming: Boolean(externalSessionId),
@@ -1697,7 +1788,7 @@ export class SessionOrchestrator {
             harness: provider.harnessType,
             accountId: provider.id,
             model: effectiveModel,
-            tier: selection.tier,
+            tier: effectiveTier,
             phase: session.phase,
             mode: session.mode,
             prompt: dispatchPrompt,
@@ -1845,7 +1936,7 @@ export class SessionOrchestrator {
           timestamp: completedAt.toISOString(),
           accountId: provider.id,
           harness: provider.harnessType,
-          tier: selection.tier,
+          tier: effectiveTier,
           model: effectiveModel,
           inputTokens,
           outputTokens,
@@ -1994,6 +2085,7 @@ export class SessionOrchestrator {
 
         // Peek next candidate so failover_notice can include target details
         const refreshedProviders = await this.deps.providerStore.list();
+        this.providerConcurrency.syncLimits(refreshedProviders);
         const peekNext = selectProvider({
           policy: currentPolicy,
           providers: refreshedProviders,
@@ -2002,6 +2094,7 @@ export class SessionOrchestrator {
           routingOverride: session.routingOverride,
           excludeTargets,
           dailyUsageMap,
+          activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
           now: failureTime,
         });
 
@@ -2072,7 +2165,96 @@ export class SessionOrchestrator {
         provider.harnessType,
       );
       return 'failed';
+      } finally {
+        slotRelease?.();
+      }
     }
+  }
+
+  /**
+   * Queues FIFO for a provider concurrency slot on one (pinned) or several
+   * (all-at-capacity tier) providers. Marks the session `queued`, emits a
+   * `session_notice` with live counts and queue position, then waits until a
+   * slot opens or the abort signal fires (cancel). Returns `null` when the
+   * wait was cancelled; `cancelActiveTurn()` restores the session to `idle`.
+   */
+  private async queueForProviderSlot(
+    session: SessionDto,
+    work: TurnWorkItem,
+    candidates: AtCapacityCandidate[],
+  ): Promise<QueuedSlot | null> {
+    const controller = new AbortController();
+    this.slotWaitAborts.set(session.id, controller);
+
+    const primary = candidates[0]!;
+    const primaryMax = primary.provider.maxConcurrentTurns ?? null;
+
+    // The waiter registers synchronously inside `waitForSlot`, so `isQueued`
+    // right after the call is authoritative.
+    const grantPromise = this.providerConcurrency.waitForSlot(
+      candidates.map((candidate) => candidate.provider.id),
+      { turnId: work.turnId, sessionId: session.id, abortSignal: controller.signal },
+    );
+
+    if (this.providerConcurrency.isQueued(work.turnId)) {
+      const position = this.providerConcurrency.getWaitPosition(
+        primary.provider.id,
+        work.turnId,
+      );
+      const snapshot = this.providerConcurrency.getSnapshot(primary.provider.id, primaryMax);
+      await this.deps.sessionStore.update(session.id, { status: 'queued' });
+      this.deps.eventBus.publish(session.id, {
+        type: 'session_notice',
+        sessionId: session.id,
+        turnId: work.turnId,
+        timestamp: this.getNow().toISOString(),
+        kind: 'info',
+        summary: `Waiting for slot on ${primary.provider.name} (${snapshot.activeTurns}/${primaryMax ?? '∞'} active${
+          snapshot.queuedTurns > 0 ? `, #${position + 1} in queue` : ''
+        })`,
+        ...(candidates.length > 1
+          ? {
+              detail: `Spill-over candidates: ${candidates
+                .map((candidate) => candidate.provider.name)
+                .join(', ')}`,
+            }
+          : {}),
+      });
+    }
+
+    let grant: SlotGrant;
+    try {
+      grant = await grantPromise;
+    } catch (err) {
+      if (err instanceof ProviderConcurrencyAbortedError) {
+        // Ensure the session does not stay wedged in `queued` if the cancel
+        // raced with the queued-status update above.
+        const latest = await this.deps.sessionStore.getById(session.id);
+        if (latest && latest.status === 'queued') {
+          await this.deps.sessionStore.update(session.id, { status: 'idle' });
+        }
+        return null;
+      }
+      throw err;
+    } finally {
+      this.slotWaitAborts.delete(session.id);
+    }
+
+    if (this.cancelledSessions.has(session.id)) {
+      // Cancelled while a slot was being granted: release it and abort.
+      grant.release();
+      return null;
+    }
+
+    await this.deps.sessionStore.update(session.id, { status: 'running' });
+
+    const candidate = candidates.find((c) => c.provider.id === grant.providerId);
+    return {
+      provider: candidate?.provider ?? primary.provider,
+      modelId: candidate?.modelId ?? primary.modelId,
+      tier: candidate?.tier ?? primary.tier,
+      release: grant.release,
+    };
   }
 
   private async resolveSlashCommand(

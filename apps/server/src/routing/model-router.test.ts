@@ -756,3 +756,148 @@ describe('3-Tier (Provider + Model) ModelRouter & QuotaHealthTracker', () => {
     expect(pinnedBlocked.skipped[0]?.providerId).toBe(spenceCodex.id);
   });
 });
+
+describe('selectProvider per-provider concurrency capacity', () => {
+  const workHoursNow = new Date('2026-07-15T14:00:00Z');
+
+  it('spills over to the next eligible provider in the tier when the primary is at capacity', () => {
+    const providers = buildStandardProviders().map((p) =>
+      p.id === 'copilot' ? { ...p, maxConcurrentTurns: 1 } : p,
+    );
+
+    const result = selectProvider({
+      policy: clonePolicy(),
+      providers,
+      mode: 'autopilot',
+      phase: 'chat',
+      activeConcurrencyMap: new Map([['copilot', 1]]),
+      now: workHoursNow,
+    });
+
+    // Medium tier order: copilot (at cap) -> spence-qwen
+    expect(result.selected?.id).toBe('spence-qwen');
+    expect(result.tier).toBe('medium');
+    expect(
+      result.skipped.some(
+        (s) => s.providerId === 'copilot' && s.reason.startsWith('at_concurrency_capacity'),
+      ),
+    ).toBe(true);
+  });
+
+  it('reports atCapacityCandidates when every hard-eligible provider in the tier is full', () => {
+    const providers = buildStandardProviders().map((p) =>
+      p.id === 'copilot' || p.id === 'spence-qwen'
+        ? { ...p, maxConcurrentTurns: 1 }
+        : p,
+    );
+    const policy = clonePolicy({
+      tiers: {
+        ...clonePolicy().tiers,
+        medium: [{ providerId: 'copilot' }, { providerId: 'spence-qwen' }],
+      },
+      failoverConfig: { ...DEFAULT_ROUTING_POLICY_CONFIG.failoverConfig, allowCrossTierFallback: false },
+    });
+
+    const result = selectProvider({
+      policy,
+      providers,
+      mode: 'autopilot',
+      phase: 'chat',
+      activeConcurrencyMap: { copilot: 1, 'spence-qwen': 1 },
+      now: workHoursNow,
+    });
+
+    expect(result.selected).toBeNull();
+    expect(result.atCapacityCandidates?.map((c) => c.provider.id)).toEqual([
+      'copilot',
+      'spence-qwen',
+    ]);
+    expect(result.skipped.every((s) => s.reason.startsWith('at_concurrency_capacity'))).toBe(true);
+  });
+
+  it('falls back across tiers when the requested tier is entirely at capacity', () => {
+    const providers = buildStandardProviders().map((p) =>
+      p.id === 'copilot' ||
+      p.id === 'spence-qwen' ||
+      p.id === 'openrouter-deepseek' ||
+      p.id === 'antigravity'
+        ? { ...p, maxConcurrentTurns: 1 }
+        : p,
+    );
+    const policy = clonePolicy();
+
+    const result = selectProvider({
+      policy,
+      providers,
+      mode: 'autopilot',
+      phase: 'chat',
+      activeConcurrencyMap: {
+        copilot: 1,
+        'spence-qwen': 1,
+        'openrouter-deepseek': 1,
+        antigravity: 1,
+      },
+      now: workHoursNow,
+    });
+
+    // Medium fully capped -> cross-tier fallback lands on high tier
+    // (antigravity and copilot capped there too; openrouter-frontier is open)
+    expect(result.selected?.id).toBe('openrouter-frontier');
+    expect(result.tier).toBe('high');
+    expect(result.usedCrossTierFallback).toBe(true);
+  });
+
+  it('returns the pinned provider with atCapacity when its cap is reached', () => {
+    const providers = buildStandardProviders().map((p) =>
+      p.id === 'spence-qwen' ? { ...p, maxConcurrentTurns: 1 } : p,
+    );
+
+    const result = selectProvider({
+      policy: clonePolicy(),
+      providers,
+      mode: 'autopilot',
+      phase: 'chat',
+      routingOverride: 'spence-qwen',
+      activeConcurrencyMap: new Map([['spence-qwen', 1]]),
+      now: workHoursNow,
+    });
+
+    expect(result.selected?.id).toBe('spence-qwen');
+    expect(result.pinnedProvider).toBe(true);
+    expect(result.atCapacity).toBe(true);
+  });
+
+  it('selects the pinned provider normally when it has capacity', () => {
+    const providers = buildStandardProviders().map((p) =>
+      p.id === 'spence-qwen' ? { ...p, maxConcurrentTurns: 2 } : p,
+    );
+
+    const result = selectProvider({
+      policy: clonePolicy(),
+      providers,
+      mode: 'autopilot',
+      phase: 'chat',
+      routingOverride: 'spence-qwen',
+      activeConcurrencyMap: new Map([['spence-qwen', 1]]),
+      now: workHoursNow,
+    });
+
+    expect(result.selected?.id).toBe('spence-qwen');
+    expect(result.atCapacity).toBeUndefined();
+  });
+
+  it('treats providers without a cap as unlimited', () => {
+    const providers = buildStandardProviders();
+
+    const result = selectProvider({
+      policy: clonePolicy(),
+      providers,
+      mode: 'autopilot',
+      phase: 'chat',
+      activeConcurrencyMap: new Map([['copilot', 999]]),
+      now: workHoursNow,
+    });
+
+    expect(result.selected?.id).toBe('copilot');
+  });
+});

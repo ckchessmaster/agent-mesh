@@ -29,7 +29,15 @@ export interface SelectProviderInput {
   excludeProviderIds?: string[];
   excludeTargets?: string[];
   dailyUsageMap?: Map<string, ProviderUsageStats> | Record<string, ProviderUsageStats>;
+  /** Live active-turn counts per provider (from `ProviderConcurrencyLimiter`). */
+  activeConcurrencyMap?: Map<string, number> | Record<string, number>;
   now?: Date;
+}
+
+export interface AtCapacityCandidate {
+  provider: ProviderAccountDto;
+  modelId: string;
+  tier: RoutingTier;
 }
 
 export interface SelectProviderResult {
@@ -40,6 +48,10 @@ export interface SelectProviderResult {
   usedCrossTierFallback?: boolean;
   usedSoftCapFallback?: boolean;
   pinnedProvider?: boolean;
+  /** Pinned selection that passed eligibility but is at its concurrency cap. */
+  atCapacity?: boolean;
+  /** Hard-eligible providers that are all at their concurrency cap (tier routing). */
+  atCapacityCandidates?: AtCapacityCandidate[];
   skipped: SkippedProvider[];
 }
 
@@ -58,6 +70,33 @@ function getUsageForProvider(
     return dailyUsageMap.get(providerId);
   }
   return dailyUsageMap[providerId];
+}
+
+function getActiveConcurrency(
+  activeConcurrencyMap: SelectProviderInput['activeConcurrencyMap'],
+  providerId: string,
+): number {
+  if (!activeConcurrencyMap) return 0;
+  if (activeConcurrencyMap instanceof Map) {
+    return activeConcurrencyMap.get(providerId) ?? 0;
+  }
+  return activeConcurrencyMap[providerId] ?? 0;
+}
+
+/**
+ * Returns a skip reason when the provider has a `maxConcurrentTurns` cap and
+ * all slots are busy; `null` when unlimited or capacity is available.
+ */
+function concurrencyCapacityReason(
+  provider: ProviderAccountDto,
+  activeConcurrencyMap: SelectProviderInput['activeConcurrencyMap'],
+): string | null {
+  if (provider.maxConcurrentTurns == null) return null;
+  const active = getActiveConcurrency(activeConcurrencyMap, provider.id);
+  if (active >= provider.maxConcurrentTurns) {
+    return `at_concurrency_capacity (${active}/${provider.maxConcurrentTurns})`;
+  }
+  return null;
 }
 
 function findProviderByRef(
@@ -150,6 +189,28 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
         now,
       );
       if (!hardBlockReason) {
+        // Pinned turns queue at the pinned provider instead of failing with
+        // `provider_unavailable` when it is merely at its concurrency cap.
+        const capacityReason = concurrencyCapacityReason(
+          explicitProvider,
+          input.activeConcurrencyMap,
+        );
+        if (capacityReason) {
+          skipped.push({
+            providerId: explicitProvider.id,
+            ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
+            reason: capacityReason,
+          });
+          return {
+            selected: explicitProvider,
+            modelId: effectiveModelId,
+            tier: modeDefaultTier,
+            requestedTier: modeDefaultTier,
+            pinnedProvider: true,
+            atCapacity: true,
+            skipped,
+          };
+        }
         return {
           selected: explicitProvider,
           modelId: effectiveModelId,
@@ -198,6 +259,7 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
     candidate: ResolvedTargetCandidate;
     reason: string;
   }> = [];
+  const atCapacityCandidates: AtCapacityCandidate[] = [];
   const seenTargetKeys = new Set<string>();
 
   const evaluateTarget = (
@@ -229,6 +291,20 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
         providerId: provider.id,
         ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
         reason: hardBlockReason,
+      });
+      return null;
+    }
+
+    // At-capacity providers are skipped so routing spills over to the next
+    // eligible provider in the tier (and across tiers when cross-tier fallback
+    // is enabled). They are recorded for FIFO queueing when all are full.
+    const capacityReason = concurrencyCapacityReason(provider, input.activeConcurrencyMap);
+    if (capacityReason) {
+      atCapacityCandidates.push({ provider, modelId: effectiveModelId, tier });
+      skipped.push({
+        providerId: provider.id,
+        ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
+        reason: capacityReason,
       });
       return null;
     }
@@ -299,6 +375,7 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
     modelId: '',
     tier: requestedTier,
     requestedTier,
+    ...(atCapacityCandidates.length > 0 ? { atCapacityCandidates } : {}),
     skipped,
   };
 }
@@ -316,6 +393,7 @@ export class ModelRouter {
     routingOverride?: string | null;
     excludeProviderIds?: string[];
     excludeTargets?: string[];
+    activeConcurrencyMap?: Map<string, number> | Record<string, number>;
     now?: Date;
   }): Promise<SelectProviderResult> {
     const now = options.now ?? new Date();
@@ -334,6 +412,7 @@ export class ModelRouter {
       excludeProviderIds: options.excludeProviderIds,
       excludeTargets: options.excludeTargets,
       dailyUsageMap,
+      activeConcurrencyMap: options.activeConcurrencyMap,
       now,
     });
   }
