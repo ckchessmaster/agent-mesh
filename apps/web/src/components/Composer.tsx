@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { normalizeSessionMode, type Attachment, type SessionMode } from '@agentmesh/shared';
+import {
+  normalizeSessionMode,
+  type Attachment,
+  type SessionContextUsage,
+  type SessionMode,
+} from '@agentmesh/shared';
 import {
   ChevronDown,
   Cpu,
@@ -36,6 +41,14 @@ import {
   resolveRoutingLabel,
   type PendingAttachment,
 } from '../utils/composer';
+import { formatUsd } from '../utils/format';
+import {
+  contextUsageFillRatio,
+  contextUsageTone,
+  formatContextTokens,
+  formatContextUsageLabel,
+  hasContextUsage,
+} from '../utils/context-usage';
 
 export interface ComposerProps {
   session: SessionDto | null;
@@ -45,6 +58,7 @@ export interface ComposerProps {
   projects?: ProjectDto[];
   availableRunnerLabels?: string[];
   isRunning: boolean;
+  contextUsage?: SessionContextUsage | null;
   latestShipRun?: ShipRunDto | null;
   canExecutePlan?: boolean;
   onExecutePlan?: () => Promise<void>;
@@ -83,6 +97,39 @@ const MODE_CHIPS: Array<{
     icon: 'chat',
   },
 ];
+
+function contextToneClasses(tone: 'ok' | 'warn' | 'danger' | null): {
+  border: string;
+  track: string;
+  fill: string;
+} {
+  switch (tone) {
+    case 'ok':
+      return {
+        border: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400',
+        track: 'bg-emerald-500/20',
+        fill: 'bg-emerald-400',
+      };
+    case 'warn':
+      return {
+        border: 'border-amber-500/45 bg-amber-500/15 text-amber-300',
+        track: 'bg-amber-500/20',
+        fill: 'bg-amber-400',
+      };
+    case 'danger':
+      return {
+        border: 'border-rose-500/45 bg-rose-500/15 text-rose-300',
+        track: 'bg-rose-500/20',
+        fill: 'bg-rose-400',
+      };
+    default:
+      return {
+        border: 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]',
+        track: 'bg-[var(--bg-subtle)]',
+        fill: 'bg-indigo-400',
+      };
+  }
+}
 
 function healthDotClass(
   healthState?: string,
@@ -179,6 +226,7 @@ export function Composer({
   projects = [],
   availableRunnerLabels = [],
   isRunning,
+  contextUsage = null,
   latestShipRun = null,
   canExecutePlan = false,
   onExecutePlan,
@@ -201,6 +249,7 @@ export function Composer({
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [labelsMenuOpen, setLabelsMenuOpen] = useState(false);
+  const [contextMenuOpen, setContextMenuOpen] = useState(false);
   const [labelInput, setLabelInput] = useState('');
   const [savingLabels, setSavingLabels] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -224,19 +273,21 @@ export function Composer({
     return () => observer.disconnect();
   }, [text]);
 
-  // Close model & labels menus on outside pointerdown / Escape
+  // Close model, labels & context menus on outside pointerdown / Escape
   useEffect(() => {
-    if (!modelMenuOpen && !labelsMenuOpen) return;
+    if (!modelMenuOpen && !labelsMenuOpen && !contextMenuOpen) return;
     const onDocPointerDown = (e: PointerEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setModelMenuOpen(false);
         setLabelsMenuOpen(false);
+        setContextMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setModelMenuOpen(false);
         setLabelsMenuOpen(false);
+        setContextMenuOpen(false);
       }
     };
     document.addEventListener('pointerdown', onDocPointerDown);
@@ -245,7 +296,7 @@ export function Composer({
       document.removeEventListener('pointerdown', onDocPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [modelMenuOpen, labelsMenuOpen]);
+  }, [modelMenuOpen, labelsMenuOpen, contextMenuOpen]);
 
   // Cleanup preview object URLs on unmount
   const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
@@ -417,6 +468,15 @@ export function Composer({
 
   const routingOptions = buildRoutingOptions(providerStatuses, policy);
   const currentRoutingLabel = resolveRoutingLabel(session.routingOverride, providerStatuses);
+  const contextRatio = contextUsage ? contextUsageFillRatio(contextUsage) : null;
+  const contextTone = contextUsage ? contextUsageTone(contextUsage) : null;
+  const contextClasses = contextToneClasses(contextTone);
+  const contextTotalTokens = contextUsage
+    ? contextUsage.totalInputTokens +
+      contextUsage.totalOutputTokens +
+      contextUsage.totalCacheReadTokens +
+      contextUsage.totalCacheWriteTokens
+    : 0;
   const sessionProjectLabels =
     projects.find((p) => p.id === session.projectId)?.requiredLabels ?? [];
   const sessionLabels = session.requiredLabels ?? [];
@@ -610,6 +670,31 @@ export function Composer({
               <span className="max-w-[130px] truncate">{currentRoutingLabel}</span>
               <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
             </button>
+
+            {/* Context Usage Meter Pill */}
+            {hasContextUsage(contextUsage) && contextUsage && (
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenuOpen((prev) => !prev);
+                  setModelMenuOpen(false);
+                  setLabelsMenuOpen(false);
+                }}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition hover:opacity-90 ${contextClasses.border}`}
+                title="Session context usage"
+                aria-label="Session context usage"
+              >
+                {contextRatio !== null && (
+                  <span className={`h-1.5 w-10 overflow-hidden rounded-full ${contextClasses.track}`}>
+                    <span
+                      className={`block h-full rounded-full ${contextClasses.fill}`}
+                      style={{ width: `${Math.max(2, Math.round(contextRatio * 100))}%` }}
+                    />
+                  </span>
+                )}
+                <span>{formatContextUsageLabel(contextUsage)}</span>
+              </button>
+            )}
 
             {/* Homelab K8s (RO) Context Toggle */}
             <button
@@ -855,6 +940,78 @@ export function Composer({
                       })}
                   </>
                 )}
+              </div>
+            </div>
+          )}
+
+          {contextMenuOpen && hasContextUsage(contextUsage) && contextUsage && (
+            <div className="absolute bottom-full right-0 z-30 mb-2 w-72 max-w-[calc(100vw-1.25rem)] overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 shadow-2xl">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Context Usage
+                </span>
+                {contextUsage.model && (
+                  <span
+                    className="max-w-[150px] truncate text-[10px] text-[var(--text-secondary)]"
+                    title={contextUsage.model}
+                  >
+                    {contextUsage.model}
+                  </span>
+                )}
+              </div>
+
+              <div className="mb-1 flex items-center justify-between text-[11px]">
+                <span className="font-medium text-[var(--text-primary)]">
+                  {formatContextTokens(contextUsage.currentContextTokens)} tokens in context
+                </span>
+                {contextRatio !== null && contextUsage.contextWindowTokens && (
+                  <span className="text-[var(--text-secondary)]">
+                    {Math.round(contextRatio * 100)}% of {formatContextTokens(contextUsage.contextWindowTokens)}
+                  </span>
+                )}
+              </div>
+              {contextRatio !== null ? (
+                <div className={`mb-3 h-1.5 w-full overflow-hidden rounded-full ${contextClasses.track}`}>
+                  <div
+                    className={`h-full rounded-full ${contextClasses.fill}`}
+                    style={{ width: `${Math.max(2, Math.round(contextRatio * 100))}%` }}
+                  />
+                </div>
+              ) : (
+                <div className="mb-3" />
+              )}
+
+              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-1.5">
+                  <div className="text-[var(--text-muted)]">Input</div>
+                  <div className="font-mono text-[var(--text-primary)]">
+                    {formatContextTokens(contextUsage.lastInputTokens)}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-1.5">
+                  <div className="text-[var(--text-muted)]">Output</div>
+                  <div className="font-mono text-[var(--text-primary)]">
+                    {formatContextTokens(contextUsage.lastOutputTokens)}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-1.5">
+                  <div className="text-[var(--text-muted)]">Cache read</div>
+                  <div className="font-mono text-[var(--text-primary)]">
+                    {formatContextTokens(contextUsage.lastCacheReadTokens)}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-1.5">
+                  <div className="text-[var(--text-muted)]">Cache write</div>
+                  <div className="font-mono text-[var(--text-primary)]">
+                    {formatContextTokens(contextUsage.lastCacheWriteTokens)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-2 border-t border-[var(--border-subtle)] pt-2 text-[10px] text-[var(--text-muted)]">
+                Session: {formatContextTokens(contextTotalTokens)} tokens across{' '}
+                {contextUsage.turnCount} turn{contextUsage.turnCount === 1 ? '' : 's'}
+                {contextUsage.totalCostUsd > 0 && ` · est. ${formatUsd(contextUsage.totalCostUsd)}`}
               </div>
             </div>
           )}

@@ -304,4 +304,76 @@ describe('streamReducer', () => {
       detail: 'Branched from origin/main',
     });
   });
+
+  it('accumulates live context usage from usage_recorded events', () => {
+    let state = createInitialStreamState();
+    expect(state.contextUsage).toBeNull();
+
+    state = applyStreamEvent(state, {
+      type: 'usage_recorded',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      accountId: 'copilot',
+      harness: 'claude',
+      tier: 'medium',
+      model: 'claude-sonnet-4.5',
+      inputTokens: 1200,
+      outputTokens: 340,
+      cacheReadTokens: 40000,
+      cacheWriteTokens: 2000,
+      contextTokens: 43520,
+      contextWindowTokens: 200000,
+      estimatedCostUsd: 0.05,
+      durationMs: 900,
+    });
+
+    expect(state.lastUsage).toMatchObject({
+      inputTokens: 1200,
+      outputTokens: 340,
+      cacheReadTokens: 40000,
+      cacheWriteTokens: 2000,
+      contextTokens: 43520,
+      contextWindowTokens: 200000,
+    });
+    expect(state.contextUsage).toMatchObject({
+      currentContextTokens: 43520,
+      contextWindowTokens: 200000,
+      lastInputTokens: 1200,
+      lastOutputTokens: 340,
+      lastCacheReadTokens: 40000,
+      lastCacheWriteTokens: 2000,
+      totalInputTokens: 1200,
+      totalOutputTokens: 340,
+      totalCacheReadTokens: 40000,
+      totalCacheWriteTokens: 2000,
+      turnCount: 1,
+      model: 'claude-sonnet-4.5',
+      providerId: 'copilot',
+      updatedAt: TS,
+    });
+
+    // Second turn accumulates totals and refreshes the latest snapshot
+    state = applyStreamEvent(state, {
+      type: 'usage_recorded',
+      sessionId: 's1',
+      turnId: 't2',
+      timestamp: '2026-12-01T15:05:00.000Z',
+      accountId: 'copilot',
+      harness: 'claude',
+      tier: 'medium',
+      model: 'claude-sonnet-4.5',
+      inputTokens: 800,
+      outputTokens: 160,
+      estimatedCostUsd: 0.03,
+    });
+
+    expect(state.contextUsage!.turnCount).toBe(2);
+    expect(state.contextUsage!.currentContextTokens).toBe(43520);
+    expect(state.contextUsage!.totalInputTokens).toBe(2000);
+    expect(state.contextUsage!.totalOutputTokens).toBe(500);
+    expect(state.contextUsage!.totalCostUsd).toBeCloseTo(0.08, 9);
+    expect(state.contextUsage!.lastInputTokens).toBe(800);
+    expect(state.contextUsage!.updatedAt).toBe('2026-12-01T15:05:00.000Z');
+  });
 });

@@ -343,6 +343,25 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
       ) {
         return;
       }
+
+      // Context-window fill: use harness-reported values when present, otherwise derive
+      // from the prompt-side tokens (input + cache read + cache write).
+      const reportedContextTokens = rec.contextTokens ?? rec.context_tokens;
+      if (typeof reportedContextTokens === 'number' && Number.isFinite(reportedContextTokens)) {
+        usage.contextTokens = Math.max(0, Math.floor(reportedContextTokens));
+      } else if (usage.inputTokens > 0) {
+        usage.contextTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+      }
+      const reportedContextWindow =
+        rec.contextWindow ?? rec.context_window ?? rec.maxContextTokens ?? rec.max_context_tokens;
+      if (
+        typeof reportedContextWindow === 'number' &&
+        Number.isFinite(reportedContextWindow) &&
+        reportedContextWindow > 0
+      ) {
+        usage.contextWindowTokens = Math.floor(reportedContextWindow);
+      }
+
       latestUsage = usage;
       if (!emittedUsage) {
         emittedUsage = true;
@@ -358,6 +377,10 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
           outputTokens: usage.outputTokens,
           cacheReadTokens: usage.cacheReadTokens,
           cacheWriteTokens: usage.cacheWriteTokens,
+          ...(usage.contextTokens !== undefined ? { contextTokens: usage.contextTokens } : {}),
+          ...(usage.contextWindowTokens !== undefined
+            ? { contextWindowTokens: usage.contextWindowTokens }
+            : {}),
           estimatedCostUsd: usage.estimatedCostUsd,
           timestamp: new Date().toISOString(),
         });

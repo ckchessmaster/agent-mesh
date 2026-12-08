@@ -1,0 +1,116 @@
+import { describe, expect, it } from 'vitest';
+import type { UsageLedgerEntryDto } from './usage-store.js';
+import { computeSessionContextUsage } from './usage-store.js';
+
+function makeEntry(overrides: Partial<UsageLedgerEntryDto> = {}): UsageLedgerEntryDto {
+  return {
+    id: overrides.id ?? 'entry-1',
+    sessionId: 'sess-1',
+    providerId: 'copilot',
+    modelId: 'claude-sonnet-4-5',
+    phase: 'implement',
+    inputTokens: 100,
+    outputTokens: 50,
+    cacheReadTokens: 10,
+    cacheWriteTokens: 5,
+    contextTokens: null,
+    contextWindowTokens: null,
+    costUsd: 0.01,
+    durationMs: 100,
+    outcome: 'success',
+    createdAt: '2026-12-08T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+describe('computeSessionContextUsage', () => {
+  it('returns null when the session has no ledger rows', () => {
+    expect(computeSessionContextUsage([])).toBeNull();
+  });
+
+  it('sums cumulative totals across entries regardless of input ordering', () => {
+    const older = makeEntry({
+      id: 'older',
+      createdAt: '2026-12-08T00:00:00.000Z',
+      inputTokens: 100,
+      outputTokens: 40,
+      cacheReadTokens: 1_000,
+      cacheWriteTokens: 100,
+      costUsd: 0.01,
+      contextTokens: 1_100,
+      contextWindowTokens: 200_000,
+    });
+    const newer = makeEntry({
+      id: 'newer',
+      createdAt: '2026-12-08T01:00:00.000Z',
+      inputTokens: 200,
+      outputTokens: 60,
+      cacheReadTokens: 2_000,
+      cacheWriteTokens: 200,
+      costUsd: 0.02,
+      contextTokens: 2_260,
+      contextWindowTokens: 200_000,
+    });
+
+    // Input deliberately newest-first (as UsageLedgerStore.list returns)
+    const usage = computeSessionContextUsage([newer, older]);
+    expect(usage).not.toBeNull();
+    expect(usage!.turnCount).toBe(2);
+    expect(usage!.totalInputTokens).toBe(300);
+    expect(usage!.totalOutputTokens).toBe(100);
+    expect(usage!.totalCacheReadTokens).toBe(3_000);
+    expect(usage!.totalCacheWriteTokens).toBe(300);
+    expect(usage!.totalCostUsd).toBeCloseTo(0.03, 9);
+    expect(usage!.currentContextTokens).toBe(2_260);
+    expect(usage!.contextWindowTokens).toBe(200_000);
+    expect(usage!.lastInputTokens).toBe(200);
+    expect(usage!.lastOutputTokens).toBe(60);
+    expect(usage!.model).toBe('claude-sonnet-4-5');
+    expect(usage!.providerId).toBe('copilot');
+    expect(usage!.updatedAt).toBe('2026-12-08T01:00:00.000Z');
+  });
+
+  it('uses the latest turn that reported a context fill for the current snapshot', () => {
+    const withContext = makeEntry({
+      id: 'ctx',
+      createdAt: '2026-12-08T00:00:00.000Z',
+      inputTokens: 10,
+      outputTokens: 5,
+      contextTokens: 5_000,
+      contextWindowTokens: 200_000,
+    });
+    const withoutContext = makeEntry({
+      id: 'no-ctx',
+      createdAt: '2026-12-08T02:00:00.000Z',
+      inputTokens: 20,
+      outputTokens: 8,
+      contextTokens: null,
+      contextWindowTokens: null,
+    });
+
+    const usage = computeSessionContextUsage([withoutContext, withContext]);
+    expect(usage!.currentContextTokens).toBe(5_000);
+    expect(usage!.contextWindowTokens).toBe(200_000);
+    // last-* breakdown reflects the newest ledger row even without a context fill
+    expect(usage!.lastInputTokens).toBe(20);
+    expect(usage!.lastOutputTokens).toBe(8);
+  });
+
+  it('falls back to the built-in model map when no row reports a context window', () => {
+    const entry = makeEntry({
+      modelId: 'gpt-4o',
+      contextTokens: 12_000,
+      contextWindowTokens: null,
+    });
+    const usage = computeSessionContextUsage([entry]);
+    expect(usage!.contextWindowTokens).toBe(128_000);
+  });
+
+  it('reports zero context and null window for sessions that never reported context', () => {
+    const entry = makeEntry({ modelId: 'mystery-model', contextTokens: null });
+    const usage = computeSessionContextUsage([entry]);
+    expect(usage!.currentContextTokens).toBe(0);
+    expect(usage!.contextWindowTokens).toBeNull();
+    expect(usage!.turnCount).toBe(1);
+  });
+});

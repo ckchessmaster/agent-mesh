@@ -403,6 +403,28 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
               cacheWriteTokens: 0,
               estimatedCostUsd: asNumber(usageRec.estimated_cost_usd ?? usageRec.cost_usd),
             };
+
+            // Context-window fill: prefer harness-reported values, otherwise derive
+            // from prompt-side tokens (input + cache read + cache write).
+            const reportedContextTokens = usageRec.contextTokens ?? usageRec.context_tokens;
+            if (typeof reportedContextTokens === 'number' && Number.isFinite(reportedContextTokens)) {
+              usage.contextTokens = Math.max(0, Math.floor(reportedContextTokens));
+            } else if (usage.inputTokens > 0) {
+              usage.contextTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+            }
+            const reportedContextWindow =
+              usageRec.contextWindow ??
+              usageRec.context_window ??
+              usageRec.maxContextTokens ??
+              usageRec.max_context_tokens;
+            if (
+              typeof reportedContextWindow === 'number' &&
+              Number.isFinite(reportedContextWindow) &&
+              reportedContextWindow > 0
+            ) {
+              usage.contextWindowTokens = Math.floor(reportedContextWindow);
+            }
+
             latestUsage = usage;
             emittedUsage = true;
             emit({
@@ -417,6 +439,10 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
               outputTokens: usage.outputTokens,
               cacheReadTokens: usage.cacheReadTokens,
               cacheWriteTokens: usage.cacheWriteTokens,
+              ...(usage.contextTokens !== undefined ? { contextTokens: usage.contextTokens } : {}),
+              ...(usage.contextWindowTokens !== undefined
+                ? { contextWindowTokens: usage.contextWindowTokens }
+                : {}),
               estimatedCostUsd: usage.estimatedCostUsd,
               timestamp: new Date().toISOString(),
             });

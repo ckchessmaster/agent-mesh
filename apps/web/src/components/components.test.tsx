@@ -491,6 +491,90 @@ describe('UI component render checks', () => {
     expect(modalHtml).toContain('windows');
   });
 
+  it('renders the Composer context meter pill and SideDrawer Context Usage card, and hides persistent memory toggles', () => {
+    const contextUsage = {
+      currentContextTokens: 43_520,
+      contextWindowTokens: 200_000,
+      lastInputTokens: 1_200,
+      lastOutputTokens: 340,
+      lastCacheReadTokens: 40_000,
+      lastCacheWriteTokens: 2_000,
+      totalInputTokens: 10_000,
+      totalOutputTokens: 2_400,
+      totalCacheReadTokens: 120_000,
+      totalCacheWriteTokens: 4_000,
+      totalCostUsd: 0.42,
+      turnCount: 5,
+      model: 'claude-sonnet-4-5',
+      providerId: 'copilot',
+      updatedAt: '2026-12-08T12:00:00.000Z',
+    };
+
+    const composerHtml = renderToStaticMarkup(
+      <Composer
+        session={sampleSession}
+        providerStatuses={[sampleProviderStatus]}
+        isRunning={false}
+        contextUsage={contextUsage}
+        onSend={vi.fn(async () => {})}
+        onChangeMode={vi.fn(async () => {})}
+        onChangeRouting={vi.fn(async () => {})}
+        onToggleHomelab={vi.fn(async () => {})}
+        onCancel={vi.fn(async () => {})}
+      />,
+    );
+    // Compact pill: `43.5k / 200k · 22%`
+    expect(composerHtml).toContain('43.5k / 200k · 22%');
+    expect(composerHtml).toContain('Session context usage');
+
+    const drawerHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="context"
+        onChangeTab={vi.fn()}
+        session={sampleSession}
+        contextUsage={contextUsage}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={null}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(drawerHtml).toContain('Context Usage');
+    expect(drawerHtml).toContain('43.5k / 200k tokens');
+    expect(drawerHtml).toContain('22%');
+    expect(drawerHtml).toContain('claude-sonnet-4-5');
+    expect(drawerHtml).toContain('est. $0.42');
+    // Persistent memory is always on: no opt-in toggle remains in the drawer
+    // or the new-session modal.
+    expect(drawerHtml).not.toContain('Persistent Memory');
+    expect(drawerHtml).not.toContain('agentmesh-memory');
+
+    const modalHtml = renderToStaticMarkup(
+      <NewSessionModal
+        projects={[]}
+        defaultProjectId={null}
+        repos={[sampleRepo]}
+        defaultRepoId={sampleRepo.id}
+        providerStatuses={[sampleProviderStatus]}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onRequestAddRepo={vi.fn()}
+      />,
+    );
+    expect(modalHtml).not.toContain('Enable Persistent Memory');
+  });
+
   it('renders SideDrawer Ship stepper and Spec Approve & Execute Plan card', () => {
     const shipStatus: ShipStatusResponse = {
       shipRun: {

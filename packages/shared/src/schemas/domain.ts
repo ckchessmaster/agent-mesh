@@ -734,6 +734,32 @@ export const UsageLedgerEntrySchema = z.object({
 });
 export type UsageLedgerEntry = z.infer<typeof UsageLedgerEntrySchema>;
 
+/**
+ * Per-session context-window snapshot + cumulative usage totals derived from
+ * the session's usage ledger. Powers the Composer context pill and the
+ * SideDrawer "Context Usage" card.
+ */
+export const SessionContextUsageSchema = z.object({
+  /** Context tokens used by the most recent turn that reported a context fill. */
+  currentContextTokens: z.number().int().nonnegative(),
+  /** Effective context-window limit (harness-reported, provider override, or built-in map). */
+  contextWindowTokens: z.number().int().positive().nullable(),
+  lastInputTokens: z.number().int().nonnegative(),
+  lastOutputTokens: z.number().int().nonnegative(),
+  lastCacheReadTokens: z.number().int().nonnegative(),
+  lastCacheWriteTokens: z.number().int().nonnegative(),
+  totalInputTokens: z.number().int().nonnegative(),
+  totalOutputTokens: z.number().int().nonnegative(),
+  totalCacheReadTokens: z.number().int().nonnegative(),
+  totalCacheWriteTokens: z.number().int().nonnegative(),
+  totalCostUsd: z.number().nonnegative(),
+  turnCount: z.number().int().nonnegative(),
+  model: z.string().nullable(),
+  providerId: z.string().nullable(),
+  updatedAt: z.string().datetime().nullable(),
+});
+export type SessionContextUsage = z.infer<typeof SessionContextUsageSchema>;
+
 export const ShipRunSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),

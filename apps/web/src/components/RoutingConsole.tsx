@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_OPENROUTER_ANTHROPIC_BASE_URL,
   DEFAULT_OPENROUTER_OPENAI_BASE_URL,
@@ -71,6 +71,7 @@ import {
   formatUsd,
 } from '../utils/format';
 import { resolveProvider } from '../utils/providers';
+import { getTimezoneOptions } from '../utils/timezones';
 import { CliLoginModal } from './CliLoginModal';
 import { RunnersPanel, type RunnerTokenOverridesPatch } from './RunnersPanel';
 
@@ -2243,6 +2244,9 @@ export function ProviderFormModal({
   const [maxConcurrentTurns, setMaxConcurrentTurns] = useState(
     provider?.maxConcurrentTurns != null ? String(provider.maxConcurrentTurns) : '',
   );
+  const [contextWindowTokens, setContextWindowTokens] = useState(
+    provider?.contextWindowTokens != null ? String(provider.contextWindowTokens) : '',
+  );
   const [quotaCommand, setQuotaCommand] = useState(provider?.quotaConfigJson?.quotaCommand ?? '');
   const [quotaRegex, setQuotaRegex] = useState(provider?.quotaConfigJson?.quotaRegex ?? '');
   const [baseUrl, setBaseUrl] = useState(
@@ -2278,6 +2282,8 @@ export function ProviderFormModal({
   const [timezone, setTimezone] = useState(
     provider?.scheduleJson[0]?.timezone ?? 'America/Toronto',
   );
+  const savedTimezone = provider?.scheduleJson[0]?.timezone ?? null;
+  const timezoneOptions = useMemo(() => getTimezoneOptions(savedTimezone), [savedTimezone]);
   const [startHour, setStartHour] = useState(provider?.scheduleJson[0]?.startHour ?? 8);
   const [endHour, setEndHour] = useState(provider?.scheduleJson[0]?.endHour ?? 17);
   const [saving, setSaving] = useState(false);
@@ -2520,6 +2526,9 @@ export function ProviderFormModal({
     const parsedMaxConcurrentTurns =
       maxConcurrentTurns.trim() !== '' ? Number(maxConcurrentTurns.trim()) : null;
 
+    const parsedContextWindowTokens =
+      contextWindowTokens.trim() !== '' ? Math.round(Number(contextWindowTokens.trim())) : null;
+
     try {
       if (isEdit && provider) {
         const updateCredentials =
@@ -2541,6 +2550,7 @@ export function ProviderFormModal({
           commandPrefix: effectiveCommandPrefix,
           maxAutopilotContinues: parsedMaxAutopilotContinues,
           maxConcurrentTurns: parsedMaxConcurrentTurns,
+          contextWindowTokens: parsedContextWindowTokens,
           baseUrl: effectiveBaseUrl,
           scheduleJson,
           quotaConfigJson,
@@ -2571,6 +2581,9 @@ export function ProviderFormModal({
             : {}),
           ...(parsedMaxConcurrentTurns != null
             ? { maxConcurrentTurns: parsedMaxConcurrentTurns }
+            : {}),
+          ...(parsedContextWindowTokens != null
+            ? { contextWindowTokens: parsedContextWindowTokens }
             : {}),
           baseUrl: effectiveBaseUrl,
           scheduleJson,
@@ -2992,6 +3005,26 @@ export function ProviderFormModal({
             </span>
           </label>
 
+          <label className="block">
+            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+              Context Window (tokens, optional)
+            </span>
+            <input
+              type="number"
+              min={1024}
+              max={10_000_000}
+              step={1}
+              value={contextWindowTokens}
+              onChange={(e) => setContextWindowTokens(e.target.value)}
+              placeholder="Auto (by model)"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+            />
+            <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+              Overrides the context-window limit used by the session context meter. Leave blank to
+              resolve automatically from the model (or the value reported by the CLI harness).
+            </span>
+          </label>
+
           {providerKind !== 'cli' && (
             <label className="block">
               <span className="mb-1 block font-medium text-[var(--text-secondary)]">
@@ -3287,12 +3320,27 @@ export function ProviderFormModal({
                 </label>
                 <label>
                   <span className="mb-1 block text-[10px] text-[var(--text-muted)]">Timezone</span>
-                  <input
-                    type="text"
+                  <select
                     value={timezone}
                     onChange={(e) => setTimezone(e.target.value)}
+                    aria-label="Business hours timezone"
                     className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-base sm:py-1 sm:text-xs"
-                  />
+                  >
+                    <optgroup label="Common">
+                      {timezoneOptions.common.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label="All Timezones">
+                      {timezoneOptions.all.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  </select>
                 </label>
               </div>
             )}

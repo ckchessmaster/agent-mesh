@@ -202,6 +202,102 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(types).toContain('turn_completed');
   });
 
+  it('claude adapter: derives contextTokens from the last assistant step and contextWindowTokens from result.modelUsage', async () => {
+    const stubBin = await writeStubCli(
+      binDir,
+      'fake-claude-ctx',
+      `
+      const lines = [
+        { type: 'system', subtype: 'init', session_id: 'claude-sess-ctx' },
+        {
+          type: 'assistant',
+          session_id: 'claude-sess-ctx',
+          message: {
+            content: [{ type: 'text', text: 'Step one.' }],
+            usage: {
+              input_tokens: 1000,
+              output_tokens: 120,
+              cache_read_input_tokens: 30000,
+              cache_creation_input_tokens: 2000,
+            },
+          },
+        },
+        {
+          type: 'assistant',
+          session_id: 'claude-sess-ctx',
+          message: {
+            content: [{ type: 'text', text: 'Step two.' }],
+            usage: {
+              input_tokens: 500,
+              output_tokens: 180,
+              cache_read_input_tokens: 34500,
+              cache_creation_input_tokens: 0,
+            },
+          },
+        },
+        {
+          type: 'result',
+          subtype: 'success',
+          session_id: 'claude-sess-ctx',
+          result: 'Step two.',
+          duration_ms: 900,
+          total_cost_usd: 0.02,
+          usage: {
+            input_tokens: 1500,
+            output_tokens: 300,
+            cache_read_input_tokens: 64500,
+            cache_creation_input_tokens: 2000,
+          },
+          modelUsage: {
+            'claude-sonnet-4-5': {
+              inputTokens: 1500,
+              outputTokens: 300,
+              cacheReadInputTokens: 64500,
+              cacheCreationInputTokens: 2000,
+              contextWindow: 200000,
+            },
+          },
+        },
+      ];
+      for (const l of lines) process.stdout.write(JSON.stringify(l) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stubBin },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const req = makeTurnRequest(worktreeDir, { harness: 'claude' });
+
+    const result = await executor.executeTurn(
+      req,
+      (e) => {
+        RunnerTurnEventSchema.parse(e);
+        events.push(e);
+      },
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('completed');
+    // Aggregate turn usage from `result.usage`, but context fill from the LAST assistant step
+    // (500 + 34500 + 0 = 35000), plus the harness-reported context window.
+    expect(result.usage).toEqual({
+      inputTokens: 1500,
+      outputTokens: 300,
+      cacheReadTokens: 64500,
+      cacheWriteTokens: 2000,
+      estimatedCostUsd: 0.02,
+      contextTokens: 35000,
+      contextWindowTokens: 200000,
+    });
+
+    const usageEvents = events.filter((e) => e.type === 'usage_recorded');
+    expect(usageEvents).toHaveLength(1);
+    expect(usageEvents[0]).toMatchObject({ contextTokens: 35000, contextWindowTokens: 200000 });
+  });
+
   it('codex adapter: parses thread.started, item.completed, turn.completed and passes resume + OPENAI_BASE_URL', async () => {
     const captureFile = path.join(rootDir, 'codex-capture.json');
     const stubBin = await writeStubCli(
@@ -263,6 +359,8 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       cacheReadTokens: 200,
       cacheWriteTokens: 0,
       estimatedCostUsd: 0,
+      // Derived from prompt-side tokens when the harness reports no explicit context fill
+      contextTokens: 1100,
     });
 
     const captured = JSON.parse(await fs.readFile(captureFile, 'utf8'));

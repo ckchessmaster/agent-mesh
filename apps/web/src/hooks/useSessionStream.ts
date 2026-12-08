@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type { RunnerTurnEvent } from '@agentmesh/shared';
 import { apiClient } from '../api/client';
 import {
@@ -26,11 +26,17 @@ export interface UseSessionStreamCallbacks {
 
 type ReducerAction =
   | { type: 'reset' }
+  | { type: 'reset_context_usage' }
   | { type: 'event'; event: RunnerTurnEvent };
 
 function reducer(state: LiveStreamState, action: ReducerAction): LiveStreamState {
   if (action.type === 'reset') {
     return createInitialStreamState();
+  }
+  if (action.type === 'reset_context_usage') {
+    // The server-hydrated snapshot now includes every turn recorded so far,
+    // so the live SSE accumulator starts over to avoid double-counting.
+    return state.contextUsage === null ? state : { ...state, contextUsage: null };
   }
   return applyStreamEvent(state, action.event);
 }
@@ -190,8 +196,13 @@ export function useSessionStream(
     };
   }, [sessionId, token]);
 
+  const resetContextUsage = useCallback(() => {
+    dispatch({ type: 'reset_context_usage' });
+  }, []);
+
   return {
     streamState: state,
     connectionState,
+    resetContextUsage,
   };
 }

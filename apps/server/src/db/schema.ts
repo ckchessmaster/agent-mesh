@@ -124,6 +124,7 @@ export const providerAccounts = pgTable(
     commandPrefix: jsonb('command_prefix').$type<string[]>().notNull().default([]),
     maxAutopilotContinues: integer('max_autopilot_continues'),
     maxConcurrentTurns: integer('max_concurrent_turns'),
+    contextWindowTokens: integer('context_window_tokens'),
     companionId: text('companion_id').references(() => cliCompanions.id, {
       onDelete: 'set null',
     }),
@@ -350,6 +351,10 @@ export const usageLedger = pgTable(
     phase: text('phase').$type<SessionPhase>().notNull(),
     inputTokens: integer('input_tokens').notNull().default(0),
     outputTokens: integer('output_tokens').notNull().default(0),
+    cacheReadTokens: integer('cache_read_tokens').notNull().default(0),
+    cacheWriteTokens: integer('cache_write_tokens').notNull().default(0),
+    contextTokens: integer('context_tokens'),
+    contextWindowTokens: integer('context_window_tokens'),
     costUsd: doublePrecision('cost_usd').notNull().default(0),
     durationMs: integer('duration_ms').notNull().default(0),
     outcome: text('outcome').notNull().default('success'),

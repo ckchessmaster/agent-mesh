@@ -70,6 +70,17 @@ function parseUsageRecord(raw: unknown, costUsd?: number): TurnUsageSummary | nu
   };
 }
 
+function contextWindowFromRecord(rec: JsonRecord | null): number | null {
+  if (!rec) return null;
+  for (const key of ['contextWindow', 'context_window', 'maxContextTokens', 'max_context_tokens']) {
+    const value = rec[key];
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      return Math.floor(value);
+    }
+  }
+  return null;
+}
+
 /**
  * Claude Code CLI harness adapter (`claude -p --output-format stream-json --verbose`).
  * Also supports custom `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`/`ANTHROPIC_API_KEY`
@@ -194,6 +205,11 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
     let externalSessionId: string | null = request.externalSessionId ?? null;
     let latestUsage: TurnUsageSummary | undefined;
     let emittedUsage = false;
+    // True context-window fill comes from the LAST assistant step (input + cache read +
+    // cache creation): `result.usage` aggregates every tool-use round trip in a turn,
+    // while the final assistant step reflects what was actually sent to the model.
+    let lastStepContextTokens: number | null = null;
+    let reportedContextWindowTokens: number | null = null;
     let resultText: string | undefined;
     let errorMessage: string | null = null;
     let sawStreamDeltas = false;
@@ -238,8 +254,19 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       });
     };
 
+    const withContextUsage = (usage: TurnUsageSummary): TurnUsageSummary => ({
+      ...usage,
+      ...(lastStepContextTokens !== null && lastStepContextTokens > 0
+        ? { contextTokens: lastStepContextTokens }
+        : {}),
+      ...(reportedContextWindowTokens !== null
+        ? { contextWindowTokens: reportedContextWindowTokens }
+        : {}),
+    });
+
     const emitUsageOnce = (usage: TurnUsageSummary, durationMs?: number) => {
-      latestUsage = usage;
+      const enriched = withContextUsage(usage);
+      latestUsage = enriched;
       if (emittedUsage) {
         return;
       }
@@ -252,11 +279,15 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
         harness: this.harness,
         tier: request.tier,
         model: request.model,
-        inputTokens: usage.inputTokens,
-        outputTokens: usage.outputTokens,
-        cacheReadTokens: usage.cacheReadTokens,
-        cacheWriteTokens: usage.cacheWriteTokens,
-        estimatedCostUsd: usage.estimatedCostUsd,
+        inputTokens: enriched.inputTokens,
+        outputTokens: enriched.outputTokens,
+        cacheReadTokens: enriched.cacheReadTokens,
+        cacheWriteTokens: enriched.cacheWriteTokens,
+        ...(enriched.contextTokens !== undefined ? { contextTokens: enriched.contextTokens } : {}),
+        ...(enriched.contextWindowTokens !== undefined
+          ? { contextWindowTokens: enriched.contextWindowTokens }
+          : {}),
+        estimatedCostUsd: enriched.estimatedCostUsd,
         ...(durationMs !== undefined ? { durationMs } : {}),
         timestamp: new Date().toISOString(),
       });
@@ -419,6 +450,11 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
           const usage = parseUsageRecord(message.usage ?? root.usage);
           if (usage) {
             latestUsage = usage;
+            const stepContextTokens =
+              usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+            if (stepContextTokens > 0) {
+              lastStepContextTokens = stepContextTokens;
+            }
           }
           return;
         }
@@ -457,6 +493,26 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
             typeof root.duration_ms === 'number' && root.duration_ms >= 0
               ? Math.floor(root.duration_ms)
               : undefined;
+
+          // Claude CLI reports per-model usage on `result.modelUsage`; newer versions
+          // include the model's context-window limit there. Fall back to top-level keys.
+          if (reportedContextWindowTokens === null) {
+            const modelUsage = asRecord(root.modelUsage);
+            if (modelUsage) {
+              for (const value of Object.values(modelUsage)) {
+                const reported = contextWindowFromRecord(asRecord(value));
+                if (reported !== null) {
+                  reportedContextWindowTokens = reported;
+                  break;
+                }
+              }
+            }
+            if (reportedContextWindowTokens === null) {
+              reportedContextWindowTokens =
+                contextWindowFromRecord(root) ?? contextWindowFromRecord(asRecord(root.usage));
+            }
+          }
+
           const usage = parseUsageRecord(root.usage, costRaw);
           if (usage) {
             emitUsageOnce(usage, durationMs);
