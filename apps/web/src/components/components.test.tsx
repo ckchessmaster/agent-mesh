@@ -1610,6 +1610,68 @@ describe('UI component render checks', () => {
     expect(claudeModalHtml).not.toContain('Max Autopilot Continues');
   });
 
+  it('renders Max Concurrent Turns field in ProviderFormModal for all provider kinds', () => {
+    const claudeModalHtml = renderToStaticMarkup(
+      <ProviderFormModal
+        provider={{
+          ...sampleProviderStatus.provider,
+          harnessType: 'claude',
+          maxConcurrentTurns: 3,
+        }}
+        cliAuthStatus={null}
+        onOpenCliLogin={vi.fn()}
+        onClose={vi.fn()}
+        onSaved={vi.fn(async () => {})}
+      />,
+    );
+    expect(claudeModalHtml).toContain('Max Concurrent Turns (optional)');
+    expect(claudeModalHtml).toContain('value="3"');
+    expect(claudeModalHtml).toContain('placeholder="Unlimited"');
+
+    // Blank value renders as "Unlimited" placeholder for new providers too
+    const createModalHtml = renderToStaticMarkup(
+      <ProviderFormModal
+        provider={null}
+        cliAuthStatus={null}
+        onOpenCliLogin={vi.fn()}
+        onClose={vi.fn()}
+        onSaved={vi.fn(async () => {})}
+      />,
+    );
+    expect(createModalHtml).toContain('Max Concurrent Turns (optional)');
+  });
+
+  it('renders live concurrency badge on provider cards in RoutingConsole', () => {
+    const withConcurrency: ProviderStatusItem = {
+      ...sampleProviderStatus,
+      concurrency: { activeTurns: 1, maxConcurrentTurns: 2, queuedTurns: 1 },
+    };
+
+    const html = renderToStaticMarkup(
+      <RoutingConsole
+        providerStatuses={[withConcurrency]}
+        policy={samplePolicy}
+        workHoursOverride="auto"
+        onChangeWorkHours={vi.fn(async () => {})}
+        onRefreshAll={vi.fn(async () => {})}
+      />,
+    );
+
+    expect(html).toContain('1 / 2 active · 1 queued');
+
+    // No badge when the server does not report concurrency data
+    const plainHtml = renderToStaticMarkup(
+      <RoutingConsole
+        providerStatuses={[sampleProviderStatus]}
+        policy={samplePolicy}
+        workHoursOverride="auto"
+        onChangeWorkHours={vi.fn(async () => {})}
+        onRefreshAll={vi.fn(async () => {})}
+      />,
+    );
+    expect(plainHtml).not.toContain(' active');
+  });
+
   it('renders CompanionFormModal models/health commands and ProviderFormModal custom discovery hints', () => {
     const sampleCompanion: CliCompanionDto = {
       id: 'comp-1',

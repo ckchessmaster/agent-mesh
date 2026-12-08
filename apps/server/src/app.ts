@@ -63,6 +63,7 @@ import {
   InMemoryRoutingPolicyStore,
 } from './routing/policy-store.js';
 import type { RoutingPolicyStore } from './routing/policy-store.js';
+import { ProviderConcurrencyLimiter } from './routing/provider-concurrency.js';
 import {
   DrizzleProviderAccountStore,
   InMemoryProviderAccountStore,
@@ -126,6 +127,7 @@ export interface AppContext {
   policyStore: RoutingPolicyStore;
   usageStore: UsageLedgerStore;
   quotaHealth: QuotaHealthTracker;
+  providerConcurrency: ProviderConcurrencyLimiter;
   openRouterPoller: OpenRouterBalancePoller;
   providerQuotaService: ProviderQuotaService;
   runnerTokenStore: RunnerTokenStore;
@@ -159,6 +161,7 @@ export interface AppDependencies {
   policyStore?: RoutingPolicyStore;
   usageStore?: UsageLedgerStore;
   quotaHealth?: QuotaHealthTracker;
+  providerConcurrency?: ProviderConcurrencyLimiter;
   openRouterPoller?: OpenRouterBalancePoller;
   providerQuotaService?: ProviderQuotaService;
   runnerTokenStore?: RunnerTokenStore;
@@ -349,6 +352,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   let shipRunnerRef: ShipRunner | undefined = deps.shipRunner;
   const resolvedRunnerDispatcher = deps.runnerDispatcher ?? runnerHub;
 
+  const providerConcurrency =
+    deps.providerConcurrency ?? new ProviderConcurrencyLimiter();
+
   const sessionOrchestrator =
     deps.sessionOrchestrator ??
     new SessionOrchestrator({
@@ -362,6 +368,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       policyStore,
       usageStore,
       quotaHealth,
+      providerConcurrency,
       runnerDispatcher: resolvedRunnerDispatcher,
       eventBus: sessionEventBus,
       webPushService,
@@ -421,6 +428,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     policyStore,
     usageStore,
     quotaHealth,
+    providerConcurrency,
     openRouterPoller,
     providerQuotaService,
     runnerTokenStore,
@@ -532,6 +540,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     policyStore,
     usageStore,
     quotaHealth,
+    providerConcurrency,
     openRouterPoller,
     providerQuotaService,
     runnerHub,

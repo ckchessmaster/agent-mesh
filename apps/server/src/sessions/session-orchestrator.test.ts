@@ -2848,3 +2848,446 @@ describe('Session memory context dispatch', () => {
     await app.close();
   });
 });
+
+describe('Per-provider max concurrency (queueing, spillover, cancellation)', () => {
+  const headers = { authorization: 'Bearer test-api-key' };
+
+  function createGate() {
+    let release!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return { promise, release };
+  }
+
+  async function fetchSessionStatus(
+    app: Awaited<ReturnType<typeof buildApp>>,
+    sessionId: string,
+  ): Promise<string> {
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    return res.json().session.status as string;
+  }
+
+  async function waitForSessionStatus(
+    app: Awaited<ReturnType<typeof buildApp>>,
+    sessionId: string,
+    expected: string,
+  ): Promise<void> {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      if ((await fetchSessionStatus(app, sessionId)) === expected) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`Timed out waiting for session ${sessionId} to reach status "${expected}"`);
+  }
+
+  async function waitForDispatchCount(
+    mockRunner: MockRunnerDispatcher,
+    count: number,
+  ): Promise<void> {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && mockRunner.dispatches.length < count) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(mockRunner.dispatches.length).toBeGreaterThanOrEqual(count);
+  }
+
+  function completedResult(input: ServerDispatchTurnInput): RunnerTurnResultMessage {
+    return {
+      type: 'turn_result',
+      requestId: 'req-concurrency',
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      status: 'completed',
+      finalText: 'done',
+      durationMs: 10,
+    };
+  }
+
+  it('queues pinned turns at a full provider FIFO, emits session_notice, and dispatches when a slot frees', async () => {
+    const gate = createGate();
+    let blockerDispatched!: () => void;
+    const blockerReady = new Promise<void>((resolve) => {
+      blockerDispatched = resolve;
+    });
+
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      if (input.prompt.includes('Task A')) {
+        blockerDispatched();
+        await gate.promise;
+      }
+      return completedResult(input);
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const capRes = await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/spence-qwen',
+      headers,
+      payload: { maxConcurrentTurns: 1 },
+    });
+    expect(capRes.statusCode).toBe(200);
+    expect(capRes.json().provider.maxConcurrentTurns).toBe(1);
+
+    // Session A pinned to spence-qwen holds the only slot
+    const aRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Concurrency A',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'spence-qwen',
+        initialMessage: 'Task A',
+      },
+    });
+    expect(aRes.statusCode).toBe(201);
+    const sessionA = aRes.json().session.id;
+    await blockerReady;
+
+    // Session B pinned to the same provider must queue. Create it first, then
+    // subscribe, then send the message so the queue notice is deterministically
+    // captured (a concurrent initialMessage dispatch could emit before we
+    // attach).
+    const bRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Concurrency B',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'spence-qwen',
+      },
+    });
+    const sessionB = bRes.json().session.id;
+
+    const notices: RunnerTurnEvent[] = [];
+    const unsubscribe = app.ctx.sessionEventBus.subscribe(sessionB, (envelope) => {
+      notices.push(envelope.event);
+    });
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionB}/messages`,
+      headers,
+      payload: { content: 'Task B' },
+    });
+
+    await waitForSessionStatus(app, sessionB, 'queued');
+
+    // B has NOT been dispatched yet; the limiter reports the queued waiter
+    expect(mockRunner.dispatches).toHaveLength(1);
+    expect(app.ctx.providerConcurrency.getSnapshot('spence-qwen', 1)).toEqual({
+      activeTurns: 1,
+      maxConcurrentTurns: 1,
+      queuedTurns: 1,
+    });
+
+    const notice = notices.find((event) => event.type === 'session_notice');
+    expect(notice).toBeTruthy();
+    expect(notice && notice.type === 'session_notice' ? notice.summary : '').toContain(
+      'Waiting for slot on Spence Qwen',
+    );
+
+    // Session C queues FIFO behind B
+    const cRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Concurrency C',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'spence-qwen',
+        initialMessage: 'Task C',
+      },
+    });
+    const sessionC = cRes.json().session.id;
+    await waitForSessionStatus(app, sessionC, 'queued');
+    expect(app.ctx.providerConcurrency.getSnapshot('spence-qwen', 1).queuedTurns).toBe(2);
+    expect(mockRunner.dispatches).toHaveLength(1);
+
+    // Freeing A's slot dispatches B, then C (FIFO)
+    gate.release();
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionA);
+    await waitForDispatchCount(mockRunner, 3);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionB);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionC);
+
+    expect(mockRunner.dispatches.map((d) => d.input.accountId)).toEqual([
+      'spence-qwen',
+      'spence-qwen',
+      'spence-qwen',
+    ]);
+    expect(mockRunner.dispatches[1]!.input.prompt).toContain('Task B');
+    expect(mockRunner.dispatches[2]!.input.prompt).toContain('Task C');
+    expect(app.ctx.providerConcurrency.getSnapshot('spence-qwen', 1).activeTurns).toBe(0);
+    expect(await fetchSessionStatus(app, sessionB)).toBe('idle');
+
+    unsubscribe();
+    await app.close();
+  });
+
+  it('spills auto-routed turns over to the next provider when the primary is at capacity', async () => {
+    const gate = createGate();
+    let blockerDispatched!: () => void;
+    const blockerReady = new Promise<void>((resolve) => {
+      blockerDispatched = resolve;
+    });
+
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      if (input.prompt.includes('Blocker')) {
+        blockerDispatched();
+        await gate.promise;
+      }
+      return completedResult(input);
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/spence-qwen',
+      headers,
+      payload: { maxConcurrentTurns: 1 },
+    });
+
+    // Session A takes spence-qwen's only slot (medium tier order: spence-qwen first)
+    const aRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Spillover A',
+        mode: 'interactive',
+        phase: 'chat',
+        initialMessage: 'Blocker',
+      },
+    });
+    const sessionA = aRes.json().session.id;
+    await blockerReady;
+    expect(mockRunner.dispatches[0]!.input.accountId).toBe('spence-qwen');
+
+    // Session B (same tier routing) spills over to the next eligible provider
+    const bRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Spillover B',
+        mode: 'interactive',
+        phase: 'chat',
+        initialMessage: 'Spillover',
+      },
+    });
+    const sessionB = bRes.json().session.id;
+
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionB);
+
+    expect(mockRunner.dispatches).toHaveLength(2);
+    expect(mockRunner.dispatches[1]!.input.accountId).toBe('openrouter-deepseek');
+    expect(await fetchSessionStatus(app, sessionB)).toBe('idle');
+
+    gate.release();
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionA);
+    await app.close();
+  });
+
+  it('cancels a queued turn immediately without dispatching it', async () => {
+    const gate = createGate();
+    let blockerDispatched!: () => void;
+    const blockerReady = new Promise<void>((resolve) => {
+      blockerDispatched = resolve;
+    });
+
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      if (input.prompt.includes('Blocker')) {
+        blockerDispatched();
+        await gate.promise;
+      }
+      return completedResult(input);
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/spence-qwen',
+      headers,
+      payload: { maxConcurrentTurns: 1 },
+    });
+
+    const aRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Cancel A',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'spence-qwen',
+        initialMessage: 'Blocker',
+      },
+    });
+    const sessionA = aRes.json().session.id;
+    await blockerReady;
+
+    const bRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Cancel B',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'spence-qwen',
+        initialMessage: 'Queued task',
+      },
+    });
+    const sessionB = bRes.json().session.id;
+    await waitForSessionStatus(app, sessionB, 'queued');
+
+    const cancelRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionB}/cancel`,
+      headers,
+      payload: { reason: 'User changed their mind' },
+    });
+    expect(cancelRes.statusCode).toBe(200);
+
+    await waitForSessionStatus(app, sessionB, 'idle');
+    expect(app.ctx.providerConcurrency.getSnapshot('spence-qwen', 1).queuedTurns).toBe(0);
+
+    // Let the blocker finish; the cancelled turn must never dispatch
+    gate.release();
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionA);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(mockRunner.dispatches).toHaveLength(1);
+    expect(mockRunner.dispatches[0]!.input.prompt).toContain('Blocker');
+
+    await app.close();
+  });
+
+  it('releases the slot on provider failure so queued turns proceed during failover', async () => {
+    const gate = createGate();
+    let failDispatched!: () => void;
+    const failReady = new Promise<void>((resolve) => {
+      failDispatched = resolve;
+    });
+
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      if (input.prompt.includes('Fail503') && input.accountId === 'spence-qwen') {
+        // Hold the slot until B has queued, then fail with 503
+        failDispatched();
+        await gate.promise;
+        return {
+          type: 'turn_result',
+          requestId: 'req-503',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'failed',
+          error: 'upstream unavailable',
+          errorCode: 'service_unavailable',
+          httpStatus: 503,
+          durationMs: 15,
+        };
+      }
+      return completedResult(input);
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/spence-qwen',
+      headers,
+      payload: { maxConcurrentTurns: 1 },
+    });
+
+    // Session A occupies spence-qwen's only slot (gated, then fails with 503)
+    const aRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Failover A',
+        mode: 'interactive',
+        phase: 'chat',
+        initialMessage: 'Fail503',
+      },
+    });
+    const sessionA = aRes.json().session.id;
+    await failReady;
+
+    // Session B pinned to spence-qwen queues while A holds the slot
+    const bRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Failover B',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'spence-qwen',
+        initialMessage: 'QueuedTask',
+      },
+    });
+    const sessionB = bRes.json().session.id;
+    await waitForSessionStatus(app, sessionB, 'queued');
+
+    // A's failed attempt releases the slot -> B proceeds; A fails over to
+    // openrouter-deepseek
+    gate.release();
+    await waitForDispatchCount(mockRunner, 3);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionA);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionB);
+
+    const accounts = mockRunner.dispatches.map((d) => d.input.accountId).sort();
+    expect(accounts).toEqual(['openrouter-deepseek', 'spence-qwen', 'spence-qwen']);
+
+    const bDispatch = mockRunner.dispatches.find((d) =>
+      d.input.prompt.includes('QueuedTask'),
+    );
+    expect(bDispatch?.input.accountId).toBe('spence-qwen');
+
+    const aFailover = mockRunner.dispatches.find(
+      (d) => d.input.prompt.includes('Fail503') && d.input.accountId === 'openrouter-deepseek',
+    );
+    expect(aFailover).toBeTruthy();
+
+    expect(app.ctx.providerConcurrency.getSnapshot('spence-qwen', 1).activeTurns).toBe(0);
+    await app.close();
+  });
+});

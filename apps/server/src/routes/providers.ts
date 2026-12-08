@@ -13,6 +13,7 @@ import {
   type CliCompanionStore,
 } from '../routing/companion-store.js';
 import type { RoutingPolicyStore } from '../routing/policy-store.js';
+import type { ProviderConcurrencyLimiter } from '../routing/provider-concurrency.js';
 import {
   CreateProviderBodySchema,
   ProviderConflictError,
@@ -37,6 +38,7 @@ export interface ProviderRoutesDeps {
   policyStore: RoutingPolicyStore;
   usageStore: UsageLedgerStore;
   quotaHealth: QuotaHealthTracker;
+  providerConcurrency?: ProviderConcurrencyLimiter;
   openRouterPoller: OpenRouterBalancePoller;
   providerQuotaService?: ProviderQuotaService;
   runnerHub?: RunnerHub;
@@ -190,6 +192,14 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
           usage: defaultUsage,
           openRouterBalance,
           providerQuota,
+          concurrency: deps.providerConcurrency?.getSnapshot(
+            provider.id,
+            provider.maxConcurrentTurns ?? null,
+          ) ?? {
+            activeTurns: 0,
+            maxConcurrentTurns: provider.maxConcurrentTurns ?? null,
+            queuedTurns: 0,
+          },
         };
       } catch (err) {
         request.log.error(
@@ -216,6 +226,14 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
           usage: defaultUsage,
           openRouterBalance: null,
           providerQuota,
+          concurrency: deps.providerConcurrency?.getSnapshot(
+            provider.id,
+            provider.maxConcurrentTurns ?? null,
+          ) ?? {
+            activeTurns: 0,
+            maxConcurrentTurns: provider.maxConcurrentTurns ?? null,
+            queuedTurns: 0,
+          },
         };
       }
     });
@@ -581,6 +599,11 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
     if (parsed.credentials !== undefined) {
       deps.openRouterPoller.clearCache(provider.id);
     }
+    // Raising or clearing the concurrency cap immediately wakes queued turns
+    deps.providerConcurrency?.onLimitUpdated(
+      provider.id,
+      provider.maxConcurrentTurns ?? null,
+    );
     providerQuotaService.clearCache(provider.id);
     await syncProviderProbesBestEffort();
     return { provider };

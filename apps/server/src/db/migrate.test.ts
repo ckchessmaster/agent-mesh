@@ -72,6 +72,7 @@ describe('Postgres SQL migration runner', () => {
       '0012_custom_skills.sql',
       '0013_session_labels_and_runner_priority.sql',
       '0014_memories.sql',
+      '0015_provider_max_concurrent_turns.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('pg_advisory_lock'))).toBe(true);
@@ -147,6 +148,11 @@ describe('Postgres SQL migration runner', () => {
         q.includes(`ALTER TABLE "sessions" ADD COLUMN IF NOT EXISTS "memory_enabled" boolean`),
       ),
     ).toBe(true);
+    expect(
+      fake.executedSql.some((q) =>
+        q.includes(`ALTER TABLE "provider_accounts" ADD COLUMN IF NOT EXISTS "max_concurrent_turns"`),
+      ),
+    ).toBe(true);
 
     const second = await runMigrations(fake.pool);
     expect(second.applied).toEqual([]);
@@ -166,6 +172,7 @@ describe('Postgres SQL migration runner', () => {
       '0012_custom_skills.sql',
       '0013_session_labels_and_runner_priority.sql',
       '0014_memories.sql',
+      '0015_provider_max_concurrent_turns.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
   });

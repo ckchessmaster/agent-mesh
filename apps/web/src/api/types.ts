@@ -314,6 +314,7 @@ export interface ProviderAccountDto {
   modelId: string;
   commandPrefix?: string[];
   maxAutopilotContinues?: number | null;
+  maxConcurrentTurns?: number | null;
   companionId?: string | null;
   hasCredentials: boolean;
   envKeys?: string[];
@@ -336,6 +337,7 @@ export interface CreateProviderInput {
   modelId?: string;
   commandPrefix?: string[];
   maxAutopilotContinues?: number | null;
+  maxConcurrentTurns?: number | null;
   companionId?: string | null;
   credentials?: ProviderCredentialsInput | null;
   scheduleJson?: ScheduleWindow[];
@@ -351,6 +353,7 @@ export interface UpdateProviderInput {
   modelId?: string;
   commandPrefix?: string[];
   maxAutopilotContinues?: number | null;
+  maxConcurrentTurns?: number | null;
   companionId?: string | null;
   credentials?: ProviderCredentialsUpdateInput | null;
   scheduleJson?: ScheduleWindow[];
@@ -453,6 +456,11 @@ export interface ProviderStatusItem {
   usage: ProviderUsageStats;
   openRouterBalance: OpenRouterBalanceInfo | null;
   providerQuota?: ProviderQuotaSnapshot | null;
+  concurrency?: {
+    activeTurns: number;
+    maxConcurrentTurns: number | null;
+    queuedTurns: number;
+  };
 }
 
 export type { ProviderQuotaSnapshot, ProviderQuotaWindow };

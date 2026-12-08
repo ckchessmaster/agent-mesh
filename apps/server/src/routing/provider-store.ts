@@ -43,6 +43,8 @@ export const CommandPrefixSchema = z.array(CommandPrefixTokenSchema).max(8);
 
 export const MaxAutopilotContinuesSchema = z.number().int().min(1).max(200);
 
+export const MaxConcurrentTurnsSchema = z.number().int().min(1).max(1000);
+
 export const ProviderCredentialsSchema = z
   .object({
     apiKey: z.string().min(1).optional(),
@@ -76,6 +78,7 @@ export const CreateProviderBodySchema = z.object({
   modelId: z.string().trim().max(200).optional().default(''),
   commandPrefix: CommandPrefixSchema.default([]),
   maxAutopilotContinues: MaxAutopilotContinuesSchema.nullable().optional(),
+  maxConcurrentTurns: MaxConcurrentTurnsSchema.nullable().optional(),
   companionId: z.string().min(1).max(100).nullable().optional(),
   credentials: ProviderCredentialsSchema.nullable().optional(),
   scheduleJson: z.array(ScheduleWindowSchema).default([]),
@@ -93,6 +96,7 @@ export const UpdateProviderBodySchema = z.object({
   modelId: z.string().trim().max(200).optional(),
   commandPrefix: CommandPrefixSchema.optional(),
   maxAutopilotContinues: MaxAutopilotContinuesSchema.nullable().optional(),
+  maxConcurrentTurns: MaxConcurrentTurnsSchema.nullable().optional(),
   companionId: z.string().min(1).max(100).nullable().optional(),
   credentials: ProviderCredentialsUpdateSchema.nullable().optional(),
   scheduleJson: z.array(ScheduleWindowSchema).optional(),
@@ -123,6 +127,7 @@ export interface ProviderAccountDto {
   modelId: string;
   commandPrefix: string[];
   maxAutopilotContinues: number | null;
+  maxConcurrentTurns: number | null;
   companionId: string | null;
   hasCredentials: boolean;
   envKeys: string[];
@@ -263,6 +268,10 @@ function rowToDto(row: ProviderAccountRow, encryptionKey: Buffer): ProviderAccou
       typeof row.maxAutopilotContinues === 'number' && Number.isInteger(row.maxAutopilotContinues)
         ? row.maxAutopilotContinues
         : null,
+    maxConcurrentTurns:
+      typeof row.maxConcurrentTurns === 'number' && Number.isInteger(row.maxConcurrentTurns)
+        ? row.maxConcurrentTurns
+        : null,
     companionId: row.companionId ?? null,
     hasCredentials: Boolean(row.encryptedCreds),
     envKeys: extractEnvKeys(row.encryptedCreds, encryptionKey),
@@ -330,6 +339,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
           modelId: input.modelId,
           commandPrefix: input.commandPrefix ?? [],
           maxAutopilotContinues: input.maxAutopilotContinues ?? null,
+          maxConcurrentTurns: input.maxConcurrentTurns ?? null,
           companionId: input.companionId ?? null,
           encryptedCreds,
           scheduleJson: input.scheduleJson ?? [],
@@ -369,6 +379,9 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
     if (input.commandPrefix !== undefined) patch.commandPrefix = input.commandPrefix;
     if (input.maxAutopilotContinues !== undefined) {
       patch.maxAutopilotContinues = input.maxAutopilotContinues;
+    }
+    if (input.maxConcurrentTurns !== undefined) {
+      patch.maxConcurrentTurns = input.maxConcurrentTurns;
     }
     if (input.companionId !== undefined) patch.companionId = input.companionId;
     if (input.scheduleJson !== undefined) patch.scheduleJson = input.scheduleJson;
@@ -478,6 +491,7 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
       modelId: input.modelId,
       commandPrefix: input.commandPrefix ?? [],
       maxAutopilotContinues: input.maxAutopilotContinues ?? null,
+      maxConcurrentTurns: input.maxConcurrentTurns ?? null,
       companionId: input.companionId ?? null,
       encryptedCreds: input.credentials
         ? encryptJson(input.credentials, this.encryptionKey)
@@ -525,6 +539,10 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
         input.maxAutopilotContinues !== undefined
           ? input.maxAutopilotContinues
           : existing.maxAutopilotContinues,
+      maxConcurrentTurns:
+        input.maxConcurrentTurns !== undefined
+          ? input.maxConcurrentTurns
+          : existing.maxConcurrentTurns,
       companionId: input.companionId !== undefined ? input.companionId : existing.companionId,
       scheduleJson: input.scheduleJson ?? existing.scheduleJson,
       quotaConfigJson: input.quotaConfigJson ?? existing.quotaConfigJson,
