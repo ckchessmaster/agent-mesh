@@ -17,6 +17,9 @@ import type {
   CiStatus,
   CustomSkillModeHint,
   HarnessType,
+  MemoryCategory,
+  MemoryScope,
+  MemorySource,
   MessageActivityItem,
   MessageRole,
   ProjectContextSelection,
@@ -254,6 +257,7 @@ export const sessions = pgTable(
     worktreePath: text('worktree_path'),
     homelabContextEnabled: boolean('homelab_context_enabled').notNull().default(false),
     computerUse: boolean('computer_use').notNull().default(false),
+    memoryEnabled: boolean('memory_enabled').notNull().default(true),
     requiredLabels: jsonb('required_labels').$type<string[]>().notNull().default([]),
     shipPolicy: jsonb('ship_policy').$type<Partial<ShipPolicy>>(),
     projectContextSelection: jsonb('project_context_selection')
@@ -426,10 +430,41 @@ export const customSkills = pgTable(
   ],
 );
 
+/**
+ * Persistent global/project memories. The Postgres-managed generated
+ * `search_vector` tsvector column (see drizzle/0014_memories.sql) is
+ * intentionally not mirrored here; search queries reference it via raw SQL.
+ */
+export const memories = pgTable(
+  'memories',
+  {
+    id: text('id').primaryKey(),
+    scope: text('scope').$type<MemoryScope>().notNull(),
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'cascade' }),
+    title: text('title').notNull(),
+    content: text('content').notNull(),
+    category: text('category').$type<MemoryCategory>().notNull().default('other'),
+    tags: jsonb('tags').$type<string[]>().notNull().default([]),
+    pinned: boolean('pinned').notNull().default(false),
+    source: text('source').$type<MemorySource>().notNull().default('user'),
+    sourceSessionId: text('source_session_id').references(() => sessions.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    lastAccessedAt: timestamp('last_accessed_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('idx_memories_scope_project_pinned').on(table.scope, table.projectId, table.pinned, table.updatedAt),
+    index('idx_memories_source_session_id').on(table.sourceSessionId),
+  ],
+);
+
 export const schema = {
   githubPats,
   runnerTokens,
   customSkills,
+  memories,
   repos,
   projects,
   projectRepos,
@@ -483,3 +518,5 @@ export type RunnerTokenRow = typeof runnerTokens.$inferSelect;
 export type NewRunnerTokenRow = typeof runnerTokens.$inferInsert;
 export type CustomSkillRow = typeof customSkills.$inferSelect;
 export type NewCustomSkillRow = typeof customSkills.$inferInsert;
+export type MemoryRow = typeof memories.$inferSelect;
+export type NewMemoryRow = typeof memories.$inferInsert;

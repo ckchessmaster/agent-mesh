@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { ReleaseBump, RoutingTier, ShipPolicyMode } from '@agentmesh/shared';
 import {
+  Brain,
   CheckCircle2,
   Clock,
   Edit3,
@@ -55,6 +56,7 @@ export interface SideDrawerProps {
   projectDetail?: ProjectDetailResponse | null;
   onUpdateProjectContextSelection?: (selection: ProjectContextSelection) => Promise<void>;
   onToggleComputerUse?: (enabled: boolean) => Promise<void>;
+  onToggleMemoryEnabled?: (enabled: boolean) => Promise<void>;
   onPromoteArtifactToProject?: (artifactName: string) => Promise<void>;
   artifacts: SessionArtifactDto[];
   onSaveArtifact: (name: string, kind: SessionArtifactDto['kind'], content: string) => Promise<void>;
@@ -126,6 +128,7 @@ export function SideDrawer({
   projectDetail = null,
   onUpdateProjectContextSelection,
   onToggleComputerUse,
+  onToggleMemoryEnabled,
   onPromoteArtifactToProject,
   artifacts,
   onSaveArtifact,
@@ -155,6 +158,7 @@ export function SideDrawer({
   const [launchingAutopilot, setLaunchingAutopilot] = useState(false);
   const [savingContextSelection, setSavingContextSelection] = useState(false);
   const [savingComputerUse, setSavingComputerUse] = useState(false);
+  const [savingMemory, setSavingMemory] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; filename: string } | null>(
     null,
   );
@@ -1077,6 +1081,47 @@ export function SideDrawer({
                   </span>
                 </div>
               )}
+            </div>
+
+            {/* Persistent Memory Session Opt-In */}
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Brain className="h-4 w-4 text-violet-400" />
+                  <span className="font-semibold text-[var(--text-primary)]">
+                    Persistent Memory
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(session.memoryEnabled)}
+                  aria-label="Enable persistent memory for this session"
+                  disabled={savingMemory || !onToggleMemoryEnabled}
+                  onClick={async () => {
+                    if (!onToggleMemoryEnabled) return;
+                    setSavingMemory(true);
+                    try {
+                      await onToggleMemoryEnabled(!session.memoryEnabled);
+                    } finally {
+                      setSavingMemory(false);
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition ${
+                    session.memoryEnabled
+                      ? 'border-violet-500/45 bg-violet-500/15 text-violet-300 hover:bg-violet-500/25'
+                      : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  } disabled:opacity-50`}
+                >
+                  {savingMemory && <Loader2 className="h-3 w-3 animate-spin" />}
+                  <span>{session.memoryEnabled ? 'Enabled' : 'Disabled'}</span>
+                </button>
+              </div>
+              <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
+                Injects pinned + recent global/project memories into each turn and gives the agent{' '}
+                <code className="font-mono">agentmesh-memory</code> search/save/update/delete tools.
+                Pinned and user-created memories are protected from model deletion.
+              </p>
             </div>
 
             {session.projectId && (

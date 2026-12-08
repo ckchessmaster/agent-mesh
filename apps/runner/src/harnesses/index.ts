@@ -39,7 +39,11 @@ import {
 } from './attachments.js';
 import {
   buildComputerUseSystemPrompt,
+  buildMemorySystemPrompt,
+  memoryApiBaseUrlFromServerUrl,
+  resolveMemoryMcpCommand,
   stageMcpConfigForTurn,
+  type McpServerSpec,
   type StagedMcpConfig,
 } from './mcp-config.js';
 import { ClaudeHarnessAdapter } from './claude-adapter.js';
@@ -230,6 +234,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
   private readonly playwrightHeadless: boolean;
   private readonly playwrightMcpCommand?: string;
   private readonly allowVisionFallback: boolean;
+  private readonly serverWsUrl?: string;
   private readonly artifactVersions = new Map<string, number>();
 
   constructor(options: HarnessExecutorOptions) {
@@ -252,6 +257,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
     this.playwrightHeadless = options.playwrightHeadless ?? false;
     this.playwrightMcpCommand = options.playwrightMcpCommand;
     this.allowVisionFallback = options.allowVisionFallback ?? true;
+    this.serverWsUrl = options.serverWsUrl;
     const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
     this.logger = options.logger ?? (isTestEnv ? NOOP_LOGGER : DEFAULT_RUNNER_LOGGER);
   }
@@ -547,27 +553,60 @@ export class HarnessTurnExecutor implements TurnExecutor {
 
     const beforeArtifacts = await snapshotArtifacts(req.worktreePath, this.artifactFiles);
     const computerUseEnabled = req.computerUse === true;
-    const mcpConfig: StagedMcpConfig | undefined = computerUseEnabled
-      ? await stageMcpConfigForTurn({
-          computerUse: true,
-          harness: req.harness,
-          sessionId: req.sessionId,
-          turnId: req.turnId,
-          stateRoot: this.stateRoot,
-          worktreePath: req.worktreePath,
-          platform: this.platform,
-          playwrightHeadless: this.playwrightHeadless,
-          playwrightMcpCommand: this.playwrightMcpCommand,
-          allowVisionFallback: this.allowVisionFallback,
-        })
-      : undefined;
+
+    const memoryContext = req.memoryContext ?? null;
+    const memoryEnabled = Boolean(memoryContext?.enabled && memoryContext.turnToken);
+    const memoryApiBaseUrl = memoryEnabled
+      ? memoryContext?.apiBaseUrl?.trim() || memoryApiBaseUrlFromServerUrl(this.serverWsUrl) || null
+      : null;
+
+    let memoryServerSpec: McpServerSpec | null = null;
+    if (memoryEnabled && memoryApiBaseUrl && memoryContext?.turnToken) {
+      const baseSpec = resolveMemoryMcpCommand();
+      memoryServerSpec = {
+        ...baseSpec,
+        env: {
+          ...(baseSpec.env ?? {}),
+          AGENTMESH_MEMORY_API_URL: memoryApiBaseUrl,
+          AGENTMESH_MEMORY_TURN_TOKEN: memoryContext.turnToken,
+          AGENTMESH_MEMORY_PROJECT_ID: memoryContext.projectId ?? '',
+          AGENTMESH_MEMORY_SESSION_ID: req.sessionId,
+          AGENTMESH_MEMORY_TURN_ID: req.turnId,
+        },
+      };
+    }
+
+    const mcpConfig: StagedMcpConfig | undefined =
+      computerUseEnabled || memoryServerSpec
+        ? await stageMcpConfigForTurn({
+            computerUse: computerUseEnabled,
+            harness: req.harness,
+            sessionId: req.sessionId,
+            turnId: req.turnId,
+            stateRoot: this.stateRoot,
+            worktreePath: req.worktreePath,
+            platform: this.platform,
+            playwrightHeadless: this.playwrightHeadless,
+            playwrightMcpCommand: this.playwrightMcpCommand,
+            allowVisionFallback: this.allowVisionFallback,
+            memoryServer: memoryServerSpec,
+          })
+        : undefined;
 
     const computerUseNote =
-      mcpConfig && Object.keys(mcpConfig.servers).length > 0
+      computerUseEnabled && mcpConfig && Object.keys(mcpConfig.servers).length > 0
         ? buildComputerUseSystemPrompt({
             hasDesktop: Boolean(mcpConfig.servers['agentmesh-desktop']),
             hasBrowser: Boolean(mcpConfig.servers.playwright),
             browserProfileDir: mcpConfig.browserProfileDir,
+          })
+        : '';
+
+    const memoryNote =
+      memoryServerSpec && mcpConfig?.servers['agentmesh-memory']
+        ? buildMemorySystemPrompt({
+            promptBlock: memoryContext?.promptBlock ?? null,
+            hasProject: Boolean(memoryContext?.projectId),
           })
         : '';
 
@@ -579,7 +618,9 @@ export class HarnessTurnExecutor implements TurnExecutor {
           prometheusUrl: this.baseEnv.PROMETHEUS_URL,
         })
       : '';
-    const promptPrefixNotes = [computerUseNote, homelabNote].filter(Boolean).join('\n\n');
+    const promptPrefixNotes = [computerUseNote, memoryNote, homelabNote]
+      .filter(Boolean)
+      .join('\n\n');
     const promptWithContextNotes = promptPrefixNotes
       ? `${promptPrefixNotes}\n\n${req.prompt}`
       : req.prompt;

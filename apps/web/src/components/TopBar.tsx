@@ -4,6 +4,7 @@ import {
   Bell,
   BellOff,
   BookOpen,
+  Brain,
   Clock,
   FolderGit2,
   GitBranch,
@@ -20,7 +21,7 @@ import type { StreamConnectionState } from '../hooks/useSessionStream';
 import type { ThemeMode } from '../hooks/useTheme';
 import { ProjectIcon } from './ProjectIcon';
 
-export type WorkspaceView = 'chat' | 'project' | 'repos' | 'routing' | 'skills';
+export type WorkspaceView = 'chat' | 'project' | 'repos' | 'routing' | 'skills' | 'memories';
 
 export interface TopBarProps {
   activeView: WorkspaceView;
@@ -102,13 +103,15 @@ export function TopBar({
       ? 'Routing & Quota Console'
       : activeView === 'skills'
         ? 'Skills & Workflows'
-        : activeView === 'repos'
-          ? 'Shared Repository Registry'
-          : activeView === 'project' && project
-            ? project.name
-            : session
-              ? session.title
-              : 'AgentMesh v3';
+        : activeView === 'memories'
+          ? 'Persistent Memory'
+          : activeView === 'repos'
+            ? 'Shared Repository Registry'
+            : activeView === 'project' && project
+              ? project.name
+              : session
+                ? session.title
+                : 'AgentMesh v3';
 
   const pushLabel =
     pushState === 'subscribed'
@@ -246,6 +249,21 @@ export function TopBar({
               <span className="hidden md:inline">Skills</span>
             </button>
 
+            {/* Memory Viewer Toggle */}
+            <button
+              type="button"
+              onClick={() => onChangeView(activeView === 'memories' ? 'chat' : 'memories')}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
+                activeView === 'memories'
+                  ? 'border-violet-500/50 bg-violet-500/15 text-violet-400'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+              title="Persistent Memory"
+            >
+              <Brain className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Memory</span>
+            </button>
+
             {/* Routing & Quota Console Toggle */}
             <button
               type="button"
@@ -346,6 +364,24 @@ export function TopBar({
                     <span className="flex items-center gap-2">
                       <BookOpen className="h-4 w-4 text-indigo-400" />
                       <span>Skills &amp; Workflows</span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onChangeView(activeView === 'memories' ? 'chat' : 'memories');
+                    }}
+                    className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium ${
+                      activeView === 'memories'
+                        ? 'bg-violet-500/15 text-violet-400'
+                        : 'text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Brain className="h-4 w-4 text-violet-400" />
+                      <span>Persistent Memory</span>
                     </span>
                   </button>
 

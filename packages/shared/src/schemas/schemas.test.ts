@@ -15,8 +15,10 @@ import {
   CreateRepoInputSchema,
   CreateRunnerTokenInputSchema,
   CreateRunnerTokenResponseSchema,
+  CreateMemoryInputSchema,
   CreateSessionInputSchema,
   CustomSkillSchema,
+  MemorySearchQuerySchema,
   demotePendingTextToNote,
   DiscoveredModelSchema,
   extractAgentMeshArtifactsFromText,
@@ -30,6 +32,7 @@ import {
   isOpenRouterBaseUrl,
   isOpenRouterProvider,
   MessageActivityItemSchema,
+  normalizeMemoryTags,
   normalizeRoutingTier,
   normalizeSessionMode,
   normalizeSlashCommand,
@@ -1293,5 +1296,109 @@ describe('shared Zod contracts', () => {
     expect(parsedMd.name).toBe('API: Review "Strict"');
     expect(parsedMd.description).toBe('Line one\nLine two');
     expect(parsedMd.body).toBe('# Steps\n1. Inspect routes.');
+  });
+});
+
+describe('memory schemas', () => {
+  it('normalizes memory tags (trim, lowercase, dedupe, cap)', () => {
+    expect(normalizeMemoryTags(['Git', ' git ', 'CONVENTIONS', '', '  ', 'git'])).toEqual([
+      'git',
+      'conventions',
+    ]);
+    expect(normalizeMemoryTags(null)).toEqual([]);
+    expect(normalizeMemoryTags(undefined)).toEqual([]);
+
+    const many = Array.from({ length: 25 }, (_, i) => `tag-${i}`);
+    expect(normalizeMemoryTags(many)).toHaveLength(16);
+  });
+
+  it('parses create memory input with defaults and projectId normalization', () => {
+    const parsed = CreateMemoryInputSchema.parse({
+      title: '  Prefers pnpm  ',
+      content: ' repo uses pnpm ',
+    });
+    expect(parsed.scope).toBe('global');
+    expect(parsed.projectId).toBeNull();
+    expect(parsed.category).toBe('other');
+    expect(parsed.pinned).toBe(false);
+    expect(parsed.source).toBe('user');
+    expect(parsed.title).toBe('Prefers pnpm');
+    expect(parsed.content).toBe('repo uses pnpm');
+
+    const projectMem = CreateMemoryInputSchema.parse({
+      scope: 'project',
+      projectId: '',
+      title: 'x',
+      content: 'y',
+    });
+    expect(projectMem.projectId).toBeNull();
+  });
+
+  it('rejects oversized memory titles/content', () => {
+    expect(() =>
+      CreateMemoryInputSchema.parse({ title: 'x'.repeat(201), content: 'y' }),
+    ).toThrow();
+    expect(() =>
+      CreateMemoryInputSchema.parse({ title: 'ok', content: 'y'.repeat(32_001) }),
+    ).toThrow();
+  });
+
+  it('parses search query with string booleans and coerced pagination', () => {
+    const parsed = MemorySearchQuerySchema.parse({
+      q: 'helm deploy',
+      scope: 'project',
+      pinned: 'true',
+      limit: '10',
+      offset: '20',
+    });
+    expect(parsed.q).toBe('helm deploy');
+    expect(parsed.scope).toBe('project');
+    expect(parsed.pinned).toBe(true);
+    expect(parsed.limit).toBe(10);
+    expect(parsed.offset).toBe(20);
+
+    const defaults = MemorySearchQuerySchema.parse({});
+    expect(defaults.limit).toBe(20);
+    expect(defaults.offset).toBe(0);
+    expect(defaults.pinned).toBeUndefined();
+
+    expect(() => MemorySearchQuerySchema.parse({ scope: 'workspace' })).toThrow();
+  });
+
+  it('carries memoryEnabled on session schemas and memoryContext on dispatch turns', () => {
+    const session = SessionSchema.parse({
+      id: 'sess-1',
+      title: 't',
+      createdAt: '2026-12-08T00:00:00.000Z',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+    });
+    expect(session.memoryEnabled).toBe(true);
+
+    const createInput = CreateSessionInputSchema.parse({ memoryEnabled: false });
+    expect(createInput.memoryEnabled).toBe(false);
+
+    const dispatch = ServerDispatchTurnMessageSchema.parse({
+      type: 'dispatch_turn',
+      requestId: 'req-1',
+      sessionId: 'sess-1',
+      turnId: 'turn-1',
+      worktreePath: '/wt',
+      harness: 'claude',
+      accountId: 'acct-1',
+      model: 'm',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'p',
+      memoryContext: {
+        enabled: true,
+        projectId: 'proj-1',
+        promptBlock: '[AgentMesh Memory]',
+        apiBaseUrl: null,
+        turnToken: 'tok',
+      },
+    });
+    expect(dispatch.memoryContext?.enabled).toBe(true);
+    expect(dispatch.memoryContext?.projectId).toBe('proj-1');
   });
 });

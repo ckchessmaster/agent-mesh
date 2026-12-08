@@ -6,6 +6,7 @@ import {
   parseDesktopMcpCliArgs,
   runDesktopMcpServerStdio,
 } from './desktop/index.js';
+import { parseMemoryMcpCliArgs, runMemoryMcpServerStdio } from './memory/index.js';
 import { loadEnvFileIfPresent, loadRunnerConfig, type RunnerConfig } from './config.js';
 import { HarnessTurnExecutor } from './harnesses/index.js';
 import { CompanionMonitor } from './health/companion-monitor.js';
@@ -27,6 +28,7 @@ export * from './health/companion-monitor.js';
 export * from './homelab/index.js';
 export * from './ship/index.js';
 export * from './desktop/index.js';
+export * from './memory/index.js';
 export * from './updater/self-updater.js';
 export * from './runner-daemon.js';
 
@@ -48,6 +50,7 @@ export function createRunnerRuntime(
       ? options.turnExecutor
       : new HarnessTurnExecutor({
           stateRoot: config.stateRoot,
+          serverWsUrl: config.serverWsUrl,
           allowedWrapperBinaries: config.allowedWrapperBinaries,
           getAllowedWrapperBinaries: () =>
             daemonRef?.getEffectiveAllowedWrapperBinaries() ?? config.allowedWrapperBinaries,
@@ -178,6 +181,19 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
     await runDesktopMcpServerStdio({
       worktreePath: mcpArgs.worktreePath,
       allowVisionFallback: mcpArgs.allowVisionFallback,
+    });
+    process.exit(0);
+    return;
+  }
+
+  if (argv.includes('--memory-mcp-server')) {
+    const mcpArgs = parseMemoryMcpCliArgs(argv.slice(2));
+    await runMemoryMcpServerStdio({
+      apiBaseUrl: mcpArgs.apiBaseUrl,
+      turnToken: mcpArgs.turnToken,
+      projectId: mcpArgs.projectId,
+      sessionId: mcpArgs.sessionId,
+      turnId: mcpArgs.turnId,
     });
     process.exit(0);
     return;

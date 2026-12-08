@@ -4,6 +4,7 @@ import {
   Archive,
   ArchiveRestore,
   BookOpen,
+  Brain,
   ChevronDown,
   ChevronRight,
   FolderGit2,
@@ -47,8 +48,9 @@ export interface SidebarProps {
   onDeleteSession: (sessionId: string) => void;
   onOpenReposView: () => void;
   onOpenSkillsView?: () => void;
+  onOpenMemoriesView?: () => void;
   onOpenRoutingConsole: () => void;
-  activeView?: 'chat' | 'project' | 'repos' | 'routing' | 'skills';
+  activeView?: 'chat' | 'project' | 'repos' | 'routing' | 'skills' | 'memories';
   showSignOut: boolean;
   userName?: string;
   onSignOut: () => void;
@@ -97,6 +99,7 @@ export function Sidebar({
   onDeleteSession,
   onOpenReposView,
   onOpenSkillsView,
+  onOpenMemoriesView,
   onOpenRoutingConsole,
   activeView = 'chat',
   showSignOut,
@@ -618,6 +621,26 @@ export function Sidebar({
               <span className="flex items-center gap-2">
                 <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
                 <span>Skills</span>
+              </span>
+            </button>
+          )}
+
+          {onOpenMemoriesView && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenMemoriesView();
+                onCloseMobile();
+              }}
+              className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2.5 text-xs font-medium transition sm:py-2 ${
+                activeView === 'memories'
+                  ? 'bg-violet-500/15 text-violet-400'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <Brain className="h-3.5 w-3.5 text-violet-400" />
+                <span>Memory</span>
               </span>
             </button>
           )}

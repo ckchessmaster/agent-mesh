@@ -36,6 +36,7 @@ import { AuthProvider, useAuth } from './auth/AuthProvider';
 import { BatchDispatchModal } from './components/BatchDispatchModal';
 import { ChatView } from './components/ChatView';
 import { Composer } from './components/Composer';
+import { MemoriesView } from './components/MemoriesView';
 import { NewSessionModal } from './components/NewSessionModal';
 import { ProjectDashboard } from './components/ProjectDashboard';
 import { ProjectModal } from './components/ProjectModal';
@@ -109,7 +110,11 @@ function readInitialUrlState(): {
   const params = new URLSearchParams(window.location.search);
   const rawView = params.get('view');
   const view: WorkspaceView =
-    rawView === 'routing' || rawView === 'project' || rawView === 'repos' || rawView === 'skills'
+    rawView === 'routing' ||
+    rawView === 'project' ||
+    rawView === 'repos' ||
+    rawView === 'skills' ||
+    rawView === 'memories'
       ? rawView
       : 'chat';
   const sessionId = params.get('session');
@@ -928,6 +933,18 @@ function WorkspaceShell() {
     }
   };
 
+  const handleToggleMemoryEnabled = async (enabled: boolean) => {
+    if (!activeSession) return;
+    try {
+      const updated = await apiClient.updateSession(activeSession.id, {
+        memoryEnabled: enabled,
+      });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to toggle memory');
+    }
+  };
+
   const handleUpdateSessionLabels = async (labels: string[]) => {
     if (!activeSession) return;
     try {
@@ -1171,6 +1188,7 @@ function WorkspaceShell() {
         onDeleteSession={(id) => void handleDeleteSession(id)}
         onOpenReposView={() => setActiveView('repos')}
         onOpenSkillsView={() => setActiveView('skills')}
+        onOpenMemoriesView={() => setActiveView('memories')}
         onOpenRoutingConsole={() => setActiveView('routing')}
         showSignOut={Boolean(config?.authEnabled)}
         userName={user?.name ?? user?.email}
@@ -1293,6 +1311,18 @@ function WorkspaceShell() {
             onOpenProject={(projectId) => {
               setActiveProjectId(projectId);
               setActiveView('project');
+            }}
+          />
+        ) : activeView === 'memories' ? (
+          <MemoriesView
+            projects={projects}
+            onOpenProject={(projectId) => {
+              setActiveProjectId(projectId);
+              setActiveView('project');
+            }}
+            onOpenSession={(sessionId) => {
+              setActiveSessionId(sessionId);
+              setActiveView('chat');
             }}
           />
         ) : activeView === 'project' && activeProjectDetail ? (
@@ -1420,6 +1450,7 @@ function WorkspaceShell() {
                 });
               }}
               onToggleComputerUse={handleToggleComputerUse}
+              onToggleMemoryEnabled={handleToggleMemoryEnabled}
               onPromoteArtifactToProject={handlePromoteArtifactToProject}
               artifacts={artifacts}
               onSaveArtifact={handleSaveArtifact}

@@ -7,6 +7,7 @@ import { InMemoryPushSubscriptionStore, WebPushService } from '../notifications/
 import { OpenRouterBalancePoller } from '../routing/quota-health.js';
 import { RunnerUnavailableError } from '../runner/runner-hub.js';
 import { computeEffectiveRequiredLabels } from './session-orchestrator.js';
+import { verifyMemoryTurnToken } from '../memories/memory-token.js';
 import { stripNullBytes } from './session-store.js';
 import type {
   DispatchTurnOptions,
@@ -2735,6 +2736,114 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     expect(secondPrompt).toContain('Follow the skill instructions above.');
     expect(secondPrompt).toContain('PROJECT_REVIEW_OVERRIDE');
     expect(secondPrompt).toContain('TS_STRICT_ALWAYS');
+
+    await app.close();
+  });
+});
+
+describe('Session memory context dispatch', () => {
+  const headers = { authorization: 'Bearer test-api-key' };
+
+  it('attaches memoryContext with a scoped turn token when memory is enabled, and omits it when disabled', async () => {
+    const mockRunner = new MockRunnerDispatcher(async (input) => ({
+      type: 'turn_result',
+      requestId: 'req-1',
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      status: 'completed',
+      finalText: 'Done',
+      durationMs: 10,
+    }));
+
+    const config = createTestConfig();
+    const app = await buildApp({
+      config,
+      runnerDispatcher: mockRunner,
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    // Seed a pinned global memory via the user API
+    const memRes = await app.inject({
+      method: 'POST',
+      url: '/api/memories',
+      headers,
+      payload: {
+        scope: 'global',
+        title: 'Pinned rule',
+        content: 'Always run typecheck before committing.',
+        pinned: true,
+      },
+    });
+    expect(memRes.statusCode).toBe(201);
+
+    // Session with memory enabled (default)
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Memory session',
+        initialMessage: 'Hello',
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const sessionId = createRes.json().session.id;
+    expect(createRes.json().session.memoryEnabled).toBe(true);
+
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    expect(mockRunner.dispatches).toHaveLength(1);
+    const dispatchInput = mockRunner.dispatches[0]!.input;
+    const memoryContext = dispatchInput.memoryContext;
+    expect(memoryContext).toBeDefined();
+    expect(memoryContext!.enabled).toBe(true);
+    expect(memoryContext!.projectId).toBeNull();
+    expect(memoryContext!.promptBlock).toContain('Pinned rule');
+    expect(memoryContext!.promptBlock).toContain('Always run typecheck');
+    expect(memoryContext!.turnToken).toBeTruthy();
+
+    const tokenPayload = verifyMemoryTurnToken(
+      config.masterEncryptionKey,
+      memoryContext!.turnToken!,
+    );
+    expect(tokenPayload).not.toBeNull();
+    expect(tokenPayload!.sessionId).toBe(sessionId);
+    expect(tokenPayload!.turnId).toBe(dispatchInput.turnId);
+    expect(tokenPayload!.projectId).toBeNull();
+
+    // Session with memory disabled gets no memory context
+    const createOff = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'No memory session',
+        memoryEnabled: false,
+        initialMessage: 'Hello',
+      },
+    });
+    expect(createOff.statusCode).toBe(201);
+    const offSessionId = createOff.json().session.id;
+    expect(createOff.json().session.memoryEnabled).toBe(false);
+
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(offSessionId);
+
+    expect(mockRunner.dispatches).toHaveLength(2);
+    const offContext = mockRunner.dispatches[1]!.input.memoryContext;
+    expect(offContext === null || offContext === undefined).toBe(true);
+
+    // Toggling memoryEnabled via PATCH takes effect for later turns
+    const patchRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/sessions/${offSessionId}`,
+      headers,
+      payload: { memoryEnabled: true },
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json().session.memoryEnabled).toBe(true);
 
     await app.close();
   });

@@ -90,6 +90,53 @@ export function resolveDesktopMcpCommand(
   };
 }
 
+export interface ResolveMemoryMcpCommandOptions {
+  execPath?: string;
+  argv1?: string;
+  isSea?: boolean;
+}
+
+/**
+ * Resolves the command + args to launch the built-in `agentmesh-memory` MCP
+ * server in both compiled standalone executables and Node/tsx source runs.
+ * Per-turn secrets (API URL + turn token) are injected via `env` by the caller.
+ */
+export function resolveMemoryMcpCommand(
+  options: ResolveMemoryMcpCommandOptions = {},
+): McpServerSpec {
+  const execPath = options.execPath ?? process.execPath;
+  const argv1 = options.argv1 ?? process.argv[1];
+  const isSea = options.isSea ?? detectIsSea();
+  const baseName = path.basename(execPath).toLowerCase();
+  const isCompiledRunnerBinary =
+    isSea ||
+    baseName.startsWith('agentmesh-runner') ||
+    Boolean(argv1 && (argv1.includes('$bunfs') || argv1.includes('~BUN')));
+
+  const mcpFlags = ['--memory-mcp-server'];
+
+  if (isCompiledRunnerBinary || !argv1) {
+    return { command: execPath, args: mcpFlags };
+  }
+
+  const resolvedEntry = path.resolve(argv1);
+  if (resolvedEntry.endsWith('.ts') || resolvedEntry.endsWith('.mts')) {
+    return { command: execPath, args: ['--import', 'tsx', resolvedEntry, ...mcpFlags] };
+  }
+
+  return { command: execPath, args: [resolvedEntry, ...mcpFlags] };
+}
+
+/** Derives the memory API HTTP base URL from the runner's server WS URL (`ws://`->`http://`, `wss://`->`https://`). */
+export function memoryApiBaseUrlFromServerUrl(serverUrl: string | undefined | null): string | null {
+  const trimmed = serverUrl?.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('wss://')) return `https://${trimmed.slice('wss://'.length)}`;
+  if (trimmed.startsWith('ws://')) return `http://${trimmed.slice('ws://'.length)}`;
+  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) return trimmed;
+  return null;
+}
+
 export interface BuildComputerUseMcpServersOptions {
   computerUse: boolean;
   sessionId: string;
@@ -203,6 +250,12 @@ async function pathExists(targetPath: string): Promise<boolean> {
 export interface StageMcpConfigOptions extends BuildComputerUseMcpServersOptions {
   harness: HarnessType;
   turnId: string;
+  /**
+   * Optional built-in `agentmesh-memory` MCP server spec (with per-turn env:
+   * API URL + scoped turn token). Merged alongside computer-use servers when
+   * the session has memory enabled.
+   */
+  memoryServer?: McpServerSpec | null;
 }
 
 /**
@@ -214,6 +267,9 @@ export async function stageMcpConfigForTurn(
   opts: StageMcpConfigOptions,
 ): Promise<StagedMcpConfig> {
   const { servers, browserProfileDir } = buildComputerUseMcpServers(opts);
+  if (opts.memoryServer) {
+    servers['agentmesh-memory'] = opts.memoryServer;
+  }
   const serverNames = Object.keys(servers);
   if (serverNames.length === 0) {
     return {
@@ -361,6 +417,47 @@ export function buildComputerUseSystemPrompt(opts: {
   if (opts.hasBrowser) {
     lines.push(
       `- Browser Automation (\`playwright\` MCP): Runs against a dedicated isolated automation browser profile${opts.browserProfileDir ? ` (${opts.browserProfileDir})` : ''}, separate from the user's personal browser profile.`,
+    );
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Generates the concise `[AgentMesh Memory]` system guidance injected into the
+ * turn prompt when persistent memory is enabled, optionally followed by the
+ * server-rendered block of already-loaded core memories.
+ */
+export function buildMemorySystemPrompt(opts: {
+  promptBlock: string | null;
+  hasProject: boolean;
+}): string {
+  const lines = [
+    '[AgentMesh Memory Enabled]',
+    'You have persistent memory for this session via the `agentmesh-memory` MCP server:',
+    '- `memory_search`: full-text search over global + project memories (use it before assuming you lack context).',
+    '- `memory_get`: read one full memory by id.',
+    '- `memory_save`: persist a new durable memory (title, content, scope, category, tags).',
+    '- `memory_update`: refine an existing memory by id.',
+    '- `memory_delete`: remove an agent-created, non-pinned memory by id.',
+    'Save durable facts, user preferences, repo conventions, architecture notes, and troubleshooting lessons. Never save secrets, credentials, API keys, or tokens.',
+  ];
+
+  if (opts.hasProject) {
+    lines.push(
+      '- Project-scoped memories apply to this project only; use global scope for knowledge that applies everywhere.',
+    );
+  }
+  lines.push(
+    '- Pinned and user-created memories are protected: you cannot delete, unpin, or move them.',
+  );
+
+  if (opts.promptBlock) {
+    lines.push('', opts.promptBlock);
+  } else {
+    lines.push(
+      '',
+      'No pinned or recent memories are loaded yet; call `memory_search` when you need background context.',
     );
   }
 

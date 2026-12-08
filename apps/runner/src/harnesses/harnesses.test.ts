@@ -2101,4 +2101,124 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(screenshotEvents).toHaveLength(2);
     expect(new Set(screenshotEvents.map((e) => e.artifactId)).size).toBe(2);
   });
+
+  it('stages the agentmesh-memory MCP server and injects memory guidance when memoryContext is enabled', async () => {
+    const captureFile = path.join(rootDir, 'memory-mcp-capture.json');
+    const stubBin = await writeStubCli(
+      binDir,
+      'fake-claude-memory',
+      `
+      const fs = require('node:fs');
+      const argv = process.argv.slice(2);
+      const mcpIdx = argv.indexOf('--mcp-config');
+      const mcpConfigPath = mcpIdx >= 0 ? argv[mcpIdx + 1] : null;
+      const mcpConfig = mcpConfigPath && fs.existsSync(mcpConfigPath)
+        ? JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8'))
+        : null;
+      fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+        prompt: argv[argv.length - 1],
+        mcpConfigPath,
+        mcpConfig,
+      }));
+      console.log(JSON.stringify({ type: 'result', subtype: 'success', result: 'Memory check done', session_id: 'sess-1' }));
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stubBin },
+      serverWsUrl: 'wss://mesh.example.com/ws/runner',
+    });
+
+    const promptBlock = '[AgentMesh Memory]\n- (mem-1) [global · pinned] Always run typecheck\n[/AgentMesh Memory]';
+    const res = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'claude',
+        memoryContext: {
+          enabled: true,
+          projectId: 'proj-1',
+          promptBlock,
+          apiBaseUrl: null,
+          turnToken: 'turn-tok-abc',
+        },
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+
+    expect(res.status).toBe('completed');
+    const captured = JSON.parse(await fs.readFile(captureFile, 'utf8')) as {
+      prompt: string;
+      mcpConfigPath: string | null;
+      mcpConfig: { mcpServers: Record<string, { command: string; args: string[]; env?: Record<string, string> }> } | null;
+    };
+
+    // Memory MCP server staged with scoped env (API URL derived from the server WS URL)
+    const memoryServer = captured.mcpConfig?.mcpServers['agentmesh-memory'];
+    expect(memoryServer).toBeDefined();
+    expect(memoryServer!.args).toContain('--memory-mcp-server');
+    expect(memoryServer!.env?.AGENTMESH_MEMORY_API_URL).toBe('https://mesh.example.com/ws/runner');
+    expect(memoryServer!.env?.AGENTMESH_MEMORY_TURN_TOKEN).toBe('turn-tok-abc');
+    expect(memoryServer!.env?.AGENTMESH_MEMORY_PROJECT_ID).toBe('proj-1');
+    expect(memoryServer!.env?.AGENTMESH_MEMORY_SESSION_ID).toBe('sess-1');
+    expect(memoryServer!.env?.AGENTMESH_MEMORY_TURN_ID).toBe('turn-1');
+
+    // Prompt injection: guidance + loaded memory block
+    expect(captured.prompt).toContain('[AgentMesh Memory Enabled]');
+    expect(captured.prompt).toContain('memory_search');
+    expect(captured.prompt).toContain('memory_save');
+    expect(captured.prompt).toContain(promptBlock);
+    expect(captured.prompt).toContain('Implement the feature');
+
+    // Staged MCP config file cleaned up after the turn
+    await expect(fs.stat(captured.mcpConfigPath!)).rejects.toThrow();
+  });
+
+  it('does not stage memory MCP or inject memory guidance when memory is disabled or tokenless', async () => {
+    const captureFile = path.join(rootDir, 'memory-mcp-off-capture.json');
+    const stubBin = await writeStubCli(
+      binDir,
+      'fake-claude-memory-off',
+      `
+      const fs = require('node:fs');
+      const argv = process.argv.slice(2);
+      const mcpIdx = argv.indexOf('--mcp-config');
+      const mcpConfigPath = mcpIdx >= 0 ? argv[mcpIdx + 1] : null;
+      fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+        prompt: argv[argv.length - 1],
+        mcpConfigPath,
+      }));
+      console.log(JSON.stringify({ type: 'result', subtype: 'success', result: 'Done', session_id: 'sess-1' }));
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stubBin },
+    });
+
+    // memoryEnabled context but no turn token -> no memory server
+    const res = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'claude',
+        memoryContext: {
+          enabled: true,
+          projectId: null,
+          promptBlock: null,
+          apiBaseUrl: 'http://server.local:5000',
+          turnToken: null,
+        },
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(res.status).toBe('completed');
+
+    const captured = JSON.parse(await fs.readFile(captureFile, 'utf8')) as {
+      prompt: string;
+      mcpConfigPath: string | null;
+    };
+    expect(captured.prompt).not.toContain('[AgentMesh Memory Enabled]');
+    expect(captured.mcpConfigPath).toBeNull();
+  });
 });
