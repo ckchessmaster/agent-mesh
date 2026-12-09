@@ -2369,7 +2369,7 @@ export class SessionOrchestrator {
   /**
    * Resolves the context-window fields persisted with a usage-ledger row:
    * the runner-reported context fill (when present) plus the effective
-   * context-window limit using harness-reported → provider override →
+   * context-window limit using provider override → harness/companion-reported →
    * built-in model map precedence.
    */
   private resolveContextUsageFields(

@@ -147,23 +147,77 @@ function asNonEmptyString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function parsePositiveInteger(value: unknown): number | null {
+  if (typeof value === 'number') {
+    if (Number.isFinite(value) && value >= 1) {
+      return Math.floor(value);
+    }
+    return null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isSafeInteger(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts a positive integer context-window token limit from common
+ * OpenAI/vLLM/OpenRouter/Codex/Anthropic model metadata fields.
+ */
+export function extractContextWindowTokens(rec: Record<string, unknown>): number | null {
+  const topProvider = asRecord(rec.top_provider);
+  const candidates: unknown[] = [
+    rec.context_length,
+    rec.max_model_len,
+    rec.context_window,
+    rec.max_context_tokens,
+    rec.contextWindow,
+    rec.maxContextTokens,
+    topProvider?.context_length,
+  ];
+  for (const candidate of candidates) {
+    const parsed = parsePositiveInteger(candidate);
+    if (parsed !== null) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
 function deduplicateModels(models: readonly DiscoveredModel[]): DiscoveredModel[] {
-  const seen = new Set<string>();
-  const out: DiscoveredModel[] = [];
+  const byId = new Map<string, DiscoveredModel>();
+  const order: string[] = [];
   for (const model of models) {
     const id = model.id.trim();
-    if (!id || seen.has(id)) {
+    if (!id) {
       continue;
     }
-    seen.add(id);
-    out.push({
-      id,
-      displayName: model.displayName ?? null,
-      description: model.description ?? null,
-      source: model.source ?? 'cli',
-    });
+    const existing = byId.get(id);
+    if (!existing) {
+      order.push(id);
+      byId.set(id, {
+        id,
+        displayName: model.displayName ?? null,
+        description: model.description ?? null,
+        source: model.source ?? 'cli',
+        ...(model.contextWindowTokens != null
+          ? { contextWindowTokens: model.contextWindowTokens }
+          : {}),
+      });
+    } else if (existing.contextWindowTokens == null && model.contextWindowTokens != null) {
+      byId.set(id, {
+        ...existing,
+        contextWindowTokens: model.contextWindowTokens,
+      });
+    }
   }
-  return out;
+  return order.map((id) => byId.get(id)!);
 }
 
 export const defaultExecFile: ExecFileFn = async (command, args, options) => {
@@ -1156,11 +1210,13 @@ export function parseApiModelsPayload(payload: unknown): DiscoveredModel[] {
       asNonEmptyString(rec.name) ??
       null;
     const description = asNonEmptyString(rec.description) ?? null;
+    const contextWindowTokens = extractContextWindowTokens(rec);
     out.push({
       id,
       displayName,
       description,
       source: 'api',
+      ...(contextWindowTokens !== null ? { contextWindowTokens } : {}),
     });
   };
 
@@ -1320,6 +1376,7 @@ export function parseAgyModelsOutput(stdout: string): DiscoveredModel[] {
           asNonEmptyString(rec.model) ??
           asNonEmptyString(rec.name);
         if (!id) continue;
+        const contextWindowTokens = extractContextWindowTokens(rec);
         out.push({
           id,
           displayName:
@@ -1329,6 +1386,7 @@ export function parseAgyModelsOutput(stdout: string): DiscoveredModel[] {
             null,
           description: asNonEmptyString(rec.description) ?? null,
           source: 'cli',
+          ...(contextWindowTokens !== null ? { contextWindowTokens } : {}),
         });
       }
     }
@@ -1477,12 +1535,176 @@ function isCompanionBinaryAllowed(
   return allowSet.has(binary) || allowSet.has(path.basename(binary));
 }
 
+const AIP_CONTEXT_WINDOW_TTL_MS = 5 * 60 * 1_000;
+const AIP_CONTEXT_WINDOW_ERROR_TTL_MS = 30 * 1_000;
+
+interface AipContextWindowCacheEntry {
+  expiresAt: number;
+  windows: Map<string, number>;
+}
+
+const aipContextWindowCache = new Map<string, AipContextWindowCacheEntry>();
+
+export function clearAipContextWindowCache(): void {
+  aipContextWindowCache.clear();
+}
+
+export interface ResolveAipModelContextWindowsOptions {
+  binary?: string | null;
+  allowedWrapperBinaries?: readonly string[];
+  baseEnv?: NodeJS.ProcessEnv;
+  execFileImpl?: ExecFileFn;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  nowMs?: number;
+}
+
+function isAipBinaryName(binary: string): boolean {
+  const base = path.basename(binary.trim()).toLowerCase().replace(/\.exe$/, '');
+  return base === 'aip';
+}
+
+function isAipWrapperAllowed(
+  binary: string,
+  allowedWrapperBinaries?: readonly string[],
+): boolean {
+  if (allowedWrapperBinaries === undefined) {
+    return true;
+  }
+  const allowSet = new Set<string>();
+  for (const entry of allowedWrapperBinaries) {
+    const trimmed = entry.trim();
+    if (trimmed && trimmed !== '*') {
+      allowSet.add(trimmed);
+    }
+  }
+  return allowSet.has(binary) || allowSet.has(path.basename(binary));
+}
+
+/**
+ * Best-effort lookup of per-model context window sizes from an `aip` companion
+ * by reading `<aip> claude-settings` (`env.ANTHROPIC_BASE_URL`) and `<aip> token`
+ * and querying `GET <ANTHROPIC_BASE_URL>/v1/models`.
+ *
+ * Results are cached in memory for 5 minutes (30s backoff on failures).
+ */
+export async function resolveAipModelContextWindows(
+  options: ResolveAipModelContextWindowsOptions,
+): Promise<Map<string, number>> {
+  const binary = options.binary?.trim();
+  if (!binary || !isAipBinaryName(binary) || !isValidCommandToken(binary)) {
+    return new Map();
+  }
+  if (!isAipWrapperAllowed(binary, options.allowedWrapperBinaries)) {
+    return new Map();
+  }
+
+  const baseEnv = options.baseEnv ?? process.env;
+  const cacheKey =
+    path.isAbsolute(binary) || binary.includes('/') || binary.includes('\\')
+      ? binary
+      : `${binary}\0${baseEnv.PATH ?? ''}`;
+  const now = options.nowMs ?? Date.now();
+  const cached = aipContextWindowCache.get(cacheKey);
+  if (cached && now < cached.expiresAt) {
+    return new Map(cached.windows);
+  }
+
+  const execFileImpl = options.execFileImpl ?? defaultExecFile;
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? 5_000;
+
+  const storeFailureBackoff = () => {
+    aipContextWindowCache.set(cacheKey, {
+      expiresAt: now + AIP_CONTEXT_WINDOW_ERROR_TTL_MS,
+      windows: new Map(),
+    });
+    return new Map<string, number>();
+  };
+
+  let baseUrl: string;
+  try {
+    const settingsRes = await execFileImpl(binary, ['claude-settings'], {
+      env: baseEnv,
+      timeoutMs,
+    });
+    if (settingsRes.exitCode !== 0) {
+      return storeFailureBackoff();
+    }
+    const settingsJson = asRecord(tryParseJson(settingsRes.stdout));
+    const settingsEnv = asRecord(settingsJson?.env);
+    const rawUrl = asNonEmptyString(settingsEnv?.ANTHROPIC_BASE_URL);
+    if (!rawUrl) {
+      return storeFailureBackoff();
+    }
+    const parsedUrl = new URL(rawUrl);
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      return storeFailureBackoff();
+    }
+    baseUrl = rawUrl.replace(/\/+$/, '');
+  } catch {
+    return storeFailureBackoff();
+  }
+
+  let token: string;
+  try {
+    const tokenRes = await execFileImpl(binary, ['token'], {
+      env: baseEnv,
+      timeoutMs,
+    });
+    if (tokenRes.exitCode !== 0) {
+      return storeFailureBackoff();
+    }
+    token = stripAnsi(tokenRes.stdout).trim();
+    if (!token) {
+      return storeFailureBackoff();
+    }
+  } catch {
+    return storeFailureBackoff();
+  }
+
+  const modelsUrl = /\/v1$/i.test(baseUrl) ? `${baseUrl}/models` : `${baseUrl}/v1/models`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort('aip models lookup timeout'), timeoutMs);
+  try {
+    const response = await fetchImpl(modelsUrl, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      return storeFailureBackoff();
+    }
+    const payload = await response.json().catch(() => null);
+    const parsedModels = parseApiModelsPayload(payload);
+    const windows = new Map<string, number>();
+    for (const model of parsedModels) {
+      if (model.contextWindowTokens != null && model.contextWindowTokens > 0) {
+        windows.set(model.id, model.contextWindowTokens);
+      }
+    }
+    aipContextWindowCache.set(cacheKey, {
+      expiresAt: now + AIP_CONTEXT_WINDOW_TTL_MS,
+      windows,
+    });
+    return new Map(windows);
+  } catch {
+    return storeFailureBackoff();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function discoverModelsFromCompanionCommand(
   command: readonly string[],
   companionName: string,
   allowedBinaries: readonly string[] | undefined,
   baseEnv: NodeJS.ProcessEnv,
   execFileImpl: ExecFileFn,
+  fetchImpl: typeof fetch,
 ): Promise<DiscoverCliModelsResult> {
   if (command.length === 0 || command.length > 16) {
     return {
@@ -1545,6 +1767,26 @@ async function discoverModelsFromCompanionCommand(
     };
   }
 
+  if (isAipBinaryName(binary) && models.length > 0) {
+    const windows = await resolveAipModelContextWindows({
+      binary,
+      allowedWrapperBinaries: allowedBinaries,
+      baseEnv,
+      execFileImpl,
+      fetchImpl,
+    }).catch(() => new Map<string, number>());
+    if (windows.size > 0) {
+      for (const model of models) {
+        if (model.contextWindowTokens == null) {
+          const limit = windows.get(model.id);
+          if (limit !== undefined) {
+            model.contextWindowTokens = limit;
+          }
+        }
+      }
+    }
+  }
+
   return {
     models,
     requiresAuth: false,
@@ -1582,6 +1824,7 @@ export function parseCodexModelsOutput(stdout: string): DiscoveredModel[] {
       asNonEmptyString(rec.id) ??
       asNonEmptyString(rec.model);
     if (!id) continue;
+    const contextWindowTokens = extractContextWindowTokens(rec);
     out.push({
       id,
       displayName:
@@ -1590,6 +1833,7 @@ export function parseCodexModelsOutput(stdout: string): DiscoveredModel[] {
         null,
       description: asNonEmptyString(rec.description) ?? null,
       source: 'cli',
+      ...(contextWindowTokens !== null ? { contextWindowTokens } : {}),
     });
   }
 
@@ -1665,6 +1909,7 @@ export async function discoverCliModels(
       options.allowedWrapperBinaries,
       baseEnv,
       execFileImpl,
+      fetchImpl,
     );
   }
 

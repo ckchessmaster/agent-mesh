@@ -9,11 +9,15 @@ import {
   checkCliAuthStatus,
   checkCompanionAuthStatus,
   checkCompanionsAuthStatus,
+  clearAipContextWindowCache,
   discoverCliModels,
+  extractContextWindowTokens,
   parseAgyModelsOutput,
+  parseApiModelsPayload,
   parseCodexModelsOutput,
   parseCompanionModelsOutput,
   parseCopilotConfigModels,
+  resolveAipModelContextWindows,
   restoreExtraStateDirs,
   syncCliAuthState,
   type ExecFileFn,
@@ -25,6 +29,7 @@ describe('CLI auth status, model discovery & interactive login specs', () => {
   let fakeHomeDir: string;
 
   beforeEach(async () => {
+    clearAipContextWindowCache();
     rootDir = path.resolve(
       process.cwd(),
       `.test-tmp-cli-discovery-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -803,5 +808,200 @@ Configuration options:
     });
     expect(authNeeded.models).toEqual([]);
     expect(authNeeded.requiresAuth).toBe(true);
+  });
+
+  it('extracts contextWindowTokens from API, Codex, and Agy JSON model payloads and prefers non-null during deduplication', () => {
+    expect(extractContextWindowTokens({ context_length: 1_000_000 })).toBe(1_000_000);
+    expect(extractContextWindowTokens({ max_model_len: 262_144 })).toBe(262_144);
+    expect(extractContextWindowTokens({ context_window: 128_000 })).toBe(128_000);
+    expect(extractContextWindowTokens({ max_context_tokens: 512_000 })).toBe(512_000);
+    expect(extractContextWindowTokens({ contextWindow: 400_000 })).toBe(400_000);
+    expect(extractContextWindowTokens({ maxContextTokens: '65536' })).toBe(65_536);
+    expect(extractContextWindowTokens({ top_provider: { context_length: 32_768 } })).toBe(32_768);
+    expect(extractContextWindowTokens({ context_length: 0 })).toBeNull();
+    expect(extractContextWindowTokens({ context_length: -10 })).toBeNull();
+
+    const apiModels = parseApiModelsPayload({
+      data: [
+        { id: 'qwen4-35b-a3b', max_model_len: 512_000 },
+        { id: 'qwen4-35b-a3b' },
+        { id: 'or-model', top_provider: { context_length: 1_000_000 } },
+        { id: 'dup-upgraded' },
+        { id: 'dup-upgraded', context_length: 256_000 },
+      ],
+    });
+    expect(apiModels).toEqual([
+      {
+        id: 'qwen4-35b-a3b',
+        displayName: null,
+        description: null,
+        source: 'api',
+        contextWindowTokens: 512_000,
+      },
+      {
+        id: 'or-model',
+        displayName: null,
+        description: null,
+        source: 'api',
+        contextWindowTokens: 1_000_000,
+      },
+      {
+        id: 'dup-upgraded',
+        displayName: null,
+        description: null,
+        source: 'api',
+        contextWindowTokens: 256_000,
+      },
+    ]);
+
+    const codexModels = parseCodexModelsOutput(
+      JSON.stringify({
+        models: [{ slug: 'gpt-5.3-codex', context_window: 400_000 }],
+      }),
+    );
+    expect(codexModels[0]?.contextWindowTokens).toBe(400_000);
+
+    const agyModels = parseAgyModelsOutput(
+      JSON.stringify([{ id: 'gemini-2.5-pro', contextLengthIgnored: 1, context_length: 1_048_576 }]),
+    );
+    expect(agyModels[0]?.contextWindowTokens).toBe(1_048_576);
+  });
+
+  it('enriches aip companion models via claude-settings + token + /v1/models, falls back gracefully, and caches with TTL', async () => {
+    let settingsCalls = 0;
+    let tokenCalls = 0;
+    let fetchCalls = 0;
+
+    const execMock: ExecFileFn = async (cmd, args) => {
+      if (cmd !== 'aip') return { exitCode: 127, stdout: '', stderr: 'not found', errorCode: 'ENOENT' };
+      if (args[0] === 'models') {
+        return {
+          exitCode: 0,
+          stdout: 'qwen4-35b-a3b\nqwen3.8-flash-next\nflash-next-abliterated\n',
+          stderr: '',
+        };
+      }
+      if (args[0] === 'claude-settings') {
+        settingsCalls += 1;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://aip.example.test/' } }),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'token') {
+        tokenCalls += 1;
+        return { exitCode: 0, stdout: 'aip-secret-bearer\n', stderr: '' };
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unknown subcommand' };
+    };
+
+    const fetchMock = (async (input: string | URL | Request, init?: RequestInit) => {
+      fetchCalls += 1;
+      expect(String(input)).toBe('https://aip.example.test/v1/models');
+      expect((init?.headers as Record<string, string>)?.Authorization).toBe('Bearer aip-secret-bearer');
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: 'qwen4-35b-a3b', context_length: 1_000_000 },
+            { id: 'qwen3.8-flash-next', max_model_len: 512_000 },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const enriched = await discoverCliModels({
+      harness: 'claude',
+      modelsCommand: ['aip', 'models'],
+      companionName: 'aip',
+      companionLinked: true,
+      allowedWrapperBinaries: ['aip'],
+      stateRoot: stateDir,
+      execFileImpl: execMock,
+      fetchImpl: fetchMock,
+    });
+    expect(enriched.models).toEqual([
+      {
+        id: 'qwen4-35b-a3b',
+        displayName: null,
+        description: null,
+        source: 'cli',
+        contextWindowTokens: 1_000_000,
+      },
+      {
+        id: 'qwen3.8-flash-next',
+        displayName: null,
+        description: null,
+        source: 'cli',
+        contextWindowTokens: 512_000,
+      },
+      {
+        id: 'flash-next-abliterated',
+        displayName: null,
+        description: null,
+        source: 'cli',
+      },
+    ]);
+    expect(settingsCalls).toBe(1);
+    expect(tokenCalls).toBe(1);
+    expect(fetchCalls).toBe(1);
+
+    // Second discovery within 5m TTL hits cache without re-running claude-settings/token/fetch
+    const cachedRes = await resolveAipModelContextWindows({
+      binary: 'aip',
+      allowedWrapperBinaries: ['aip'],
+      execFileImpl: execMock,
+      fetchImpl: fetchMock,
+      nowMs: Date.now() + 60_000,
+    });
+    expect(cachedRes.get('qwen4-35b-a3b')).toBe(1_000_000);
+    expect(settingsCalls).toBe(1);
+    expect(tokenCalls).toBe(1);
+    expect(fetchCalls).toBe(1);
+
+    // After 5m TTL expiry, refreshes cleanly
+    await resolveAipModelContextWindows({
+      binary: 'aip',
+      allowedWrapperBinaries: ['aip'],
+      execFileImpl: execMock,
+      fetchImpl: fetchMock,
+      nowMs: Date.now() + 6 * 60_000,
+    });
+    expect(settingsCalls).toBe(2);
+    expect(fetchCalls).toBe(2);
+
+    // Graceful fallback when /v1/models fails (and 30s backoff prevents stampede)
+    clearAipContextWindowCache();
+    let failingFetches = 0;
+    const fallbackResult = await discoverCliModels({
+      harness: 'codex',
+      modelsCommand: ['aip', 'models'],
+      companionName: 'aip',
+      companionLinked: true,
+      allowedWrapperBinaries: ['aip'],
+      stateRoot: stateDir,
+      execFileImpl: execMock,
+      fetchImpl: (async () => {
+        failingFetches += 1;
+        throw new Error('network down');
+      }) as unknown as typeof fetch,
+    });
+    expect(fallbackResult.requiresAuth).toBe(false);
+    expect(fallbackResult.models.map((m) => m.id)).toEqual([
+      'qwen4-35b-a3b',
+      'qwen3.8-flash-next',
+      'flash-next-abliterated',
+    ]);
+    expect(failingFetches).toBe(1);
+
+    // Disallowed binary is ignored without executing
+    const disallowedWindows = await resolveAipModelContextWindows({
+      binary: 'aip',
+      allowedWrapperBinaries: ['other-bin'],
+      execFileImpl: execMock,
+      fetchImpl: fetchMock,
+    });
+    expect(disallowedWindows.size).toBe(0);
   });
 });

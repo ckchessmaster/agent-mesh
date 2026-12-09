@@ -63,6 +63,7 @@ import type {
   UsageRollupResult,
   WorkHoursOverride,
 } from '../api/types';
+import { formatContextTokens } from '../utils/context-usage';
 import {
   formatCooldownRemaining,
   formatQuotaReset,
@@ -2907,6 +2908,14 @@ export function ProviderFormModal({
                           )}
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">
+                          {m.contextWindowTokens != null && m.contextWindowTokens > 0 && (
+                            <span
+                              className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[9px] font-semibold text-[var(--text-secondary)]"
+                              title={`Context window: ${m.contextWindowTokens.toLocaleString()} tokens`}
+                            >
+                              {formatContextTokens(m.contextWindowTokens)} ctx
+                            </span>
+                          )}
                           <span
                             className={`rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase ${sourceBadgeStyle(
                               m.source,

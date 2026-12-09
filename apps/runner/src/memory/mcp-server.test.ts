@@ -299,4 +299,25 @@ describe('agentmesh-memory MCP server', () => {
       name: 'MemoryMcpError',
     });
   });
+
+  it('defensively strips trailing /ws/runner (and query/hash) from apiBaseUrl', async () => {
+    const { fetchImpl, calls } = createMockFetch({
+      payload: { memories: [], total: 0 },
+    });
+    const client = createMemoryApiClient({
+      apiBaseUrl: 'https://mesh.example.com/subpath/ws/runner/?token=leak#x',
+      turnToken: 'tok',
+      fetchImpl,
+    });
+    await client.request('GET', '/api/runner/memories/search?q=test');
+    expect(calls[0]!.url).toBe('https://mesh.example.com/subpath/api/runner/memories/search?q=test');
+
+    const rootClient = createMemoryApiClient({
+      apiBaseUrl: 'http://server.local:5000/ws/runner',
+      turnToken: 'tok',
+      fetchImpl,
+    });
+    await rootClient.request('GET', '/api/runner/memories/search?q=root');
+    expect(calls[1]!.url).toBe('http://server.local:5000/api/runner/memories/search?q=root');
+  });
 });

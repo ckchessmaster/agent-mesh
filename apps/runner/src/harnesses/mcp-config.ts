@@ -127,14 +127,39 @@ export function resolveMemoryMcpCommand(
   return { command: execPath, args: [resolvedEntry, ...mcpFlags] };
 }
 
-/** Derives the memory API HTTP base URL from the runner's server WS URL (`ws://`->`http://`, `wss://`->`https://`). */
+/**
+ * Derives the memory API HTTP base URL from the runner's server WS URL
+ * (`ws://` -> `http://`, `wss://` -> `https://`), stripping any `/ws/runner`
+ * endpoint suffix, query string, or hash while preserving reverse-proxy
+ * subpath prefixes.
+ */
 export function memoryApiBaseUrlFromServerUrl(serverUrl: string | undefined | null): string | null {
   const trimmed = serverUrl?.trim();
   if (!trimmed) return null;
-  if (trimmed.startsWith('wss://')) return `https://${trimmed.slice('wss://'.length)}`;
-  if (trimmed.startsWith('ws://')) return `http://${trimmed.slice('ws://'.length)}`;
-  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) return trimmed;
-  return null;
+
+  let normalized: string;
+  if (/^wss:\/\//i.test(trimmed)) {
+    normalized = `https://${trimmed.slice('wss://'.length)}`;
+  } else if (/^ws:\/\//i.test(trimmed)) {
+    normalized = `http://${trimmed.slice('ws://'.length)}`;
+  } else if (/^https?:\/\//i.test(trimmed)) {
+    normalized = trimmed;
+  } else {
+    return null;
+  }
+
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    parsed.search = '';
+    parsed.hash = '';
+    parsed.pathname = parsed.pathname.replace(/\/ws\/runner\/?$/i, '') || '/';
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
 }
 
 export interface BuildComputerUseMcpServersOptions {

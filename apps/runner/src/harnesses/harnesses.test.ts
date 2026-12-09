@@ -15,6 +15,7 @@ import type { TurnExecutionRequest } from '../runner-daemon.js';
 import {
   HarnessTurnExecutor,
   classifyHarnessError,
+  clearAipContextWindowCache,
   isolateCopilotEnvironment,
   type HarnessTurnRequest,
 } from './index.js';
@@ -68,6 +69,7 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
   let stateDir: string;
 
   beforeEach(async () => {
+    clearAipContextWindowCache();
     rootDir = path.resolve(
       process.cwd(),
       `.test-tmp-harnesses-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -2255,7 +2257,7 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     const memoryServer = captured.mcpConfig?.mcpServers['agentmesh-memory'];
     expect(memoryServer).toBeDefined();
     expect(memoryServer!.args).toContain('--memory-mcp-server');
-    expect(memoryServer!.env?.AGENTMESH_MEMORY_API_URL).toBe('https://mesh.example.com/ws/runner');
+    expect(memoryServer!.env?.AGENTMESH_MEMORY_API_URL).toBe('https://mesh.example.com');
     expect(memoryServer!.env?.AGENTMESH_MEMORY_TURN_TOKEN).toBe('turn-tok-abc');
     expect(memoryServer!.env?.AGENTMESH_MEMORY_PROJECT_ID).toBe('proj-1');
     expect(memoryServer!.env?.AGENTMESH_MEMORY_SESSION_ID).toBe('sess-1');
@@ -2318,5 +2320,122 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     };
     expect(captured.prompt).not.toContain('[AgentMesh Memory Enabled]');
     expect(captured.mcpConfigPath).toBeNull();
+  });
+
+  it('resolves per-model contextWindowTokens for aip-wrapped claude and codex turns', async () => {
+    const server = http.createServer((req, res) => {
+      if (req.url === '/v1/models' && req.headers.authorization === 'Bearer aip-turn-tok') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: [
+              { id: 'qwen4-35b-a3b', context_length: 1_000_000 },
+              { id: 'qwen3.8-flash-next', max_model_len: 512_000 },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const aipImplPath = await writeStubCli(
+        binDir,
+        'aip-ctx-impl',
+        `
+        const args = process.argv.slice(2);
+        if (args[0] === 'claude-settings') {
+          process.stdout.write(JSON.stringify({ env: { ANTHROPIC_BASE_URL: ${JSON.stringify(baseUrl)} } }) + '\\n');
+          process.exit(0);
+        }
+        if (args[0] === 'token') {
+          process.stdout.write('aip-turn-tok\\n');
+          process.exit(0);
+        }
+        if (args[0] === 'claude') {
+          // Claude CLI reports a hardcoded 200000 modelUsage window; aip lookup should override with 1_000_000
+          process.stdout.write(JSON.stringify({
+            type: 'result',
+            subtype: 'success',
+            session_id: 'cl-aip-1',
+            result: 'Claude via aip ok',
+            usage: { input_tokens: 1200, output_tokens: 100, cache_read_input_tokens: 8000 },
+            modelUsage: { 'qwen4-35b-a3b': { contextWindow: 200000 } },
+          }) + '\\n');
+          process.exit(0);
+        }
+        if (args[0] === 'codex') {
+          process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'cd-aip-1' }) + '\\n');
+          process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Codex via aip ok' } }) + '\\n');
+          process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 900, output_tokens: 50, cached_input_tokens: 3000 } }) + '\\n');
+          process.exit(0);
+        }
+        process.exit(1);
+        `,
+      );
+      const aipBin = path.join(binDir, 'aip');
+      await fs.writeFile(
+        aipBin,
+        `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(aipImplPath)} "$@"\n`,
+        { encoding: 'utf8', mode: 0o755 },
+      );
+      await fs.chmod(aipBin, 0o755);
+
+      const executor = new HarnessTurnExecutor({
+        stateRoot: stateDir,
+        allowedWrapperBinaries: ['aip'],
+        baseEnv: {
+          ...process.env,
+          PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
+        },
+      });
+
+      const claudeEvents: RunnerTurnEvent[] = [];
+      const claudeRes = await executor.executeTurn(
+        makeTurnRequest(worktreeDir, {
+          harness: 'claude',
+          model: 'qwen4-35b-a3b',
+          commandPrefix: ['aip'],
+        }),
+        (e) => {
+          RunnerTurnEventSchema.parse(e);
+          claudeEvents.push(e);
+        },
+        new AbortController().signal,
+      );
+      expect(claudeRes.status).toBe('completed');
+      expect(claudeRes.usage?.contextWindowTokens).toBe(1_000_000);
+      const claudeUsageEvt = claudeEvents.find((e) => e.type === 'usage_recorded');
+      expect(claudeUsageEvt?.type === 'usage_recorded' && claudeUsageEvt.contextWindowTokens).toBe(
+        1_000_000,
+      );
+
+      const codexEvents: RunnerTurnEvent[] = [];
+      const codexRes = await executor.executeTurn(
+        makeTurnRequest(worktreeDir, {
+          harness: 'codex',
+          model: 'qwen3.8-flash-next',
+          commandPrefix: ['aip'],
+        }),
+        (e) => {
+          RunnerTurnEventSchema.parse(e);
+          codexEvents.push(e);
+        },
+        new AbortController().signal,
+      );
+      expect(codexRes.status).toBe('completed');
+      expect(codexRes.usage?.contextWindowTokens).toBe(512_000);
+      const codexUsageEvt = codexEvents.find((e) => e.type === 'usage_recorded');
+      expect(codexUsageEvt?.type === 'usage_recorded' && codexUsageEvt.contextWindowTokens).toBe(
+        512_000,
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
