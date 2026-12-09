@@ -65,6 +65,16 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
 
     const args: string[] = ['exec', '--json'];
 
+    const httpTimeoutMs =
+      typeof request.httpTimeoutMs === 'number' &&
+      Number.isFinite(request.httpTimeoutMs) &&
+      request.httpTimeoutMs > 0
+        ? Math.floor(request.httpTimeoutMs)
+        : null;
+    if (httpTimeoutMs !== null) {
+      args.push('-c', `model_providers.openai.stream_idle_timeout_ms=${httpTimeoutMs}`);
+    }
+
     if (request.model.trim()) {
       args.push('-m', request.model.trim());
     }
@@ -136,6 +146,10 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
       if (fallbackKey) {
         env.OPENAI_API_KEY = fallbackKey;
       }
+    }
+
+    if (httpTimeoutMs !== null && !env.OPENAI_TIMEOUT) {
+      env.OPENAI_TIMEOUT = String(httpTimeoutMs);
     }
 
     if (request.cliProfile?.trim() && !request.env?.CODEX_HOME) {

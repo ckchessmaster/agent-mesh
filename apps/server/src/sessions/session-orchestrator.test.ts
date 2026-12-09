@@ -3403,4 +3403,282 @@ describe('Per-provider max concurrency (queueing, spillover, cancellation)', () 
     expect(app.ctx.providerConcurrency.getSnapshot('spence-qwen', 1).activeTurns).toBe(0);
     await app.close();
   });
+
+  it('dispatches local custom provider with httpTimeoutMs/preflightRequired, fails over via fallbackProviderId on preflight_unreachable (pinned & tier & pre-dispatch cooldown), and surfaces clean error without fallback', async () => {
+    let localHealthy = true;
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      if (input.accountId === 'local-workstation' && !localHealthy) {
+        return {
+          type: 'turn_result',
+          requestId: 'req-preflight-fail',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'failed',
+          error: 'Custom endpoint unreachable (http://my-workstation:8080/v1/models): connect ECONNREFUSED',
+          errorCode: 'preflight_unreachable',
+          httpStatus: 503,
+          durationMs: 12,
+        };
+      }
+      return {
+        type: 'turn_result',
+        requestId: 'req-ok',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: `Completed on ${input.accountId}`,
+        externalSessionId: `ext-${input.accountId}`,
+        durationMs: 50,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    await app.ready();
+
+    const warnSpy = vi.spyOn(app.log, 'warn');
+
+    const repoRes = await app.inject({
+      method: 'POST',
+      url: '/api/repos',
+      headers,
+      payload: {
+        name: 'local-repo',
+        cloneUrl: 'https://github.com/org/local-repo.git',
+      },
+    });
+    const repoId = repoRes.json().repo.id as string;
+
+    // Seed cloud fallback, local primary with fallback, and local standalone without fallback
+    await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'cloud-sonnet',
+        name: 'OpenRouter Sonnet',
+        kind: 'openrouter',
+        harnessType: 'claude',
+        modelId: 'anthropic/claude-sonnet-4.5',
+        credentials: { apiKey: 'sk-or-test' },
+      },
+    });
+    await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'other-tier-provider',
+        name: 'Other Tier Provider',
+        harnessType: 'copilot',
+        modelId: 'gpt-5',
+      },
+    });
+    await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'local-workstation',
+        name: 'Local Workstation LLM',
+        kind: 'custom',
+        harnessType: 'codex',
+        baseUrl: 'http://my-workstation:8080/v1',
+        modelId: 'local-model',
+        httpTimeoutMs: 180_000,
+        fallbackProviderId: 'cloud-sonnet',
+        credentials: { apiKey: 'local-secret-token' },
+      },
+    });
+    await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'local-no-fallback',
+        name: 'Local Workstation Standalone',
+        kind: 'custom',
+        harnessType: 'codex',
+        baseUrl: 'http://my-workstation:8081/v1',
+        modelId: 'local-model',
+        httpTimeoutMs: 120_000,
+      },
+    });
+
+    await app.inject({
+      method: 'PUT',
+      url: '/api/routing/policy',
+      headers,
+      payload: {
+        tiers: {
+          high: [{ providerId: 'cloud-sonnet' }],
+          medium: [{ providerId: 'local-workstation' }, { providerId: 'other-tier-provider' }],
+          low: [{ providerId: 'local-no-fallback' }],
+        },
+      },
+    });
+
+    // 1. Healthy local dispatch passes httpTimeoutMs + preflightRequired
+    const healthySess = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: {
+          repoId,
+          title: 'Healthy Local',
+          routingOverride: 'local-workstation',
+          initialMessage: 'Hello local model',
+        },
+      })
+    ).json().session.id as string;
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(healthySess);
+    expect(mockRunner.dispatches).toHaveLength(1);
+    expect(mockRunner.dispatches[0]?.input).toMatchObject({
+      accountId: 'local-workstation',
+      httpTimeoutMs: 180_000,
+      preflightRequired: true,
+    });
+
+    // 2. Pinned local fails pre-flight -> immediately fails over to fallbackProviderId (cloud-sonnet)
+    localHealthy = false;
+    mockRunner.dispatches.length = 0;
+    const pinnedSess = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: {
+          repoId,
+          title: 'Pinned Fallback',
+          routingOverride: 'local-workstation',
+        },
+      })
+    ).json().session.id as string;
+
+    const pinnedEvents: RunnerTurnEvent[] = [];
+    const unsubPinned = app.ctx.sessionEventBus.subscribe(pinnedSess, (env) =>
+      pinnedEvents.push(env.event),
+    );
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${pinnedSess}/messages`,
+      headers,
+      payload: { content: 'Run while workstation endpoint is offline' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(pinnedSess);
+    unsubPinned();
+
+    expect(mockRunner.dispatches.map((d) => d.input.accountId)).toEqual([
+      'local-workstation',
+      'cloud-sonnet',
+    ]);
+    const pinnedFailoverEvt = pinnedEvents.find((e) => e.type === 'failover_notice');
+    expect(pinnedFailoverEvt).toMatchObject({
+      type: 'failover_notice',
+      fromAccountId: 'local-workstation',
+      toAccountId: 'cloud-sonnet',
+    });
+    expect(pinnedEvents.some((e) => e.type === 'turn_completed')).toBe(true);
+    expect(
+      warnSpy.mock.calls.some(
+        (args) =>
+          typeof args[0] === 'object' &&
+          args[0] !== null &&
+          (args[0] as Record<string, unknown>).event === 'turn_failover' &&
+          (args[0] as Record<string, unknown>).preflightFailed === true &&
+          (args[0] as Record<string, unknown>).toProviderId === 'cloud-sonnet',
+      ),
+    ).toBe(true);
+
+    // 3. Pre-dispatch cooldown on local-workstation -> tier-routed session routes via fallbackProviderId (cloud-sonnet) before other-tier-provider
+    mockRunner.dispatches.length = 0;
+    const tierSess = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: {
+          repoId,
+          title: 'Tier Pre-Dispatch Fallback',
+          mode: 'autopilot',
+          phase: 'chat',
+        },
+      })
+    ).json().session.id as string;
+    const tierEvents: RunnerTurnEvent[] = [];
+    const unsubTier = app.ctx.sessionEventBus.subscribe(tierSess, (env) =>
+      tierEvents.push(env.event),
+    );
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${tierSess}/messages`,
+      headers,
+      payload: { content: 'Tier task while local in cooldown' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(tierSess);
+    unsubTier();
+
+    expect(mockRunner.dispatches.map((d) => d.input.accountId)).toEqual(['cloud-sonnet']);
+    expect(tierEvents.find((e) => e.type === 'failover_notice')).toMatchObject({
+      type: 'failover_notice',
+      fromAccountId: 'local-workstation',
+      toAccountId: 'cloud-sonnet',
+    });
+
+    // 4. Unreachable local provider WITHOUT fallbackProviderId -> surfaces clean structured error
+    mockRunner.setHandler(async (input) => ({
+      type: 'turn_result',
+      requestId: 'req-no-fb',
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      status: 'failed',
+      error: 'Custom endpoint unreachable (http://my-workstation:8081/v1/models): timed out after 3000ms',
+      errorCode: 'preflight_unreachable',
+      httpStatus: 503,
+      durationMs: 3_000,
+    }));
+    const noFbSess = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: {
+          repoId,
+          title: 'No Fallback Error',
+          routingOverride: 'local-no-fallback',
+        },
+      })
+    ).json().session.id as string;
+    const noFbEvents: RunnerTurnEvent[] = [];
+    const unsubNoFb = app.ctx.sessionEventBus.subscribe(noFbSess, (env) =>
+      noFbEvents.push(env.event),
+    );
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${noFbSess}/messages`,
+      headers,
+      payload: { content: 'Should fail cleanly' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(noFbSess);
+    unsubNoFb();
+
+    const failedEvt = noFbEvents.find((e) => e.type === 'turn_failed');
+    expect(failedEvt).toBeDefined();
+    if (failedEvt && failedEvt.type === 'turn_failed') {
+      expect(failedEvt.errorCode).toBe('preflight_unreachable');
+      expect(failedEvt.httpStatus).toBe(503);
+      expect(failedEvt.error).toContain('no fallbackProviderId configured');
+    }
+    const noFbDetail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${noFbSess}`,
+      headers,
+    });
+    expect(noFbDetail.json().session.status).toBe('error');
+
+    await app.close();
+  });
 });

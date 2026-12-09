@@ -3,6 +3,7 @@ import {
   DEFAULT_POOLED_RUNNER_PRIORITY,
   HarnessTypeSchema,
   ProviderHealthStateSchema,
+  ProviderHttpTimeoutMsSchema,
   ProviderQuotaSnapshotSchema,
   RoutingTierSchema,
   RunnerLabelSchema,
@@ -59,6 +60,7 @@ export const ProviderHealthProbeTargetSchema = z
     name: z.string().min(1),
     harness: HarnessTypeSchema,
     baseUrl: z.string().url().nullable().optional(),
+    apiKey: z.string().min(1).optional(),
     healthCheckCommand: z.array(z.string().min(1)).max(16).optional(),
   })
   .refine(
@@ -601,6 +603,8 @@ export const ServerDispatchTurnMessageSchema = z.object({
   requiredLabels: z.array(RunnerLabelSchema).optional(),
   useWorktrees: z.boolean().optional(),
   computerUse: z.boolean().optional(),
+  httpTimeoutMs: ProviderHttpTimeoutMsSchema.nullable().optional(),
+  preflightRequired: z.boolean().optional(),
   timeoutMs: z.number().int().positive().optional(),
 });
 

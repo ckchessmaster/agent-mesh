@@ -47,6 +47,9 @@ export interface SelectProviderResult {
   requestedTier: RoutingTier;
   usedCrossTierFallback?: boolean;
   usedSoftCapFallback?: boolean;
+  usedFallbackProvider?: boolean;
+  fallbackFromProviderId?: string;
+  fallbackReason?: string;
   pinnedProvider?: boolean;
   /** Pinned selection that passed eligibility but is at its concurrency cap. */
   atCapacity?: boolean;
@@ -175,6 +178,136 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
   const modeDefaultTier = resolveModeDefaultTier(input.policy, input.mode, input.phase);
   const parsedOverride = parseRoutingOverride(input.routingOverride);
 
+  const softCappedFallbacks: Array<{
+    candidate: ResolvedTargetCandidate;
+    reason: string;
+  }> = [];
+  const atCapacityCandidates: AtCapacityCandidate[] = [];
+  const seenTargetKeys = new Set<string>();
+
+  const resolveFallbackChain = (
+    rootProvider: ProviderAccountDto,
+    rootBlockReason: string,
+    tier: RoutingTier,
+    pinnedProvider: boolean,
+  ): SelectProviderResult | null => {
+    if (!rootProvider.fallbackProviderId) {
+      return null;
+    }
+    const maxHops = Math.min(
+      10,
+      Math.max(0, input.policy.failoverConfig.maxFailoverHops ?? 3),
+    );
+    const visited = new Set<string>([rootProvider.id]);
+    let cursorId: string | null = rootProvider.fallbackProviderId;
+    let hops = 0;
+
+    while (cursorId && hops < maxHops) {
+      hops += 1;
+      if (visited.has(cursorId)) {
+        skipped.push({
+          providerId: cursorId,
+          reason: 'fallback_cycle_detected',
+        });
+        break;
+      }
+      visited.add(cursorId);
+
+      const fb = findProviderByRef(input.providers, cursorId);
+      if (!fb) {
+        skipped.push({
+          providerId: cursorId,
+          reason: 'fallback_provider_not_found',
+        });
+        break;
+      }
+
+      const fbModelId = fb.modelId.trim();
+      const fbTargetKey = formatProviderModelOverride(fb.id, fbModelId);
+      if (!pinnedProvider) {
+        seenTargetKeys.add(fbTargetKey);
+      }
+
+      const fbBlockReason = checkHardEligibility(
+        fb,
+        fbModelId,
+        excludedProviders,
+        excludedTargets,
+        input.policy,
+        now,
+      );
+      if (fbBlockReason) {
+        skipped.push({
+          providerId: fb.id,
+          ...(fbModelId ? { modelId: fbModelId } : {}),
+          reason: fbBlockReason,
+        });
+        cursorId = fb.fallbackProviderId ?? null;
+        continue;
+      }
+
+      const fbCapacityReason = concurrencyCapacityReason(fb, input.activeConcurrencyMap);
+      if (fbCapacityReason) {
+        if (pinnedProvider) {
+          skipped.push({
+            providerId: fb.id,
+            ...(fbModelId ? { modelId: fbModelId } : {}),
+            reason: fbCapacityReason,
+          });
+          return {
+            selected: fb,
+            modelId: fbModelId,
+            tier,
+            requestedTier: tier,
+            pinnedProvider: true,
+            atCapacity: true,
+            usedFallbackProvider: true,
+            fallbackFromProviderId: rootProvider.id,
+            fallbackReason: rootBlockReason,
+            skipped,
+          };
+        }
+        atCapacityCandidates.push({ provider: fb, modelId: fbModelId, tier });
+        skipped.push({
+          providerId: fb.id,
+          ...(fbModelId ? { modelId: fbModelId } : {}),
+          reason: fbCapacityReason,
+        });
+        cursorId = fb.fallbackProviderId ?? null;
+        continue;
+      }
+
+      if (!pinnedProvider) {
+        const fbUsage = getUsageForProvider(input.dailyUsageMap, fb.id);
+        const fbQuota = evaluateQuotaStatus(fb, fbUsage);
+        if (fbQuota.softCapped) {
+          softCappedFallbacks.push({
+            candidate: { provider: fb, modelId: fbModelId, tier },
+            reason: `soft_cap_exceeded: ${fbQuota.reason ?? 'quota soft cap reached'}`,
+          });
+          cursorId = fb.fallbackProviderId ?? null;
+          continue;
+        }
+      }
+
+      return {
+        selected: fb,
+        modelId: fbModelId,
+        tier,
+        requestedTier: pinnedProvider ? tier : modeDefaultTier,
+        ...(pinnedProvider
+          ? { pinnedProvider: true }
+          : { usedCrossTierFallback: tier !== (parsedOverride.kind === 'tier' ? parsedOverride.tier : modeDefaultTier) }),
+        usedFallbackProvider: true,
+        fallbackFromProviderId: rootProvider.id,
+        fallbackReason: rootBlockReason,
+        skipped,
+      };
+    }
+
+    return null;
+  };
+
   // 1. Explicit pinned provider(::model) override
   if (parsedOverride.kind === 'target') {
     const explicitProvider = findProviderByRef(input.providers, parsedOverride.providerId);
@@ -225,6 +358,16 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
         ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
         reason: hardBlockReason,
       });
+
+      const fallbackResult = resolveFallbackChain(
+        explicitProvider,
+        hardBlockReason,
+        modeDefaultTier,
+        true,
+      );
+      if (fallbackResult) {
+        return fallbackResult;
+      }
     } else {
       skipped.push({
         providerId: parsedOverride.providerId,
@@ -254,13 +397,6 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
   const hasAnyValidPolicyTarget = (['high', 'medium', 'low'] as const).some((t) =>
     (input.policy.tiers[t] ?? []).some((target) => Boolean(findProviderByRef(input.providers, target.providerId))),
   );
-
-  const softCappedFallbacks: Array<{
-    candidate: ResolvedTargetCandidate;
-    reason: string;
-  }> = [];
-  const atCapacityCandidates: AtCapacityCandidate[] = [];
-  const seenTargetKeys = new Set<string>();
 
   const evaluateTarget = (
     target: RoutingTierTarget,
@@ -292,6 +428,18 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
         ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
         reason: hardBlockReason,
       });
+      const fallbackResult = resolveFallbackChain(
+        provider,
+        hardBlockReason,
+        tier,
+        false,
+      );
+      if (fallbackResult) {
+        return {
+          ...fallbackResult,
+          requestedTier,
+        };
+      }
       return null;
     }
 

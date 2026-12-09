@@ -6,12 +6,57 @@ import {
   type ProviderHealthState,
 } from '@agentmesh/shared';
 import { resolveCompanionHealthCommand, type CliCompanionDto } from './companion-store.js';
-import type { ProviderAccountDto, ProviderAccountStore } from './provider-store.js';
+import type {
+  ProviderAccountDto,
+  ProviderAccountStore,
+  ProviderCredentials,
+} from './provider-store.js';
 import type { ProviderUsageStats, UsageOutcome } from './usage-store.js';
+
+export function extractProbeApiKey(
+  creds: ProviderCredentials | null | undefined,
+): string | undefined {
+  if (!creds) return undefined;
+  const candidate =
+    creds.apiKey ??
+    creds.env?.['OPENAI_API_KEY'] ??
+    creds.env?.['ANTHROPIC_AUTH_TOKEN'] ??
+    creds.env?.['ANTHROPIC_API_KEY'] ??
+    creds.env?.['OPENROUTER_API_KEY'] ??
+    creds.env?.['API_KEY'];
+  const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export async function collectProviderProbeApiKeys(
+  providers: readonly ProviderAccountDto[],
+  providerStore: ProviderAccountStore,
+): Promise<Map<string, string>> {
+  const apiKeys = new Map<string, string>();
+  await Promise.all(
+    providers.map(async (provider) => {
+      if (!provider.enabled || !provider.hasCredentials) return;
+      const trimmedBaseUrl = provider.baseUrl?.trim() ?? '';
+      if (!trimmedBaseUrl) return;
+      if (!isCustomEndpointBaseUrl(trimmedBaseUrl) && !provider.fallbackProviderId) return;
+      try {
+        const creds = await providerStore.getDecryptedCredentials(provider.id);
+        const key = extractProbeApiKey(creds);
+        if (key) {
+          apiKeys.set(provider.id, key);
+        }
+      } catch {
+        // Best-effort only; never block probe sync if one provider's credentials fail to decrypt
+      }
+    }),
+  );
+  return apiKeys;
+}
 
 export function buildProviderHealthProbeTargets(
   providers: readonly ProviderAccountDto[],
   companions: readonly CliCompanionDto[] = [],
+  apiKeysByProviderId?: ReadonlyMap<string, string>,
 ): ProviderHealthProbeTarget[] {
   const companionById = new Map<string, CliCompanionDto>();
   for (const c of companions) {
@@ -26,12 +71,17 @@ export function buildProviderHealthProbeTargets(
       continue;
     }
     const trimmedBaseUrl = provider.baseUrl?.trim() ?? '';
-    if (trimmedBaseUrl && isCustomEndpointBaseUrl(trimmedBaseUrl)) {
+    if (
+      trimmedBaseUrl &&
+      (isCustomEndpointBaseUrl(trimmedBaseUrl) || Boolean(provider.fallbackProviderId))
+    ) {
+      const apiKey = apiKeysByProviderId?.get(provider.id);
       targets.push({
         accountId: provider.id,
         name: provider.name,
         harness: provider.harnessType,
         baseUrl: trimmedBaseUrl,
+        ...(apiKey ? { apiKey } : {}),
       });
       continue;
     }
@@ -140,6 +190,10 @@ export function normalizeBaseUrl(url: string): string {
 export function classifyProviderFailure(input: ProviderFailureInput): ProviderFailureKind {
   const code = input.errorCode?.trim().toLowerCase() ?? '';
   const msg = input.errorMessage?.trim().toLowerCase() ?? '';
+
+  if (code === 'preflight_unreachable') {
+    return input.httpStatus === 429 ? 'rate_limit' : 'service_unavailable';
+  }
 
   if (
     input.httpStatus === 429 ||

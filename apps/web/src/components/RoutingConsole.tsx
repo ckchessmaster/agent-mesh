@@ -4,6 +4,8 @@ import {
   DEFAULT_OPENROUTER_OPENAI_BASE_URL,
   getDefaultOpenRouterBaseUrl,
   HarnessTypeSchema,
+  MAX_PROVIDER_HTTP_TIMEOUT_MS,
+  MIN_PROVIDER_HTTP_TIMEOUT_MS,
   resolveProviderKind,
   RoutingTierSchema,
   type CliHarnessAuthStatus,
@@ -1268,7 +1270,21 @@ export function RoutingConsole({
                             {p.harnessType === 'copilot' && p.maxAutopilotContinues != null
                               ? ` · max continues: ${p.maxAutopilotContinues}`
                               : ''}
+                            {p.httpTimeoutMs != null
+                              ? ` · timeout: ${Math.round(p.httpTimeoutMs / 1000)}s`
+                              : ''}
                           </div>
+                          {p.fallbackProviderId && (
+                            <div className="mt-1">
+                              <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                                {`Fallback → ${
+                                  providerStatuses.find(
+                                    (s) => s.provider.id === p.fallbackProviderId,
+                                  )?.provider.name ?? p.fallbackProviderId
+                                }`}
+                              </span>
+                            </div>
+                          )}
                           {item.concurrency &&
                             (item.concurrency.maxConcurrentTurns != null ||
                               item.concurrency.activeTurns > 0) && (
@@ -2134,6 +2150,7 @@ export function RoutingConsole({
       {providerModalOpen && (
         <ProviderFormModal
           provider={editingProvider}
+          allProviders={providerStatuses.map((s) => s.provider)}
           companions={companions}
           cliAuthStatus={cliAuthStatus}
           cliAuthLoading={cliAuthLoading}
@@ -2204,6 +2221,7 @@ function sourceBadgeStyle(source: DiscoveredModel['source']): string {
 
 export interface ProviderFormModalProps {
   provider: ProviderAccountDto | null;
+  allProviders?: ProviderAccountDto[];
   companions?: CliCompanionDto[];
   cliAuthStatus: CliAuthStatusResponse | null;
   cliAuthLoading?: boolean;
@@ -2218,6 +2236,7 @@ export interface ProviderFormModalProps {
 
 export function ProviderFormModal({
   provider,
+  allProviders = [],
   companions = [],
   cliAuthStatus,
   cliAuthLoading = false,
@@ -2247,6 +2266,12 @@ export function ProviderFormModal({
   );
   const [contextWindowTokens, setContextWindowTokens] = useState(
     provider?.contextWindowTokens != null ? String(provider.contextWindowTokens) : '',
+  );
+  const [httpTimeoutMs, setHttpTimeoutMs] = useState(
+    provider?.httpTimeoutMs != null ? String(provider.httpTimeoutMs) : '',
+  );
+  const [fallbackProviderId, setFallbackProviderId] = useState(
+    provider?.fallbackProviderId ?? '',
   );
   const [quotaCommand, setQuotaCommand] = useState(provider?.quotaConfigJson?.quotaCommand ?? '');
   const [quotaRegex, setQuotaRegex] = useState(provider?.quotaConfigJson?.quotaRegex ?? '');
@@ -2530,6 +2555,23 @@ export function ProviderFormModal({
     const parsedContextWindowTokens =
       contextWindowTokens.trim() !== '' ? Math.round(Number(contextWindowTokens.trim())) : null;
 
+    const parsedHttpTimeoutMs =
+      httpTimeoutMs.trim() !== '' ? Math.round(Number(httpTimeoutMs.trim())) : null;
+    if (
+      parsedHttpTimeoutMs !== null &&
+      (!Number.isFinite(parsedHttpTimeoutMs) ||
+        parsedHttpTimeoutMs < MIN_PROVIDER_HTTP_TIMEOUT_MS ||
+        parsedHttpTimeoutMs > MAX_PROVIDER_HTTP_TIMEOUT_MS)
+    ) {
+      setError(
+        `HTTP timeout must be between ${MIN_PROVIDER_HTTP_TIMEOUT_MS.toLocaleString()} and ${MAX_PROVIDER_HTTP_TIMEOUT_MS.toLocaleString()} ms.`,
+      );
+      setSaving(false);
+      return;
+    }
+
+    const effectiveFallbackProviderId = fallbackProviderId.trim() || null;
+
     try {
       if (isEdit && provider) {
         const updateCredentials =
@@ -2552,6 +2594,8 @@ export function ProviderFormModal({
           maxAutopilotContinues: parsedMaxAutopilotContinues,
           maxConcurrentTurns: parsedMaxConcurrentTurns,
           contextWindowTokens: parsedContextWindowTokens,
+          httpTimeoutMs: parsedHttpTimeoutMs,
+          fallbackProviderId: effectiveFallbackProviderId,
           baseUrl: effectiveBaseUrl,
           scheduleJson,
           quotaConfigJson,
@@ -2585,6 +2629,10 @@ export function ProviderFormModal({
             : {}),
           ...(parsedContextWindowTokens != null
             ? { contextWindowTokens: parsedContextWindowTokens }
+            : {}),
+          ...(parsedHttpTimeoutMs != null ? { httpTimeoutMs: parsedHttpTimeoutMs } : {}),
+          ...(effectiveFallbackProviderId
+            ? { fallbackProviderId: effectiveFallbackProviderId }
             : {}),
           baseUrl: effectiveBaseUrl,
           scheduleJson,
@@ -3033,6 +3081,60 @@ export function ProviderFormModal({
               resolve automatically from the model (or the value reported by the CLI harness).
             </span>
           </label>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                HTTP Request Timeout (ms, optional)
+              </span>
+              <input
+                type="number"
+                min={MIN_PROVIDER_HTTP_TIMEOUT_MS}
+                max={MAX_PROVIDER_HTTP_TIMEOUT_MS}
+                step={1000}
+                value={httpTimeoutMs}
+                onChange={(e) => setHttpTimeoutMs(e.target.value)}
+                placeholder="Harness default (e.g. 120000)"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+              />
+              <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+                Per-request/stream idle timeout ({MIN_PROVIDER_HTTP_TIMEOUT_MS.toLocaleString()}–
+                {MAX_PROVIDER_HTTP_TIMEOUT_MS.toLocaleString()} ms). Raise to 120000–180000 for local
+                partial-offload endpoints.
+              </span>
+            </label>
+
+            <label className="block">
+              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                Fallback Provider (optional)
+              </span>
+              <select
+                value={fallbackProviderId}
+                onChange={(e) => setFallbackProviderId(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+              >
+                <option value="">None (no dedicated fallback)</option>
+                {allProviders
+                  .filter((candidate) => candidate.id !== provider?.id)
+                  .map((candidate) => (
+                    <option key={candidate.id} value={candidate.id}>
+                      {candidate.name} ({candidate.harnessType})
+                    </option>
+                  ))}
+                {fallbackProviderId &&
+                  !allProviders.some(
+                    (candidate) =>
+                      candidate.id === fallbackProviderId && candidate.id !== provider?.id,
+                  ) && (
+                    <option value={fallbackProviderId}>{fallbackProviderId}</option>
+                  )}
+              </select>
+              <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+                Automatically fails over here (before tier fallbacks) when pre-flight readiness
+                fails or this endpoint is unreachable.
+              </span>
+            </label>
+          </div>
 
           {providerKind !== 'cli' && (
             <label className="block">

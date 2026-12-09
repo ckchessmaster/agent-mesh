@@ -363,11 +363,24 @@ export class HarnessTurnExecutor implements TurnExecutor {
       `[runner] turn start session=${req.sessionId} turn=${req.turnId} harness=${req.harness} account=${req.accountId} model=${req.model} baseUrl=${req.baseUrl ?? 'default'} images=${attachmentInputs.length} resume=${Boolean(req.externalSessionId?.trim())}`,
     );
 
-    if (this.enableBaseUrlPreflight && isCustomEndpointBaseUrl(req.baseUrl)) {
+    const shouldRunHttpPreflight =
+      this.enableBaseUrlPreflight &&
+      Boolean(req.baseUrl?.trim()) &&
+      (req.preflightRequired === true || isCustomEndpointBaseUrl(req.baseUrl));
+
+    if (shouldRunHttpPreflight) {
+      const preflightApiKey =
+        req.env?.OPENAI_API_KEY?.trim() ||
+        req.env?.ANTHROPIC_AUTH_TOKEN?.trim() ||
+        req.env?.ANTHROPIC_API_KEY?.trim() ||
+        req.env?.OPENROUTER_API_KEY?.trim() ||
+        req.env?.API_KEY?.trim() ||
+        undefined;
       const probe = await probeCustomEndpoint(req.baseUrl!, {
         timeoutMs: this.preflightTimeoutMs,
         signal,
         fetchImpl: this.fetchImpl,
+        apiKey: preflightApiKey,
       });
 
       if (signal.aborted) {
@@ -393,14 +406,14 @@ export class HarnessTurnExecutor implements TurnExecutor {
       if (!probe.reachable) {
         const httpStatus = probe.httpStatus ?? 503;
         this.logger.warn(
-          `[runner] preflight failed session=${req.sessionId} turn=${req.turnId} account=${req.accountId} baseUrl=${req.baseUrl} status=${httpStatus} detail=${probe.detail}`,
+          `[runner] preflight failed session=${req.sessionId} turn=${req.turnId} account=${req.accountId} baseUrl=${req.baseUrl} probedUrl=${probe.probedUrl} status=${httpStatus} detail=${probe.detail}`,
         );
         emit({
           type: 'turn_failed',
           sessionId: req.sessionId,
           turnId: req.turnId,
           error: probe.detail,
-          errorCode: 'companion_offline',
+          errorCode: 'preflight_unreachable',
           httpStatus,
           retryable: true,
           accountId: req.accountId,
@@ -410,7 +423,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
         return {
           status: 'failed',
           error: probe.detail,
-          errorCode: 'companion_offline',
+          errorCode: 'preflight_unreachable',
           httpStatus,
         };
       }

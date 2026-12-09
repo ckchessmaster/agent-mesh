@@ -71,6 +71,7 @@ import {
 import type { ProviderAccountStore } from './routing/provider-store.js';
 import {
   buildProviderHealthProbeTargets,
+  collectProviderProbeApiKeys,
   OpenRouterBalancePoller,
   QuotaHealthTracker,
 } from './routing/quota-health.js';
@@ -321,8 +322,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     if (specs.length > 0) {
       runnerHub.syncCompanions(specs, runnerId);
     }
+    const apiKeys = await collectProviderProbeApiKeys(allProviders, providerStore);
     runnerHub.syncProviderProbes(
-      buildProviderHealthProbeTargets(allProviders, allCompanions),
+      buildProviderHealthProbeTargets(allProviders, allCompanions, apiKeys),
       runnerId,
     );
   });

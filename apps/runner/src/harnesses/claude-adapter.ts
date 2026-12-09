@@ -176,6 +176,15 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       env.IS_SANDBOX = '1';
     }
 
+    if (
+      typeof request.httpTimeoutMs === 'number' &&
+      Number.isFinite(request.httpTimeoutMs) &&
+      request.httpTimeoutMs > 0 &&
+      !env.API_TIMEOUT_MS
+    ) {
+      env.API_TIMEOUT_MS = String(Math.floor(request.httpTimeoutMs));
+    }
+
     if (request.cliProfile?.trim() && !request.env?.CLAUDE_CONFIG_DIR) {
       const profileDir = path.join(
         stateRoot,

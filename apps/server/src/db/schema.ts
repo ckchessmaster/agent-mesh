@@ -125,6 +125,11 @@ export const providerAccounts = pgTable(
     maxAutopilotContinues: integer('max_autopilot_continues'),
     maxConcurrentTurns: integer('max_concurrent_turns'),
     contextWindowTokens: integer('context_window_tokens'),
+    httpTimeoutMs: integer('http_timeout_ms'),
+    fallbackProviderId: text('fallback_provider_id').references(
+      (): AnyPgColumn => providerAccounts.id,
+      { onDelete: 'set null' },
+    ),
     companionId: text('companion_id').references(() => cliCompanions.id, {
       onDelete: 'set null',
     }),
@@ -141,6 +146,7 @@ export const providerAccounts = pgTable(
   (table) => [
     index('idx_provider_accounts_harness_enabled').on(table.harnessType, table.enabled),
     index('idx_provider_accounts_companion_id').on(table.companionId),
+    index('idx_provider_accounts_fallback_provider_id').on(table.fallbackProviderId),
   ],
 );
 

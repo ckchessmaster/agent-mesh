@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   HarnessType,
   ProviderHealthProbeTarget,
@@ -19,6 +20,7 @@ import {
 } from './endpoint-probe.js';
 
 export {
+  buildModelsProbeUrl,
   buildProbeUrls,
   probeCompanionHealthCommand,
   probeCustomEndpoint,
@@ -89,15 +91,21 @@ const defaultLogger: CompanionMonitorLogger = {
   },
 };
 
-function normalizeProbeGroupKey(baseUrl: string): string {
+function normalizeProbeGroupKey(baseUrl: string, apiKey?: string): string {
   const trimmed = baseUrl.trim().replace(/\/+$/, '');
+  let normalizedUrl: string;
   try {
     const parsed = new URL(trimmed);
     const pathname = parsed.pathname.replace(/\/+$/, '');
-    return `${parsed.origin.toLowerCase()}${pathname}`;
+    normalizedUrl = `${parsed.origin.toLowerCase()}${pathname}`;
   } catch {
-    return trimmed.toLowerCase();
+    normalizedUrl = trimmed.toLowerCase();
   }
+  const trimmedKey = apiKey?.trim();
+  const keyTag = trimmedKey
+    ? createHash('sha256').update(trimmedKey, 'utf8').digest('hex').slice(0, 12)
+    : 'noauth';
+  return `${normalizedUrl}#${keyTag}`;
 }
 
 /**
@@ -403,13 +411,16 @@ export class CompanionMonitor {
 
       // Probe synced custom baseUrl & companion-command provider targets (deduplicated)
       if (this.providerTargets.length > 0) {
-        const uniqueUrls = new Map<string, string>();
+        const uniqueUrls = new Map<string, { url: string; apiKey?: string }>();
         const uniqueCommands = new Map<string, readonly string[]>();
         for (const target of this.providerTargets) {
           if (target.baseUrl) {
-            const key = `url:${normalizeProbeGroupKey(target.baseUrl)}`;
+            const key = `url:${normalizeProbeGroupKey(target.baseUrl, target.apiKey)}`;
             if (!uniqueUrls.has(key)) {
-              uniqueUrls.set(key, target.baseUrl);
+              uniqueUrls.set(key, {
+                url: target.baseUrl,
+                ...(target.apiKey ? { apiKey: target.apiKey } : {}),
+              });
             }
           } else if (target.healthCheckCommand && target.healthCheckCommand.length > 0) {
             const key = `cmd:${JSON.stringify(target.healthCheckCommand)}`;
@@ -422,10 +433,11 @@ export class CompanionMonitor {
         const probeResults = new Map<string, CustomEndpointProbeResult>();
         const allowedBinaries = this.getAllowedWrapperBinaries?.();
         await Promise.all([
-          ...Array.from(uniqueUrls.entries()).map(async ([key, url]) => {
-            const result = await probeCustomEndpoint(url, {
+          ...Array.from(uniqueUrls.entries()).map(async ([key, entry]) => {
+            const result = await probeCustomEndpoint(entry.url, {
               timeoutMs: this.probeTimeoutMs,
               fetchImpl: this.fetchImpl,
+              apiKey: entry.apiKey,
             });
             probeResults.set(key, result);
           }),
@@ -442,7 +454,7 @@ export class CompanionMonitor {
         const downCooldownSeconds = Math.max(45, Math.ceil(this.intervalMs / 1000) + 15);
         for (const target of this.providerTargets) {
           const key = target.baseUrl
-            ? `url:${normalizeProbeGroupKey(target.baseUrl)}`
+            ? `url:${normalizeProbeGroupKey(target.baseUrl, target.apiKey)}`
             : target.healthCheckCommand && target.healthCheckCommand.length > 0
               ? `cmd:${JSON.stringify(target.healthCheckCommand)}`
               : null;

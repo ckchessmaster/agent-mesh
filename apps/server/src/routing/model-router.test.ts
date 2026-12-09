@@ -10,6 +10,7 @@ import type { RoutingPolicyConfig } from './policy-store.js';
 import { InMemoryProviderAccountStore } from './provider-store.js';
 import type { ProviderAccountDto } from './provider-store.js';
 import {
+  classifyProviderFailure,
   normalizeBaseUrl,
   OpenRouterBalancePoller,
   QuotaHealthTracker,
@@ -22,8 +23,17 @@ function makeProvider(
   const now = new Date('2026-07-15T12:00:00Z').toISOString();
   return {
     name: overrides.id,
+    kind: 'cli',
     baseUrl: null,
+    commandPrefix: [],
+    maxAutopilotContinues: null,
+    maxConcurrentTurns: null,
+    contextWindowTokens: null,
+    httpTimeoutMs: null,
+    fallbackProviderId: null,
+    companionId: null,
     hasCredentials: false,
+    envKeys: [],
     scheduleJson: [],
     quotaConfigJson: {},
     healthState: 'healthy',
@@ -899,5 +909,146 @@ describe('selectProvider per-provider concurrency capacity', () => {
     });
 
     expect(result.selected?.id).toBe('copilot');
+  });
+
+  it('follows fallbackProviderId chain first for both pinned and tier-routed sessions with cycle protection', () => {
+    const workstationLocal = makeProvider({
+      id: 'local-workstation',
+      name: 'Local Workstation LLM',
+      kind: 'custom',
+      harnessType: 'codex',
+      baseUrl: 'http://my-workstation:8080/v1',
+      modelId: 'local-model',
+      httpTimeoutMs: 180_000,
+      fallbackProviderId: 'backup-local',
+      healthState: 'cooldown',
+      cooldownUntil: new Date(workHoursNow.getTime() + 60_000).toISOString(),
+    });
+    const backupLocal = makeProvider({
+      id: 'backup-local',
+      name: 'Backup Local',
+      kind: 'custom',
+      harnessType: 'claude',
+      baseUrl: 'http://backup.local:8080',
+      modelId: 'local-backup-model',
+      fallbackProviderId: 'openrouter-frontier',
+      healthState: 'cooldown',
+      cooldownUntil: new Date(workHoursNow.getTime() + 60_000).toISOString(),
+    });
+    const cloudFallback = makeProvider({
+      id: 'openrouter-frontier',
+      name: 'OpenRouter Frontier',
+      kind: 'openrouter',
+      harnessType: 'claude',
+      modelId: 'anthropic/claude-sonnet-4.5',
+    });
+    const otherTierTarget = makeProvider({
+      id: 'copilot',
+      name: 'Copilot',
+      harnessType: 'copilot',
+      modelId: 'claude-sonnet-4-5',
+    });
+
+    const providers = [workstationLocal, backupLocal, cloudFallback, otherTierTarget];
+
+    // 1. Pinned session walks multi-hop fallbackProviderId chain -> cloudFallback
+    const pinnedRes = selectProvider({
+      policy: clonePolicy(),
+      providers,
+      mode: 'autopilot',
+      phase: 'chat',
+      routingOverride: 'local-workstation',
+      now: workHoursNow,
+    });
+    expect(pinnedRes.selected?.id).toBe('openrouter-frontier');
+    expect(pinnedRes.pinnedProvider).toBe(true);
+    expect(pinnedRes.usedFallbackProvider).toBe(true);
+    expect(pinnedRes.fallbackFromProviderId).toBe('local-workstation');
+
+    // 2. Tier-routed session prefers local-workstation's fallbackProviderId chain BEFORE other targets in the tier
+    const tierPolicy: RoutingPolicyConfig = {
+      ...clonePolicy(),
+      tiers: {
+        high: [{ providerId: 'openrouter-frontier' }],
+        medium: [{ providerId: 'local-workstation' }, { providerId: 'copilot' }],
+        low: [],
+      },
+    };
+    const tierRes = selectProvider({
+      policy: tierPolicy,
+      providers,
+      mode: 'autopilot',
+      phase: 'chat',
+      now: workHoursNow,
+    });
+    expect(tierRes.selected?.id).toBe('openrouter-frontier');
+    expect(tierRes.usedFallbackProvider).toBe(true);
+    expect(tierRes.fallbackFromProviderId).toBe('local-workstation');
+
+    // 3. When fallback chain is also excluded/unavailable, tier routing falls through to next tier target (copilot)
+    const fallthroughRes = selectProvider({
+      policy: tierPolicy,
+      providers,
+      mode: 'autopilot',
+      phase: 'chat',
+      excludeTargets: ['openrouter-frontier::anthropic/claude-sonnet-4.5'],
+      now: workHoursNow,
+    });
+    expect(fallthroughRes.selected?.id).toBe('copilot');
+
+    // 4. Runtime cycle guard protects against corrupted circular fallbackProviderId references
+    const cycA = makeProvider({
+      id: 'cyc-a',
+      harnessType: 'codex',
+      modelId: 'm-a',
+      fallbackProviderId: 'cyc-b',
+      healthState: 'cooldown',
+      cooldownUntil: new Date(workHoursNow.getTime() + 60_000).toISOString(),
+    });
+    const cycB = makeProvider({
+      id: 'cyc-b',
+      harnessType: 'codex',
+      modelId: 'm-b',
+      fallbackProviderId: 'cyc-a',
+      healthState: 'cooldown',
+      cooldownUntil: new Date(workHoursNow.getTime() + 60_000).toISOString(),
+    });
+    const cycRes = selectProvider({
+      policy: clonePolicy(),
+      providers: [cycA, cycB],
+      mode: 'autopilot',
+      phase: 'chat',
+      routingOverride: 'cyc-a',
+      now: workHoursNow,
+    });
+    expect(cycRes.selected).toBeNull();
+    expect(cycRes.skipped.some((s) => s.reason === 'fallback_cycle_detected')).toBe(true);
+  });
+
+  it('classifies preflight_unreachable as service_unavailable even on 401/403/404 HTTP statuses', () => {
+    for (const status of [401, 403, 404, 503]) {
+      expect(
+        classifyProviderFailure({
+          errorCode: 'preflight_unreachable',
+          httpStatus: status,
+          errorMessage: `Custom endpoint returned HTTP ${status}`,
+        }),
+      ).toBe('service_unavailable');
+    }
+    expect(
+      classifyProviderFailure({
+        errorCode: 'preflight_unreachable',
+        httpStatus: 429,
+        errorMessage: 'Custom endpoint rate-limited',
+      }),
+    ).toBe('rate_limit');
+    // Runtime CLI auth_failed remains non-failover
+    expect(
+      classifyProviderFailure({
+        errorCode: 'auth_failed',
+        httpStatus: 401,
+        errorMessage: 'Unauthorized',
+      }),
+    ).toBe('other');
   });
 });

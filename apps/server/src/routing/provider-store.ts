@@ -3,6 +3,7 @@ import {
   getDefaultOpenRouterBaseUrl,
   HarnessTypeSchema,
   ProviderHealthStateSchema,
+  ProviderHttpTimeoutMsSchema,
   ProviderKindSchema,
   QuotaConfigSchema,
   resolveProviderKind,
@@ -48,6 +49,10 @@ export const MaxConcurrentTurnsSchema = z.number().int().min(1).max(1000);
 /** Manual per-provider context-window override (tokens); null/omitted = resolve by model. */
 export const ContextWindowTokensSchema = z.number().int().min(1024).max(10_000_000);
 
+export const HttpTimeoutMsSchema = ProviderHttpTimeoutMsSchema;
+
+export const FallbackProviderIdSchema = z.string().trim().min(1).max(100);
+
 export const ProviderCredentialsSchema = z
   .object({
     apiKey: z.string().min(1).optional(),
@@ -83,6 +88,8 @@ export const CreateProviderBodySchema = z.object({
   maxAutopilotContinues: MaxAutopilotContinuesSchema.nullable().optional(),
   maxConcurrentTurns: MaxConcurrentTurnsSchema.nullable().optional(),
   contextWindowTokens: ContextWindowTokensSchema.nullable().optional(),
+  httpTimeoutMs: HttpTimeoutMsSchema.nullable().optional(),
+  fallbackProviderId: FallbackProviderIdSchema.nullable().optional(),
   companionId: z.string().min(1).max(100).nullable().optional(),
   credentials: ProviderCredentialsSchema.nullable().optional(),
   scheduleJson: z.array(ScheduleWindowSchema).default([]),
@@ -102,6 +109,8 @@ export const UpdateProviderBodySchema = z.object({
   maxAutopilotContinues: MaxAutopilotContinuesSchema.nullable().optional(),
   maxConcurrentTurns: MaxConcurrentTurnsSchema.nullable().optional(),
   contextWindowTokens: ContextWindowTokensSchema.nullable().optional(),
+  httpTimeoutMs: HttpTimeoutMsSchema.nullable().optional(),
+  fallbackProviderId: FallbackProviderIdSchema.nullable().optional(),
   companionId: z.string().min(1).max(100).nullable().optional(),
   credentials: ProviderCredentialsUpdateSchema.nullable().optional(),
   scheduleJson: z.array(ScheduleWindowSchema).optional(),
@@ -134,6 +143,8 @@ export interface ProviderAccountDto {
   maxAutopilotContinues: number | null;
   maxConcurrentTurns: number | null;
   contextWindowTokens: number | null;
+  httpTimeoutMs: number | null;
+  fallbackProviderId: string | null;
   companionId: string | null;
   hasCredentials: boolean;
   envKeys: string[];
@@ -152,6 +163,65 @@ export class ProviderConflictError extends Error {
   constructor(id: string) {
     super(`Provider account with id "${id}" already exists`);
     this.name = 'ProviderConflictError';
+  }
+}
+
+export class ProviderValidationError extends Error {
+  readonly code = 'INVALID_FALLBACK_PROVIDER';
+  readonly statusCode = 400;
+  constructor(message: string) {
+    super(message);
+    this.name = 'ProviderValidationError';
+  }
+}
+
+/**
+ * Validates `fallbackProviderId` against self-references, unknown targets,
+ * and direct/transitive cycles across existing provider accounts.
+ */
+export function validateFallbackProviderId(
+  providerId: string,
+  fallbackProviderId: string | null | undefined,
+  allProviders: ReadonlyArray<{ id: string; fallbackProviderId: string | null }>,
+): void {
+  if (!fallbackProviderId) {
+    return;
+  }
+  const normalizedTarget = fallbackProviderId.trim();
+  if (!normalizedTarget) {
+    return;
+  }
+  if (normalizedTarget === providerId) {
+    throw new ProviderValidationError(
+      `Provider "${providerId}" cannot set itself as fallbackProviderId`,
+    );
+  }
+
+  const byId = new Map<string, string | null>();
+  for (const row of allProviders) {
+    byId.set(row.id, row.fallbackProviderId ?? null);
+  }
+
+  if (!byId.has(normalizedTarget)) {
+    throw new ProviderValidationError(
+      `Fallback provider "${normalizedTarget}" does not exist`,
+    );
+  }
+
+  byId.set(providerId, normalizedTarget);
+
+  const visited = new Set<string>([providerId]);
+  const chain: string[] = [providerId];
+  let cursor: string | null = normalizedTarget;
+  while (cursor) {
+    chain.push(cursor);
+    if (visited.has(cursor)) {
+      throw new ProviderValidationError(
+        `Fallback provider cycle detected: ${chain.join(' -> ')}`,
+      );
+    }
+    visited.add(cursor);
+    cursor = byId.get(cursor) ?? null;
   }
 }
 
@@ -282,6 +352,11 @@ function rowToDto(row: ProviderAccountRow, encryptionKey: Buffer): ProviderAccou
       typeof row.contextWindowTokens === 'number' && Number.isInteger(row.contextWindowTokens)
         ? row.contextWindowTokens
         : null,
+    httpTimeoutMs:
+      typeof row.httpTimeoutMs === 'number' && Number.isInteger(row.httpTimeoutMs)
+        ? row.httpTimeoutMs
+        : null,
+    fallbackProviderId: row.fallbackProviderId ?? null,
     companionId: row.companionId ?? null,
     hasCredentials: Boolean(row.encryptedCreds),
     envKeys: extractEnvKeys(row.encryptedCreds, encryptionKey),
@@ -337,6 +412,16 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
       ? encryptJson(input.credentials, this.encryptionKey)
       : null;
 
+    if (input.fallbackProviderId) {
+      const existingRows = await this.db
+        .select({
+          id: providerAccounts.id,
+          fallbackProviderId: providerAccounts.fallbackProviderId,
+        })
+        .from(providerAccounts);
+      validateFallbackProviderId(id, input.fallbackProviderId, existingRows);
+    }
+
     try {
       const inserted = await this.db
         .insert(providerAccounts)
@@ -351,6 +436,8 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
           maxAutopilotContinues: input.maxAutopilotContinues ?? null,
           maxConcurrentTurns: input.maxConcurrentTurns ?? null,
           contextWindowTokens: input.contextWindowTokens ?? null,
+          httpTimeoutMs: input.httpTimeoutMs ?? null,
+          fallbackProviderId: input.fallbackProviderId ?? null,
           companionId: input.companionId ?? null,
           encryptedCreds,
           scheduleJson: input.scheduleJson ?? [],
@@ -396,6 +483,24 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
     }
     if (input.contextWindowTokens !== undefined) {
       patch.contextWindowTokens = input.contextWindowTokens;
+    }
+    if (input.httpTimeoutMs !== undefined) {
+      patch.httpTimeoutMs = input.httpTimeoutMs;
+    }
+    if (input.fallbackProviderId !== undefined) {
+      if (input.fallbackProviderId) {
+        const allRows = await this.db
+          .select({
+            id: providerAccounts.id,
+            fallbackProviderId: providerAccounts.fallbackProviderId,
+          })
+          .from(providerAccounts);
+        if (!allRows.some((r) => r.id === id)) {
+          return null;
+        }
+        validateFallbackProviderId(id, input.fallbackProviderId, allRows);
+      }
+      patch.fallbackProviderId = input.fallbackProviderId;
     }
     if (input.companionId !== undefined) patch.companionId = input.companionId;
     if (input.scheduleJson !== undefined) patch.scheduleJson = input.scheduleJson;
@@ -496,6 +601,9 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
     const resolvedBaseUrl =
       input.baseUrl ??
       (kind === 'openrouter' ? getDefaultOpenRouterBaseUrl(input.harnessType) : null);
+    if (input.fallbackProviderId) {
+      validateFallbackProviderId(id, input.fallbackProviderId, Array.from(this.rows.values()));
+    }
     const row: ProviderAccountRow = {
       id,
       name: input.name,
@@ -507,6 +615,8 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
       maxAutopilotContinues: input.maxAutopilotContinues ?? null,
       maxConcurrentTurns: input.maxConcurrentTurns ?? null,
       contextWindowTokens: input.contextWindowTokens ?? null,
+      httpTimeoutMs: input.httpTimeoutMs ?? null,
+      fallbackProviderId: input.fallbackProviderId ?? null,
       companionId: input.companionId ?? null,
       encryptedCreds: input.credentials
         ? encryptJson(input.credentials, this.encryptionKey)
@@ -528,6 +638,10 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
   async update(id: string, input: UpdateProviderBody): Promise<ProviderAccountDto | null> {
     const existing = this.rows.get(id);
     if (!existing) return null;
+
+    if (input.fallbackProviderId !== undefined && input.fallbackProviderId !== null) {
+      validateFallbackProviderId(id, input.fallbackProviderId, Array.from(this.rows.values()));
+    }
 
     let nextEncryptedCreds = existing.encryptedCreds;
     if (input.credentials !== undefined) {
@@ -562,6 +676,12 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
         input.contextWindowTokens !== undefined
           ? input.contextWindowTokens
           : existing.contextWindowTokens,
+      httpTimeoutMs:
+        input.httpTimeoutMs !== undefined ? input.httpTimeoutMs : existing.httpTimeoutMs,
+      fallbackProviderId:
+        input.fallbackProviderId !== undefined
+          ? input.fallbackProviderId
+          : existing.fallbackProviderId,
       companionId: input.companionId !== undefined ? input.companionId : existing.companionId,
       scheduleJson: input.scheduleJson ?? existing.scheduleJson,
       quotaConfigJson: input.quotaConfigJson ?? existing.quotaConfigJson,
@@ -606,7 +726,19 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
   }
 
   async delete(id: string): Promise<boolean> {
-    return this.rows.delete(id);
+    const deleted = this.rows.delete(id);
+    if (deleted) {
+      for (const [otherId, row] of this.rows.entries()) {
+        if (row.fallbackProviderId === id) {
+          this.rows.set(otherId, {
+            ...row,
+            fallbackProviderId: null,
+            updatedAt: new Date(),
+          });
+        }
+      }
+    }
+    return deleted;
   }
 
   async getDecryptedCredentials(id: string): Promise<ProviderCredentials | null> {

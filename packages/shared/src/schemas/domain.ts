@@ -370,6 +370,15 @@ export type CreateRepoInput = z.infer<typeof CreateRepoInputSchema>;
 // Provider Accounts & Routing Policies
 // ---------------------------------------------------------------------------
 
+export const MIN_PROVIDER_HTTP_TIMEOUT_MS = 5_000;
+export const MAX_PROVIDER_HTTP_TIMEOUT_MS = 600_000;
+
+export const ProviderHttpTimeoutMsSchema = z
+  .number()
+  .int()
+  .min(MIN_PROVIDER_HTTP_TIMEOUT_MS)
+  .max(MAX_PROVIDER_HTTP_TIMEOUT_MS);
+
 export const ProviderAccountSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -388,6 +397,8 @@ export const ProviderAccountSchema = z.object({
   quotaConfig: QuotaConfigSchema.default({}),
   cliProfile: z.string().nullable().optional(),
   baseUrl: z.string().url().nullable().optional(),
+  httpTimeoutMs: ProviderHttpTimeoutMsSchema.nullable().optional(),
+  fallbackProviderId: z.string().min(1).nullable().optional(),
   metadata: z.record(z.string(), z.unknown()).default({}),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
@@ -406,6 +417,8 @@ export const CreateProviderAccountInputSchema = z.object({
   quotaConfig: QuotaConfigSchema.optional(),
   cliProfile: z.string().nullable().optional(),
   baseUrl: z.string().url().nullable().optional(),
+  httpTimeoutMs: ProviderHttpTimeoutMsSchema.nullable().optional(),
+  fallbackProviderId: z.string().min(1).nullable().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
 });
 export type CreateProviderAccountInput = z.infer<typeof CreateProviderAccountInputSchema>;

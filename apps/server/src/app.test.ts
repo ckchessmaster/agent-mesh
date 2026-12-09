@@ -1567,4 +1567,174 @@ describe('Config & Fastify App Factory', () => {
 
     await app.close();
   });
+
+  it('validates provider httpTimeoutMs bounds and prevents self/multi-node cycles on fallbackProviderId', async () => {
+    const app = await buildApp({ config: createTestConfig() });
+    const headers = { authorization: 'Bearer test-api-key' };
+
+    // Out-of-range httpTimeoutMs rejected (400)
+    const tooLowRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'bad-timeout-low',
+        name: 'Bad Timeout Low',
+        harnessType: 'codex',
+        modelId: 'local-model',
+        httpTimeoutMs: 4_000,
+      },
+    });
+    expect(tooLowRes.statusCode).toBe(400);
+
+    const tooHighRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'bad-timeout-high',
+        name: 'Bad Timeout High',
+        harnessType: 'codex',
+        modelId: 'local-model',
+        httpTimeoutMs: 700_000,
+      },
+    });
+    expect(tooHighRes.statusCode).toBe(400);
+
+    // Self-cycle on create rejected (400 INVALID_FALLBACK_PROVIDER)
+    const selfCycleRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'prov-self',
+        name: 'Self Cycle',
+        harnessType: 'codex',
+        modelId: 'local-model',
+        fallbackProviderId: 'prov-self',
+      },
+    });
+    expect(selfCycleRes.statusCode).toBe(400);
+    expect(selfCycleRes.json().code).toBe('INVALID_FALLBACK_PROVIDER');
+
+    // Unknown fallback target rejected
+    const unknownFbRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'prov-unknown-fb',
+        name: 'Unknown FB',
+        harnessType: 'codex',
+        modelId: 'local-model',
+        fallbackProviderId: 'does-not-exist',
+      },
+    });
+    expect(unknownFbRes.statusCode).toBe(400);
+    expect(unknownFbRes.json().code).toBe('INVALID_FALLBACK_PROVIDER');
+
+    // Create chain C -> null, B -> C, A -> B with valid httpTimeoutMs
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/providers',
+          headers,
+          payload: {
+            id: 'prov-c',
+            name: 'Cloud C',
+            kind: 'openrouter',
+            harnessType: 'claude',
+            modelId: 'anthropic/claude-sonnet-4.5',
+          },
+        })
+      ).statusCode,
+    ).toBe(201);
+
+    const createB = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'prov-b',
+        name: 'Backup B',
+        kind: 'custom',
+        harnessType: 'claude',
+        baseUrl: 'http://backup:8080',
+        modelId: 'local-model',
+        httpTimeoutMs: 120_000,
+        fallbackProviderId: 'prov-c',
+      },
+    });
+    expect(createB.statusCode).toBe(201);
+    expect(createB.json().provider.httpTimeoutMs).toBe(120_000);
+    expect(createB.json().provider.fallbackProviderId).toBe('prov-c');
+
+    const createA = await app.inject({
+      method: 'POST',
+      url: '/api/providers',
+      headers,
+      payload: {
+        id: 'prov-a',
+        name: 'Workstation A',
+        kind: 'custom',
+        harnessType: 'codex',
+        baseUrl: 'http://my-workstation:8080/v1',
+        modelId: 'local-model',
+        httpTimeoutMs: 180_000,
+        fallbackProviderId: 'prov-b',
+      },
+    });
+    expect(createA.statusCode).toBe(201);
+    expect(createA.json().provider.httpTimeoutMs).toBe(180_000);
+    expect(createA.json().provider.fallbackProviderId).toBe('prov-b');
+
+    // 2-node cycle rejected: B -> A when A -> B
+    const cycle2Res = await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/prov-b',
+      headers,
+      payload: { fallbackProviderId: 'prov-a' },
+    });
+    expect(cycle2Res.statusCode).toBe(400);
+    expect(cycle2Res.json().code).toBe('INVALID_FALLBACK_PROVIDER');
+
+    // 3-node cycle rejected: C -> A when A -> B -> C
+    const cycle3Res = await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/prov-c',
+      headers,
+      payload: { fallbackProviderId: 'prov-a' },
+    });
+    expect(cycle3Res.statusCode).toBe(400);
+    expect(cycle3Res.json().code).toBe('INVALID_FALLBACK_PROVIDER');
+
+    // Deleting prov-b clears fallbackProviderId on prov-a (ON DELETE SET NULL parity)
+    const delB = await app.inject({
+      method: 'DELETE',
+      url: '/api/providers/prov-b',
+      headers,
+    });
+    expect(delB.statusCode).toBe(204);
+
+    const getA = await app.inject({
+      method: 'GET',
+      url: '/api/providers/prov-a',
+      headers,
+    });
+    expect(getA.statusCode).toBe(200);
+    expect(getA.json().provider.fallbackProviderId).toBeNull();
+
+    // Clearing httpTimeoutMs with null works
+    const clearTimeoutRes = await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/prov-a',
+      headers,
+      payload: { httpTimeoutMs: null },
+    });
+    expect(clearTimeoutRes.statusCode).toBe(200);
+    expect(clearTimeoutRes.json().provider.httpTimeoutMs).toBeNull();
+
+    await app.close();
+  });
 });

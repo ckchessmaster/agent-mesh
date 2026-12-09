@@ -28,6 +28,9 @@ import {
   getDefaultOpenRouterBaseUrl,
   isAutopilotMode,
   isCustomEndpointBaseUrl,
+  MAX_PROVIDER_HTTP_TIMEOUT_MS,
+  MIN_PROVIDER_HTTP_TIMEOUT_MS,
+  ProviderHttpTimeoutMsSchema,
   isNewerVersion,
   isOpenRouterBaseUrl,
   isOpenRouterProvider,
@@ -1411,5 +1414,53 @@ describe('memory schemas', () => {
     });
     expect(dispatch.memoryContext?.enabled).toBe(true);
     expect(dispatch.memoryContext?.projectId).toBe('proj-1');
+  });
+
+  it('validates ProviderHttpTimeoutMsSchema bounds and dispatch/probe fields for local LLM endpoints', () => {
+    expect(ProviderHttpTimeoutMsSchema.parse(MIN_PROVIDER_HTTP_TIMEOUT_MS)).toBe(5_000);
+    expect(ProviderHttpTimeoutMsSchema.parse(180_000)).toBe(180_000);
+    expect(ProviderHttpTimeoutMsSchema.parse(MAX_PROVIDER_HTTP_TIMEOUT_MS)).toBe(600_000);
+    expect(() => ProviderHttpTimeoutMsSchema.parse(4_999)).toThrow();
+    expect(() => ProviderHttpTimeoutMsSchema.parse(600_001)).toThrow();
+    expect(() => ProviderHttpTimeoutMsSchema.parse(120_000.5)).toThrow();
+
+    const probeSync = ServerToRunnerMessageSchema.parse({
+      type: 'sync_provider_probes',
+      targets: [
+        {
+          accountId: 'workstation-local-codex',
+          name: 'Local Workstation LLM',
+          harness: 'codex',
+          baseUrl: 'http://192.168.1.50:8080/v1',
+          apiKey: 'local-test-key',
+        },
+      ],
+    });
+    expect(probeSync.type).toBe('sync_provider_probes');
+    if (probeSync.type === 'sync_provider_probes') {
+      expect(probeSync.targets[0]?.apiKey).toBe('local-test-key');
+    }
+
+    const dispatch = ServerToRunnerMessageSchema.parse({
+      type: 'dispatch_turn',
+      requestId: 'req-local-1',
+      sessionId: 'sess-1',
+      turnId: 'turn-1',
+      worktreePath: '/wt',
+      harness: 'codex',
+      accountId: 'workstation-local-codex',
+      model: 'local-model',
+      tier: 'medium',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'hi',
+      httpTimeoutMs: 180_000,
+      preflightRequired: true,
+    });
+    expect(dispatch.type).toBe('dispatch_turn');
+    if (dispatch.type === 'dispatch_turn') {
+      expect(dispatch.httpTimeoutMs).toBe(180_000);
+      expect(dispatch.preflightRequired).toBe(true);
+    }
   });
 });

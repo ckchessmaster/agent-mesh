@@ -1783,7 +1783,7 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     });
   });
 
-  it('pre-flight check fails fast on unreachable or 503 custom baseUrl, proceeds on 200/401/403/404, and skips cloud hosts', async () => {
+  it('pre-flight check fails fast on unreachable, timed-out, or non-2xx custom baseUrl, forwards Bearer auth, proceeds on 2xx, and honors preflightRequired', async () => {
     const markerFile = path.join(rootDir, 'cli-ran.txt');
     const stubBin = await writeStubCli(
       binDir,
@@ -1807,63 +1807,112 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     const offlineRes = await failExec.executeTurn(
       makeTurnRequest(worktreeDir, {
         harness: 'codex',
-        baseUrl: 'http://spence.tail123.ts.net:8080/v1',
+        baseUrl: 'http://workstation.tail123.ts.net:8080/v1',
+        httpTimeoutMs: 180_000,
       }),
       () => {},
       new AbortController().signal,
     );
     expect(offlineRes).toMatchObject({
       status: 'failed',
-      errorCode: 'companion_offline',
+      errorCode: 'preflight_unreachable',
       httpStatus: 503,
     });
     await expect(fs.access(markerFile)).rejects.toThrow();
 
-    // 2. HTTP 503 -> fails fast without spawning CLI
-    const fetch503 = vi.fn().mockResolvedValue(new Response('overloaded', { status: 503 }));
-    const exec503 = new HarnessTurnExecutor({
+    // 2. Hanging /v1/models times out in preflightTimeoutMs (not 180s httpTimeoutMs)
+    const hangFetch = vi.fn((_url: string, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(new DOMException('The operation was aborted', 'AbortError')),
+          { once: true },
+        );
+      });
+    });
+    const timeoutExec = new HarnessTurnExecutor({
       stateRoot: stateDir,
       binaryOverrides: { codex: stubBin },
       enableBaseUrlPreflight: true,
-      fetchImpl: fetch503 as unknown as typeof fetch,
+      preflightTimeoutMs: 50,
+      fetchImpl: hangFetch as unknown as typeof fetch,
     });
-    const res503 = await exec503.executeTurn(
+    const startMs = Date.now();
+    const timeoutRes = await timeoutExec.executeTurn(
       makeTurnRequest(worktreeDir, {
         harness: 'codex',
-        baseUrl: 'http://spence.tail123.ts.net:8080/v1',
+        baseUrl: 'http://workstation.tail123.ts.net:8080/v1',
+        httpTimeoutMs: 180_000,
       }),
       () => {},
       new AbortController().signal,
     );
-    expect(res503).toMatchObject({
+    expect(Date.now() - startMs).toBeLessThan(2_000);
+    expect(timeoutRes).toMatchObject({
       status: 'failed',
-      errorCode: 'companion_offline',
+      errorCode: 'preflight_unreachable',
       httpStatus: 503,
     });
+    expect(timeoutRes.error).toContain('timed out after 50ms');
+    await expect(fs.access(markerFile)).rejects.toThrow();
 
-    // 3. HTTP 401/403/404/200 -> proceeds to spawn CLI
-    for (const status of [401, 403, 404, 200]) {
+    // 3. Non-2xx statuses (401, 403, 404, 405, 429, 503) -> fail fast without spawning CLI
+    for (const status of [401, 403, 404, 405, 429, 503]) {
       await fs.rm(markerFile, { force: true });
-      const fetchOk = vi.fn().mockResolvedValue(new Response('', { status }));
-      const execOk = new HarnessTurnExecutor({
+      const fetchBad = vi.fn().mockResolvedValue(new Response('not ready', { status }));
+      const execBad = new HarnessTurnExecutor({
         stateRoot: stateDir,
         binaryOverrides: { codex: stubBin },
         enableBaseUrlPreflight: true,
-        fetchImpl: fetchOk as unknown as typeof fetch,
+        fetchImpl: fetchBad as unknown as typeof fetch,
       });
-      const resOk = await execOk.executeTurn(
+      const resBad = await execBad.executeTurn(
         makeTurnRequest(worktreeDir, {
           harness: 'codex',
-          baseUrl: 'http://spence.tail123.ts.net:8080/v1',
+          baseUrl: 'http://workstation.tail123.ts.net:8080/v1',
         }),
         () => {},
         new AbortController().signal,
       );
-      expect(resOk.status).toBe('completed');
-      await expect(fs.access(markerFile)).resolves.toBeUndefined();
+      expect(resBad).toMatchObject({
+        status: 'failed',
+        errorCode: 'preflight_unreachable',
+        httpStatus: status,
+      });
+      await expect(fs.access(markerFile)).rejects.toThrow();
     }
 
-    // 4. Cloud host (openrouter.ai) -> skips pre-flight check entirely
+    // 4. HTTP 200 -> sends Authorization: Bearer header and proceeds to spawn CLI
+    await fs.rm(markerFile, { force: true });
+    const fetchOk = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+    const execOk = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { codex: stubBin },
+      enableBaseUrlPreflight: true,
+      fetchImpl: fetchOk as unknown as typeof fetch,
+    });
+    const resOk = await execOk.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        baseUrl: 'http://workstation.tail123.ts.net:8080/v1',
+        env: { OPENAI_API_KEY: 'local-bearer-secret' },
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(resOk.status).toBe('completed');
+    expect(fetchOk).toHaveBeenCalledWith(
+      'http://workstation.tail123.ts.net:8080/v1/models',
+      expect.objectContaining({
+        method: 'GET',
+        headers: expect.objectContaining({
+          Authorization: 'Bearer local-bearer-secret',
+        }),
+      }),
+    );
+    await expect(fs.access(markerFile)).resolves.toBeUndefined();
+
+    // 5. Cloud host (openrouter.ai) without preflightRequired -> skips pre-flight check
     const cloudFetch = vi.fn();
     const execCloud = new HarnessTurnExecutor({
       stateRoot: stateDir,
@@ -1881,6 +1930,32 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     );
     expect(cloudRes.status).toBe('completed');
     expect(cloudFetch).not.toHaveBeenCalled();
+
+    // 6. Cloud host WITH preflightRequired: true -> executes pre-flight probe
+    const flaggedFetch = vi
+      .fn()
+      .mockResolvedValue(new Response('service unavailable', { status: 503 }));
+    const execFlagged = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { codex: stubBin },
+      enableBaseUrlPreflight: true,
+      fetchImpl: flaggedFetch as unknown as typeof fetch,
+    });
+    const flaggedRes = await execFlagged.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        baseUrl: 'https://api.openai.com/v1',
+        preflightRequired: true,
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(flaggedRes).toMatchObject({
+      status: 'failed',
+      errorCode: 'preflight_unreachable',
+      httpStatus: 503,
+    });
+    expect(flaggedFetch).toHaveBeenCalledTimes(1);
   });
 
   it('pre-flight healthCheckCommand fails fast on unreachable or unauthenticated companion, and proceeds on exit 0', async () => {
@@ -2437,5 +2512,47 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('propagates httpTimeoutMs to Codex stream_idle_timeout_ms + OPENAI_TIMEOUT (without forcing wire_api="chat") and Claude API_TIMEOUT_MS', async () => {
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+
+    const codexInv = await executor.getAdapter('codex').buildInvocation({
+      request: makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        model: 'local-model',
+        baseUrl: 'http://my-workstation:8080/v1',
+        httpTimeoutMs: 180_000,
+        env: { OPENAI_API_KEY: 'local-key' },
+      }),
+      prompt: 'Analyze repo',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+    expect(codexInv.args).toContain('-c');
+    expect(codexInv.args).toContain('model_providers.openai.stream_idle_timeout_ms=180000');
+    expect(codexInv.args.join(' ')).not.toContain('wire_api');
+    expect(codexInv.env.OPENAI_TIMEOUT).toBe('180000');
+    expect(codexInv.env.OPENAI_BASE_URL).toBe('http://my-workstation:8080/v1');
+
+    const claudeInv = await executor.getAdapter('claude').buildInvocation({
+      request: makeTurnRequest(worktreeDir, {
+        harness: 'claude',
+        model: 'local-model',
+        baseUrl: 'http://my-workstation:8080',
+        httpTimeoutMs: 180_000,
+        env: { API_KEY: 'local-key' },
+      }),
+      prompt: 'Analyze repo',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+    expect(claudeInv.env.API_TIMEOUT_MS).toBe('180000');
+    expect(claudeInv.env.ANTHROPIC_BASE_URL).toBe('http://my-workstation:8080');
   });
 });
