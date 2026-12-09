@@ -318,6 +318,8 @@ export interface ProviderAccountDto {
   maxAutopilotContinues?: number | null;
   maxConcurrentTurns?: number | null;
   contextWindowTokens?: number | null;
+  httpTimeoutMs?: number | null;
+  fallbackProviderId?: string | null;
   companionId?: string | null;
   hasCredentials: boolean;
   envKeys?: string[];
@@ -342,6 +344,8 @@ export interface CreateProviderInput {
   maxAutopilotContinues?: number | null;
   maxConcurrentTurns?: number | null;
   contextWindowTokens?: number | null;
+  httpTimeoutMs?: number | null;
+  fallbackProviderId?: string | null;
   companionId?: string | null;
   credentials?: ProviderCredentialsInput | null;
   scheduleJson?: ScheduleWindow[];
@@ -359,6 +363,8 @@ export interface UpdateProviderInput {
   maxAutopilotContinues?: number | null;
   maxConcurrentTurns?: number | null;
   contextWindowTokens?: number | null;
+  httpTimeoutMs?: number | null;
+  fallbackProviderId?: string | null;
   companionId?: string | null;
   credentials?: ProviderCredentialsUpdateInput | null;
   scheduleJson?: ScheduleWindow[];

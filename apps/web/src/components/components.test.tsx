@@ -1848,6 +1848,61 @@ describe('UI component render checks', () => {
     expect(openRouterModalHtml).not.toContain('Sign in to claude');
   });
 
+  it('renders HTTP Request Timeout and Fallback Provider fields in ProviderFormModal and badges in RoutingConsole', () => {
+    const localProvider = {
+      ...sampleProviderStatus.provider,
+      id: 'local-workstation-1',
+      name: 'Local Workstation LLM',
+      kind: 'custom' as const,
+      harnessType: 'codex' as const,
+      baseUrl: 'http://my-workstation:8080/v1',
+      modelId: 'local-model',
+      httpTimeoutMs: 180_000,
+      fallbackProviderId: 'openrouter-sonnet',
+    };
+    const fallbackProvider = {
+      ...sampleProviderStatus.provider,
+      id: 'openrouter-sonnet',
+      name: 'OpenRouter Sonnet',
+      kind: 'openrouter' as const,
+      harnessType: 'claude' as const,
+      baseUrl: 'https://openrouter.ai/api',
+      modelId: 'anthropic/claude-sonnet-4.5',
+    };
+
+    const modalHtml = renderToStaticMarkup(
+      <ProviderFormModal
+        provider={localProvider}
+        allProviders={[localProvider, fallbackProvider]}
+        cliAuthStatus={null}
+        onOpenCliLogin={vi.fn()}
+        onClose={vi.fn()}
+        onSaved={vi.fn(async () => {})}
+      />,
+    );
+    expect(modalHtml).toContain('HTTP Request Timeout (ms, optional)');
+    expect(modalHtml).toContain('value="180000"');
+    expect(modalHtml).toContain('Fallback Provider (optional)');
+    expect(modalHtml).toContain('OpenRouter Sonnet (claude)');
+    // Self is excluded from fallback dropdown options
+    expect(modalHtml).not.toContain('Local Workstation LLM (codex)');
+
+    const consoleHtml = renderToStaticMarkup(
+      <RoutingConsole
+        providerStatuses={[
+          { ...sampleProviderStatus, provider: localProvider },
+          { ...sampleProviderStatus, provider: fallbackProvider },
+        ]}
+        policy={null}
+        workHoursOverride="auto"
+        onChangeWorkHours={vi.fn(async () => {})}
+        onRefreshAll={vi.fn(async () => {})}
+      />,
+    );
+    expect(consoleHtml).toContain('timeout: 180s');
+    expect(consoleHtml).toContain('Fallback → OpenRouter Sonnet');
+  });
+
   it('renders RunnersPanel with local/pooled badges, version, disk free, labels, accepting-work switch, and empty state', () => {
     const emptyHtml = renderToStaticMarkup(<RunnersPanel runners={[]} />);
     expect(emptyHtml).toContain('No runners connected');

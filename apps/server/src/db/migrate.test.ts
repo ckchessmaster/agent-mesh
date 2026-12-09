@@ -74,6 +74,7 @@ describe('Postgres SQL migration runner', () => {
       '0014_memories.sql',
       '0015_provider_max_concurrent_turns.sql',
       '0016_context_usage.sql',
+      '0017_provider_timeout_and_fallback.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('pg_advisory_lock'))).toBe(true);
@@ -179,6 +180,16 @@ describe('Postgres SQL migration runner', () => {
         q.includes(`ALTER TABLE "usage_ledger" ADD COLUMN IF NOT EXISTS "context_window_tokens"`),
       ),
     ).toBe(true);
+    expect(
+      fake.executedSql.some((q) =>
+        q.includes(`ALTER TABLE "provider_accounts" ADD COLUMN IF NOT EXISTS "http_timeout_ms"`),
+      ),
+    ).toBe(true);
+    expect(
+      fake.executedSql.some((q) =>
+        q.includes(`ALTER TABLE "provider_accounts" ADD COLUMN IF NOT EXISTS "fallback_provider_id"`),
+      ),
+    ).toBe(true);
 
     const second = await runMigrations(fake.pool);
     expect(second.applied).toEqual([]);
@@ -200,6 +211,7 @@ describe('Postgres SQL migration runner', () => {
       '0014_memories.sql',
       '0015_provider_max_concurrent_turns.sql',
       '0016_context_usage.sql',
+      '0017_provider_timeout_and_fallback.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
   });

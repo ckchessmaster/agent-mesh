@@ -15,6 +15,7 @@ export type HarnessErrorCode =
   | 'quota_exhausted'
   | 'service_unavailable'
   | 'companion_offline'
+  | 'preflight_unreachable'
   | 'auth_failed'
   | 'session_not_found'
   | 'desktop_error'

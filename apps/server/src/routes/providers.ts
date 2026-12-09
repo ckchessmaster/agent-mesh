@@ -17,11 +17,13 @@ import type { ProviderConcurrencyLimiter } from '../routing/provider-concurrency
 import {
   CreateProviderBodySchema,
   ProviderConflictError,
+  ProviderValidationError,
   UpdateProviderBodySchema,
 } from '../routing/provider-store.js';
 import type { ProviderAccountStore } from '../routing/provider-store.js';
 import {
   buildProviderHealthProbeTargets,
+  collectProviderProbeApiKeys,
   evaluateQuotaStatus,
   getEffectiveHealthState,
   isProviderInCooldown,
@@ -82,7 +84,8 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
         deps.providerStore.list(),
         deps.companionStore ? deps.companionStore.list() : Promise.resolve([]),
       ]);
-      deps.runnerHub.syncProviderProbes(buildProviderHealthProbeTargets(all, companions));
+      const apiKeys = await collectProviderProbeApiKeys(all, deps.providerStore);
+      deps.runnerHub.syncProviderProbes(buildProviderHealthProbeTargets(all, companions, apiKeys));
     } catch {
       // Best-effort sync to connected runners
     }
@@ -586,13 +589,32 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
       if (err instanceof ProviderConflictError) {
         return reply.code(409).send({ error: 'conflict', message: err.message });
       }
+      if (err instanceof ProviderValidationError) {
+        return reply.code(400).send({
+          error: 'validation_error',
+          code: err.code,
+          message: err.message,
+        });
+      }
       throw err;
     }
   });
 
   app.patch<{ Params: { id: string } }>('/api/providers/:id', async (request, reply) => {
     const parsed = UpdateProviderBodySchema.parse(request.body);
-    const provider = await deps.providerStore.update(request.params.id, parsed);
+    let provider;
+    try {
+      provider = await deps.providerStore.update(request.params.id, parsed);
+    } catch (err) {
+      if (err instanceof ProviderValidationError) {
+        return reply.code(400).send({
+          error: 'validation_error',
+          code: err.code,
+          message: err.message,
+        });
+      }
+      throw err;
+    }
     if (!provider) {
       return reply.code(404).send({ error: 'not_found', message: 'Provider account not found' });
     }

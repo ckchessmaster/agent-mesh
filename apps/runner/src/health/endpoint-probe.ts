@@ -30,19 +30,38 @@ export function buildProbeUrls(baseUrl: string): string[] {
 }
 
 /**
- * Probes a custom OpenAI/Anthropic/Ollama-compatible `baseUrl` with a bounded timeout.
- * Any non-5xx/non-429 HTTP response (including 200, 401, 403, 404, 405) proves the
- * endpoint is reachable; 5xx, 429, or network/timeout errors mark it in cooldown.
+ * Normalizes an OpenAI/Anthropic-compatible `baseUrl` into its `GET /v1/models`
+ * pre-flight readiness probe URL.
+ */
+export function buildModelsProbeUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, '');
+  if (/\/v1\/models$/i.test(trimmed) || /\/models$/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/\/v1$/i.test(trimmed)) {
+    return `${trimmed}/models`;
+  }
+  return `${trimmed}/v1/models`;
+}
+
+/**
+ * Probes an OpenAI/Anthropic-compatible `baseUrl` via strict `GET /v1/models`
+ * with a bounded timeout (~2-3s) and optional Bearer authentication.
+ * Only HTTP `2xx` proves readiness; non-2xx (401/403/404/405/429/5xx),
+ * timeouts, and network errors mark the endpoint unreachable / in cooldown.
  */
 export async function probeCustomEndpoint(
   baseUrl: string,
-  options: { timeoutMs?: number; signal?: AbortSignal; fetchImpl?: typeof fetch } = {},
+  options: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    fetchImpl?: typeof fetch;
+    apiKey?: string | null;
+  } = {},
 ): Promise<CustomEndpointProbeResult> {
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
   const timeoutMs = options.timeoutMs ?? 3_000;
-  const candidates = buildProbeUrls(baseUrl);
-  let lastError: string | null = null;
-  let lastUrl = candidates[0] ?? baseUrl;
+  const targetUrl = buildModelsProbeUrl(baseUrl);
 
   if (options.signal?.aborted) {
     return {
@@ -50,79 +69,79 @@ export async function probeCustomEndpoint(
       healthState: 'cooldown',
       httpStatus: 503,
       cooldownSeconds: 45,
-      detail: `Custom endpoint probe aborted (${lastUrl})`,
-      probedUrl: lastUrl,
+      detail: `Custom endpoint probe aborted (${targetUrl})`,
+      probedUrl: targetUrl,
       checkedAt: new Date().toISOString(),
     };
   }
 
-  for (let i = 0; i < candidates.length; i += 1) {
-    const targetUrl = candidates[i]!;
-    lastUrl = targetUrl;
-    const controller = new AbortController();
-    let timedOut = false;
-    const onParentAbort = () => controller.abort(options.signal?.reason ?? 'Aborted');
-    options.signal?.addEventListener('abort', onParentAbort, { once: true });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort('Probe timeout');
-    }, timeoutMs);
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+  const trimmedApiKey = options.apiKey?.trim();
+  if (trimmedApiKey) {
+    headers.Authorization = `Bearer ${trimmedApiKey}`;
+  }
 
-    try {
-      const response = await fetchFn(targetUrl, {
-        method: 'GET',
-        signal: controller.signal,
-      });
-      const checkedAt = new Date().toISOString();
+  const controller = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => controller.abort(options.signal?.reason ?? 'Aborted');
+  options.signal?.addEventListener('abort', onParentAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort('Probe timeout');
+  }, timeoutMs);
 
-      if ((response.status === 404 || response.status === 405) && i + 1 < candidates.length) {
-        continue;
-      }
+  let lastError: string | null = null;
+  try {
+    const response = await fetchFn(targetUrl, {
+      method: 'GET',
+      headers,
+      signal: controller.signal,
+    });
+    const checkedAt = new Date().toISOString();
 
-      if (response.status === 429) {
-        return {
-          reachable: true,
-          healthState: 'cooldown',
-          httpStatus: 429,
-          cooldownSeconds: 60,
-          detail: `Custom endpoint rate-limited (${targetUrl} -> HTTP 429)`,
-          probedUrl: targetUrl,
-          checkedAt,
-        };
-      }
-
-      if (response.status >= 500) {
-        return {
-          reachable: false,
-          healthState: 'cooldown',
-          httpStatus: response.status,
-          cooldownSeconds: 45,
-          detail: `Custom endpoint returned HTTP ${response.status} (${targetUrl})`,
-          probedUrl: targetUrl,
-          checkedAt,
-        };
-      }
-
+    if (response.status >= 200 && response.status < 300) {
       return {
         reachable: true,
         healthState: 'healthy',
         httpStatus: response.status,
-        detail: `Custom endpoint reachable (${targetUrl} -> HTTP ${response.status})`,
+        detail: `Custom endpoint healthy (${targetUrl} -> HTTP ${response.status})`,
         probedUrl: targetUrl,
         checkedAt,
       };
-    } catch (err) {
-      lastError = timedOut
-        ? `timed out after ${timeoutMs}ms`
-        : err instanceof Error
-          ? err.message
-          : String(err);
-      // All candidate URLs share the same host/port; fail immediately on transport/timeout errors.
-      break;
-    } finally {
-      clearTimeout(timer);
-      options.signal?.removeEventListener('abort', onParentAbort);
     }
+
+    if (response.status === 429) {
+      return {
+        reachable: false,
+        healthState: 'cooldown',
+        httpStatus: 429,
+        cooldownSeconds: 60,
+        detail: `Custom endpoint rate-limited (${targetUrl} -> HTTP 429)`,
+        probedUrl: targetUrl,
+        checkedAt,
+      };
+    }
+
+    return {
+      reachable: false,
+      healthState: 'cooldown',
+      httpStatus: response.status,
+      cooldownSeconds: 45,
+      detail: `Custom endpoint returned HTTP ${response.status} (${targetUrl})`,
+      probedUrl: targetUrl,
+      checkedAt,
+    };
+  } catch (err) {
+    lastError = timedOut
+      ? `timed out after ${timeoutMs}ms`
+      : err instanceof Error
+        ? err.message
+        : String(err);
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onParentAbort);
   }
 
   return {
@@ -130,8 +149,8 @@ export async function probeCustomEndpoint(
     healthState: 'cooldown',
     httpStatus: 503,
     cooldownSeconds: 45,
-    detail: `Custom endpoint unreachable (${lastUrl}): ${lastError ?? 'connection failed'}`,
-    probedUrl: lastUrl,
+    detail: `Custom endpoint unreachable (${targetUrl}): ${lastError ?? 'connection failed'}`,
+    probedUrl: targetUrl,
     checkedAt: new Date().toISOString(),
   };
 }

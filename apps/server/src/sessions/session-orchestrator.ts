@@ -6,6 +6,7 @@ import {
   finalizeTurnActivity,
   formatProviderModelOverride,
   getDefaultOpenRouterBaseUrl,
+  isCustomEndpointBaseUrl,
   isOpenRouterProvider,
   parseRoutingOverride,
   resolveModelContextWindow,
@@ -1494,6 +1495,45 @@ export class SessionOrchestrator {
       // released in `finally` so failover, errors, timeouts, and cancellations
       // never leak slots.
       try {
+      if (
+        failoverAttempt === 0 &&
+        selection.usedFallbackProvider &&
+        selection.fallbackFromProviderId
+      ) {
+        const fromProvider =
+          providers.find((p) => p.id === selection.fallbackFromProviderId) ?? null;
+        const preDispatchReason = selection.fallbackReason ?? 'primary_unavailable';
+        this.deps.logger?.warn(
+          {
+            event: 'turn_failover',
+            trigger: 'pre_dispatch_fallback',
+            sessionId: session.id,
+            turnId: work.turnId,
+            fromProviderId: selection.fallbackFromProviderId,
+            fromProviderName: fromProvider?.name ?? null,
+            toProviderId: provider.id,
+            toProviderName: provider.name,
+            reason: preDispatchReason.slice(0, 300),
+            attempt: 1,
+          },
+          'turn_failover',
+        );
+        this.deps.eventBus.publish(sessionId, {
+          type: 'failover_notice',
+          sessionId: session.id,
+          turnId: work.turnId,
+          timestamp: now.toISOString(),
+          fromAccountId: selection.fallbackFromProviderId,
+          toAccountId: provider.id,
+          fromHarness: fromProvider?.harnessType ?? provider.harnessType,
+          toHarness: provider.harnessType,
+          reason: preDispatchReason,
+          httpStatus: 503,
+          cooldownSeconds: null,
+          attempt: 1,
+        });
+      }
+
       // Determine native resume vs cross-harness/cross-model handoff brief
       const previousProviderId = lastAttemptProvider?.id ?? session.activeProviderId;
       const previousProvider = lastAttemptProvider
@@ -1785,6 +1825,11 @@ export class SessionOrchestrator {
       );
 
       const effectiveRequiredLabels = computeEffectiveRequiredLabels(project, session);
+      const shouldPreflight =
+        Boolean(effectiveBaseUrl) &&
+        (provider.kind === 'custom' ||
+          isCustomEndpointBaseUrl(effectiveBaseUrl) ||
+          Boolean(provider.fallbackProviderId));
 
       try {
         result = await this.deps.runnerDispatcher.dispatchTurn(
@@ -1814,6 +1859,10 @@ export class SessionOrchestrator {
             ...(provider.maxAutopilotContinues != null
               ? { maxAutopilotContinues: provider.maxAutopilotContinues }
               : {}),
+            ...(provider.httpTimeoutMs != null
+              ? { httpTimeoutMs: provider.httpTimeoutMs }
+              : {}),
+            ...(shouldPreflight ? { preflightRequired: true } : {}),
             baseUrl: effectiveBaseUrl,
             ...(companionHealthCommand && companionHealthCommand.length > 0
               ? { healthCheckCommand: companionHealthCommand }
@@ -2111,19 +2160,15 @@ export class SessionOrchestrator {
         'turn_failed_attempt',
       );
 
-      if (
+      const hasConfiguredFallback = Boolean(provider.fallbackProviderId?.trim());
+      const canAttemptFailover =
         recorded.failoverEligible &&
-        !selection.pinnedProvider &&
-        failoverAttempt < maxFailoverHops
-      ) {
-        failoverAttempt += 1;
-        excludeTargets.push(targetNativeKey);
-        lastAttemptProvider = provider;
-        lastAttemptModel = effectiveModel;
-        lastFailoverReason =
-          result.error ||
-          result.errorCode ||
-          (failureKind === 'rate_limit' ? '429 rate limited' : '503 service unavailable');
+        failoverAttempt < maxFailoverHops &&
+        (!selection.pinnedProvider || hasConfiguredFallback);
+
+      let exhaustedFallbackChain = false;
+      if (canAttemptFailover) {
+        const nextExcludeTargets = [...excludeTargets, targetNativeKey];
 
         // Peek next candidate so failover_notice can include target details
         const refreshedProviders = await this.deps.providerStore.list();
@@ -2134,52 +2179,75 @@ export class SessionOrchestrator {
           phase: session.phase,
           mode: session.mode,
           routingOverride: session.routingOverride,
-          excludeTargets,
+          excludeTargets: nextExcludeTargets,
           dailyUsageMap,
           activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
           now: failureTime,
         });
 
-        this.deps.logger?.warn(
-          {
-            event: 'turn_failover',
+        if (
+          !peekNext.selected &&
+          (selection.pinnedProvider || result.errorCode === 'preflight_unreachable')
+        ) {
+          exhaustedFallbackChain = true;
+        } else {
+          failoverAttempt += 1;
+          excludeTargets.push(targetNativeKey);
+          lastAttemptProvider = provider;
+          lastAttemptModel = effectiveModel;
+          lastFailoverReason =
+            result.error ||
+            result.errorCode ||
+            (failureKind === 'rate_limit' ? '429 rate limited' : '503 service unavailable');
+
+          this.deps.logger?.warn(
+            {
+              event: 'turn_failover',
+              sessionId: session.id,
+              turnId: work.turnId,
+              fromProviderId: provider.id,
+              fromProviderName: provider.name,
+              toProviderId: peekNext.selected?.id ?? null,
+              toProviderName: peekNext.selected?.name ?? null,
+              preflightFailed: result.errorCode === 'preflight_unreachable',
+              usedFallbackProvider: Boolean(peekNext.usedFallbackProvider),
+              reason: lastFailoverReason.slice(0, 300),
+              attempt: failoverAttempt,
+              cooldownSeconds: recorded.cooldownSeconds,
+            },
+            'turn_failover',
+          );
+
+          this.deps.eventBus.publish(sessionId, {
+            type: 'failover_notice',
             sessionId: session.id,
             turnId: work.turnId,
-            fromProviderId: provider.id,
-            fromProviderName: provider.name,
-            toProviderId: peekNext.selected?.id ?? null,
-            toProviderName: peekNext.selected?.name ?? null,
-            reason: lastFailoverReason.slice(0, 300),
-            attempt: failoverAttempt,
+            timestamp: failureTime.toISOString(),
+            fromAccountId: provider.id,
+            toAccountId: peekNext.selected?.id ?? null,
+            fromHarness: provider.harnessType,
+            toHarness: peekNext.selected?.harnessType ?? null,
+            reason: lastFailoverReason,
+            httpStatus: result.httpStatus ?? (failureKind === 'rate_limit' ? 429 : 503),
             cooldownSeconds: recorded.cooldownSeconds,
-          },
-          'turn_failover',
-        );
+            attempt: failoverAttempt,
+          });
 
-        this.deps.eventBus.publish(sessionId, {
-          type: 'failover_notice',
-          sessionId: session.id,
-          turnId: work.turnId,
-          timestamp: failureTime.toISOString(),
-          fromAccountId: provider.id,
-          toAccountId: peekNext.selected?.id ?? null,
-          fromHarness: provider.harnessType,
-          toHarness: peekNext.selected?.harnessType ?? null,
-          reason: lastFailoverReason,
-          httpStatus: result.httpStatus ?? (failureKind === 'rate_limit' ? 429 : 503),
-          cooldownSeconds: recorded.cooldownSeconds,
-          attempt: failoverAttempt,
-        });
-
-        // Immediately retry on next eligible provider WITHOUT pausing for the user
-        continue;
+          // Immediately retry on next eligible provider WITHOUT pausing for the user
+          continue;
+        }
       }
 
       // Unrecoverable error, pinned provider unavailable, or failover hops exhausted
+      const failureDetail = result.error || result.errorCode || 'connection failed';
       const finalError =
-        selection.pinnedProvider && recorded.failoverEligible
-          ? `Pinned provider "${provider.name}" is unavailable (${result.error || result.errorCode || 'connection failed'}). Switch the session's model or retry once it is back online.`
-          : result.error || result.errorCode || 'Turn failed';
+        result.errorCode === 'preflight_unreachable' && !hasConfiguredFallback
+          ? `Provider "${provider.name}" failed pre-flight readiness check (${failureDetail}) and has no fallbackProviderId configured.`
+          : exhaustedFallbackChain
+            ? `Provider "${provider.name}" is unavailable (${failureDetail}) and its fallback provider chain is exhausted or unavailable.`
+            : selection.pinnedProvider && recorded.failoverEligible
+              ? `Pinned provider "${provider.name}" is unavailable (${failureDetail}). Switch the session's model or retry once it is back online.`
+              : result.error || result.errorCode || 'Turn failed';
 
       this.deps.logger?.error(
         {

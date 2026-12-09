@@ -7,7 +7,10 @@ import {
   type CliCompanionStore,
 } from '../routing/companion-store.js';
 import type { ProviderAccountStore } from '../routing/provider-store.js';
-import { buildProviderHealthProbeTargets } from '../routing/quota-health.js';
+import {
+  buildProviderHealthProbeTargets,
+  collectProviderProbeApiKeys,
+} from '../routing/quota-health.js';
 import type { RunnerHub } from '../runner/runner-hub.js';
 
 export interface CompanionRoutesDeps {
@@ -27,7 +30,8 @@ async function syncEnabledCompanionsToRunners(
   runnerHub.syncCompanions(specs);
   if (providerStore) {
     const allProviders = await providerStore.list();
-    runnerHub.syncProviderProbes(buildProviderHealthProbeTargets(allProviders, all));
+    const apiKeys = await collectProviderProbeApiKeys(allProviders, providerStore);
+    runnerHub.syncProviderProbes(buildProviderHealthProbeTargets(allProviders, all, apiKeys));
   }
 }
 
