@@ -321,14 +321,22 @@ describe('agentmesh-memory MCP staging', () => {
 
   it('derives the memory API base URL from server WS URLs', () => {
     expect(memoryApiBaseUrlFromServerUrl('ws://server.local:5000/ws/runner')).toBe(
-      'http://server.local:5000/ws/runner',
+      'http://server.local:5000',
     );
-    expect(memoryApiBaseUrlFromServerUrl('wss://mesh.example.com/ws/runner')).toBe(
-      'https://mesh.example.com/ws/runner',
+    expect(memoryApiBaseUrlFromServerUrl('wss://mesh.example.com/ws/runner?secret=abc#frag')).toBe(
+      'https://mesh.example.com',
     );
+    expect(memoryApiBaseUrlFromServerUrl('wss://mesh.example.com/subpath/ws/runner')).toBe(
+      'https://mesh.example.com/subpath',
+    );
+    expect(memoryApiBaseUrlFromServerUrl('wss://mesh.example.com/subpath/ws/runner/')).toBe(
+      'https://mesh.example.com/subpath',
+    );
+    expect(memoryApiBaseUrlFromServerUrl('https://mesh.example.com/')).toBe('https://mesh.example.com');
     expect(memoryApiBaseUrlFromServerUrl('https://mesh.example.com')).toBe('https://mesh.example.com');
     expect(memoryApiBaseUrlFromServerUrl(undefined)).toBeNull();
     expect(memoryApiBaseUrlFromServerUrl('ftp://x')).toBeNull();
+    expect(memoryApiBaseUrlFromServerUrl('https://')).toBeNull();
   });
 
   it('stages the memory server alongside (and without) computer-use servers', async () => {

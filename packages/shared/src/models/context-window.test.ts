@@ -2,13 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { resolveModelContextWindow } from './context-window.js';
 
 describe('resolveModelContextWindow', () => {
-  it('prefers harness-reported limits, then provider overrides, then built-in lookup', () => {
+  it('prefers provider overrides, then harness/companion-reported limits, then built-in lookup', () => {
     expect(
       resolveModelContextWindow('claude-sonnet-4-5', {
         reported: 250_000,
         providerOverride: 128_000,
       }),
-    ).toBe(250_000);
+    ).toBe(128_000);
+    expect(resolveModelContextWindow('claude-sonnet-4-5', { reported: 250_000 })).toBe(250_000);
     expect(resolveModelContextWindow('claude-sonnet-4-5', { providerOverride: 128_000 })).toBe(
       128_000,
     );

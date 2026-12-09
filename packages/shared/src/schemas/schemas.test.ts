@@ -210,6 +210,17 @@ describe('shared Zod contracts', () => {
 
     const model = DiscoveredModelSchema.parse({ id: 'claude-sonnet-4-5' });
     expect(model.source).toBe('cli');
+    expect(model.contextWindowTokens).toBeUndefined();
+
+    const modelWithWindow = DiscoveredModelSchema.parse({
+      id: 'qwen4-35b-a3b',
+      source: 'api',
+      contextWindowTokens: 512_000,
+    });
+    expect(modelWithWindow.contextWindowTokens).toBe(512_000);
+    expect(() =>
+      DiscoveredModelSchema.parse({ id: 'bad', contextWindowTokens: 0 }),
+    ).toThrow();
 
     const authReq = ServerToRunnerMessageSchema.parse({
       type: 'cli_auth_status_request',

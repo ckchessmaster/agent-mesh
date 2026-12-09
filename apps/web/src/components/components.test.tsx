@@ -843,11 +843,13 @@ describe('UI component render checks', () => {
           displayName: 'Claude Sonnet 4.5',
           description: 'Primary coding model',
           source: 'cli',
+          contextWindowTokens: 1_000_000,
         },
         {
           id: 'gpt-5',
           displayName: 'GPT-5',
           source: 'alias',
+          contextWindowTokens: 512_000,
         },
       ],
       requiresAuth: false,
@@ -873,6 +875,8 @@ describe('UI component render checks', () => {
     expect(htmlWithModels).toContain('claude-sonnet-4.5');
     expect(htmlWithModels).toContain('Claude Sonnet 4.5');
     expect(htmlWithModels).toContain('Primary coding model');
+    expect(htmlWithModels).toContain('1M ctx');
+    expect(htmlWithModels).toContain('512k ctx');
     expect(htmlWithModels).toContain('gpt-5');
 
     const discoveryRequiresAuth: DiscoverModelsResponse = {

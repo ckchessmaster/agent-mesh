@@ -171,6 +171,19 @@ export interface MemoryApiClient {
   ): Promise<T>;
 }
 
+function normalizeMemoryApiBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    parsed.search = '';
+    parsed.hash = '';
+    parsed.pathname = parsed.pathname.replace(/\/ws\/runner\/?$/i, '') || '/';
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return trimmed.replace(/\/ws\/runner\/?$/i, '').replace(/\/+$/, '');
+  }
+}
+
 /** HTTP client for the server's `/api/runner/memories/*` endpoints (turn-token auth). */
 export function createMemoryApiClient(options: {
   apiBaseUrl: string;
@@ -178,7 +191,7 @@ export function createMemoryApiClient(options: {
   fetchImpl?: typeof fetch;
 }): MemoryApiClient {
   const fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
-  const baseUrl = options.apiBaseUrl.replace(/\/+$/, '');
+  const baseUrl = normalizeMemoryApiBaseUrl(options.apiBaseUrl);
 
   return {
     async request<T>(

@@ -121,6 +121,7 @@ export const DiscoveredModelSchema = z.object({
   displayName: z.string().nullable().optional(),
   description: z.string().nullable().optional(),
   source: z.enum(['cli', 'api', 'alias']).default('cli'),
+  contextWindowTokens: z.number().int().positive().nullable().optional(),
 });
 export type DiscoveredModel = z.infer<typeof DiscoveredModelSchema>;
 

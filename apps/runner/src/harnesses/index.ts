@@ -47,6 +47,7 @@ import {
   type StagedMcpConfig,
 } from './mcp-config.js';
 import { ClaudeHarnessAdapter } from './claude-adapter.js';
+import { resolveAipModelContextWindows } from './cli-discovery.js';
 import { CodexHarnessAdapter } from './codex-adapter.js';
 import { CopilotHarnessAdapter } from './copilot-adapter.js';
 import { classifyHarnessError } from './error-classifier.js';
@@ -277,15 +278,23 @@ export class HarnessTurnExecutor implements TurnExecutor {
 
     let toolErrorCount = 0;
     let firstToolError: string | null = null;
+    let resolvedAipContextWindowTokens: number | null = null;
 
     const emit = (event: RunnerTurnEvent) => {
-      if (event.type === 'tool_result' && event.status === 'failed') {
+      let outEvent = event;
+      if (event.type === 'usage_recorded' && resolvedAipContextWindowTokens !== null) {
+        outEvent = {
+          ...event,
+          contextWindowTokens: resolvedAipContextWindowTokens,
+        };
+      }
+      if (outEvent.type === 'tool_result' && outEvent.status === 'failed') {
         toolErrorCount += 1;
         if (!firstToolError) {
-          firstToolError = event.error?.trim() || `Tool "${event.toolName}" failed`;
+          firstToolError = outEvent.error?.trim() || `Tool "${outEvent.toolName}" failed`;
         }
       }
-      onEvent(event);
+      onEvent(outEvent);
     };
 
     if (signal.aborted) {
@@ -638,6 +647,10 @@ export class HarnessTurnExecutor implements TurnExecutor {
       },
     );
 
+    const allowedWrapperBinaries = this.getAllowedWrapperBinaries
+      ? this.getAllowedWrapperBinaries()
+      : this.allowedWrapperBinaries;
+
     let rawInvocation: HarnessInvocation;
     let invocation: HarnessInvocation;
     try {
@@ -654,9 +667,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
       invocation = applyCommandPrefix(
         rawInvocation,
         req.commandPrefix,
-        this.getAllowedWrapperBinaries
-          ? this.getAllowedWrapperBinaries()
-          : this.allowedWrapperBinaries,
+        allowedWrapperBinaries,
       );
     } catch (err) {
       await mcpConfig?.cleanup().catch(() => undefined);
@@ -683,6 +694,28 @@ export class HarnessTurnExecutor implements TurnExecutor {
         errorCode: 'process_error',
         httpStatus: null,
       };
+    }
+
+    const wrapperBin = req.commandPrefix?.[0]?.trim();
+    const isAipWrapper =
+      Boolean(wrapperBin) &&
+      path.basename(wrapperBin!).toLowerCase().replace(/\.exe$/, '') === 'aip';
+    if (isAipWrapper && wrapperBin && req.model.trim()) {
+      try {
+        const windows = await resolveAipModelContextWindows({
+          binary: wrapperBin,
+          allowedWrapperBinaries,
+          baseEnv: this.baseEnv,
+          fetchImpl: this.fetchImpl,
+          timeoutMs: 3_000,
+        });
+        const limit = windows.get(req.model.trim());
+        if (typeof limit === 'number' && Number.isFinite(limit) && limit > 0) {
+          resolvedAipContextWindowTokens = Math.floor(limit);
+        }
+      } catch {
+        // Best-effort only; never fail a turn
+      }
     }
 
     const parser = adapter.createOutputParser({
@@ -803,6 +836,12 @@ export class HarnessTurnExecutor implements TurnExecutor {
     }
 
     const summary = parser.finalize(exitCode, exitSignal);
+    if (summary.usage && resolvedAipContextWindowTokens !== null) {
+      summary.usage = {
+        ...summary.usage,
+        contextWindowTokens: resolvedAipContextWindowTokens,
+      };
+    }
     const durationMs = Math.max(0, Date.now() - startedAt);
 
     // Emit artifact_updated events for any newly created or modified living artifacts
@@ -1005,6 +1044,12 @@ export class HarnessTurnExecutor implements TurnExecutor {
         outputTokens: summary.usage.outputTokens,
         cacheReadTokens: summary.usage.cacheReadTokens,
         cacheWriteTokens: summary.usage.cacheWriteTokens,
+        ...(summary.usage.contextTokens !== undefined
+          ? { contextTokens: summary.usage.contextTokens }
+          : {}),
+        ...(summary.usage.contextWindowTokens !== undefined
+          ? { contextWindowTokens: summary.usage.contextWindowTokens }
+          : {}),
         estimatedCostUsd: summary.usage.estimatedCostUsd,
         durationMs,
         timestamp: new Date().toISOString(),

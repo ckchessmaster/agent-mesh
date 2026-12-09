@@ -2,17 +2,17 @@
  * Resolves the effective context-window token limit for a model.
  *
  * Precedence:
- * 1. `reported` — a limit reported by the harness/CLI itself (e.g. Claude CLI `modelUsage`).
- * 2. `providerOverride` — a manual per-provider override configured in AgentMesh
- *    (`provider_accounts.context_window_tokens`), useful for local/OpenRouter models.
+ * 1. `providerOverride` — a manual per-provider override configured in AgentMesh
+ *    (`provider_accounts.context_window_tokens`), useful when a user explicitly pins a limit.
+ * 2. `reported` — a limit reported by the harness/CLI/companion itself (e.g. Claude CLI `modelUsage` or `aip` `/v1/models`).
  * 3. Built-in model prefix/substring lookup for common Claude / OpenAI / Gemini / Qwen / DeepSeek models.
  * 4. `null` when nothing matches (the UI then shows context fill without a max).
  */
 
 export interface ContextWindowResolutionInput {
-  /** Token limit reported by the harness/CLI (highest precedence). */
+  /** Token limit reported by the harness/CLI/companion. */
   reported?: number | null;
-  /** Manual per-provider override from the provider account config. */
+  /** Manual per-provider override from the provider account config (highest precedence). */
   providerOverride?: number | null;
 }
 
@@ -63,14 +63,14 @@ export function resolveModelContextWindow(
   modelId: string | null | undefined,
   overrides: ContextWindowResolutionInput = {},
 ): number | null {
-  const reported = sanitizePositiveInteger(overrides.reported);
-  if (reported !== null) {
-    return reported;
-  }
-
   const providerOverride = sanitizePositiveInteger(overrides.providerOverride);
   if (providerOverride !== null) {
     return providerOverride;
+  }
+
+  const reported = sanitizePositiveInteger(overrides.reported);
+  if (reported !== null) {
+    return reported;
   }
 
   const normalized = modelId?.trim().toLowerCase();
