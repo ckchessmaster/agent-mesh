@@ -517,6 +517,13 @@ export const RunnerHeartbeatMessageSchema = z.object({
   type: z.literal('runner_heartbeat'),
   runnerId: z.string().min(1),
   activeTurnIds: z.array(z.string().min(1)).default([]),
+  /**
+   * Refreshed CLI harness capability snapshot. Optional for backward
+   * compatibility with older runner binaries; when present the server
+   * replaces the runner's stored capabilities (e.g. CLIs installed after
+   * the runner started).
+   */
+  capabilities: z.array(RunnerCapabilitySchema).optional(),
   cpuLoad: z.number().nonnegative().optional(),
   freeMemoryMb: z.number().nonnegative().optional(),
   diskFreeMb: z.number().nonnegative().optional(),

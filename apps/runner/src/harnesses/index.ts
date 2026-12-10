@@ -230,6 +230,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
   private readonly stateRoot: string;
   private readonly adapters: Record<HarnessType, CliHarnessAdapter>;
   private readonly binaryOverrides: Partial<Record<HarnessType, string>>;
+  private readonly getBinaryOverride?: (harness: HarnessType) => string | undefined;
   private readonly allowedWrapperBinaries: readonly string[];
   private readonly getAllowedWrapperBinaries?: () => readonly string[];
   private readonly baseEnv: NodeJS.ProcessEnv;
@@ -255,6 +256,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
       ...(options.adapters ?? {}),
     };
     this.binaryOverrides = options.binaryOverrides ?? {};
+    this.getBinaryOverride = options.getBinaryOverride;
     this.allowedWrapperBinaries = options.allowedWrapperBinaries ?? [];
     this.getAllowedWrapperBinaries = options.getAllowedWrapperBinaries;
     this.baseEnv = options.baseEnv ?? process.env;
@@ -746,7 +748,8 @@ export class HarnessTurnExecutor implements TurnExecutor {
         stagedAttachments,
         stateRoot: this.stateRoot,
         baseEnv: this.baseEnv,
-        binaryOverride: this.binaryOverrides[req.harness],
+        binaryOverride:
+          this.binaryOverrides[req.harness] ?? this.getBinaryOverride?.(req.harness),
         mcpConfig,
       });
 

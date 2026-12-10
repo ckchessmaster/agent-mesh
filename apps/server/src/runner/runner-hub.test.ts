@@ -1740,3 +1740,108 @@ describe('RunnerHub stale socket guards and WebSocket ping/pong liveness', () =>
   });
 });
 
+
+describe('RunnerHub heartbeat capability refresh and missing_harness diagnostics', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+  });
+
+  async function startHubApp() {
+    const config = loadConfig({
+      NODE_ENV: 'test',
+      STATIC_API_KEY: 'web-admin-key',
+      RUNNER_SHARED_SECRET: 'legacy-shared-secret',
+      MASTER_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
+    });
+    const app = await buildApp({
+      config,
+      openRouterPoller: new OpenRouterBalancePoller({ fetchFn: async () => new Response('{}') }),
+      startShipPoller: false,
+      logger: false,
+    });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const addr = app.server.address() as AddressInfo;
+    const wsUrl = `ws://127.0.0.1:${addr.port}/ws/runner`;
+    cleanups.push(() => app.close());
+    return { app, wsUrl };
+  }
+
+  it('applies refreshed heartbeat capabilities and exposes them via getAvailableHarnesses', async () => {
+    const { app, wsUrl } = await startHubApp();
+    const runner = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'win-cli-1',
+      role: 'pooled',
+      labels: ['windows'],
+      capabilities: [],
+    });
+    cleanups.push(() => runner.close());
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Empty capabilities (older runner) means unknown, not "none": null keeps routing unconstrained.
+    expect(app.ctx.runnerHub.getAvailableHarnesses?.(['windows'])).toBeNull();
+
+    runner.ws.send(
+      JSON.stringify({
+        type: 'runner_heartbeat',
+        runnerId: 'win-cli-1',
+        activeTurnIds: [],
+        capabilities: [
+          { harness: 'claude', available: true, version: '2.0.0', binaryPath: 'C:\\tools\\claude.cmd' },
+          { harness: 'codex', available: false },
+        ],
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(app.ctx.runnerHub.getAvailableHarnesses?.(['windows'])).toEqual(new Set(['claude']));
+    // No matching runner for the labels -> null (unconstrained).
+    expect(app.ctx.runnerHub.getAvailableHarnesses?.(['linux'])).toBeNull();
+  });
+
+  it('reports labels and matching runner harnesses in missing_harness errors', async () => {
+    const { app, wsUrl } = await startHubApp();
+    const runner = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'win-claude-only',
+      role: 'local',
+      labels: ['windows', 'computer-use'],
+      capabilities: [{ harness: 'claude', available: true }],
+    });
+    cleanups.push(() => runner.close());
+    await new Promise((r) => setTimeout(r, 60));
+
+    const toggle = await app.inject({
+      method: 'PUT',
+      url: '/api/runners/win-claude-only/accepting',
+      headers: { authorization: 'Bearer web-admin-key' },
+      payload: { acceptingWork: true },
+    });
+    expect(toggle.statusCode).toBe(200);
+
+    await expect(
+      app.ctx.runnerHub.dispatchTurn(
+        makeDispatchInput({ harness: 'codex', requiredLabels: ['windows', 'computer-use'] }),
+      ),
+    ).rejects.toMatchObject({
+      name: 'RunnerUnavailableError',
+      reason: 'missing_harness',
+      message: expect.stringContaining(
+        'No online runner supports harness "codex" with labels [windows, computer-use]',
+      ),
+    });
+    await expect(
+      app.ctx.runnerHub.dispatchTurn(
+        makeDispatchInput({ harness: 'codex', requiredLabels: ['windows', 'computer-use'] }),
+      ),
+    ).rejects.toMatchObject({
+      message: expect.stringContaining('available harnesses on matching runner(s): [claude]'),
+    });
+  });
+});

@@ -173,9 +173,31 @@ export function isProcessGroupAlive(pgid: number): boolean {
   return hasLiveProcessGroupMember(pgid);
 }
 
+/** Windows batch shims (npm-installed CLI wrappers) that cannot be spawned directly. */
+const WIN_BATCH_SHIM_RE = /\.(cmd|bat|com)$/i;
+
+/**
+ * Quotes a single argument using MSVCRT rules (backslash runs before a quote
+ * are doubled, the quote is backslash-escaped) so the child parses it back
+ * into the original token.
+ */
+function quoteWindowsArg(arg: string): string {
+  const escaped = arg
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\+)$/, '$1$1');
+  return `"${escaped}"`;
+}
+
 /**
  * Spawns a subprocess in its own process group (`detached: true` on POSIX) so
  * `killProcessTree` can reliably terminate the entire descendant tree.
+ *
+ * On Windows, `.cmd`/`.bat`/`.com` shims (e.g. npm-installed `codex.cmd`,
+ * `claude.cmd`) must be routed through `cmd.exe`: Node 20.12+/22+ rejects
+ * direct spawns of batch files with `EINVAL` (CVE-2024-27980). The command
+ * line is quoted per MSVCRT rules and passed verbatim under `cmd /d /s /c`,
+ * which strips the outer quote pair and hands the inner tokens to the shim.
+ * `killProcessTree` still tears down the whole tree via `taskkill /T`.
  */
 export function spawnInProcessGroup(
   command: string,
@@ -183,6 +205,18 @@ export function spawnInProcessGroup(
   options: SpawnOptions = {},
 ): ChildProcess {
   const isWin32 = process.platform === 'win32';
+  if (isWin32 && WIN_BATCH_SHIM_RE.test(command)) {
+    const innerCommandLine = [command, ...args].map(quoteWindowsArg).join(' ');
+    return spawn(
+      process.env.ComSpec ?? 'cmd.exe',
+      ['/d', '/s', '/c', `"${innerCommandLine}"`],
+      {
+        ...options,
+        windowsHide: options.windowsHide ?? true,
+        windowsVerbatimArguments: true,
+      },
+    );
+  }
   return spawn(command, [...args], {
     ...options,
     detached: isWin32 ? (options.detached ?? false) : true,

@@ -3,6 +3,7 @@ import {
   parseRoutingOverride,
 } from '@agentmesh/shared';
 import type {
+  HarnessType,
   RoutingTier,
   RoutingTierTarget,
   SessionMode,
@@ -33,6 +34,15 @@ export interface SelectProviderInput {
   activeConcurrencyMap?: Map<string, number> | Record<string, number>;
   /** Providers backed by a Strata runner with auto-start enabled (bypasses unreachable cooldown). */
   autoStartableProviderIds?: ReadonlySet<string>;
+  /**
+   * Harnesses actually supported by the runners matching the dispatch labels.
+   * Tier-routed (`auto`) selection skips providers whose `harnessType` is
+   * absent from this set (`runner_missing_harness`). `null`/omitted means
+   * unconstrained (no matching runner or unknown capabilities). Explicit
+   * pinned overrides are never filtered so pins surface a clear
+   * runner-constraint error instead.
+   */
+  availableHarnesses?: ReadonlySet<HarnessType> | null;
   now?: Date;
 }
 
@@ -423,6 +433,18 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
       return null;
     }
     seenTargetKeys.add(targetKey);
+
+    // Skip providers whose harness no eligible runner can execute, so routing
+    // spills to a runnable provider instead of failing at dispatch time with
+    // `missing_harness` (and wrongly penalizing the provider's health).
+    if (input.availableHarnesses && !input.availableHarnesses.has(provider.harnessType)) {
+      skipped.push({
+        providerId: provider.id,
+        ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
+        reason: 'runner_missing_harness',
+      });
+      return null;
+    }
 
     const hardBlockReason = checkHardEligibility(
       provider,

@@ -37,6 +37,38 @@ describe('win32 process tree management', () => {
     );
   });
 
+  it('routes .cmd/.bat shims through cmd.exe /d /s /c with a verbatim quoted command line', () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const fakeChild = new EventEmitter();
+    spawnMock.mockReturnValue(fakeChild);
+
+    spawnInProcessGroup('C:\\tools\\codex.cmd', ['exec', '--model', 'gpt-5.1'], {
+      cwd: 'C:\\work',
+    });
+
+    expect(spawnMock).toHaveBeenCalledWith(
+      process.env.ComSpec ?? 'cmd.exe',
+      ['/d', '/s', '/c', '""C:\\tools\\codex.cmd" "exec" "--model" "gpt-5.1""'],
+      expect.objectContaining({
+        cwd: 'C:\\work',
+        windowsHide: true,
+        windowsVerbatimArguments: true,
+      }),
+    );
+  });
+
+  it('MSVCRT-quotes arguments with spaces and embedded quotes in the shim command line', () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const fakeChild = new EventEmitter();
+    spawnMock.mockReturnValue(fakeChild);
+
+    spawnInProcessGroup('C:\\tools\\claude.cmd', ['say "hi" there'], {});
+
+    const call = spawnMock.mock.calls[0] as unknown as [string, string[], Record<string, unknown>];
+    const commandLine = call[1][3];
+    expect(commandLine).toBe('""C:\\tools\\claude.cmd" "say \\"hi\\" there""');
+  });
+
   it('invokes taskkill /pid <pid> /T /F on win32 when process is alive', async () => {
     Object.defineProperty(process, 'platform', { value: 'win32' });
     const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);

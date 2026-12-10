@@ -110,6 +110,13 @@ export interface HarnessExecutorLogger {
 
 export interface HarnessExecutorOptions {
   stateRoot: string;
+  /**
+   * Dynamically resolves an absolute binary path for a harness (e.g. from
+   * capability discovery on Windows), used when no static `binaryOverrides`
+   * entry exists for it. Lets turns spawn CLIs installed outside the
+   * runner's startup `PATH`.
+   */
+  getBinaryOverride?: (harness: HarnessType) => string | undefined;
   /** Server WebSocket URL used to derive the memory API base URL for the agentmesh-memory MCP server. */
   serverWsUrl?: string;
   binaryOverrides?: Partial<Record<HarnessType, string>>;

@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import {
   HarnessTypeSchema,
   type CompanionProbeSpec,
@@ -272,9 +274,103 @@ function resolveDefaultRunnerVersion(): string {
   return DEFAULT_RUNNER_VERSION;
 }
 
-async function findExecutableInPath(binaryName: string): Promise<string | null> {
-  const pathEnv = process.env.PATH ?? '';
-  const dirs = pathEnv.split(path.delimiter).filter((dir) => dir.length > 0);
+const execFileAsync = promisify(execFile);
+
+/** Capability refresh cadence: CLIs installed after runner startup are picked up within this window. */
+const RUNNER_CAPABILITY_TTL_MS = 60_000;
+
+/** Registry keys carrying the refreshed User/Machine PATH on Windows. */
+const WIN_PATH_REGISTRY_KEYS = [
+  'HKCU\\Environment',
+  'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment',
+] as const;
+
+let winRegistryPathCache: { dirs: string[]; fetchedAt: number } | null = null;
+
+/**
+ * Reads the `Path` value from a Windows registry key via `reg query`.
+ * Returns an empty list when unavailable (non-Windows, missing reg.exe,
+ * permission errors) so callers can degrade gracefully.
+ */
+async function readWindowsRegistryPathDirs(regKey: string): Promise<string[]> {
+  try {
+    const { stdout } = await execFileAsync(
+      'reg',
+      ['query', regKey, '/v', 'Path'],
+      { windowsHide: true, timeout: 5_000 },
+    );
+    const match = /REG_(?:SZ|EXPAND_SZ)\s+(.+?)\s*$/m.exec(stdout);
+    if (!match?.[1]) return [];
+    return match[1]
+      .split(path.delimiter)
+      .map((dir) => dir.trim())
+      .filter((dir) => dir.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+/** Refreshed User+Machine PATH entries (cached briefly; rarely change). */
+async function getWindowsRegistryPathDirs(): Promise<string[]> {
+  if (process.platform !== 'win32') return [];
+  if (winRegistryPathCache && Date.now() - winRegistryPathCache.fetchedAt < 5 * 60_000) {
+    return winRegistryPathCache.dirs;
+  }
+  const results = await Promise.all(
+    WIN_PATH_REGISTRY_KEYS.map((key) => readWindowsRegistryPathDirs(key)),
+  );
+  const dirs = Array.from(new Set(results.flat()));
+  winRegistryPathCache = { dirs, fetchedAt: Date.now() };
+  return dirs;
+}
+
+/** Standard user-scoped CLI install locations on Windows. */
+function windowsUserBinDirs(): string[] {
+  if (process.platform !== 'win32') return [];
+  const userProfile = process.env.USERPROFILE ?? os.homedir();
+  const dirs = [
+    process.env.APPDATA ? path.join(process.env.APPDATA, 'npm') : '',
+    process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links')
+      : '',
+    userProfile ? path.join(userProfile, '.local', 'bin') : '',
+    userProfile ? path.join(userProfile, '.claude', 'local') : '',
+    userProfile ? path.join(userProfile, '.bun', 'bin') : '',
+    userProfile ? path.join(userProfile, 'scoop', 'shims') : '',
+    process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'nodejs') : '',
+  ];
+  return dirs.filter((dir) => dir.length > 0);
+}
+
+/**
+ * Resolves a CLI binary to an absolute path, searching (in order) the
+ * runner's startup `PATH`, the refreshed User/Machine registry `PATH`, and
+ * standard user-scoped install dirs on Windows. PATH entries are stripped of
+ * surrounding quotes and matches must be regular files (avoids directory
+ * false positives and `X_OK` quirks on Windows).
+ */
+export async function findExecutableInPath(binaryName: string): Promise<string | null> {
+  const dirs: string[] = [];
+  const seenDirs = new Set<string>();
+  const addDir = (raw: string | undefined | null): void => {
+    const dir = (raw ?? '').trim().replace(/^"+|"+$/g, '');
+    if (!dir || seenDirs.has(dir)) return;
+    seenDirs.add(dir);
+    dirs.push(dir);
+  };
+
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    addDir(dir);
+  }
+  if (process.platform === 'win32') {
+    for (const dir of await getWindowsRegistryPathDirs()) {
+      addDir(dir);
+    }
+    for (const dir of windowsUserBinDirs()) {
+      addDir(dir);
+    }
+  }
+
   const extensions =
     process.platform === 'win32'
       ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';')
@@ -284,10 +380,12 @@ async function findExecutableInPath(binaryName: string): Promise<string | null> 
     for (const ext of extensions) {
       const candidate = path.join(dir, `${binaryName}${ext}`);
       try {
-        await fs.access(candidate, fs.constants.X_OK);
-        return candidate;
+        const stat = await fs.stat(candidate);
+        if (stat.isFile()) {
+          return candidate;
+        }
       } catch {
-        // Keep searching PATH
+        // Keep searching
       }
     }
   }
@@ -451,6 +549,7 @@ export class RunnerDaemon {
   private readonly executionLocks = new Map<string, Promise<void>>();
   private syncedCompanions: CompanionProbeSpec[] = [];
   private cachedCapabilities: RunnerCapability[] | null = null;
+  private capabilitiesCachedAt = 0;
   private serverAcceptingWork: boolean;
   private drainingForUpdate = false;
   private updateInProgress = false;
@@ -474,6 +573,7 @@ export class RunnerDaemon {
         stateRoot: this.config.stateRoot,
         allowedWrapperBinaries: this.config.allowedWrapperBinaries,
         getAllowedWrapperBinaries: () => this.getEffectiveAllowedWrapperBinaries(),
+        getBinaryOverride: (harness) => this.getHarnessBinaryPath(harness) ?? undefined,
       });
     this.shipActionHandler = options.shipActionHandler ?? defaultShipActionHandler;
     this.detectCapabilities = options.detectCapabilities ?? detectRunnerCapabilities;
@@ -675,12 +775,44 @@ export class RunnerDaemon {
     await this.wsClient.stop();
   }
 
+  /**
+   * Re-probes CLI harness capabilities, updating the shared cache used by
+   * hello/heartbeat messages and `getHarnessBinaryPath`. Keeps the previous
+   * snapshot when probing fails entirely.
+   */
+  private async refreshCapabilities(force: boolean): Promise<RunnerCapability[] | null> {
+    if (
+      !force &&
+      this.cachedCapabilities &&
+      Date.now() - this.capabilitiesCachedAt < RUNNER_CAPABILITY_TTL_MS
+    ) {
+      return this.cachedCapabilities;
+    }
+    try {
+      this.cachedCapabilities = await this.detectCapabilities();
+      this.capabilitiesCachedAt = Date.now();
+    } catch {
+      // Keep the previous snapshot on transient probe failures.
+    }
+    return this.cachedCapabilities;
+  }
+
+  /**
+   * Absolute path of a harness CLI discovered at startup or by a later
+   * capability refresh, so turn execution can spawn CLIs that are not on the
+   * runner's original startup `PATH`. Returns `null` when unknown.
+   */
+  getHarnessBinaryPath(harness: HarnessType): string | null {
+    const cap = this.cachedCapabilities?.find((c) => c.harness === harness && c.available);
+    return cap?.binaryPath ?? null;
+  }
+
   private async buildHelloMessage(): Promise<
     Extract<RunnerToServerMessage, { type: 'runner_hello' }>
   > {
-    if (!this.cachedCapabilities) {
-      this.cachedCapabilities = await this.detectCapabilities();
-    }
+    // Refresh on every (re)connect so CLIs installed after startup are seen
+    // without a runner restart; bounded by per-probe timeouts.
+    await this.refreshCapabilities(true);
     const [desktopLocked, strataInstances] = await Promise.all([
       this.sessionMonitor.isSupported
         ? this.sessionMonitor.isDesktopLocked().catch(() => undefined)
@@ -701,7 +833,7 @@ export class RunnerDaemon {
       labels: this.config.labels,
       priority: this.config.priority,
       dedicated: this.config.dedicated,
-      capabilities: this.cachedCapabilities,
+      capabilities: this.cachedCapabilities ?? [],
       activeTurnIds: this.getActiveTurnIds(),
       selfUpdateSupported: this.selfUpdateSupported,
       ...(desktopLocked !== undefined ? { desktopLocked } : {}),
@@ -724,10 +856,22 @@ export class RunnerDaemon {
     ]);
     const strata = strataInstances.find((entry) => entry.instanceId === 'default') ?? null;
 
+    // Re-probe CLI capabilities on a TTL so runners pick up CLIs installed
+    // after startup and keep the server's routing view fresh. Only attach the
+    // snapshot to the heartbeat when it was actually refreshed.
+    let refreshedCapabilities: RunnerCapability[] | undefined;
+    if (
+      !this.cachedCapabilities ||
+      Date.now() - this.capabilitiesCachedAt >= RUNNER_CAPABILITY_TTL_MS
+    ) {
+      refreshedCapabilities = (await this.refreshCapabilities(true)) ?? undefined;
+    }
+
     return {
       type: 'runner_heartbeat',
       runnerId: this.config.runnerId,
       activeTurnIds: this.getActiveTurnIds(),
+      ...(refreshedCapabilities ? { capabilities: refreshedCapabilities } : {}),
       cpuLoad: Math.max(0, Number(load1m.toFixed(2))),
       freeMemoryMb: Math.max(0, freeMemoryMb),
       ...(diskFreeMb !== undefined ? { diskFreeMb } : {}),
