@@ -66,6 +66,7 @@ export const DEFAULT_PUBLIC_PATHS = [
 ];
 
 const SSE_STREAM_PATH_REGEX = /^\/api\/sessions\/[^/]+\/stream$/;
+const STRATA_STREAM_PATH = '/api/strata/stream';
 const CLI_LOGIN_WS_PATH = '/ws/cli-login';
 
 /**
@@ -213,7 +214,10 @@ export function createAuthVerifier(
   const publicPaths = options.publicPathPrefixes ?? DEFAULT_PUBLIC_PATHS;
   const allowQueryToken =
     options.allowQueryToken ??
-    ((pathname: string) => SSE_STREAM_PATH_REGEX.test(pathname) || pathname === CLI_LOGIN_WS_PATH);
+    ((pathname: string) =>
+      SSE_STREAM_PATH_REGEX.test(pathname) ||
+      pathname === STRATA_STREAM_PATH ||
+      pathname === CLI_LOGIN_WS_PATH);
   const fetchFn = options.fetchFn ?? fetch;
 
   let jwksPromise: Promise<JWTVerifyGetKey> | null = options.jwks

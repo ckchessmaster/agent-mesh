@@ -90,6 +90,8 @@ export const CreateProviderBodySchema = z.object({
   contextWindowTokens: ContextWindowTokensSchema.nullable().optional(),
   httpTimeoutMs: HttpTimeoutMsSchema.nullable().optional(),
   fallbackProviderId: FallbackProviderIdSchema.nullable().optional(),
+  strataRunnerId: z.string().min(1).max(200).nullable().optional(),
+  strataInstanceId: z.string().min(1).max(200).nullable().optional(),
   companionId: z.string().min(1).max(100).nullable().optional(),
   credentials: ProviderCredentialsSchema.nullable().optional(),
   scheduleJson: z.array(ScheduleWindowSchema).default([]),
@@ -111,6 +113,8 @@ export const UpdateProviderBodySchema = z.object({
   contextWindowTokens: ContextWindowTokensSchema.nullable().optional(),
   httpTimeoutMs: HttpTimeoutMsSchema.nullable().optional(),
   fallbackProviderId: FallbackProviderIdSchema.nullable().optional(),
+  strataRunnerId: z.string().min(1).max(200).nullable().optional(),
+  strataInstanceId: z.string().min(1).max(200).nullable().optional(),
   companionId: z.string().min(1).max(100).nullable().optional(),
   credentials: ProviderCredentialsUpdateSchema.nullable().optional(),
   scheduleJson: z.array(ScheduleWindowSchema).optional(),
@@ -145,6 +149,8 @@ export interface ProviderAccountDto {
   contextWindowTokens: number | null;
   httpTimeoutMs: number | null;
   fallbackProviderId: string | null;
+  strataRunnerId: string | null;
+  strataInstanceId: string | null;
   companionId: string | null;
   hasCredentials: boolean;
   envKeys: string[];
@@ -357,6 +363,8 @@ function rowToDto(row: ProviderAccountRow, encryptionKey: Buffer): ProviderAccou
         ? row.httpTimeoutMs
         : null,
     fallbackProviderId: row.fallbackProviderId ?? null,
+    strataRunnerId: row.strataRunnerId ?? null,
+    strataInstanceId: row.strataInstanceId ?? null,
     companionId: row.companionId ?? null,
     hasCredentials: Boolean(row.encryptedCreds),
     envKeys: extractEnvKeys(row.encryptedCreds, encryptionKey),
@@ -438,6 +446,8 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
           contextWindowTokens: input.contextWindowTokens ?? null,
           httpTimeoutMs: input.httpTimeoutMs ?? null,
           fallbackProviderId: input.fallbackProviderId ?? null,
+          strataRunnerId: input.strataRunnerId ?? null,
+          strataInstanceId: input.strataInstanceId ?? null,
           companionId: input.companionId ?? null,
           encryptedCreds,
           scheduleJson: input.scheduleJson ?? [],
@@ -502,6 +512,8 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
       }
       patch.fallbackProviderId = input.fallbackProviderId;
     }
+    if (input.strataRunnerId !== undefined) patch.strataRunnerId = input.strataRunnerId;
+    if (input.strataInstanceId !== undefined) patch.strataInstanceId = input.strataInstanceId;
     if (input.companionId !== undefined) patch.companionId = input.companionId;
     if (input.scheduleJson !== undefined) patch.scheduleJson = input.scheduleJson;
     if (input.quotaConfigJson !== undefined) patch.quotaConfigJson = input.quotaConfigJson;
@@ -617,6 +629,8 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
       contextWindowTokens: input.contextWindowTokens ?? null,
       httpTimeoutMs: input.httpTimeoutMs ?? null,
       fallbackProviderId: input.fallbackProviderId ?? null,
+      strataRunnerId: input.strataRunnerId ?? null,
+      strataInstanceId: input.strataInstanceId ?? null,
       companionId: input.companionId ?? null,
       encryptedCreds: input.credentials
         ? encryptJson(input.credentials, this.encryptionKey)
@@ -682,6 +696,12 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
         input.fallbackProviderId !== undefined
           ? input.fallbackProviderId
           : existing.fallbackProviderId,
+      strataRunnerId:
+        input.strataRunnerId !== undefined ? input.strataRunnerId : existing.strataRunnerId,
+      strataInstanceId:
+        input.strataInstanceId !== undefined
+          ? input.strataInstanceId
+          : existing.strataInstanceId,
       companionId: input.companionId !== undefined ? input.companionId : existing.companionId,
       scheduleJson: input.scheduleJson ?? existing.scheduleJson,
       quotaConfigJson: input.quotaConfigJson ?? existing.quotaConfigJson,

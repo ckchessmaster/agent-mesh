@@ -176,7 +176,7 @@ export const RunnerStrataBindStatusSchema = z.enum([
 ]);
 export type RunnerStrataBindStatus = z.infer<typeof RunnerStrataBindStatusSchema>;
 
-export const StrataControlActionSchema = z.enum(['start', 'stop', 'restart', 'status']);
+export const StrataControlActionSchema = z.enum(['start', 'stop', 'restart', 'unload', 'status']);
 export type StrataControlAction = z.infer<typeof StrataControlActionSchema>;
 
 export const StrataControlReasonSchema = z.enum(['manual', 'auto_start', 'idle_timeout']);
@@ -209,6 +209,79 @@ export const RunnerStrataStatusSchema = z.object({
   checkedAt: z.string().datetime(),
 });
 export type RunnerStrataStatus = z.infer<typeof RunnerStrataStatusSchema>;
+
+/**
+ * A single Strata instance (preset/port) hosted by a runner. Most machines
+ * run exactly one instance (`instanceId: 'default'`), but the fleet manager
+ * supports multiple presets/ports per machine.
+ */
+export const RunnerStrataInstanceStatusSchema = RunnerStrataStatusSchema.extend({
+  instanceId: z.string().min(1).default('default'),
+  displayName: z.string().min(1).optional(),
+});
+export type RunnerStrataInstanceStatus = z.infer<typeof RunnerStrataInstanceStatusSchema>;
+
+/** One hardware/inference telemetry sample for a Strata instance. */
+export const StrataTelemetrySampleSchema = z.object({
+  instanceId: z.string().min(1),
+  capturedAt: z.string().datetime(),
+  state: RunnerStrataStateSchema.nullable().optional(),
+  modelId: z.string().nullable().optional(),
+  gpu: z
+    .object({
+      name: z.string().nullable().optional(),
+      loadPct: z.number().min(0).max(100).nullable().optional(),
+      vramUsedMb: z.number().nonnegative().nullable().optional(),
+      vramTotalMb: z.number().nonnegative().nullable().optional(),
+      tempC: z.number().nullable().optional(),
+      powerW: z.number().nonnegative().nullable().optional(),
+      powerLimitW: z.number().nonnegative().nullable().optional(),
+      pcieRxMbPerSec: z.number().nonnegative().nullable().optional(),
+      pcieTxMbPerSec: z.number().nonnegative().nullable().optional(),
+    })
+    .optional(),
+  cpuLoadPct: z.number().min(0).max(100).nullable().optional(),
+  memoryUsedMb: z.number().nonnegative().nullable().optional(),
+  memoryTotalMb: z.number().nonnegative().nullable().optional(),
+  diskReadMbPerSec: z.number().nonnegative().nullable().optional(),
+  diskWriteMbPerSec: z.number().nonnegative().nullable().optional(),
+  expertsCachedMb: z.number().nonnegative().nullable().optional(),
+  contextTokens: z.number().int().nonnegative().nullable().optional(),
+  contextWindowTokens: z.number().int().positive().nullable().optional(),
+  decodeTokensPerSec: z.number().nonnegative().nullable().optional(),
+  prefillTokensPerSec: z.number().nonnegative().nullable().optional(),
+});
+export type StrataTelemetrySample = z.infer<typeof StrataTelemetrySampleSchema>;
+
+/** Proxy-measured record of one inference request tunneled through a runner. */
+export const StrataRequestRecordSchema = z.object({
+  requestId: z.string().min(1),
+  instanceId: z.string().min(1),
+  runnerId: z.string().min(1),
+  method: z.string().min(1),
+  path: z.string().min(1),
+  model: z.string().nullable().optional(),
+  startedAt: z.string().datetime(),
+  finishedAt: z.string().datetime().nullable().optional(),
+  durationMs: z.number().int().nonnegative(),
+  httpStatus: z.number().int().nullable().optional(),
+  promptTokens: z.number().int().nonnegative().nullable().optional(),
+  cachedPromptTokens: z.number().int().nonnegative().nullable().optional(),
+  outputTokens: z.number().int().nonnegative().nullable().optional(),
+  prefillTokensPerSec: z.number().nonnegative().nullable().optional(),
+  decodeTokensPerSec: z.number().nonnegative().nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+export type StrataRequestRecord = z.infer<typeof StrataRequestRecordSchema>;
+
+/** Per-turn scoped Strata HTTP proxy target resolved by the control plane. */
+export const StrataProxyTargetSchema = z.object({
+  runnerId: z.string().min(1),
+  instanceId: z.string().min(1),
+  /** Short-lived HMAC proxy token presented as the bearer API key. */
+  token: z.string().min(1),
+});
+export type StrataProxyTarget = z.infer<typeof StrataProxyTargetSchema>;
 
 // ---------------------------------------------------------------------------
 // Runner -> Server WebSocket RPC Messages
@@ -277,6 +350,10 @@ export const RunnerHelloMessageSchema = z.object({
   selfUpdateSupported: z.boolean().optional(),
   desktopLocked: z.boolean().optional(),
   strata: RunnerStrataStatusSchema.nullable().optional(),
+  /** When false the runner is an inference-only (Strata-only) host and is never selected for agent turns. */
+  agentExecution: z.boolean().optional(),
+  /** Multi-instance Strata fleet statuses (defaults to the legacy single `strata` status). */
+  strataInstances: z.array(RunnerStrataInstanceStatusSchema).optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -311,12 +388,19 @@ export const RunnerInfoSchema = z.object({
   updateStatus: RunnerUpdateStatusSchema.nullable().optional(),
   desktopLocked: z.boolean().optional(),
   strata: RunnerStrataStatusSchema.nullable().optional(),
+  /** Effective agent-execution capability (token override > runner-reported > true). */
+  agentExecution: z.boolean().default(true),
+  reportedAgentExecution: z.boolean().optional(),
+  agentExecutionSource: z.enum(['runner', 'token']).optional(),
+  strataInstances: z.array(RunnerStrataInstanceStatusSchema).default([]),
 });
 export type RunnerInfo = z.infer<typeof RunnerInfoSchema>;
 
 export const StrataControlInputSchema = z.object({
   action: StrataControlActionSchema,
   preset: z.string().min(1).max(64).optional(),
+  /** Target a specific Strata instance (defaults to the legacy `default` instance). */
+  instanceId: z.string().min(1).max(64).optional(),
 });
 export type StrataControlInput = z.infer<typeof StrataControlInputSchema>;
 
@@ -332,6 +416,7 @@ export const UpdateRunnerStrataConfigInputSchema = z.object({
   autoStartEnabled: z.boolean().optional(),
   idleStopMinutes: z.number().int().min(0).max(1440).optional(),
   preset: z.string().min(1).max(64).optional(),
+  instanceId: z.string().min(1).max(64).optional(),
 });
 export type UpdateRunnerStrataConfigInput = z.infer<typeof UpdateRunnerStrataConfigInputSchema>;
 
@@ -378,6 +463,8 @@ export const RunnerTokenSchema = z.object({
   priority: z.number().int().min(0).max(1000).nullable().optional(),
   /** Server-side dedicated (label-only) override for runners authenticating with this token. */
   dedicated: z.boolean().nullable().optional(),
+  /** Server-side agent-execution override: false marks the runner Strata-only (inference host). */
+  agentExecution: z.boolean().nullable().optional(),
   lastUsedAt: z.string().datetime().nullable().optional(),
   lastRunnerId: z.string().min(1).nullable().optional(),
   createdAt: z.string().datetime(),
@@ -389,6 +476,7 @@ export const CreateRunnerTokenInputSchema = z.object({
   labels: z.array(RunnerLabelSchema).max(32).nullable().optional(),
   priority: z.number().int().min(0).max(1000).nullable().optional(),
   dedicated: z.boolean().nullable().optional(),
+  agentExecution: z.boolean().nullable().optional(),
 });
 export type CreateRunnerTokenInput = z.infer<typeof CreateRunnerTokenInputSchema>;
 
@@ -400,6 +488,7 @@ export const UpdateRunnerTokenInputSchema = z.object({
   labels: z.array(RunnerLabelSchema).max(32).nullable().optional(),
   priority: z.number().int().min(0).max(1000).nullable().optional(),
   dedicated: z.boolean().nullable().optional(),
+  agentExecution: z.boolean().nullable().optional(),
 });
 export type UpdateRunnerTokenInput = z.infer<typeof UpdateRunnerTokenInputSchema>;
 
@@ -428,6 +517,8 @@ export const RunnerHeartbeatMessageSchema = z.object({
   diskFreeMb: z.number().nonnegative().optional(),
   desktopLocked: z.boolean().optional(),
   strata: RunnerStrataStatusSchema.nullable().optional(),
+  agentExecution: z.boolean().optional(),
+  strataInstances: z.array(RunnerStrataInstanceStatusSchema).optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -590,6 +681,8 @@ export const RunnerStrataStatusMessageSchema = z.object({
   type: z.literal('strata_status'),
   runnerId: z.string().min(1),
   strata: RunnerStrataStatusSchema,
+  /** Full multi-instance fleet snapshot when the runner manages more than one instance. */
+  strataInstances: z.array(RunnerStrataInstanceStatusSchema).optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -597,12 +690,62 @@ export const RunnerStrataControlResultMessageSchema = z.object({
   type: z.literal('strata_control_result'),
   requestId: z.string().min(1),
   runnerId: z.string().min(1),
-  action: z.enum(['start', 'stop', 'restart', 'status', 'config_update']),
+  action: z.enum(['start', 'stop', 'restart', 'unload', 'status', 'config_update']),
   ok: z.boolean(),
   strata: RunnerStrataStatusSchema,
   error: z.string().nullable().optional(),
   durationMs: z.number().int().nonnegative(),
 });
+
+/** Runner -> server: response status line + headers for a tunneled request. */
+export const RunnerStrataHttpResponseHeadMessageSchema = z.object({
+  type: z.literal('strata_http_response_head'),
+  runnerId: z.string().min(1),
+  requestId: z.string().min(1),
+  instanceId: z.string().min(1),
+  status: z.number().int().min(100).max(599),
+  headers: z.record(z.string(), z.string()),
+});
+export type RunnerStrataHttpResponseHeadMessage = z.infer<
+  typeof RunnerStrataHttpResponseHeadMessageSchema
+>;
+
+/** Runner -> server: one bounded response body chunk (base64). */
+export const RunnerStrataHttpResponseChunkMessageSchema = z.object({
+  type: z.literal('strata_http_response_chunk'),
+  runnerId: z.string().min(1),
+  requestId: z.string().min(1),
+  chunkBase64: z.string(),
+});
+export type RunnerStrataHttpResponseChunkMessage = z.infer<
+  typeof RunnerStrataHttpResponseChunkMessageSchema
+>;
+
+/** Runner -> server: end-of-response with proxy-measured request metrics. */
+export const RunnerStrataHttpResponseEndMessageSchema = z.object({
+  type: z.literal('strata_http_response_end'),
+  runnerId: z.string().min(1),
+  requestId: z.string().min(1),
+  instanceId: z.string().min(1),
+  durationMs: z.number().int().nonnegative(),
+  record: StrataRequestRecordSchema.nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+export type RunnerStrataHttpResponseEndMessage = z.infer<
+  typeof RunnerStrataHttpResponseEndMessageSchema
+>;
+
+/** Runner -> server: one live telemetry sample for a subscribed instance. */
+export const RunnerStrataTelemetrySampleMessageSchema = z.object({
+  type: z.literal('strata_telemetry_sample'),
+  runnerId: z.string().min(1),
+  instanceId: z.string().min(1),
+  sample: StrataTelemetrySampleSchema,
+  timestamp: z.string().datetime(),
+});
+export type RunnerStrataTelemetrySampleMessage = z.infer<
+  typeof RunnerStrataTelemetrySampleMessageSchema
+>;
 
 export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHelloMessageSchema,
@@ -625,6 +768,10 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerDesktopLockAlertMessageSchema,
   RunnerStrataStatusMessageSchema,
   RunnerStrataControlResultMessageSchema,
+  RunnerStrataHttpResponseHeadMessageSchema,
+  RunnerStrataHttpResponseChunkMessageSchema,
+  RunnerStrataHttpResponseEndMessageSchema,
+  RunnerStrataTelemetrySampleMessageSchema,
 ]);
 
 export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
@@ -737,6 +884,13 @@ export const ServerDispatchTurnMessageSchema = z.object({
   httpTimeoutMs: ProviderHttpTimeoutMsSchema.nullable().optional(),
   preflightRequired: z.boolean().optional(),
   timeoutMs: z.number().int().positive().optional(),
+  /**
+   * When the turn's provider is a first-class `kind: "strata"` account, the
+   * control plane resolves it to this scoped proxy target. The executing
+   * runner rewrites the harness base URL to the server proxy and presents
+   * `token` as the bearer API key.
+   */
+  strataProxy: StrataProxyTargetSchema.optional(),
 });
 
 export const ServerCancelTurnMessageSchema = z.object({
@@ -911,6 +1065,7 @@ export const ServerStrataControlMessageSchema = z.object({
   requestId: z.string().min(1),
   action: StrataControlActionSchema,
   preset: z.string().min(1).max(64).optional(),
+  instanceId: z.string().min(1).max(64).optional(),
   reason: StrataControlReasonSchema.optional(),
 });
 
@@ -920,7 +1075,46 @@ export const ServerStrataConfigUpdateMessageSchema = z.object({
   autoStartEnabled: z.boolean().optional(),
   idleStopMinutes: z.number().int().min(0).max(1440).optional(),
   preset: z.string().min(1).max(64).optional(),
+  instanceId: z.string().min(1).max(64).optional(),
 });
+
+// ---------------------------------------------------------------------------
+// Strata inference proxy + telemetry tunnel messages
+// ---------------------------------------------------------------------------
+
+/** Server -> runner: tunnel one HTTP request to a loopback-only Strata instance. */
+export const ServerStrataHttpRequestMessageSchema = z.object({
+  type: z.literal('strata_http_request'),
+  requestId: z.string().min(1),
+  instanceId: z.string().min(1).max(64),
+  method: z.string().min(1).max(16),
+  /** Path + query only (e.g. `/v1/chat/completions`); forwarded verbatim. */
+  path: z.string().min(1),
+  headers: z.record(z.string(), z.string()).default({}),
+  /** Request body as base64 (omitted for bodyless requests). */
+  bodyBase64: z.string().optional(),
+  timeoutMs: z.number().int().positive().optional(),
+});
+export type ServerStrataHttpRequestMessage = z.infer<typeof ServerStrataHttpRequestMessageSchema>;
+
+/** Server -> runner: abort an in-flight tunneled Strata HTTP request. */
+export const ServerStrataHttpAbortMessageSchema = z.object({
+  type: z.literal('strata_http_abort'),
+  requestId: z.string().min(1),
+});
+export type ServerStrataHttpAbortMessage = z.infer<typeof ServerStrataHttpAbortMessageSchema>;
+
+/** Server -> runner: start/stop high-frequency telemetry streaming for an instance. */
+export const ServerStrataTelemetrySubscribeMessageSchema = z.object({
+  type: z.literal('strata_telemetry_subscribe'),
+  requestId: z.string().min(1),
+  instanceId: z.string().min(1).max(64),
+  enabled: z.boolean(),
+  intervalMs: z.number().int().min(500).max(30_000).optional(),
+});
+export type ServerStrataTelemetrySubscribeMessage = z.infer<
+  typeof ServerStrataTelemetrySubscribeMessageSchema
+>;
 
 export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerDispatchTurnMessageSchema,
@@ -943,6 +1137,9 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerSyncRunnerStateMessageSchema,
   ServerStrataControlMessageSchema,
   ServerStrataConfigUpdateMessageSchema,
+  ServerStrataHttpRequestMessageSchema,
+  ServerStrataHttpAbortMessageSchema,
+  ServerStrataTelemetrySubscribeMessageSchema,
 ]);
 
 export type ServerToRunnerMessage = z.infer<typeof ServerToRunnerMessageSchema>;

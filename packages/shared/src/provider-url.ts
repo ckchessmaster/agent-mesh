@@ -72,7 +72,12 @@ export interface ProviderKindInput {
  * without relying on magic provider IDs.
  */
 export function resolveProviderKind(input: ProviderKindInput): ProviderKind {
-  if (input.kind === 'cli' || input.kind === 'openrouter' || input.kind === 'custom') {
+  if (
+    input.kind === 'cli' ||
+    input.kind === 'openrouter' ||
+    input.kind === 'custom' ||
+    input.kind === 'strata'
+  ) {
     return input.kind;
   }
   if (input.quotaConfigJson?.openRouterKeyCheck === true || isOpenRouterBaseUrl(input.baseUrl)) {

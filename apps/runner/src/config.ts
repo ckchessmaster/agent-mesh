@@ -73,9 +73,12 @@ export type RunnerKeepAwakePolicy = z.infer<typeof RunnerKeepAwakePolicySchema>;
 export const StrataAccessModeSchema = z.enum(['lan', 'local']);
 export type StrataAccessMode = z.infer<typeof StrataAccessModeSchema>;
 
+// Private-by-default: Strata binds loopback only and is reached through the
+// runner's WebSocket inference proxy. Set RUNNER_STRATA_ACCESS=lan to opt
+// back into legacy LAN exposure.
 const optionalStrataAccessSchema = z.preprocess(
   (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
-  StrataAccessModeSchema.default('lan'),
+  StrataAccessModeSchema.default('local'),
 );
 
 const optionalPositiveInt = z.preprocess(
@@ -98,6 +101,7 @@ export const RunnerEnvSchema = z.object({
   RUNNER_LABELS: optionalNonEmptyString,
   RUNNER_PRIORITY: z.coerce.number().int().min(0).max(1000).optional(),
   RUNNER_DEDICATED: optionalBooleanFalseDefault,
+  RUNNER_AGENT_EXECUTION: optionalBooleanTrueDefault,
   WORKSPACES_ROOT: optionalNonEmptyString,
   RUNNER_WORKSPACES_ROOT: optionalNonEmptyString,
   STATE_ROOT: z.string().min(1).optional(),
@@ -149,6 +153,8 @@ export interface RunnerConfig {
   priority: number;
   /** When true, this runner only accepts dispatches whose requiredLabels match. */
   dedicated: boolean;
+  /** When false the runner is a Strata-only inference host and never executes agent turns. */
+  agentExecution: boolean;
   workspacesRoot: string;
   stateRoot: string;
   maxConcurrentTurns: number;
@@ -294,6 +300,7 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
         ? DEFAULT_LOCAL_RUNNER_PRIORITY
         : DEFAULT_POOLED_RUNNER_PRIORITY),
     dedicated: parsed.RUNNER_DEDICATED,
+    agentExecution: parsed.RUNNER_AGENT_EXECUTION,
     workspacesRoot,
     stateRoot,
     maxConcurrentTurns: parsed.MAX_CONCURRENT_TURNS,

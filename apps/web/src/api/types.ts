@@ -37,6 +37,7 @@ import type {
   RunnerReleaseInfo,
   RunnerRole,
   RunnerStrataBindStatus,
+  RunnerStrataInstanceStatus,
   RunnerStrataState,
   RunnerStrataStatus,
   RunnerToken,
@@ -56,6 +57,8 @@ import type {
   StrataControlAction,
   StrataControlInput,
   StrataControlResponse,
+  StrataRequestRecord,
+  StrataTelemetrySample,
   ToolEvent,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
@@ -90,6 +93,7 @@ export type {
   RunnerReleaseInfo,
   RunnerRole,
   RunnerStrataBindStatus,
+  RunnerStrataInstanceStatus,
   RunnerStrataState,
   RunnerStrataStatus,
   RunnerToken,
@@ -102,6 +106,8 @@ export type {
   StrataControlAction,
   StrataControlInput,
   StrataControlResponse,
+  StrataRequestRecord,
+  StrataTelemetrySample,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
   UpdateCustomSkillInput,
@@ -112,6 +118,20 @@ export type {
 
 export type RunnerDto = RunnerInfo;
 export type RunnerTokenDto = RunnerToken;
+
+/** A Strata instance reported by a connected runner (fleet overview card). */
+export interface StrataInstanceDto extends RunnerStrataInstanceStatus {
+  runnerId: string;
+  hostname: string;
+}
+
+/** Rolling telemetry snapshot for one Strata instance (monitor detail). */
+export interface StrataTelemetrySnapshot {
+  runnerId: string;
+  instanceId: string;
+  samples: StrataTelemetrySample[];
+  requests: StrataRequestRecord[];
+}
 
 export interface SkillsListResponse {
   runnerOnline: boolean;
@@ -338,6 +358,10 @@ export interface ProviderAccountDto {
   contextWindowTokens?: number | null;
   httpTimeoutMs?: number | null;
   fallbackProviderId?: string | null;
+  /** For `kind: 'strata'` providers: runner hosting the Strata instance. */
+  strataRunnerId?: string | null;
+  /** For `kind: 'strata'` providers: Strata instance id on that runner. */
+  strataInstanceId?: string | null;
   companionId?: string | null;
   hasCredentials: boolean;
   envKeys?: string[];
@@ -364,6 +388,8 @@ export interface CreateProviderInput {
   contextWindowTokens?: number | null;
   httpTimeoutMs?: number | null;
   fallbackProviderId?: string | null;
+  strataRunnerId?: string | null;
+  strataInstanceId?: string | null;
   companionId?: string | null;
   credentials?: ProviderCredentialsInput | null;
   scheduleJson?: ScheduleWindow[];
@@ -383,6 +409,8 @@ export interface UpdateProviderInput {
   contextWindowTokens?: number | null;
   httpTimeoutMs?: number | null;
   fallbackProviderId?: string | null;
+  strataRunnerId?: string | null;
+  strataInstanceId?: string | null;
   companionId?: string | null;
   credentials?: ProviderCredentialsUpdateInput | null;
   scheduleJson?: ScheduleWindow[];

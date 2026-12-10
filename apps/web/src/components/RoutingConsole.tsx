@@ -4,7 +4,6 @@ import {
   DEFAULT_OPENROUTER_OPENAI_BASE_URL,
   getDefaultOpenRouterBaseUrl,
   HarnessTypeSchema,
-  matchProviderToStrataRunner,
   MAX_PROVIDER_HTTP_TIMEOUT_MS,
   MIN_PROVIDER_HTTP_TIMEOUT_MS,
   resolveProviderKind,
@@ -33,14 +32,12 @@ import {
   Layers,
   Loader2,
   LogIn,
-  Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
   ShieldAlert,
   Sparkles,
-  Square,
   Star,
   Terminal,
   Trash2,
@@ -52,21 +49,15 @@ import type {
   CliCompanionDto,
   CreateCliCompanionInput,
   CreateProviderInput,
-  CreateRunnerTokenResponse,
   DiscoverModelsResponse,
   GitHubPatDto,
   ProviderAccountDto,
   ProviderQuotaWindow,
   ProviderStatusItem,
   RoutingPolicyDto,
-  RunnerDto,
-  RunnerReleaseInfo,
-  RunnerTokenDto,
-  StrataControlInput,
-  TriggerRunnerUpdateInput,
+  StrataInstanceDto,
   UpdateCliCompanionInput,
   UpdateProviderInput,
-  UpdateRunnerStrataConfigInput,
   UsageRollupResult,
   WorkHoursOverride,
 } from '../api/types';
@@ -81,7 +72,6 @@ import {
 import { resolveProvider } from '../utils/providers';
 import { getTimezoneOptions } from '../utils/timezones';
 import { CliLoginModal } from './CliLoginModal';
-import { formatStrataStatePill, RunnersPanel, type RunnerTokenOverridesPatch } from './RunnersPanel';
 
 export function shouldSyncPolicyFromProp(isDirty: boolean, isSaving: boolean): boolean {
   return !isDirty && !isSaving;
@@ -118,31 +108,8 @@ export interface RoutingConsoleProps {
   initialCliAuthStatus?: CliAuthStatusResponse | null;
   /** Optional initial DB companions list (useful for SSR/tests). */
   initialCompanions?: CliCompanionDto[];
-  /** Connected runners snapshot. */
-  runners?: RunnerDto[];
-  /** Latest published runner release metadata. */
-  latestRunnerRelease?: RunnerReleaseInfo | null;
-  /** Toggle accepting-work state for a runner. */
-  onToggleRunnerAccepting?: (runnerId: string, acceptingWork: boolean) => Promise<void>;
-  /** Trigger remote self-update for a standalone runner. */
-  onTriggerRunnerUpdate?: (runnerId: string, opts?: TriggerRunnerUpdateInput) => Promise<void>;
-  /** Start, stop, restart, or probe Strata on a runner. */
-  onControlRunnerStrata?: (runnerId: string, input: StrataControlInput) => Promise<void>;
-  /** Update Strata auto-start / idle-stop / preset config on a runner. */
-  onUpdateRunnerStrataConfig?: (
-    runnerId: string,
-    input: UpdateRunnerStrataConfigInput,
-  ) => Promise<void>;
-  /** Refresh connected runners list. */
-  onRefreshRunners?: () => Promise<void>;
-  /** Managed local runner tokens. */
-  runnerTokens?: RunnerTokenDto[];
-  /** Create a new local runner token. */
-  onCreateRunnerToken?: (name: string) => Promise<CreateRunnerTokenResponse>;
-  /** Update server-side overrides (labels / priority / dedicated) for a runner token. */
-  onUpdateRunnerToken?: (id: string, input: RunnerTokenOverridesPatch) => Promise<RunnerTokenDto>;
-  /** Revoke a local runner token. */
-  onDeleteRunnerToken?: (id: string) => Promise<void>;
+  /** Navigate to the top-level Fleet view (Strata fleet & runners). */
+  onOpenFleet?: () => void;
 }
 
 const HARNESS_LABELS: Record<HarnessType, string> = {
@@ -262,24 +229,13 @@ export function RoutingConsole({
   onRefreshGitHubPats,
   initialCliAuthStatus = null,
   initialCompanions = [],
-  runners = [],
-  latestRunnerRelease = null,
-  onToggleRunnerAccepting,
-  onTriggerRunnerUpdate,
-  onControlRunnerStrata,
-  onUpdateRunnerStrataConfig,
-  onRefreshRunners,
-  runnerTokens = [],
-  onCreateRunnerToken,
-  onUpdateRunnerToken,
-  onDeleteRunnerToken,
+  onOpenFleet,
 }: RoutingConsoleProps) {
   const [usageDays, setUsageDays] = useState<number>(7);
   const [usage, setUsage] = useState<UsageRollupResult | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [resettingId, setResettingId] = useState<string | null>(null);
-  const [strataActionProviderId, setStrataActionProviderId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -785,21 +741,6 @@ export function RoutingConsole({
           </div>
         )}
 
-        {/* Connected Runners */}
-        <RunnersPanel
-          runners={runners}
-          latestRelease={latestRunnerRelease}
-          onToggleAccepting={onToggleRunnerAccepting}
-          onTriggerRunnerUpdate={onTriggerRunnerUpdate}
-          onControlRunnerStrata={onControlRunnerStrata}
-          onUpdateRunnerStrataConfig={onUpdateRunnerStrataConfig}
-          onRefresh={onRefreshRunners}
-          runnerTokens={runnerTokens}
-          onCreateRunnerToken={onCreateRunnerToken}
-          onUpdateRunnerToken={onUpdateRunnerToken}
-          onDeleteRunnerToken={onDeleteRunnerToken}
-        />
-
         {/* Section 0: CLI Authentication */}
         <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -1250,19 +1191,6 @@ export function RoutingConsole({
                       (policyDraft.tiers[t] ?? []).some((target) => target.providerId === p.id),
                     )
                   : [];
-                const matchedStrataRunner = p.baseUrl
-                  ? matchProviderToStrataRunner(p.baseUrl, runners)
-                  : null;
-                const matchedStrata =
-                  matchedStrataRunner?.strata?.installed ? matchedStrataRunner.strata : null;
-                const matchedStrataPill = matchedStrata
-                  ? formatStrataStatePill(matchedStrata)
-                  : null;
-                const strataCardBusy =
-                  strataActionProviderId === p.id ||
-                  matchedStrata?.state === 'starting' ||
-                  matchedStrata?.state === 'stopping';
-
                 return (
                   <div
                     key={p.id}
@@ -1292,7 +1220,26 @@ export function RoutingConsole({
                                 Custom URL
                               </span>
                             )}
+                            {resolveProviderKind(p) === 'strata' && (
+                              <span className="shrink-0 rounded border border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300">
+                                Strata
+                              </span>
+                            )}
+                            {resolveProviderKind(p) === 'strata' && onOpenFleet && (
+                              <button
+                                type="button"
+                                onClick={onOpenFleet}
+                                className="shrink-0 rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-300 transition hover:bg-cyan-500/20"
+                              >
+                                Open in Fleet
+                              </button>
+                            )}
                           </div>
+                          {resolveProviderKind(p) === 'strata' && p.strataRunnerId && (
+                            <div className="mt-0.5 truncate font-mono text-[11px] text-cyan-300/80">
+                              {`runner: ${p.strataRunnerId}${p.strataInstanceId ? ` · instance: ${p.strataInstanceId}` : ''}`}
+                            </div>
+                          )}
                           <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]">
                             {p.modelId || 'CLI default'}
                             {p.harnessType === 'copilot' && p.maxAutopilotContinues != null
@@ -1363,113 +1310,6 @@ export function RoutingConsole({
                             <div>Consecutive 503s: {item.consecutive503Count}</div>
                           )}
                           {p.lastError && <div className="truncate opacity-90">{p.lastError}</div>}
-                        </div>
-                      )}
-
-                      {/* Inline Runner-Managed Strata Quick Controls */}
-                      {matchedStrataRunner && matchedStrata && matchedStrataPill && (
-                        <div className="space-y-2 rounded-xl border border-sky-500/25 bg-sky-500/10 px-2.5 py-2 text-[11px]">
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <span className="truncate font-medium text-[var(--text-primary)]">
-                              Strata on {matchedStrataRunner.hostname}
-                            </span>
-                            <span
-                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${matchedStrataPill.className}`}
-                            >
-                              {matchedStrataPill.spinning && (
-                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                              )}
-                              {matchedStrataPill.label}
-                            </span>
-                          </div>
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            {onControlRunnerStrata && (
-                              <button
-                                type="button"
-                                disabled={strataCardBusy}
-                                onClick={async () => {
-                                  const action =
-                                    matchedStrata.state === 'running' ||
-                                    matchedStrata.state === 'misconfigured'
-                                      ? 'stop'
-                                      : 'start';
-                                  setStrataActionProviderId(p.id);
-                                  setError(null);
-                                  try {
-                                    await onControlRunnerStrata(matchedStrataRunner.runnerId, {
-                                      action,
-                                      ...(matchedStrata.preset
-                                        ? { preset: matchedStrata.preset }
-                                        : {}),
-                                    });
-                                  } catch (err) {
-                                    setError(
-                                      err instanceof Error
-                                        ? err.message
-                                        : `Failed to ${action} Strata`,
-                                    );
-                                  } finally {
-                                    setStrataActionProviderId(null);
-                                  }
-                                }}
-                                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold transition disabled:opacity-50 ${
-                                  matchedStrata.state === 'running' ||
-                                  matchedStrata.state === 'misconfigured'
-                                    ? 'border-rose-500/35 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25'
-                                    : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
-                                }`}
-                              >
-                                {matchedStrata.state === 'running' ||
-                                matchedStrata.state === 'misconfigured' ? (
-                                  <>
-                                    <Square className="h-2.5 w-2.5" />
-                                    Stop
-                                  </>
-                                ) : (
-                                  <>
-                                    <Play className="h-2.5 w-2.5" />
-                                    Start
-                                  </>
-                                )}
-                              </button>
-                            )}
-                            {onUpdateRunnerStrataConfig && (
-                              <button
-                                type="button"
-                                role="switch"
-                                aria-checked={matchedStrata.autoStartEnabled}
-                                aria-label={`Auto-start Strata for ${p.name}`}
-                                disabled={strataCardBusy}
-                                onClick={async () => {
-                                  setStrataActionProviderId(p.id);
-                                  setError(null);
-                                  try {
-                                    await onUpdateRunnerStrataConfig(
-                                      matchedStrataRunner.runnerId,
-                                      {
-                                        autoStartEnabled: !matchedStrata.autoStartEnabled,
-                                      },
-                                    );
-                                  } catch (err) {
-                                    setError(
-                                      err instanceof Error
-                                        ? err.message
-                                        : 'Failed to update Strata auto-start',
-                                    );
-                                  } finally {
-                                    setStrataActionProviderId(null);
-                                  }
-                                }}
-                                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold transition disabled:opacity-50 ${
-                                  matchedStrata.autoStartEnabled
-                                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
-                                    : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                                }`}
-                              >
-                                Auto-start: {matchedStrata.autoStartEnabled ? 'ON' : 'OFF'}
-                              </button>
-                            )}
-                          </div>
                         </div>
                       )}
 
@@ -2418,6 +2258,10 @@ export function ProviderFormModal({
   );
   const [apiKey, setApiKey] = useState('');
   const [cliProfile, setCliProfile] = useState('');
+  const [strataRunnerId, setStrataRunnerId] = useState(provider?.strataRunnerId ?? '');
+  const [strataInstanceId, setStrataInstanceId] = useState(provider?.strataInstanceId ?? '');
+  const [strataInstances, setStrataInstances] = useState<StrataInstanceDto[]>([]);
+  const [strataInstancesError, setStrataInstancesError] = useState<string | null>(null);
   const existingEnvKeys = provider?.envKeys ?? [];
   const [removedEnvKeys, setRemovedEnvKeys] = useState<string[]>([]);
   const [existingEnvOverrides, setExistingEnvOverrides] = useState<Record<string, string>>({});
@@ -2525,6 +2369,27 @@ export function ProviderFormModal({
     void runDiscoverModels(harnessType);
   }, [harnessType, companionId, cliAuthRevision, runDiscoverModels]);
 
+  useEffect(() => {
+    if (providerKind !== 'strata') return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const next = await apiClient.listStrataInstances();
+        if (cancelled) return;
+        setStrataInstances(next);
+        setStrataInstancesError(null);
+      } catch (err) {
+        if (cancelled) return;
+        setStrataInstancesError(
+          err instanceof Error ? err.message : 'Failed to load Strata instances',
+        );
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [providerKind]);
+
   const isDefaultOpenRouterUrl = (url: string): boolean => {
     const trimmed = url.trim().replace(/\/+$/, '');
     return (
@@ -2560,6 +2425,8 @@ export function ProviderFormModal({
         kind: 'custom',
         baseUrl: nextBaseUrl.trim() || null,
       });
+    } else if (nextKind === 'strata') {
+      setOpenRouterKeyCheck(false);
     } else {
       setOpenRouterKeyCheck(false);
       void runDiscoverModels(harnessType, {
@@ -2648,7 +2515,7 @@ export function ProviderFormModal({
     };
 
     const effectiveBaseUrl =
-      providerKind === 'cli'
+      providerKind === 'cli' || providerKind === 'strata'
         ? null
         : providerKind === 'openrouter'
           ? baseUrl.trim() || getDefaultOpenRouterBaseUrl(harnessType)
@@ -2707,6 +2574,12 @@ export function ProviderFormModal({
 
     const effectiveFallbackProviderId = fallbackProviderId.trim() || null;
 
+    if (providerKind === 'strata' && (!strataRunnerId || !strataInstanceId)) {
+      setError('Select both a Strata runner and instance for this provider.');
+      setSaving(false);
+      return;
+    }
+
     try {
       if (isEdit && provider) {
         const updateCredentials =
@@ -2731,6 +2604,8 @@ export function ProviderFormModal({
           contextWindowTokens: parsedContextWindowTokens,
           httpTimeoutMs: parsedHttpTimeoutMs,
           fallbackProviderId: effectiveFallbackProviderId,
+          strataRunnerId: providerKind === 'strata' ? strataRunnerId : null,
+          strataInstanceId: providerKind === 'strata' ? strataInstanceId : null,
           baseUrl: effectiveBaseUrl,
           scheduleJson,
           quotaConfigJson,
@@ -2768,6 +2643,9 @@ export function ProviderFormModal({
           ...(parsedHttpTimeoutMs != null ? { httpTimeoutMs: parsedHttpTimeoutMs } : {}),
           ...(effectiveFallbackProviderId
             ? { fallbackProviderId: effectiveFallbackProviderId }
+            : {}),
+          ...(providerKind === 'strata'
+            ? { strataRunnerId, strataInstanceId }
             : {}),
           baseUrl: effectiveBaseUrl,
           scheduleJson,
@@ -2815,7 +2693,7 @@ export function ProviderFormModal({
             <div
               role="radiogroup"
               aria-label="Provider Type"
-              className="grid grid-cols-3 gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1"
+              className="grid grid-cols-2 gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1 sm:grid-cols-4"
             >
               {(
                 [
@@ -2833,6 +2711,11 @@ export function ProviderFormModal({
                     value: 'custom',
                     label: 'Custom Endpoint',
                     hint: 'Self-hosted / LAN',
+                  },
+                  {
+                    value: 'strata',
+                    label: 'Strata',
+                    hint: 'Private fleet instance',
                   },
                 ] as const
               ).map((opt) => {
@@ -2912,6 +2795,71 @@ export function ProviderFormModal({
                 <code className="font-mono">OPENROUTER_API_KEY</code> and automatically tracks key
                 credits — no special Provider ID required.
               </span>
+            </div>
+          )}
+
+          {providerKind === 'strata' && (
+            <div className="space-y-2.5 rounded-xl border border-cyan-500/25 bg-cyan-500/5 p-3">
+              <p className="text-[11px] text-cyan-200">
+                Route turns through a private Strata fleet instance. Inference is proxied over the
+                runner&apos;s outbound WebSocket tunnel — Strata stays bound to{' '}
+                <code className="font-mono">127.0.0.1</code> and no API key is needed here.
+              </p>
+              {strataInstancesError && (
+                <p className="text-[11px] text-rose-400">{strataInstancesError}</p>
+              )}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block">
+                  <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                    Strata Runner *
+                  </span>
+                  <select
+                    required
+                    value={strataRunnerId}
+                    onChange={(e) => {
+                      setStrataRunnerId(e.target.value);
+                      setStrataInstanceId('');
+                    }}
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+                  >
+                    <option value="">Select a runner…</option>
+                    {Array.from(new Set(strataInstances.map((i) => i.runnerId))).map((rid) => (
+                      <option key={rid} value={rid}>
+                        {strataInstances.find((i) => i.runnerId === rid)?.hostname ?? rid} (
+                        {rid})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                    Instance *
+                  </span>
+                  <select
+                    required
+                    value={strataInstanceId}
+                    onChange={(e) => setStrataInstanceId(e.target.value)}
+                    disabled={!strataRunnerId}
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs disabled:opacity-50"
+                  >
+                    <option value="">Select an instance…</option>
+                    {strataInstances
+                      .filter((i) => i.runnerId === strataRunnerId)
+                      .map((i) => (
+                        <option key={`${i.runnerId}/${i.instanceId}`} value={i.instanceId}>
+                          {i.displayName || i.instanceId} · {i.state}
+                          {i.modelId ? ` · ${i.modelId}` : ''}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+              </div>
+              {strataRunnerId &&
+                strataInstances.filter((i) => i.runnerId === strataRunnerId).length === 0 && (
+                  <p className="text-[11px] text-amber-400">
+                    No Strata instances are reporting from this runner yet.
+                  </p>
+                )}
             </div>
           )}
 
@@ -3271,7 +3219,7 @@ export function ProviderFormModal({
             </label>
           </div>
 
-          {providerKind !== 'cli' && (
+          {providerKind !== 'cli' && providerKind !== 'strata' && (
             <label className="block">
               <span className="mb-1 block font-medium text-[var(--text-secondary)]">
                 {providerKind === 'openrouter' ? 'OpenRouter Base URL' : 'Base URL *'}
@@ -3313,6 +3261,11 @@ export function ProviderFormModal({
                   <>
                     Optional API key for your self-hosted or custom endpoint (leave blank if your
                     LAN/Tailscale endpoint requires no auth).
+                  </>
+                ) : providerKind === 'strata' ? (
+                  <>
+                    No API key needed — the runner injects the local Strata key when proxying
+                    requests, and AgentMesh issues a short-lived scoped proxy token per turn.
                   </>
                 ) : (
                   <>

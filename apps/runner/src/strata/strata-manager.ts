@@ -36,6 +36,12 @@ export type StrataExecFn = (
 
 export interface StrataManagerOptions {
   config: RunnerConfig;
+  /**
+   * Fleet instance key. The legacy single-instance manager uses `default`;
+   * additional Strata presets/ports on the same machine get their own
+   * manager + persisted config file (`strata-control-<instanceId>.json`).
+   */
+  instanceId?: string;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   execImpl?: StrataExecFn;
@@ -378,8 +384,11 @@ export class StrataManager {
   private apiKeyCache = new Map<string, string>();
   private firewallCache = new Map<number, { ok: boolean | null; checkedAt: number }>();
 
+  readonly instanceId: string;
+
   constructor(options: StrataManagerOptions) {
     this.config = options.config;
+    this.instanceId = options.instanceId && options.instanceId.trim() ? options.instanceId.trim() : 'default';
     this.platform = options.platform ?? process.platform;
     this.env = options.env ?? process.env;
     this.execImpl = options.execImpl ?? defaultExec;
@@ -408,7 +417,11 @@ export class StrataManager {
   }
 
   private get controlConfigPath(): string {
-    return this.pathApi.join(this.config.stateRoot, 'strata-control.json');
+    const fileName =
+      this.instanceId === 'default'
+        ? 'strata-control.json'
+        : `strata-control-${this.instanceId}.json`;
+    return this.pathApi.join(this.config.stateRoot, fileName);
   }
 
   private async ensurePersistedConfigLoaded(): Promise<void> {
@@ -696,6 +709,40 @@ export class StrataManager {
       return this.execImpl('cmd.exe', ['/d', '/s', '/c', binaryPath, ...args], { timeoutMs });
     }
     return this.execImpl(binaryPath, args, { timeoutMs });
+  }
+
+  /**
+   * Resolves the local Strata API key for the active preset via
+   * `strata launch --show-key --preset <preset>` (used by the loopback
+   * inference proxy; never leaves the machine).
+   */
+  async getApiKey(): Promise<string | null> {
+    await this.ensurePersistedConfigLoaded();
+    const binaryPath = await this.resolveStrataBinary();
+    if (!binaryPath) return null;
+    let preset = this.persistedConfig.preset;
+    if (!preset || !isValidStrataPresetName(preset)) {
+      const strataHome = await this.resolveStrataHome(binaryPath);
+      const availablePresets = await this.discoverPresets(strataHome);
+      preset = this.selectActivePreset(availablePresets);
+    }
+    return this.fetchStrataApiKey(binaryPath, preset);
+  }
+
+  /** Resolves the local endpoint (loopback port) this instance serves. */
+  async getLocalEndpoint(): Promise<{ port: number } | null> {
+    await this.ensurePersistedConfigLoaded();
+    const binaryPath = await this.resolveStrataBinary();
+    if (!binaryPath) {
+      const port = this.config.strata.port;
+      return port ? { port } : null;
+    }
+    const strataHome = await this.resolveStrataHome(binaryPath);
+    const availablePresets = await this.discoverPresets(strataHome);
+    const preset = this.selectActivePreset(availablePresets);
+    const presetInfo = await this.inspectPresetFiles(strataHome, preset);
+    const port = this.config.strata.port ?? presetInfo.port ?? DEFAULT_STRATA_PORT;
+    return { port };
   }
 
   private async fetchStrataApiKey(
@@ -1216,8 +1263,9 @@ export class StrataManager {
     if (action === 'start') {
       return this.performStart(binaryPath, targetPreset, startedAt);
     }
-    if (action === 'stop') {
-      return this.performStop(binaryPath, targetPreset, startedAt);
+    if (action === 'stop' || action === 'unload') {
+      const outcome = await this.performStop(binaryPath, targetPreset, startedAt);
+      return action === 'unload' ? { ...outcome, action: 'unload' } : outcome;
     }
 
     // restart: stop -> settle -> start

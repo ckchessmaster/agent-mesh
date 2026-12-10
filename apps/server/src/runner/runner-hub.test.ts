@@ -803,38 +803,48 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
     expect(resolveEffectiveRunnerScheduling('pooled', {}, {})).toEqual({
       priority: 100,
       dedicated: false,
+      agentExecution: true,
       prioritySource: 'runner',
       dedicatedSource: 'runner',
+      agentExecutionSource: 'runner',
     });
     expect(resolveEffectiveRunnerScheduling('local', {}, {})).toEqual({
       priority: 10,
       dedicated: false,
+      agentExecution: true,
       prioritySource: 'runner',
       dedicatedSource: 'runner',
+      agentExecutionSource: 'runner',
     });
     expect(
       resolveEffectiveRunnerScheduling('pooled', { priority: 500, dedicated: true }, {}),
     ).toEqual({
       priority: 500,
       dedicated: true,
+      agentExecution: true,
       prioritySource: 'runner',
       dedicatedSource: 'runner',
+      agentExecutionSource: 'runner',
     });
     expect(
       resolveEffectiveRunnerScheduling('pooled', { priority: 500 }, { priority: 900, dedicated: null }),
     ).toEqual({
       priority: 900,
       dedicated: false,
+      agentExecution: true,
       prioritySource: 'token',
       dedicatedSource: 'runner',
+      agentExecutionSource: 'runner',
     });
     expect(
       resolveEffectiveRunnerScheduling('local', { dedicated: true }, { dedicated: false }),
     ).toEqual({
       priority: 10,
       dedicated: false,
+      agentExecution: true,
       prioritySource: 'runner',
       dedicatedSource: 'token',
+      agentExecutionSource: 'runner',
     });
     // Out-of-range reported values clamp; null token overrides fall back to reported.
     expect(resolveEffectiveRunnerScheduling('pooled', { priority: 5000 }, {}).priority).toBe(1000);

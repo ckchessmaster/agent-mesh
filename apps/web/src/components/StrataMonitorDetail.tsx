@@ -1,0 +1,358 @@
+import { ArrowLeft, Loader2 } from 'lucide-react';
+import type {
+  StrataControlAction,
+  StrataInstanceDto,
+  StrataRequestRecord,
+  StrataTelemetrySample,
+  UpdateRunnerStrataConfigInput,
+} from '../api/types';
+import { formatStrataStatePill } from './RunnersPanel';
+
+export interface StrataMonitorDetailProps {
+  instance: StrataInstanceDto;
+  samples: StrataTelemetrySample[];
+  requests: StrataRequestRecord[];
+  onControl: (
+    runnerId: string,
+    instanceId: string,
+    action: StrataControlAction,
+  ) => Promise<void>;
+  onUpdateConfig: (
+    runnerId: string,
+    instanceId: string,
+    input: UpdateRunnerStrataConfigInput,
+  ) => Promise<void>;
+  onBack: () => void;
+  onRefresh: () => Promise<void>;
+}
+
+function Sparkline({
+  values,
+  color,
+}: {
+  values: Array<number | null | undefined>;
+  color: string;
+}) {
+  const nums = values.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  if (nums.length < 2) {
+    return <div className="h-8 text-[10px] text-[var(--text-muted)]">collecting…</div>;
+  }
+  const min = Math.min(...nums);
+  const max = Math.max(...nums);
+  const span = max - min || 1;
+  const width = 120;
+  const height = 32;
+  const points = values
+    .map((v, idx) => {
+      if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+      const x = (idx / Math.max(1, values.length - 1)) * width;
+      const y = height - ((v - min) / span) * (height - 4) - 2;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .filter((p): p is string => p !== null)
+    .join(' ');
+  const latest = nums[nums.length - 1] ?? 0;
+  return (
+    <div className="flex items-end gap-2">
+      <svg viewBox={`0 0 ${width} ${height}`} className="h-8 w-full" preserveAspectRatio="none">
+        <polyline
+          points={points}
+          fill="none"
+          stroke={color}
+          strokeWidth="1.5"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+        />
+      </svg>
+      <span className="shrink-0 font-mono text-[11px] font-semibold text-[var(--text-primary)]">
+        {latest >= 100 ? Math.round(latest) : latest.toFixed(1)}
+      </span>
+    </div>
+  );
+}
+
+function MetricCard({
+  title,
+  unit,
+  values,
+  color,
+}: {
+  title: string;
+  unit: string;
+  values: Array<number | null | undefined>;
+  color: string;
+}) {
+  return (
+    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+      <div className="mb-1 flex items-baseline justify-between">
+        <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+          {title}
+        </span>
+        <span className="text-[10px] text-[var(--text-muted)]">{unit}</span>
+      </div>
+      <Sparkline values={values} color={color} />
+    </div>
+  );
+}
+
+function ContextDonut({ used, total }: { used: number | null; total: number | null }) {
+  if (used == null || total == null || total <= 0) {
+    return (
+      <div className="flex h-24 items-center justify-center text-[10px] text-[var(--text-muted)]">
+        no context data
+      </div>
+    );
+  }
+  const pct = Math.min(1, used / total);
+  const radius = 36;
+  const circumference = 2 * Math.PI * radius;
+  return (
+    <div className="flex flex-col items-center">
+      <svg viewBox="0 0 96 96" className="h-24 w-24">
+        <circle cx="48" cy="48" r={radius} fill="none" stroke="var(--bg-elevated)" strokeWidth="8" />
+        <circle
+          cx="48"
+          cy="48"
+          r={radius}
+          fill="none"
+          stroke={pct > 0.9 ? '#f43f5e' : pct > 0.7 ? '#f59e0b' : '#10b981'}
+          strokeWidth="8"
+          strokeLinecap="round"
+          strokeDasharray={`${(pct * circumference).toFixed(1)} ${circumference.toFixed(1)}`}
+          transform="rotate(-90 48 48)"
+        />
+        <text
+          x="48"
+          y="46"
+          textAnchor="middle"
+          className="fill-[var(--text-primary)]"
+          fontSize="16"
+          fontWeight="700"
+        >
+          {Math.round(pct * 100)}%
+        </text>
+        <text x="48" y="62" textAnchor="middle" className="fill-[var(--text-muted)]" fontSize="9">
+          {(used / 1024).toFixed(0)}k / {(total / 1024).toFixed(0)}k
+        </text>
+      </svg>
+      <span className="mt-1 text-[10px] text-[var(--text-muted)]">Context Fill</span>
+    </div>
+  );
+}
+
+export function StrataMonitorDetail({
+  instance,
+  samples,
+  requests,
+  onControl,
+  onUpdateConfig,
+  onBack,
+  onRefresh,
+}: StrataMonitorDetailProps) {
+  const pill = formatStrataStatePill(instance);
+  const latest = samples.length > 0 ? samples[samples.length - 1] : undefined;
+  const recent = [...requests].slice(-25).reverse();
+
+  const series = (pick: (sample: StrataTelemetrySample) => number | null | undefined) =>
+    samples.slice(-90).map(pick);
+
+  const runAction = async (action: StrataControlAction) => {
+    await onControl(instance.runnerId, instance.instanceId, action);
+    await onRefresh();
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" /> Fleet Overview
+        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void runAction('restart')}
+            disabled={instance.state !== 'running'}
+            className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-40"
+          >
+            Restart
+          </button>
+          <button
+            type="button"
+            onClick={() => void runAction('stop')}
+            disabled={instance.state !== 'running'}
+            className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-semibold text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-40"
+          >
+            Stop
+          </button>
+        </div>
+      </div>
+
+      {/* State bar */}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-xs">
+        <span
+          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${pill.className}`}
+        >
+          {pill.spinning && <Loader2 className="h-3 w-3 animate-spin" />}
+          {pill.label}
+        </span>
+        <span className="font-semibold text-[var(--text-primary)]">
+          {instance.displayName ?? instance.instanceId}
+        </span>
+        <span className="text-[var(--text-secondary)]">{instance.hostname}</span>
+        <span className="text-[var(--text-muted)]">preset {instance.preset ?? 'default'}</span>
+        <span className="text-[var(--text-muted)]">127.0.0.1:{instance.port}</span>
+        <span className="text-[var(--text-secondary)]">{instance.modelId ?? 'no model'}</span>
+        <span className="text-[var(--text-muted)]">
+          bind: {instance.bindStatus.replace('_', ' ')}
+        </span>
+        {instance.endpoints.length > 0 && (
+          <span className="text-[var(--text-muted)]">{instance.endpoints[0]}</span>
+        )}
+      </div>
+
+      {/* Metric sparklines */}
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+        <MetricCard
+          title="Decode Speed"
+          unit="t/s"
+          color="#22d3ee"
+          values={series((s) => s.decodeTokensPerSec)}
+        />
+        <MetricCard
+          title="Prefill Speed"
+          unit="t/s"
+          color="#818cf8"
+          values={series((s) => s.prefillTokensPerSec)}
+        />
+        <MetricCard
+          title="GPU Load"
+          unit="%"
+          color="#22d3ee"
+          values={series((s) => s.gpu?.loadPct)}
+        />
+        <MetricCard
+          title="VRAM Used"
+          unit="MiB"
+          color="#a78bfa"
+          values={series((s) => s.gpu?.vramUsedMb)}
+        />
+        <MetricCard
+          title="GPU Temp"
+          unit="°C"
+          color="#fb923c"
+          values={series((s) => s.gpu?.tempC)}
+        />
+        <MetricCard
+          title="Power"
+          unit="W"
+          color="#f472b6"
+          values={series((s) => s.gpu?.powerW)}
+        />
+        <MetricCard
+          title="CPU Load"
+          unit="%"
+          color="#34d399"
+          values={series((s) => s.cpuLoadPct)}
+        />
+        <MetricCard
+          title="Memory Used"
+          unit="MiB"
+          color="#38bdf8"
+          values={series((s) => s.memoryUsedMb)}
+        />
+      </div>
+
+      <div className="grid grid-cols-1 gap-2 lg:grid-cols-3">
+        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+          <ContextDonut
+            used={latest?.contextTokens ?? instance.contextTokens ?? null}
+            total={latest?.contextWindowTokens ?? instance.expectedContextTokens ?? null}
+          />
+        </div>
+        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 lg:col-span-2">
+          <div className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+            Recent Requests
+          </div>
+          {recent.length === 0 ? (
+            <p className="text-[11px] text-[var(--text-muted)]">
+              No tunneled inference requests recorded yet.
+            </p>
+          ) : (
+            <div className="max-h-56 overflow-y-auto">
+              <table className="w-full text-left text-[11px]">
+                <thead className="sticky top-0 bg-[var(--bg-surface)] text-[10px] uppercase text-[var(--text-muted)]">
+                  <tr>
+                    <th className="py-1 pr-2 font-medium">Time</th>
+                    <th className="py-1 pr-2 font-medium">Path</th>
+                    <th className="py-1 pr-2 font-medium">Status</th>
+                    <th className="py-1 pr-2 text-right font-medium">Dur</th>
+                    <th className="py-1 pr-2 text-right font-medium">In</th>
+                    <th className="py-1 pr-2 text-right font-medium">Out</th>
+                    <th className="py-1 text-right font-medium">Dec t/s</th>
+                  </tr>
+                </thead>
+                <tbody className="text-[var(--text-secondary)]">
+                  {recent.map((record) => (
+                    <tr key={record.requestId} className="border-t border-[var(--border-subtle)]">
+                      <td className="py-1 pr-2 font-mono text-[10px]">
+                        {new Date(record.startedAt).toLocaleTimeString()}
+                      </td>
+                      <td className="max-w-32 truncate py-1 pr-2 font-mono text-[10px]">
+                        {record.path}
+                      </td>
+                      <td className="py-1 pr-2">
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                            record.httpStatus != null && record.httpStatus < 400
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : 'bg-rose-500/15 text-rose-300'
+                          }`}
+                        >
+                          {record.error ? 'ERR' : (record.httpStatus ?? '—')}
+                        </span>
+                      </td>
+                      <td className="py-1 pr-2 text-right font-mono text-[10px]">
+                        {(record.durationMs / 1000).toFixed(1)}s
+                      </td>
+                      <td className="py-1 pr-2 text-right font-mono text-[10px]">
+                        {record.promptTokens ?? '—'}
+                      </td>
+                      <td className="py-1 pr-2 text-right font-mono text-[10px]">
+                        {record.outputTokens ?? '—'}
+                      </td>
+                      <td className="py-1 text-right font-mono text-[10px]">
+                        {record.decodeTokensPerSec?.toFixed(1) ?? '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {(instance.warnings.length > 0 || instance.lastError) && (
+        <div className="space-y-1.5">
+          {instance.warnings.map((warning) => (
+            <div
+              key={warning}
+              className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-300"
+            >
+              {warning}
+            </div>
+          ))}
+          {instance.lastError && (
+            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300">
+              {instance.lastError}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

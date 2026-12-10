@@ -44,6 +44,7 @@ export interface RunnerTokenOverridesPatch {
   labels?: string[] | null;
   priority?: number | null;
   dedicated?: boolean | null;
+  agentExecution?: boolean | null;
 }
 
 export interface RunnersPanelProps {
@@ -219,6 +220,7 @@ export function RunnersPanel({
   const [draftLabels, setDraftLabels] = useState<string[]>([]);
   const [draftPriority, setDraftPriority] = useState<string>('');
   const [draftDedicated, setDraftDedicated] = useState(false);
+  const [draftAgentExecution, setDraftAgentExecution] = useState<boolean | null>(null);
   const [labelInput, setLabelInput] = useState('');
   const [savingLabelsId, setSavingLabelsId] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<{ name: string; token: string } | null>(
@@ -231,6 +233,7 @@ export function RunnersPanel({
     setDraftLabels(tok.labels ? [...tok.labels] : []);
     setDraftPriority(tok.priority !== null && tok.priority !== undefined ? String(tok.priority) : '');
     setDraftDedicated(Boolean(tok.dedicated));
+    setDraftAgentExecution(tok.agentExecution ?? null);
     setLabelInput('');
     setError(null);
   };
@@ -285,6 +288,7 @@ export function RunnersPanel({
       labels: merged,
       priority: priority === undefined ? tok.priority ?? null : priority,
       dedicated: draftDedicated,
+      agentExecution: draftAgentExecution,
     });
   };
 
@@ -293,6 +297,7 @@ export function RunnersPanel({
       labels: null,
       priority: null,
       dedicated: null,
+      agentExecution: null,
     });
   };
 
@@ -507,7 +512,13 @@ export function RunnersPanel({
                         className={`inline-block h-2 w-2 shrink-0 rounded-full ${
                           runner.acceptingWork ? 'bg-emerald-400' : 'bg-amber-400'
                         }`}
-                        title={runner.acceptingWork ? 'Online & accepting work' : 'Online (paused)'}
+                        title={
+                          runner.agentExecution === false
+                            ? 'Online (Strata-only)'
+                            : runner.acceptingWork
+                              ? 'Online & accepting work'
+                              : 'Online (paused)'
+                        }
                       />
                       {isLocal ? (
                         <Laptop className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
@@ -569,6 +580,15 @@ export function RunnersPanel({
                         >
                           Dedicated (label-only)
                           {runner.dedicatedSource === 'token' && ' · token'}
+                        </span>
+                      )}
+                      {runner.agentExecution === false && (
+                        <span
+                          className="rounded-md border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300"
+                          title="Strata-only runner: hosts private Strata inference but never receives agent turns"
+                        >
+                          Strata-only
+                          {runner.agentExecutionSource === 'token' && ' · token'}
                         </span>
                       )}
                     </div>
@@ -635,7 +655,11 @@ export function RunnersPanel({
                         </button>
                       )
                     )}
-                    {isLocal ? (
+                    {runner.agentExecution === false ? (
+                      <span className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-300">
+                        Strata-only
+                      </span>
+                    ) : isLocal ? (
                       <button
                         type="button"
                         role="switch"
@@ -1003,6 +1027,19 @@ export function RunnersPanel({
                             Dedicated: off
                           </span>
                         )}
+                        {tok.agentExecution === false && (
+                          <span
+                            className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-300"
+                            title="Runners using this token are Strata-only: they never receive agent turns"
+                          >
+                            Strata-only
+                          </span>
+                        )}
+                        {tok.agentExecution === true && (
+                          <span className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-300">
+                            Agent execution
+                          </span>
+                        )}
                         {!hasOverride &&
                           (tok.priority === null ||
                             tok.priority === undefined) &&
@@ -1124,6 +1161,31 @@ export function RunnersPanel({
                               className="accent-amber-500"
                             />
                             Dedicated (label-only)
+                          </label>
+                          <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                            Agent execution
+                            <select
+                              value={
+                                draftAgentExecution === null
+                                  ? 'inherit'
+                                  : draftAgentExecution
+                                    ? 'on'
+                                    : 'off'
+                              }
+                              onChange={(e) =>
+                                setDraftAgentExecution(
+                                  e.target.value === 'inherit'
+                                    ? null
+                                    : e.target.value === 'on',
+                                )
+                              }
+                              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+                              title="Override whether runners authenticated with this token may execute agent turns. Strata-only runners never receive dispatches."
+                            >
+                              <option value="inherit">Inherit</option>
+                              <option value="on">Agent execution</option>
+                              <option value="off">Strata-only</option>
+                            </select>
                           </label>
                         </div>
 

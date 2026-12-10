@@ -31,6 +31,7 @@ export interface RunnerTokenOverridesInput {
   labels?: readonly string[] | null;
   priority?: number | null;
   dedicated?: boolean | null;
+  agentExecution?: boolean | null;
 }
 
 export interface RunnerTokenStore {
@@ -76,6 +77,14 @@ function normalizeTokenDedicated(
   return Boolean(dedicated);
 }
 
+function normalizeTokenAgentExecution(
+  agentExecution: boolean | null | undefined,
+): boolean | null | undefined {
+  if (agentExecution === undefined) return undefined;
+  if (agentExecution === null) return null;
+  return Boolean(agentExecution);
+}
+
 function hashRunnerToken(rawToken: string): string {
   return createHash('sha256').update(rawToken, 'utf8').digest('hex');
 }
@@ -101,6 +110,7 @@ function rowToDto(row: RunnerTokenRow): RunnerTokenDto {
     labels: row.labels ?? null,
     priority: row.priority ?? null,
     dedicated: row.dedicated ?? null,
+    agentExecution: row.agentExecution ?? null,
     lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : null,
     lastRunnerId: row.lastRunnerId ?? null,
     createdAt: row.createdAt.toISOString(),
@@ -144,6 +154,7 @@ export class DrizzleRunnerTokenStore implements RunnerTokenStore {
     const normalizedLabels = normalizeTokenLabels(overrides.labels);
     const normalizedPriority = normalizeTokenPriority(overrides.priority) ?? null;
     const normalizedDedicated = normalizeTokenDedicated(overrides.dedicated) ?? null;
+    const normalizedAgentExecution = normalizeTokenAgentExecution(overrides.agentExecution) ?? null;
 
     try {
       const inserted = await this.db
@@ -156,6 +167,7 @@ export class DrizzleRunnerTokenStore implements RunnerTokenStore {
           labels: normalizedLabels,
           priority: normalizedPriority,
           dedicated: normalizedDedicated,
+          agentExecution: normalizedAgentExecution,
           lastUsedAt: null,
           lastRunnerId: null,
           createdAt: now,
@@ -191,6 +203,9 @@ export class DrizzleRunnerTokenStore implements RunnerTokenStore {
     }
     if (overrides.dedicated !== undefined) {
       patch.dedicated = normalizeTokenDedicated(overrides.dedicated) ?? null;
+    }
+    if (overrides.agentExecution !== undefined) {
+      patch.agentExecution = normalizeTokenAgentExecution(overrides.agentExecution) ?? null;
     }
     if (Object.keys(patch).length === 0) {
       return this.getById(id);
@@ -274,6 +289,7 @@ export class InMemoryRunnerTokenStore implements RunnerTokenStore {
       labels: normalizeTokenLabels(overrides.labels),
       priority: normalizeTokenPriority(overrides.priority) ?? null,
       dedicated: normalizeTokenDedicated(overrides.dedicated) ?? null,
+      agentExecution: normalizeTokenAgentExecution(overrides.agentExecution) ?? null,
       lastUsedAt: null,
       lastRunnerId: null,
       createdAt: now,
@@ -299,6 +315,9 @@ export class InMemoryRunnerTokenStore implements RunnerTokenStore {
     }
     if (overrides.dedicated !== undefined) {
       existing.dedicated = normalizeTokenDedicated(overrides.dedicated) ?? null;
+    }
+    if (overrides.agentExecution !== undefined) {
+      existing.agentExecution = normalizeTokenAgentExecution(overrides.agentExecution) ?? null;
     }
     return rowToDto(existing);
   }

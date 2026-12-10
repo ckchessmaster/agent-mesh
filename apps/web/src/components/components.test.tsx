@@ -14,6 +14,9 @@ import type {
   RunnerTokenDto,
   SessionDto,
   ShipStatusResponse,
+  StrataInstanceDto,
+  StrataRequestRecord,
+  StrataTelemetrySample,
 } from '../api/types';
 import { createInitialStreamState } from '../hooks/streamReducer';
 import { extractClipboardFiles, extractClipboardImageFiles } from '../utils/composer';
@@ -45,6 +48,8 @@ import { RunnersPanel } from './RunnersPanel';
 import { SideDrawer } from './SideDrawer';
 import { Sidebar } from './Sidebar';
 import { SkillsView } from './SkillsView';
+import { StrataFleetOverview } from './StrataFleetOverview';
+import { StrataMonitorDetail } from './StrataMonitorDetail';
 import { TopBar } from './TopBar';
 
 const sampleRepo: RepoDto = {
@@ -2005,12 +2010,14 @@ describe('UI component render checks', () => {
         labels: ['linux', 'k8s'],
         priority: 100,
         dedicated: false,
+        agentExecution: true,
         acceptingWork: true,
         capabilities: [{ harness: 'claude', available: true }],
         activeTurnIds: ['turn-1'],
         connectedAt: '2026-12-01T00:00:00.000Z',
         lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
         diskFreeMb: 12_288,
+        strataInstances: [],
       },
       {
         runnerId: 'win-godot-01',
@@ -2021,6 +2028,7 @@ describe('UI component render checks', () => {
         labels: ['godot', 'windows'],
         priority: 10,
         dedicated: false,
+        agentExecution: true,
         acceptingWork: false,
         authTokenId: 'desktop-win',
         capabilities: [{ harness: 'claude', available: true }],
@@ -2028,6 +2036,7 @@ describe('UI component render checks', () => {
         connectedAt: '2026-12-01T00:00:00.000Z',
         lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
         diskFreeMb: 800,
+        strataInstances: [],
       },
     ];
 
@@ -2119,12 +2128,14 @@ describe('UI component render checks', () => {
             priority: 50,
             prioritySource: 'token',
             dedicated: true,
+            agentExecution: true,
             acceptingWork: true,
             authTokenId: 'win-cu-pc',
             capabilities: [{ harness: 'claude', available: true }],
             activeTurnIds: [],
             connectedAt: '2026-12-01T00:00:00.000Z',
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+            strataInstances: [],
           },
         ]}
         runnerTokens={[
@@ -2250,12 +2261,14 @@ describe('UI component render checks', () => {
             dedicated: true,
             dedicatedSource: 'token',
             reportedPriority: 10,
+            agentExecution: true,
             acceptingWork: true,
             authTokenId: 'desktop-token',
             capabilities: [{ harness: 'claude', available: true }],
             activeTurnIds: [],
             connectedAt: '2026-12-01T00:00:00.000Z',
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+            strataInstances: [],
           },
           {
             runnerId: 'homelab-runner-1',
@@ -2266,11 +2279,13 @@ describe('UI component render checks', () => {
             labels: ['linux'],
             priority: 100,
             dedicated: false,
+            agentExecution: true,
             acceptingWork: true,
             capabilities: [{ harness: 'claude', available: true }],
             activeTurnIds: [],
             connectedAt: '2026-12-01T00:00:00.000Z',
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+            strataInstances: [],
           },
         ]}
         runnerTokens={[
@@ -2319,6 +2334,7 @@ describe('UI component render checks', () => {
             labels: ['computer-use'],
             priority: 10,
             dedicated: false,
+            agentExecution: true,
             acceptingWork: true,
             capabilities: [],
             activeTurnIds: [],
@@ -2326,6 +2342,7 @@ describe('UI component render checks', () => {
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
             selfUpdateSupported: true,
             desktopLocked: true,
+            strataInstances: [],
           },
           {
             runnerId: 'win-updating',
@@ -2337,12 +2354,14 @@ describe('UI component render checks', () => {
             labels: [],
             priority: 10,
             dedicated: false,
+            agentExecution: true,
             acceptingWork: false,
             capabilities: [],
             activeTurnIds: ['turn-1'],
             connectedAt: '2026-12-01T00:00:00.000Z',
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
             selfUpdateSupported: true,
+            strataInstances: [],
             updateStatus: {
               state: 'downloading',
               targetVersion: '3.6.4',
@@ -2360,12 +2379,14 @@ describe('UI component render checks', () => {
             labels: [],
             priority: 10,
             dedicated: false,
+            agentExecution: true,
             acceptingWork: true,
             capabilities: [],
             activeTurnIds: [],
             connectedAt: '2026-12-01T00:00:00.000Z',
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
             selfUpdateSupported: true,
+            strataInstances: [],
             updateStatus: {
               state: 'failed',
               targetVersion: '3.6.4',
@@ -2409,12 +2430,14 @@ describe('UI component render checks', () => {
             labels: [],
             priority: 10,
             dedicated: false,
+            agentExecution: true,
             acceptingWork: true,
             capabilities: [],
             activeTurnIds: [],
             connectedAt: '2026-12-01T00:00:00.000Z',
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
             selfUpdateSupported: true,
+            strataInstances: [],
           },
         ]}
         latestRelease={{
@@ -2440,12 +2463,14 @@ describe('UI component render checks', () => {
             labels: [],
             priority: 10,
             dedicated: false,
+            agentExecution: true,
             acceptingWork: true,
             capabilities: [],
             activeTurnIds: [],
             connectedAt: '2026-12-01T00:00:00.000Z',
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
             selfUpdateSupported: true,
+            strataInstances: [],
           },
         ]}
         latestRelease={{
@@ -2619,11 +2644,13 @@ describe('UI component render checks', () => {
       labels: ['windows'],
       priority: 10,
       dedicated: false,
+      agentExecution: true,
       acceptingWork: true,
       capabilities: [],
       activeTurnIds: [],
       connectedAt: '2026-12-10T00:00:00.000Z',
       lastHeartbeatAt: '2026-12-10T00:00:00.000Z',
+      strataInstances: [],
       strata: {
         installed: true,
         state: 'misconfigured' as const,
@@ -2660,11 +2687,13 @@ describe('UI component render checks', () => {
       labels: [],
       priority: 100,
       dedicated: false,
+      agentExecution: true,
       acceptingWork: true,
       capabilities: [],
       activeTurnIds: [],
       connectedAt: '2026-12-10T00:00:00.000Z',
       lastHeartbeatAt: '2026-12-10T00:00:00.000Z',
+      strataInstances: [],
       strata: null,
     };
 
@@ -2688,9 +2717,11 @@ describe('UI component render checks', () => {
         ...sampleProviderStatus.provider,
         id: 'strata-qwen4',
         name: 'Strata Qwen4',
-        kind: 'custom',
+        kind: 'strata',
         harnessType: 'codex',
-        baseUrl: 'http://192.168.20.159:8080/v1',
+        baseUrl: null,
+        strataRunnerId: 'chris-desktop',
+        strataInstanceId: 'default',
         modelId: 'qwen4-35b-a3b',
       },
     };
@@ -2711,27 +2742,93 @@ describe('UI component render checks', () => {
         providerStatuses={[strataProvider, unrelatedProvider]}
         policy={samplePolicy}
         workHoursOverride="auto"
-        runners={[
-          {
-            ...strataRunner,
-            strata: {
-              ...strataRunner.strata,
-              state: 'stopped',
-              bindStatus: 'not_listening',
-              lastError: null,
-              warnings: [],
-              autoStartEnabled: false,
-            },
-          },
-        ]}
         onChangeWorkHours={vi.fn(async () => {})}
         onRefreshAll={vi.fn(async () => {})}
-        onControlRunnerStrata={vi.fn(async () => {})}
-        onUpdateRunnerStrataConfig={vi.fn(async () => {})}
+        onOpenFleet={vi.fn()}
       />,
     );
-    expect(consoleHtml).toContain('Strata on CHRIS-DESKTOP');
-    expect(consoleHtml).toContain('Auto-start: OFF');
+    expect(consoleHtml).toContain('Strata');
+    expect(consoleHtml).toContain('runner: chris-desktop · instance: default');
+    expect(consoleHtml).toContain('Open in Fleet');
+
+    const fleetInstance: StrataInstanceDto = {
+      ...strataRunner.strata,
+      runnerId: 'chris-desktop',
+      hostname: 'CHRIS-DESKTOP',
+      instanceId: 'default',
+      displayName: 'Qwen4 35B',
+      state: 'running',
+      expectedAccess: 'local',
+      bindStatus: 'loopback_only',
+      bindOk: true,
+      healthOk: true,
+      modelsOk: true,
+      lastError: null,
+      warnings: [],
+    };
+    const fleetSample: StrataTelemetrySample = {
+      instanceId: 'default',
+      capturedAt: '2026-12-10T00:00:00.000Z',
+      state: 'running',
+      modelId: 'qwen4-35b-a3b',
+      gpu: {
+        name: 'RTX 4090',
+        loadPct: 72,
+        vramUsedMb: 18432,
+        vramTotalMb: 24576,
+      },
+      memoryUsedMb: 32768,
+      memoryTotalMb: 65536,
+      decodeTokensPerSec: 48.2,
+      prefillTokensPerSec: 310.5,
+      contextTokens: 16384,
+      contextWindowTokens: 262144,
+    };
+    const fleetReq: StrataRequestRecord = {
+      requestId: 'req-1',
+      runnerId: 'chris-desktop',
+      instanceId: 'default',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      model: 'qwen4-35b-a3b',
+      httpStatus: 200,
+      durationMs: 1240,
+      promptTokens: 500,
+      outputTokens: 120,
+      decodeTokensPerSec: 48.2,
+      startedAt: '2026-12-10T00:00:00.000Z',
+      finishedAt: '2026-12-10T00:00:01.240Z',
+    };
+
+    const overviewHtml = renderToStaticMarkup(
+      <StrataFleetOverview
+        instances={[fleetInstance]}
+        loading={false}
+        error={null}
+        latestSampleFor={() => fleetSample}
+        latestRequestFor={() => fleetReq}
+        onControl={vi.fn(async () => {})}
+        onUpdateConfig={vi.fn(async () => {})}
+        onSelect={vi.fn()}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+    expect(overviewHtml).toContain('Qwen4 35B');
+    expect(overviewHtml).toContain('CHRIS-DESKTOP');
+
+    const detailHtml = renderToStaticMarkup(
+      <StrataMonitorDetail
+        instance={fleetInstance}
+        samples={[fleetSample]}
+        requests={[fleetReq]}
+        onControl={vi.fn(async () => {})}
+        onUpdateConfig={vi.fn(async () => {})}
+        onBack={vi.fn()}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+    expect(detailHtml).toContain('Qwen4 35B');
+    expect(detailHtml).toContain('qwen4-35b-a3b');
   });
 });
 
