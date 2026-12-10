@@ -273,6 +273,8 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
 
     let externalSessionId: string | null = request.externalSessionId ?? null;
     let latestUsage: TurnUsageSummary | undefined;
+    let lastStepContextTokens: number | null = null;
+    let reportedContextWindowTokens: number | null = null;
     let emittedUsage = false;
     let errorMessage: string | null = null;
     let sawStepDeltas = false;
@@ -320,7 +322,50 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
       });
     };
 
-    const recordUsage = (raw: unknown) => {
+    const deriveStepContextTokens = (rec: JsonRecord, usage: TurnUsageSummary): number | null => {
+      const reportedContextTokens = rec.contextTokens ?? rec.context_tokens;
+      if (typeof reportedContextTokens === 'number' && Number.isFinite(reportedContextTokens)) {
+        return Math.max(0, Math.floor(reportedContextTokens));
+      }
+      if (usage.inputTokens > 0 || usage.cacheReadTokens > 0) {
+        // Anthropic-style APIs report uncached input_tokens separately from cache_read_tokens;
+        // OpenAI/Copilot APIs already include cached tokens in input_tokens.
+        return usage.cacheReadTokens > usage.inputTokens
+          ? usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
+          : usage.inputTokens + usage.cacheWriteTokens;
+      }
+      return null;
+    };
+
+    const emitUsageOnce = () => {
+      if (!latestUsage || emittedUsage) {
+        return;
+      }
+      emittedUsage = true;
+      emit({
+        type: 'usage_recorded',
+        sessionId: request.sessionId,
+        turnId: request.turnId,
+        accountId: request.accountId,
+        harness: this.harness,
+        tier: request.tier,
+        model: request.model,
+        inputTokens: latestUsage.inputTokens,
+        outputTokens: latestUsage.outputTokens,
+        cacheReadTokens: latestUsage.cacheReadTokens,
+        cacheWriteTokens: latestUsage.cacheWriteTokens,
+        ...(latestUsage.contextTokens !== undefined
+          ? { contextTokens: latestUsage.contextTokens }
+          : {}),
+        ...(latestUsage.contextWindowTokens !== undefined
+          ? { contextWindowTokens: latestUsage.contextWindowTokens }
+          : {}),
+        estimatedCostUsd: latestUsage.estimatedCostUsd,
+        timestamp: new Date().toISOString(),
+      });
+    };
+
+    const recordUsage = (raw: unknown, opts: { isStep: boolean }) => {
       const rec = asRecord(raw);
       if (!rec) return;
       const usage: TurnUsageSummary = {
@@ -344,14 +389,6 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
         return;
       }
 
-      // Context-window fill: use harness-reported values when present, otherwise derive
-      // from the prompt-side tokens (input + cache read + cache write).
-      const reportedContextTokens = rec.contextTokens ?? rec.context_tokens;
-      if (typeof reportedContextTokens === 'number' && Number.isFinite(reportedContextTokens)) {
-        usage.contextTokens = Math.max(0, Math.floor(reportedContextTokens));
-      } else if (usage.inputTokens > 0) {
-        usage.contextTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
-      }
       const reportedContextWindow =
         rec.contextWindow ?? rec.context_window ?? rec.maxContextTokens ?? rec.max_context_tokens;
       if (
@@ -359,32 +396,34 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
         Number.isFinite(reportedContextWindow) &&
         reportedContextWindow > 0
       ) {
-        usage.contextWindowTokens = Math.floor(reportedContextWindow);
+        reportedContextWindowTokens = Math.floor(reportedContextWindow);
+      }
+
+      if (opts.isStep) {
+        const stepContext = deriveStepContextTokens(rec, usage);
+        if (stepContext !== null) {
+          lastStepContextTokens = stepContext;
+        }
+      } else if (lastStepContextTokens === null) {
+        const reportedContextTokens = rec.contextTokens ?? rec.context_tokens;
+        if (typeof reportedContextTokens === 'number' && Number.isFinite(reportedContextTokens)) {
+          usage.contextTokens = Math.max(0, Math.floor(reportedContextTokens));
+        } else if (!sawAnyTool) {
+          const singleStepContext = deriveStepContextTokens(rec, usage);
+          if (singleStepContext !== null) {
+            usage.contextTokens = singleStepContext;
+          }
+        }
+      }
+
+      if (lastStepContextTokens !== null) {
+        usage.contextTokens = lastStepContextTokens;
+      }
+      if (reportedContextWindowTokens !== null) {
+        usage.contextWindowTokens = reportedContextWindowTokens;
       }
 
       latestUsage = usage;
-      if (!emittedUsage) {
-        emittedUsage = true;
-        emit({
-          type: 'usage_recorded',
-          sessionId: request.sessionId,
-          turnId: request.turnId,
-          accountId: request.accountId,
-          harness: this.harness,
-          tier: request.tier,
-          model: request.model,
-          inputTokens: usage.inputTokens,
-          outputTokens: usage.outputTokens,
-          cacheReadTokens: usage.cacheReadTokens,
-          cacheWriteTokens: usage.cacheWriteTokens,
-          ...(usage.contextTokens !== undefined ? { contextTokens: usage.contextTokens } : {}),
-          ...(usage.contextWindowTokens !== undefined
-            ? { contextWindowTokens: usage.contextWindowTokens }
-            : {}),
-          estimatedCostUsd: usage.estimatedCostUsd,
-          timestamp: new Date().toISOString(),
-        });
-      }
     };
 
     return {
@@ -476,7 +515,14 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
           }
           commitCurrentStep();
           if (data.usage ?? root.usage) {
-            recordUsage(data.usage ?? root.usage);
+            recordUsage(data.usage ?? root.usage, { isStep: true });
+          }
+          return;
+        }
+
+        if (type === 'assistant.usage') {
+          if (data.usage ?? root.usage ?? data.inputTokens ?? data.input_tokens) {
+            recordUsage(data.usage ?? root.usage ?? data, { isStep: true });
           }
           return;
         }
@@ -578,8 +624,9 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
         }
 
         if (type === 'result' || type === 'session.usage' || type === 'usage') {
-          if (data.usage ?? root.usage ?? root.inputTokens ?? root.input_tokens) {
-            recordUsage(data.usage ?? root.usage ?? data);
+          if (data.usage ?? root.usage ?? root.inputTokens ?? root.input_tokens ?? data.inputTokens ?? data.input_tokens) {
+            recordUsage(data.usage ?? root.usage ?? data, { isStep: false });
+            emitUsageOnce();
           }
           const content =
             asString(data.content) ?? asString(data.result) ?? asString(root.result);

@@ -175,4 +175,28 @@ describe('context-usage helpers', () => {
       nativeBreakdown,
     );
   });
+
+  it('ignores live SSE contextTokens and oversized breakdown exceeding contextWindowTokens', () => {
+    const prev = makeUsage({ currentContextTokens: 45_000, contextWindowTokens: 1_048_576 });
+    const next = applyUsageEventToContextUsage(prev, {
+      type: 'usage_recorded',
+      sessionId: 's1',
+      turnId: 't2',
+      timestamp: '2026-12-08T12:05:00.000Z',
+      accountId: 'agy',
+      harness: 'agy',
+      tier: 'high',
+      model: 'gemini-3.1-pro',
+      inputTokens: 17_010_000,
+      outputTokens: 5_000,
+      contextTokens: 17_010_000,
+      contextWindowTokens: 1_048_576,
+      contextBreakdown: {
+        source: 'estimated',
+        items: [{ key: 'system_prompt', label: 'System Prompt & Tools', tokens: 17_000_000 }],
+      },
+    });
+    expect(next.currentContextTokens).toBe(45_000);
+    expect(next.contextBreakdown).toBeNull();
+  });
 });

@@ -50,6 +50,11 @@ import {
 import { parseUnifiedDiff } from '../utils/diff';
 import { formatRelativeTime, formatUsd } from '../utils/format';
 import { ImageLightbox } from './AttachmentImage';
+import {
+  ContextBreakdownBar,
+  ContextBreakdownList,
+  getContextBreakdownDisplay,
+} from './ContextBreakdown';
 import { MarkdownContent } from './MarkdownContent';
 
 export function isScreenshotArtifact(artifact: Pick<SessionArtifactDto, 'kind' | 'content'>): boolean {
@@ -1404,19 +1409,6 @@ export function SideDrawer({
   );
 }
 
-const CONTEXT_BREAKDOWN_COLORS: Record<string, string> = {
-  system_prompt: 'bg-slate-400',
-  system_tools: 'bg-indigo-400',
-  mcp_tools: 'bg-violet-400',
-  repo_instructions: 'bg-sky-400',
-  memory: 'bg-emerald-400',
-  skills: 'bg-amber-400',
-  project_context: 'bg-cyan-400',
-  messages: 'bg-blue-400',
-  tool_io: 'bg-orange-400',
-  buffer: 'bg-zinc-500',
-};
-
 function ContextUsageCard({ usage }: { usage: SessionContextUsage }) {
   const ratio = contextUsageFillRatio(usage);
   const tone = contextUsageTone(usage);
@@ -1427,12 +1419,12 @@ function ContextUsageCard({ usage }: { usage: SessionContextUsage }) {
     usage.totalCacheReadTokens +
     usage.totalCacheWriteTokens;
   const breakdown = usage.contextBreakdown ?? null;
-  const visibleBreakdownItems = (breakdown?.items ?? []).filter((item) => item.tokens > 0);
-  const breakdownSum = visibleBreakdownItems.reduce((sum, item) => sum + item.tokens, 0);
-  const breakdownDenom =
-    usage.contextWindowTokens && usage.contextWindowTokens > 0
-      ? usage.contextWindowTokens
-      : Math.max(1, usage.currentContextTokens, breakdownSum);
+  const { items: visibleBreakdownItems, denominator: breakdownDenom } =
+    getContextBreakdownDisplay(
+      breakdown,
+      usage.currentContextTokens,
+      usage.contextWindowTokens,
+    );
 
   return (
     <div
@@ -1466,24 +1458,11 @@ function ContextUsageCard({ usage }: { usage: SessionContextUsage }) {
         )}
       </div>
       {visibleBreakdownItems.length > 0 ? (
-        <div
-          className={`mt-1 flex h-2 w-full overflow-hidden rounded-full ${toneClasses.track}`}
-          data-testid="context-breakdown-bar"
-        >
-          {visibleBreakdownItems.map((item) => {
-            const pct = Math.max(0.5, (item.tokens / breakdownDenom) * 100);
-            const colorClass = CONTEXT_BREAKDOWN_COLORS[item.key] ?? 'bg-slate-400';
-            const title = `${item.label}: ${formatContextTokens(item.tokens)}${item.detail ? ` (${item.detail})` : ''}`;
-            return (
-              <div
-                key={item.key}
-                className={`h-full ${colorClass} transition-all`}
-                style={{ width: `${Math.min(100, pct)}%` }}
-                title={title}
-              />
-            );
-          })}
-        </div>
+        <ContextBreakdownBar
+          items={visibleBreakdownItems}
+          denominator={breakdownDenom}
+          trackClassName={`mt-1 h-2 ${toneClasses.track}`}
+        />
       ) : (
         <div className={`mt-1 h-1.5 w-full overflow-hidden rounded-full ${toneClasses.track}`}>
           <div
@@ -1499,44 +1478,12 @@ function ContextUsageCard({ usage }: { usage: SessionContextUsage }) {
       )}
 
       {visibleBreakdownItems.length > 0 && (
-        <div
-          className="mt-2.5 space-y-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2"
-          data-testid="context-breakdown-list"
-        >
-          <div className="flex items-center justify-between pb-0.5 text-[10px] text-[var(--text-muted)]">
-            <span>Breakdown</span>
-            <span
-              className="rounded px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
-              title={
-                breakdown?.source === 'native'
-                  ? 'Exact breakdown reported by harness /context'
-                  : 'Estimated from prompt segments (~4 chars/token)'
-              }
-            >
-              {breakdown?.source === 'native' ? 'exact' : 'est.'}
-            </span>
-          </div>
-          {visibleBreakdownItems.map((item) => {
-            const colorClass = CONTEXT_BREAKDOWN_COLORS[item.key] ?? 'bg-slate-400';
-            const pct = Math.round((item.tokens / breakdownDenom) * 100);
-            return (
-              <div
-                key={item.key}
-                className="flex items-center justify-between gap-2 text-[10px]"
-                title={item.detail ?? item.label}
-              >
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className={`h-2 w-2 shrink-0 rounded-full ${colorClass}`} />
-                  <span className="truncate text-[var(--text-secondary)]">{item.label}</span>
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5 font-mono text-[var(--text-primary)]">
-                  <span>{formatContextTokens(item.tokens)}</span>
-                  <span className="w-7 text-right text-[var(--text-muted)]">{pct}%</span>
-                </div>
-              </div>
-            );
-          })}
-        </div>
+        <ContextBreakdownList
+          breakdown={breakdown}
+          items={visibleBreakdownItems}
+          denominator={breakdownDenom}
+          className="mt-2.5"
+        />
       )}
 
       <div className="mt-2.5 grid grid-cols-2 gap-1.5 text-[10px]">

@@ -139,4 +139,40 @@ describe('computeSessionContextUsage', () => {
     const usage = computeSessionContextUsage([withoutContext, withBreakdown]);
     expect(usage!.contextBreakdown).toEqual(breakdown);
   });
+
+  it('ignores impossible rows where contextTokens > contextWindowTokens and recovers gracefully', () => {
+    const validOlder = makeEntry({
+      id: 'ok-1',
+      createdAt: '2026-12-08T00:00:00.000Z',
+      modelId: 'gemini-3.1-pro',
+      contextTokens: 42_000,
+      contextWindowTokens: 1_048_576,
+    });
+    const inflatedNewer = makeEntry({
+      id: 'bad-1',
+      createdAt: '2026-12-08T01:00:00.000Z',
+      modelId: 'gemini-3.1-pro',
+      contextTokens: 17_010_000,
+      contextWindowTokens: 1_048_576,
+    });
+    const recoveredFromOlder = computeSessionContextUsage([inflatedNewer, validOlder]);
+    expect(recoveredFromOlder!.currentContextTokens).toBe(42_000);
+    expect(recoveredFromOlder!.contextWindowTokens).toBe(1_048_576);
+
+    // When all rows are inflated, fall back to 0 and drop oversized breakdown
+    const inflatedOnly = makeEntry({
+      id: 'bad-only',
+      createdAt: '2026-12-08T02:00:00.000Z',
+      modelId: 'gemini-3.1-pro',
+      contextTokens: 17_010_000,
+      contextWindowTokens: 1_048_576,
+      contextBreakdown: {
+        source: 'estimated',
+        items: [{ key: 'system_prompt', label: 'System Prompt & Tools', tokens: 17_000_000 }],
+      },
+    });
+    const recoveredZero = computeSessionContextUsage([inflatedOnly]);
+    expect(recoveredZero!.currentContextTokens).toBe(0);
+    expect(recoveredZero!.contextBreakdown).toBeNull();
+  });
 });

@@ -283,6 +283,11 @@ export function computeSessionContextUsage(
   for (let i = sorted.length - 1; i >= 0; i -= 1) {
     const entry = sorted[i]!;
     if (entry.contextTokens !== null && entry.contextTokens > 0) {
+      const entryWindow =
+        entry.contextWindowTokens ?? resolveModelContextWindow(entry.modelId);
+      if (entryWindow !== null && entry.contextTokens > entryWindow) {
+        continue;
+      }
       latestWithContext = entry;
       break;
     }
@@ -306,8 +311,25 @@ export function computeSessionContextUsage(
     latest.contextWindowTokens ??
     resolveModelContextWindow(latest.modelId);
 
+  const fallbackBreakdown =
+    latestWithContext?.contextBreakdown ?? latest.contextBreakdown ?? null;
+  let currentContextTokens = latestWithContext?.contextTokens ?? 0;
+  let contextBreakdown = fallbackBreakdown;
+
+  if (latestWithContext === null && fallbackBreakdown && fallbackBreakdown.items.length > 0) {
+    const breakdownSum = fallbackBreakdown.items.reduce((sum, item) => sum + item.tokens, 0);
+    if (
+      breakdownSum > 0 &&
+      (contextWindowTokens === null || breakdownSum <= contextWindowTokens)
+    ) {
+      currentContextTokens = breakdownSum;
+    } else if (contextWindowTokens !== null && breakdownSum > contextWindowTokens) {
+      contextBreakdown = null;
+    }
+  }
+
   return {
-    currentContextTokens: latestWithContext?.contextTokens ?? 0,
+    currentContextTokens,
     contextWindowTokens,
     lastInputTokens: latest.inputTokens,
     lastOutputTokens: latest.outputTokens,
@@ -322,7 +344,7 @@ export function computeSessionContextUsage(
     model: latest.modelId,
     providerId: latest.providerId,
     updatedAt: latest.createdAt,
-    contextBreakdown: latestWithContext?.contextBreakdown ?? latest.contextBreakdown ?? null,
+    contextBreakdown,
   };
 }
 

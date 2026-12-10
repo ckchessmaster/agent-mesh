@@ -419,12 +419,16 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
             };
 
             // Context-window fill: prefer harness-reported values, otherwise derive
-            // from prompt-side tokens (input + cache read + cache write).
+            // from input_tokens on single-step turns only. OpenAI Responses API
+            // input_tokens already includes cached_input_tokens, so never add
+            // cacheReadTokens. For multi-step tool turns without an explicit
+            // context_tokens field, leave contextTokens undefined rather than
+            // reporting cumulative turn totals.
             const reportedContextTokens = usageRec.contextTokens ?? usageRec.context_tokens;
             if (typeof reportedContextTokens === 'number' && Number.isFinite(reportedContextTokens)) {
               usage.contextTokens = Math.max(0, Math.floor(reportedContextTokens));
-            } else if (usage.inputTokens > 0) {
-              usage.contextTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+            } else if (!sawAnyTool && usage.inputTokens > 0) {
+              usage.contextTokens = usage.inputTokens;
             }
             const reportedContextWindow =
               usageRec.contextWindow ??

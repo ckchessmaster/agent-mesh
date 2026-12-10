@@ -2723,6 +2723,20 @@ export class SessionOrchestrator {
           contextUsageFields.contextTokens,
           result.usage?.contextBreakdown,
         );
+        const estimatedContextTokens =
+          contextUsageFields.contextTokens === null &&
+          contextBreakdown &&
+          contextBreakdown.items.length > 0
+            ? (() => {
+                const sum = contextBreakdown.items.reduce((acc, item) => acc + item.tokens, 0);
+                if (sum <= 0) return null;
+                return contextUsageFields.contextWindowTokens !== null
+                  ? Math.min(sum, contextUsageFields.contextWindowTokens)
+                  : sum;
+              })()
+            : null;
+        const effectiveContextTokens =
+          contextUsageFields.contextTokens ?? estimatedContextTokens;
 
         await this.deps.usageStore.record({
           sessionId: session.id,
@@ -2733,7 +2747,7 @@ export class SessionOrchestrator {
           outputTokens,
           cacheReadTokens: result.usage?.cacheReadTokens ?? 0,
           cacheWriteTokens: result.usage?.cacheWriteTokens ?? 0,
-          contextTokens: contextUsageFields.contextTokens,
+          contextTokens: effectiveContextTokens,
           contextWindowTokens: contextUsageFields.contextWindowTokens,
           contextBreakdown,
           costUsd,
@@ -2755,7 +2769,7 @@ export class SessionOrchestrator {
           outputTokens,
           cacheReadTokens: result.usage?.cacheReadTokens,
           cacheWriteTokens: result.usage?.cacheWriteTokens,
-          contextTokens: contextUsageFields.contextTokens ?? undefined,
+          contextTokens: effectiveContextTokens ?? undefined,
           contextWindowTokens: contextUsageFields.contextWindowTokens ?? undefined,
           contextBreakdown: contextBreakdown ?? undefined,
           estimatedCostUsd: costUsd,
@@ -3241,7 +3255,7 @@ export class SessionOrchestrator {
     usage: TurnUsageSummary | undefined,
   ): { contextTokens: number | null; contextWindowTokens: number | null } {
     const reported = usage?.contextTokens;
-    const contextTokens =
+    let contextTokens =
       typeof reported === 'number' && Number.isFinite(reported) && reported >= 0
         ? Math.floor(reported)
         : null;
@@ -3249,6 +3263,13 @@ export class SessionOrchestrator {
       reported: usage?.contextWindowTokens ?? null,
       providerOverride: provider.contextWindowTokens ?? null,
     });
+    if (
+      contextTokens !== null &&
+      contextWindowTokens !== null &&
+      contextTokens > contextWindowTokens
+    ) {
+      contextTokens = null;
+    }
     return { contextTokens, contextWindowTokens };
   }
 

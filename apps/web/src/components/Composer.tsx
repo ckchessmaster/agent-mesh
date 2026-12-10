@@ -43,6 +43,11 @@ import {
 } from '../utils/composer';
 import { formatUsd } from '../utils/format';
 import {
+  ContextBreakdownBar,
+  ContextBreakdownList,
+  getContextBreakdownDisplay,
+} from './ContextBreakdown';
+import {
   contextUsageFillRatio,
   contextUsageTone,
   formatContextTokens,
@@ -77,6 +82,7 @@ export interface ComposerProps {
   onToggleComputerUse?: (enabled: boolean) => Promise<void>;
   onChangeRequiredLabels?: (labels: string[]) => Promise<void>;
   onCancel: () => Promise<void>;
+  initialContextMenuOpen?: boolean;
 }
 
 const MODE_CHIPS: Array<{
@@ -256,6 +262,7 @@ export function Composer({
   onToggleComputerUse,
   onChangeRequiredLabels,
   onCancel,
+  initialContextMenuOpen = false,
 }: ComposerProps) {
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
@@ -266,7 +273,7 @@ export function Composer({
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [labelsMenuOpen, setLabelsMenuOpen] = useState(false);
-  const [contextMenuOpen, setContextMenuOpen] = useState(false);
+  const [contextMenuOpen, setContextMenuOpen] = useState(initialContextMenuOpen);
   const [sendMenuOpen, setSendMenuOpen] = useState(false);
   const [labelInput, setLabelInput] = useState('');
   const [savingLabels, setSavingLabels] = useState(false);
@@ -519,6 +526,14 @@ export function Composer({
       contextUsage.totalCacheReadTokens +
       contextUsage.totalCacheWriteTokens
     : 0;
+  const contextBreakdown = contextUsage?.contextBreakdown ?? null;
+  const { items: contextBreakdownItems, denominator: contextBreakdownDenom } = contextUsage
+    ? getContextBreakdownDisplay(
+        contextBreakdown,
+        contextUsage.currentContextTokens,
+        contextUsage.contextWindowTokens,
+      )
+    : { items: [], denominator: 1 };
   const sessionProjectLabels =
     projects.find((p) => p.id === session.projectId)?.requiredLabels ?? [];
   const sessionLabels = session.requiredLabels ?? [];
@@ -987,7 +1002,10 @@ export function Composer({
           )}
 
           {contextMenuOpen && hasContextUsage(contextUsage) && contextUsage && (
-            <div className="absolute bottom-full right-0 z-30 mb-2 w-72 max-w-[calc(100vw-1.25rem)] overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 shadow-2xl">
+            <div
+              className="absolute bottom-full right-0 z-30 mb-2 w-80 max-w-[calc(100vw-1.25rem)] overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 shadow-2xl"
+              data-testid="composer-context-popover"
+            >
               <div className="mb-2 flex items-center justify-between gap-2">
                 <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                   Context Usage
@@ -1012,7 +1030,13 @@ export function Composer({
                   </span>
                 )}
               </div>
-              {contextRatio !== null ? (
+              {contextBreakdownItems.length > 0 ? (
+                <ContextBreakdownBar
+                  items={contextBreakdownItems}
+                  denominator={contextBreakdownDenom}
+                  trackClassName={`mb-2.5 h-2 ${contextClasses.track}`}
+                />
+              ) : contextRatio !== null ? (
                 <div className={`mb-3 h-1.5 w-full overflow-hidden rounded-full ${contextClasses.track}`}>
                   <div
                     className={`h-full rounded-full ${contextClasses.fill}`}
@@ -1021,6 +1045,15 @@ export function Composer({
                 </div>
               ) : (
                 <div className="mb-3" />
+              )}
+
+              {contextBreakdownItems.length > 0 && (
+                <ContextBreakdownList
+                  breakdown={contextBreakdown}
+                  items={contextBreakdownItems}
+                  denominator={contextBreakdownDenom}
+                  className="mb-2.5"
+                />
               )}
 
               <div className="grid grid-cols-2 gap-1.5 text-[10px]">

@@ -658,6 +658,37 @@ describe('UI component render checks', () => {
     expect(breakdownHtml).toContain('Messages');
     expect(breakdownHtml).not.toContain('Skills');
 
+    const composerPopoverHtml = renderToStaticMarkup(
+      <Composer
+        session={sampleSession}
+        providerStatuses={[sampleProviderStatus]}
+        isRunning={false}
+        initialContextMenuOpen={true}
+        contextUsage={{
+          ...contextUsage,
+          contextBreakdown: {
+            source: 'native',
+            items: [
+              { key: 'system_prompt', label: 'System Prompt', tokens: 3_200 },
+              { key: 'mcp_tools', label: 'MCP Tools', tokens: 4_800, detail: 'agentmesh-memory' },
+              { key: 'messages', label: 'Messages', tokens: 12_000 },
+            ],
+          },
+        }}
+        onSend={vi.fn(async () => {})}
+        onChangeMode={vi.fn(async () => {})}
+        onChangeRouting={vi.fn(async () => {})}
+        onToggleHomelab={vi.fn(async () => {})}
+        onCancel={vi.fn(async () => {})}
+      />,
+    );
+    expect(composerPopoverHtml).toContain('data-testid="composer-context-popover"');
+    expect(composerPopoverHtml).toContain('data-testid="context-breakdown-bar"');
+    expect(composerPopoverHtml).toContain('data-testid="context-breakdown-list"');
+    expect(composerPopoverHtml).toContain('System Prompt');
+    expect(composerPopoverHtml).toContain('MCP Tools');
+    expect(composerPopoverHtml).toContain('Messages');
+
     const modalHtml = renderToStaticMarkup(
       <NewSessionModal
         projects={[]}

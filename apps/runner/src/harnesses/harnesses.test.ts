@@ -369,8 +369,7 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       cacheReadTokens: 200,
       cacheWriteTokens: 0,
       estimatedCostUsd: 0,
-      // Derived from prompt-side tokens when the harness reports no explicit context fill
-      contextTokens: 1100,
+      // Multi-step tool turn without explicit context_tokens leaves contextTokens undefined
       contextBreakdown: expect.objectContaining({
         source: 'estimated',
         items: expect.any(Array),
@@ -2699,5 +2698,114 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     });
     expect(claudeInv.env.API_TIMEOUT_MS).toBe('180000');
     expect(claudeInv.env.ANTHROPIC_BASE_URL).toBe('http://my-workstation:8080');
+  });
+
+  it('prevents contextTokens inflation and cache-read double-counting across agy, copilot, and codex adapters', () => {
+    const executor = new HarnessTurnExecutor({ stateRoot: stateDir });
+
+    // 1. Agy: preserves lastStepContextTokens from step_update (without double-counting
+    // cacheReadTokens on Gemini/OpenAI-style input_tokens) even when result reports cumulative totals.
+    const agyParser = executor.getAdapter('agy').createOutputParser({
+      request: makeTurnRequest(worktreeDir, { harness: 'agy' }),
+      emit: () => {},
+      messageId: 'msg-agy-ctx',
+    });
+    for (const ev of [
+      {
+        event: 'step_update',
+        step_update: {
+          step_type: 'agent_response',
+          text_delta: 'Running tool...',
+          state: 'DONE',
+          usage: { input_tokens: 10_000, cache_read_tokens: 6_000, output_tokens: 100 },
+        },
+      },
+      {
+        event: 'step_update',
+        step_update: { step_type: 'tool', step_id: 't1', tool_name: 'bash', state: 'DONE' },
+      },
+      {
+        event: 'step_update',
+        step_update: {
+          step_type: 'agent_response',
+          text_delta: 'Done.',
+          state: 'DONE',
+          usage: { input_tokens: 14_500, cache_read_tokens: 9_000, output_tokens: 200 },
+        },
+      },
+      {
+        event: 'result',
+        usage: { input_tokens: 17_010_000, cache_read_tokens: 12_000_000, output_tokens: 5_000 },
+      },
+    ]) {
+      agyParser.feedStdoutLine(JSON.stringify(ev));
+    }
+    const agySummary = agyParser.finalize(0, null);
+    expect(agySummary.usage?.contextTokens).toBe(14_500);
+    expect(agySummary.usage?.inputTokens).toBe(17_010_000);
+
+    // 2. Copilot: preserves lastStepContextTokens from assistant.message / assistant.usage
+    // and leaves contextTokens undefined when sawAnyTool is true without per-step usage.
+    const copilotEvents: RunnerTurnEvent[] = [];
+    const copilotParser = executor.getAdapter('copilot').createOutputParser({
+      request: makeTurnRequest(worktreeDir, { harness: 'copilot' }),
+      emit: (e) => copilotEvents.push(e),
+      messageId: 'msg-cop-ctx',
+    });
+    for (const ev of [
+      {
+        type: 'assistant.message',
+        data: { content: 'Step 1', usage: { inputTokens: 8_000, cacheReadTokens: 5_000, outputTokens: 50 } },
+      },
+      { type: 'tool.execution_start', data: { toolCallId: 'c1', toolName: 'view' } },
+      { type: 'tool.execution_complete', data: { toolCallId: 'c1', toolName: 'view', success: true } },
+      {
+        type: 'assistant.usage',
+        data: { inputTokens: 12_200, cacheReadTokens: 8_000, outputTokens: 120 },
+      },
+      {
+        type: 'session.usage',
+        data: { inputTokens: 250_000, cacheReadTokens: 180_000, outputTokens: 2_000 },
+      },
+    ]) {
+      copilotParser.feedStdoutLine(JSON.stringify(ev));
+    }
+    const copilotSummary = copilotParser.finalize(0, null);
+    expect(copilotSummary.usage?.contextTokens).toBe(12_200);
+    expect(copilotEvents.find((e) => e.type === 'usage_recorded')).toMatchObject({
+      contextTokens: 12_200,
+      inputTokens: 250_000,
+    });
+
+    const copilotNoStepParser = executor.getAdapter('copilot').createOutputParser({
+      request: makeTurnRequest(worktreeDir, { harness: 'copilot' }),
+      emit: () => {},
+      messageId: 'msg-cop-nostep',
+    });
+    for (const ev of [
+      { type: 'tool.execution_start', data: { toolCallId: 'c1', toolName: 'bash' } },
+      { type: 'tool.execution_complete', data: { toolCallId: 'c1', toolName: 'bash', success: true } },
+      { type: 'result', data: { usage: { inputTokens: 95_000, cacheReadTokens: 70_000, outputTokens: 900 } } },
+    ]) {
+      copilotNoStepParser.feedStdoutLine(JSON.stringify(ev));
+    }
+    expect(copilotNoStepParser.finalize(0, null).usage?.contextTokens).toBeUndefined();
+
+    // 3. Codex: single-step turn derives contextTokens = inputTokens without adding cached_input_tokens
+    const codexSingleParser = executor.getAdapter('codex').createOutputParser({
+      request: makeTurnRequest(worktreeDir, { harness: 'codex' }),
+      emit: () => {},
+      messageId: 'msg-codex-single',
+    });
+    codexSingleParser.feedStdoutLine(
+      JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Hi' } }),
+    );
+    codexSingleParser.feedStdoutLine(
+      JSON.stringify({
+        type: 'turn.completed',
+        usage: { input_tokens: 9_000, cached_input_tokens: 4_000, output_tokens: 120 },
+      }),
+    );
+    expect(codexSingleParser.finalize(0, null).usage?.contextTokens).toBe(9_000);
   });
 });
