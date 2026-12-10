@@ -69,6 +69,7 @@ export interface ComposerProps {
     attachments: Attachment[];
     mode: SessionMode;
     routingOverride: string | null;
+    sendNow?: boolean;
   }) => Promise<void>;
   onChangeMode: (mode: SessionMode) => Promise<void>;
   onChangeRouting: (routingOverride: string | null) => Promise<void>;
@@ -218,6 +219,22 @@ export function buildSlashMenuOptions(
   return Array.from(byCommand.values());
 }
 
+export function shouldSendNowOnKeyDown(
+  e: {
+    key: string;
+    shiftKey: boolean;
+    ctrlKey: boolean;
+    metaKey: boolean;
+    isComposing?: boolean;
+  },
+  isRunning: boolean,
+): boolean {
+  if (e.key !== 'Enter' || e.shiftKey || e.isComposing) {
+    return false;
+  }
+  return isRunning && (e.ctrlKey || e.metaKey);
+}
+
 export function Composer({
   session,
   providerStatuses,
@@ -250,6 +267,7 @@ export function Composer({
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [labelsMenuOpen, setLabelsMenuOpen] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
+  const [sendMenuOpen, setSendMenuOpen] = useState(false);
   const [labelInput, setLabelInput] = useState('');
   const [savingLabels, setSavingLabels] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -257,6 +275,7 @@ export function Composer({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const sendMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Auto-resize textarea on text changes and container resizes
   useEffect(() => {
@@ -273,14 +292,18 @@ export function Composer({
     return () => observer.disconnect();
   }, [text]);
 
-  // Close model, labels & context menus on outside pointerdown / Escape
+  // Close model, labels, context & send menus on outside pointerdown / Escape
   useEffect(() => {
-    if (!modelMenuOpen && !labelsMenuOpen && !contextMenuOpen) return;
+    if (!modelMenuOpen && !labelsMenuOpen && !contextMenuOpen && !sendMenuOpen) return;
     const onDocPointerDown = (e: PointerEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (menuRef.current && !menuRef.current.contains(target)) {
         setModelMenuOpen(false);
         setLabelsMenuOpen(false);
         setContextMenuOpen(false);
+      }
+      if (sendMenuRef.current && !sendMenuRef.current.contains(target)) {
+        setSendMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -288,6 +311,7 @@ export function Composer({
         setModelMenuOpen(false);
         setLabelsMenuOpen(false);
         setContextMenuOpen(false);
+        setSendMenuOpen(false);
       }
     };
     document.addEventListener('pointerdown', onDocPointerDown);
@@ -296,7 +320,13 @@ export function Composer({
       document.removeEventListener('pointerdown', onDocPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [modelMenuOpen, labelsMenuOpen, contextMenuOpen]);
+  }, [modelMenuOpen, labelsMenuOpen, contextMenuOpen, sendMenuOpen]);
+
+  useEffect(() => {
+    if (!isRunning) {
+      setSendMenuOpen(false);
+    }
+  }, [isRunning]);
 
   // Cleanup preview object URLs on unmount
   const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
@@ -383,9 +413,10 @@ export function Composer({
 
   const canSend = (text.trim().length > 0 || readyAttachments.length > 0) && !uploadingAny && !sending;
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (options?: { sendNow?: boolean }) => {
     if (!canSend) return;
     const content = text.trim() || '(Attached screenshot)';
+    setSendMenuOpen(false);
 
     setSending(true);
     try {
@@ -394,6 +425,7 @@ export function Composer({
         attachments: readyAttachments,
         mode: normalizedMode,
         routingOverride: session.routingOverride,
+        ...(options?.sendNow ? { sendNow: true } : {}),
       });
       setText('');
       setPendingAttachments((prev) => {
@@ -462,7 +494,17 @@ export function Composer({
 
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      void handleSubmit();
+      const shouldSendNow = shouldSendNowOnKeyDown(
+        {
+          key: e.key,
+          shiftKey: e.shiftKey,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          isComposing: e.nativeEvent.isComposing,
+        },
+        isRunning,
+      );
+      void handleSubmit(shouldSendNow ? { sendNow: true } : undefined);
     }
   };
 
@@ -1188,22 +1230,91 @@ export function Composer({
             </button>
           )}
 
-          <button
-            type="button"
-            disabled={!canSend}
-            onClick={() => void handleSubmit()}
-            className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 text-xs font-medium text-white shadow-sm transition hover:bg-indigo-500 active:scale-[0.98] disabled:opacity-40"
-            title={isRunning ? 'Queue steering prompt' : 'Send message'}
-          >
-            {sending ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Send className="h-4 w-4" />
-            )}
-            {isRunning && (
-              <span className="whitespace-nowrap text-[11px] font-semibold">Queue / Steer</span>
-            )}
-          </button>
+          {isRunning ? (
+            <div className="relative flex shrink-0 items-center" ref={sendMenuRef}>
+              <button
+                type="button"
+                disabled={!canSend}
+                onClick={() => void handleSubmit()}
+                className="inline-flex h-10 items-center gap-1.5 rounded-l-xl bg-indigo-600 pl-3 pr-2.5 text-xs font-medium text-white shadow-sm transition hover:bg-indigo-500 active:scale-[0.98] disabled:opacity-40"
+                title="Queue steering prompt (Enter)"
+              >
+                {sending ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Send className="h-4 w-4" />
+                )}
+                <span className="whitespace-nowrap text-[11px] font-semibold">Queue / Steer</span>
+              </button>
+              <button
+                type="button"
+                disabled={!canSend}
+                aria-label="Send options"
+                aria-haspopup="menu"
+                aria-expanded={sendMenuOpen}
+                onClick={() => setSendMenuOpen((prev) => !prev)}
+                className="inline-flex h-10 items-center justify-center rounded-r-xl border-l border-indigo-400/35 bg-indigo-600 px-2 text-white shadow-sm transition hover:bg-indigo-500 active:scale-[0.98] disabled:opacity-40"
+                title="More send options"
+              >
+                <ChevronDown className="h-3.5 w-3.5" />
+              </button>
+
+              {sendMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Send options"
+                  className="absolute bottom-full right-0 z-30 mb-2 w-64 max-w-[calc(100vw-1.25rem)] overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 shadow-2xl"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => void handleSubmit()}
+                    className="flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition hover:bg-[var(--bg-elevated)]"
+                  >
+                    <div>
+                      <div className="text-xs font-semibold text-[var(--text-primary)]">Queue</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">
+                        Queue after current turn
+                      </div>
+                    </div>
+                    <kbd className="shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                      Enter
+                    </kbd>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => void handleSubmit({ sendNow: true })}
+                    className="flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition hover:bg-[var(--bg-elevated)]"
+                  >
+                    <div>
+                      <div className="text-xs font-semibold text-indigo-400">Send now</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">
+                        Interrupt current turn and run immediately
+                      </div>
+                    </div>
+                    <kbd className="shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                      Ctrl/⌘+Enter
+                    </kbd>
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={!canSend}
+              onClick={() => void handleSubmit()}
+              className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 text-xs font-medium text-white shadow-sm transition hover:bg-indigo-500 active:scale-[0.98] disabled:opacity-40"
+              title="Send message"
+            >
+              {sending ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Send className="h-4 w-4" />
+              )}
+            </button>
+          )}
           </div>
         </div>
       </div>

@@ -687,6 +687,7 @@ export interface SendMessageResponse {
   turnId: string | null;
   session: SessionDto;
   slashCommand?: string;
+  interruptedPreviousTurn?: boolean;
 }
 
 export interface DiffResultDto {

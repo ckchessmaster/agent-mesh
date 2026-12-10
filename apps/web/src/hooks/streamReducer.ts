@@ -372,6 +372,13 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
       };
 
     case 'turn_cancelled':
+      if (state.activeTurnId !== null && state.activeTurnId !== event.turnId) {
+        return {
+          ...state,
+          cancelledTurnIds: recordCancelledTurnId(state.cancelledTurnIds, event.turnId),
+          seenEventIds,
+        };
+      }
       return {
         ...state,
         isStreaming: false,
@@ -383,7 +390,11 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         liveToolCalls: [],
         activity: [],
         cancelledTurnIds: recordCancelledTurnId(state.cancelledTurnIds, event.turnId),
-        lastError: event.reason ? `Cancelled: ${event.reason}` : null,
+        lastError: event.superseded
+          ? null
+          : event.reason
+            ? `Cancelled: ${event.reason}`
+            : null,
         seenEventIds,
       };
 

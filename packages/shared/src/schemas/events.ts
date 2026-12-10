@@ -142,6 +142,7 @@ export const TurnFailedEventSchema = BaseTurnEventSchema.extend({
 export const TurnCancelledEventSchema = BaseTurnEventSchema.extend({
   type: z.literal('turn_cancelled'),
   reason: z.string().optional(),
+  superseded: z.boolean().optional(),
 });
 
 export const ShipUpdatedEventSchema = BaseTurnEventSchema.extend({

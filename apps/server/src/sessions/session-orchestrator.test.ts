@@ -4644,4 +4644,314 @@ describe('Manual cancel lifecycle (no failover, queue clearing, send-now)', () =
 
     await app.close();
   });
+
+  it('POST /api/sessions/:id/messages with sendNow: true interrupts cleanly with superseded: true and preserves queuedPrompts FIFO', async () => {
+    const gate = createGate();
+    let firstDispatched!: () => void;
+    const firstDispatchedPromise = new Promise<void>((resolve) => {
+      firstDispatched = resolve;
+    });
+
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      if (input.prompt === 'First task') {
+        firstDispatched();
+        await gate.promise;
+        return {
+          type: 'turn_result',
+          requestId: 'req-1',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'cancelled',
+          errorCode: 'cancelled',
+          durationMs: 10,
+        };
+      }
+      return {
+        type: 'turn_result',
+        requestId: `req-${input.turnId}`,
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        assistantContent: `Done: ${input.prompt}`,
+        durationMs: 10,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Direct sendNow',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'spence-qwen',
+        initialMessage: 'First task',
+      },
+    });
+    const sessionId = sessRes.json().session.id;
+    await firstDispatchedPromise;
+
+    // Queue a prompt first so we can verify FIFO preservation
+    const queuedRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Queued later' },
+    });
+    expect(queuedRes.statusCode).toBe(202);
+
+    const events: Array<{ type: string; superseded?: boolean; kind?: string }> = [];
+    const unsub = app.ctx.sessionEventBus.subscribe(sessionId, (env) => {
+      events.push(env.event as { type: string; superseded?: boolean; kind?: string });
+    });
+
+    const sendNowPromise = app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Urgent message', sendNow: true },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    gate.release();
+    const sendNowRes = await sendNowPromise;
+    unsub();
+
+    expect(sendNowRes.statusCode).toBe(201);
+    const body = sendNowRes.json();
+    expect(body.queued).toBe(false);
+    expect(body.interruptedPreviousTurn).toBe(true);
+    expect(body.turnId).toBeTruthy();
+
+    const cancelledEvents = events.filter((e) => e.type === 'turn_cancelled');
+    expect(cancelledEvents).toHaveLength(1);
+    expect(cancelledEvents[0]?.superseded).toBe(true);
+    expect(events.some((e) => e.type === 'failover_notice')).toBe(false);
+    expect(events.some((e) => e.type === 'session_notice' && e.kind === 'info')).toBe(true);
+
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    await waitForDispatchCount(mockRunner, 3);
+
+    expect(mockRunner.dispatches.map((d) => d.input.prompt)).toEqual([
+      'First task',
+      'Urgent message',
+      'Queued later',
+    ]);
+
+    const detail = await fetchSessionDetail(app, sessionId);
+    expect(detail.session.queuedPrompts).toHaveLength(0);
+    expect(detail.session.status).toBe('idle');
+
+    await app.close();
+  });
+
+  it('sendNow waits for slow teardown (>5s) on maxConcurrentTurns: 1 provider without triggering pre_dispatch_fallback', async () => {
+    const teardownGate = createGate();
+    let firstDispatched!: () => void;
+    const firstDispatchedPromise = new Promise<void>((resolve) => {
+      firstDispatched = resolve;
+    });
+
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      if (input.prompt === 'Slow teardown task') {
+        firstDispatched();
+        await teardownGate.promise;
+        // Simulate runner teardown taking longer than the old 5s timeout
+        await new Promise((resolve) => setTimeout(resolve, 5_150));
+        return {
+          type: 'turn_result',
+          requestId: 'req-slow',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'cancelled',
+          errorCode: 'cancelled',
+          durationMs: 5_150,
+        };
+      }
+      return {
+        type: 'turn_result',
+        requestId: `req-${input.turnId}`,
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        assistantContent: `Done: ${input.prompt}`,
+        durationMs: 10,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    // Constrain primary provider to maxConcurrentTurns: 1 with a fallback configured
+    await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/spence-qwen',
+      headers,
+      payload: {
+        maxConcurrentTurns: 1,
+        fallbackProviderId: 'claude-sonnet',
+      },
+    });
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Slow teardown',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'spence-qwen',
+        initialMessage: 'Slow teardown task',
+      },
+    });
+    const sessionId = sessRes.json().session.id;
+    await firstDispatchedPromise;
+
+    const events: Array<{ type: string }> = [];
+    const unsub = app.ctx.sessionEventBus.subscribe(sessionId, (env) => {
+      events.push(env.event as { type: string });
+    });
+
+    const sendNowPromise = app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Follow-up after slow teardown', sendNow: true },
+    });
+    teardownGate.release();
+
+    const sendNowRes = await sendNowPromise;
+    unsub();
+
+    expect(sendNowRes.statusCode).toBe(201);
+    expect(sendNowRes.json().interruptedPreviousTurn).toBe(true);
+
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    await waitForDispatchCount(mockRunner, 2);
+
+    // Both turns ran on the primary provider with zero failover notices
+    expect(mockRunner.dispatches.map((d) => d.input.accountId)).toEqual([
+      'spence-qwen',
+      'spence-qwen',
+    ]);
+    expect(events.some((e) => e.type === 'failover_notice')).toBe(false);
+
+    await app.close();
+  }, 15_000);
+
+  it('cancelling during Strata auto-start does not record provider failure or trigger failover', async () => {
+    const strataGate = createGate();
+    let strataStartCalled!: () => void;
+    const strataStartPromise = new Promise<void>((resolve) => {
+      strataStartCalled = resolve;
+    });
+
+    const mockRunner = new MockRunnerDispatcher(async (input) => ({
+      type: 'turn_result',
+      requestId: `req-${input.turnId}`,
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      status: 'completed',
+      assistantContent: 'ok',
+      durationMs: 5,
+    }));
+
+    const strataRunnerInfo = {
+      runnerId: 'runner-strata-cancel',
+      hostname: 'desktop-strata',
+      role: 'local' as const,
+      priority: 100,
+      version: '3.0.0',
+      labels: [],
+      capabilities: ['claude' as const],
+      maxConcurrentTurns: 2,
+      activeTurnIds: [],
+      acceptingWork: true,
+      lastHeartbeatAt: new Date().toISOString(),
+      connectedAt: new Date().toISOString(),
+      strata: {
+        installed: true,
+        state: 'stopped' as const,
+        preset: 'qwen4',
+        port: 18080,
+        host: '127.0.0.1',
+        bindOk: false,
+        autoStartEnabled: true,
+        idleStopMinutes: 30,
+        lastError: null,
+        activeTurns: 0,
+      },
+    };
+    mockRunner.findStrataRunnerForBaseUrl = (baseUrl) =>
+      baseUrl?.includes('18080') ? strataRunnerInfo : null;
+    mockRunner.controlStrata = async () => {
+      strataStartCalled();
+      await strataGate.promise;
+      throw new Error('Strata start aborted by cancel');
+    };
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    await app.ctx.providerStore.create({
+      id: 'strata-qwen-cancel',
+      name: 'Strata Qwen Cancel',
+      kind: 'custom',
+      harnessType: 'codex',
+      baseUrl: 'http://127.0.0.1:18080/v1',
+      modelId: 'qwen4-35b-a3b',
+      fallbackProviderId: 'openrouter-deepseek',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Strata cancel',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'strata-qwen-cancel',
+        initialMessage: 'Start strata then cancel',
+      },
+    });
+    const sessionId = sessRes.json().session.id;
+    await strataStartPromise;
+
+    const events: Array<{ type: string }> = [];
+    const unsub = app.ctx.sessionEventBus.subscribe(sessionId, (env) => {
+      events.push(env.event as { type: string });
+    });
+
+    await app.ctx.sessionOrchestrator.cancelActiveTurn(sessionId, 'Cancelled during strata start');
+    strataGate.release();
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    unsub();
+
+    expect(events.some((e) => e.type === 'failover_notice')).toBe(false);
+    expect(mockRunner.dispatches).toHaveLength(0);
+    const provider = await app.ctx.providerStore.getById('strata-qwen-cancel');
+    expect(provider?.healthState).toBe('healthy');
+
+    await app.close();
+  });
 });
