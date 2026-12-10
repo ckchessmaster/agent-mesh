@@ -95,6 +95,7 @@ function emptyContextUsage(): SessionContextUsage {
     model: null,
     providerId: null,
     updatedAt: null,
+    contextBreakdown: null,
   };
 }
 
@@ -140,6 +141,7 @@ export function applyUsageEventToContextUsage(
     model: event.model || base.model,
     providerId: event.accountId || base.providerId,
     updatedAt: event.timestamp,
+    contextBreakdown: event.contextBreakdown ?? base.contextBreakdown ?? null,
   };
 }
 
@@ -176,5 +178,6 @@ export function mergeSessionContextUsage(
           ? live.updatedAt
           : hydrated.updatedAt
         : live.updatedAt ?? hydrated.updatedAt,
+    contextBreakdown: live.contextBreakdown ?? hydrated.contextBreakdown ?? null,
   };
 }

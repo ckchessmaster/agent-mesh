@@ -560,6 +560,48 @@ describe('UI component render checks', () => {
     expect(drawerHtml).not.toContain('Persistent Memory');
     expect(drawerHtml).not.toContain('agentmesh-memory');
 
+    const breakdownHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="context"
+        onChangeTab={vi.fn()}
+        session={sampleSession}
+        contextUsage={{
+          ...contextUsage,
+          contextBreakdown: {
+            source: 'native',
+            items: [
+              { key: 'system_prompt', label: 'System Prompt', tokens: 3_200 },
+              { key: 'mcp_tools', label: 'MCP Tools', tokens: 4_800, detail: 'agentmesh-memory' },
+              { key: 'messages', label: 'Messages', tokens: 12_000 },
+              { key: 'skills', label: 'Skills', tokens: 0 },
+            ],
+          },
+        }}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={null}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(breakdownHtml).toContain('data-testid="context-breakdown-bar"');
+    expect(breakdownHtml).toContain('data-testid="context-breakdown-list"');
+    expect(breakdownHtml).toContain('exact');
+    expect(breakdownHtml).toContain('System Prompt');
+    expect(breakdownHtml).toContain('MCP Tools');
+    expect(breakdownHtml).toContain('Messages');
+    expect(breakdownHtml).not.toContain('Skills');
+
     const modalHtml = renderToStaticMarkup(
       <NewSessionModal
         projects={[]}
