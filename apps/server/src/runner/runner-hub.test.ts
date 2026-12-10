@@ -1494,3 +1494,222 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
     expect(busEvents.filter((e) => e.type === 'turn_cancelled')).toHaveLength(0);
   });
 });
+
+describe('RunnerHub stale socket guards and WebSocket ping/pong liveness', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+  });
+
+  function createMockSocket(options: { readyState?: number; autoPong?: boolean } = {}) {
+    const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+    const sent: ServerToRunnerMessage[] = [];
+    const socket = {
+      readyState: options.readyState ?? 1,
+      sent,
+      pingCount: 0,
+      terminated: false,
+      closedWith: null as { code?: number; reason?: string } | null,
+      on(event: string, fn: (...args: unknown[]) => void) {
+        const list = listeners.get(event) ?? [];
+        list.push(fn);
+        listeners.set(event, list);
+        return socket;
+      },
+      emit(event: string, ...args: unknown[]) {
+        for (const fn of listeners.get(event) ?? []) {
+          fn(...args);
+        }
+      },
+      send(data: string) {
+        sent.push(JSON.parse(data) as ServerToRunnerMessage);
+      },
+      ping() {
+        socket.pingCount += 1;
+        if (options.autoPong) {
+          socket.emit('pong');
+        }
+      },
+      terminate() {
+        socket.terminated = true;
+        socket.readyState = 3;
+      },
+      close(code?: number, reason?: string) {
+        socket.closedWith = { code, reason };
+        socket.readyState = 3;
+      },
+    };
+    return socket;
+  }
+
+  function sendHello(
+    socket: ReturnType<typeof createMockSocket>,
+    runnerId: string,
+    overrides: Record<string, unknown> = {},
+  ) {
+    socket.emit(
+      'message',
+      JSON.stringify({
+        type: 'runner_hello',
+        runnerId,
+        hostname: `${runnerId}-host`,
+        platform: 'win32',
+        arch: 'x64',
+        version: '3.6.3',
+        role: 'local',
+        labels: [],
+        capabilities: [{ harness: 'claude', available: true }],
+        activeTurnIds: [],
+        selfUpdateSupported: true,
+        timestamp: new Date().toISOString(),
+        ...overrides,
+      }),
+    );
+  }
+
+  it('returns 503 runner_disconnected when a runner drops mid-release-resolution in triggerRunnerUpdate', async () => {
+    let resolveFetch!: () => void;
+    const fetchGate = new Promise<void>((r) => {
+      resolveFetch = r;
+    });
+    const resolver = {
+      resolveAssetForTarget: vi.fn(async () => {
+        await fetchGate;
+        return {
+          release: { version: '3.6.4', tagName: 'v3.6.4', publishedAt: new Date().toISOString(), htmlUrl: 'https://example.com', assets: [] },
+          asset: { name: 'runner.exe', downloadUrl: 'https://example.com/runner.exe', sha256: 'a'.repeat(64), size: 100, target: 'win32-x64' },
+        };
+      }),
+    } as unknown as RunnerReleaseResolver;
+
+    const hub = new RunnerHub({
+      releaseResolver: resolver,
+      pingIntervalMs: 0,
+      idleStopCheckIntervalMs: 0,
+    });
+    cleanups.push(() => hub.closeAll());
+
+    const sock = createMockSocket();
+    hub.attachSocket(sock as unknown as WebSocket);
+    sendHello(sock, 'win-drop');
+
+    const updatePromise = hub.triggerRunnerUpdate('win-drop');
+    await vi.waitFor(() => expect(resolver.resolveAssetForTarget).toHaveBeenCalledTimes(1));
+
+    // Runner disconnects while release fetch is in flight
+    sock.readyState = 3;
+    sock.emit('close');
+    resolveFetch();
+
+    const result = await updatePromise;
+    expect(result).toMatchObject({
+      ok: false,
+      statusCode: 503,
+      error: 'runner_disconnected',
+    });
+    expect(hub.listRunners()).toHaveLength(0);
+  });
+
+  it('re-fetches the active socket and succeeds when a runner reconnects mid-release-resolution', async () => {
+    let resolveFetch!: () => void;
+    const fetchGate = new Promise<void>((r) => {
+      resolveFetch = r;
+    });
+    const resolver = {
+      resolveAssetForTarget: vi.fn(async () => {
+        await fetchGate;
+        return {
+          release: { version: '3.6.4', tagName: 'v3.6.4', publishedAt: new Date().toISOString(), htmlUrl: 'https://example.com', assets: [] },
+          asset: { name: 'runner.exe', downloadUrl: 'https://example.com/runner.exe', sha256: 'b'.repeat(64), size: 100, target: 'win32-x64' },
+        };
+      }),
+    } as unknown as RunnerReleaseResolver;
+
+    const hub = new RunnerHub({
+      releaseResolver: resolver,
+      pingIntervalMs: 0,
+      idleStopCheckIntervalMs: 0,
+    });
+    cleanups.push(() => hub.closeAll());
+
+    const oldSock = createMockSocket();
+    hub.attachSocket(oldSock as unknown as WebSocket);
+    sendHello(oldSock, 'win-reconn');
+
+    const updatePromise = hub.triggerRunnerUpdate('win-reconn');
+    await vi.waitFor(() => expect(resolver.resolveAssetForTarget).toHaveBeenCalledTimes(1));
+
+    // Runner reconnects on a new socket before release fetch completes
+    oldSock.readyState = 3;
+    const newSock = createMockSocket();
+    hub.attachSocket(newSock as unknown as WebSocket);
+    sendHello(newSock, 'win-reconn');
+
+    resolveFetch();
+    const result = await updatePromise;
+    expect(result.ok).toBe(true);
+    expect(oldSock.sent.some((m) => m.type === 'update_runner')).toBe(false);
+    expect(newSock.sent.some((m) => m.type === 'update_runner')).toBe(true);
+  });
+
+  it('filters non-open sockets in listRunners, setRunnerAcceptingWork, and attachSocket', () => {
+    const hub = new RunnerHub({ pingIntervalMs: 0, idleStopCheckIntervalMs: 0 });
+    cleanups.push(() => hub.closeAll());
+
+    // Closed socket passed to attachSocket is ignored
+    const closedSock = createMockSocket({ readyState: 3 });
+    hub.attachSocket(closedSock as unknown as WebSocket);
+    sendHello(closedSock, 'never-attached');
+    expect(hub.listRunners()).toHaveLength(0);
+
+    // Open socket that later transitions out of WS_OPEN without firing close yet
+    const staleSock = createMockSocket({ readyState: 1 });
+    hub.attachSocket(staleSock as unknown as WebSocket);
+    sendHello(staleSock, 'stale-runner');
+    expect(hub.listRunners().map((r) => r.runnerId)).toEqual(['stale-runner']);
+
+    staleSock.readyState = 3;
+    expect(hub.listRunners()).toHaveLength(0);
+    expect(hub.setRunnerAcceptingWork('stale-runner', true)).toBeNull();
+  });
+
+  it('keeps pong-responsive runners alive and evicts unresponsive runners after maxMissedPongs', async () => {
+    const hub = new RunnerHub({
+      pingIntervalMs: 25,
+      maxMissedPongs: 2,
+      idleStopCheckIntervalMs: 0,
+    });
+    cleanups.push(() => hub.closeAll());
+
+    const healthySock = createMockSocket({ autoPong: true });
+    const deadSock = createMockSocket({ autoPong: false });
+
+    hub.attachSocket(healthySock as unknown as WebSocket);
+    hub.attachSocket(deadSock as unknown as WebSocket);
+    sendHello(healthySock, 'healthy-runner');
+    sendHello(deadSock, 'dead-runner');
+
+    expect(hub.listRunners().map((r) => r.runnerId).sort()).toEqual([
+      'dead-runner',
+      'healthy-runner',
+    ]);
+
+    // Wait enough ticks for 2 missed pongs + eviction sweep (3 * 25ms + buffer)
+    await vi.waitFor(
+      () => {
+        expect(hub.listRunners().map((r) => r.runnerId)).toEqual(['healthy-runner']);
+      },
+      { timeout: 1000 },
+    );
+
+    expect(deadSock.pingCount).toBe(2);
+    expect(deadSock.terminated).toBe(true);
+    expect(healthySock.pingCount).toBeGreaterThanOrEqual(2);
+    expect(healthySock.terminated).toBe(false);
+  });
+});
+
