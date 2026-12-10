@@ -229,7 +229,6 @@ describe('UI component render checks', () => {
         onQuickPrompt={vi.fn()}
         onOpenNewSession={vi.fn()}
         onOpenNewRepo={vi.fn()}
-        onOpenBatchDispatch={vi.fn()}
       />,
     );
 
@@ -257,7 +256,6 @@ describe('UI component render checks', () => {
         onRetryTurn={vi.fn(async () => {})}
         onOpenNewSession={vi.fn()}
         onOpenNewRepo={vi.fn()}
-        onOpenBatchDispatch={vi.fn()}
       />,
     );
     expect(failedHtml).toContain('Turn failed on medium');
@@ -316,7 +314,6 @@ describe('UI component render checks', () => {
         onQuickPrompt={vi.fn()}
         onOpenNewSession={vi.fn()}
         onOpenNewRepo={vi.fn()}
-        onOpenBatchDispatch={vi.fn()}
       />,
     );
 
@@ -1195,7 +1192,6 @@ describe('UI component render checks', () => {
         onSelectProject={vi.fn()}
         onOpenNewProject={vi.fn()}
         onOpenNewSession={vi.fn()}
-        onOpenBatchDispatch={vi.fn()}
         onUpdateSession={vi.fn()}
         onDeleteSession={vi.fn()}
         onOpenReposView={vi.fn()}
@@ -1285,7 +1281,6 @@ describe('UI component render checks', () => {
         onCreateSession={vi.fn(async () => {})}
         onUpdateSession={vi.fn(async () => {})}
         onDeleteSession={vi.fn(async () => {})}
-        onOpenBatchDispatch={vi.fn()}
         onOpenNewRepoAndLink={vi.fn()}
         onOpenEditRepo={vi.fn()}
         onUpdateProject={vi.fn(async () => {})}
@@ -1310,7 +1305,6 @@ describe('UI component render checks', () => {
         onCreateSession={vi.fn(async () => {})}
         onUpdateSession={vi.fn(async () => {})}
         onDeleteSession={vi.fn(async () => {})}
-        onOpenBatchDispatch={vi.fn()}
         onOpenNewRepoAndLink={vi.fn()}
         onOpenEditRepo={vi.fn()}
         onUpdateProject={vi.fn(async () => {})}
@@ -1332,7 +1326,6 @@ describe('UI component render checks', () => {
         onCreateSession={vi.fn(async () => {})}
         onUpdateSession={vi.fn(async () => {})}
         onDeleteSession={vi.fn(async () => {})}
-        onOpenBatchDispatch={vi.fn()}
         onOpenNewRepoAndLink={vi.fn()}
         onOpenEditRepo={vi.fn()}
         onUpdateProject={vi.fn(async () => {})}
@@ -2182,7 +2175,6 @@ describe('UI component render checks', () => {
         onQuickPrompt={vi.fn()}
         onOpenNewSession={vi.fn()}
         onOpenNewRepo={vi.fn()}
-        onOpenBatchDispatch={vi.fn()}
       />,
     );
     expect(chatHtml).toContain('Captured Screenshots (1)');
@@ -2690,7 +2682,6 @@ describe('ChatView queued steering prompt controls', () => {
         onRemoveQueuedPrompt={vi.fn(async () => {})}
         onOpenNewSession={vi.fn()}
         onOpenNewRepo={vi.fn()}
-        onOpenBatchDispatch={vi.fn()}
       />,
     );
 
@@ -2720,7 +2711,6 @@ describe('ChatView queued steering prompt controls', () => {
         onQuickPrompt={vi.fn()}
         onOpenNewSession={vi.fn()}
         onOpenNewRepo={vi.fn()}
-        onOpenBatchDispatch={vi.fn()}
       />,
     );
 

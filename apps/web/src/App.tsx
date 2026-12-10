@@ -36,7 +36,6 @@ import type {
   WorkHoursOverride,
 } from './api/types';
 import { AuthProvider, useAuth } from './auth/AuthProvider';
-import { BatchDispatchModal } from './components/BatchDispatchModal';
 import { ChatView } from './components/ChatView';
 import { Composer } from './components/Composer';
 import { MemoriesView } from './components/MemoriesView';
@@ -198,11 +197,6 @@ function WorkspaceShell() {
     open: boolean;
     defaultProjectId: string | null;
   }>({ open: false, defaultProjectId: null });
-  const [batchModalState, setBatchModalState] = useState<{
-    open: boolean;
-    defaultProjectId: string | null;
-    defaultRepoId: string | null;
-  }>({ open: false, defaultProjectId: null, defaultRepoId: null });
   const [bannerError, setBannerError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -1249,9 +1243,6 @@ function WorkspaceShell() {
         onOpenNewSession={(defaultProjectId = null) =>
           setNewSessionState({ open: true, defaultProjectId })
         }
-        onOpenBatchDispatch={(defaultProjectId = null) =>
-          setBatchModalState({ open: true, defaultProjectId, defaultRepoId: null })
-        }
         onUpdateSession={(id, patch) => void handleUpdateSessionFields(id, patch)}
         onDeleteSession={(id) => void handleDeleteSession(id)}
         onOpenReposView={() => setActiveView('repos')}
@@ -1410,13 +1401,6 @@ function WorkspaceShell() {
             onCreateSession={handleCreateSessionFromDashboard}
             onUpdateSession={handleUpdateSessionFields}
             onDeleteSession={handleDeleteSession}
-            onOpenBatchDispatch={(projectId, defaultRepoId) =>
-              setBatchModalState({
-                open: true,
-                defaultProjectId: projectId,
-                defaultRepoId: defaultRepoId ?? null,
-              })
-            }
             onOpenNewRepoAndLink={(projectId) =>
               setRepoModalState({ open: true, repo: null, linkToProjectId: projectId })
             }
@@ -1463,13 +1447,6 @@ function WorkspaceShell() {
                 }
                 onOpenNewRepo={() =>
                   setRepoModalState({ open: true, repo: null, linkToProjectId: null })
-                }
-                onOpenBatchDispatch={() =>
-                  setBatchModalState({
-                    open: true,
-                    defaultProjectId: activeSession?.projectId ?? null,
-                    defaultRepoId: activeSession?.repoId ?? null,
-                  })
                 }
               />
 
@@ -1627,27 +1604,6 @@ function WorkspaceShell() {
         />
       )}
 
-      {batchModalState.open && (
-        <BatchDispatchModal
-          projects={projects}
-          defaultProjectId={batchModalState.defaultProjectId}
-          repos={repos}
-          defaultRepoId={batchModalState.defaultRepoId ?? activeSession?.repoId ?? null}
-          providerStatuses={providerStatuses}
-          policy={routingPolicy}
-          onClose={() =>
-            setBatchModalState({ open: false, defaultProjectId: null, defaultRepoId: null })
-          }
-          onDispatched={(createdSessions) => {
-            setSessions((prev) => [...createdSessions, ...prev]);
-            if (createdSessions[0]) {
-              setActiveSessionId(createdSessions[0].id);
-              setActiveView('chat');
-            }
-            setBatchModalState({ open: false, defaultProjectId: null, defaultRepoId: null });
-          }}
-        />
-      )}
     </div>
   );
 }

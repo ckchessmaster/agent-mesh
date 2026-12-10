@@ -20,7 +20,6 @@ import {
   FolderSearch,
   GitBranch,
   Globe,
-  Layers,
   Loader2,
   MessageSquarePlus,
   Pencil,
@@ -69,7 +68,6 @@ export interface ChatViewProps {
   onRemoveQueuedPrompt?: (promptId: string) => Promise<void>;
   onOpenNewSession: () => void;
   onOpenNewRepo: () => void;
-  onOpenBatchDispatch: () => void;
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -684,7 +682,6 @@ export function ChatView({
   onRemoveQueuedPrompt,
   onOpenNewSession,
   onOpenNewRepo,
-  onOpenBatchDispatch,
 }: ChatViewProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -735,7 +732,7 @@ export function ChatView({
             automatically across Antigravity, Copilot, Qwen &amp; OpenRouter, and ship to green CI.
           </p>
 
-          <div className="mt-6 grid gap-3 sm:grid-cols-2">
+          <div className={`mt-6 grid gap-3 ${reposCount === 0 ? 'sm:grid-cols-2' : ''}`}>
             <button
               type="button"
               onClick={onOpenNewSession}
@@ -754,7 +751,7 @@ export function ChatView({
               </div>
             </button>
 
-            {reposCount === 0 ? (
+            {reposCount === 0 && (
               <button
                 type="button"
                 onClick={onOpenNewRepo}
@@ -769,24 +766,6 @@ export function ChatView({
                   </div>
                   <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
                     Add a git clone URL, default branch, GitHub PAT, and K8s namespaces.
-                  </div>
-                </div>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={onOpenBatchDispatch}
-                className="flex items-start gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-left transition hover:border-indigo-500/50 hover:bg-[var(--bg-elevated)]"
-              >
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
-                  <Layers className="h-4 w-4" />
-                </div>
-                <div>
-                  <div className="text-sm font-semibold text-[var(--text-primary)]">
-                    Batch Dispatch
-                  </div>
-                  <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                    Select GitHub issues or paste a Milestone spec to launch parallel sessions.
                   </div>
                 </div>
               </button>
