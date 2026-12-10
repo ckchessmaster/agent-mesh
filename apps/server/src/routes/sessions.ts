@@ -73,6 +73,7 @@ const PatchSessionBodySchema = z.object({
 const SendMessageBodySchema = z.object({
   content: z.string().min(1),
   attachments: z.array(AttachmentSchema).optional(),
+  sendNow: z.boolean().optional(),
 });
 
 const ExecuteAutopilotBodySchema = z
@@ -368,6 +369,9 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
       } catch (err) {
         if (err instanceof SessionNotFoundError || err instanceof QueuedPromptNotFoundError) {
           return reply.code(404).send({ error: 'not_found', message: err.message });
+        }
+        if (err instanceof RunnerRpcTimeoutError) {
+          return reply.code(504).send({ error: 'runner_timeout', message: err.message });
         }
         throw err;
       }

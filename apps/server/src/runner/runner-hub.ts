@@ -1171,6 +1171,14 @@ export class RunnerHub implements RunnerDispatcher {
         if (listener) {
           void Promise.resolve(listener(message.event));
         } else if (this.eventBus) {
+          if (
+            message.event.type === 'turn_cancelled' &&
+            this.cancelledTurnIds.has(message.event.turnId)
+          ) {
+            // The orchestrator already published the authoritative `turn_cancelled`
+            // event in `cancelActiveTurn()`; suppress late runner fallthrough.
+            break;
+          }
           this.eventBus.publish(message.event.sessionId, message.event);
         }
         break;

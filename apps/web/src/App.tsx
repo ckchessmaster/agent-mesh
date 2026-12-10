@@ -904,6 +904,7 @@ function WorkspaceShell() {
     attachments: Attachment[];
     mode: SessionMode;
     routingOverride: string | null;
+    sendNow?: boolean;
   }) => {
     if (!activeSession) return;
     setBannerError(null);

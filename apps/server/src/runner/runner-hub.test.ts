@@ -1438,4 +1438,59 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
       name: 'RunnerUnavailableError',
     });
   });
+
+  it('drops late turn_cancelled turn_event frames for already-cancelled turns when no listener is registered', async () => {
+    const { app, wsUrl } = await startHubApp();
+    const runner = await connectRawRunner(wsUrl, 'runner-cancel-4');
+    await waitForRunnerRegistered(app, 'runner-cancel-4');
+
+    const busEvents: Array<{ type: string; turnId: string }> = [];
+    const unsub = app.ctx.sessionEventBus.subscribe('sess-1', (env) => {
+      busEvents.push(env.event as { type: string; turnId: string });
+    });
+
+    const dispatchPromise = app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ turnId: 'turn-cancel-4' }),
+    );
+    await waitForReceived(runner, (m) => m.type === 'dispatch_turn');
+    const dispatchMsg = runner.received.find((m) => m.type === 'dispatch_turn') as Extract<
+      ServerToRunnerMessage,
+      { type: 'dispatch_turn' }
+    >;
+
+    await app.ctx.runnerHub.cancelTurn({
+      sessionId: 'sess-1',
+      turnId: 'turn-cancel-4',
+      reason: 'Interrupted to send message now',
+    });
+    await waitForReceived(runner, (m) => m.type === 'cancel_turn');
+
+    // Runner emits a late turn_cancelled event while no turnEventListener is registered
+    runner.send({
+      type: 'turn_event',
+      runnerId: 'runner-cancel-4',
+      event: {
+        type: 'turn_cancelled',
+        sessionId: 'sess-1',
+        turnId: 'turn-cancel-4',
+        reason: 'Runner killed process',
+        timestamp: new Date().toISOString(),
+      },
+    });
+
+    runner.send({
+      type: 'turn_result',
+      requestId: dispatchMsg.requestId,
+      sessionId: 'sess-1',
+      turnId: 'turn-cancel-4',
+      status: 'cancelled',
+      errorCode: 'cancelled',
+      durationMs: 5,
+    });
+
+    const result = await dispatchPromise;
+    unsub();
+    expect(result.status).toBe('cancelled');
+    expect(busEvents.filter((e) => e.type === 'turn_cancelled')).toHaveLength(0);
+  });
 });

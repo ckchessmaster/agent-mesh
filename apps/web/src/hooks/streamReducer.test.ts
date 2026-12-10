@@ -496,4 +496,65 @@ describe('streamReducer cancellation hygiene', () => {
     expect(state.cancelledTurnIds[0]).toBe('t-10');
     expect(state.cancelledTurnIds).toContain('t-29');
   });
+
+  it('suppresses lastError when turn_cancelled is superseded and ignores stale turn_cancelled events', () => {
+    let state = createInitialStreamState();
+    state = applyStreamEvent(state, {
+      type: 'turn_started',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      harness: 'copilot',
+      accountId: 'copilot',
+      model: 'claude-sonnet-4.5',
+      tier: 'medium',
+      phase: 'chat',
+    });
+
+    state = applyStreamEvent(state, {
+      type: 'turn_cancelled',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      reason: 'Interrupted to send message now',
+      superseded: true,
+    });
+    expect(state.isStreaming).toBe(false);
+    expect(state.lastError).toBeNull();
+    expect(state.cancelledTurnIds).toContain('t1');
+
+    // Start a new turn t2
+    state = applyStreamEvent(state, {
+      type: 'turn_started',
+      sessionId: 's1',
+      turnId: 't2',
+      timestamp: TS,
+      harness: 'copilot',
+      accountId: 'copilot',
+      model: 'claude-sonnet-4.5',
+      tier: 'medium',
+      phase: 'chat',
+    });
+    state = applyStreamEvent(state, {
+      type: 'assistant_delta',
+      sessionId: 's1',
+      turnId: 't2',
+      timestamp: TS,
+      delta: 'active output',
+    });
+
+    // Late turn_cancelled from t1 must not clobber active turn t2
+    state = applyStreamEvent(state, {
+      type: 'turn_cancelled',
+      sessionId: 's1',
+      turnId: 't-old',
+      timestamp: TS,
+      reason: 'Late runner cancel',
+    });
+    expect(state.isStreaming).toBe(true);
+    expect(state.activeTurnId).toBe('t2');
+    expect(state.streamingText).toBe('active output');
+    expect(state.lastError).toBeNull();
+    expect(state.cancelledTurnIds).toContain('t-old');
+  });
 });

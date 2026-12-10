@@ -101,6 +101,7 @@ export interface CreateSessionInput {
 export interface SendMessageInput {
   content: string;
   attachments?: Attachment[];
+  sendNow?: boolean;
 }
 
 export interface SendMessageResult {
@@ -109,6 +110,7 @@ export interface SendMessageResult {
   turnId: string | null;
   session: SessionDto;
   slashCommand?: string;
+  interruptedPreviousTurn?: boolean;
 }
 
 export interface StartFollowUpPatchInput {
@@ -172,6 +174,8 @@ export interface SessionOrchestratorOptions {
   memoryTurnTokenTtlMs?: number;
   /** Optional hook for v3-ship-loop when `/ship` slash command is sent. */
   onShipRequested?: (session: SessionDto, argsText: string) => Promise<boolean | void>;
+  /** Maximum time to wait for a cancelled turn to finish runner teardown before failing handoff (default 30s). */
+  teardownTimeoutMs?: number;
   now?: () => Date;
   logger?: ServerStructuredLogger;
 }
@@ -419,12 +423,16 @@ export class SessionOrchestrator {
    */
   private readonly cancelSeq = new Map<string, number>();
   private readonly getNow: () => Date;
+  private readonly teardownTimeoutMs: number;
   private readonly providerConcurrency: ProviderConcurrencyLimiter;
   /** Per-session abort controllers for pending provider-slot queue waits. */
   private readonly slotWaitAborts = new Map<string, AbortController>();
+  /** Per-session serialization lock for interrupt-and-start handoffs. */
+  private readonly interruptHandoffLocks = new Map<string, Promise<void>>();
 
   constructor(private readonly deps: SessionOrchestratorOptions) {
     this.getNow = deps.now ?? (() => new Date());
+    this.teardownTimeoutMs = deps.teardownTimeoutMs ?? 30_000;
     this.providerConcurrency = deps.providerConcurrency ?? new ProviderConcurrencyLimiter();
   }
 
@@ -629,6 +637,28 @@ export class SessionOrchestrator {
     }
 
     const effectivePrompt = `${rolloverNote}${parsedSlash.strippedPrompt}`;
+
+    if (input.sendNow) {
+      const result = await this.interruptAndStartTurn(
+        sessionId,
+        {
+          turnId: randomUUID(),
+          prompt: effectivePrompt,
+          attachments,
+          invokedCustomSkillId: matchedCustomSkill?.id ?? null,
+        },
+        { reason: 'Interrupted to send message now' },
+      );
+
+      return {
+        message,
+        queued: false,
+        turnId: result.turnId,
+        session: result.session,
+        slashCommand: parsedSlash.command,
+        interruptedPreviousTurn: result.interruptedPreviousTurn,
+      };
+    }
 
     // A manually cancelled run may still be tearing down (runner cleanup).
     // Wait for it (bounded) so this prompt starts a fresh turn instead of
@@ -1179,12 +1209,12 @@ export class SessionOrchestrator {
   async cancelActiveTurn(
     sessionId: string,
     reason = 'Cancelled by user',
-    options: { clearQueuedPrompts?: boolean } = {},
+    options: { clearQueuedPrompts?: boolean; superseded?: boolean } = {},
   ): Promise<{
     cancelled: boolean;
     session: SessionDto;
   }> {
-    const { clearQueuedPrompts = true } = options;
+    const { clearQueuedPrompts = true, superseded = false } = options;
     const existing = await this.deps.sessionStore.getById(sessionId);
     if (!existing) {
       throw new SessionNotFoundError(sessionId);
@@ -1225,6 +1255,7 @@ export class SessionOrchestrator {
       turnId: activeTurnId ?? `cancel-${randomUUID().slice(0, 8)}`,
       timestamp: this.getNow().toISOString(),
       reason,
+      ...(superseded ? { superseded: true } : {}),
     });
 
     return { cancelled: cancelled || Boolean(activeTurnId), session: updated };
@@ -1274,34 +1305,101 @@ export class SessionOrchestrator {
     }
     const item = removed.item;
 
-    const hasActiveRun = this.activeRuns.has(sessionId);
-    const interruptible =
-      hasActiveRun || existing.status === 'running' || existing.status === 'queued';
-    let interruptedPreviousTurn = false;
-    if (interruptible) {
-      interruptedPreviousTurn = true;
-      await this.cancelActiveTurn(sessionId, 'Interrupted to send queued prompt now', {
-        clearQueuedPrompts: false,
-      });
-      // Ensure the worktree & CLI session are free before starting the new turn.
-      await this.awaitCancelledRunTeardown(sessionId);
-    }
+    return this.interruptAndStartTurn(
+      sessionId,
+      {
+        turnId: randomUUID(),
+        prompt: item.content,
+        attachments: item.attachments ?? [],
+      },
+      { reason: 'Interrupted to send queued prompt now' },
+    );
+  }
 
-    const turnId = randomUUID();
-    const runningSession =
-      (await this.deps.sessionStore.update(sessionId, {
-        status: 'running',
-      })) ??
-      removed.session ??
-      existing;
-
-    this.startBackgroundLoop(sessionId, {
-      turnId,
-      prompt: item.content,
-      attachments: item.attachments ?? [],
+  private async interruptAndStartTurn(
+    sessionId: string,
+    work: TurnWorkItem,
+    options: { reason?: string } = {},
+  ): Promise<{
+    session: SessionDto;
+    turnId: string;
+    interruptedPreviousTurn: boolean;
+  }> {
+    const previousLock = this.interruptHandoffLocks.get(sessionId) ?? Promise.resolve();
+    let releaseLock!: () => void;
+    const currentLock = new Promise<void>((resolve) => {
+      releaseLock = resolve;
     });
+    const chainedLock = previousLock.then(() => currentLock);
+    this.interruptHandoffLocks.set(sessionId, chainedLock);
 
-    return { session: runningSession, turnId, interruptedPreviousTurn };
+    try {
+      await previousLock;
+
+      const latest = await this.deps.sessionStore.getById(sessionId);
+      if (!latest) {
+        throw new SessionNotFoundError(sessionId);
+      }
+
+      const hasActiveRun = this.activeRuns.has(sessionId);
+      const interruptible =
+        hasActiveRun || latest.status === 'running' || latest.status === 'queued';
+      let interruptedPreviousTurn = false;
+
+      if (interruptible) {
+        interruptedPreviousTurn = true;
+        await this.cancelActiveTurn(
+          sessionId,
+          options.reason ?? 'Interrupted to send message now',
+          {
+            clearQueuedPrompts: false,
+            superseded: true,
+          },
+        );
+        // Ensure the worktree, provider concurrency slot, and runner slot are
+        // released before starting the new turn.
+        const settled = await this.awaitCancelledRunTeardown(sessionId, this.teardownTimeoutMs);
+        if (!settled) {
+          this.deps.eventBus.publish(sessionId, {
+            type: 'session_notice',
+            sessionId,
+            turnId: work.turnId,
+            timestamp: this.getNow().toISOString(),
+            kind: 'info',
+            summary:
+              'Previous turn is still cleaning up on the runner; please retry once it finishes.',
+          });
+          throw new RunnerRpcTimeoutError(
+            'Timed out waiting for the previous turn to finish cleaning up on the runner',
+          );
+        }
+      }
+
+      const runningSession =
+        (await this.deps.sessionStore.update(sessionId, {
+          status: 'running',
+        })) ?? latest;
+
+      if (interruptedPreviousTurn) {
+        this.deps.eventBus.publish(sessionId, {
+          type: 'session_notice',
+          sessionId,
+          turnId: work.turnId,
+          timestamp: this.getNow().toISOString(),
+          kind: 'info',
+          summary: 'Interrupted previous turn to send your message now.',
+        });
+      }
+
+      this.startBackgroundLoop(sessionId, work);
+
+      return { session: runningSession, turnId: work.turnId, interruptedPreviousTurn };
+    } finally {
+      releaseLock();
+      if (this.interruptHandoffLocks.get(sessionId) === chainedLock) {
+        this.interruptHandoffLocks.delete(sessionId);
+      }
+    }
   }
 
   private pruneCancelledTurnIds(maxEntries = 200): void {
@@ -1318,23 +1416,34 @@ export class SessionOrchestrator {
   /**
    * When a manually cancelled run is still finishing runner cleanup, awaits
    * its teardown (bounded) so follow-up sends can start a fresh turn instead
-   * of stranding the prompt in `queuedPrompts`.
+   * of stranding the prompt in `queuedPrompts`. Returns true if teardown
+   * settled (or no cancelled run was active), false if the timeout elapsed.
    */
-  async awaitCancelledRunTeardown(sessionId: string, timeoutMs = 5_000): Promise<void> {
+  async awaitCancelledRunTeardown(
+    sessionId: string,
+    timeoutMs = this.teardownTimeoutMs,
+  ): Promise<boolean> {
     const pending = this.activeRuns.get(sessionId);
-    if (!pending) return;
+    if (!pending) return true;
     const runAbort = this.activeRunAborts.get(sessionId);
-    if (!runAbort?.signal.aborted) return;
+    if (!runAbort?.signal.aborted) return true;
 
+    let settled = false;
     let timer: NodeJS.Timeout | undefined;
     const timeoutPromise = new Promise<void>((resolve) => {
       timer = setTimeout(resolve, timeoutMs);
     });
     try {
-      await Promise.race([pending.catch(() => undefined), timeoutPromise]);
+      await Promise.race([
+        pending.catch(() => undefined).then(() => {
+          settled = true;
+        }),
+        timeoutPromise,
+      ]);
     } finally {
       if (timer) clearTimeout(timer);
     }
+    return settled;
   }
 
   private async settleCancelledRunIfNeeded(sessionId: string): Promise<void> {
@@ -1797,6 +1906,10 @@ export class SessionOrchestrator {
           startError = err instanceof Error ? err.message : String(err);
         }
 
+        if (isCancelled()) {
+          return 'cancelled';
+        }
+
         if (startOk && startBindOk) {
           await this.deps.quotaHealth.resetHealth(provider.id);
           this.deps.eventBus.publish(sessionId, {
@@ -2165,6 +2278,9 @@ export class SessionOrchestrator {
       try {
         resolvedAttachments = await this.resolveTurnAttachments(work.attachments);
       } catch (err) {
+        if (isCancelled()) {
+          return 'cancelled';
+        }
         const msg = err instanceof Error ? err.message : String(err);
         await this.handleUnrecoverableFailure(
           session,
@@ -2176,6 +2292,9 @@ export class SessionOrchestrator {
           provider.harnessType,
         );
         return 'failed';
+      }
+      if (isCancelled()) {
+        return 'cancelled';
       }
 
       const effectiveBaseUrl =

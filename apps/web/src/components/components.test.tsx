@@ -24,7 +24,7 @@ import {
   extractLoginHints,
   stripAnsi,
 } from './CliLoginModal';
-import { buildSlashMenuOptions, Composer } from './Composer';
+import { buildSlashMenuOptions, Composer, shouldSendNowOnKeyDown } from './Composer';
 import { CustomSkillModal } from './CustomSkillModal';
 import { MarkdownContent } from './MarkdownContent';
 import { NewSessionModal } from './NewSessionModal';
@@ -391,7 +391,39 @@ describe('UI component render checks', () => {
     expect(runningHtml).toContain('bg-amber-500/20 text-amber-400');
     expect(runningHtml).toContain('Homelab K8s (RO)');
     expect(runningHtml).toContain('Queue / Steer');
+    expect(runningHtml).toContain('aria-label="Send options"');
     expect(runningHtml).toContain('Stop');
+
+    expect(
+      shouldSendNowOnKeyDown(
+        { key: 'Enter', shiftKey: false, ctrlKey: true, metaKey: false },
+        true,
+      ),
+    ).toBe(true);
+    expect(
+      shouldSendNowOnKeyDown(
+        { key: 'Enter', shiftKey: false, ctrlKey: false, metaKey: true },
+        true,
+      ),
+    ).toBe(true);
+    expect(
+      shouldSendNowOnKeyDown(
+        { key: 'Enter', shiftKey: false, ctrlKey: false, metaKey: false },
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      shouldSendNowOnKeyDown(
+        { key: 'Enter', shiftKey: true, ctrlKey: true, metaKey: false },
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      shouldSendNowOnKeyDown(
+        { key: 'Enter', shiftKey: false, ctrlKey: true, metaKey: false },
+        false,
+      ),
+    ).toBe(false);
 
     const idlePlanHtml = renderToStaticMarkup(
       <Composer

@@ -705,6 +705,7 @@ export class ApiClient {
       attachments?: Attachment[];
       mode?: SessionMode;
       routingOverride?: string | null;
+      sendNow?: boolean;
     },
   ): Promise<SendMessageResponse> {
     return this.request<SendMessageResponse>(
