@@ -289,6 +289,7 @@ interface ConnectedRunner {
   info: RunnerConnectionInfo;
   socket: WebSocket;
   activeTurns: Set<string>;
+  missedPongs: number;
   authTokenDbId?: string | null;
   reportedLabels: string[];
   tokenLabelsOverride: string[] | null;
@@ -460,6 +461,8 @@ export interface RunnerHubOptions {
     record: StrataRequestRecord,
   ) => void;
   idleStopCheckIntervalMs?: number;
+  pingIntervalMs?: number;
+  maxMissedPongs?: number;
   defaultTurnTimeoutMs?: number;
   defaultRpcTimeoutMs?: number;
   logger?: ServerStructuredLogger;
@@ -548,6 +551,8 @@ export class RunnerHub implements RunnerDispatcher {
   /** Viewer ref-count per `${runnerId}\u0000${instanceId}` driving runner telemetry subscriptions. */
   private readonly strataTelemetryViewers = new Map<string, number>();
   private readonly strataIdleTimer: NodeJS.Timeout | null = null;
+  private readonly pingTimer: NodeJS.Timeout | null = null;
+  private readonly maxMissedPongs: number;
   private onStrataStateChange?: RunnerHubOptions['onStrataStateChange'];
   private onStrataTelemetrySample?: RunnerHubOptions['onStrataTelemetrySample'];
   private onStrataRequestRecord?: RunnerHubOptions['onStrataRequestRecord'];
@@ -621,6 +626,15 @@ export class RunnerHub implements RunnerDispatcher {
         void this.checkIdleStrataStops();
       }, idleIntervalMs);
       this.strataIdleTimer.unref?.();
+    }
+
+    this.maxMissedPongs = Math.max(1, options.maxMissedPongs ?? 2);
+    const pingIntervalMs = options.pingIntervalMs ?? 30_000;
+    if (pingIntervalMs > 0) {
+      this.pingTimer = setInterval(() => {
+        this.pingAndEvictStaleRunners();
+      }, pingIntervalMs);
+      this.pingTimer.unref?.();
     }
   }
 
@@ -862,6 +876,10 @@ export class RunnerHub implements RunnerDispatcher {
       initialFrames?: RawData[];
     } = {},
   ): void {
+    if (socket.readyState !== WS_OPEN) {
+      return;
+    }
+
     let boundRunnerId: string | null = null;
     const authTokenId = meta.authTokenId ?? null;
     const authTokenDbId = meta.authTokenDbId ?? null;
@@ -913,6 +931,13 @@ export class RunnerHub implements RunnerDispatcher {
 
     socket.on('close', cleanup);
     socket.on('error', cleanup);
+    socket.on('pong', () => {
+      if (!boundRunnerId) return;
+      const active = this.runners.get(boundRunnerId);
+      if (active && active.socket === socket) {
+        active.missedPongs = 0;
+      }
+    });
 
     if (meta.initialFrames && meta.initialFrames.length > 0) {
       for (const frame of meta.initialFrames) {
@@ -1121,6 +1146,7 @@ export class RunnerHub implements RunnerDispatcher {
         const connectedRunner: ConnectedRunner = {
           socket,
           activeTurns,
+          missedPongs: 0,
           authTokenDbId,
           reportedLabels,
           tokenLabelsOverride:
@@ -1218,6 +1244,7 @@ export class RunnerHub implements RunnerDispatcher {
       case 'runner_heartbeat': {
         const runner = this.runners.get(message.runnerId);
         if (!runner) return;
+        runner.missedPongs = 0;
         runner.activeTurns = new Set(message.activeTurnIds);
         runner.info.activeTurnIds = Array.from(runner.activeTurns);
         runner.info.lastHeartbeatAt = new Date().toISOString();
@@ -1680,15 +1707,17 @@ export class RunnerHub implements RunnerDispatcher {
   }
 
   listRunners(): RunnerConnectionInfo[] {
-    return Array.from(this.runners.values()).map((r) => ({
-      ...r.info,
-      activeTurnIds: Array.from(r.activeTurns),
-    }));
+    return Array.from(this.runners.values())
+      .filter((r) => r.socket.readyState === WS_OPEN)
+      .map((r) => ({
+        ...r.info,
+        activeTurnIds: Array.from(r.activeTurns),
+      }));
   }
 
   setRunnerAcceptingWork(runnerId: string, acceptingWork: boolean): RunnerConnectionInfo | null {
     const runner = this.runners.get(runnerId);
-    if (!runner) {
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
       return null;
     }
     this.acceptingWorkMap.set(runnerId, acceptingWork);
@@ -1741,8 +1770,8 @@ export class RunnerHub implements RunnerDispatcher {
       }
     | { ok: false; statusCode: number; error: string; message: string }
   > {
-    const runner = this.runners.get(runnerId);
-    if (!runner || runner.socket.readyState !== WS_OPEN) {
+    const initialRunner = this.runners.get(runnerId);
+    if (!initialRunner || initialRunner.socket.readyState !== WS_OPEN) {
       return {
         ok: false,
         statusCode: 404,
@@ -1751,7 +1780,7 @@ export class RunnerHub implements RunnerDispatcher {
       };
     }
 
-    if (!runner.info.selfUpdateSupported) {
+    if (!initialRunner.info.selfUpdateSupported) {
       return {
         ok: false,
         statusCode: 400,
@@ -1769,7 +1798,7 @@ export class RunnerHub implements RunnerDispatcher {
     ]);
     if (
       this.pendingUpdateTargets.has(runnerId) ||
-      (runner.info.updateStatus && activeStates.has(runner.info.updateStatus.state))
+      (initialRunner.info.updateStatus && activeStates.has(initialRunner.info.updateStatus.state))
     ) {
       return {
         ok: false,
@@ -1788,7 +1817,7 @@ export class RunnerHub implements RunnerDispatcher {
       };
     }
 
-    const target = `${runner.info.platform}-${runner.info.arch ?? 'x64'}`;
+    const target = `${initialRunner.info.platform}-${initialRunner.info.arch ?? 'x64'}`;
     let resolved: Awaited<ReturnType<RunnerReleaseResolver['resolveAssetForTarget']>>;
     try {
       resolved = await this.releaseResolver.resolveAssetForTarget({
@@ -1810,6 +1839,38 @@ export class RunnerHub implements RunnerDispatcher {
         statusCode: 502,
         error: 'release_resolution_failed',
         message: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    // Re-fetch after awaiting release resolution in case the runner dropped or reconnected.
+    const runner = this.runners.get(runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
+      return {
+        ok: false,
+        statusCode: 503,
+        error: 'runner_disconnected',
+        message: `Runner "${runnerId}" disconnected while preparing update; please retry once it reconnects`,
+      };
+    }
+
+    if (!runner.info.selfUpdateSupported) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'update_not_supported',
+        message: `Runner "${runnerId}" does not support remote self-update (standalone executable required)`,
+      };
+    }
+
+    if (
+      this.pendingUpdateTargets.has(runnerId) ||
+      (runner.info.updateStatus && activeStates.has(runner.info.updateStatus.state))
+    ) {
+      return {
+        ok: false,
+        statusCode: 409,
+        error: 'update_in_progress',
+        message: `An update is already in progress for runner "${runnerId}"`,
       };
     }
 
@@ -1843,7 +1904,7 @@ export class RunnerHub implements RunnerDispatcher {
         sha256: resolved.asset.sha256,
         ...(opts.force !== undefined ? { force: opts.force } : {}),
       });
-    } catch (err) {
+    } catch {
       this.pendingUpdateTargets.delete(runnerId);
       this.acceptingWorkMap.set(runnerId, priorAcceptingWork);
       runner.info.acceptingWork = priorAcceptingWork;
@@ -1852,7 +1913,7 @@ export class RunnerHub implements RunnerDispatcher {
         ok: false,
         statusCode: 503,
         error: 'runner_disconnected',
-        message: err instanceof Error ? err.message : String(err),
+        message: `Runner "${runnerId}" disconnected while sending update command; please retry once it reconnects`,
       };
     }
 
@@ -2040,7 +2101,7 @@ export class RunnerHub implements RunnerDispatcher {
   private sendToRunner(runner: ConnectedRunner, payload: ServerToRunnerMessage): void {
     if (runner.socket.readyState !== WS_OPEN) {
       throw new RunnerUnavailableError(
-        `Runner "${runner.info.runnerId}" socket is not open`,
+        `Runner "${runner.info.runnerId}" is disconnected (socket is not open)`,
         'disconnected',
       );
     }
@@ -3194,6 +3255,48 @@ export class RunnerHub implements RunnerDispatcher {
     }
   }
 
+  private pingAndEvictStaleRunners(): void {
+    for (const [runnerId, runner] of Array.from(this.runners.entries())) {
+      const { socket } = runner;
+      if (socket.readyState !== WS_OPEN) {
+        this.handleRunnerDisconnect(runnerId, socket);
+        continue;
+      }
+
+      if (runner.missedPongs >= this.maxMissedPongs) {
+        this.logger?.warn(
+          {
+            event: 'runner_ping_timeout',
+            runnerId,
+            missedPongs: runner.missedPongs,
+            maxMissedPongs: this.maxMissedPongs,
+          },
+          'runner_ping_timeout',
+        );
+        try {
+          if (typeof (socket as { terminate?: () => void }).terminate === 'function') {
+            (socket as { terminate: () => void }).terminate();
+          } else {
+            socket.close(1001, 'Ping timeout');
+          }
+        } catch {
+          // ignore socket termination errors
+        }
+        this.handleRunnerDisconnect(runnerId, socket);
+        continue;
+      }
+
+      if (typeof (socket as { ping?: () => void }).ping === 'function') {
+        runner.missedPongs += 1;
+        try {
+          (socket as { ping: () => void }).ping();
+        } catch {
+          this.handleRunnerDisconnect(runnerId, socket);
+        }
+      }
+    }
+  }
+
   /**
    * Gracefully clears pending timers and closes active runner sockets on server shutdown.
    */
@@ -3220,6 +3323,9 @@ export class RunnerHub implements RunnerDispatcher {
     clearPending(this.pendingStrataControls);
     if (this.strataIdleTimer) {
       clearInterval(this.strataIdleTimer);
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
     }
 
     for (const runner of this.runners.values()) {
