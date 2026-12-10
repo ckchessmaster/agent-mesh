@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { ShipPolicySchema } from '@agentmesh/shared';
 import type {
   CiStatus,
@@ -314,6 +315,7 @@ export class ShipRunner {
   private readonly githubClientFactory: (pat: string) => GitHubClient;
   private readonly getNow: () => Date;
   private readonly tickingRunIds = new Set<string>();
+  private readonly startingSessionIds = new Set<string>();
   private pollTimer: NodeJS.Timeout | null = null;
   private running = false;
 
@@ -360,78 +362,102 @@ export class ShipRunner {
    * opens (or reuses) the PR on the runner, and moves the run into `ci_running` (or `completed`).
    */
   async startShip(sessionId: string, opts: StartShipOptions = {}): Promise<ShipRunDto> {
-    const session = await this.deps.sessionStore.getById(sessionId);
-    if (!session) {
-      throw new SessionNotFoundError(sessionId);
+    if (this.startingSessionIds.has(sessionId)) {
+      const existingLatest = await this.deps.shipStore.getLatestBySession(sessionId);
+      throw new ShipRunAlreadyActiveError(sessionId, existingLatest?.id ?? 'starting');
     }
 
-    if (!session.repoId) {
-      throw new ShipValidationError('Cannot ship a session without an associated repository');
-    }
-
-    const repo = await this.deps.repoStore.getById(session.repoId);
-    if (!repo) {
-      throw new RepoNotFoundError(session.repoId);
-    }
-
-    const existingLatest = await this.deps.shipStore.getLatestBySession(sessionId);
-    if (existingLatest && isActiveShipRunStatus(existingLatest.status)) {
-      throw new ShipRunAlreadyActiveError(sessionId, existingLatest.id);
-    }
-
-    const branchName = session.branchName?.trim();
-    if (!branchName) {
-      throw new ShipValidationError(`Session "${sessionId}" has no active git branch to ship`);
-    }
-
-    const allRuns = await this.deps.shipStore.listBySession(sessionId);
-    const mergedOnSameBranch = allRuns.find(
-      (r) => r.mergedAt !== null && r.branchName === branchName,
-    );
-    if (mergedOnSameBranch) {
-      const baseRef = repo.defaultBranch || 'main';
-      throw new ShipValidationError(
-        `Branch "${branchName}" was already merged${mergedOnSameBranch.prNumber ? ` in PR #${mergedOnSameBranch.prNumber}` : ''}. Start a follow-up patch branch from ${baseRef} before shipping again.`,
-      );
-    }
-
-    // Validate GitHub clone URL & repo PAT up front before creating a ship run
+    this.startingSessionIds.add(sessionId);
     try {
-      parseGitHubOwnerRepo(repo.cloneUrl);
-    } catch (err) {
-      throw new ShipValidationError(
-        err instanceof Error ? err.message : 'Repository clone URL is not a valid GitHub URL',
+      const session = await this.deps.sessionStore.getById(sessionId);
+      if (!session) {
+        throw new SessionNotFoundError(sessionId);
+      }
+
+      if (!session.repoId) {
+        throw new ShipValidationError('Cannot ship a session without an associated repository');
+      }
+
+      const repo = await this.deps.repoStore.getById(session.repoId);
+      if (!repo) {
+        throw new RepoNotFoundError(session.repoId);
+      }
+
+      const existingLatest = await this.deps.shipStore.getLatestBySession(sessionId);
+      if (existingLatest && isActiveShipRunStatus(existingLatest.status)) {
+        throw new ShipRunAlreadyActiveError(sessionId, existingLatest.id);
+      }
+
+      const branchName = session.branchName?.trim();
+      if (!branchName) {
+        throw new ShipValidationError(`Session "${sessionId}" has no active git branch to ship`);
+      }
+
+      const allRuns = await this.deps.shipStore.listBySession(sessionId);
+      const mergedOnSameBranch = allRuns.find(
+        (r) => r.mergedAt !== null && r.branchName === branchName,
       );
+      if (mergedOnSameBranch) {
+        const baseRef = repo.defaultBranch || 'main';
+        throw new ShipValidationError(
+          `Branch "${branchName}" was already merged${mergedOnSameBranch.prNumber ? ` in PR #${mergedOnSameBranch.prNumber}` : ''}. Start a follow-up patch branch from ${baseRef} before shipping again.`,
+        );
+      }
+
+      // Validate GitHub clone URL & repo PAT up front before creating a ship run
+      try {
+        parseGitHubOwnerRepo(repo.cloneUrl);
+      } catch (err) {
+        throw new ShipValidationError(
+          err instanceof Error ? err.message : 'Repository clone URL is not a valid GitHub URL',
+        );
+      }
+
+      const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
+      if (!pat) {
+        throw new ShipValidationError(
+          `Repository "${repo.slug}" does not have a GitHub PAT configured`,
+        );
+      }
+
+      const effectivePolicy = resolveEffectiveShipPolicy(repo, session, opts);
+
+      // Persist effective policy onto session so crash recovery after server restart preserves mode & bump
+      await this.deps.sessionStore.update(session.id, {
+        phase: 'ship',
+        status: 'shipping',
+        shipPolicy: effectivePolicy,
+      });
+
+      const shipRunId = randomUUID();
+      this.tickingRunIds.add(shipRunId);
+      try {
+        const created = await this.deps.shipStore.create({
+          id: shipRunId,
+          sessionId: session.id,
+          branchName,
+          ciStatus: 'unknown',
+          ciFixAttempts: 0,
+          status: 'pushing',
+        });
+
+        this.emitShipUpdated(created, 'Committing, pushing branch, and opening pull request...');
+
+        const worktreePath = session.worktreePath?.trim() || `/workspaces/sessions/${session.id}`;
+        return await this.executePushAndOpenPr(
+          created,
+          session,
+          repo,
+          effectivePolicy,
+          worktreePath,
+          opts,
+        );
+      } finally {
+        this.tickingRunIds.delete(shipRunId);
+      }
+    } finally {
+      this.startingSessionIds.delete(sessionId);
     }
-
-    const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
-    if (!pat) {
-      throw new ShipValidationError(
-        `Repository "${repo.slug}" does not have a GitHub PAT configured`,
-      );
-    }
-
-    const effectivePolicy = resolveEffectiveShipPolicy(repo, session, opts);
-
-    // Persist effective policy onto session so crash recovery after server restart preserves mode & bump
-    await this.deps.sessionStore.update(session.id, {
-      phase: 'ship',
-      status: 'shipping',
-      shipPolicy: effectivePolicy,
-    });
-
-    const created = await this.deps.shipStore.create({
-      sessionId: session.id,
-      branchName,
-      ciStatus: 'unknown',
-      ciFixAttempts: 0,
-      status: 'pushing',
-    });
-
-    this.emitShipUpdated(created, 'Committing, pushing branch, and opening pull request...');
-
-    const worktreePath = session.worktreePath?.trim() || `/workspaces/sessions/${session.id}`;
-    return this.executePushAndOpenPr(created, session, repo, effectivePolicy, worktreePath, opts);
   }
 
   /**
@@ -594,10 +620,15 @@ export class ShipRunner {
       });
 
       if (pushRes.exitCode !== 0) {
+        const ended = await this.getTerminalRunIfEnded(run.id);
+        if (ended) return ended;
         const errText =
           pushRes.error || pushRes.stderr.trim() || `git push exited with code ${pushRes.exitCode}`;
         return this.failRun(run, session, `Failed to commit & push branch: ${errText}`);
       }
+
+      const endedAfterPush = await this.getTerminalRunIfEnded(run.id);
+      if (endedAfterPush) return endedAfterPush;
 
       // 2. Open PR (or reuse existing open PR) on runner
       const prRes = await this.deps.runnerDispatcher.requestShipAction({
@@ -616,10 +647,15 @@ export class ShipRunner {
       });
 
       if (prRes.exitCode !== 0) {
+        const ended = await this.getTerminalRunIfEnded(run.id);
+        if (ended) return ended;
         const errText =
           prRes.error || prRes.stderr.trim() || `open_pr exited with code ${prRes.exitCode}`;
         return this.failRun(run, session, `Failed to open pull request: ${errText}`);
       }
+
+      const endedAfterPr = await this.getTerminalRunIfEnded(run.id);
+      if (endedAfterPr) return endedAfterPr;
 
       const parsed = safeJsonParse<ParsedOpenPrStdout>(prRes.stdout);
       const prNumber = parsed?.prNumber ?? null;
@@ -676,6 +712,8 @@ export class ShipRunner {
       );
       return updated;
     } catch (err) {
+      const ended = await this.getTerminalRunIfEnded(run.id);
+      if (ended) return ended;
       const errMsg = err instanceof Error ? err.message : String(err);
       await this.failRun(run, session, errMsg);
       if (err instanceof RunnerUnavailableError || err instanceof RunnerRpcTimeoutError) {
@@ -684,6 +722,14 @@ export class ShipRunner {
       const failed = await this.deps.shipStore.getById(run.id);
       return failed ?? run;
     }
+  }
+
+  private async getTerminalRunIfEnded(runId: string): Promise<ShipRunDto | null> {
+    const latest = await this.deps.shipStore.getById(runId);
+    if (latest && !isActiveShipRunStatus(latest.status)) {
+      return latest;
+    }
+    return null;
   }
 
   private async handlePrOpenState(

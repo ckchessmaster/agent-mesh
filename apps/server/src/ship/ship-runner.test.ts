@@ -1097,4 +1097,87 @@ describe('ShipRunner durable state machine', () => {
       { draft: true },
     );
   });
+
+  it('ignores tickAll() while startShip() is awaiting push/create_pr RPCs', async () => {
+    const h = await createTestHarness();
+    let resolvePush!: () => void;
+    const pushStarted = new Promise<void>((resolve) => {
+      h.shipActionMock.mockImplementationOnce(async (input) => {
+        h.shipActions.push(input);
+        resolve();
+        await new Promise<void>((done) => {
+          resolvePush = done;
+        });
+        return {
+          type: 'command_result',
+          requestId: 'cmd-push',
+          sessionId: input.sessionId,
+          command: 'ship:push',
+          exitCode: 0,
+          stdout: JSON.stringify({
+            committed: true,
+            pushed: true,
+            headCommit: 'aaa1111',
+            branchName: input.branchName,
+          }),
+          stderr: '',
+          durationMs: 20,
+        };
+      });
+    });
+
+    const startPromise = h.shipRunner.startShip(h.sessionId, { mode: 'pr_only' });
+    await pushStarted;
+
+    // Poll ticks while startShip() is still awaiting push must be a no-op
+    await h.shipRunner.tickAll();
+    expect(h.shipActions).toHaveLength(1);
+
+    resolvePush();
+    const started = await startPromise;
+    expect(started.status).toBe('ci_running');
+    expect(started.prNumber).toBe(42);
+    expect(h.shipActions.map((a) => a.action)).toEqual(['push', 'create_pr']);
+  });
+
+  it('rejects concurrent startShip() calls for the same session with ShipRunAlreadyActiveError', async () => {
+    const h = await createTestHarness();
+    let resolvePush!: () => void;
+    const pushStarted = new Promise<void>((resolve) => {
+      h.shipActionMock.mockImplementationOnce(async (input) => {
+        h.shipActions.push(input);
+        resolve();
+        await new Promise<void>((done) => {
+          resolvePush = done;
+        });
+        return {
+          type: 'command_result',
+          requestId: 'cmd-push',
+          sessionId: input.sessionId,
+          command: 'ship:push',
+          exitCode: 0,
+          stdout: JSON.stringify({
+            committed: true,
+            pushed: true,
+            headCommit: 'aaa1111',
+            branchName: input.branchName,
+          }),
+          stderr: '',
+          durationMs: 20,
+        };
+      });
+    });
+
+    const firstPromise = h.shipRunner.startShip(h.sessionId, { mode: 'pr_only' });
+    await pushStarted;
+
+    await expect(
+      h.shipRunner.startShip(h.sessionId, { mode: 'pr_only' }),
+    ).rejects.toBeInstanceOf(ShipRunAlreadyActiveError);
+
+    resolvePush();
+    const first = await firstPromise;
+    expect(first.status).toBe('ci_running');
+    expect(await h.shipStore.listBySession(h.sessionId)).toHaveLength(1);
+  });
 });

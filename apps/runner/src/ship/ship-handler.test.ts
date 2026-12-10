@@ -520,4 +520,91 @@ describe('createRunnerShipHandler', () => {
     const createCall = ghCalls.find((args) => args[0] === 'release' && args[1] === 'create');
     expect(createCall).toContain('--draft');
   });
+
+  it('recovers existing PR URL and number when gh pr create fails with "already exists" containing the PR URL', async () => {
+    const calls: string[][] = [];
+    const execCommand: ShipCommandRunner = async (cmd, args) => {
+      calls.push([cmd, ...args]);
+      if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+        return { exitCode: 0, signal: null, stdout: '[]', stderr: '', timedOut: false, aborted: false };
+      }
+      if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'create') {
+        return {
+          exitCode: 1,
+          signal: null,
+          stdout: '',
+          stderr:
+            'a pull request for branch "agentmesh/feat-1" into branch "main" already exists:\nhttps://github.com/ckingdon/agent-mesh/pull/167\n',
+          timedOut: false,
+          aborted: false,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`);
+    };
+
+    const handler = createRunnerShipHandler({ execCommand, getRepoPat: () => 'ghp_test' });
+    const outcome = await handler(
+      makeShipRequest({ action: 'create_pr' }),
+      makeMockWorktreeManager(),
+      new AbortController().signal,
+    );
+
+    expect(outcome.exitCode).toBe(0);
+    expect(JSON.parse(outcome.stdout)).toEqual({
+      prNumber: 167,
+      prUrl: 'https://github.com/ckingdon/agent-mesh/pull/167',
+      branchName: 'agentmesh/feat-1',
+      existing: true,
+    });
+    expect(calls).toHaveLength(2);
+  });
+
+  it('falls back to re-querying gh pr list when "already exists" error omits the PR URL', async () => {
+    let listCount = 0;
+    const execCommand: ShipCommandRunner = async (cmd, args) => {
+      if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+        listCount += 1;
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout:
+            listCount === 1
+              ? '[]'
+              : JSON.stringify([
+                  { number: 168, url: 'https://github.com/ckingdon/agent-mesh/pull/168' },
+                ]),
+          stderr: '',
+          timedOut: false,
+          aborted: false,
+        };
+      }
+      if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'create') {
+        return {
+          exitCode: 1,
+          signal: null,
+          stdout: '',
+          stderr: 'a pull request for branch "agentmesh/feat-1" into branch "main" already exists',
+          timedOut: false,
+          aborted: false,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`);
+    };
+
+    const handler = createRunnerShipHandler({ execCommand, getRepoPat: () => 'ghp_test' });
+    const outcome = await handler(
+      makeShipRequest({ action: 'create_pr' }),
+      makeMockWorktreeManager(),
+      new AbortController().signal,
+    );
+
+    expect(outcome.exitCode).toBe(0);
+    expect(JSON.parse(outcome.stdout)).toEqual({
+      prNumber: 168,
+      prUrl: 'https://github.com/ckingdon/agent-mesh/pull/168',
+      branchName: 'agentmesh/feat-1',
+      existing: true,
+    });
+    expect(listCount).toBe(2);
+  });
 });
