@@ -4954,4 +4954,68 @@ describe('Manual cancel lifecycle (no failover, queue clearing, send-now)', () =
 
     await app.close();
   });
+
+  it('discards impossible contextTokens > contextWindowTokens and derives estimated contextTokens from enriched breakdown', async () => {
+    const mockRunner = new MockRunnerDispatcher((input) => ({
+      type: 'turn_result',
+      requestId: 'req-ctx-guard',
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      status: 'completed',
+      finalText: 'Done with tool calls.',
+      usage: {
+        inputTokens: 17_010_000,
+        outputTokens: 5_000,
+        cacheReadTokens: 12_000_000,
+        cacheWriteTokens: 0,
+        estimatedCostUsd: 0.5,
+        contextTokens: 17_010_000,
+        contextWindowTokens: 200_000,
+        contextBreakdown: {
+          source: 'estimated',
+          items: [
+            { key: 'repo_instructions', label: 'Repo Instructions', tokens: 1_500 },
+            { key: 'messages', label: 'Messages', tokens: 500 },
+          ],
+        },
+      },
+      durationMs: 100,
+    }));
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Context guard session',
+        initialMessage: 'Check my repo',
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const sessionId = createRes.json().session.id;
+
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    const detail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    expect(detail.statusCode).toBe(200);
+    const usage = detail.json().contextUsage;
+    expect(usage).not.toBeNull();
+    expect(usage.contextWindowTokens).toBe(200_000);
+    // Impossible 17.01M was discarded; estimated breakdown sum (> 0 and <= 200k) is used instead
+    expect(usage.currentContextTokens).toBeGreaterThan(0);
+    expect(usage.currentContextTokens).toBeLessThanOrEqual(200_000);
+
+    await app.close();
+  });
 });

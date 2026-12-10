@@ -116,6 +116,8 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
 
     let externalSessionId: string | null = request.externalSessionId ?? null;
     let latestUsage: TurnUsageSummary | undefined;
+    let lastStepContextTokens: number | null = null;
+    let reportedContextWindowTokens: number | null = null;
     let emittedUsage = false;
     let errorMessage: string | null = null;
     let sawAnyTool = false;
@@ -228,7 +230,22 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
       return generatedId;
     };
 
-    const recordUsage = (raw: unknown) => {
+    const deriveStepContextTokens = (rec: JsonRecord, usage: TurnUsageSummary): number | null => {
+      const reportedContextTokens = rec.contextTokens ?? rec.context_tokens;
+      if (typeof reportedContextTokens === 'number' && Number.isFinite(reportedContextTokens)) {
+        return Math.max(0, Math.floor(reportedContextTokens));
+      }
+      if (usage.inputTokens > 0 || usage.cacheReadTokens > 0) {
+        // Anthropic-style APIs report uncached input_tokens separately from cache_read_tokens;
+        // OpenAI/Gemini APIs already include cached tokens in input_tokens.
+        return usage.cacheReadTokens > usage.inputTokens
+          ? usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
+          : usage.inputTokens + usage.cacheWriteTokens;
+      }
+      return null;
+    };
+
+    const recordUsage = (raw: unknown, opts: { isStep: boolean }) => {
       const rec = asRecord(raw);
       if (!rec) return;
       const usage: TurnUsageSummary = {
@@ -252,14 +269,6 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
         return;
       }
 
-      // Context-window fill: prefer harness-reported values, otherwise derive
-      // from prompt-side tokens (input + cache read + cache write).
-      const reportedContextTokens = rec.contextTokens ?? rec.context_tokens;
-      if (typeof reportedContextTokens === 'number' && Number.isFinite(reportedContextTokens)) {
-        usage.contextTokens = Math.max(0, Math.floor(reportedContextTokens));
-      } else if (usage.inputTokens > 0) {
-        usage.contextTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
-      }
       const reportedContextWindow =
         rec.contextWindow ?? rec.context_window ?? rec.maxContextTokens ?? rec.max_context_tokens;
       if (
@@ -267,7 +276,31 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
         Number.isFinite(reportedContextWindow) &&
         reportedContextWindow > 0
       ) {
-        usage.contextWindowTokens = Math.floor(reportedContextWindow);
+        reportedContextWindowTokens = Math.floor(reportedContextWindow);
+      }
+
+      if (opts.isStep) {
+        const stepContext = deriveStepContextTokens(rec, usage);
+        if (stepContext !== null) {
+          lastStepContextTokens = stepContext;
+        }
+      } else if (lastStepContextTokens === null) {
+        const reportedContextTokens = rec.contextTokens ?? rec.context_tokens;
+        if (typeof reportedContextTokens === 'number' && Number.isFinite(reportedContextTokens)) {
+          usage.contextTokens = Math.max(0, Math.floor(reportedContextTokens));
+        } else if (!sawAnyTool) {
+          const singleStepContext = deriveStepContextTokens(rec, usage);
+          if (singleStepContext !== null) {
+            usage.contextTokens = singleStepContext;
+          }
+        }
+      }
+
+      if (lastStepContextTokens !== null) {
+        usage.contextTokens = lastStepContextTokens;
+      }
+      if (reportedContextWindowTokens !== null) {
+        usage.contextWindowTokens = reportedContextWindowTokens;
       }
 
       latestUsage = usage;
@@ -377,7 +410,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
             }
 
             if (step.usage) {
-              recordUsage(step.usage);
+              recordUsage(step.usage, { isStep: true });
             }
             return;
           }
@@ -537,7 +570,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
 
           const usageCandidate = payload.usage ?? root.usage;
           if (usageCandidate) {
-            recordUsage(usageCandidate);
+            recordUsage(usageCandidate, { isStep: false });
             emitUsageOnce();
           }
           commitCurrentStep();

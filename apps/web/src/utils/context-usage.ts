@@ -125,9 +125,27 @@ export function applyUsageEventToContextUsage(
   const cacheWriteTokens = event.cacheWriteTokens ?? 0;
   const costUsd = event.estimatedCostUsd ?? 0;
 
+  const nextContextWindow = event.contextWindowTokens ?? base.contextWindowTokens;
+  const rawContextTokens = event.contextTokens;
+  const validEventContextTokens =
+    typeof rawContextTokens === 'number' &&
+    Number.isFinite(rawContextTokens) &&
+    rawContextTokens >= 0 &&
+    (nextContextWindow === null || nextContextWindow <= 0 || rawContextTokens <= nextContextWindow)
+      ? rawContextTokens
+      : undefined;
+  const eventBreakdown = event.contextBreakdown;
+  const validEventBreakdown =
+    eventBreakdown &&
+    (nextContextWindow === null ||
+      nextContextWindow <= 0 ||
+      eventBreakdown.items.reduce((sum, item) => sum + item.tokens, 0) <= nextContextWindow)
+      ? eventBreakdown
+      : undefined;
+
   return {
-    currentContextTokens: event.contextTokens ?? base.currentContextTokens,
-    contextWindowTokens: event.contextWindowTokens ?? base.contextWindowTokens,
+    currentContextTokens: validEventContextTokens ?? base.currentContextTokens,
+    contextWindowTokens: nextContextWindow,
     lastInputTokens: inputTokens,
     lastOutputTokens: outputTokens,
     lastCacheReadTokens: cacheReadTokens,
@@ -141,7 +159,7 @@ export function applyUsageEventToContextUsage(
     model: event.model || base.model,
     providerId: event.accountId || base.providerId,
     updatedAt: event.timestamp,
-    contextBreakdown: event.contextBreakdown ?? base.contextBreakdown ?? null,
+    contextBreakdown: validEventBreakdown ?? base.contextBreakdown ?? null,
   };
 }
 

@@ -1125,60 +1125,56 @@ export class HarnessTurnExecutor implements TurnExecutor {
     }
 
     if (summary.usage && !failed && !signal.aborted && !summary.usage.contextBreakdown) {
-      const effectiveContextTokens =
-        summary.usage.contextTokens ??
-        (summary.usage.inputTokens +
-          summary.usage.cacheReadTokens +
-          summary.usage.cacheWriteTokens);
-      if (effectiveContextTokens > 0) {
-        let contextBreakdown = this.enableNativeContextProbe
-          ? await probeNativeContextBreakdown({
-              harness: req.harness,
-              externalSessionId: summary.externalSessionId ?? req.externalSessionId,
-              binary: rawInvocation.command,
-              cwd: invocation.cwd,
-              env: invocation.env,
-              signal,
-            })
-          : null;
-        if (!contextBreakdown) {
-          const [repoInstructionFiles, discoveredSkills] = await Promise.all([
-            readRepoInstructionStats(req.worktreePath).catch(() => []),
-            discoverRunnerSkills({ stateRoot: this.stateRoot, baseEnv: this.baseEnv }).catch(
-              () => [],
-            ),
-          ]);
-          const harnessSkills = discoveredSkills.filter(
-            (s) => s.source === req.harness || s.source === 'agents' || s.source === 'agentmesh',
-          );
-          const mcpServerNames = mcpConfig ? Object.keys(mcpConfig.servers) : [];
-          const planModeChars = Math.max(0, modeWrappedPrompt.length - promptWithContextNotes.length);
-          const projectContextChars =
-            computerUseNote.length +
-            homelabNote.length +
-            planModeChars +
-            (req.handoffBrief?.length ?? 0) +
-            (req.projectContext?.instructions?.length ?? 0) +
-            stagedProjectFiles.length * 80;
-          contextBreakdown = estimateContextBreakdown({
-            currentContextTokens: effectiveContextTokens,
-            repoInstructionFiles,
-            memoryChars: memoryNote.length,
-            skillsChars: estimateDiscoveredSkillsChars(harnessSkills),
-            ...(harnessSkills.length > 0
-              ? { skillsDetail: `${harnessSkills.length} CLI skill${harnessSkills.length === 1 ? '' : 's'}` }
-              : {}),
-            projectContextChars,
-            ...(mcpServerNames.length > 0
-              ? {
-                  mcpChars: mcpServerNames.length * 600,
-                  mcpDetail: mcpServerNames.join(', '),
-                }
-              : {}),
-            messagesChars: req.prompt.length + (summary.finalText?.length ?? 0),
-            toolIoChars: turnToolIoChars,
-          });
-        }
+      const effectiveContextTokens = summary.usage.contextTokens ?? 0;
+      let contextBreakdown = this.enableNativeContextProbe
+        ? await probeNativeContextBreakdown({
+            harness: req.harness,
+            externalSessionId: summary.externalSessionId ?? req.externalSessionId,
+            binary: rawInvocation.command,
+            cwd: invocation.cwd,
+            env: invocation.env,
+            signal,
+          })
+        : null;
+      if (!contextBreakdown) {
+        const [repoInstructionFiles, discoveredSkills] = await Promise.all([
+          readRepoInstructionStats(req.worktreePath).catch(() => []),
+          discoverRunnerSkills({ stateRoot: this.stateRoot, baseEnv: this.baseEnv }).catch(
+            () => [],
+          ),
+        ]);
+        const harnessSkills = discoveredSkills.filter(
+          (s) => s.source === req.harness || s.source === 'agents' || s.source === 'agentmesh',
+        );
+        const mcpServerNames = mcpConfig ? Object.keys(mcpConfig.servers) : [];
+        const planModeChars = Math.max(0, modeWrappedPrompt.length - promptWithContextNotes.length);
+        const projectContextChars =
+          computerUseNote.length +
+          homelabNote.length +
+          planModeChars +
+          (req.handoffBrief?.length ?? 0) +
+          (req.projectContext?.instructions?.length ?? 0) +
+          stagedProjectFiles.length * 80;
+        contextBreakdown = estimateContextBreakdown({
+          currentContextTokens: effectiveContextTokens,
+          repoInstructionFiles,
+          memoryChars: memoryNote.length,
+          skillsChars: estimateDiscoveredSkillsChars(harnessSkills),
+          ...(harnessSkills.length > 0
+            ? { skillsDetail: `${harnessSkills.length} CLI skill${harnessSkills.length === 1 ? '' : 's'}` }
+            : {}),
+          projectContextChars,
+          ...(mcpServerNames.length > 0
+            ? {
+                mcpChars: mcpServerNames.length * 600,
+                mcpDetail: mcpServerNames.join(', '),
+              }
+            : {}),
+          messagesChars: req.prompt.length + (summary.finalText?.length ?? 0),
+          toolIoChars: turnToolIoChars,
+        });
+      }
+      if (contextBreakdown && (effectiveContextTokens > 0 || contextBreakdown.items.length > 0)) {
         summary.usage = {
           ...summary.usage,
           contextBreakdown,
