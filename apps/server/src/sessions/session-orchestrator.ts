@@ -98,6 +98,7 @@ export interface CreateSessionInput {
   requiredLabels?: readonly string[] | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
+  benchmarkCellId?: string | null;
   initialMessage?: string;
   attachments?: Attachment[];
 }
@@ -511,6 +512,7 @@ export class SessionOrchestrator {
       requiredLabels: normalizeSessionLabels(input.requiredLabels),
       shipPolicy: input.shipPolicy ?? null,
       projectContextSelection: input.projectContextSelection ?? null,
+      benchmarkCellId: input.benchmarkCellId ?? null,
     });
 
     if (hasInitialDispatch) {

@@ -819,6 +819,9 @@ export class RunnerDaemon {
           this.strataTelemetryCollector.unsubscribe(message.instanceId);
         }
         break;
+      case 'benchmark_verify':
+        void this.handleBenchmarkVerify(message);
+        break;
     }
   }
 
@@ -829,6 +832,41 @@ export class RunnerDaemon {
       strata,
       timestamp: new Date().toISOString(),
     });
+  }
+
+  private async handleBenchmarkVerify(
+    message: Extract<ServerToRunnerMessage, { type: 'benchmark_verify' }>,
+  ): Promise<void> {
+    const startedAt = Date.now();
+    const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
+    const args = process.platform === 'win32' ? ['/c', message.command] : ['-c', message.command];
+    try {
+      const res = await execInProcessGroup(shell, args, {
+        cwd: message.worktreePath,
+        timeoutMs: message.timeoutMs ?? 120_000,
+        maxOutputBytes: 64 * 1024,
+      });
+      this.wsClient.send({
+        type: 'benchmark_verify_result',
+        requestId: message.requestId,
+        exitCode: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        durationMs: Date.now() - startedAt,
+        timedOut: res.timedOut,
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'benchmark_verify_result',
+        requestId: message.requestId,
+        exitCode: -1,
+        stdout: '',
+        stderr: '',
+        durationMs: Date.now() - startedAt,
+        timedOut: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   private async handleStrataControl(message: ServerStrataControlMessage): Promise<void> {

@@ -1,0 +1,871 @@
+import { useState } from 'react';
+import { Play, Plus, Save, Trash2 } from 'lucide-react';
+import type {
+  AgenticConfig,
+  BenchmarkMode,
+  BenchmarkSuiteDto,
+  BenchmarkTarget,
+  CreateBenchmarkRunInput,
+  CreateBenchmarkSuiteInput,
+  InferenceConfig,
+  JudgeConfig,
+  ProviderAccountDto,
+  RepoDto,
+  RunnerDto,
+} from '../../api/types';
+
+export interface BenchmarkConfigEditorProps {
+  providers: ProviderAccountDto[];
+  repos: RepoDto[];
+  runners: RunnerDto[];
+  initialSuite?: BenchmarkSuiteDto | null;
+  busy?: boolean;
+  onRunNow: (input: CreateBenchmarkRunInput) => Promise<void> | void;
+  onSaveSuite: (input: CreateBenchmarkSuiteInput, existingSuiteId?: string) => Promise<void> | void;
+  onCancelEdit?: () => void;
+}
+
+const CONTEXT_PRESETS = [0, 4096, 16384, 32768, 65536, 131072];
+
+function makeId(prefix: string): string {
+  return `${prefix}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function BenchmarkConfigEditor({
+  providers,
+  repos,
+  runners,
+  initialSuite = null,
+  busy = false,
+  onRunNow,
+  onSaveSuite,
+  onCancelEdit,
+}: BenchmarkConfigEditorProps) {
+  const [name, setName] = useState(initialSuite?.name ?? '');
+  const [description, setDescription] = useState(initialSuite?.description ?? '');
+  const [mode, setMode] = useState<BenchmarkMode>(initialSuite?.mode ?? 'inference');
+
+  const [targets, setTargets] = useState<BenchmarkTarget[]>(() => {
+    if (initialSuite?.targets && initialSuite.targets.length > 0) {
+      return initialSuite.targets;
+    }
+    const first = providers.find((p) => p.enabled) ?? providers[0];
+    return first
+      ? [{ id: makeId('t'), providerId: first.id, modelId: first.modelId }]
+      : [];
+  });
+
+  const initialInf =
+    initialSuite?.mode === 'inference' ? (initialSuite.config as InferenceConfig) : null;
+  const initialAg =
+    initialSuite?.mode === 'agentic' ? (initialSuite.config as AgenticConfig) : null;
+
+  const [infPrompts, setInfPrompts] = useState(
+    initialInf?.prompts ?? [
+      {
+        id: makeId('p'),
+        label: 'Reasoning & Code',
+        content: 'Write a concise TypeScript function to compute the median and p95 of a numeric array, with edge cases handled.',
+        systemPrompt: '',
+      },
+    ],
+  );
+  const [contextLengths, setContextLengths] = useState<number[]>(
+    initialInf?.contextLengths ?? [0],
+  );
+  const [customCtxInput, setCustomCtxInput] = useState('');
+  const [maxOutputTokens, setMaxOutputTokens] = useState(initialInf?.maxOutputTokens ?? 512);
+  const [temperature, setTemperature] = useState<string>(
+    initialInf?.temperature !== undefined ? String(initialInf.temperature) : '0.2',
+  );
+  const [infRepeats, setInfRepeats] = useState(initialInf?.repeats ?? 1);
+  const [warmup, setWarmup] = useState(initialInf?.warmup ?? false);
+
+  const [agPrompts, setAgPrompts] = useState(
+    initialAg?.prompts ?? [
+      {
+        id: makeId('p'),
+        label: 'Fix & Verify',
+        content: 'Inspect the repository, implement the requested change cleanly, and ensure tests pass.',
+      },
+    ],
+  );
+  const [repoId, setRepoId] = useState<string>(initialAg?.repoId ?? '');
+  const [baseBranch, setBaseBranch] = useState<string>(initialAg?.baseBranch ?? '');
+  const [verifyCommand, setVerifyCommand] = useState<string>(initialAg?.verifyCommand ?? '');
+  const [verifyTimeoutSec, setVerifyTimeoutSec] = useState<number>(
+    Math.round((initialAg?.verifyTimeoutMs ?? 120_000) / 1000),
+  );
+  const [cleanupWorktree, setCleanupWorktree] = useState<boolean>(
+    initialAg?.cleanupWorktree ?? true,
+  );
+  const [agMode, setAgMode] = useState<'autopilot' | 'grill_me'>(
+    initialAg?.mode ?? 'autopilot',
+  );
+  const [agRepeats, setAgRepeats] = useState<number>(initialAg?.repeats ?? 1);
+
+  const [judgeEnabled, setJudgeEnabled] = useState<boolean>(
+    initialSuite?.judgeConfig?.enabled ?? false,
+  );
+  const [judgeProviderId, setJudgeProviderId] = useState<string>(
+    initialSuite?.judgeConfig?.providerId ?? '',
+  );
+  const [judgeModelId, setJudgeModelId] = useState<string>(
+    initialSuite?.judgeConfig?.modelId ?? '',
+  );
+  const [judgeRubric, setJudgeRubric] = useState<string>(
+    initialSuite?.judgeConfig?.rubric ??
+      'Evaluate correctness, completeness, clarity, and adherence to instructions.',
+  );
+  const [judgeScaleMax, setJudgeScaleMax] = useState<number>(
+    initialSuite?.judgeConfig?.scaleMax ?? 10,
+  );
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const eligibleProviders =
+    mode === 'inference'
+      ? providers.filter((p) => p.kind !== 'cli')
+      : providers;
+
+  const judgeEligibleProviders = providers.filter((p) => p.kind !== 'cli');
+
+  const getStrataPresetsForProvider = (providerId: string): string[] => {
+    const provider = providers.find((p) => p.id === providerId);
+    if (!provider || provider.kind !== 'strata') return [];
+    const runner = runners.find((r) => r.runnerId === provider.strataRunnerId);
+    if (!runner) return [];
+    const inst = runner.strataInstances.find(
+      (i) => i.instanceId === (provider.strataInstanceId ?? 'default'),
+    );
+    return inst?.availablePresets ?? runner.strata?.availablePresets ?? [];
+  };
+
+  const addTarget = () => {
+    const fallback = eligibleProviders.find((p) => p.enabled) ?? eligibleProviders[0];
+    if (!fallback) return;
+    setTargets((prev) => [
+      ...prev,
+      { id: makeId('t'), providerId: fallback.id, modelId: fallback.modelId },
+    ]);
+  };
+
+  const updateTarget = (idx: number, patch: Partial<BenchmarkTarget>) => {
+    setTargets((prev) => prev.map((t, i) => (i === idx ? { ...t, ...patch } : t)));
+  };
+
+  const removeTarget = (idx: number) => {
+    setTargets((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const toggleContextLength = (len: number) => {
+    setContextLengths((prev) => {
+      if (prev.includes(len)) {
+        return prev.length > 1 ? prev.filter((x) => x !== len) : prev;
+      }
+      return [...prev, len].sort((a, b) => a - b);
+    });
+  };
+
+  const addCustomContextLength = () => {
+    const parsed = Number.parseInt(customCtxInput.trim(), 10);
+    if (!Number.isFinite(parsed) || parsed < 0) return;
+    if (!contextLengths.includes(parsed)) {
+      setContextLengths((prev) => [...prev, parsed].sort((a, b) => a - b));
+    }
+    setCustomCtxInput('');
+  };
+
+  const buildConfigs = (): {
+    inferenceConfig?: InferenceConfig;
+    agenticConfig?: AgenticConfig;
+    judgeConfig?: JudgeConfig;
+  } | null => {
+    if (targets.length === 0) {
+      setErrorMsg('Add at least one target provider/model.');
+      return null;
+    }
+
+    const parsedTemp = temperature.trim() ? Number(temperature) : undefined;
+    const inferenceConfig: InferenceConfig | undefined =
+      mode === 'inference'
+        ? {
+            prompts: infPrompts
+              .filter((p) => p.content.trim())
+              .map((p) => ({
+                ...p,
+                label: p.label.trim() || 'Prompt',
+                content: p.content.trim(),
+                ...(p.systemPrompt?.trim() ? { systemPrompt: p.systemPrompt.trim() } : {}),
+              })),
+            contextLengths: contextLengths.length > 0 ? contextLengths : [0],
+            maxOutputTokens: Math.max(1, maxOutputTokens),
+            ...(parsedTemp !== undefined && Number.isFinite(parsedTemp)
+              ? { temperature: parsedTemp }
+              : {}),
+            repeats: Math.max(1, infRepeats),
+            warmup,
+          }
+        : undefined;
+
+    if (mode === 'inference' && (!inferenceConfig || inferenceConfig.prompts.length === 0)) {
+      setErrorMsg('Add at least one non-empty prompt.');
+      return null;
+    }
+
+    const agenticConfig: AgenticConfig | undefined =
+      mode === 'agentic'
+        ? {
+            prompts: agPrompts
+              .filter((p) => p.content.trim())
+              .map((p) => ({
+                ...p,
+                label: p.label.trim() || 'Task',
+                content: p.content.trim(),
+              })),
+            repoId: repoId || null,
+            baseBranch: baseBranch.trim() || null,
+            verifyCommand: verifyCommand.trim() || null,
+            verifyTimeoutMs: Math.max(1000, verifyTimeoutSec * 1000),
+            cleanupWorktree,
+            mode: agMode,
+            requiredLabels: [],
+            repeats: Math.max(1, agRepeats),
+          }
+        : undefined;
+
+    if (mode === 'agentic' && (!agenticConfig || agenticConfig.prompts.length === 0)) {
+      setErrorMsg('Add at least one non-empty task prompt.');
+      return null;
+    }
+
+    const judgeConfig: JudgeConfig | undefined = judgeEnabled
+      ? {
+          enabled: true,
+          ...(judgeProviderId ? { providerId: judgeProviderId } : {}),
+          ...(judgeModelId.trim() ? { modelId: judgeModelId.trim() } : {}),
+          rubric: judgeRubric.trim() || 'Evaluate quality and correctness.',
+          scaleMax: Math.max(2, judgeScaleMax),
+        }
+      : undefined;
+
+    setErrorMsg(null);
+    return { inferenceConfig, agenticConfig, judgeConfig };
+  };
+
+  const handleRunNow = async () => {
+    const built = buildConfigs();
+    if (!built) return;
+    await onRunNow({
+      ...(name.trim() ? { name: name.trim() } : {}),
+      mode,
+      targets,
+      ...(built.inferenceConfig ? { inferenceConfig: built.inferenceConfig } : {}),
+      ...(built.agenticConfig ? { agenticConfig: built.agenticConfig } : {}),
+      ...(built.judgeConfig ? { judgeConfig: built.judgeConfig } : {}),
+    });
+  };
+
+  const handleSaveSuite = async () => {
+    if (!name.trim()) {
+      setErrorMsg('Suite name is required to save.');
+      return;
+    }
+    const built = buildConfigs();
+    if (!built) return;
+    const config = mode === 'inference' ? built.inferenceConfig! : built.agenticConfig!;
+    await onSaveSuite(
+      {
+        name: name.trim(),
+        description: description.trim() || undefined,
+        mode,
+        targets,
+        config,
+        judgeConfig: built.judgeConfig ?? null,
+      },
+      initialSuite?.id,
+    );
+  };
+
+  return (
+    <div className="space-y-6 rounded-xl border border-zinc-800 bg-zinc-900/70 p-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold text-zinc-100">
+            {initialSuite ? `Edit Suite: ${initialSuite.name}` : 'Configure Benchmark'}
+          </h2>
+          <p className="text-xs text-zinc-400">
+            Compare models, providers, harnesses, and Strata presets side-by-side.
+          </p>
+        </div>
+
+        <div className="inline-flex rounded-lg border border-zinc-700 bg-zinc-950 p-0.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setMode('inference')}
+            className={`rounded-md px-3 py-1.5 font-medium transition ${
+              mode === 'inference'
+                ? 'bg-indigo-600 text-white'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            Inference (tok/s & TTFT)
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode('agentic')}
+            className={`rounded-md px-3 py-1.5 font-medium transition ${
+              mode === 'agentic'
+                ? 'bg-indigo-600 text-white'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            Agentic (Isolated Worktree)
+          </button>
+        </div>
+      </div>
+
+      {errorMsg && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
+          {errorMsg}
+        </div>
+      )}
+
+      {/* Name & Description */}
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label className="mb-1 block text-xs font-medium text-zinc-300">
+            Run / Suite Name
+          </label>
+          <input
+            type="text"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="e.g., Qwen4 vs Sonnet 128k"
+            className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+          />
+        </div>
+        <div>
+          <label className="mb-1 block text-xs font-medium text-zinc-300">
+            Description (optional)
+          </label>
+          <input
+            type="text"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="Notes about this benchmark suite"
+            className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+          />
+        </div>
+      </div>
+
+      {/* Targets Matrix */}
+      <div className="space-y-2">
+        <div className="flex items-center justify-between">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+            Targets ({targets.length})
+          </h3>
+          <button
+            type="button"
+            onClick={addTarget}
+            disabled={eligibleProviders.length === 0}
+            className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+          >
+            <Plus className="h-3.5 w-3.5" /> Add Target
+          </button>
+        </div>
+
+        <div className="space-y-2">
+          {targets.map((target, idx) => {
+            const presets = getStrataPresetsForProvider(target.providerId);
+            const selectedProvider = providers.find((p) => p.id === target.providerId);
+            return (
+              <div
+                key={target.id}
+                className="grid gap-2 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 sm:grid-cols-12"
+              >
+                <div className="sm:col-span-4">
+                  <label className="mb-1 block text-[11px] text-zinc-400">Provider</label>
+                  <select
+                    value={target.providerId}
+                    onChange={(e) => {
+                      const p = providers.find((x) => x.id === e.target.value);
+                      updateTarget(idx, {
+                        providerId: e.target.value,
+                        modelId: p?.modelId ?? '',
+                        strataPreset: undefined,
+                      });
+                    }}
+                    className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                  >
+                    {eligibleProviders.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.kind} · {p.harnessType})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="sm:col-span-3">
+                  <label className="mb-1 block text-[11px] text-zinc-400">Model ID</label>
+                  <input
+                    type="text"
+                    value={target.modelId ?? ''}
+                    onChange={(e) => updateTarget(idx, { modelId: e.target.value })}
+                    placeholder={selectedProvider?.modelId ?? 'model-id'}
+                    className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-[11px] text-zinc-400">Label (opt.)</label>
+                  <input
+                    type="text"
+                    value={target.label ?? ''}
+                    onChange={(e) => updateTarget(idx, { label: e.target.value })}
+                    placeholder="Display name"
+                    className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-[11px] text-zinc-400">Strata Preset</label>
+                  {presets.length > 0 ? (
+                    <select
+                      value={target.strataPreset ?? ''}
+                      onChange={(e) =>
+                        updateTarget(idx, { strataPreset: e.target.value || undefined })
+                      }
+                      className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                    >
+                      <option value="">Current / Default</option>
+                      {presets.map((pr) => (
+                        <option key={pr} value={pr}>
+                          {pr}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={target.strataPreset ?? ''}
+                      onChange={(e) =>
+                        updateTarget(idx, { strataPreset: e.target.value || undefined })
+                      }
+                      disabled={selectedProvider?.kind !== 'strata'}
+                      placeholder={selectedProvider?.kind === 'strata' ? 'preset' : 'N/A'}
+                      className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 disabled:opacity-40"
+                    />
+                  )}
+                </div>
+
+                <div className="flex items-end justify-end sm:col-span-1">
+                  <button
+                    type="button"
+                    onClick={() => removeTarget(idx)}
+                    disabled={targets.length <= 1}
+                    title="Remove target"
+                    className="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-rose-400 disabled:opacity-30"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Mode-specific Config */}
+      {mode === 'inference' ? (
+        <div className="space-y-4 rounded-lg border border-zinc-800 bg-zinc-950/50 p-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              Inference Prompts
+            </h3>
+            <button
+              type="button"
+              onClick={() =>
+                setInfPrompts((prev) => [
+                  ...prev,
+                  { id: makeId('p'), label: `Prompt ${prev.length + 1}`, content: '', systemPrompt: '' },
+                ])
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+            >
+              <Plus className="h-3.5 w-3.5" /> Add Prompt
+            </button>
+          </div>
+
+          <div className="space-y-3">
+            {infPrompts.map((p, idx) => (
+              <div key={p.id} className="space-y-2 rounded-md border border-zinc-800 bg-zinc-900/60 p-3">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={p.label}
+                    onChange={(e) =>
+                      setInfPrompts((prev) =>
+                        prev.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)),
+                      )
+                    }
+                    placeholder="Prompt label"
+                    className="flex-1 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
+                  />
+                  {infPrompts.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setInfPrompts((prev) => prev.filter((_, i) => i !== idx))}
+                      className="text-zinc-400 hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  rows={3}
+                  value={p.content}
+                  onChange={(e) =>
+                    setInfPrompts((prev) =>
+                      prev.map((x, i) => (i === idx ? { ...x, content: e.target.value } : x)),
+                    )
+                  }
+                  placeholder="Enter user prompt..."
+                  className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+                />
+              </div>
+            ))}
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+              Context Fill Lengths (tokens)
+            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              {CONTEXT_PRESETS.map((len) => {
+                const active = contextLengths.includes(len);
+                return (
+                  <button
+                    key={len}
+                    type="button"
+                    onClick={() => toggleContextLength(len)}
+                    className={`rounded-full border px-2.5 py-1 text-xs font-medium transition ${
+                      active
+                        ? 'border-indigo-500 bg-indigo-600/30 text-indigo-200'
+                        : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {len === 0 ? '0 (Base)' : `${Math.round(len / 1024)}k`}
+                  </button>
+                );
+              })}
+              <div className="flex items-center gap-1">
+                <input
+                  type="number"
+                  min={0}
+                  value={customCtxInput}
+                  onChange={(e) => setCustomCtxInput(e.target.value)}
+                  placeholder="Custom tokens"
+                  className="w-28 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+                />
+                <button
+                  type="button"
+                  onClick={addCustomContextLength}
+                  className="rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+                >
+                  Add
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-4">
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">Max Output Tokens</label>
+              <input
+                type="number"
+                min={1}
+                max={65536}
+                value={maxOutputTokens}
+                onChange={(e) => setMaxOutputTokens(Number(e.target.value) || 512)}
+                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">Temperature</label>
+              <input
+                type="number"
+                step="0.1"
+                min={0}
+                max={2}
+                value={temperature}
+                onChange={(e) => setTemperature(e.target.value)}
+                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">Repeats</label>
+              <input
+                type="number"
+                min={1}
+                max={50}
+                value={infRepeats}
+                onChange={(e) => setInfRepeats(Math.max(1, Number(e.target.value) || 1))}
+                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+              />
+            </div>
+            <div className="flex items-end pb-1.5">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={warmup}
+                  onChange={(e) => setWarmup(e.target.checked)}
+                  className="rounded border-zinc-600 bg-zinc-900"
+                />
+                Warmup call
+              </label>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-4 rounded-lg border border-zinc-800 bg-zinc-950/50 p-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              Agentic Tasks (Isolated Worktrees)
+            </h3>
+            <button
+              type="button"
+              onClick={() =>
+                setAgPrompts((prev) => [
+                  ...prev,
+                  { id: makeId('p'), label: `Task ${prev.length + 1}`, content: '' },
+                ])
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+            >
+              <Plus className="h-3.5 w-3.5" /> Add Task
+            </button>
+          </div>
+
+          <div className="space-y-3">
+            {agPrompts.map((p, idx) => (
+              <div key={p.id} className="space-y-2 rounded-md border border-zinc-800 bg-zinc-900/60 p-3">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={p.label}
+                    onChange={(e) =>
+                      setAgPrompts((prev) =>
+                        prev.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)),
+                      )
+                    }
+                    placeholder="Task label"
+                    className="flex-1 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
+                  />
+                  {agPrompts.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setAgPrompts((prev) => prev.filter((_, i) => i !== idx))}
+                      className="text-zinc-400 hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  rows={3}
+                  value={p.content}
+                  onChange={(e) =>
+                    setAgPrompts((prev) =>
+                      prev.map((x, i) => (i === idx ? { ...x, content: e.target.value } : x)),
+                    )
+                  }
+                  placeholder="Describe the coding task..."
+                  className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+                />
+              </div>
+            ))}
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">Repository (optional)</label>
+              <select
+                value={repoId}
+                onChange={(e) => setRepoId(e.target.value)}
+                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+              >
+                <option value="">No repo (scratch session)</option>
+                {repos.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.slug}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">Base Branch (opt.)</label>
+              <input
+                type="text"
+                value={baseBranch}
+                onChange={(e) => setBaseBranch(e.target.value)}
+                placeholder="main"
+                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">Mode & Repeats</label>
+              <div className="flex gap-2">
+                <select
+                  value={agMode}
+                  onChange={(e) => setAgMode(e.target.value as 'autopilot' | 'grill_me')}
+                  className="flex-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100"
+                >
+                  <option value="autopilot">Autopilot</option>
+                  <option value="grill_me">Grill Me</option>
+                </select>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={agRepeats}
+                  onChange={(e) => setAgRepeats(Math.max(1, Number(e.target.value) || 1))}
+                  className="w-16 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100"
+                  title="Repeats"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs text-zinc-400">
+                Verification Shell Command (optional)
+              </label>
+              <input
+                type="text"
+                value={verifyCommand}
+                onChange={(e) => setVerifyCommand(e.target.value)}
+                placeholder="e.g., npm test -- --run"
+                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100"
+              />
+            </div>
+            <div className="flex items-end justify-between gap-2">
+              <div className="w-24">
+                <label className="mb-1 block text-xs text-zinc-400">Timeout (s)</label>
+                <input
+                  type="number"
+                  min={5}
+                  max={600}
+                  value={verifyTimeoutSec}
+                  onChange={(e) => setVerifyTimeoutSec(Number(e.target.value) || 120)}
+                  className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100"
+                />
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 pb-1.5 text-xs text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={cleanupWorktree}
+                  onChange={(e) => setCleanupWorktree(e.target.checked)}
+                />
+                Cleanup worktree
+              </label>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Optional LLM-as-a-Judge */}
+      <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/50 p-4">
+        <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-zinc-200">
+          <input
+            type="checkbox"
+            checked={judgeEnabled}
+            onChange={(e) => setJudgeEnabled(e.target.checked)}
+          />
+          Enable Automatic LLM-as-a-Judge Scoring
+        </label>
+
+        {judgeEnabled && (
+          <div className="grid gap-3 pt-1 sm:grid-cols-3">
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">Judge Provider</label>
+              <select
+                value={judgeProviderId}
+                onChange={(e) => setJudgeProviderId(e.target.value)}
+                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+              >
+                <option value="">Select judge provider...</option>
+                {judgeEligibleProviders.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.modelId})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">Judge Model (opt.)</label>
+              <input
+                type="text"
+                value={judgeModelId}
+                onChange={(e) => setJudgeModelId(e.target.value)}
+                placeholder="Override model ID"
+                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">Max Score</label>
+              <input
+                type="number"
+                min={2}
+                max={100}
+                value={judgeScaleMax}
+                onChange={(e) => setJudgeScaleMax(Number(e.target.value) || 10)}
+                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <label className="mb-1 block text-xs text-zinc-400">Evaluation Rubric</label>
+              <textarea
+                rows={2}
+                value={judgeRubric}
+                onChange={(e) => setJudgeRubric(e.target.value)}
+                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Footer Actions */}
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {onCancelEdit && (
+          <button
+            type="button"
+            onClick={onCancelEdit}
+            className="rounded-lg border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-700"
+          >
+            Cancel
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => void handleSaveSuite()}
+          disabled={busy}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+        >
+          <Save className="h-3.5 w-3.5" />
+          {initialSuite ? 'Update Suite' : 'Save as Suite'}
+        </button>
+        <button
+          type="button"
+          onClick={() => void handleRunNow()}
+          disabled={busy}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+        >
+          <Play className="h-3.5 w-3.5" />
+          {busy ? 'Starting...' : 'Run Benchmark'}
+        </button>
+      </div>
+    </div>
+  );
+}

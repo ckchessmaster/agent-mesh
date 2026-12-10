@@ -14,11 +14,25 @@ import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import type {
   ArtifactKind,
   Attachment,
+  BenchmarkCellStatus,
+  BenchmarkConfigSnapshot,
+  BenchmarkDiffSummary,
+  BenchmarkHumanReview,
+  BenchmarkJudgeResult,
+  BenchmarkMetrics,
+  BenchmarkMode,
+  BenchmarkRunStatus,
+  BenchmarkRunSummary,
+  BenchmarkTarget,
+  BenchmarkVerifyOutput,
   CiStatus,
   ContextBreakdown,
   CustomSkillModeHint,
   CustomSkillTriggerMode,
   HarnessType,
+  InferenceConfig,
+  AgenticConfig,
+  JudgeConfig,
   MemoryCategory,
   MemoryScope,
   MemorySource,
@@ -280,6 +294,7 @@ export const sessions = pgTable(
       .default({ fileIds: [], artifactIds: [], envKeys: [] }),
     queuedPrompts: jsonb('queued_prompts').$type<QueuedPromptItem[]>().notNull().default([]),
     consecutiveFailures: integer('consecutive_failures').notNull().default(0),
+    benchmarkCellId: text('benchmark_cell_id'),
     archivedAt: timestamp('archived_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -290,6 +305,7 @@ export const sessions = pgTable(
     index('idx_sessions_parent_session_id').on(table.parentSessionId),
     index('idx_sessions_status').on(table.status),
     index('idx_sessions_archived_at').on(table.archivedAt),
+    index('idx_sessions_benchmark_cell_id').on(table.benchmarkCellId),
   ],
 );
 
@@ -482,6 +498,83 @@ export const memories = pgTable(
   ],
 );
 
+export const benchmarkSuites = pgTable(
+  'benchmark_suites',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    description: text('description').notNull().default(''),
+    mode: text('mode').$type<BenchmarkMode>().notNull(),
+    targetsJson: jsonb('targets_json').$type<BenchmarkTarget[]>().notNull().default([]),
+    configJson: jsonb('config_json').$type<InferenceConfig | AgenticConfig>().notNull(),
+    judgeConfigJson: jsonb('judge_config_json').$type<JudgeConfig | null>(),
+    tags: jsonb('tags').$type<string[]>().notNull().default([]),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_benchmark_suites_mode').on(table.mode)],
+);
+
+export const benchmarkRuns = pgTable(
+  'benchmark_runs',
+  {
+    id: text('id').primaryKey(),
+    suiteId: text('suite_id').references(() => benchmarkSuites.id, { onDelete: 'set null' }),
+    name: text('name').notNull(),
+    mode: text('mode').$type<BenchmarkMode>().notNull(),
+    status: text('status').$type<BenchmarkRunStatus>().notNull().default('queued'),
+    configSnapshotJson: jsonb('config_snapshot_json').$type<BenchmarkConfigSnapshot>().notNull(),
+    summaryJson: jsonb('summary_json').$type<BenchmarkRunSummary | null>(),
+    winnerCellId: text('winner_cell_id'),
+    startedAt: timestamp('started_at', { withTimezone: true }),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_benchmark_runs_suite_id').on(table.suiteId),
+    index('idx_benchmark_runs_status').on(table.status),
+    index('idx_benchmark_runs_created_at').on(table.createdAt),
+  ],
+);
+
+export const benchmarkCells = pgTable(
+  'benchmark_cells',
+  {
+    id: text('id').primaryKey(),
+    runId: text('run_id')
+      .notNull()
+      .references(() => benchmarkRuns.id, { onDelete: 'cascade' }),
+    targetId: text('target_id').notNull(),
+    targetLabel: text('target_label').notNull(),
+    providerId: text('provider_id').notNull(),
+    modelId: text('model_id').notNull(),
+    strataRunnerId: text('strata_runner_id'),
+    strataInstanceId: text('strata_instance_id'),
+    strataPreset: text('strata_preset'),
+    promptId: text('prompt_id').notNull(),
+    promptLabel: text('prompt_label').notNull(),
+    contextLength: integer('context_length').notNull().default(0),
+    repeatIndex: integer('repeat_index').notNull().default(0),
+    status: text('status').$type<BenchmarkCellStatus>().notNull().default('queued'),
+    sessionId: text('session_id').references(() => sessions.id, { onDelete: 'set null' }),
+    outputText: text('output_text'),
+    diffSummaryJson: jsonb('diff_summary_json').$type<BenchmarkDiffSummary | null>(),
+    verifyOutputJson: jsonb('verify_output_json').$type<BenchmarkVerifyOutput | null>(),
+    metricsJson: jsonb('metrics_json').$type<BenchmarkMetrics | null>(),
+    judgeResultJson: jsonb('judge_result_json').$type<BenchmarkJudgeResult | null>(),
+    humanReviewJson: jsonb('human_review_json').$type<BenchmarkHumanReview | null>(),
+    error: text('error'),
+    startedAt: timestamp('started_at', { withTimezone: true }),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_benchmark_cells_run_id').on(table.runId),
+    index('idx_benchmark_cells_status').on(table.status),
+    index('idx_benchmark_cells_session_id').on(table.sessionId),
+  ],
+);
+
 export const schema = {
   githubPats,
   runnerTokens,
@@ -502,6 +595,9 @@ export const schema = {
   usageLedger,
   shipRuns,
   pushSubscriptions,
+  benchmarkSuites,
+  benchmarkRuns,
+  benchmarkCells,
 };
 
 export type GitHubPatRow = typeof githubPats.$inferSelect;
@@ -542,3 +638,9 @@ export type CustomSkillRow = typeof customSkills.$inferSelect;
 export type NewCustomSkillRow = typeof customSkills.$inferInsert;
 export type MemoryRow = typeof memories.$inferSelect;
 export type NewMemoryRow = typeof memories.$inferInsert;
+export type BenchmarkSuiteRow = typeof benchmarkSuites.$inferSelect;
+export type NewBenchmarkSuiteRow = typeof benchmarkSuites.$inferInsert;
+export type BenchmarkRunRow = typeof benchmarkRuns.$inferSelect;
+export type NewBenchmarkRunRow = typeof benchmarkRuns.$inferInsert;
+export type BenchmarkCellRow = typeof benchmarkCells.$inferSelect;
+export type NewBenchmarkCellRow = typeof benchmarkCells.$inferInsert;

@@ -3,6 +3,7 @@ import { isAutopilotMode } from '@agentmesh/shared';
 import {
   Archive,
   ArchiveRestore,
+  BarChart3,
   BookOpen,
   Brain,
   ChevronDown,
@@ -49,8 +50,9 @@ export interface SidebarProps {
   onOpenSkillsView?: () => void;
   onOpenMemoriesView?: () => void;
   onOpenFleetView?: () => void;
+  onOpenBenchmarksView?: () => void;
   onOpenRoutingConsole: () => void;
-  activeView?: 'chat' | 'project' | 'repos' | 'routing' | 'skills' | 'memories' | 'fleet';
+  activeView?: 'chat' | 'project' | 'repos' | 'routing' | 'skills' | 'memories' | 'fleet' | 'benchmarks';
   showSignOut: boolean;
   userName?: string;
   onSignOut: () => void;
@@ -100,6 +102,7 @@ export function Sidebar({
   onOpenSkillsView,
   onOpenMemoriesView,
   onOpenFleetView,
+  onOpenBenchmarksView,
   onOpenRoutingConsole,
   activeView = 'chat',
   showSignOut,
@@ -650,6 +653,26 @@ export function Sidebar({
               <span className="flex items-center gap-2">
                 <Server className="h-3.5 w-3.5 text-cyan-400" />
                 <span>Fleet</span>
+              </span>
+            </button>
+          )}
+
+          {onOpenBenchmarksView && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenBenchmarksView();
+                onCloseMobile();
+              }}
+              className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2.5 text-xs font-medium transition sm:py-2 ${
+                activeView === 'benchmarks'
+                  ? 'bg-indigo-500/15 text-indigo-400'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <BarChart3 className="h-3.5 w-3.5 text-indigo-400" />
+                <span>Benchmarks</span>
               </span>
             </button>
           )}

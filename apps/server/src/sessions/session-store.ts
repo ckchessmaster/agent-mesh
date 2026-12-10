@@ -44,6 +44,7 @@ export interface SessionDto {
   projectContextSelection: ProjectContextSelection;
   queuedPrompts: QueuedPromptItem[];
   consecutiveFailures: number;
+  benchmarkCellId: string | null;
   archivedAt: string | null;
   createdAt: string;
   updatedAt: string;
@@ -92,6 +93,7 @@ export interface CreateSessionRecordInput {
   requiredLabels?: readonly string[] | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
+  benchmarkCellId?: string | null;
 }
 
 export interface UpdateSessionRecordInput {
@@ -142,6 +144,7 @@ export interface ListSessionsFilter {
   repoId?: string;
   status?: SessionStatus;
   includeArchived?: boolean;
+  includeBenchmarkSessions?: boolean;
 }
 
 export interface SessionStore {
@@ -259,6 +262,7 @@ function sessionRowToDto(row: SessionRow): SessionDto {
     projectContextSelection: normalizeContextSelection(row.projectContextSelection),
     queuedPrompts: row.queuedPrompts ?? [],
     consecutiveFailures: row.consecutiveFailures,
+    benchmarkCellId: row.benchmarkCellId ?? null,
     archivedAt: row.archivedAt ? row.archivedAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -332,6 +336,9 @@ export class DrizzleSessionStore implements SessionStore {
     if (filter.includeArchived === false) {
       conditions.push(isNull(sessions.archivedAt));
     }
+    if (!filter.includeBenchmarkSessions) {
+      conditions.push(isNull(sessions.benchmarkCellId));
+    }
 
     const rows =
       conditions.length > 0
@@ -381,6 +388,7 @@ export class DrizzleSessionStore implements SessionStore {
         projectContextSelection: normalizeContextSelection(input.projectContextSelection),
         queuedPrompts: [],
         consecutiveFailures: 0,
+        benchmarkCellId: input.benchmarkCellId ?? null,
         archivedAt: null,
         createdAt: now,
         updatedAt: now,
@@ -618,6 +626,7 @@ export class InMemorySessionStore implements SessionStore {
         if (filter.repoId && s.repoId !== filter.repoId) return false;
         if (filter.status && s.status !== filter.status) return false;
         if (filter.includeArchived === false && s.archivedAt !== null) return false;
+        if (!filter.includeBenchmarkSessions && s.benchmarkCellId !== null) return false;
         return true;
       })
       .sort((a, b) => {
@@ -658,6 +667,7 @@ export class InMemorySessionStore implements SessionStore {
       projectContextSelection: normalizeContextSelection(input.projectContextSelection),
       queuedPrompts: [],
       consecutiveFailures: 0,
+      benchmarkCellId: input.benchmarkCellId ?? null,
       archivedAt: null,
       createdAt: now,
       updatedAt: now,

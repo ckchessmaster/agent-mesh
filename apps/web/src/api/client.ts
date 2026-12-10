@@ -9,9 +9,16 @@ import type {
 } from '@agentmesh/shared';
 import type {
   AuthenticatedUser,
+  BenchmarkCellDto,
+  BenchmarkMode,
+  BenchmarkRunDto,
+  BenchmarkRunStatus,
+  BenchmarkSuiteDto,
   CliAuthStatusResponse,
   CliCompanionDto,
   CliLoginWsParams,
+  CreateBenchmarkRunInput,
+  CreateBenchmarkSuiteInput,
   CreateCliCompanionInput,
   CreateCustomSkillInput,
   CreateGitHubPatInput,
@@ -61,8 +68,11 @@ import type {
   StrataControlResponse,
   StrataInstanceDto,
   StrataTelemetrySnapshot,
+  TriggerBenchmarkJudgeInput,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
+  UpdateBenchmarkReviewInput,
+  UpdateBenchmarkSuiteInput,
   UpdateCliCompanionInput,
   UpdateCustomSkillInput,
   UpdateGitHubPatInput,
@@ -1175,6 +1185,138 @@ export class ApiClient {
     if (!token) return base;
     const params = new URLSearchParams();
     params.set('token', token);
+    return `${base}?${params.toString()}`;
+  }
+
+  // ---- Benchmarks ----
+
+  async listBenchmarkSuites(): Promise<BenchmarkSuiteDto[]> {
+    const res = await this.request<{ suites: BenchmarkSuiteDto[] }>('/api/benchmarks/suites');
+    return res.suites;
+  }
+
+  async createBenchmarkSuite(input: CreateBenchmarkSuiteInput): Promise<BenchmarkSuiteDto> {
+    const res = await this.request<{ suite: BenchmarkSuiteDto }>('/api/benchmarks/suites', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return res.suite;
+  }
+
+  async updateBenchmarkSuite(
+    id: string,
+    input: UpdateBenchmarkSuiteInput,
+  ): Promise<BenchmarkSuiteDto> {
+    const res = await this.request<{ suite: BenchmarkSuiteDto }>(
+      `/api/benchmarks/suites/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.suite;
+  }
+
+  async deleteBenchmarkSuite(id: string): Promise<void> {
+    await this.request<{ deleted: boolean }>(
+      `/api/benchmarks/suites/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async listBenchmarkRuns(filter?: {
+    suiteId?: string;
+    mode?: BenchmarkMode;
+    status?: BenchmarkRunStatus;
+  }): Promise<BenchmarkRunDto[]> {
+    const params = new URLSearchParams();
+    if (filter?.suiteId) params.set('suiteId', filter.suiteId);
+    if (filter?.mode) params.set('mode', filter.mode);
+    if (filter?.status) params.set('status', filter.status);
+    const qs = params.toString();
+    const res = await this.request<{ runs: BenchmarkRunDto[] }>(
+      `/api/benchmarks/runs${qs ? `?${qs}` : ''}`,
+    );
+    return res.runs;
+  }
+
+  async startBenchmarkRun(
+    input: CreateBenchmarkRunInput,
+  ): Promise<{ run: BenchmarkRunDto; cells: BenchmarkCellDto[] }> {
+    return this.request<{ run: BenchmarkRunDto; cells: BenchmarkCellDto[] }>(
+      '/api/benchmarks/runs',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  async getBenchmarkRun(
+    id: string,
+  ): Promise<{ run: BenchmarkRunDto; cells: BenchmarkCellDto[] }> {
+    return this.request<{ run: BenchmarkRunDto; cells: BenchmarkCellDto[] }>(
+      `/api/benchmarks/runs/${encodeURIComponent(id)}`,
+    );
+  }
+
+  async cancelBenchmarkRun(id: string): Promise<BenchmarkRunDto> {
+    const res = await this.request<{ run: BenchmarkRunDto }>(
+      `/api/benchmarks/runs/${encodeURIComponent(id)}/cancel`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+    return res.run;
+  }
+
+  async deleteBenchmarkRun(id: string): Promise<void> {
+    await this.request<{ deleted: boolean }>(
+      `/api/benchmarks/runs/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async reviewBenchmarkCell(
+    runId: string,
+    cellId: string,
+    input: UpdateBenchmarkReviewInput,
+  ): Promise<{ cell: BenchmarkCellDto | null; run: BenchmarkRunDto | null }> {
+    return this.request<{ cell: BenchmarkCellDto | null; run: BenchmarkRunDto | null }>(
+      `/api/benchmarks/runs/${encodeURIComponent(runId)}/cells/${encodeURIComponent(cellId)}/review`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  async judgeBenchmarkRun(
+    runId: string,
+    input: TriggerBenchmarkJudgeInput = {},
+  ): Promise<{ run: BenchmarkRunDto; cells: BenchmarkCellDto[] }> {
+    return this.request<{ run: BenchmarkRunDto; cells: BenchmarkCellDto[] }>(
+      `/api/benchmarks/runs/${encodeURIComponent(runId)}/judge`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  buildBenchmarkStreamUrl(runId: string): string {
+    const base = this.buildUrl(`/api/benchmarks/runs/${encodeURIComponent(runId)}/stream`);
+    const token = this.getToken();
+    if (!token) return base;
+    const params = new URLSearchParams();
+    params.set('token', token);
+    return `${base}?${params.toString()}`;
+  }
+
+  buildBenchmarkExportUrl(runId: string, format: 'json' | 'csv'): string {
+    const base = this.buildUrl(`/api/benchmarks/runs/${encodeURIComponent(runId)}/export`);
+    const params = new URLSearchParams();
+    params.set('format', format);
+    const token = this.getToken();
+    if (token) params.set('token', token);
     return `${base}?${params.toString()}`;
   }
 }
