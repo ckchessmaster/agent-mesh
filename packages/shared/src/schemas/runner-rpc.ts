@@ -747,6 +747,20 @@ export type RunnerStrataTelemetrySampleMessage = z.infer<
   typeof RunnerStrataTelemetrySampleMessageSchema
 >;
 
+export const RunnerBenchmarkVerifyResultMessageSchema = z.object({
+  type: z.literal('benchmark_verify_result'),
+  requestId: z.string().min(1),
+  exitCode: z.number().int(),
+  stdout: z.string().default(''),
+  stderr: z.string().default(''),
+  durationMs: z.number().int().nonnegative(),
+  timedOut: z.boolean().default(false),
+  error: z.string().nullable().optional(),
+});
+export type RunnerBenchmarkVerifyResultMessage = z.infer<
+  typeof RunnerBenchmarkVerifyResultMessageSchema
+>;
+
 export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHelloMessageSchema,
   RunnerHeartbeatMessageSchema,
@@ -772,6 +786,7 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerStrataHttpResponseChunkMessageSchema,
   RunnerStrataHttpResponseEndMessageSchema,
   RunnerStrataTelemetrySampleMessageSchema,
+  RunnerBenchmarkVerifyResultMessageSchema,
 ]);
 
 export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
@@ -1116,6 +1131,16 @@ export type ServerStrataTelemetrySubscribeMessage = z.infer<
   typeof ServerStrataTelemetrySubscribeMessageSchema
 >;
 
+export const ServerBenchmarkVerifyMessageSchema = z.object({
+  type: z.literal('benchmark_verify'),
+  requestId: z.string().min(1),
+  sessionId: z.string().min(1),
+  worktreePath: z.string().min(1),
+  command: z.string().min(1),
+  timeoutMs: z.number().int().positive().default(120_000),
+});
+export type ServerBenchmarkVerifyMessage = z.infer<typeof ServerBenchmarkVerifyMessageSchema>;
+
 export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerDispatchTurnMessageSchema,
   ServerCancelTurnMessageSchema,
@@ -1140,6 +1165,7 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerStrataHttpRequestMessageSchema,
   ServerStrataHttpAbortMessageSchema,
   ServerStrataTelemetrySubscribeMessageSchema,
+  ServerBenchmarkVerifyMessageSchema,
 ]);
 
 export type ServerToRunnerMessage = z.infer<typeof ServerToRunnerMessageSchema>;

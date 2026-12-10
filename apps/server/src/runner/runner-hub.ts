@@ -51,6 +51,10 @@ export type RunnerWorktreeGcResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'worktree_gc_result' }
 >;
+export type RunnerBenchmarkVerifyResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'benchmark_verify_result' }
+>;
 export type RunnerTerminalOutputMessage = Extract<
   RunnerToServerMessage,
   { type: 'terminal_output' }
@@ -165,6 +169,32 @@ export interface RunnerDispatcher {
     input: ServerRequestWorktreeCleanupInput,
     timeoutMs?: number,
   ): Promise<RunnerWorktreeGcResultMessage>;
+  requestBenchmarkVerify?(
+    input: {
+      runnerId?: string;
+      sessionId: string;
+      worktreePath: string;
+      command: string;
+      timeoutMs?: number;
+    },
+    timeoutMs?: number,
+  ): Promise<RunnerBenchmarkVerifyResultMessage>;
+  strataHttpRequest?(params: {
+    runnerId: string;
+    instanceId: string;
+    method: string;
+    path: string;
+    headers?: Record<string, string>;
+    bodyBase64?: string;
+    timeoutMs?: number;
+    onHead: (status: number, headers: Record<string, string>) => void;
+    onChunk: (chunk: Buffer) => void;
+    onEnd: (result: {
+      durationMs: number;
+      record?: import('@agentmesh/shared').StrataRequestRecord | null;
+      error?: string | null;
+    }) => void;
+  }): { abort: () => void };
   requestCliAuthStatus?(params?: {
     harnesses?: HarnessType[];
     cliProfile?: string;
@@ -501,6 +531,10 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly pendingWorktreeGcResults = new Map<
     string,
     PendingRpc<RunnerWorktreeGcResultMessage>
+  >();
+  private readonly pendingBenchmarkVerifyResults = new Map<
+    string,
+    PendingRpc<RunnerBenchmarkVerifyResultMessage>
   >();
   private readonly pendingCliAuthStatus = new Map<
     string,
@@ -1416,6 +1450,16 @@ export class RunnerHub implements RunnerDispatcher {
         break;
       }
 
+      case 'benchmark_verify_result': {
+        const pending = this.pendingBenchmarkVerifyResults.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingBenchmarkVerifyResults.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
+
       case 'provider_health_report': {
         const runnerId = message.runnerId || boundRunnerId || 'unknown';
         if (this.quotaHealth) {
@@ -1684,6 +1728,7 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingDiffResults);
     rejectMap(this.pendingCommandResults);
     rejectMap(this.pendingWorktreeGcResults);
+    rejectMap(this.pendingBenchmarkVerifyResults);
     rejectMap(this.pendingCliAuthStatus);
     rejectMap(this.pendingDiscoverModels);
     rejectMap(this.pendingProviderQuotas);
@@ -2320,6 +2365,53 @@ export class RunnerHub implements RunnerDispatcher {
       } catch (err) {
         clearTimeout(timer);
         this.pendingCommandResults.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async requestBenchmarkVerify(
+    input: {
+      runnerId?: string;
+      sessionId: string;
+      worktreePath: string;
+      command: string;
+      timeoutMs?: number;
+    },
+    timeoutMs?: number,
+  ): Promise<RunnerBenchmarkVerifyResultMessage> {
+    const runner = this.resolveRunner(input.runnerId);
+    if (!runner) {
+      throw new RunnerUnavailableError('No online runner available for benchmark verification');
+    }
+
+    const effectiveTimeout = timeoutMs ?? input.timeoutMs ?? 120_000;
+    const requestId = randomUUID();
+    return new Promise<RunnerBenchmarkVerifyResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingBenchmarkVerifyResults.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`Benchmark verification timed out after ${effectiveTimeout}ms`));
+      }, effectiveTimeout + 5_000);
+
+      this.pendingBenchmarkVerifyResults.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner, {
+          type: 'benchmark_verify',
+          requestId,
+          sessionId: input.sessionId,
+          worktreePath: input.worktreePath,
+          command: input.command,
+          timeoutMs: effectiveTimeout,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingBenchmarkVerifyResults.delete(requestId);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -3314,6 +3406,7 @@ export class RunnerHub implements RunnerDispatcher {
     clearPending(this.pendingDiffResults);
     clearPending(this.pendingCommandResults);
     clearPending(this.pendingWorktreeGcResults);
+    clearPending(this.pendingBenchmarkVerifyResults);
     clearPending(this.pendingCliAuthStatus);
     clearPending(this.pendingDiscoverModels);
     clearPending(this.pendingProviderQuotas);

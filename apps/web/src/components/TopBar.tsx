@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  BarChart3,
   Bell,
   BellOff,
   BookOpen,
@@ -29,7 +30,8 @@ export type WorkspaceView =
   | 'routing'
   | 'skills'
   | 'memories'
-  | 'fleet';
+  | 'fleet'
+  | 'benchmarks';
 
 export interface TopBarProps {
   activeView: WorkspaceView;
@@ -107,8 +109,10 @@ export function TopBar({
     streamConnection === 'connected' || (activeView !== 'chat' && serverHealthy);
 
   const headerTitle =
-    activeView === 'fleet'
-      ? 'Fleet & Strata'
+    activeView === 'benchmarks'
+      ? 'Benchmarks'
+      : activeView === 'fleet'
+        ? 'Fleet & Strata'
       : activeView === 'routing'
       ? 'Routing & Quota Console'
       : activeView === 'skills'
@@ -287,6 +291,21 @@ export function TopBar({
             >
               <Server className="h-3.5 w-3.5" />
               <span className="hidden md:inline">Fleet</span>
+            </button>
+
+            {/* Benchmarks Toggle */}
+            <button
+              type="button"
+              onClick={() => onChangeView(activeView === 'benchmarks' ? 'chat' : 'benchmarks')}
+              className={`relative inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
+                activeView === 'benchmarks'
+                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+              title="Benchmarks"
+            >
+              <BarChart3 className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Benchmarks</span>
             </button>
 
             {/* Routing & Quota Console Toggle */}

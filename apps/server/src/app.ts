@@ -29,6 +29,7 @@ import { DrizzleRepoStore, InMemoryRepoStore } from './repos/repo-service.js';
 import type { RepoStore } from './repos/repo-service.js';
 import { registerAttachmentRoutes } from './routes/attachments.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerBenchmarkRoutes } from './routes/benchmarks.js';
 import { registerCompanionRoutes } from './routes/companions.js';
 import { registerGitHubPatRoutes } from './routes/github-pats.js';
 import { registerHealthRoutes } from './routes/health.js';
@@ -113,6 +114,13 @@ import {
   InMemoryCustomSkillStore,
 } from './skills/custom-skill-store.js';
 import type { CustomSkillStore } from './skills/custom-skill-store.js';
+import { BenchmarkEventBus } from './benchmarks/benchmark-event-bus.js';
+import { BenchmarkRunner } from './benchmarks/benchmark-runner.js';
+import {
+  DrizzleBenchmarkStore,
+  InMemoryBenchmarkStore,
+  type BenchmarkStore,
+} from './benchmarks/benchmark-store.js';
 import { createAttachmentStorage } from './storage/s3.js';
 import type { AttachmentStorage } from './storage/s3.js';
 
@@ -144,6 +152,9 @@ export interface AppContext {
   shipRunner: ShipRunner;
   customSkillStore: CustomSkillStore;
   memoryStore: MemoryStore;
+  benchmarkStore: BenchmarkStore;
+  benchmarkEventBus: BenchmarkEventBus;
+  benchmarkRunner: BenchmarkRunner;
 }
 
 export type ServerPlugin = (app: FastifyInstance, ctx: AppContext) => Promise<void> | void;
@@ -179,6 +190,9 @@ export interface AppDependencies {
   shipRunner?: ShipRunner;
   customSkillStore?: CustomSkillStore;
   memoryStore?: MemoryStore;
+  benchmarkStore?: BenchmarkStore;
+  benchmarkEventBus?: BenchmarkEventBus;
+  benchmarkRunner?: BenchmarkRunner;
   startShipPoller?: boolean;
   onShipRequested?: SessionOrchestratorOptions['onShipRequested'];
   now?: () => Date;
@@ -444,6 +458,24 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     });
   shipRunnerRef = shipRunner;
 
+  const benchmarkStore =
+    deps.benchmarkStore ??
+    (deps.db ? new DrizzleBenchmarkStore(deps.db) : new InMemoryBenchmarkStore());
+  const benchmarkEventBus = deps.benchmarkEventBus ?? new BenchmarkEventBus();
+  const benchmarkRunner =
+    deps.benchmarkRunner ??
+    new BenchmarkRunner({
+      benchmarkStore,
+      benchmarkEventBus,
+      providerStore,
+      runnerHub: resolvedRunnerDispatcher,
+      sessionOrchestrator,
+      sessionStore,
+      usageStore,
+      strataTelemetryStore,
+      concurrencyLimiter: providerConcurrency,
+    });
+
   const ctx: AppContext = {
     config,
     db: deps.db,
@@ -472,6 +504,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     shipRunner,
     customSkillStore,
     memoryStore,
+    benchmarkStore,
+    benchmarkEventBus,
+    benchmarkRunner,
   };
 
   app.decorate('ctx', ctx);
@@ -485,6 +520,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     shipRunner.stop();
     runnerHub.closeAll();
     sessionEventBus.clear();
+    benchmarkEventBus.clear();
   });
 
   // Core Fastify plugins
@@ -553,6 +589,11 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     maxAttachmentBytes: config.maxAttachmentBytes,
   });
   registerPushRoutes(app, webPushService);
+  registerBenchmarkRoutes(app, {
+    benchmarkStore: ctx.benchmarkStore,
+    benchmarkEventBus: ctx.benchmarkEventBus,
+    benchmarkRunner: ctx.benchmarkRunner,
+  });
 
   // Runner WebSocket hub + Model Router + Session Orchestrator routes
   runnerHub.registerRoutes(app);

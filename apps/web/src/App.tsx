@@ -50,6 +50,7 @@ import { SideDrawer, type DrawerTab } from './components/SideDrawer';
 import { Sidebar } from './components/Sidebar';
 import { SkillsView } from './components/SkillsView';
 import { TopBar, type WorkspaceView } from './components/TopBar';
+import { BenchmarksView } from './components/benchmarks/BenchmarksView';
 import { usePushNotifications } from './hooks/usePushNotifications';
 import { useSessionStream } from './hooks/useSessionStream';
 import { useTheme } from './hooks/useTheme';
@@ -119,7 +120,8 @@ function readInitialUrlState(): {
     rawView === 'repos' ||
     rawView === 'skills' ||
     rawView === 'memories' ||
-    rawView === 'fleet'
+    rawView === 'fleet' ||
+    rawView === 'benchmarks'
       ? rawView
       : 'chat';
   const sessionId = params.get('session');
@@ -1252,6 +1254,7 @@ function WorkspaceShell() {
         onOpenSkillsView={() => setActiveView('skills')}
         onOpenMemoriesView={() => setActiveView('memories')}
         onOpenFleetView={() => setActiveView('fleet')}
+        onOpenBenchmarksView={() => setActiveView('benchmarks')}
         onOpenRoutingConsole={() => setActiveView('routing')}
         showSignOut={Boolean(config?.authEnabled)}
         userName={user?.name ?? user?.email}
@@ -1316,6 +1319,16 @@ function WorkspaceShell() {
             onCreateRunnerToken={handleCreateRunnerToken}
             onUpdateRunnerToken={handleUpdateRunnerToken}
             onDeleteRunnerToken={handleDeleteRunnerToken}
+          />
+        ) : activeView === 'benchmarks' ? (
+          <BenchmarksView
+            providers={providerStatuses.map((s) => s.provider)}
+            repos={repos}
+            runners={runners}
+            onOpenSession={(sessionId) => {
+              setActiveSessionId(sessionId);
+              setActiveView('chat');
+            }}
           />
         ) : activeView === 'routing' ? (
           <RoutingConsole

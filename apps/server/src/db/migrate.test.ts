@@ -78,6 +78,7 @@ describe('Postgres SQL migration runner', () => {
       '0018_context_breakdown.sql',
       '0019_custom_skill_trigger_mode.sql',
       '0020_strata_first_class.sql',
+      '0021_benchmarks.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('pg_advisory_lock'))).toBe(true);
@@ -218,6 +219,7 @@ describe('Postgres SQL migration runner', () => {
       '0018_context_breakdown.sql',
       '0019_custom_skill_trigger_mode.sql',
       '0020_strata_first_class.sql',
+      '0021_benchmarks.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
   });

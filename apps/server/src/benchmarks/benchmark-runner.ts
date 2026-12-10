@@ -1,0 +1,801 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  AgenticConfig,
+  BenchmarkCellDto,
+  BenchmarkConfigSnapshot,
+  BenchmarkMode,
+  BenchmarkRunDto,
+  BenchmarkRunSummary,
+  BenchmarkTarget,
+  BenchmarkTargetAggregate,
+  CreateBenchmarkRunInput,
+  InferenceConfig,
+  JudgeConfig,
+} from '@agentmesh/shared';
+import type { ProviderConcurrencyLimiter } from '../routing/provider-concurrency.js';
+import type { ProviderAccountDto, ProviderAccountStore } from '../routing/provider-store.js';
+import type { UsageLedgerStore } from '../routing/usage-store.js';
+import type { RunnerDispatcher } from '../runner/runner-hub.js';
+import type { SessionOrchestrator } from '../sessions/session-orchestrator.js';
+import type { SessionStore } from '../sessions/session-store.js';
+import type { StrataTelemetryStore } from '../strata/strata-telemetry-store.js';
+import { executeAgenticCell } from './agentic-executor.js';
+import type { BenchmarkEventBus } from './benchmark-event-bus.js';
+import type { BenchmarkStore, CreateBenchmarkCellRecordInput } from './benchmark-store.js';
+import { executeInferenceCell } from './inference-executor.js';
+import { evaluateCellWithJudge } from './judge-evaluator.js';
+
+export interface BenchmarkRunnerDeps {
+  benchmarkStore: BenchmarkStore;
+  benchmarkEventBus: BenchmarkEventBus;
+  providerStore: ProviderAccountStore;
+  runnerHub: RunnerDispatcher;
+  sessionOrchestrator: SessionOrchestrator;
+  sessionStore: SessionStore;
+  usageStore?: UsageLedgerStore;
+  strataTelemetryStore?: StrataTelemetryStore;
+  concurrencyLimiter?: ProviderConcurrencyLimiter;
+  maxParallelWorkers?: number;
+}
+
+function percentile(sorted: number[], p: number): number | null {
+  if (sorted.length === 0) return null;
+  if (sorted.length === 1) return sorted[0]!;
+  const idx = (p / 100) * (sorted.length - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  if (lo === hi) return sorted[lo]!;
+  const weight = idx - lo;
+  return Number((sorted[lo]! * (1 - weight) + sorted[hi]! * weight).toFixed(2));
+}
+
+function median(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  return percentile(sorted, 50);
+}
+
+function p95(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  return percentile(sorted, 95);
+}
+
+export function computeBenchmarkRunSummary(cells: BenchmarkCellDto[]): BenchmarkRunSummary {
+  let completedCells = 0;
+  let failedCells = 0;
+  let cancelledCells = 0;
+  let totalCostUsd = 0;
+
+  const groups = new Map<string, BenchmarkCellDto[]>();
+  for (const cell of cells) {
+    if (cell.status === 'completed') completedCells += 1;
+    else if (cell.status === 'failed') failedCells += 1;
+    else if (cell.status === 'cancelled') cancelledCells += 1;
+    totalCostUsd += cell.metrics?.estimatedCostUsd ?? 0;
+
+    const key = `${cell.targetId}::${cell.contextLength}`;
+    const list = groups.get(key) ?? [];
+    list.push(cell);
+    groups.set(key, list);
+  }
+
+  const aggregates: BenchmarkTargetAggregate[] = [];
+  for (const groupCells of groups.values()) {
+    const first = groupCells[0]!;
+    const completed = groupCells.filter((c) => c.status === 'completed');
+    const failed = groupCells.filter((c) => c.status === 'failed');
+
+    const ttfts = completed
+      .map((c) => c.metrics?.ttftMs)
+      .filter((v): v is number => typeof v === 'number');
+    const decodeTps = completed
+      .map((c) => c.metrics?.decodeTokensPerSec)
+      .filter((v): v is number => typeof v === 'number');
+    const prefillTps = completed
+      .map((c) => c.metrics?.prefillTokensPerSec)
+      .filter((v): v is number => typeof v === 'number');
+    const durations = completed
+      .map((c) => c.metrics?.totalDurationMs)
+      .filter((v): v is number => typeof v === 'number');
+
+    const verified = completed.filter((c) => c.verifyOutput !== null && c.verifyOutput !== undefined);
+    const passedVerify = verified.filter((c) => c.verifyOutput?.exitCode === 0);
+    const passRate =
+      verified.length > 0
+        ? Number((passedVerify.length / verified.length).toFixed(3))
+        : completed.length > 0
+          ? Number((completed.length / (completed.length + failed.length)).toFixed(3))
+          : null;
+
+    const judgeScores = groupCells
+      .map((c) => c.judgeResult)
+      .filter((j): j is NonNullable<typeof j> => Boolean(j && !j.error))
+      .map((j) => j.score);
+    const avgJudgeScore =
+      judgeScores.length > 0
+        ? Number((judgeScores.reduce((a, b) => a + b, 0) / judgeScores.length).toFixed(2))
+        : null;
+
+    const humanRatings = groupCells
+      .map((c) => c.humanReview?.rating)
+      .filter((r): r is number => typeof r === 'number');
+    const avgHumanRating =
+      humanRatings.length > 0
+        ? Number((humanRatings.reduce((a, b) => a + b, 0) / humanRatings.length).toFixed(2))
+        : null;
+
+    const groupCost = groupCells.reduce(
+      (sum, c) => sum + (c.metrics?.estimatedCostUsd ?? 0),
+      0,
+    );
+
+    aggregates.push({
+      targetId: first.targetId,
+      targetLabel: first.targetLabel,
+      providerId: first.providerId,
+      modelId: first.modelId,
+      strataPreset: first.strataPreset ?? null,
+      contextLength: first.contextLength,
+      totalCells: groupCells.length,
+      completedCells: completed.length,
+      failedCells: failed.length,
+      medianTtftMs: median(ttfts),
+      p95TtftMs: p95(ttfts),
+      medianDecodeTps: median(decodeTps),
+      p95DecodeTps: p95(decodeTps),
+      medianPrefillTps: median(prefillTps),
+      medianDurationMs: median(durations),
+      passRate,
+      avgJudgeScore,
+      avgHumanRating,
+      totalCostUsd: Number(groupCost.toFixed(6)),
+    });
+  }
+
+  return {
+    totalCells: cells.length,
+    completedCells,
+    failedCells,
+    cancelledCells,
+    totalCostUsd: Number(totalCostUsd.toFixed(6)),
+    aggregates,
+  };
+}
+
+export class BenchmarkRunner {
+  private readonly activeAbortControllers = new Map<string, AbortController>();
+  private readonly activeRunPromises = new Map<string, Promise<void>>();
+  private readonly maxParallelWorkers: number;
+
+  constructor(private readonly deps: BenchmarkRunnerDeps) {
+    this.maxParallelWorkers = deps.maxParallelWorkers ?? 6;
+  }
+
+  async startRun(input: CreateBenchmarkRunInput): Promise<{
+    run: BenchmarkRunDto;
+    cells: BenchmarkCellDto[];
+  }> {
+    let suiteId: string | null = null;
+    let mode: BenchmarkMode;
+    let targets: BenchmarkTarget[];
+    let inferenceConfig: InferenceConfig | undefined;
+    let agenticConfig: AgenticConfig | undefined;
+    let judgeConfig: JudgeConfig | undefined;
+    let defaultName: string;
+
+    if (input.suiteId) {
+      const suite = await this.deps.benchmarkStore.getSuiteById(input.suiteId);
+      if (!suite) {
+        throw new Error(`Benchmark suite "${input.suiteId}" not found`);
+      }
+      suiteId = suite.id;
+      mode = input.mode ?? suite.mode;
+      targets = input.targets ?? suite.targets;
+      if (mode === 'inference') {
+        inferenceConfig = input.inferenceConfig ?? (suite.config as InferenceConfig);
+      } else {
+        agenticConfig = input.agenticConfig ?? (suite.config as AgenticConfig);
+      }
+      judgeConfig = input.judgeConfig ?? suite.judgeConfig ?? undefined;
+      defaultName = `${suite.name} (${new Date().toISOString().slice(0, 16).replace('T', ' ')})`;
+    } else {
+      if (!input.mode || !input.targets || input.targets.length === 0) {
+        throw new Error('mode and at least one target are required');
+      }
+      mode = input.mode;
+      targets = input.targets;
+      inferenceConfig = input.inferenceConfig;
+      agenticConfig = input.agenticConfig;
+      judgeConfig = input.judgeConfig;
+      defaultName = `Quick Compare (${new Date().toISOString().slice(0, 16).replace('T', ' ')})`;
+    }
+
+    if (mode === 'inference' && (!inferenceConfig || inferenceConfig.prompts.length === 0)) {
+      throw new Error('Inference benchmark requires at least one prompt');
+    }
+    if (mode === 'agentic' && (!agenticConfig || agenticConfig.prompts.length === 0)) {
+      throw new Error('Agentic benchmark requires at least one prompt');
+    }
+
+    const configSnapshot: BenchmarkConfigSnapshot = {
+      targets,
+      ...(inferenceConfig ? { inferenceConfig } : {}),
+      ...(agenticConfig ? { agenticConfig } : {}),
+      ...(judgeConfig ? { judgeConfig } : {}),
+    };
+
+    const runId = randomUUID();
+    const run = await this.deps.benchmarkStore.createRun({
+      id: runId,
+      suiteId,
+      name: input.name?.trim() || defaultName,
+      mode,
+      status: 'queued',
+      configSnapshot,
+    });
+
+    const providers = await this.deps.providerStore.list();
+    const providerMap = new Map(providers.map((p) => [p.id, p]));
+
+    const cellInputs: CreateBenchmarkCellRecordInput[] = [];
+    if (mode === 'inference' && inferenceConfig) {
+      const ctxLengths =
+        inferenceConfig.contextLengths.length > 0 ? inferenceConfig.contextLengths : [0];
+      const repeats = Math.max(1, inferenceConfig.repeats ?? 1);
+      for (const target of targets) {
+        const provider = providerMap.get(target.providerId);
+        const modelId = target.modelId || provider?.modelId || 'unknown';
+        const targetLabel =
+          target.label?.trim() ||
+          `${provider?.name ?? target.providerId} (${modelId})${target.strataPreset ? ` [${target.strataPreset}]` : ''}`;
+        for (const prompt of inferenceConfig.prompts) {
+          for (const contextLength of ctxLengths) {
+            for (let repeatIndex = 0; repeatIndex < repeats; repeatIndex += 1) {
+              cellInputs.push({
+                runId,
+                targetId: target.id,
+                targetLabel,
+                providerId: target.providerId,
+                modelId,
+                strataRunnerId: provider?.strataRunnerId ?? null,
+                strataInstanceId: provider?.strataInstanceId ?? null,
+                strataPreset: target.strataPreset ?? null,
+                promptId: prompt.id,
+                promptLabel: prompt.label,
+                contextLength,
+                repeatIndex,
+                status: 'queued',
+              });
+            }
+          }
+        }
+      }
+    } else if (mode === 'agentic' && agenticConfig) {
+      const repeats = Math.max(1, agenticConfig.repeats ?? 1);
+      for (const target of targets) {
+        const provider = providerMap.get(target.providerId);
+        const modelId = target.modelId || provider?.modelId || 'unknown';
+        const targetLabel =
+          target.label?.trim() ||
+          `${provider?.name ?? target.providerId} (${modelId})${target.strataPreset ? ` [${target.strataPreset}]` : ''}`;
+        for (const prompt of agenticConfig.prompts) {
+          for (let repeatIndex = 0; repeatIndex < repeats; repeatIndex += 1) {
+            cellInputs.push({
+              runId,
+              targetId: target.id,
+              targetLabel,
+              providerId: target.providerId,
+              modelId,
+              strataRunnerId: provider?.strataRunnerId ?? null,
+              strataInstanceId: provider?.strataInstanceId ?? null,
+              strataPreset: target.strataPreset ?? null,
+              promptId: prompt.id,
+              promptLabel: prompt.label,
+              contextLength: 0,
+              repeatIndex,
+              status: 'queued',
+            });
+          }
+        }
+      }
+    }
+
+    const cells = await this.deps.benchmarkStore.createCells(cellInputs);
+
+    const abortController = new AbortController();
+    this.activeAbortControllers.set(runId, abortController);
+    const runPromise = this.executeRun(run, cells, providerMap, abortController.signal).finally(
+      () => {
+        this.activeAbortControllers.delete(runId);
+        this.activeRunPromises.delete(runId);
+      },
+    );
+    this.activeRunPromises.set(runId, runPromise);
+
+    return { run, cells };
+  }
+
+  async cancelRun(runId: string): Promise<BenchmarkRunDto | null> {
+    const controller = this.activeAbortControllers.get(runId);
+    if (controller) {
+      controller.abort();
+    }
+
+    const run = await this.deps.benchmarkStore.getRunById(runId);
+    if (!run) return null;
+
+    if (run.status === 'queued' || run.status === 'running') {
+      const cells = await this.deps.benchmarkStore.listCells(runId);
+      for (const cell of cells) {
+        if (cell.status === 'queued' || cell.status === 'preparing') {
+          const updated = await this.deps.benchmarkStore.updateCell(cell.id, {
+            status: 'cancelled',
+            finishedAt: new Date().toISOString(),
+          });
+          if (updated) {
+            this.deps.benchmarkEventBus.publish(runId, {
+              type: 'cell_updated',
+              cell: updated,
+            });
+          }
+        }
+      }
+
+      const refreshedCells = await this.deps.benchmarkStore.listCells(runId);
+      const summary = computeBenchmarkRunSummary(refreshedCells);
+      const updatedRun = await this.deps.benchmarkStore.updateRun(runId, {
+        status: 'cancelled',
+        summary,
+        finishedAt: new Date().toISOString(),
+      });
+      if (updatedRun) {
+        this.deps.benchmarkEventBus.publish(runId, {
+          type: 'run_completed',
+          run: updatedRun,
+        });
+      }
+      return updatedRun;
+    }
+
+    return run;
+  }
+
+  async judgeRun(
+    runId: string,
+    options: { judgeConfig?: JudgeConfig; cellIds?: string[] } = {},
+  ): Promise<{ run: BenchmarkRunDto; cells: BenchmarkCellDto[] }> {
+    const run = await this.deps.benchmarkStore.getRunById(runId);
+    if (!run) {
+      throw new Error(`Benchmark run "${runId}" not found`);
+    }
+    const judgeConfig = options.judgeConfig ?? run.configSnapshot.judgeConfig;
+    if (!judgeConfig || !judgeConfig.providerId) {
+      throw new Error('Judge provider is not configured');
+    }
+
+    const judgeProvider = await this.deps.providerStore.getById(judgeConfig.providerId);
+    if (!judgeProvider) {
+      throw new Error(`Judge provider "${judgeConfig.providerId}" not found`);
+    }
+
+    const allCells = await this.deps.benchmarkStore.listCells(runId);
+    const targetSet = options.cellIds ? new Set(options.cellIds) : null;
+    const promptMap = new Map<string, string>();
+    for (const p of run.configSnapshot.inferenceConfig?.prompts ?? []) {
+      promptMap.set(p.id, p.content);
+    }
+    for (const p of run.configSnapshot.agenticConfig?.prompts ?? []) {
+      promptMap.set(p.id, p.content);
+    }
+
+    for (const cell of allCells) {
+      if (cell.status !== 'completed') continue;
+      if (targetSet && !targetSet.has(cell.id)) continue;
+
+      const judgingCell = await this.deps.benchmarkStore.updateCell(cell.id, {
+        status: 'judging',
+      });
+      if (judgingCell) {
+        this.deps.benchmarkEventBus.publish(runId, { type: 'cell_updated', cell: judgingCell });
+      }
+
+      const result = await evaluateCellWithJudge({
+        cell,
+        promptContent: promptMap.get(cell.promptId) ?? cell.promptLabel,
+        judgeConfig,
+        judgeProvider,
+        providerStore: this.deps.providerStore,
+        runnerHub: this.deps.runnerHub,
+      });
+
+      const doneCell = await this.deps.benchmarkStore.updateCell(cell.id, {
+        status: 'completed',
+        judgeResult: result,
+      });
+      if (doneCell) {
+        this.deps.benchmarkEventBus.publish(runId, { type: 'cell_updated', cell: doneCell });
+      }
+    }
+
+    const refreshedCells = await this.deps.benchmarkStore.listCells(runId);
+    const summary = computeBenchmarkRunSummary(refreshedCells);
+    const updatedRun = (await this.deps.benchmarkStore.updateRun(runId, { summary })) ?? run;
+    this.deps.benchmarkEventBus.publish(runId, { type: 'run_updated', run: updatedRun });
+    return { run: updatedRun, cells: refreshedCells };
+  }
+
+  async waitForRun(runId: string): Promise<void> {
+    const p = this.activeRunPromises.get(runId);
+    if (p) await p;
+  }
+
+  private async executeRun(
+    initialRun: BenchmarkRunDto,
+    cells: BenchmarkCellDto[],
+    providerMap: Map<string, ProviderAccountDto>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const runId = initialRun.id;
+    const runningRun = await this.deps.benchmarkStore.updateRun(runId, {
+      status: 'running',
+      startedAt: new Date().toISOString(),
+    });
+    if (runningRun) {
+      this.deps.benchmarkEventBus.publish(runId, { type: 'run_updated', run: runningRun });
+    }
+
+    // Separate cells into Strata serial lanes vs parallel non-Strata cells
+    const strataLanes = new Map<string, BenchmarkCellDto[]>();
+    const parallelCells: BenchmarkCellDto[] = [];
+
+    for (const cell of cells) {
+      const provider = providerMap.get(cell.providerId);
+      if (provider?.kind === 'strata') {
+        const runnerId =
+          cell.strataRunnerId ??
+          provider.strataRunnerId ??
+          this.deps.runnerHub.findStrataRunnerForBaseUrl?.(provider.baseUrl)?.runnerId ??
+          provider.id;
+        const instanceId = cell.strataInstanceId ?? provider.strataInstanceId ?? 'default';
+        const laneKey = `${runnerId}::${instanceId}`;
+        const lane = strataLanes.get(laneKey) ?? [];
+        lane.push(cell);
+        strataLanes.set(laneKey, lane);
+      } else {
+        parallelCells.push(cell);
+      }
+    }
+
+    const lanePromises: Promise<void>[] = [];
+
+    // Execute each Strata lane serially, grouped by preset to minimize restarts
+    for (const [, laneCells] of strataLanes) {
+      lanePromises.push(this.executeStrataLane(initialRun, laneCells, providerMap, signal));
+    }
+
+    // Execute non-Strata cells in parallel using bounded worker pool
+    if (parallelCells.length > 0) {
+      lanePromises.push(this.executeParallelPool(initialRun, parallelCells, providerMap, signal));
+    }
+
+    await Promise.allSettled(lanePromises);
+
+    // Optional automatic LLM-as-a-Judge pass if enabled
+    const judgeConfig = initialRun.configSnapshot.judgeConfig;
+    if (!signal.aborted && judgeConfig?.enabled && judgeConfig.providerId) {
+      try {
+        await this.judgeRun(runId, { judgeConfig });
+      } catch {
+        // Judge errors do not fail the run
+      }
+    }
+
+    const finalCells = await this.deps.benchmarkStore.listCells(runId);
+    const summary = computeBenchmarkRunSummary(finalCells);
+    const allFailedOrCancelled =
+      finalCells.length > 0 && finalCells.every((c) => c.status === 'failed' || c.status === 'cancelled');
+    const finalStatus = signal.aborted
+      ? 'cancelled'
+      : allFailedOrCancelled && summary.failedCells > 0
+        ? 'failed'
+        : 'completed';
+
+    const finishedRun = await this.deps.benchmarkStore.updateRun(runId, {
+      status: finalStatus,
+      summary,
+      finishedAt: new Date().toISOString(),
+    });
+    if (finishedRun) {
+      this.deps.benchmarkEventBus.publish(runId, {
+        type: 'run_completed',
+        run: finishedRun,
+      });
+    }
+  }
+
+  private async executeStrataLane(
+    run: BenchmarkRunDto,
+    laneCells: BenchmarkCellDto[],
+    providerMap: Map<string, ProviderAccountDto>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    // Group by strataPreset so we switch presets at most once per preset group
+    const sorted = [...laneCells].sort((a, b) =>
+      (a.strataPreset ?? '').localeCompare(b.strataPreset ?? ''),
+    );
+    let activePreset: string | null = null;
+    const warmedKeys = new Set<string>();
+
+    for (const cell of sorted) {
+      if (signal.aborted) {
+        await this.markCellCancelled(run.id, cell.id);
+        continue;
+      }
+
+      const provider = providerMap.get(cell.providerId);
+      if (
+        provider?.kind === 'strata' &&
+        cell.strataPreset &&
+        cell.strataPreset !== activePreset &&
+        this.deps.runnerHub.controlStrata
+      ) {
+        const runnerId =
+          cell.strataRunnerId ??
+          provider.strataRunnerId ??
+          this.deps.runnerHub.findStrataRunnerForBaseUrl?.(provider.baseUrl)?.runnerId;
+        const instanceId = cell.strataInstanceId ?? provider.strataInstanceId ?? 'default';
+
+        if (runnerId) {
+          const prepCell = await this.deps.benchmarkStore.updateCell(cell.id, {
+            status: 'preparing',
+            startedAt: new Date().toISOString(),
+          });
+          if (prepCell) {
+            this.deps.benchmarkEventBus.publish(run.id, { type: 'cell_updated', cell: prepCell });
+          }
+
+          try {
+            await this.deps.runnerHub.controlStrata({
+              runnerId,
+              instanceId,
+              action: 'restart',
+              preset: cell.strataPreset,
+              reason: 'manual',
+            });
+            activePreset = cell.strataPreset;
+          } catch (err) {
+            const failed = await this.deps.benchmarkStore.updateCell(cell.id, {
+              status: 'failed',
+              error: `Failed to switch Strata preset "${cell.strataPreset}": ${err instanceof Error ? err.message : String(err)}`,
+              finishedAt: new Date().toISOString(),
+            });
+            if (failed) {
+              this.deps.benchmarkEventBus.publish(run.id, { type: 'cell_updated', cell: failed });
+            }
+            continue;
+          }
+        }
+      }
+
+      // Optional inference warmup
+      const infCfg = run.configSnapshot.inferenceConfig;
+      if (
+        run.mode === 'inference' &&
+        infCfg?.warmup &&
+        provider &&
+        !warmedKeys.has(`${cell.targetId}::${cell.contextLength}`)
+      ) {
+        warmedKeys.add(`${cell.targetId}::${cell.contextLength}`);
+        const prompt = infCfg.prompts.find((p) => p.id === cell.promptId);
+        if (prompt) {
+          try {
+            await executeInferenceCell({
+              cell,
+              provider,
+              providerStore: this.deps.providerStore,
+              runnerHub: this.deps.runnerHub,
+              strataTelemetryStore: this.deps.strataTelemetryStore,
+              prompt,
+              config: { ...infCfg, maxOutputTokens: Math.min(32, infCfg.maxOutputTokens) },
+              signal,
+            });
+          } catch {
+            // Warmup failure does not abort the timed cell
+          }
+        }
+      }
+
+      await this.executeSingleCell(run, cell, providerMap, signal);
+    }
+  }
+
+  private async executeParallelPool(
+    run: BenchmarkRunDto,
+    cells: BenchmarkCellDto[],
+    providerMap: Map<string, ProviderAccountDto>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    let nextIdx = 0;
+    const workerCount = Math.min(this.maxParallelWorkers, cells.length);
+
+    const runWorker = async () => {
+      while (true) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        if (idx >= cells.length) return;
+        const cell = cells[idx]!;
+        if (signal.aborted) {
+          await this.markCellCancelled(run.id, cell.id);
+          continue;
+        }
+        await this.executeSingleCell(run, cell, providerMap, signal);
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  }
+
+  private async markCellCancelled(runId: string, cellId: string): Promise<void> {
+    const updated = await this.deps.benchmarkStore.updateCell(cellId, {
+      status: 'cancelled',
+      finishedAt: new Date().toISOString(),
+    });
+    if (updated) {
+      this.deps.benchmarkEventBus.publish(runId, { type: 'cell_updated', cell: updated });
+    }
+  }
+
+  private async executeSingleCell(
+    run: BenchmarkRunDto,
+    cell: BenchmarkCellDto,
+    providerMap: Map<string, ProviderAccountDto>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const provider = providerMap.get(cell.providerId);
+    if (!provider) {
+      const failed = await this.deps.benchmarkStore.updateCell(cell.id, {
+        status: 'failed',
+        error: `Provider "${cell.providerId}" not found`,
+        finishedAt: new Date().toISOString(),
+      });
+      if (failed) {
+        this.deps.benchmarkEventBus.publish(run.id, { type: 'cell_updated', cell: failed });
+      }
+      return;
+    }
+
+    const target = run.configSnapshot.targets.find((t) => t.id === cell.targetId);
+    let grant = null;
+    if (this.deps.concurrencyLimiter) {
+      grant =
+        this.deps.concurrencyLimiter.tryAcquire(
+          provider.id,
+          provider.maxConcurrentTurns,
+          cell.id,
+        ) ??
+        (await this.deps.concurrencyLimiter
+          .waitForSlot([provider.id], {
+            turnId: cell.id,
+            sessionId: cell.id,
+            getMax: () => provider.maxConcurrentTurns,
+            abortSignal: signal,
+          })
+          .catch(() => null));
+    }
+
+    if (signal.aborted) {
+      grant?.release();
+      await this.markCellCancelled(run.id, cell.id);
+      return;
+    }
+
+    const runningCell = await this.deps.benchmarkStore.updateCell(cell.id, {
+      status: 'running',
+      startedAt: cell.startedAt ?? new Date().toISOString(),
+    });
+    if (runningCell) {
+      this.deps.benchmarkEventBus.publish(run.id, { type: 'cell_updated', cell: runningCell });
+    }
+
+    try {
+      if (run.mode === 'inference') {
+        const infCfg = run.configSnapshot.inferenceConfig!;
+        const prompt = infCfg.prompts.find((p) => p.id === cell.promptId);
+        if (!prompt) {
+          throw new Error(`Prompt "${cell.promptId}" not found in run snapshot`);
+        }
+        const res = await executeInferenceCell({
+          cell,
+          provider,
+          providerStore: this.deps.providerStore,
+          runnerHub: this.deps.runnerHub,
+          strataTelemetryStore: this.deps.strataTelemetryStore,
+          prompt,
+          config: infCfg,
+          systemPromptOverride: target?.systemPromptOverride,
+          signal,
+          onProgress: (update) => {
+            this.deps.benchmarkEventBus.publish(run.id, {
+              type: 'cell_progress',
+              runId: run.id,
+              cellId: cell.id,
+              phase: 'streaming',
+              ...(update.delta !== undefined ? { delta: update.delta } : {}),
+              ...(update.tokensSoFar !== undefined ? { tokensSoFar: update.tokensSoFar } : {}),
+            });
+          },
+        });
+
+        const done = await this.deps.benchmarkStore.updateCell(cell.id, {
+          status: 'completed',
+          outputText: res.outputText,
+          metrics: res.metrics,
+          finishedAt: new Date().toISOString(),
+        });
+        if (done) {
+          this.deps.benchmarkEventBus.publish(run.id, { type: 'cell_updated', cell: done });
+        }
+      } else {
+        const agCfg = run.configSnapshot.agenticConfig!;
+        const prompt = agCfg.prompts.find((p) => p.id === cell.promptId);
+        if (!prompt) {
+          throw new Error(`Prompt "${cell.promptId}" not found in run snapshot`);
+        }
+        const res = await executeAgenticCell({
+          cell,
+          provider,
+          prompt,
+          config: agCfg,
+          sessionOrchestrator: this.deps.sessionOrchestrator,
+          sessionStore: this.deps.sessionStore,
+          usageStore: this.deps.usageStore,
+          runnerHub: this.deps.runnerHub,
+          signal,
+          onSessionCreated: async (sessionId) => {
+            const updated = await this.deps.benchmarkStore.updateCell(cell.id, { sessionId });
+            if (updated) {
+              this.deps.benchmarkEventBus.publish(run.id, { type: 'cell_updated', cell: updated });
+            }
+          },
+          onVerifying: async () => {
+            const verifying = await this.deps.benchmarkStore.updateCell(cell.id, {
+              status: 'verifying',
+            });
+            if (verifying) {
+              this.deps.benchmarkEventBus.publish(run.id, {
+                type: 'cell_updated',
+                cell: verifying,
+              });
+            }
+          },
+        });
+
+        const done = await this.deps.benchmarkStore.updateCell(cell.id, {
+          status: 'completed',
+          sessionId: res.sessionId,
+          outputText: res.outputText,
+          diffSummary: res.diffSummary,
+          verifyOutput: res.verifyOutput,
+          metrics: res.metrics,
+          finishedAt: new Date().toISOString(),
+        });
+        if (done) {
+          this.deps.benchmarkEventBus.publish(run.id, { type: 'cell_updated', cell: done });
+        }
+      }
+    } catch (err) {
+      const isCancelled = signal.aborted;
+      const failed = await this.deps.benchmarkStore.updateCell(cell.id, {
+        status: isCancelled ? 'cancelled' : 'failed',
+        error: isCancelled ? null : err instanceof Error ? err.message : String(err),
+        finishedAt: new Date().toISOString(),
+      });
+      if (failed) {
+        this.deps.benchmarkEventBus.publish(run.id, { type: 'cell_updated', cell: failed });
+      }
+    } finally {
+      grant?.release();
+    }
+  }
+}
