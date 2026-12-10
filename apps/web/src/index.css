@@ -81,7 +81,13 @@ textarea {
 .am-markdown {
   line-height: 1.6;
   font-size: 0.9375rem;
-  word-break: break-word;
+  /* Use overflow-wrap, NOT `word-break: break-word`: in Blink the latter
+     collapses intrinsic min-content widths to a single character, which lets
+     table auto-layout squeeze narrow columns ("Ha/rne/ss") even when the
+     message has plenty of horizontal room. overflow-wrap: break-word keeps
+     min-content at the longest word, so columns stay readable while still
+     breaking oversized tokens when they truly cannot fit. */
+  overflow-wrap: break-word;
 }
 
 .am-markdown > :first-child {
