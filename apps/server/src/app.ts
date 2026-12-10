@@ -1,3 +1,4 @@
+import { matchProviderToStrataRunner } from '@agentmesh/shared';
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
 import websocket from '@fastify/websocket';
@@ -326,6 +327,34 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     runnerHub.syncProviderProbes(
       buildProviderHealthProbeTargets(allProviders, allCompanions, apiKeys),
       runnerId,
+    );
+  });
+
+  runnerHub.setOnStrataStateChange(async (runnerId, _prev, next) => {
+    if (next.state === 'starting' || next.state === 'stopping') {
+      return;
+    }
+    const [allCompanions, allProviders] = await Promise.all([
+      companionStore.list(),
+      providerStore.list(),
+    ]);
+    const runner = runnerHub.listRunners().find((r) => r.runnerId === runnerId);
+    if (runner && next.state === 'running' && next.bindOk) {
+      for (const provider of allProviders) {
+        if (
+          provider.enabled &&
+          provider.baseUrl &&
+          matchProviderToStrataRunner(provider.baseUrl, [runner])
+        ) {
+          await quotaHealth.resetHealth(provider.id);
+        }
+      }
+    }
+    const apiKeys = await collectProviderProbeApiKeys(allProviders, providerStore);
+    runnerHub.syncProviderProbes(
+      buildProviderHealthProbeTargets(allProviders, allCompanions, apiKeys),
+      undefined,
+      { forceProbe: true },
     );
   });
 

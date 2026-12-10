@@ -1028,4 +1028,192 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       dedicatedSource: 'runner',
     });
   });
+
+  it('handles Strata control/config REST & WS RPCs, resets provider cooldown + broadcasts forceProbe, and enforces idle auto-stop', async () => {
+    const { app, wsUrl, headers } = await startHubApp();
+
+    // Seed a custom provider pointing at CHRIS-DESKTOP's Strata LAN endpoint in cooldown
+    const provider = await app.ctx.providerStore.create({
+      id: 'strata-qwen4',
+      name: 'Strata Qwen4',
+      kind: 'custom',
+      harnessType: 'codex',
+      modelId: 'qwen4-35b-a3b',
+      baseUrl: 'http://192.168.20.159:8080/v1',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+    await app.ctx.providerStore.updateHealth(provider.id, {
+      healthState: 'cooldown',
+      cooldownUntil: new Date(Date.now() + 60_000).toISOString(),
+      lastError: 'ECONNREFUSED',
+    });
+
+    const baseStrata = {
+      installed: true,
+      state: 'stopped' as const,
+      preset: 'qwen4-lan',
+      availablePresets: ['qwen4-lan'],
+      expectedAccess: 'lan' as const,
+      configuredAccess: 'lan' as const,
+      port: 8080,
+      lanAddresses: ['192.168.20.159'],
+      endpoints: ['http://192.168.20.159:8080'],
+      bindStatus: 'not_listening' as const,
+      bindOk: false,
+      listenAddresses: [],
+      healthOk: false,
+      modelsOk: false,
+      modelId: 'qwen4-35b-a3b',
+      contextTokens: 262144,
+      expectedContextTokens: 262144,
+      freeMemoryMb: 32000,
+      firewallRuleOk: true,
+      autoStartEnabled: false,
+      idleStopMinutes: 0,
+      warnings: [],
+      lastError: null,
+      checkedAt: new Date().toISOString(),
+    };
+
+    const pooled = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'pooled-k8s-1',
+      role: 'pooled',
+    });
+    cleanups.push(() => pooled.close());
+
+    const local = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'chris-desktop',
+      hostname: 'CHRIS-DESKTOP',
+      role: 'local',
+      platform: 'win32',
+    });
+    cleanups.push(() => local.close());
+
+    let currentStrata = { ...baseStrata };
+    local.ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as ServerToRunnerMessage;
+      if (msg.type === 'strata_control') {
+        if (msg.action === 'start') {
+          currentStrata = {
+            ...currentStrata,
+            state: 'running',
+            bindStatus: 'lan',
+            bindOk: true,
+            healthOk: true,
+            modelsOk: true,
+            listenAddresses: ['0.0.0.0:8080'],
+          };
+        } else if (msg.action === 'stop') {
+          currentStrata = {
+            ...currentStrata,
+            state: 'stopped',
+            bindStatus: 'not_listening',
+            bindOk: false,
+            healthOk: false,
+            modelsOk: false,
+            listenAddresses: [],
+          };
+        }
+        local.ws.send(
+          JSON.stringify({
+            type: 'strata_control_result',
+            requestId: msg.requestId,
+            runnerId: 'chris-desktop',
+            action: msg.action,
+            ok: true,
+            strata: currentStrata,
+            durationMs: 25,
+          }),
+        );
+      } else if (msg.type === 'strata_config_update') {
+        currentStrata = {
+          ...currentStrata,
+          autoStartEnabled: msg.autoStartEnabled ?? currentStrata.autoStartEnabled,
+          idleStopMinutes: msg.idleStopMinutes ?? currentStrata.idleStopMinutes,
+          preset: msg.preset ?? currentStrata.preset,
+        };
+        local.ws.send(
+          JSON.stringify({
+            type: 'strata_control_result',
+            requestId: msg.requestId,
+            runnerId: 'chris-desktop',
+            action: 'config_update',
+            ok: true,
+            strata: currentStrata,
+            durationMs: 5,
+          }),
+        );
+      }
+    });
+
+    // Push initial strata_status
+    local.ws.send(
+      JSON.stringify({
+        type: 'strata_status',
+        runnerId: 'chris-desktop',
+        strata: currentStrata,
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(
+      app.ctx.runnerHub.findStrataRunnerForBaseUrl('http://192.168.20.159:8080/v1')?.runnerId,
+    ).toBe('chris-desktop');
+
+    // Update Strata config via REST
+    const cfgRes = await app.inject({
+      method: 'PUT',
+      url: '/api/runners/chris-desktop/strata/config',
+      headers,
+      payload: { autoStartEnabled: true, idleStopMinutes: 15 },
+    });
+    expect(cfgRes.statusCode).toBe(200);
+    expect(cfgRes.json().strata).toMatchObject({
+      autoStartEnabled: true,
+      idleStopMinutes: 15,
+    });
+
+    // Clear previously received probe syncs on pooled runner
+    pooled.received.length = 0;
+
+    // Start Strata via REST -> clears provider cooldown and broadcasts forceProbe: true to all runners
+    const startRes = await app.inject({
+      method: 'POST',
+      url: '/api/runners/chris-desktop/strata/control',
+      headers,
+      payload: { action: 'start' },
+    });
+    expect(startRes.statusCode).toBe(200);
+    expect(startRes.json()).toMatchObject({
+      ok: true,
+      strata: { state: 'running', bindOk: true },
+    });
+
+    await new Promise((r) => setTimeout(r, 50));
+    const refreshedProvider = await app.ctx.providerStore.getById(provider.id);
+    expect(refreshedProvider?.healthState).toBe('healthy');
+    expect(refreshedProvider?.cooldownUntil).toBeNull();
+    expect(
+      pooled.received.some(
+        (m) => m.type === 'sync_provider_probes' && m.forceProbe === true,
+      ),
+    ).toBe(true);
+
+    // Idle auto-stop must NOT stop Strata while an active turn is marked
+    app.ctx.runnerHub.markStrataActivity('chris-desktop', 1);
+    const activeCheck = await app.ctx.runnerHub.checkIdleStrataStops(Date.now() + 20 * 60_000);
+    expect(activeCheck).toEqual([]);
+    expect(app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'chris-desktop')?.strata?.state).toBe('running');
+
+    // Once active turn finishes and idleStopMinutes elapses, idle auto-stop stops Strata
+    app.ctx.runnerHub.markStrataActivity('chris-desktop', -1);
+    const idleCheck = await app.ctx.runnerHub.checkIdleStrataStops(Date.now() + 16 * 60_000);
+    expect(idleCheck).toEqual(['chris-desktop']);
+    expect(app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'chris-desktop')?.strata?.state).toBe('stopped');
+  });
 });

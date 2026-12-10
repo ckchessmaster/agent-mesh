@@ -29,8 +29,10 @@ import type {
   ShipStatusResponse,
   SkillInfo,
   StartShipInput,
+  StrataControlInput,
   TriggerRunnerUpdateInput,
   UpdateProjectInput,
+  UpdateRunnerStrataConfigInput,
   WorkHoursOverride,
 } from './api/types';
 import { AuthProvider, useAuth } from './auth/AuthProvider';
@@ -465,6 +467,30 @@ function WorkspaceShell() {
 
     setBannerError(`Failed to load provider status: ${statusMsg}`);
   }, []);
+
+  const handleControlRunnerStrata = useCallback(
+    async (runnerId: string, input: StrataControlInput) => {
+      const res = await apiClient.controlRunnerStrata(runnerId, input);
+      setRunners((prev) =>
+        prev.map((r) => (r.runnerId === res.runner.runnerId ? res.runner : r)),
+      );
+      await refreshRoutingAndProviders();
+      if (!res.ok) {
+        throw new Error(res.error || res.strata.lastError || `Strata ${input.action} failed`);
+      }
+    },
+    [refreshRoutingAndProviders],
+  );
+
+  const handleUpdateRunnerStrataConfig = useCallback(
+    async (runnerId: string, input: UpdateRunnerStrataConfigInput) => {
+      const res = await apiClient.updateRunnerStrataConfig(runnerId, input);
+      setRunners((prev) =>
+        prev.map((r) => (r.runnerId === res.runner.runnerId ? res.runner : r)),
+      );
+    },
+    [],
+  );
 
   const refreshGitHubPats = useCallback(async () => {
     const [patList, repoList] = await Promise.all([
@@ -1262,6 +1288,8 @@ function WorkspaceShell() {
             latestRunnerRelease={latestRunnerRelease}
             onToggleRunnerAccepting={handleToggleRunnerAccepting}
             onTriggerRunnerUpdate={handleTriggerRunnerUpdate}
+            onControlRunnerStrata={handleControlRunnerStrata}
+            onUpdateRunnerStrataConfig={handleUpdateRunnerStrataConfig}
             onRefreshRunners={refreshRunners}
             runnerTokens={runnerTokens}
             onCreateRunnerToken={handleCreateRunnerToken}

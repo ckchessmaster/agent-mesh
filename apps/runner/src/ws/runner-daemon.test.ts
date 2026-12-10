@@ -1633,4 +1633,128 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     expect(exitCodes).toEqual([0]);
     expect(mockSessionMonitor.dispose).toHaveBeenCalled();
   });
+
+  it('reports Strata status in runner_hello, handles strata_control and strata_config_update RPCs, and leaves Strata detached on stop()', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-strata-1',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      STATE_ROOT: path.join(testWorkspaceRoot, '.state'),
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    const baseStatus = {
+      installed: true,
+      state: 'stopped' as const,
+      preset: 'qwen4-lan',
+      availablePresets: ['qwen4-lan'],
+      expectedAccess: 'lan' as const,
+      configuredAccess: 'lan' as const,
+      port: 8080,
+      lanAddresses: ['192.168.20.159'],
+      endpoints: ['http://192.168.20.159:8080'],
+      bindStatus: 'not_listening' as const,
+      bindOk: false,
+      listenAddresses: [],
+      healthOk: false,
+      modelsOk: false,
+      modelId: 'qwen4-35b-a3b',
+      contextTokens: 262144,
+      expectedContextTokens: 262144,
+      freeMemoryMb: 32000,
+      firewallRuleOk: true,
+      autoStartEnabled: false,
+      idleStopMinutes: 0,
+      warnings: [],
+      lastError: null,
+      checkedAt: new Date().toISOString(),
+    };
+
+    const mockStrataManager = {
+      getStatus: vi.fn(async () => ({ ...baseStatus })),
+      control: vi.fn(async (action: 'start' | 'stop' | 'restart' | 'status') => ({
+        ok: true,
+        action,
+        status: {
+          ...baseStatus,
+          state: action === 'stop' ? ('stopped' as const) : ('running' as const),
+          bindStatus: action === 'stop' ? ('not_listening' as const) : ('lan' as const),
+          bindOk: action !== 'stop',
+          healthOk: action !== 'stop',
+          modelsOk: action !== 'stop',
+          listenAddresses: action === 'stop' ? [] : ['0.0.0.0:8080'],
+        },
+        error: null,
+        durationMs: 120,
+      })),
+      updateConfig: vi.fn(async (input: { autoStartEnabled?: boolean; idleStopMinutes?: number; preset?: string }) => ({
+        ok: true,
+        action: 'config_update' as const,
+        status: {
+          ...baseStatus,
+          autoStartEnabled: input.autoStartEnabled ?? baseStatus.autoStartEnabled,
+          idleStopMinutes: input.idleStopMinutes ?? baseStatus.idleStopMinutes,
+          preset: input.preset ?? baseStatus.preset,
+        },
+        error: null,
+        durationMs: 5,
+      })),
+    };
+
+    const actionCompletedSpy = vi.fn();
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+      strataManager: mockStrataManager as never,
+      onStrataActionCompleted: actionCompletedSpy,
+    });
+    daemon.start();
+
+    const hello = await server.waitForMessage('runner_hello');
+    expect(hello.strata?.installed).toBe(true);
+    expect(hello.strata?.state).toBe('stopped');
+
+    server.sendToLatest({
+      type: 'strata_config_update',
+      requestId: 'cfg-1',
+      autoStartEnabled: true,
+      idleStopMinutes: 30,
+    });
+    const cfgRes = await server.waitForMessage(
+      'strata_control_result',
+      (m) => m.requestId === 'cfg-1',
+    );
+    expect(cfgRes.ok).toBe(true);
+    expect(cfgRes.action).toBe('config_update');
+    expect(cfgRes.strata.autoStartEnabled).toBe(true);
+    expect(cfgRes.strata.idleStopMinutes).toBe(30);
+
+    server.sendToLatest({
+      type: 'strata_control',
+      requestId: 'ctrl-1',
+      action: 'start',
+      preset: 'qwen4-lan',
+      reason: 'manual',
+    });
+    const startRes = await server.waitForMessage(
+      'strata_control_result',
+      (m) => m.requestId === 'ctrl-1',
+    );
+    expect(startRes.ok).toBe(true);
+    expect(startRes.strata.state).toBe('running');
+    expect(startRes.strata.bindOk).toBe(true);
+    expect(actionCompletedSpy).toHaveBeenCalledTimes(1);
+
+    // Stopping the daemon must NOT stop Strata (detached lifecycle)
+    await daemon.stop();
+    expect(mockStrataManager.control).toHaveBeenCalledTimes(1);
+    expect(mockStrataManager.control).toHaveBeenCalledWith('start', {
+      preset: 'qwen4-lan',
+      reason: 'manual',
+    });
+  });
 });

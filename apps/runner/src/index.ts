@@ -30,6 +30,7 @@ export * from './ship/index.js';
 export * from './desktop/index.js';
 export * from './memory/index.js';
 export * from './updater/self-updater.js';
+export * from './strata/index.js';
 export * from './runner-daemon.js';
 
 export interface RunnerRuntime {
@@ -80,9 +81,13 @@ export function createRunnerRuntime(
       options.onConnected?.();
       void companionMonitor.probeOnce();
     },
-    onSyncProviderProbes: (targets) => {
-      options.onSyncProviderProbes?.(targets);
-      companionMonitor.setProviderTargets(targets);
+    onSyncProviderProbes: (targets, syncOptions) => {
+      options.onSyncProviderProbes?.(targets, syncOptions);
+      companionMonitor.setProviderTargets(targets, syncOptions);
+    },
+    onStrataActionCompleted: (outcome) => {
+      options.onStrataActionCompleted?.(outcome);
+      void companionMonitor.probeOnce();
     },
   });
   daemonRef = daemon;

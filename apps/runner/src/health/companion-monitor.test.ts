@@ -434,4 +434,56 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
     expect(execCount).toBe(2);
     expect(downReports.every((r) => r.healthState === 'cooldown')).toBe(true);
   });
+
+  it('setProviderTargets(..., { forceProbe: true }) triggers immediate re-probe even when targets are unchanged', async () => {
+    let healthy = false;
+    const sent: ProviderHealthReportMessage[] = [];
+    const monitor = new CompanionMonitor({
+      runnerId: 'runner-force-probe',
+      intervalMs: 60_000,
+      probeTimeoutMs: 1_500,
+      probeOnStart: false,
+      detectCapabilities: async () => [],
+      fetchImpl: (async () =>
+        new Response(healthy ? '{"data":[]}' : 'down', {
+          status: healthy ? 200 : 503,
+        })) as typeof fetch,
+      sendReport: (msg) => {
+        RunnerToServerMessageSchema.parse(msg);
+        sent.push(msg);
+        return true;
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    monitor.start();
+    try {
+      const targets = [
+        {
+          accountId: 'strata-codex',
+          name: 'Strata Qwen4',
+          harness: 'codex' as const,
+          baseUrl: 'http://192.168.20.159:8080/v1',
+        },
+      ];
+      monitor.setProviderTargets(targets);
+      await new Promise((r) => setTimeout(r, 80));
+      const countAfterSync = sent.length;
+      expect(sent.at(-1)?.reports[0]?.healthState).toBe('cooldown');
+
+      // Calling again with identical targets and no forceProbe is a no-op
+      monitor.setProviderTargets(targets);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(sent.length).toBe(countAfterSync);
+
+      // Now flip endpoint healthy and call with forceProbe: true
+      healthy = true;
+      monitor.setProviderTargets(targets, { forceProbe: true });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(sent.length).toBeGreaterThan(countAfterSync);
+      expect(sent.at(-1)?.reports[0]?.healthState).toBe('healthy');
+    } finally {
+      monitor.stop();
+    }
+  });
 });

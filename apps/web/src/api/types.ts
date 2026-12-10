@@ -35,6 +35,9 @@ import type {
   RunnerReleaseAsset,
   RunnerReleaseInfo,
   RunnerRole,
+  RunnerStrataBindStatus,
+  RunnerStrataState,
+  RunnerStrataStatus,
   RunnerToken,
   RunnerUpdateState,
   RunnerUpdateStatus,
@@ -49,11 +52,16 @@ import type {
   SkillInfo,
   SkillScope,
   SkillSource,
+  StrataControlAction,
+  StrataControlInput,
+  StrataControlResponse,
   ToolEvent,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
   UpdateCustomSkillInput,
   UpdateMemoryInput,
+  UpdateRunnerStrataConfigInput,
+  UpdateRunnerStrataConfigResponse,
 } from '@agentmesh/shared';
 
 export type {
@@ -79,6 +87,9 @@ export type {
   RunnerReleaseAsset,
   RunnerReleaseInfo,
   RunnerRole,
+  RunnerStrataBindStatus,
+  RunnerStrataState,
+  RunnerStrataStatus,
   RunnerToken,
   RunnerUpdateState,
   RunnerUpdateStatus,
@@ -86,10 +97,15 @@ export type {
   SkillInfo,
   SkillScope,
   SkillSource,
+  StrataControlAction,
+  StrataControlInput,
+  StrataControlResponse,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
   UpdateCustomSkillInput,
   UpdateMemoryInput,
+  UpdateRunnerStrataConfigInput,
+  UpdateRunnerStrataConfigResponse,
 };
 
 export type RunnerDto = RunnerInfo;

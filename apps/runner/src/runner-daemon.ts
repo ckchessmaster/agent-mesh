@@ -8,6 +8,7 @@ import {
   type ProviderHealthProbeTarget,
   type RunnerCapability,
   type RunnerRole,
+  type RunnerStrataStatus,
   type RunnerToServerMessage,
   type RunnerTurnEvent,
   type ServerToRunnerMessage,
@@ -40,6 +41,7 @@ import {
 } from './harnesses/index.js';
 import { execInProcessGroup } from './process/kill-tree.js';
 import { TerminalManager } from './process/terminal-manager.js';
+import { StrataManager, type StrataControlOutcome } from './strata/index.js';
 import {
   buildStagedBinaryPath,
   downloadAndVerifyBinary,
@@ -119,6 +121,14 @@ export type ServerUpdateRunnerMessage = Extract<
 export type ServerSyncRunnerStateMessage = Extract<
   ServerToRunnerMessage,
   { type: 'sync_runner_state' }
+>;
+export type ServerStrataControlMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'strata_control' }
+>;
+export type ServerStrataConfigUpdateMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'strata_config_update' }
 >;
 
 export interface TurnExecutionRequest extends ServerDispatchTurnMessage {
@@ -206,7 +216,12 @@ export interface RunnerDaemonOptions {
   exitProcessImpl?: (code: number) => void;
   onConnected?: () => void;
   onDisconnected?: (code: number, reason: string) => void;
-  onSyncProviderProbes?: (targets: ProviderHealthProbeTarget[]) => void;
+  onSyncProviderProbes?: (
+    targets: ProviderHealthProbeTarget[],
+    options?: { forceProbe?: boolean },
+  ) => void;
+  strataManager?: StrataManager;
+  onStrataActionCompleted?: (outcome: StrataControlOutcome) => void;
   logger?: RunnerWsClientLogger;
 }
 
@@ -406,7 +421,12 @@ export class RunnerDaemon {
   private readonly downloadAndVerifyBinaryImpl: typeof downloadAndVerifyBinary;
   private readonly spawnDetachedApplyHelperImpl: typeof spawnDetachedApplyHelper;
   private readonly exitProcessImpl: (code: number) => void;
-  private readonly onSyncProviderProbes?: (targets: ProviderHealthProbeTarget[]) => void;
+  private readonly onSyncProviderProbes?: (
+    targets: ProviderHealthProbeTarget[],
+    options?: { forceProbe?: boolean },
+  ) => void;
+  readonly strataManager: StrataManager;
+  private readonly onStrataActionCompleted?: (outcome: StrataControlOutcome) => void;
   private readonly activeTurns = new Map<string, ActiveTurnRecord>();
   private readonly activeTurnPromises = new Set<Promise<void>>();
   private readonly activeComputerUseTurnIds = new Set<string>();
@@ -470,6 +490,14 @@ export class RunnerDaemon {
     this.exitProcessImpl = options.exitProcessImpl ?? ((code: number) => process.exit(code));
     this.serverAcceptingWork = this.config.role !== 'local';
     this.onSyncProviderProbes = options.onSyncProviderProbes;
+    this.onStrataActionCompleted = options.onStrataActionCompleted;
+    this.strataManager =
+      options.strataManager ??
+      new StrataManager({
+        config: this.config,
+        onStatusChange: (strata) => this.sendStrataStatus(strata),
+        logger: options.logger,
+      });
 
     this.wsClient = new RunnerWsClient({
       serverWsUrl: this.config.serverWsUrl,
@@ -613,9 +641,12 @@ export class RunnerDaemon {
     if (!this.cachedCapabilities) {
       this.cachedCapabilities = await this.detectCapabilities();
     }
-    const desktopLocked = this.sessionMonitor.isSupported
-      ? await this.sessionMonitor.isDesktopLocked().catch(() => undefined)
-      : undefined;
+    const [desktopLocked, strata] = await Promise.all([
+      this.sessionMonitor.isSupported
+        ? this.sessionMonitor.isDesktopLocked().catch(() => undefined)
+        : Promise.resolve(undefined),
+      this.strataManager.getStatus({ maxAgeMs: 0 }).catch(() => undefined),
+    ]);
     return {
       type: 'runner_hello',
       runnerId: this.config.runnerId,
@@ -631,6 +662,7 @@ export class RunnerDaemon {
       activeTurnIds: this.getActiveTurnIds(),
       selfUpdateSupported: this.selfUpdateSupported,
       ...(desktopLocked !== undefined ? { desktopLocked } : {}),
+      ...(strata !== undefined ? { strata } : {}),
       timestamp: new Date().toISOString(),
     };
   }
@@ -640,11 +672,12 @@ export class RunnerDaemon {
   > {
     const load1m = os.loadavg()[0] ?? 0;
     const freeMemoryMb = Math.floor(os.freemem() / (1024 * 1024));
-    const [diskFreeMb, desktopLocked] = await Promise.all([
+    const [diskFreeMb, desktopLocked, strata] = await Promise.all([
       getDiskFreeMb(this.config.workspacesRoot),
       this.sessionMonitor.isSupported
         ? this.sessionMonitor.isDesktopLocked().catch(() => undefined)
         : Promise.resolve(undefined),
+      this.strataManager.getStatus({ maxAgeMs: 10_000 }).catch(() => undefined),
     ]);
 
     return {
@@ -655,6 +688,7 @@ export class RunnerDaemon {
       freeMemoryMb: Math.max(0, freeMemoryMb),
       ...(diskFreeMb !== undefined ? { diskFreeMb } : {}),
       ...(desktopLocked !== undefined ? { desktopLocked } : {}),
+      ...(strata !== undefined ? { strata } : {}),
       timestamp: new Date().toISOString(),
     };
   }
@@ -709,7 +743,7 @@ export class RunnerDaemon {
         void this.handleSyncCompanions(message);
         break;
       case 'sync_provider_probes':
-        this.onSyncProviderProbes?.(message.targets);
+        this.onSyncProviderProbes?.(message.targets, { forceProbe: message.forceProbe });
         break;
       case 'install_companion':
         void this.handleInstallCompanion(message);
@@ -721,7 +755,62 @@ export class RunnerDaemon {
       case 'update_runner':
         void this.handleUpdateRunner(message);
         break;
+      case 'strata_control':
+        void this.handleStrataControl(message);
+        break;
+      case 'strata_config_update':
+        void this.handleStrataConfigUpdate(message);
+        break;
     }
+  }
+
+  sendStrataStatus(strata: RunnerStrataStatus): void {
+    this.wsClient.send({
+      type: 'strata_status',
+      runnerId: this.config.runnerId,
+      strata,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  private async handleStrataControl(message: ServerStrataControlMessage): Promise<void> {
+    const outcome = await this.strataManager.control(message.action, {
+      preset: message.preset,
+      reason: message.reason,
+    });
+    this.wsClient.send({
+      type: 'strata_control_result',
+      requestId: message.requestId,
+      runnerId: this.config.runnerId,
+      action: outcome.action,
+      ok: outcome.ok,
+      strata: outcome.status,
+      ...(outcome.error ? { error: outcome.error } : {}),
+      durationMs: outcome.durationMs,
+    });
+    this.sendStrataStatus(outcome.status);
+    if (message.action === 'start' || message.action === 'stop' || message.action === 'restart') {
+      this.onStrataActionCompleted?.(outcome);
+    }
+  }
+
+  private async handleStrataConfigUpdate(message: ServerStrataConfigUpdateMessage): Promise<void> {
+    const outcome = await this.strataManager.updateConfig({
+      autoStartEnabled: message.autoStartEnabled,
+      idleStopMinutes: message.idleStopMinutes,
+      preset: message.preset,
+    });
+    this.wsClient.send({
+      type: 'strata_control_result',
+      requestId: message.requestId,
+      runnerId: this.config.runnerId,
+      action: 'config_update',
+      ok: outcome.ok,
+      strata: outcome.status,
+      ...(outcome.error ? { error: outcome.error } : {}),
+      durationMs: outcome.durationMs,
+    });
+    this.sendStrataStatus(outcome.status);
   }
 
   private async handleUpdateRunner(message: ServerUpdateRunnerMessage): Promise<void> {

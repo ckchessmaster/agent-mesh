@@ -223,6 +223,7 @@ export class CompanionMonitor {
   private _lastCompanionProbe: CompanionProbeResult | null = null;
   private providerTargets: ProviderHealthProbeTarget[] = [];
   private lastReportedTargetStates = new Map<string, ProviderHealthState>();
+  private pendingForceProbe = false;
 
   constructor(options: CompanionMonitorOptions) {
     this.runnerId = options.runnerId;
@@ -256,28 +257,41 @@ export class CompanionMonitor {
     return this.providerTargets;
   }
 
-  setProviderTargets(targets: readonly ProviderHealthProbeTarget[]): void {
+  setProviderTargets(
+    targets: readonly ProviderHealthProbeTarget[],
+    options: { forceProbe?: boolean } = {},
+  ): void {
     const normalized = [...targets].sort((a, b) => a.accountId.localeCompare(b.accountId));
     const prevKey = JSON.stringify(this.providerTargets);
     const nextKey = JSON.stringify(normalized);
-    if (prevKey === nextKey) {
+    const targetsChanged = prevKey !== nextKey;
+
+    if (!targetsChanged && !options.forceProbe) {
       return;
     }
 
-    const activeIds = new Set(normalized.map((t) => t.accountId));
-    for (const id of this.lastReportedTargetStates.keys()) {
-      if (!activeIds.has(id)) {
-        this.lastReportedTargetStates.delete(id);
+    if (targetsChanged) {
+      const activeIds = new Set(normalized.map((t) => t.accountId));
+      for (const id of this.lastReportedTargetStates.keys()) {
+        if (!activeIds.has(id)) {
+          this.lastReportedTargetStates.delete(id);
+        }
       }
+
+      this.providerTargets = normalized;
+      this.logger.info('Synced custom provider probe targets', {
+        count: normalized.length,
+        targets: normalized.map((t) => ({ accountId: t.accountId, harness: t.harness, baseUrl: t.baseUrl })),
+      });
     }
 
-    this.providerTargets = normalized;
-    this.logger.info('Synced custom provider probe targets', {
-      count: normalized.length,
-      targets: normalized.map((t) => ({ accountId: t.accountId, harness: t.harness, baseUrl: t.baseUrl })),
-    });
-
-    if (this.running && !this.inFlight) {
+    if (this.running) {
+      if (this.inFlight) {
+        if (options.forceProbe || targetsChanged) {
+          this.pendingForceProbe = true;
+        }
+        return;
+      }
       void this.probeOnce().catch((err) => {
         this.logger.warn('Target-sync health probe failed', {
           error: err instanceof Error ? err.message : String(err),
@@ -514,6 +528,14 @@ export class CompanionMonitor {
       return reports;
     } finally {
       this.inFlight = false;
+      if (this.pendingForceProbe && this.running) {
+        this.pendingForceProbe = false;
+        void this.probeOnce().catch((err) => {
+          this.logger.warn('Pending forced health probe failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
     }
   }
 }

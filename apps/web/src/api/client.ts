@@ -60,6 +60,8 @@ import type {
   StartFollowUpPatchInput,
   StartFollowUpPatchResponse,
   StartShipInput,
+  StrataControlInput,
+  StrataControlResponse,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
   UpdateCliCompanionInput,
@@ -69,6 +71,8 @@ import type {
   UpdateProjectInput,
   UpdateProviderInput,
   UpdateRoutingPolicyInput,
+  UpdateRunnerStrataConfigInput,
+  UpdateRunnerStrataConfigResponse,
   UsageRollupResult,
   VapidKeyResponse,
   WorkHoursOverride,
@@ -1031,6 +1035,32 @@ export class ApiClient {
       },
     );
     return res.runner;
+  }
+
+  controlRunnerStrata(
+    runnerId: string,
+    input: StrataControlInput,
+  ): Promise<StrataControlResponse> {
+    return this.request<StrataControlResponse>(
+      `/api/runners/${encodeURIComponent(runnerId)}/strata/control`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  updateRunnerStrataConfig(
+    runnerId: string,
+    input: UpdateRunnerStrataConfigInput,
+  ): Promise<UpdateRunnerStrataConfigResponse> {
+    return this.request<UpdateRunnerStrataConfigResponse>(
+      `/api/runners/${encodeURIComponent(runnerId)}/strata/config`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      },
+    );
   }
 
   async listRunnerTokens(): Promise<RunnerTokenDto[]> {
