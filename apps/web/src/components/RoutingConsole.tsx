@@ -1119,8 +1119,7 @@ export function RoutingConsole({
 
           {githubPats.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-5 text-center text-xs text-[var(--text-muted)]">
-              No global GitHub PATs configured yet. Add a token to enable Ship PRs and GitHub
-              Issue batch dispatch.
+              No global GitHub PATs configured yet. Add a token to enable Ship PRs.
             </div>
           ) : (
             <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">

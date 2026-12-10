@@ -10,7 +10,6 @@ import {
   FolderGit2,
   FolderPlus,
   GitBranch,
-  Layers,
   LogOut,
   MessageSquare,
   MessageSquarePlus,
@@ -40,7 +39,6 @@ export interface SidebarProps {
   onSelectProject: (projectId: string) => void;
   onOpenNewProject: () => void;
   onOpenNewSession: (defaultProjectId?: string | null) => void;
-  onOpenBatchDispatch: (defaultProjectId?: string | null) => void;
   onUpdateSession: (
     sessionId: string,
     patch: { pinned?: boolean; archivedAt?: string | null; projectId?: string | null },
@@ -94,7 +92,6 @@ export function Sidebar({
   onSelectProject,
   onOpenNewProject,
   onOpenNewSession,
-  onOpenBatchDispatch,
   onUpdateSession,
   onDeleteSession,
   onOpenReposView,
@@ -336,28 +333,17 @@ export function Sidebar({
       </div>
 
       {/* Quick Action Buttons */}
-      <div className="grid grid-cols-2 gap-2 border-b border-[var(--border-subtle)] p-3">
+      <div className="border-b border-[var(--border-subtle)] p-3">
         <button
           type="button"
           onClick={() => {
             onOpenNewSession(activeView === 'project' ? activeProjectId : null);
             onCloseMobile();
           }}
-          className="flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-medium text-white shadow-sm transition hover:bg-indigo-500 active:scale-[0.98]"
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-medium text-white shadow-sm transition hover:bg-indigo-500 active:scale-[0.98]"
         >
           <MessageSquarePlus className="h-3.5 w-3.5" />
           New Chat
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            onOpenBatchDispatch(activeView === 'project' ? activeProjectId : null);
-            onCloseMobile();
-          }}
-          className="flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] active:scale-[0.98]"
-        >
-          <Layers className="h-3.5 w-3.5 text-indigo-400" />
-          Batch
         </button>
       </div>
 

@@ -15,6 +15,7 @@ function makeEntry(overrides: Partial<UsageLedgerEntryDto> = {}): UsageLedgerEnt
     cacheWriteTokens: 5,
     contextTokens: null,
     contextWindowTokens: null,
+    contextBreakdown: null,
     costUsd: 0.01,
     durationMs: 100,
     outcome: 'success',
@@ -112,5 +113,30 @@ describe('computeSessionContextUsage', () => {
     expect(usage!.currentContextTokens).toBe(0);
     expect(usage!.contextWindowTokens).toBeNull();
     expect(usage!.turnCount).toBe(1);
+    expect(usage!.contextBreakdown).toBeNull();
+  });
+
+  it('preserves contextBreakdown from the latest turn with context', () => {
+    const breakdown = {
+      source: 'native' as const,
+      items: [
+        { key: 'system_prompt' as const, label: 'System Prompt', tokens: 3_000 },
+        { key: 'messages' as const, label: 'Messages', tokens: 2_000 },
+      ],
+    };
+    const withBreakdown = makeEntry({
+      id: 'b1',
+      createdAt: '2026-12-08T00:00:00.000Z',
+      contextTokens: 5_000,
+      contextBreakdown: breakdown,
+    });
+    const withoutContext = makeEntry({
+      id: 'b2',
+      createdAt: '2026-12-08T01:00:00.000Z',
+      contextTokens: null,
+      contextBreakdown: null,
+    });
+    const usage = computeSessionContextUsage([withoutContext, withBreakdown]);
+    expect(usage!.contextBreakdown).toEqual(breakdown);
   });
 });

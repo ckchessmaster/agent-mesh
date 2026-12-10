@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   ArtifactKindSchema,
   CiStatusSchema,
+  ContextBreakdownSchema,
   HarnessTypeSchema,
   MessageActivityItemSchema,
   RoutingTierSchema,
@@ -114,6 +115,7 @@ export const UsageRecordedEventSchema = BaseTurnEventSchema.extend({
   cacheWriteTokens: z.number().int().nonnegative().optional(),
   contextTokens: z.number().int().nonnegative().optional(),
   contextWindowTokens: z.number().int().positive().optional(),
+  contextBreakdown: ContextBreakdownSchema.optional(),
   estimatedCostUsd: z.number().nonnegative().optional(),
   durationMs: z.number().int().nonnegative().optional(),
 });

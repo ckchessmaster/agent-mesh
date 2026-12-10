@@ -249,25 +249,7 @@ export type {
   SwitchModelInput,
 } from './sessions/session-orchestrator.js';
 export * from './ship/index.js';
-export {
-  BatchDispatcher,
-  EmptyBatchError,
-  fetchGitHubIssues,
-  GitHubApiError as BatchGitHubApiError,
-  InvalidCloneUrlError,
-  parseMilestoneMarkdown,
-  parseOwnerRepo,
-} from './batch/index.js';
-export type {
-  BatchDispatchInput,
-  BatchDispatchResult,
-  BatchDispatcherOptions,
-  FetchGitHubIssuesOptions,
-  GitHubIssueItem,
-  ParsedMilestoneTask,
-} from './batch/index.js';
 export { registerShipRoutes } from './routes/ship.js';
-export { registerBatchRoutes } from './routes/batch.js';
 
 export async function startServer(): Promise<void> {
   const config = loadConfig();

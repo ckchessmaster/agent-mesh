@@ -747,6 +747,35 @@ export const UsageLedgerEntrySchema = z.object({
 });
 export type UsageLedgerEntry = z.infer<typeof UsageLedgerEntrySchema>;
 
+export const ContextBreakdownCategoryKeySchema = z.enum([
+  'system_prompt',
+  'system_tools',
+  'mcp_tools',
+  'repo_instructions',
+  'memory',
+  'skills',
+  'project_context',
+  'messages',
+  'tool_io',
+  'buffer',
+]);
+export type ContextBreakdownCategoryKey = z.infer<typeof ContextBreakdownCategoryKeySchema>;
+
+export const ContextBreakdownItemSchema = z.object({
+  key: ContextBreakdownCategoryKeySchema,
+  label: z.string().min(1),
+  tokens: z.number().int().nonnegative(),
+  detail: z.string().optional(),
+});
+export type ContextBreakdownItem = z.infer<typeof ContextBreakdownItemSchema>;
+
+export const ContextBreakdownSchema = z.object({
+  source: z.enum(['native', 'estimated']),
+  items: z.array(ContextBreakdownItemSchema),
+  capturedAt: z.string().datetime().optional(),
+});
+export type ContextBreakdown = z.infer<typeof ContextBreakdownSchema>;
+
 /**
  * Per-session context-window snapshot + cumulative usage totals derived from
  * the session's usage ledger. Powers the Composer context pill and the
@@ -770,6 +799,7 @@ export const SessionContextUsageSchema = z.object({
   model: z.string().nullable(),
   providerId: z.string().nullable(),
   updatedAt: z.string().datetime().nullable(),
+  contextBreakdown: ContextBreakdownSchema.nullable().optional(),
 });
 export type SessionContextUsage = z.infer<typeof SessionContextUsageSchema>;
 

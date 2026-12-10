@@ -15,7 +15,6 @@ import {
   WebPushService,
 } from './notifications/webpush.js';
 import type { PushSubscriptionStore } from './notifications/webpush.js';
-import { BatchDispatcher } from './batch/index.js';
 import {
   DrizzleProjectStore,
   InMemoryProjectStore,
@@ -30,7 +29,6 @@ import { DrizzleRepoStore, InMemoryRepoStore } from './repos/repo-service.js';
 import type { RepoStore } from './repos/repo-service.js';
 import { registerAttachmentRoutes } from './routes/attachments.js';
 import { registerAuthRoutes } from './routes/auth.js';
-import { registerBatchRoutes } from './routes/batch.js';
 import { registerCompanionRoutes } from './routes/companions.js';
 import { registerGitHubPatRoutes } from './routes/github-pats.js';
 import { registerHealthRoutes } from './routes/health.js';
@@ -139,7 +137,6 @@ export interface AppContext {
   sessionOrchestrator: SessionOrchestrator;
   shipStore: ShipRunStore;
   shipRunner: ShipRunner;
-  batchDispatcher: BatchDispatcher;
   customSkillStore: CustomSkillStore;
   memoryStore: MemoryStore;
 }
@@ -175,15 +172,13 @@ export interface AppDependencies {
   sessionOrchestrator?: SessionOrchestrator;
   shipStore?: ShipRunStore;
   shipRunner?: ShipRunner;
-  batchDispatcher?: BatchDispatcher;
   customSkillStore?: CustomSkillStore;
   memoryStore?: MemoryStore;
-  batchFetchFn?: typeof fetch;
   startShipPoller?: boolean;
   onShipRequested?: SessionOrchestratorOptions['onShipRequested'];
   now?: () => Date;
   sseHeartbeatMs?: number;
-  /** Additional feature plugins (e.g. ship-loop, batch-homelab). */
+  /** Additional feature plugins (e.g. ship-loop). */
   plugins?: ServerPlugin[];
   logger?: FastifyServerOptions['logger'];
 }
@@ -434,15 +429,6 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     });
   shipRunnerRef = shipRunner;
 
-  const batchDispatcher =
-    deps.batchDispatcher ??
-    new BatchDispatcher({
-      sessionStore,
-      repoStore,
-      projectStore,
-      sessionOrchestrator,
-    });
-
   const ctx: AppContext = {
     config,
     db: deps.db,
@@ -469,7 +455,6 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     sessionOrchestrator,
     shipStore,
     shipRunner,
-    batchDispatcher,
     customSkillStore,
     memoryStore,
   };
@@ -605,12 +590,6 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     memoryTokenSecret: config.masterEncryptionKey,
     projectStore,
     now: deps.now,
-  });
-  registerBatchRoutes(app, {
-    batchDispatcher,
-    repoStore,
-    masterKey: config.masterEncryptionKey,
-    fetchFn: deps.batchFetchFn,
   });
 
   // Register downstream feature plugins cleanly

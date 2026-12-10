@@ -756,35 +756,6 @@ export interface ForkSessionResponse {
   initialDispatch?: SendMessageResponse;
 }
 
-export interface GitHubIssueDto {
-  number: number;
-  title: string;
-  body?: string | null;
-  state?: string;
-  labels?: Array<string | { name: string; color?: string }>;
-  url?: string;
-  htmlUrl?: string;
-  author?: string;
-  createdAt?: string;
-}
-
-export interface BatchDispatchInput {
-  projectId?: string | null;
-  mode: 'issues' | 'milestone_markdown';
-  issues?: Array<{ number: number; title: string; body?: string | null; url?: string }>;
-  milestoneMarkdown?: string;
-  routingOverride?: string | null;
-  shipPolicy?: Partial<ShipPolicy> | null;
-  homelabContextEnabled?: boolean;
-  computerUse?: boolean;
-  autoStart?: boolean;
-}
-
-export interface BatchDispatchResponse {
-  sessions: SessionDto[];
-  parentSession?: SessionDto | null;
-}
-
 export interface VapidKeyResponse {
   enabled: boolean;
   publicKey: string | null;

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  ContextBreakdownSchema,
   DEFAULT_POOLED_RUNNER_PRIORITY,
   HarnessTypeSchema,
   ProviderHealthStateSchema,
@@ -51,6 +52,8 @@ export const TurnUsageSummarySchema = z.object({
   contextTokens: z.number().int().nonnegative().optional(),
   /** Context-window limit for the turn's model, when the harness reports one. */
   contextWindowTokens: z.number().int().positive().optional(),
+  /** Per-category token breakdown (native `/context` or estimated). */
+  contextBreakdown: ContextBreakdownSchema.optional(),
 });
 export type TurnUsageSummary = z.infer<typeof TurnUsageSummarySchema>;
 

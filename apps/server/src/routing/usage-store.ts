@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   resolveModelContextWindow,
+  type ContextBreakdown,
   type SessionContextUsage,
   type SessionPhase,
 } from '@agentmesh/shared';
@@ -22,6 +23,7 @@ export interface CreateUsageEntryInput {
   cacheWriteTokens?: number;
   contextTokens?: number | null;
   contextWindowTokens?: number | null;
+  contextBreakdown?: ContextBreakdown | null;
   costUsd?: number;
   durationMs?: number;
   outcome?: UsageOutcome;
@@ -40,6 +42,7 @@ export interface UsageLedgerEntryDto {
   cacheWriteTokens: number;
   contextTokens: number | null;
   contextWindowTokens: number | null;
+  contextBreakdown: ContextBreakdown | null;
   costUsd: number;
   durationMs: number;
   outcome: UsageOutcome;
@@ -111,6 +114,7 @@ function rowToDto(row: UsageLedgerRow): UsageLedgerEntryDto {
     cacheWriteTokens: row.cacheWriteTokens,
     contextTokens: row.contextTokens ?? null,
     contextWindowTokens: row.contextWindowTokens ?? null,
+    contextBreakdown: row.contextBreakdown ?? null,
     costUsd: row.costUsd,
     durationMs: row.durationMs,
     outcome: row.outcome,
@@ -318,6 +322,7 @@ export function computeSessionContextUsage(
     model: latest.modelId,
     providerId: latest.providerId,
     updatedAt: latest.createdAt,
+    contextBreakdown: latestWithContext?.contextBreakdown ?? latest.contextBreakdown ?? null,
   };
 }
 
@@ -339,6 +344,7 @@ export class DrizzleUsageLedgerStore implements UsageLedgerStore {
         cacheWriteTokens: input.cacheWriteTokens ?? 0,
         contextTokens: input.contextTokens ?? null,
         contextWindowTokens: input.contextWindowTokens ?? null,
+        contextBreakdown: input.contextBreakdown ?? null,
         costUsd: input.costUsd ?? 0,
         durationMs: input.durationMs ?? 0,
         outcome: input.outcome ?? 'success',
@@ -405,6 +411,7 @@ export class InMemoryUsageLedgerStore implements UsageLedgerStore {
       cacheWriteTokens: input.cacheWriteTokens ?? 0,
       contextTokens: input.contextTokens ?? null,
       contextWindowTokens: input.contextWindowTokens ?? null,
+      contextBreakdown: input.contextBreakdown ?? null,
       costUsd: input.costUsd ?? 0,
       durationMs: input.durationMs ?? 0,
       outcome: input.outcome ?? 'success',

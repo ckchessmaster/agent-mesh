@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { RunnerTurnEventSchema, UsageRecordedEventSchema } from '../schemas/events.js';
 import { TurnUsageSummarySchema } from '../schemas/runner-rpc.js';
-import { SessionContextUsageSchema } from '../schemas/domain.js';
+import { ContextBreakdownSchema, SessionContextUsageSchema } from '../schemas/domain.js';
 
 describe('context usage schemas', () => {
   it('carries optional contextTokens/contextWindowTokens on TurnUsageSummary with defaults intact', () => {
@@ -91,5 +91,45 @@ describe('context usage schemas', () => {
     expect(unknownWindow.updatedAt).toBeNull();
 
     expect(() => SessionContextUsageSchema.parse({ currentContextTokens: -1 })).toThrow();
+  });
+
+  it('validates ContextBreakdown on TurnUsageSummary, UsageRecordedEvent, and SessionContextUsage', () => {
+    const breakdown = ContextBreakdownSchema.parse({
+      source: 'native',
+      items: [
+        { key: 'system_prompt', label: 'System Prompt', tokens: 3_200 },
+        { key: 'mcp_tools', label: 'MCP Tools', tokens: 4_800, detail: 'agentmesh-memory' },
+      ],
+      capturedAt: '2026-12-08T00:00:00.000Z',
+    });
+    expect(breakdown.items).toHaveLength(2);
+
+    const summary = TurnUsageSummarySchema.parse({
+      contextTokens: 8_000,
+      contextBreakdown: breakdown,
+    });
+    expect(summary.contextBreakdown?.source).toBe('native');
+
+    const event = UsageRecordedEventSchema.parse({
+      type: 'usage_recorded',
+      sessionId: 'sess-1',
+      turnId: 'turn-1',
+      timestamp: '2026-12-08T00:00:00.000Z',
+      accountId: 'acct-1',
+      harness: 'claude',
+      tier: 'high',
+      model: 'claude-sonnet-4-5',
+      inputTokens: 100,
+      outputTokens: 50,
+      contextBreakdown: breakdown,
+    });
+    expect(event.contextBreakdown?.items[1]?.detail).toBe('agentmesh-memory');
+
+    expect(() =>
+      ContextBreakdownSchema.parse({
+        source: 'unknown',
+        items: [],
+      }),
+    ).toThrow();
   });
 });

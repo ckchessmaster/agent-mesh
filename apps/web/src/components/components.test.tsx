@@ -229,7 +229,6 @@ describe('UI component render checks', () => {
         onQuickPrompt={vi.fn()}
         onOpenNewSession={vi.fn()}
         onOpenNewRepo={vi.fn()}
-        onOpenBatchDispatch={vi.fn()}
       />,
     );
 
@@ -257,7 +256,6 @@ describe('UI component render checks', () => {
         onRetryTurn={vi.fn(async () => {})}
         onOpenNewSession={vi.fn()}
         onOpenNewRepo={vi.fn()}
-        onOpenBatchDispatch={vi.fn()}
       />,
     );
     expect(failedHtml).toContain('Turn failed on medium');
@@ -316,7 +314,6 @@ describe('UI component render checks', () => {
         onQuickPrompt={vi.fn()}
         onOpenNewSession={vi.fn()}
         onOpenNewRepo={vi.fn()}
-        onOpenBatchDispatch={vi.fn()}
       />,
     );
 
@@ -580,6 +577,48 @@ describe('UI component render checks', () => {
     // or the new-session modal.
     expect(drawerHtml).not.toContain('Persistent Memory');
     expect(drawerHtml).not.toContain('agentmesh-memory');
+
+    const breakdownHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="context"
+        onChangeTab={vi.fn()}
+        session={sampleSession}
+        contextUsage={{
+          ...contextUsage,
+          contextBreakdown: {
+            source: 'native',
+            items: [
+              { key: 'system_prompt', label: 'System Prompt', tokens: 3_200 },
+              { key: 'mcp_tools', label: 'MCP Tools', tokens: 4_800, detail: 'agentmesh-memory' },
+              { key: 'messages', label: 'Messages', tokens: 12_000 },
+              { key: 'skills', label: 'Skills', tokens: 0 },
+            ],
+          },
+        }}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={null}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(breakdownHtml).toContain('data-testid="context-breakdown-bar"');
+    expect(breakdownHtml).toContain('data-testid="context-breakdown-list"');
+    expect(breakdownHtml).toContain('exact');
+    expect(breakdownHtml).toContain('System Prompt');
+    expect(breakdownHtml).toContain('MCP Tools');
+    expect(breakdownHtml).toContain('Messages');
+    expect(breakdownHtml).not.toContain('Skills');
 
     const modalHtml = renderToStaticMarkup(
       <NewSessionModal
@@ -1174,7 +1213,6 @@ describe('UI component render checks', () => {
         onSelectProject={vi.fn()}
         onOpenNewProject={vi.fn()}
         onOpenNewSession={vi.fn()}
-        onOpenBatchDispatch={vi.fn()}
         onUpdateSession={vi.fn()}
         onDeleteSession={vi.fn()}
         onOpenReposView={vi.fn()}
@@ -1264,7 +1302,6 @@ describe('UI component render checks', () => {
         onCreateSession={vi.fn(async () => {})}
         onUpdateSession={vi.fn(async () => {})}
         onDeleteSession={vi.fn(async () => {})}
-        onOpenBatchDispatch={vi.fn()}
         onOpenNewRepoAndLink={vi.fn()}
         onOpenEditRepo={vi.fn()}
         onUpdateProject={vi.fn(async () => {})}
@@ -1289,7 +1326,6 @@ describe('UI component render checks', () => {
         onCreateSession={vi.fn(async () => {})}
         onUpdateSession={vi.fn(async () => {})}
         onDeleteSession={vi.fn(async () => {})}
-        onOpenBatchDispatch={vi.fn()}
         onOpenNewRepoAndLink={vi.fn()}
         onOpenEditRepo={vi.fn()}
         onUpdateProject={vi.fn(async () => {})}
@@ -1311,7 +1347,6 @@ describe('UI component render checks', () => {
         onCreateSession={vi.fn(async () => {})}
         onUpdateSession={vi.fn(async () => {})}
         onDeleteSession={vi.fn(async () => {})}
-        onOpenBatchDispatch={vi.fn()}
         onOpenNewRepoAndLink={vi.fn()}
         onOpenEditRepo={vi.fn()}
         onUpdateProject={vi.fn(async () => {})}
@@ -2161,7 +2196,6 @@ describe('UI component render checks', () => {
         onQuickPrompt={vi.fn()}
         onOpenNewSession={vi.fn()}
         onOpenNewRepo={vi.fn()}
-        onOpenBatchDispatch={vi.fn()}
       />,
     );
     expect(chatHtml).toContain('Captured Screenshots (1)');
@@ -2691,7 +2725,6 @@ describe('ChatView queued steering prompt controls', () => {
         onRemoveQueuedPrompt={vi.fn(async () => {})}
         onOpenNewSession={vi.fn()}
         onOpenNewRepo={vi.fn()}
-        onOpenBatchDispatch={vi.fn()}
       />,
     );
 
@@ -2721,7 +2754,6 @@ describe('ChatView queued steering prompt controls', () => {
         onQuickPrompt={vi.fn()}
         onOpenNewSession={vi.fn()}
         onOpenNewRepo={vi.fn()}
-        onOpenBatchDispatch={vi.fn()}
       />,
     );
 

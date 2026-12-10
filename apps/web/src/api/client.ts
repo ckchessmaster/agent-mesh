@@ -9,8 +9,6 @@ import type {
 } from '@agentmesh/shared';
 import type {
   AuthenticatedUser,
-  BatchDispatchInput,
-  BatchDispatchResponse,
   CliAuthStatusResponse,
   CliCompanionDto,
   CliLoginWsParams,
@@ -29,7 +27,6 @@ import type {
   DiscoverModelsResponse,
   ForkSessionInput,
   ForkSessionResponse,
-  GitHubIssueDto,
   GitHubPatDto,
   HealthResponse,
   InstallCompanionResult,
@@ -1126,27 +1123,6 @@ export class ApiClient {
     });
   }
 
-  // ---- Batch / Issues ----
-
-  async listRepoIssues(repoId: string): Promise<GitHubIssueDto[]> {
-    const res = await this.request<{ issues: GitHubIssueDto[] }>(
-      `/api/repos/${encodeURIComponent(repoId)}/issues`,
-    );
-    return res.issues;
-  }
-
-  createBatchSessions(
-    repoId: string,
-    input: BatchDispatchInput,
-  ): Promise<BatchDispatchResponse> {
-    return this.request<BatchDispatchResponse>(
-      `/api/repos/${encodeURIComponent(repoId)}/batch-sessions`,
-      {
-        method: 'POST',
-        body: JSON.stringify(input),
-      },
-    );
-  }
 }
 
 export const apiClient = new ApiClient({

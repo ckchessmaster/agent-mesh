@@ -15,6 +15,8 @@ import {
 } from '@agentmesh/shared';
 import type {
   Attachment,
+  ContextBreakdown,
+  ContextBreakdownItem,
   CustomSkill,
   HarnessType,
   MessageActivityItem,
@@ -2368,6 +2370,7 @@ export class SessionOrchestrator {
           cacheWriteTokens: result.usage?.cacheWriteTokens ?? 0,
           contextTokens: cancelledContext.contextTokens,
           contextWindowTokens: cancelledContext.contextWindowTokens,
+          contextBreakdown: result.usage?.contextBreakdown ?? null,
           costUsd: result.usage?.estimatedCostUsd ?? 0,
           durationMs: result.durationMs,
           outcome: 'cancelled',
@@ -2420,6 +2423,11 @@ export class SessionOrchestrator {
           provider,
           result.usage,
         );
+        const contextBreakdown = await this.enrichEstimatedContextBreakdown(
+          session.id,
+          contextUsageFields.contextTokens,
+          result.usage?.contextBreakdown,
+        );
 
         await this.deps.usageStore.record({
           sessionId: session.id,
@@ -2432,6 +2440,7 @@ export class SessionOrchestrator {
           cacheWriteTokens: result.usage?.cacheWriteTokens ?? 0,
           contextTokens: contextUsageFields.contextTokens,
           contextWindowTokens: contextUsageFields.contextWindowTokens,
+          contextBreakdown,
           costUsd,
           durationMs: result.durationMs,
           outcome: 'success',
@@ -2453,6 +2462,7 @@ export class SessionOrchestrator {
           cacheWriteTokens: result.usage?.cacheWriteTokens,
           contextTokens: contextUsageFields.contextTokens ?? undefined,
           contextWindowTokens: contextUsageFields.contextWindowTokens ?? undefined,
+          contextBreakdown: contextBreakdown ?? undefined,
           estimatedCostUsd: costUsd,
           durationMs: result.durationMs,
         });
@@ -2564,6 +2574,7 @@ export class SessionOrchestrator {
         cacheWriteTokens: result.usage?.cacheWriteTokens ?? 0,
         contextTokens: failedContext.contextTokens,
         contextWindowTokens: failedContext.contextWindowTokens,
+        contextBreakdown: result.usage?.contextBreakdown ?? null,
         costUsd: result.usage?.estimatedCostUsd ?? 0,
         durationMs: result.durationMs,
         outcome: recorded.outcome,
@@ -2944,6 +2955,90 @@ export class SessionOrchestrator {
       providerOverride: provider.contextWindowTokens ?? null,
     });
     return { contextTokens, contextWindowTokens };
+  }
+
+  /**
+   * Enriches an estimated context breakdown with full multi-turn conversation
+   * history (`messages` and `tool_io` char counts) from `sessionStore` so
+   * multi-turn sessions reflect accumulated messages rather than only the last turn.
+   */
+  private async enrichEstimatedContextBreakdown(
+    sessionId: string,
+    contextTokens: number | null,
+    breakdown: ContextBreakdown | undefined,
+  ): Promise<ContextBreakdown | null> {
+    if (!breakdown) return null;
+    if (breakdown.source === 'native') return breakdown;
+
+    try {
+      const messages = await this.deps.sessionStore.listMessages(sessionId);
+      if (messages.length === 0) return breakdown;
+
+      let messageChars = 0;
+      let toolIoChars = 0;
+      for (const msg of messages) {
+        messageChars += msg.content.length;
+        for (const te of msg.toolEvents ?? []) {
+          try {
+            if (te.input !== undefined) toolIoChars += JSON.stringify(te.input).length;
+            if (te.output !== undefined) toolIoChars += JSON.stringify(te.output).length;
+          } catch {
+            // Ignore non-serializable tool payloads
+          }
+          if (te.error) toolIoChars += te.error.length;
+        }
+      }
+
+      const messagesTokens = Math.ceil(messageChars / 4);
+      const toolIoTokens = Math.ceil(toolIoChars / 4);
+      const nonSystemItems: ContextBreakdownItem[] = breakdown.items.filter(
+        (item) => item.key !== 'system_prompt' && item.key !== 'messages' && item.key !== 'tool_io',
+      );
+      if (messagesTokens > 0) {
+        nonSystemItems.push({
+          key: 'messages',
+          label: 'Messages',
+          tokens: messagesTokens,
+          detail: `${messages.length} message${messages.length === 1 ? '' : 's'}`,
+        });
+      }
+      if (toolIoTokens > 0) {
+        nonSystemItems.push({
+          key: 'tool_io',
+          label: 'Tool I/O',
+          tokens: toolIoTokens,
+        });
+      }
+
+      const totalContext = contextTokens ?? 0;
+      if (totalContext <= 0) {
+        return { ...breakdown, items: nonSystemItems };
+      }
+
+      const knownSum = nonSystemItems.reduce((sum, item) => sum + item.tokens, 0);
+      if (knownSum <= totalContext) {
+        const residual = totalContext - knownSum;
+        const items =
+          residual > 0
+            ? [{ key: 'system_prompt' as const, label: 'System Prompt & Tools', tokens: residual }, ...nonSystemItems]
+            : nonSystemItems;
+        return { ...breakdown, items };
+      }
+
+      const scale = totalContext / knownSum;
+      const scaled = nonSystemItems
+        .map((item) => ({ ...item, tokens: Math.floor(item.tokens * scale) }))
+        .filter((item) => item.tokens > 0);
+      const scaledSum = scaled.reduce((sum, item) => sum + item.tokens, 0);
+      const remainder = totalContext - scaledSum;
+      const items =
+        remainder > 0
+          ? [{ key: 'system_prompt' as const, label: 'System Prompt & Tools', tokens: remainder }, ...scaled]
+          : scaled;
+      return { ...breakdown, items };
+    } catch {
+      return breakdown;
+    }
   }
 
   /**
