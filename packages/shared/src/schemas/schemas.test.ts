@@ -1249,10 +1249,19 @@ describe('shared Zod contracts', () => {
       slashCommand: '/sec-audit',
       projectId: null,
       modeHint: 'inherit',
+      triggerMode: 'auto',
       autoInject: false,
       enabled: true,
       content: 'Audit every route for auth checks.',
     });
+
+    const legacyAuto = CreateCustomSkillSchema.parse({
+      name: 'Legacy Always',
+      autoInject: true,
+      content: 'Always inject me.',
+    });
+    expect(legacyAuto.triggerMode).toBe('always');
+    expect(legacyAuto.autoInject).toBe(true);
 
     expect(() =>
       CreateCustomSkillSchema.parse({
@@ -1269,7 +1278,14 @@ describe('shared Zod contracts', () => {
     });
     expect(updated.slashCommand).toBeNull();
     expect(updated.modeHint).toBe('grill_me');
+    expect(updated.triggerMode).toBe('always');
     expect(updated.autoInject).toBe(true);
+
+    const updatedManual = UpdateCustomSkillSchema.parse({
+      triggerMode: 'manual',
+    });
+    expect(updatedManual.triggerMode).toBe('manual');
+    expect(updatedManual.autoInject).toBe(false);
 
     const customDto = CustomSkillSchema.parse({
       id: 'cskill_1',

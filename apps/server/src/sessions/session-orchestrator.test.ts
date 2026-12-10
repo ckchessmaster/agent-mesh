@@ -2742,6 +2742,120 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
 
     await app.close();
   });
+
+  it('populates skillContext with enabled triggerMode=auto skills (project-over-global precedence, slash deduplication)', async () => {
+    const mockRunner = new MockRunnerDispatcher();
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    await app.ready();
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const project = await app.ctx.projectStore.create({
+      name: 'Auto Skill Project',
+      repoIds: [repo.id],
+    });
+
+    // Global auto-trigger skill (will be overridden by project skill with same name)
+    await app.ctx.customSkillStore.create({
+      name: 'Memory Manager',
+      description: 'Global memory rules',
+      slashCommand: '/memory',
+      triggerMode: 'auto',
+      content: 'GLOBAL_MEMORY_SKILL',
+    });
+
+    // Project override for Memory Manager
+    await app.ctx.customSkillStore.create({
+      name: 'Memory Manager',
+      projectId: project.id,
+      description: 'Project memory rules',
+      slashCommand: '/memory',
+      triggerMode: 'auto',
+      content: 'PROJECT_MEMORY_SKILL',
+    });
+
+    // Global auto-trigger skill without slash command
+    await app.ctx.customSkillStore.create({
+      name: 'K8s Diagnostics',
+      description: 'Inspect pods and logs',
+      triggerMode: 'auto',
+      content: 'K8S_DIAG_SKILL',
+    });
+
+    // Manual skill should NOT appear in skillContext
+    await app.ctx.customSkillStore.create({
+      name: 'Manual Only',
+      slashCommand: '/manual-only',
+      triggerMode: 'manual',
+      content: 'MANUAL_ONLY_SKILL',
+    });
+
+    // Always skill should be injected in prompt, NOT in skillContext
+    await app.ctx.customSkillStore.create({
+      name: 'Always On',
+      triggerMode: 'always',
+      content: 'ALWAYS_ON_SKILL',
+    });
+
+    // Disabled auto skill should NOT appear in skillContext
+    await app.ctx.customSkillStore.create({
+      name: 'Disabled Auto',
+      triggerMode: 'auto',
+      enabled: false,
+      content: 'DISABLED_AUTO_SKILL',
+    });
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        projectId: project.id,
+        repoId: repo.id,
+        title: 'Auto-trigger skill session',
+        mode: 'autopilot',
+        phase: 'implement',
+      },
+    });
+    expect(sessRes.statusCode).toBe(201);
+    const sessionId = sessRes.json().session.id as string;
+
+    // Normal prompt: Memory Manager (project override) + K8s Diagnostics appear in skillContext
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Please check our memory setup' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    expect(mockRunner.dispatches).toHaveLength(1);
+    const firstDispatch = mockRunner.dispatches[0]!.input;
+    expect(firstDispatch.prompt).toContain('ALWAYS_ON_SKILL');
+    expect(firstDispatch.skillContext?.skills.map((s) => s.name)).toEqual([
+      'K8s Diagnostics',
+      'Memory Manager',
+    ]);
+    expect(
+      firstDispatch.skillContext?.skills.find((s) => s.name === 'Memory Manager')?.content,
+    ).toBe('PROJECT_MEMORY_SKILL');
+
+    // Explicit /memory slash command: Memory Manager is injected via slash and excluded from skillContext
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: '/memory save this fact' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    expect(mockRunner.dispatches).toHaveLength(2);
+    const secondDispatch = mockRunner.dispatches[1]!.input;
+    expect(secondDispatch.prompt).toContain('PROJECT_MEMORY_SKILL');
+    expect(secondDispatch.skillContext?.skills.map((s) => s.name)).toEqual(['K8s Diagnostics']);
+
+    await app.close();
+  });
 });
 
 describe('Session memory context dispatch', () => {

@@ -209,14 +209,25 @@ export function SkillsView({
     const scopeText = skill.projectId
       ? projectNameById.get(skill.projectId) ?? 'Project'
       : 'Global';
+    const triggerMode = skill.triggerMode ?? (skill.autoInject ? 'always' : 'manual');
     return (
       <>
         <span className="rounded-full border border-indigo-500/35 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
           {scopeText}
         </span>
-        {skill.autoInject && (
+        {triggerMode === 'auto' && (
+          <span className="rounded-full border border-teal-500/35 bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-medium text-teal-300">
+            Auto-trigger
+          </span>
+        )}
+        {triggerMode === 'always' && (
           <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400">
-            Auto-inject
+            Always inject
+          </span>
+        )}
+        {triggerMode === 'manual' && (
+          <span className="rounded-full border border-zinc-500/35 bg-zinc-500/10 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
+            Manual
           </span>
         )}
         {skill.modeHint === 'grill_me' && (

@@ -846,6 +846,9 @@ export type SkillScope = z.infer<typeof SkillScopeSchema>;
 export const CustomSkillModeHintSchema = z.enum(['inherit', 'grill_me', 'autopilot']);
 export type CustomSkillModeHint = z.infer<typeof CustomSkillModeHintSchema>;
 
+export const CustomSkillTriggerModeSchema = z.enum(['manual', 'auto', 'always']);
+export type CustomSkillTriggerMode = z.infer<typeof CustomSkillTriggerModeSchema>;
+
 export const SkillInfoSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -860,6 +863,7 @@ export const SkillInfoSchema = z.object({
   customSkillId: z.string().nullable().optional(),
   projectId: z.string().nullable().optional(),
   modeHint: CustomSkillModeHintSchema.optional(),
+  triggerMode: CustomSkillTriggerModeSchema.optional(),
   autoInject: z.boolean().optional(),
   enabled: z.boolean().optional(),
   updatedAt: z.string().nullable().optional(),
@@ -909,49 +913,91 @@ const OptionalSlashCommandSchema = z
     }
   });
 
-export const CustomSkillSchema = z.object({
-  id: z.string().min(1),
-  projectId: z.string().min(1).nullable().default(null),
-  name: z.string().min(1).max(120),
-  description: z.string().max(500).default(''),
-  slashCommand: z.string().min(2).max(64).nullable().default(null),
-  modeHint: CustomSkillModeHintSchema.default('inherit'),
-  autoInject: z.boolean().default(false),
-  enabled: z.boolean().default(true),
-  content: z.string().min(1).max(64_000),
-  createdAt: z.string().datetime(),
-  updatedAt: z.string().datetime(),
-});
+export const CustomSkillSchema = z
+  .object({
+    id: z.string().min(1),
+    projectId: z.string().min(1).nullable().default(null),
+    name: z.string().min(1).max(120),
+    description: z.string().max(500).default(''),
+    slashCommand: z.string().min(2).max(64).nullable().default(null),
+    modeHint: CustomSkillModeHintSchema.default('inherit'),
+    triggerMode: CustomSkillTriggerModeSchema.optional(),
+    autoInject: z.boolean().default(false),
+    enabled: z.boolean().default(true),
+    content: z.string().min(1).max(64_000),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+  })
+  .transform((val) => {
+    const triggerMode: CustomSkillTriggerMode =
+      val.triggerMode ?? (val.autoInject ? 'always' : 'manual');
+    return {
+      ...val,
+      triggerMode,
+      autoInject: triggerMode === 'always',
+    };
+  });
 export type CustomSkill = z.infer<typeof CustomSkillSchema>;
 
-export const CreateCustomSkillSchema = z.object({
-  name: z.string().trim().min(1).max(120),
-  description: z.string().trim().max(500).default(''),
-  slashCommand: OptionalSlashCommandSchema.transform((v) => v ?? null),
-  projectId: z
-    .union([z.string().trim().min(1), z.literal(''), z.null()])
-    .optional()
-    .transform((v) => (v === '' || v === undefined ? null : v)),
-  modeHint: CustomSkillModeHintSchema.default('inherit'),
-  autoInject: z.boolean().default(false),
-  enabled: z.boolean().default(true),
-  content: z.string().trim().min(1).max(64_000),
-});
+export const CreateCustomSkillSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120),
+    description: z.string().trim().max(500).default(''),
+    slashCommand: OptionalSlashCommandSchema.transform((v) => v ?? null),
+    projectId: z
+      .union([z.string().trim().min(1), z.literal(''), z.null()])
+      .optional()
+      .transform((v) => (v === '' || v === undefined ? null : v)),
+    modeHint: CustomSkillModeHintSchema.default('inherit'),
+    triggerMode: CustomSkillTriggerModeSchema.optional(),
+    autoInject: z.boolean().optional(),
+    enabled: z.boolean().default(true),
+    content: z.string().trim().min(1).max(64_000),
+  })
+  .transform((val) => {
+    const triggerMode: CustomSkillTriggerMode =
+      val.triggerMode ?? (val.autoInject === true ? 'always' : 'auto');
+    return {
+      ...val,
+      triggerMode,
+      autoInject: triggerMode === 'always',
+    };
+  });
 export type CreateCustomSkillInput = z.input<typeof CreateCustomSkillSchema>;
 
-export const UpdateCustomSkillSchema = z.object({
-  name: z.string().trim().min(1).max(120).optional(),
-  description: z.string().trim().max(500).optional(),
-  slashCommand: OptionalSlashCommandSchema,
-  projectId: z
-    .union([z.string().trim().min(1), z.literal(''), z.null()])
-    .optional()
-    .transform((v) => (v === '' ? null : v)),
-  modeHint: CustomSkillModeHintSchema.optional(),
-  autoInject: z.boolean().optional(),
-  enabled: z.boolean().optional(),
-  content: z.string().trim().min(1).max(64_000).optional(),
-});
+export const UpdateCustomSkillSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120).optional(),
+    description: z.string().trim().max(500).optional(),
+    slashCommand: OptionalSlashCommandSchema,
+    projectId: z
+      .union([z.string().trim().min(1), z.literal(''), z.null()])
+      .optional()
+      .transform((v) => (v === '' ? null : v)),
+    modeHint: CustomSkillModeHintSchema.optional(),
+    triggerMode: CustomSkillTriggerModeSchema.optional(),
+    autoInject: z.boolean().optional(),
+    enabled: z.boolean().optional(),
+    content: z.string().trim().min(1).max(64_000).optional(),
+  })
+  .transform((val) => {
+    if (val.triggerMode !== undefined) {
+      return {
+        ...val,
+        triggerMode: val.triggerMode,
+        autoInject: val.triggerMode === 'always',
+      };
+    }
+    if (val.autoInject !== undefined) {
+      const triggerMode: CustomSkillTriggerMode = val.autoInject ? 'always' : 'manual';
+      return {
+        ...val,
+        triggerMode,
+        autoInject: val.autoInject,
+      };
+    }
+    return val;
+  });
 export type UpdateCustomSkillInput = z.input<typeof UpdateCustomSkillSchema>;
 
 // ---------------------------------------------------------------------------

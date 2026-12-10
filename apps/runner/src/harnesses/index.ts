@@ -59,6 +59,7 @@ import { CopilotHarnessAdapter } from './copilot-adapter.js';
 import { classifyHarnessError } from './error-classifier.js';
 import { discoverRunnerSkills } from './skill-discovery.js';
 import { buildHomelabContextPrompt } from '../homelab/index.js';
+import { buildSkillsSystemPrompt } from '../skills/index.js';
 import type {
   ArtifactWatchEntry,
   CliHarnessAdapter,
@@ -630,8 +631,11 @@ export class HarnessTurnExecutor implements TurnExecutor {
       };
     }
 
+    const skillCatalog = req.skillContext?.skills ?? [];
+    const hasAutoTriggerSkills = skillCatalog.length > 0;
+
     const mcpConfig: StagedMcpConfig | undefined =
-      computerUseEnabled || memoryServerSpec
+      computerUseEnabled || memoryServerSpec || hasAutoTriggerSkills
         ? await stageMcpConfigForTurn({
             computerUse: computerUseEnabled,
             harness: req.harness,
@@ -644,6 +648,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
             playwrightMcpCommand: this.playwrightMcpCommand,
             allowVisionFallback: this.allowVisionFallback,
             memoryServer: memoryServerSpec,
+            skillCatalog: hasAutoTriggerSkills ? skillCatalog : null,
           })
         : undefined;
 
@@ -664,6 +669,11 @@ export class HarnessTurnExecutor implements TurnExecutor {
           })
         : '';
 
+    const skillsNote =
+      hasAutoTriggerSkills && mcpConfig?.servers['agentmesh-skills']
+        ? buildSkillsSystemPrompt(skillCatalog)
+        : '';
+
     const homelabNote = req.homelabContextEnabled
       ? buildHomelabContextPrompt({
           homelabContextEnabled: true,
@@ -672,7 +682,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
           prometheusUrl: this.baseEnv.PROMETHEUS_URL,
         })
       : '';
-    const promptPrefixNotes = [computerUseNote, memoryNote, homelabNote]
+    const promptPrefixNotes = [computerUseNote, memoryNote, skillsNote, homelabNote]
       .filter(Boolean)
       .join('\n\n');
     const promptWithContextNotes = promptPrefixNotes
