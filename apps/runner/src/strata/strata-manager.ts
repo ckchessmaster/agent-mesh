@@ -15,11 +15,15 @@ const PRESET_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const DEFAULT_STRATA_PORT = 8080;
 const FIREWALL_CACHE_TTL_MS = 5 * 60_000;
 const HTTP_PROBE_TIMEOUT_MS = 2_500;
+const MIN_CONTEXT_TOKENS = 1024;
+const MAX_CONTEXT_TOKENS = 2_097_152;
 
 export interface StrataPersistedConfig {
   autoStartEnabled: boolean;
   idleStopMinutes: number;
   preset: string | null;
+  model: string | null;
+  contextTokens: number | null;
 }
 
 export interface StrataManagerLogger {
@@ -126,6 +130,27 @@ function defaultExec(
 export function isValidStrataPresetName(name: string | null | undefined): name is string {
   if (!name) return false;
   return PRESET_NAME_RE.test(name) && !name.includes('..');
+}
+
+export function isValidStrataModelName(name: string | null | undefined): name is string {
+  if (typeof name !== 'string') return false;
+  const trimmed = name.trim();
+  if (trimmed.length === 0 || trimmed.length > 256) return false;
+  // Reject ASCII control characters (newlines, NUL, etc.)
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
+export function isValidStrataContextTokens(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= MIN_CONTEXT_TOKENS &&
+    value <= MAX_CONTEXT_TOKENS
+  );
 }
 
 export function parseStrataContextValue(value: unknown): number | null {
@@ -409,6 +434,8 @@ export class StrataManager {
       autoStartEnabled: this.config.strata.autoStartDefault,
       idleStopMinutes: this.config.strata.idleStopMinutesDefault,
       preset: this.config.strata.preset ?? null,
+      model: null,
+      contextTokens: null,
     };
   }
 
@@ -443,6 +470,16 @@ export class StrataManager {
       }
       if (parsed.preset === null || isValidStrataPresetName(parsed.preset)) {
         this.persistedConfig.preset = parsed.preset;
+      }
+      if (parsed.model === null) {
+        this.persistedConfig.model = null;
+      } else if (isValidStrataModelName(parsed.model)) {
+        this.persistedConfig.model = parsed.model.trim();
+      }
+      if (parsed.contextTokens === null) {
+        this.persistedConfig.contextTokens = null;
+      } else if (isValidStrataContextTokens(parsed.contextTokens)) {
+        this.persistedConfig.contextTokens = parsed.contextTokens;
       }
     } catch {
       // Missing or malformed file -> keep config defaults
@@ -565,6 +602,34 @@ export class StrataManager {
       }
     }
     return Array.from(presets).sort((a, b) => a.localeCompare(b));
+  }
+
+  private async discoverModels(
+    strataHome: string | null,
+    presetModelId: string | null,
+  ): Promise<string[]> {
+    const models = new Set<string>();
+    if (presetModelId && isValidStrataModelName(presetModelId)) {
+      models.add(presetModelId.trim());
+    }
+    if (strataHome) {
+      const installDir = this.pathApi.join(strataHome, 'install');
+      try {
+        const entries = await this.readDirImpl(installDir);
+        for (const entry of entries) {
+          if (!entry.endsWith('.json')) continue;
+          const obj = await this.readJsonObject(this.pathApi.join(installDir, entry));
+          if (!obj) continue;
+          const parsedModel = parseModelFromJson(obj);
+          if (parsedModel && isValidStrataModelName(parsedModel)) {
+            models.add(parsedModel.trim());
+          }
+        }
+      } catch {
+        // install dir optional
+      }
+    }
+    return Array.from(models).sort((a, b) => a.localeCompare(b));
   }
 
   private selectActivePreset(availablePresets: readonly string[]): string | null {
@@ -915,6 +980,8 @@ export class StrataManager {
       prev.bindOk !== status.bindOk ||
       prev.bindStatus !== status.bindStatus ||
       prev.preset !== status.preset ||
+      prev.configuredModel !== status.configuredModel ||
+      prev.configuredContextTokens !== status.configuredContextTokens ||
       prev.autoStartEnabled !== status.autoStartEnabled ||
       prev.idleStopMinutes !== status.idleStopMinutes ||
       prev.lastError !== status.lastError;
@@ -942,6 +1009,8 @@ export class StrataManager {
 
     if (!binaryPath) {
       const port = this.config.strata.port ?? DEFAULT_STRATA_PORT;
+      const configuredModel = this.persistedConfig.model;
+      const configuredContextTokens = this.persistedConfig.contextTokens;
       const status: RunnerStrataStatus = {
         installed: false,
         state: 'stopped',
@@ -957,9 +1026,13 @@ export class StrataManager {
         listenAddresses: [],
         healthOk: false,
         modelsOk: false,
-        modelId: null,
-        contextTokens: null,
-        expectedContextTokens: this.config.strata.expectedContextTokens ?? null,
+        modelId: configuredModel,
+        availableModels: [],
+        configuredModel,
+        contextTokens: configuredContextTokens,
+        expectedContextTokens:
+          configuredContextTokens ?? this.config.strata.expectedContextTokens ?? null,
+        configuredContextTokens,
         freeMemoryMb,
         firewallRuleOk: null,
         autoStartEnabled: this.persistedConfig.autoStartEnabled,
@@ -976,6 +1049,7 @@ export class StrataManager {
     const availablePresets = await this.discoverPresets(strataHome);
     const preset = this.selectActivePreset(availablePresets);
     const presetInfo = await this.inspectPresetFiles(strataHome, preset);
+    const availableModels = await this.discoverModels(strataHome, presetInfo.modelId);
     const port = this.config.strata.port ?? presetInfo.port ?? DEFAULT_STRATA_PORT;
 
     const endpoints =
@@ -1095,6 +1169,9 @@ export class StrataManager {
       state = this.transitionalState;
     }
 
+    const configuredModel = this.persistedConfig.model;
+    const configuredContextTokens = this.persistedConfig.contextTokens;
+
     const status: RunnerStrataStatus = {
       installed: true,
       state,
@@ -1110,9 +1187,12 @@ export class StrataManager {
       listenAddresses,
       healthOk,
       modelsOk,
-      modelId: liveModelId ?? presetInfo.modelId,
-      contextTokens: presetInfo.contextTokens,
-      expectedContextTokens: presetInfo.expectedContextTokens,
+      modelId: liveModelId ?? configuredModel ?? presetInfo.modelId,
+      availableModels,
+      configuredModel,
+      contextTokens: presetInfo.contextTokens ?? configuredContextTokens,
+      expectedContextTokens: configuredContextTokens ?? presetInfo.expectedContextTokens,
+      configuredContextTokens,
       freeMemoryMb,
       firewallRuleOk,
       autoStartEnabled: this.persistedConfig.autoStartEnabled,
@@ -1130,6 +1210,8 @@ export class StrataManager {
     autoStartEnabled?: boolean;
     idleStopMinutes?: number;
     preset?: string;
+    model?: string | null;
+    contextTokens?: number | null;
   }): Promise<StrataControlOutcome> {
     const startedAt = Date.now();
     await this.ensurePersistedConfigLoaded();
@@ -1141,6 +1223,32 @@ export class StrataManager {
         action: 'config_update',
         status,
         error: `Invalid Strata preset name "${input.preset}"`,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    if (input.model !== undefined && input.model !== null && !isValidStrataModelName(input.model)) {
+      const status = await this.probeStatus();
+      return {
+        ok: false,
+        action: 'config_update',
+        status,
+        error: `Invalid Strata model name "${input.model}"`,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    if (
+      input.contextTokens !== undefined &&
+      input.contextTokens !== null &&
+      !isValidStrataContextTokens(input.contextTokens)
+    ) {
+      const status = await this.probeStatus();
+      return {
+        ok: false,
+        action: 'config_update',
+        status,
+        error: `Invalid Strata contextTokens "${String(input.contextTokens)}" (must be an integer between ${MIN_CONTEXT_TOKENS} and ${MAX_CONTEXT_TOKENS})`,
         durationMs: Date.now() - startedAt,
       };
     }
@@ -1158,6 +1266,16 @@ export class StrataManager {
     }
     if (input.preset !== undefined) {
       this.persistedConfig.preset = input.preset;
+    }
+    if (input.model === null) {
+      this.persistedConfig.model = null;
+    } else if (input.model !== undefined) {
+      this.persistedConfig.model = input.model.trim();
+    }
+    if (input.contextTokens === null) {
+      this.persistedConfig.contextTokens = null;
+    } else if (input.contextTokens !== undefined) {
+      this.persistedConfig.contextTokens = input.contextTokens;
     }
 
     await this.savePersistedConfig();
@@ -1323,14 +1441,31 @@ export class StrataManager {
 
     let cliError: string | null = null;
     try {
-      this.logger.info('Starting Strata', { preset, binaryPath });
+      const launchArgs = ['launch', '--preset', preset, '--no-tui', '--yes'];
+      if (this.persistedConfig.model) {
+        launchArgs.push('--model', this.persistedConfig.model);
+      }
+      if (this.persistedConfig.contextTokens !== null) {
+        launchArgs.push('--max-context', String(this.persistedConfig.contextTokens));
+      }
+      this.logger.info('Starting Strata', { preset, binaryPath, launchArgs });
       const res = await this.runStrataCli(
         binaryPath,
-        ['launch', '--preset', preset, '--no-tui', '--yes'],
+        launchArgs,
         this.config.strata.startTimeoutMs,
       );
       if (res.exitCode !== 0 || res.timedOut) {
-        cliError = summarizeCommandFailure(res, `Strata start failed for preset "${preset}"`);
+        const failure = summarizeCommandFailure(res, `Strata start failed for preset "${preset}"`);
+        const combined = `${res.stderr}\n${res.stdout}`.toLowerCase();
+        if (
+          (this.persistedConfig.model || this.persistedConfig.contextTokens !== null) &&
+          (combined.includes('unknown') || combined.includes('unrecognized') || combined.includes('unexpected argument')) &&
+          (combined.includes('--model') || combined.includes('--max-context'))
+        ) {
+          cliError = `Strata CLI rejected --model/--max-context override: ${failure}`;
+        } else {
+          cliError = failure;
+        }
       }
     } catch (err) {
       cliError = err instanceof Error ? err.message : String(err);

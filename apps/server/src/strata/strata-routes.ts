@@ -91,6 +91,8 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
           autoStartEnabled: parsed.autoStartEnabled,
           idleStopMinutes: parsed.idleStopMinutes,
           preset: parsed.preset,
+          model: parsed.model,
+          contextTokens: parsed.contextTokens,
         });
         if (!result.ok) {
           return reply.code(400).send({

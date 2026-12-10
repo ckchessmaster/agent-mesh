@@ -196,6 +196,8 @@ export interface RunnerDispatcher {
     autoStartEnabled?: boolean;
     idleStopMinutes?: number;
     preset?: string;
+    model?: string | null;
+    contextTokens?: number | null;
     instanceId?: string;
     timeoutMs?: number;
   }): Promise<StrataControlRpcResult>;
@@ -835,6 +837,8 @@ export class RunnerHub implements RunnerDispatcher {
             autoStartEnabled: parsed.autoStartEnabled,
             idleStopMinutes: parsed.idleStopMinutes,
             preset: parsed.preset,
+            model: parsed.model,
+            contextTokens: parsed.contextTokens,
             instanceId: parsed.instanceId,
           });
           if (!result.ok) {
@@ -2613,6 +2617,8 @@ export class RunnerHub implements RunnerDispatcher {
     autoStartEnabled?: boolean;
     idleStopMinutes?: number;
     preset?: string;
+    model?: string | null;
+    contextTokens?: number | null;
     instanceId?: string;
     timeoutMs?: number;
   }): Promise<StrataControlRpcResult> {
@@ -2648,6 +2654,8 @@ export class RunnerHub implements RunnerDispatcher {
             ? { idleStopMinutes: params.idleStopMinutes }
             : {}),
           ...(params.preset !== undefined ? { preset: params.preset } : {}),
+          ...(params.model !== undefined ? { model: params.model } : {}),
+          ...(params.contextTokens !== undefined ? { contextTokens: params.contextTokens } : {}),
           ...(params.instanceId !== undefined ? { instanceId: params.instanceId } : {}),
         });
       } catch (err) {
@@ -2733,7 +2741,7 @@ export class RunnerHub implements RunnerDispatcher {
   }
 
   /**
-   * Flattened fleet view of every Strata instance reported by connected runners.
+   * Flattened fleet view of installed Strata instances reported by connected runners.
    */
   listStrataInstances(): Array<RunnerStrataInstanceStatus & { runnerId: string; hostname: string }> {
     const out: Array<RunnerStrataInstanceStatus & { runnerId: string; hostname: string }> = [];
@@ -2743,6 +2751,7 @@ export class RunnerHub implements RunnerDispatcher {
         runner.info.strataInstances,
         runner.info.strata,
       )) {
+        if (!instance.installed) continue;
         out.push({ ...instance, runnerId: runner.info.runnerId, hostname: runner.info.hostname });
       }
     }

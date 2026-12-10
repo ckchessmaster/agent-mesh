@@ -1145,6 +1145,12 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
           autoStartEnabled: msg.autoStartEnabled ?? currentStrata.autoStartEnabled,
           idleStopMinutes: msg.idleStopMinutes ?? currentStrata.idleStopMinutes,
           preset: msg.preset ?? currentStrata.preset,
+          configuredModel:
+            msg.model === undefined ? currentStrata.configuredModel : msg.model,
+          configuredContextTokens:
+            msg.contextTokens === undefined
+              ? currentStrata.configuredContextTokens
+              : msg.contextTokens,
         };
         local.ws.send(
           JSON.stringify({
@@ -1175,17 +1181,28 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       app.ctx.runnerHub.findStrataRunnerForBaseUrl('http://192.168.20.159:8080/v1')?.runnerId,
     ).toBe('chris-desktop');
 
-    // Update Strata config via REST
+    // listStrataInstances() only includes runners with Strata installed
+    const listedInstances = app.ctx.runnerHub.listStrataInstances();
+    expect(listedInstances.map((i) => i.runnerId)).toEqual(['chris-desktop']);
+
+    // Update Strata config via REST (including model & contextTokens overrides)
     const cfgRes = await app.inject({
       method: 'PUT',
       url: '/api/runners/chris-desktop/strata/config',
       headers,
-      payload: { autoStartEnabled: true, idleStopMinutes: 15 },
+      payload: {
+        autoStartEnabled: true,
+        idleStopMinutes: 15,
+        model: 'qwen4-35b-a3b-gsq-rco-iq2_s',
+        contextTokens: 131072,
+      },
     });
     expect(cfgRes.statusCode).toBe(200);
     expect(cfgRes.json().strata).toMatchObject({
       autoStartEnabled: true,
       idleStopMinutes: 15,
+      configuredModel: 'qwen4-35b-a3b-gsq-rco-iq2_s',
+      configuredContextTokens: 131072,
     });
 
     // Clear previously received probe syncs on pooled runner

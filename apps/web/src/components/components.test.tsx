@@ -29,6 +29,7 @@ import {
 } from './CliLoginModal';
 import { buildSlashMenuOptions, Composer, shouldSendNowOnKeyDown } from './Composer';
 import { CustomSkillModal } from './CustomSkillModal';
+import { FleetView } from './FleetView';
 import { MarkdownContent } from './MarkdownContent';
 import { NewSessionModal } from './NewSessionModal';
 import { ProjectDashboard } from './ProjectDashboard';
@@ -2667,6 +2668,7 @@ describe('UI component render checks', () => {
         healthOk: false,
         modelsOk: false,
         modelId: 'qwen4-35b-a3b-gsq-rco-iq2_s',
+        availableModels: ['qwen4-35b-a3b-gsq-rco-iq2_s'],
         contextTokens: 262144,
         expectedContextTokens: 262144,
         freeMemoryMb: 24576,
@@ -2700,16 +2702,25 @@ describe('UI component render checks', () => {
     const panelHtml = renderToStaticMarkup(
       <RunnersPanel
         runners={[strataRunner, plainRunner]}
+      />,
+    );
+    expect(panelHtml).toContain('CHRIS-DESKTOP');
+    expect(panelHtml).toContain('k8s-runner-0');
+    expect(panelHtml).not.toContain('Strata Local LLM');
+    expect(panelHtml).not.toContain('Misconfigured (Loopback only)');
+
+    const fleetHtml = renderToStaticMarkup(
+      <FleetView
+        runners={[strataRunner, plainRunner]}
         onControlRunnerStrata={vi.fn(async () => {})}
         onUpdateRunnerStrataConfig={vi.fn(async () => {})}
       />,
     );
-    expect(panelHtml).toContain('Strata Local LLM');
-    expect(panelHtml).toContain('Misconfigured (Loopback only)');
-    expect(panelHtml).toContain('http://192.168.20.159:8080');
-    expect(panelHtml).toContain('Auto-start on demand: ON');
-    expect(panelHtml).toContain('Idle auto-stop');
-    expect(panelHtml).toContain('Windows Firewall Allow rule');
+    expect(fleetHtml).toContain('CHRIS-DESKTOP');
+    expect(fleetHtml).toContain('k8s-runner-0');
+    // Unified Fleet page renders RunnersPanel directly without Strata/Runners tab buttons
+    expect(fleetHtml).not.toContain('Strata</button>');
+    expect(fleetHtml).not.toContain('Runners</button>');
 
     const strataProvider: ProviderStatusItem = {
       ...sampleProviderStatus,
@@ -2815,6 +2826,7 @@ describe('UI component render checks', () => {
     );
     expect(overviewHtml).toContain('Qwen4 35B');
     expect(overviewHtml).toContain('CHRIS-DESKTOP');
+    expect(overviewHtml).toContain('Settings');
 
     const detailHtml = renderToStaticMarkup(
       <StrataMonitorDetail
@@ -2829,6 +2841,10 @@ describe('UI component render checks', () => {
     );
     expect(detailHtml).toContain('Qwen4 35B');
     expect(detailHtml).toContain('qwen4-35b-a3b');
+    expect(detailHtml).toContain('Instance Settings');
+    expect(detailHtml).toContain('Default Model');
+    expect(detailHtml).toContain('Default Context Window');
+    expect(detailHtml).toContain('Save &amp; Restart');
   });
 });
 
