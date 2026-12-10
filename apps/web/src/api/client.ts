@@ -59,6 +59,8 @@ import type {
   StartShipInput,
   StrataControlInput,
   StrataControlResponse,
+  StrataInstanceDto,
+  StrataTelemetrySnapshot,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
   UpdateCliCompanionInput,
@@ -1106,6 +1108,7 @@ export class ApiClient {
       labels?: string[] | null;
       priority?: number | null;
       dedicated?: boolean | null;
+      agentExecution?: boolean | null;
     },
   ): Promise<RunnerTokenDto> {
     const res = await this.request<{ runnerToken: RunnerTokenDto }>(
@@ -1124,6 +1127,56 @@ export class ApiClient {
     });
   }
 
+  // ---- Strata Fleet ----
+
+  async listStrataInstances(): Promise<StrataInstanceDto[]> {
+    const res = await this.request<{ instances: StrataInstanceDto[] }>('/api/strata/instances');
+    return res.instances;
+  }
+
+  controlStrataInstance(
+    runnerId: string,
+    instanceId: string,
+    input: StrataControlInput,
+  ): Promise<StrataControlResponse> {
+    return this.request<StrataControlResponse>(
+      `/api/strata/${encodeURIComponent(runnerId)}/${encodeURIComponent(instanceId)}/control`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  updateStrataInstanceConfig(
+    runnerId: string,
+    instanceId: string,
+    input: UpdateRunnerStrataConfigInput,
+  ): Promise<UpdateRunnerStrataConfigResponse> {
+    return this.request<UpdateRunnerStrataConfigResponse>(
+      `/api/strata/${encodeURIComponent(runnerId)}/${encodeURIComponent(instanceId)}/config`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  getStrataMetrics(runnerId: string, instanceId: string): Promise<StrataTelemetrySnapshot> {
+    return this.request<StrataTelemetrySnapshot>(
+      `/api/strata/${encodeURIComponent(runnerId)}/${encodeURIComponent(instanceId)}/metrics`,
+    );
+  }
+
+  /** Builds the authenticated SSE stream URL for live Strata telemetry. */
+  buildStrataStreamUrl(): string {
+    const base = this.buildUrl('/api/strata/stream');
+    const token = this.getToken();
+    if (!token) return base;
+    const params = new URLSearchParams();
+    params.set('token', token);
+    return `${base}?${params.toString()}`;
+  }
 }
 
 export const apiClient = new ApiClient({

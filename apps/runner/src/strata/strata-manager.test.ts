@@ -289,7 +289,10 @@ describe('StrataManager', () => {
   });
 
   it('discovers presets, inspects context & firewall, and starts/stops/restarts via cmd.exe /c on Windows', async () => {
-    const fx = makeFixtures({ modelsRequireAuth: true });
+    const fx = makeFixtures({
+      modelsRequireAuth: true,
+      envOverrides: { RUNNER_STRATA_ACCESS: 'lan' },
+    });
 
     const initial = await fx.manager.probeStatus();
     expect(initial.installed).toBe(true);
@@ -337,6 +340,7 @@ describe('StrataManager', () => {
       loopbackHealthOk: true,
       lanHealthOk: false,
       modelsOk: false,
+      envOverrides: { RUNNER_STRATA_ACCESS: 'lan' },
     });
 
     const status = await fx.manager.probeStatus();
@@ -355,6 +359,7 @@ describe('StrataManager', () => {
     const fx = makeFixtures({
       firewallOut: 'NONE\n',
       freeMemBytes: 8 * 1024 * 1024 * 1024,
+      envOverrides: { RUNNER_STRATA_ACCESS: 'lan' },
       files: {
         'C:\\Users\\chris\\AppData\\Local\\Strata\\install\\strata-qwen4-35b-a3b.json': JSON.stringify({
           model: 'qwen4-35b-a3b-gsq-rco-iq2_s',

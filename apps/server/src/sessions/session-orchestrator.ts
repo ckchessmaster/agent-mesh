@@ -36,6 +36,7 @@ import type {
   TurnUsageSummary,
 } from '@agentmesh/shared';
 import { createMemoryTurnToken } from '../memories/memory-token.js';
+import { createStrataProxyToken } from '../strata/strata-proxy-token.js';
 import type { MemoryStore } from '../memories/memory-store.js';
 import type { WebPushService } from '../notifications/webpush.js';
 import type { ProjectDto, ProjectStore } from '../projects/project-store.js';
@@ -171,6 +172,8 @@ export interface SessionOrchestratorOptions {
   memoryStore?: MemoryStore;
   /** HMAC secret for signing scoped memory turn tokens handed to the runner MCP server. */
   memoryTurnTokenSecret?: string | Buffer;
+  /** HMAC secret for scoped Strata inference proxy tokens (defaults to memoryTurnTokenSecret). */
+  strataProxyTokenSecret?: string | Buffer;
   /** Character budget for the injected core memory prompt block (default ~4,000). */
   memoryPromptBudgetChars?: number;
   /** TTL for memory turn tokens (default 2h). */
@@ -1644,6 +1647,41 @@ export class SessionOrchestrator {
     const isCancelled = () =>
       runAbort.signal.aborted || this.cancelledTurnIds.has(work.turnId);
 
+    const resolveStrataInstanceStatus = (
+      provider: ProviderAccountDto,
+    ): {
+      runnerId: string;
+      hostname: string;
+      instanceId: string;
+      status: {
+        state: string;
+        installed: boolean;
+        autoStartEnabled: boolean;
+        preset: string | null;
+      };
+    } | null => {
+      if (provider.kind !== 'strata') return null;
+      const runnerId = provider.strataRunnerId?.trim();
+      if (!runnerId) return null;
+      const instanceId = provider.strataInstanceId?.trim() || 'default';
+      const found = this.deps.runnerDispatcher.findStrataRunnerForInstance?.(runnerId, instanceId);
+      if (!found) return null;
+      const instance = (found.strataInstances ?? []).find((entry) => entry.instanceId === instanceId);
+      const status = instance ?? (instanceId === 'default' ? found.strata : null);
+      if (!status) return null;
+      return {
+        runnerId: found.runnerId,
+        hostname: found.hostname,
+        instanceId,
+        status: {
+          state: status.state,
+          installed: status.installed,
+          autoStartEnabled: status.autoStartEnabled,
+          preset: status.preset,
+        },
+      };
+    };
+
     const computeAutoStartableProviderIds = (
       providerList: readonly ProviderAccountDto[],
     ): Set<string> => {
@@ -1651,15 +1689,17 @@ export class SessionOrchestrator {
       const findRunner = this.deps.runnerDispatcher.findStrataRunnerForBaseUrl?.bind(
         this.deps.runnerDispatcher,
       );
-      if (!findRunner) {
-        return ids;
-      }
       for (const candidate of providerList) {
-        if (!candidate.enabled || candidate.healthState === 'disabled' || !candidate.baseUrl) {
+        if (!candidate.enabled || candidate.healthState === 'disabled') {
           continue;
         }
-        const strataRunner = findRunner(candidate.baseUrl);
-        const strata = strataRunner?.strata;
+        let strata: { installed: boolean; autoStartEnabled: boolean; state: string } | null = null;
+        if (candidate.kind === 'strata') {
+          const resolved = resolveStrataInstanceStatus(candidate);
+          strata = resolved?.status ?? null;
+        } else if (candidate.baseUrl && findRunner) {
+          strata = findRunner(candidate.baseUrl)?.strata ?? null;
+        }
         if (
           strata?.installed &&
           strata.autoStartEnabled &&
@@ -1872,24 +1912,33 @@ export class SessionOrchestrator {
       }
       const attemptTargetKey = formatProviderModelOverride(provider.id, effectiveModel);
       const matchedStrataRunner =
-        provider.baseUrl && this.deps.runnerDispatcher.findStrataRunnerForBaseUrl
+        provider.kind !== 'strata' &&
+        provider.baseUrl &&
+        this.deps.runnerDispatcher.findStrataRunnerForBaseUrl
           ? this.deps.runnerDispatcher.findStrataRunnerForBaseUrl(provider.baseUrl)
           : null;
+      const strataTarget =
+        provider.kind === 'strata' ? resolveStrataInstanceStatus(provider) : null;
+      const strataAutoStartStatus = strataTarget?.status ?? matchedStrataRunner?.strata ?? null;
       if (
-        matchedStrataRunner?.strata?.installed &&
-        matchedStrataRunner.strata.autoStartEnabled &&
-        (matchedStrataRunner.strata.state === 'stopped' ||
-          matchedStrataRunner.strata.state === 'starting') &&
-        this.deps.runnerDispatcher.controlStrata
+        strataAutoStartStatus?.installed &&
+        strataAutoStartStatus.autoStartEnabled &&
+        (strataAutoStartStatus.state === 'stopped' ||
+          strataAutoStartStatus.state === 'starting') &&
+        this.deps.runnerDispatcher.controlStrata &&
+        (strataTarget || matchedStrataRunner)
       ) {
-        const presetLabel = matchedStrataRunner.strata.preset ?? 'default';
+        const strataRunnerId = strataTarget?.runnerId ?? matchedStrataRunner!.runnerId;
+        const strataInstanceId = strataTarget?.instanceId ?? 'default';
+        const strataHostname = strataTarget?.hostname ?? matchedStrataRunner!.hostname;
+        const presetLabel = strataAutoStartStatus.preset ?? 'default';
         this.deps.eventBus.publish(sessionId, {
           type: 'session_notice',
           sessionId: session.id,
           turnId: work.turnId,
           timestamp: this.getNow().toISOString(),
           kind: 'info',
-          summary: `Starting Strata (${presetLabel}) on ${matchedStrataRunner.hostname}…`,
+          summary: `Starting Strata (${presetLabel}) on ${strataHostname}…`,
         });
 
         let startOk = false;
@@ -1897,7 +1946,8 @@ export class SessionOrchestrator {
         let startBindOk = false;
         try {
           const startRes = await this.deps.runnerDispatcher.controlStrata({
-            runnerId: matchedStrataRunner.runnerId,
+            runnerId: strataRunnerId,
+            instanceId: strataInstanceId,
             action: 'start',
             reason: 'auto_start',
             timeoutMs: 135_000,
@@ -1921,7 +1971,7 @@ export class SessionOrchestrator {
             turnId: work.turnId,
             timestamp: this.getNow().toISOString(),
             kind: 'info',
-            summary: `Strata ready (${presetLabel}) on ${matchedStrataRunner.hostname}.`,
+            summary: `Strata ready (${presetLabel}) on ${strataHostname}.`,
           });
         } else {
           const failureTime = this.getNow();
@@ -1992,6 +2042,79 @@ export class SessionOrchestrator {
           );
           return 'failed';
         }
+      }
+
+      // First-class Strata providers must resolve to a connected runner
+      // instance; when the target is offline/unknown, fail over like any
+      // other provider-level outage.
+      if (provider.kind === 'strata' && !strataTarget) {
+        const detail =
+          `Strata target for provider "${provider.name}" is unavailable ` +
+          `(runner "${provider.strataRunnerId ?? '?'}" instance "${provider.strataInstanceId ?? 'default'}" offline or unknown)`;
+        const failureTime = this.getNow();
+        const recorded = await this.deps.quotaHealth.recordFailure(
+          provider,
+          {
+            httpStatus: 503,
+            errorCode: 'strata_target_unavailable',
+            errorMessage: detail,
+          },
+          failureTime,
+        );
+        const hasConfiguredFallback = Boolean(provider.fallbackProviderId?.trim());
+        const canAttemptFailover =
+          recorded.failoverEligible &&
+          failoverAttempt < maxFailoverHops &&
+          (!selection.pinnedProvider || hasConfiguredFallback);
+        if (canAttemptFailover) {
+          const nextExcludeTargets = [...excludeTargets, attemptTargetKey];
+          const refreshedProviders = await this.deps.providerStore.list();
+          this.providerConcurrency.syncLimits(refreshedProviders);
+          const peekNext = selectProvider({
+            policy: currentPolicy,
+            providers: refreshedProviders,
+            phase: session.phase,
+            mode: session.mode,
+            routingOverride: session.routingOverride,
+            excludeTargets: nextExcludeTargets,
+            dailyUsageMap,
+            activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
+            autoStartableProviderIds: computeAutoStartableProviderIds(refreshedProviders),
+            now: failureTime,
+          });
+          if (peekNext.selected || (!selection.pinnedProvider && !hasConfiguredFallback)) {
+            failoverAttempt += 1;
+            excludeTargets.push(attemptTargetKey);
+            lastAttemptProvider = provider;
+            lastAttemptModel = effectiveModel;
+            lastFailoverReason = detail;
+            this.deps.eventBus.publish(sessionId, {
+              type: 'failover_notice',
+              sessionId: session.id,
+              turnId: work.turnId,
+              timestamp: failureTime.toISOString(),
+              fromAccountId: provider.id,
+              toAccountId: peekNext.selected?.id ?? null,
+              fromHarness: provider.harnessType,
+              toHarness: peekNext.selected?.harnessType ?? null,
+              reason: detail,
+              httpStatus: 503,
+              cooldownSeconds: recorded.cooldownSeconds,
+              attempt: failoverAttempt,
+            });
+            continue;
+          }
+        }
+        await this.handleUnrecoverableFailure(
+          session,
+          work.turnId,
+          `Provider "${provider.name}" ${detail}.`,
+          'strata_target_unavailable',
+          503,
+          provider.id,
+          provider.harnessType,
+        );
+        return 'failed';
       }
 
       if (
@@ -2347,15 +2470,45 @@ export class SessionOrchestrator {
       );
 
       const effectiveRequiredLabels = computeEffectiveRequiredLabels(project, session);
+      const strataProxySecret =
+        this.deps.strataProxyTokenSecret ?? this.deps.memoryTurnTokenSecret ?? null;
+      const strataProxyToken =
+        provider.kind === 'strata' && strataTarget && strataProxySecret
+          ? createStrataProxyToken(strataProxySecret, {
+              runnerId: strataTarget.runnerId,
+              instanceId: strataTarget.instanceId,
+              sessionId: session.id,
+              turnId: work.turnId,
+            })
+          : null;
+      if (provider.kind === 'strata' && !strataProxyToken) {
+        await this.handleUnrecoverableFailure(
+          session,
+          work.turnId,
+          `Provider "${provider.name}" could not be dispatched: no Strata proxy token secret configured or target unresolved.`,
+          'strata_proxy_unavailable',
+          500,
+          provider.id,
+          provider.harnessType,
+        );
+        return 'failed';
+      }
       const shouldPreflight =
-        Boolean(effectiveBaseUrl) &&
-        (provider.kind === 'custom' ||
-          isCustomEndpointBaseUrl(effectiveBaseUrl) ||
-          Boolean(provider.fallbackProviderId));
+        provider.kind === 'strata'
+          ? true
+          : Boolean(effectiveBaseUrl) &&
+            (provider.kind === 'custom' ||
+              isCustomEndpointBaseUrl(effectiveBaseUrl) ||
+              Boolean(provider.fallbackProviderId));
 
-      const strataActivityRunnerId = matchedStrataRunner?.runnerId ?? null;
+      const strataActivityRunnerId = strataTarget?.runnerId ?? matchedStrataRunner?.runnerId ?? null;
+      const strataActivityInstanceId = strataTarget?.instanceId ?? null;
       if (strataActivityRunnerId) {
-        this.deps.runnerDispatcher.markStrataActivity?.(strataActivityRunnerId, 1);
+        this.deps.runnerDispatcher.markStrataActivity?.(
+          strataActivityRunnerId,
+          1,
+          strataActivityInstanceId ?? undefined,
+        );
       }
       try {
         try {
@@ -2390,6 +2543,15 @@ export class SessionOrchestrator {
                 ? { httpTimeoutMs: provider.httpTimeoutMs }
                 : {}),
               ...(shouldPreflight ? { preflightRequired: true } : {}),
+              ...(strataTarget && strataProxyToken
+                ? {
+                    strataProxy: {
+                      runnerId: strataTarget.runnerId,
+                      instanceId: strataTarget.instanceId,
+                      token: strataProxyToken,
+                    },
+                  }
+                : {}),
               baseUrl: effectiveBaseUrl,
               ...(companionHealthCommand && companionHealthCommand.length > 0
                 ? { healthCheckCommand: companionHealthCommand }
@@ -2415,7 +2577,11 @@ export class SessionOrchestrator {
           );
         } finally {
           if (strataActivityRunnerId) {
-            this.deps.runnerDispatcher.markStrataActivity?.(strataActivityRunnerId, -1);
+            this.deps.runnerDispatcher.markStrataActivity?.(
+              strataActivityRunnerId,
+              -1,
+              strataActivityInstanceId ?? undefined,
+            );
           }
         }
       } catch (err) {

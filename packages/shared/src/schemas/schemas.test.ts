@@ -718,7 +718,7 @@ describe('shared Zod contracts', () => {
   });
 
   it('resolves first-class ProviderKind and OpenRouter helpers without magic IDs', () => {
-    expect(ProviderKindSchema.options).toEqual(['cli', 'openrouter', 'custom']);
+    expect(ProviderKindSchema.options).toEqual(['cli', 'openrouter', 'custom', 'strata']);
     expect(getDefaultOpenRouterBaseUrl('claude')).toBe('https://openrouter.ai/api');
     expect(getDefaultOpenRouterBaseUrl('codex')).toBe('https://openrouter.ai/api/v1');
 

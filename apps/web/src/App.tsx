@@ -44,6 +44,7 @@ import { ProjectDashboard } from './components/ProjectDashboard';
 import { ProjectModal } from './components/ProjectModal';
 import { RepoModal } from './components/RepoModal';
 import { ReposView } from './components/ReposView';
+import { FleetView } from './components/FleetView';
 import { RoutingConsole } from './components/RoutingConsole';
 import { SideDrawer, type DrawerTab } from './components/SideDrawer';
 import { Sidebar } from './components/Sidebar';
@@ -117,7 +118,8 @@ function readInitialUrlState(): {
     rawView === 'project' ||
     rawView === 'repos' ||
     rawView === 'skills' ||
-    rawView === 'memories'
+    rawView === 'memories' ||
+    rawView === 'fleet'
       ? rawView
       : 'chat';
   const sessionId = params.get('session');
@@ -1249,6 +1251,7 @@ function WorkspaceShell() {
         onOpenReposView={() => setActiveView('repos')}
         onOpenSkillsView={() => setActiveView('skills')}
         onOpenMemoriesView={() => setActiveView('memories')}
+        onOpenFleetView={() => setActiveView('fleet')}
         onOpenRoutingConsole={() => setActiveView('routing')}
         showSignOut={Boolean(config?.authEnabled)}
         userName={user?.name ?? user?.email}
@@ -1300,16 +1303,8 @@ function WorkspaceShell() {
           </div>
         )}
 
-        {activeView === 'routing' ? (
-          <RoutingConsole
-            providerStatuses={providerStatuses}
-            policy={routingPolicy}
-            workHoursOverride={workHoursOverride}
-            onChangeWorkHours={handleChangeWorkHours}
-            onRefreshAll={refreshRoutingAndProviders}
-            onPolicySaved={setRoutingPolicy}
-            githubPats={githubPats}
-            onRefreshGitHubPats={refreshGitHubPats}
+        {activeView === 'fleet' ? (
+          <FleetView
             runners={runners}
             latestRunnerRelease={latestRunnerRelease}
             onToggleRunnerAccepting={handleToggleRunnerAccepting}
@@ -1321,6 +1316,18 @@ function WorkspaceShell() {
             onCreateRunnerToken={handleCreateRunnerToken}
             onUpdateRunnerToken={handleUpdateRunnerToken}
             onDeleteRunnerToken={handleDeleteRunnerToken}
+          />
+        ) : activeView === 'routing' ? (
+          <RoutingConsole
+            providerStatuses={providerStatuses}
+            policy={routingPolicy}
+            workHoursOverride={workHoursOverride}
+            onChangeWorkHours={handleChangeWorkHours}
+            onRefreshAll={refreshRoutingAndProviders}
+            onPolicySaved={setRoutingPolicy}
+            githubPats={githubPats}
+            onRefreshGitHubPats={refreshGitHubPats}
+            onOpenFleet={() => setActiveView('fleet')}
           />
         ) : activeView === 'skills' ? (
           <SkillsView

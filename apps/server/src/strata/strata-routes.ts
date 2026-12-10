@@ -1,0 +1,308 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { ServerResponse } from 'node:http';
+import { StrataControlInputSchema, UpdateRunnerStrataConfigInputSchema } from '@agentmesh/shared';
+import type { RunnerHub } from '../runner/runner-hub.js';
+import { verifyStrataProxyToken } from './strata-proxy-token.js';
+import type { StrataTelemetryStore } from './strata-telemetry-store.js';
+
+export const RUNNER_STRATA_PROXY_PUBLIC_PATH = '/api/strata/proxy';
+export const STRATA_STREAM_PATH = '/api/strata/stream';
+
+const PROXY_BODY_LIMIT_BYTES = 64 * 1024 * 1024;
+const TELEMETRY_RECONCILE_INTERVAL_MS = 5_000;
+const SSE_HEADERS = {
+  'Content-Type': 'text/event-stream',
+  'Cache-Control': 'no-cache, no-transform',
+  Connection: 'keep-alive',
+  'X-Accel-Buffering': 'no',
+} as const;
+
+export interface StrataRoutesDeps {
+  runnerHub: RunnerHub;
+  telemetryStore: StrataTelemetryStore;
+  /** HMAC secret for scoped per-turn proxy tokens (server master key by default). */
+  proxyTokenSecret: string | Buffer;
+  now?: () => Date;
+}
+
+function extractProxyToken(request: FastifyRequest): string | null {
+  const headerToken = request.headers['x-strata-proxy-token'];
+  if (typeof headerToken === 'string' && headerToken.trim()) {
+    return headerToken.trim();
+  }
+  const auth = request.headers.authorization;
+  if (typeof auth === 'string') {
+    const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (match?.[1]) return match[1].trim();
+  }
+  return null;
+}
+
+export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDeps): void {
+  const getNow = deps.now ?? (() => new Date());
+
+  // ---------------------------------------------------------------------
+  // Fleet REST (UI): instances, control, config, metrics
+  // ---------------------------------------------------------------------
+
+  app.get('/api/strata/instances', async () => {
+    return { instances: deps.runnerHub.listStrataInstances() };
+  });
+
+  app.post<{ Params: { runnerId: string; instanceId: string } }>(
+    '/api/strata/:runnerId/:instanceId/control',
+    async (request, reply) => {
+      const parsed = StrataControlInputSchema.parse(request.body ?? {});
+      try {
+        const result = await deps.runnerHub.controlStrata({
+          runnerId: request.params.runnerId,
+          instanceId: request.params.instanceId,
+          action: parsed.action,
+          preset: parsed.preset,
+          reason: 'manual',
+        });
+        return {
+          ok: result.ok,
+          runner: result.runner,
+          strata: result.strata,
+          ...(result.error ? { error: result.error } : {}),
+        };
+      } catch (err) {
+        const statusCode =
+          typeof (err as { httpStatus?: unknown }).httpStatus === 'number'
+            ? (err as { httpStatus: number }).httpStatus
+            : 500;
+        return reply.code(statusCode).send({
+          error: (err as { code?: string }).code ?? 'strata_control_failed',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+  );
+
+  app.put<{ Params: { runnerId: string; instanceId: string } }>(
+    '/api/strata/:runnerId/:instanceId/config',
+    async (request, reply) => {
+      const parsed = UpdateRunnerStrataConfigInputSchema.parse(request.body ?? {});
+      try {
+        const result = await deps.runnerHub.updateStrataConfig({
+          runnerId: request.params.runnerId,
+          instanceId: request.params.instanceId,
+          autoStartEnabled: parsed.autoStartEnabled,
+          idleStopMinutes: parsed.idleStopMinutes,
+          preset: parsed.preset,
+        });
+        if (!result.ok) {
+          return reply.code(400).send({
+            error: 'invalid_strata_config',
+            message: result.error ?? 'Failed to update Strata configuration',
+          });
+        }
+        return { runner: result.runner, strata: result.strata };
+      } catch (err) {
+        const statusCode =
+          typeof (err as { httpStatus?: unknown }).httpStatus === 'number'
+            ? (err as { httpStatus: number }).httpStatus
+            : 500;
+        return reply.code(statusCode).send({
+          error: (err as { code?: string }).code ?? 'strata_config_failed',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+  );
+
+  app.get<{ Params: { runnerId: string; instanceId: string } }>(
+    '/api/strata/:runnerId/:instanceId/metrics',
+    async (request) => {
+      return deps.telemetryStore.getSnapshot(request.params.runnerId, request.params.instanceId);
+    },
+  );
+
+  // ---------------------------------------------------------------------
+  // SSE live stream (UI viewers): samples + request records for all
+  // running instances. High-frequency runner telemetry only runs while at
+  // least one viewer is connected.
+  // ---------------------------------------------------------------------
+
+  let sseViewerCount = 0;
+  let reconcileTimer: NodeJS.Timeout | null = null;
+
+  const reconcileTelemetrySubscriptions = () => {
+    const instances = deps.runnerHub.listStrataInstances();
+    const running = instances.filter((instance) => instance.state === 'running');
+    for (const instance of running) {
+      deps.runnerHub.setStrataTelemetryViewers(
+        instance.runnerId,
+        instance.instanceId,
+        sseViewerCount,
+      );
+    }
+    if (sseViewerCount === 0) {
+      // Best-effort: viewers dropped to zero; runner-side unsubscribes happen
+      // on the next reconcile after instances stop or servers restart.
+      for (const instance of instances) {
+        deps.runnerHub.setStrataTelemetryViewers(
+          instance.runnerId,
+          instance.instanceId,
+          0,
+        );
+      }
+    }
+  };
+
+  app.get(STRATA_STREAM_PATH, async (request, reply) => {
+    const raw = reply.raw;
+    reply.hijack();
+    raw.writeHead(200, SSE_HEADERS);
+    raw.write(`retry: 3000\n\n`);
+
+    sseViewerCount += 1;
+    reconcileTelemetrySubscriptions();
+    if (!reconcileTimer) {
+      reconcileTimer = setInterval(reconcileTelemetrySubscriptions, TELEMETRY_RECONCILE_INTERVAL_MS);
+      reconcileTimer.unref?.();
+    }
+
+    const unsubscribe = deps.telemetryStore.subscribe((event) => {
+      if (raw.writableEnded || raw.destroyed) return;
+      raw.write(`event: ${event.type}\n`);
+      raw.write(`data: ${JSON.stringify(event)}\n\n`);
+    });
+
+    const cleanup = () => {
+      unsubscribe();
+      sseViewerCount = Math.max(0, sseViewerCount - 1);
+      if (sseViewerCount === 0 && reconcileTimer) {
+        clearInterval(reconcileTimer);
+        reconcileTimer = null;
+        reconcileTelemetrySubscriptions();
+      }
+      if (!raw.writableEnded) {
+        raw.end();
+      }
+    };
+    request.raw.on('close', cleanup);
+  });
+
+  // ---------------------------------------------------------------------
+  // Inference proxy: agent CLIs on any runner tunnel HTTP through the
+  // control plane to a loopback-only Strata instance over the runner WS.
+  // Authenticated by short-lived scoped HMAC proxy tokens (public path).
+  // ---------------------------------------------------------------------
+
+  app.route({
+    method: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'],
+    url: '/api/strata/proxy/:runnerId/:instanceId/*',
+    bodyLimit: PROXY_BODY_LIMIT_BYTES,
+    handler: async (request, reply) => {
+      const { runnerId, instanceId } = request.params as {
+        runnerId: string;
+        instanceId: string;
+      };
+      const wildcard = (request.params as Record<string, string | undefined>)['*'] ?? '';
+      const search = request.url.includes('?') ? request.url.slice(request.url.indexOf('?')) : '';
+
+      const token = extractProxyToken(request);
+      const payload = token
+        ? verifyStrataProxyToken(deps.proxyTokenSecret, token, {
+            nowMs: getNow().getTime(),
+          })
+        : null;
+      if (!payload || payload.runnerId !== runnerId || payload.instanceId !== instanceId) {
+        return reply.code(401).send({
+          error: 'unauthorized',
+          message: 'Invalid or expired Strata proxy token.',
+        });
+      }
+
+      const method = request.method.toUpperCase();
+      const hasBody = method !== 'GET' && method !== 'HEAD' && request.body !== undefined;
+      const bodyBuffer = hasBody
+        ? Buffer.from(
+            typeof request.body === 'string' ? request.body : JSON.stringify(request.body),
+            'utf8',
+          )
+        : undefined;
+
+      // Forwardable request headers (drop hop-by-hop + auth; the runner
+      // injects the local Strata API key itself).
+      const forwardHeaders: Record<string, string> = {};
+      for (const [key, value] of Object.entries(request.headers)) {
+        const lower = key.toLowerCase();
+        if (
+          lower.startsWith('cf-') ||
+          ['host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'authorization', 'proxy-authorization', 'proxy-connection', 'content-length', 'cookie'].includes(
+            lower,
+          )
+        ) {
+          continue;
+        }
+        if (typeof value === 'string') {
+          forwardHeaders[key] = value;
+        } else if (Array.isArray(value)) {
+          forwardHeaders[key] = value.join(', ');
+        }
+      }
+
+      reply.hijack();
+      const raw: ServerResponse = reply.raw;
+      let headWritten = false;
+      let finished = false;
+
+      const tunnel = deps.runnerHub.strataHttpRequest({
+        runnerId,
+        instanceId,
+        method,
+        path: `/${wildcard}${search}`,
+        headers: forwardHeaders,
+        ...(bodyBuffer ? { bodyBase64: bodyBuffer.toString('base64') } : {}),
+        onHead: (status, headers) => {
+          if (headWritten || raw.writableEnded || raw.destroyed) return;
+          headWritten = true;
+          try {
+            raw.writeHead(status, headers);
+          } catch {
+            // socket may already be gone
+          }
+        },
+        onChunk: (chunk) => {
+          if (!headWritten) return;
+          if (raw.writableEnded || raw.destroyed) return;
+          raw.write(chunk);
+        },
+        onEnd: (result) => {
+          if (finished) return;
+          finished = true;
+          if (!headWritten && !raw.writableEnded && !raw.destroyed) {
+            try {
+              raw.writeHead(502, { 'Content-Type': 'application/json' });
+              raw.write(
+                JSON.stringify({
+                  error: {
+                    message: result.error ?? 'Strata proxy upstream error',
+                    type: 'strata_proxy_error',
+                  },
+                }),
+              );
+            } catch {
+              // socket may already be gone
+            }
+          }
+          if (!raw.writableEnded && !raw.destroyed) {
+            raw.end();
+          }
+        },
+      });
+
+      const abortIfDisconnected = () => {
+        if (!finished) {
+          finished = true;
+          tunnel.abort();
+        }
+      };
+      request.raw.on('close', abortIfDisconnected);
+      request.raw.on('aborted', abortIfDisconnected);
+    },
+  });
+}

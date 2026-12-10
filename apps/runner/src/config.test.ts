@@ -160,7 +160,7 @@ describe('loadRunnerConfig', () => {
   it('parses RUNNER_STRATA_* config defaults and overrides', () => {
     const defaults = loadRunnerConfig({});
     expect(defaults.strata).toEqual({
-      expectedAccess: 'lan',
+      expectedAccess: 'local',
       autoStartDefault: false,
       idleStopMinutesDefault: 0,
       startTimeoutMs: 120_000,

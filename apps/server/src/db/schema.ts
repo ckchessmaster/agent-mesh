@@ -132,6 +132,10 @@ export const providerAccounts = pgTable(
       (): AnyPgColumn => providerAccounts.id,
       { onDelete: 'set null' },
     ),
+    /** For `kind: 'strata'` providers: the runner hosting the Strata instance. */
+    strataRunnerId: text('strata_runner_id'),
+    /** For `kind: 'strata'` providers: the Strata instance id on that runner. */
+    strataInstanceId: text('strata_instance_id'),
     companionId: text('companion_id').references(() => cliCompanions.id, {
       onDelete: 'set null',
     }),
@@ -417,6 +421,8 @@ export const runnerTokens = pgTable(
     labels: jsonb('labels').$type<string[] | null>(),
     priority: integer('priority'),
     dedicated: boolean('dedicated'),
+    /** Server-side agent-execution override: false marks runners Strata-only. */
+    agentExecution: boolean('agent_execution'),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
     lastRunnerId: text('last_runner_id'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),

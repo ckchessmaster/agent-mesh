@@ -30,6 +30,7 @@ export function registerRunnerTokenRoutes(
         labels: parsed.labels,
         priority: parsed.priority,
         dedicated: parsed.dedicated,
+        agentExecution: parsed.agentExecution,
       });
       return reply.code(201).send(created);
     } catch (err) {
@@ -48,6 +49,7 @@ export function registerRunnerTokenRoutes(
         labels: parsed.labels,
         priority: parsed.priority,
         dedicated: parsed.dedicated,
+        agentExecution: parsed.agentExecution,
       });
       if (!updated) {
         return reply.code(404).send({
@@ -59,6 +61,7 @@ export function registerRunnerTokenRoutes(
         labels: updated.labels ?? null,
         priority: updated.priority ?? null,
         dedicated: updated.dedicated ?? null,
+        agentExecution: updated.agentExecution ?? null,
       });
       return { runnerToken: updated };
     },

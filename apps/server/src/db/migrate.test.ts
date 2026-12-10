@@ -77,6 +77,7 @@ describe('Postgres SQL migration runner', () => {
       '0017_provider_timeout_and_fallback.sql',
       '0018_context_breakdown.sql',
       '0019_custom_skill_trigger_mode.sql',
+      '0020_strata_first_class.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('pg_advisory_lock'))).toBe(true);
@@ -216,6 +217,7 @@ describe('Postgres SQL migration runner', () => {
       '0017_provider_timeout_and_fallback.sql',
       '0018_context_breakdown.sql',
       '0019_custom_skill_trigger_mode.sql',
+      '0020_strata_first_class.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
   });

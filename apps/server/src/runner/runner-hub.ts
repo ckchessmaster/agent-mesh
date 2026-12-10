@@ -12,8 +12,11 @@ import type {
   RunnerCapability,
   RunnerInfo,
   RunnerRole,
+  RunnerStrataInstanceStatus,
   RunnerStrataStatus,
   RunnerToServerMessage,
+  StrataRequestRecord,
+  StrataTelemetrySample,
   RunnerTurnEvent,
   ServerToRunnerMessage,
   SkillInfo,
@@ -184,6 +187,7 @@ export interface RunnerDispatcher {
     runnerId: string;
     action: StrataControlAction;
     preset?: string;
+    instanceId?: string;
     reason?: StrataControlReason;
     timeoutMs?: number;
   }): Promise<StrataControlRpcResult>;
@@ -192,10 +196,15 @@ export interface RunnerDispatcher {
     autoStartEnabled?: boolean;
     idleStopMinutes?: number;
     preset?: string;
+    instanceId?: string;
     timeoutMs?: number;
   }): Promise<StrataControlRpcResult>;
   findStrataRunnerForBaseUrl?(baseUrl: string | null | undefined): RunnerConnectionInfo | null;
-  markStrataActivity?(runnerId: string, deltaActiveTurns?: 1 | -1 | 0): void;
+  findStrataRunnerForInstance?(
+    runnerId: string,
+    instanceId: string,
+  ): RunnerConnectionInfo | null;
+  markStrataActivity?(runnerId: string, deltaActiveTurns?: 1 | -1 | 0, instanceId?: string): void;
   installCompanion?(params: {
     companionId: string;
     name: string;
@@ -285,8 +294,10 @@ interface ConnectedRunner {
   tokenLabelsOverride: string[] | null;
   reportedPriority?: number;
   reportedDedicated?: boolean;
+  reportedAgentExecution?: boolean;
   tokenPriorityOverride: number | null;
   tokenDedicatedOverride: boolean | null;
+  tokenAgentExecutionOverride: boolean | null;
 }
 
 function normalizeLabelList(labels: readonly string[]): string[] {
@@ -343,29 +354,62 @@ function normalizeDedicatedOverride(dedicated: boolean | null | undefined): bool
  */
 export function resolveEffectiveRunnerScheduling(
   role: RunnerRole,
-  reported: { priority?: number | null; dedicated?: boolean | null },
-  tokenOverride: { priority?: number | null; dedicated?: boolean | null },
+  reported: {
+    priority?: number | null;
+    dedicated?: boolean | null;
+    agentExecution?: boolean | null;
+  },
+  tokenOverride: {
+    priority?: number | null;
+    dedicated?: boolean | null;
+    agentExecution?: boolean | null;
+  },
 ): {
   priority: number;
   dedicated: boolean;
+  agentExecution: boolean;
   prioritySource: 'runner' | 'token';
   dedicatedSource: 'runner' | 'token';
+  agentExecutionSource: 'runner' | 'token';
 } {
   const tokenPriority = normalizePriorityOverride(tokenOverride.priority);
   const tokenDedicated = normalizeDedicatedOverride(tokenOverride.dedicated);
+  const tokenAgentExecution = normalizeDedicatedOverride(tokenOverride.agentExecution);
 
   const priority =
     tokenPriority ??
     normalizePriorityOverride(reported.priority) ??
     defaultPriorityForRole(role);
   const dedicated = tokenDedicated ?? reported.dedicated === true;
+  // Strata-only inference hosts opt out explicitly; anything else can execute agent turns.
+  const agentExecution = tokenAgentExecution ?? reported.agentExecution !== false;
 
   return {
     priority,
     dedicated,
+    agentExecution,
     prioritySource: tokenPriority !== null ? 'token' : 'runner',
     dedicatedSource: tokenDedicated !== null ? 'token' : 'runner',
+    agentExecutionSource: tokenAgentExecution !== null ? 'token' : 'runner',
   };
+}
+
+/**
+ * Normalizes the multi-instance Strata fleet snapshot reported by a runner:
+ * prefers `strataInstances`, falling back to the legacy single `strata`
+ * status as the `default` instance.
+ */
+export function normalizeRunnerStrataInstances(
+  instances: readonly RunnerStrataInstanceStatus[] | null | undefined,
+  legacy: RunnerStrataStatus | null | undefined,
+): RunnerStrataInstanceStatus[] {
+  if (instances && instances.length > 0) {
+    return instances.map((instance) => ({ ...instance }));
+  }
+  if (legacy && legacy.installed) {
+    return [{ ...legacy, instanceId: 'default' }];
+  }
+  return [];
 }
 
 interface PendingRpc<T> {
@@ -405,6 +449,16 @@ export interface RunnerHubOptions {
     prev: RunnerStrataStatus | null,
     next: RunnerStrataStatus,
   ) => Promise<void> | void;
+  onStrataTelemetrySample?: (
+    runnerId: string,
+    instanceId: string,
+    sample: StrataTelemetrySample,
+  ) => void;
+  onStrataRequestRecord?: (
+    runnerId: string,
+    instanceId: string,
+    record: StrataRequestRecord,
+  ) => void;
   idleStopCheckIntervalMs?: number;
   defaultTurnTimeoutMs?: number;
   defaultRpcTimeoutMs?: number;
@@ -478,8 +532,25 @@ export class RunnerHub implements RunnerDispatcher {
     { activeTurns: number; lastActivityAt: number }
   >();
   private readonly strataIdleStopInFlight = new Set<string>();
+  /** In-flight Strata HTTP proxy tunnels multiplexed over runner WebSockets. */
+  private readonly strataHttpTunnels = new Map<
+    string,
+    {
+      runnerId: string;
+      instanceId: string;
+      onHead: (status: number, headers: Record<string, string>) => void;
+      onChunk: (chunk: Buffer) => void;
+      onEnd: (result: { durationMs: number; record?: StrataRequestRecord | null; error?: string | null }) => void;
+      timeout?: NodeJS.Timeout;
+      settled: boolean;
+    }
+  >();
+  /** Viewer ref-count per `${runnerId}\u0000${instanceId}` driving runner telemetry subscriptions. */
+  private readonly strataTelemetryViewers = new Map<string, number>();
   private readonly strataIdleTimer: NodeJS.Timeout | null = null;
   private onStrataStateChange?: RunnerHubOptions['onStrataStateChange'];
+  private onStrataTelemetrySample?: RunnerHubOptions['onStrataTelemetrySample'];
+  private onStrataRequestRecord?: RunnerHubOptions['onStrataRequestRecord'];
   private readonly turnEventListeners = new Map<
     string,
     (event: RunnerTurnEvent) => void | Promise<void>
@@ -538,6 +609,8 @@ export class RunnerHub implements RunnerDispatcher {
     this.onProviderHealthReports = options.onProviderHealthReports;
     this.onRunnerConnected = options.onRunnerConnected;
     this.onStrataStateChange = options.onStrataStateChange;
+    this.onStrataTelemetrySample = options.onStrataTelemetrySample;
+    this.onStrataRequestRecord = options.onStrataRequestRecord;
     this.defaultTurnTimeoutMs = options.defaultTurnTimeoutMs ?? 30 * 60 * 1000;
     this.defaultRpcTimeoutMs = options.defaultRpcTimeoutMs ?? 30_000;
     this.logger = options.logger;
@@ -603,6 +676,7 @@ export class RunnerHub implements RunnerDispatcher {
                 tokenLabelsOverride: dbToken.labels ?? null,
                 tokenPriorityOverride: dbToken.priority ?? null,
                 tokenDedicatedOverride: dbToken.dedicated ?? null,
+                tokenAgentExecutionOverride: dbToken.agentExecution ?? null,
                 initialFrames: pendingFrames,
               });
               return;
@@ -708,6 +782,7 @@ export class RunnerHub implements RunnerDispatcher {
             runnerId: request.params.runnerId,
             action: parsed.action,
             preset: parsed.preset,
+            instanceId: parsed.instanceId,
             reason: 'manual',
           });
           return {
@@ -746,6 +821,7 @@ export class RunnerHub implements RunnerDispatcher {
             autoStartEnabled: parsed.autoStartEnabled,
             idleStopMinutes: parsed.idleStopMinutes,
             preset: parsed.preset,
+            instanceId: parsed.instanceId,
           });
           if (!result.ok) {
             return reply.code(400).send({
@@ -782,6 +858,7 @@ export class RunnerHub implements RunnerDispatcher {
       tokenLabelsOverride?: string[] | null;
       tokenPriorityOverride?: number | null;
       tokenDedicatedOverride?: boolean | null;
+      tokenAgentExecutionOverride?: boolean | null;
       initialFrames?: RawData[];
     } = {},
   ): void {
@@ -791,6 +868,9 @@ export class RunnerHub implements RunnerDispatcher {
     const tokenLabelsOverride = meta.tokenLabelsOverride ?? null;
     const tokenPriorityOverride = normalizePriorityOverride(meta.tokenPriorityOverride);
     const tokenDedicatedOverride = normalizeDedicatedOverride(meta.tokenDedicatedOverride);
+    const tokenAgentExecutionOverride = normalizeDedicatedOverride(
+      meta.tokenAgentExecutionOverride,
+    );
 
     const processFrame = (rawData: RawData) => {
       let json: unknown;
@@ -819,6 +899,7 @@ export class RunnerHub implements RunnerDispatcher {
         tokenLabelsOverride,
         tokenPriorityOverride,
         tokenDedicatedOverride,
+        tokenAgentExecutionOverride,
       );
     };
 
@@ -869,12 +950,14 @@ export class RunnerHub implements RunnerDispatcher {
       labels?: string[] | null;
       priority?: number | null;
       dedicated?: boolean | null;
+      agentExecution?: boolean | null;
     },
   ): RunnerConnectionInfo[] {
     const hasAnyOverrideField =
       overrides.labels !== undefined ||
       overrides.priority !== undefined ||
-      overrides.dedicated !== undefined;
+      overrides.dedicated !== undefined ||
+      overrides.agentExecution !== undefined;
     if (!hasAnyOverrideField) return [];
 
     const normalizedLabels =
@@ -889,6 +972,10 @@ export class RunnerHub implements RunnerDispatcher {
       overrides.dedicated === undefined
         ? undefined
         : normalizeDedicatedOverride(overrides.dedicated);
+    const normalizedAgentExecution =
+      overrides.agentExecution === undefined
+        ? undefined
+        : normalizeDedicatedOverride(overrides.agentExecution);
 
     const updated: RunnerConnectionInfo[] = [];
     for (const runner of this.runners.values()) {
@@ -901,6 +988,9 @@ export class RunnerHub implements RunnerDispatcher {
       }
       if (normalizedDedicated !== undefined) {
         runner.tokenDedicatedOverride = normalizedDedicated;
+      }
+      if (normalizedAgentExecution !== undefined) {
+        runner.tokenAgentExecutionOverride = normalizedAgentExecution;
       }
       this.refreshRunnerSchedulingInfo(runner);
       updated.push({
@@ -923,8 +1013,16 @@ export class RunnerHub implements RunnerDispatcher {
 
     const scheduling = resolveEffectiveRunnerScheduling(
       runner.info.role,
-      { priority: runner.reportedPriority, dedicated: runner.reportedDedicated },
-      { priority: runner.tokenPriorityOverride, dedicated: runner.tokenDedicatedOverride },
+      {
+        priority: runner.reportedPriority,
+        dedicated: runner.reportedDedicated,
+        agentExecution: runner.reportedAgentExecution,
+      },
+      {
+        priority: runner.tokenPriorityOverride,
+        dedicated: runner.tokenDedicatedOverride,
+        agentExecution: runner.tokenAgentExecutionOverride,
+      },
     );
     runner.info.priority = scheduling.priority;
     runner.info.dedicated = scheduling.dedicated;
@@ -932,6 +1030,9 @@ export class RunnerHub implements RunnerDispatcher {
     runner.info.reportedDedicated = runner.reportedDedicated ?? undefined;
     runner.info.prioritySource = scheduling.prioritySource;
     runner.info.dedicatedSource = scheduling.dedicatedSource;
+    runner.info.agentExecution = scheduling.agentExecution;
+    runner.info.reportedAgentExecution = runner.reportedAgentExecution ?? undefined;
+    runner.info.agentExecutionSource = scheduling.agentExecutionSource;
   }
 
   private handleMessage(
@@ -943,6 +1044,7 @@ export class RunnerHub implements RunnerDispatcher {
     tokenLabelsOverride: string[] | null = null,
     tokenPriorityOverride: number | null = null,
     tokenDedicatedOverride: boolean | null = null,
+    tokenAgentExecutionOverride: boolean | null = null,
   ): void {
     switch (message.type) {
       case 'runner_hello': {
@@ -967,10 +1069,24 @@ export class RunnerHub implements RunnerDispatcher {
             : undefined;
         const reportedDedicated =
           message.dedicated !== undefined ? Boolean(message.dedicated) : undefined;
+        const reportedAgentExecution =
+          message.agentExecution !== undefined ? Boolean(message.agentExecution) : undefined;
         const scheduling = resolveEffectiveRunnerScheduling(
           role,
-          { priority: reportedPriority, dedicated: reportedDedicated },
-          { priority: tokenPriorityOverride, dedicated: tokenDedicatedOverride },
+          {
+            priority: reportedPriority,
+            dedicated: reportedDedicated,
+            agentExecution: reportedAgentExecution,
+          },
+          {
+            priority: tokenPriorityOverride,
+            dedicated: tokenDedicatedOverride,
+            agentExecution: tokenAgentExecutionOverride,
+          },
+        );
+        const strataInstances = normalizeRunnerStrataInstances(
+          message.strataInstances,
+          message.strata,
         );
 
         let updateStatus: RunnerUpdateStatus | null | undefined = undefined;
@@ -1011,8 +1127,10 @@ export class RunnerHub implements RunnerDispatcher {
             tokenLabelsOverride === null ? null : normalizeLabelList(tokenLabelsOverride),
           reportedPriority,
           reportedDedicated,
+          reportedAgentExecution,
           tokenPriorityOverride,
           tokenDedicatedOverride,
+          tokenAgentExecutionOverride,
           info: {
             runnerId: message.runnerId,
             hostname: message.hostname,
@@ -1029,6 +1147,10 @@ export class RunnerHub implements RunnerDispatcher {
             reportedDedicated,
             prioritySource: scheduling.prioritySource,
             dedicatedSource: scheduling.dedicatedSource,
+            agentExecution: scheduling.agentExecution,
+            reportedAgentExecution,
+            agentExecutionSource: scheduling.agentExecutionSource,
+            strataInstances,
             acceptingWork,
             authTokenId,
             capabilities: message.capabilities,
@@ -1104,6 +1226,30 @@ export class RunnerHub implements RunnerDispatcher {
         runner.info.diskFreeMb = message.diskFreeMb;
         if (message.desktopLocked !== undefined) {
           runner.info.desktopLocked = message.desktopLocked;
+        }
+        if (message.agentExecution !== undefined) {
+          runner.reportedAgentExecution = Boolean(message.agentExecution);
+          const resolved = resolveEffectiveRunnerScheduling(
+            runner.info.role,
+            {
+              priority: runner.reportedPriority,
+              dedicated: runner.reportedDedicated,
+              agentExecution: runner.reportedAgentExecution,
+            },
+            {
+              priority: runner.tokenPriorityOverride,
+              dedicated: runner.tokenDedicatedOverride,
+              agentExecution: runner.tokenAgentExecutionOverride,
+            },
+          );
+          runner.info.agentExecution = resolved.agentExecution;
+          runner.info.agentExecutionSource = resolved.agentExecutionSource;
+        }
+        if (message.strataInstances !== undefined) {
+          runner.info.strataInstances = normalizeRunnerStrataInstances(
+            message.strataInstances,
+            message.strata ?? runner.info.strata,
+          );
         }
         if (message.strata !== undefined) {
           const prevStrata = runner.info.strata ?? null;
@@ -1368,6 +1514,12 @@ export class RunnerHub implements RunnerDispatcher {
         if (!runner) return;
         const prevStrata = runner.info.strata ?? null;
         runner.info.strata = message.strata;
+        if (message.strataInstances !== undefined) {
+          runner.info.strataInstances = normalizeRunnerStrataInstances(
+            message.strataInstances,
+            message.strata,
+          );
+        }
         this.handleStrataStatusUpdated(runner, prevStrata, message.strata);
         break;
       }
@@ -1387,6 +1539,55 @@ export class RunnerHub implements RunnerDispatcher {
         }
         break;
       }
+
+      case 'strata_http_response_head': {
+        const tunnel = this.strataHttpTunnels.get(message.requestId);
+        if (!tunnel || tunnel.settled) break;
+        try {
+          tunnel.onHead(message.status, message.headers);
+        } catch {
+          // isolate listener errors
+        }
+        break;
+      }
+
+      case 'strata_http_response_chunk': {
+        const tunnel = this.strataHttpTunnels.get(message.requestId);
+        if (!tunnel || tunnel.settled) break;
+        try {
+          tunnel.onChunk(Buffer.from(message.chunkBase64, 'base64'));
+        } catch {
+          // isolate listener errors
+        }
+        break;
+      }
+
+      case 'strata_http_response_end': {
+        const tunnel = this.strataHttpTunnels.get(message.requestId);
+        if (!tunnel || tunnel.settled) break;
+        tunnel.settled = true;
+        if (tunnel.timeout) clearTimeout(tunnel.timeout);
+        this.strataHttpTunnels.delete(message.requestId);
+        if (message.record) {
+          this.markStrataActivity(tunnel.runnerId, 0, tunnel.instanceId);
+          this.onStrataRequestRecord?.(tunnel.runnerId, tunnel.instanceId, message.record);
+        }
+        try {
+          tunnel.onEnd({
+            durationMs: message.durationMs,
+            ...(message.record !== undefined ? { record: message.record } : {}),
+            ...(message.error !== undefined ? { error: message.error } : {}),
+          });
+        } catch {
+          // isolate listener errors
+        }
+        break;
+      }
+
+      case 'strata_telemetry_sample': {
+        this.onStrataTelemetrySample?.(message.runnerId, message.instanceId, message.sample);
+        break;
+      }
     }
   }
 
@@ -1398,6 +1599,23 @@ export class RunnerHub implements RunnerDispatcher {
     const disconnectError = new RunnerUnavailableError(
       `Runner "${runnerId}" disconnected unexpectedly`,
     );
+
+    for (const [reqId, tunnel] of Array.from(this.strataHttpTunnels.entries())) {
+      if (tunnel.runnerId !== runnerId || tunnel.settled) continue;
+      tunnel.settled = true;
+      if (tunnel.timeout) clearTimeout(tunnel.timeout);
+      this.strataHttpTunnels.delete(reqId);
+      try {
+        tunnel.onEnd({ durationMs: 0, error: 'Runner disconnected' });
+      } catch {
+        // isolate listener errors
+      }
+    }
+    for (const key of Array.from(this.strataTelemetryViewers.keys())) {
+      if (key.startsWith(`${runnerId}\u0000`)) {
+        this.strataTelemetryViewers.delete(key);
+      }
+    }
 
     // A cancelled turn whose runner disconnected mid-teardown resolves as
     // `cancelled` instead of rejecting with a 503 (which would look like a
@@ -1698,6 +1916,8 @@ export class RunnerHub implements RunnerDispatcher {
 
     for (const runner of this.runners.values()) {
       if (runner.socket.readyState !== WS_OPEN) continue;
+      // Strata-only inference hosts never receive agent turns.
+      if (runner.info.agentExecution === false) continue;
       if (requireAcceptingWork && !runner.info.acceptingWork) continue;
       // Dedicated (label-only) runners are never eligible for untagged dispatches.
       if (runner.info.dedicated && requiredLabels.length === 0) continue;
@@ -1744,6 +1964,15 @@ export class RunnerHub implements RunnerDispatcher {
       requiredLabels.length > 0
         ? online.filter((r) => this.runnerHasLabels(r, requiredLabels))
         : online;
+    const eligibleMatches = labelMatches.filter((r) => r.info.agentExecution !== false);
+    if (labelMatches.length > 0 && eligibleMatches.length === 0) {
+      return new RunnerUnavailableError(
+        `All ${labelMatches.length} matching runner${labelMatches.length === 1 ? '' : 's'} ${
+          labelMatches.length === 1 ? 'is' : 'are'
+        } Strata-only (agent execution disabled) — enable agent execution on a runner token or set RUNNER_AGENT_EXECUTION=true`,
+        'no_runner',
+      );
+    }
     if (requiredLabels.length > 0 && labelMatches.length === 0) {
       return new RunnerUnavailableError(
         `No online runner with labels [${requiredLabels.join(', ')}] — runners offline or missing labels`,
@@ -2225,12 +2454,34 @@ export class RunnerHub implements RunnerDispatcher {
     return matchProviderToStrataRunner(baseUrl, this.listRunners());
   }
 
-  markStrataActivity(runnerId: string, deltaActiveTurns: 1 | -1 | 0 = 0): void {
-    const existing = this.strataActivity.get(runnerId) ?? {
+  findStrataRunnerForInstance(
+    runnerId: string,
+    instanceId: string,
+  ): RunnerConnectionInfo | null {
+    const runner = this.runners.get(runnerId);
+    if (!runner) return null;
+    const instances = normalizeRunnerStrataInstances(
+      runner.info.strataInstances,
+      runner.info.strata,
+    );
+    if (!instances.some((instance) => instance.instanceId === instanceId)) {
+      return null;
+    }
+    return { ...runner.info, activeTurnIds: Array.from(runner.activeTurns) };
+  }
+
+  /** Activity bucket key: default instances keep the bare runnerId for backwards compat. */
+  private strataActivityKey(runnerId: string, instanceId?: string | null): string {
+    return instanceId && instanceId !== 'default' ? `${runnerId}\u0000${instanceId}` : runnerId;
+  }
+
+  markStrataActivity(runnerId: string, deltaActiveTurns: 1 | -1 | 0 = 0, instanceId?: string): void {
+    const key = this.strataActivityKey(runnerId, instanceId);
+    const existing = this.strataActivity.get(key) ?? {
       activeTurns: 0,
       lastActivityAt: Date.now(),
     };
-    this.strataActivity.set(runnerId, {
+    this.strataActivity.set(key, {
       activeTurns: Math.max(0, existing.activeTurns + deltaActiveTurns),
       lastActivityAt: Date.now(),
     });
@@ -2240,6 +2491,7 @@ export class RunnerHub implements RunnerDispatcher {
     runnerId: string;
     action: StrataControlAction;
     preset?: string;
+    instanceId?: string;
     reason?: StrataControlReason;
     timeoutMs?: number;
   }): Promise<StrataControlRpcResult> {
@@ -2272,6 +2524,7 @@ export class RunnerHub implements RunnerDispatcher {
           requestId,
           action: params.action,
           ...(params.preset !== undefined ? { preset: params.preset } : {}),
+          ...(params.instanceId !== undefined ? { instanceId: params.instanceId } : {}),
           ...(params.reason !== undefined ? { reason: params.reason } : {}),
         });
       } catch (err) {
@@ -2299,6 +2552,7 @@ export class RunnerHub implements RunnerDispatcher {
     autoStartEnabled?: boolean;
     idleStopMinutes?: number;
     preset?: string;
+    instanceId?: string;
     timeoutMs?: number;
   }): Promise<StrataControlRpcResult> {
     const runner = this.runners.get(params.runnerId);
@@ -2333,6 +2587,7 @@ export class RunnerHub implements RunnerDispatcher {
             ? { idleStopMinutes: params.idleStopMinutes }
             : {}),
           ...(params.preset !== undefined ? { preset: params.preset } : {}),
+          ...(params.instanceId !== undefined ? { instanceId: params.instanceId } : {}),
         });
       } catch (err) {
         clearTimeout(timer);
@@ -2357,53 +2612,220 @@ export class RunnerHub implements RunnerDispatcher {
   async checkIdleStrataStops(nowMs: number = Date.now()): Promise<string[]> {
     const stoppedRunners: string[] = [];
     for (const [runnerId, runner] of this.runners.entries()) {
-      const strata = runner.info.strata;
-      if (
-        runner.socket.readyState !== WS_OPEN ||
-        !strata?.installed ||
-        strata.state !== 'running' ||
-        strata.idleStopMinutes <= 0
-      ) {
-        continue;
-      }
-      if (this.strataIdleStopInFlight.has(runnerId)) {
-        continue;
-      }
-      const activity = this.strataActivity.get(runnerId);
-      const activeTurns = activity?.activeTurns ?? 0;
-      const lastActivityAt = activity?.lastActivityAt ?? nowMs;
-      if (activeTurns > 0) {
-        continue;
-      }
-      if (nowMs - lastActivityAt < strata.idleStopMinutes * 60_000) {
-        continue;
-      }
-
-      this.strataIdleStopInFlight.add(runnerId);
-      try {
-        this.logger?.info(
-          {
-            event: 'strata_idle_auto_stop',
-            runnerId,
-            idleStopMinutes: strata.idleStopMinutes,
-          },
-          'strata_idle_auto_stop',
-        );
-        const res = await this.controlStrata({
-          runnerId,
-          action: 'stop',
-          reason: 'idle_timeout',
-        });
-        if (res.ok) {
-          stoppedRunners.push(runnerId);
+      if (runner.socket.readyState !== WS_OPEN) continue;
+      const instances = normalizeRunnerStrataInstances(
+        runner.info.strataInstances,
+        runner.info.strata,
+      );
+      for (const strata of instances) {
+        if (
+          !strata.installed ||
+          strata.state !== 'running' ||
+          strata.idleStopMinutes <= 0
+        ) {
+          continue;
         }
-      } catch {
-        // Best-effort idle stop
-      } finally {
-        this.strataIdleStopInFlight.delete(runnerId);
+        const inFlightKey = `${runnerId}\u0000${strata.instanceId}`;
+        if (this.strataIdleStopInFlight.has(inFlightKey)) {
+          continue;
+        }
+        const activity = this.strataActivity.get(
+          this.strataActivityKey(runnerId, strata.instanceId),
+        );
+        const activeTurns = activity?.activeTurns ?? 0;
+        const lastActivityAt = activity?.lastActivityAt ?? nowMs;
+        if (activeTurns > 0) {
+          continue;
+        }
+        if (nowMs - lastActivityAt < strata.idleStopMinutes * 60_000) {
+          continue;
+        }
+
+        this.strataIdleStopInFlight.add(inFlightKey);
+        try {
+          this.logger?.info(
+            {
+              event: 'strata_idle_auto_stop',
+              runnerId,
+              instanceId: strata.instanceId,
+              idleStopMinutes: strata.idleStopMinutes,
+            },
+            'strata_idle_auto_stop',
+          );
+          const res = await this.controlStrata({
+            runnerId,
+            action: 'stop',
+            instanceId: strata.instanceId,
+            reason: 'idle_timeout',
+          });
+          if (res.ok) {
+            stoppedRunners.push(runnerId);
+          }
+        } catch {
+          // Best-effort idle stop
+        } finally {
+          this.strataIdleStopInFlight.delete(inFlightKey);
+        }
       }
     }
     return stoppedRunners;
+  }
+
+  /**
+   * Flattened fleet view of every Strata instance reported by connected runners.
+   */
+  listStrataInstances(): Array<RunnerStrataInstanceStatus & { runnerId: string; hostname: string }> {
+    const out: Array<RunnerStrataInstanceStatus & { runnerId: string; hostname: string }> = [];
+    for (const runner of this.runners.values()) {
+      if (runner.socket.readyState !== WS_OPEN) continue;
+      for (const instance of normalizeRunnerStrataInstances(
+        runner.info.strataInstances,
+        runner.info.strata,
+      )) {
+        out.push({ ...instance, runnerId: runner.info.runnerId, hostname: runner.info.hostname });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Multiplexes one HTTP request to a loopback-only Strata instance over the
+   * runner WebSocket. Response head/chunks/end are delivered via callbacks;
+   * call the returned `abort()` to cancel an in-flight tunnel.
+   */
+  strataHttpRequest(params: {
+    runnerId: string;
+    instanceId: string;
+    method: string;
+    path: string;
+    headers?: Record<string, string>;
+    bodyBase64?: string;
+    timeoutMs?: number;
+    onHead: (status: number, headers: Record<string, string>) => void;
+    onChunk: (chunk: Buffer) => void;
+    onEnd: (result: {
+      durationMs: number;
+      record?: StrataRequestRecord | null;
+      error?: string | null;
+    }) => void;
+  }): { abort: () => void } {
+    const runner = this.runners.get(params.runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
+      throw new RunnerUnavailableError(`Runner "${params.runnerId}" is not connected`);
+    }
+
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? 10 * 60_000;
+
+    type StrataTunnel = {
+      runnerId: string;
+      instanceId: string;
+      onHead: (status: number, headers: Record<string, string>) => void;
+      onChunk: (chunk: Buffer) => void;
+      onEnd: (result: {
+        durationMs: number;
+        record?: StrataRequestRecord | null;
+        error?: string | null;
+      }) => void;
+      timeout?: NodeJS.Timeout;
+      settled: boolean;
+    };
+    const tunnel: StrataTunnel = {
+      runnerId: params.runnerId,
+      instanceId: params.instanceId,
+      onHead: params.onHead,
+      onChunk: params.onChunk,
+      onEnd: params.onEnd,
+      settled: false,
+    };
+
+    const timer = setTimeout(() => {
+      this.abortStrataHttpRequest(requestId, 'Strata proxy request timed out');
+    }, timeoutMs);
+    tunnel.timeout = timer;
+    this.strataHttpTunnels.set(requestId, tunnel);
+
+    try {
+      this.sendToRunner(runner, {
+        type: 'strata_http_request',
+        requestId,
+        instanceId: params.instanceId,
+        method: params.method,
+        path: params.path,
+        headers: params.headers ?? {},
+        ...(params.bodyBase64 !== undefined ? { bodyBase64: params.bodyBase64 } : {}),
+        timeoutMs,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      tunnel.settled = true;
+      this.strataHttpTunnels.delete(requestId);
+      params.onEnd({
+        durationMs: 0,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    return {
+      abort: () => {
+        this.abortStrataHttpRequest(requestId);
+      },
+    };
+  }
+
+  /** Aborts an in-flight Strata HTTP tunnel (also notifies the runner). */
+  abortStrataHttpRequest(requestId: string, error: string = 'Aborted'): void {
+    const tunnel = this.strataHttpTunnels.get(requestId);
+    if (!tunnel || tunnel.settled) return;
+    tunnel.settled = true;
+    if (tunnel.timeout) clearTimeout(tunnel.timeout);
+    this.strataHttpTunnels.delete(requestId);
+    const runner = this.runners.get(tunnel.runnerId);
+    if (runner && runner.socket.readyState === WS_OPEN) {
+      try {
+        this.sendToRunner(runner, { type: 'strata_http_abort', requestId });
+      } catch {
+        // best-effort
+      }
+    }
+    try {
+      tunnel.onEnd({ durationMs: 0, error });
+    } catch {
+      // isolate listener errors
+    }
+  }
+
+  /**
+   * Ref-counted Strata telemetry subscriptions: high-frequency sampling only
+   * runs while at least one UI viewer is subscribed for `(runnerId, instanceId)`.
+   */
+  setStrataTelemetryViewers(
+    runnerId: string,
+    instanceId: string,
+    viewerCount: number,
+    intervalMs?: number,
+  ): void {
+    const key = this.strataActivityKey(runnerId, instanceId);
+    const prev = this.strataTelemetryViewers.get(key) ?? 0;
+    const next = Math.max(0, viewerCount);
+    if (next === 0 && prev === 0) return;
+    this.strataTelemetryViewers.set(key, next);
+
+    const runner = this.runners.get(runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) return;
+    if ((prev === 0 && next > 0) || (prev > 0 && next === 0)) {
+      try {
+        this.sendToRunner(runner, {
+          type: 'strata_telemetry_subscribe',
+          requestId: randomUUID(),
+          instanceId,
+          enabled: next > 0,
+          ...(intervalMs !== undefined ? { intervalMs } : {}),
+        });
+      } catch {
+        // best-effort
+      }
+    }
   }
 
   async installCompanion(params: {

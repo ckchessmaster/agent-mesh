@@ -89,6 +89,11 @@ import {
   type RunnerTokenStore,
 } from './runner/runner-token-store.js';
 import { createAuthVerifier, registerAuthHook, DEFAULT_PUBLIC_PATHS } from './security/auth.js';
+import {
+  RUNNER_STRATA_PROXY_PUBLIC_PATH,
+  registerStrataRoutes,
+} from './strata/strata-routes.js';
+import { StrataTelemetryStore } from './strata/strata-telemetry-store.js';
 import type { AuthVerifier, CreateAuthVerifierOptions } from './security/auth.js';
 import {
   DrizzleMemoryStore,
@@ -247,6 +252,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
         publicPathPrefixes: [
           ...(deps.authOptions?.publicPathPrefixes ?? DEFAULT_PUBLIC_PATHS),
           RUNNER_MEMORY_PUBLIC_PATH,
+          // Strata inference proxy: guarded by scoped HMAC proxy tokens.
+          RUNNER_STRATA_PROXY_PUBLIC_PATH,
         ],
       },
     );
@@ -295,6 +302,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       cacheTtlMs: config.runnerUpdateCacheTtlMs,
     });
 
+  const strataTelemetryStore = new StrataTelemetryStore();
+
   const runnerHub =
     deps.runnerHub ??
     new RunnerHub({
@@ -306,6 +315,12 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       quotaHealth,
       releaseResolver: runnerReleaseResolver,
       webPushService,
+      onStrataTelemetrySample: (runnerId, instanceId, sample) => {
+        strataTelemetryStore.recordSample(runnerId, instanceId, sample);
+      },
+      onStrataRequestRecord: (runnerId, instanceId, record) => {
+        strataTelemetryStore.recordRequest(runnerId, instanceId, record);
+      },
       logger: app.log,
     });
 
@@ -541,6 +556,11 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
 
   // Runner WebSocket hub + Model Router + Session Orchestrator routes
   runnerHub.registerRoutes(app);
+  registerStrataRoutes(app, {
+    runnerHub,
+    telemetryStore: strataTelemetryStore,
+    proxyTokenSecret: config.masterEncryptionKey,
+  });
   registerRunnerTokenRoutes(app, {
     runnerTokenStore,
     runnerHub,

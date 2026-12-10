@@ -12,6 +12,7 @@ import {
   Moon,
   MoreHorizontal,
   PanelRight,
+  Server,
   SlidersHorizontal,
   Sun,
 } from 'lucide-react';
@@ -21,7 +22,14 @@ import type { StreamConnectionState } from '../hooks/useSessionStream';
 import type { ThemeMode } from '../hooks/useTheme';
 import { ProjectIcon } from './ProjectIcon';
 
-export type WorkspaceView = 'chat' | 'project' | 'repos' | 'routing' | 'skills' | 'memories';
+export type WorkspaceView =
+  | 'chat'
+  | 'project'
+  | 'repos'
+  | 'routing'
+  | 'skills'
+  | 'memories'
+  | 'fleet';
 
 export interface TopBarProps {
   activeView: WorkspaceView;
@@ -99,7 +107,9 @@ export function TopBar({
     streamConnection === 'connected' || (activeView !== 'chat' && serverHealthy);
 
   const headerTitle =
-    activeView === 'routing'
+    activeView === 'fleet'
+      ? 'Fleet & Strata'
+      : activeView === 'routing'
       ? 'Routing & Quota Console'
       : activeView === 'skills'
         ? 'Skills & Workflows'
@@ -262,6 +272,21 @@ export function TopBar({
             >
               <Brain className="h-3.5 w-3.5" />
               <span className="hidden md:inline">Memory</span>
+            </button>
+
+            {/* Fleet & Strata Toggle */}
+            <button
+              type="button"
+              onClick={() => onChangeView(activeView === 'fleet' ? 'chat' : 'fleet')}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
+                activeView === 'fleet'
+                  ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-400'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+              title="Fleet & Strata"
+            >
+              <Server className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Fleet</span>
             </button>
 
             {/* Routing & Quota Console Toggle */}

@@ -278,12 +278,43 @@ export class HarnessTurnExecutor implements TurnExecutor {
     return this.adapters[harness];
   }
 
+  /**
+   * Resolves a first-class `kind: "strata"` dispatch target: rewrites the
+   * harness base URL to the control-plane inference proxy (derived from the
+   * server WS URL) and presents the scoped proxy token as the API key.
+   */
+  private resolveStrataProxyRequest(req: HarnessTurnRequest): HarnessTurnRequest {
+    const target = req.strataProxy;
+    if (!target) return req;
+    const serverHttpBase = memoryApiBaseUrlFromServerUrl(this.serverWsUrl);
+    if (!serverHttpBase) {
+      this.logger.warn(
+        '[runner] strataProxy requested but server WS URL cannot be resolved to an HTTP base URL',
+      );
+      return req;
+    }
+    const proxyBaseUrl =
+      `${serverHttpBase}/api/strata/proxy/` +
+      `${encodeURIComponent(target.runnerId)}/${encodeURIComponent(target.instanceId)}/v1`;
+    return {
+      ...req,
+      baseUrl: proxyBaseUrl,
+      env: {
+        ...(req.env ?? {}),
+        OPENAI_API_KEY: target.token,
+        ANTHROPIC_AUTH_TOKEN: target.token,
+        ANTHROPIC_API_KEY: target.token,
+        API_KEY: target.token,
+      },
+    };
+  }
+
   async executeTurn(
     rawReq: TurnExecutionRequest,
     onEvent: TurnEventCallback,
     signal: AbortSignal,
   ): Promise<TurnExecutionResult> {
-    const req = rawReq as HarnessTurnRequest;
+    const req = this.resolveStrataProxyRequest(rawReq as HarnessTurnRequest);
     const startedAt = Date.now();
     const messageId = `msg_${crypto.randomUUID()}`;
 

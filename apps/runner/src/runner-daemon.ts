@@ -41,7 +41,13 @@ import {
 } from './harnesses/index.js';
 import { execInProcessGroup } from './process/kill-tree.js';
 import { TerminalManager } from './process/terminal-manager.js';
-import { StrataManager, type StrataControlOutcome } from './strata/index.js';
+import {
+  StrataFleetManager,
+  StrataManager,
+  StrataProxyHandler,
+  StrataTelemetryCollector,
+  type StrataControlOutcome,
+} from './strata/index.js';
 import {
   buildStagedBinaryPath,
   downloadAndVerifyBinary,
@@ -221,6 +227,7 @@ export interface RunnerDaemonOptions {
     options?: { forceProbe?: boolean },
   ) => void;
   strataManager?: StrataManager;
+  strataFleetManager?: StrataFleetManager;
   onStrataActionCompleted?: (outcome: StrataControlOutcome) => void;
   logger?: RunnerWsClientLogger;
 }
@@ -426,6 +433,9 @@ export class RunnerDaemon {
     options?: { forceProbe?: boolean },
   ) => void;
   readonly strataManager: StrataManager;
+  readonly strataFleetManager: StrataFleetManager;
+  readonly strataProxyHandler: StrataProxyHandler;
+  readonly strataTelemetryCollector: StrataTelemetryCollector;
   private readonly onStrataActionCompleted?: (outcome: StrataControlOutcome) => void;
   private readonly activeTurns = new Map<string, ActiveTurnRecord>();
   private readonly activeTurnPromises = new Set<Promise<void>>();
@@ -501,9 +511,32 @@ export class RunnerDaemon {
       options.strataManager ??
       new StrataManager({
         config: this.config,
-        onStatusChange: (strata) => this.sendStrataStatus(strata),
         logger: options.logger,
       });
+    this.strataFleetManager =
+      options.strataFleetManager ??
+      new StrataFleetManager({
+        config: this.config,
+        primaryManager: this.strataManager,
+        logger: options.logger,
+      });
+    this.strataProxyHandler = new StrataProxyHandler({
+      fleet: this.strataFleetManager,
+      runnerId: this.config.runnerId,
+      send: (message) => this.wsClient.send(message as never),
+      logger: options.logger,
+    });
+    this.strataTelemetryCollector = new StrataTelemetryCollector({
+      runnerId: this.config.runnerId,
+      send: (message) => this.wsClient.send(message as never),
+      resolvePort: async (instanceId) => {
+        const endpoint = await this.strataFleetManager
+          .resolveLocalEndpoint(instanceId)
+          .catch(() => null);
+        return endpoint?.port ?? null;
+      },
+      logger: options.logger,
+    });
 
     this.wsClient = new RunnerWsClient({
       serverWsUrl: this.config.serverWsUrl,
@@ -632,6 +665,7 @@ export class RunnerDaemon {
       await Promise.allSettled(Array.from(this.activeTurnPromises));
     }
     await this.terminalManager.closeAll();
+    this.strataTelemetryCollector.unsubscribeAll();
     await this.sessionMonitor.dispose().catch(() => undefined);
     await this.syncCliAuthStateImpl(
       this.config.stateRoot,
@@ -647,14 +681,17 @@ export class RunnerDaemon {
     if (!this.cachedCapabilities) {
       this.cachedCapabilities = await this.detectCapabilities();
     }
-    const [desktopLocked, strata] = await Promise.all([
+    const [desktopLocked, strataInstances] = await Promise.all([
       this.sessionMonitor.isSupported
         ? this.sessionMonitor.isDesktopLocked().catch(() => undefined)
         : Promise.resolve(undefined),
-      this.strataManager.getStatus({ maxAgeMs: 0 }).catch(() => undefined),
+      this.strataFleetManager.getStatuses({ maxAgeMs: 0 }).catch(() => []),
     ]);
+    const strata = strataInstances.find((entry) => entry.instanceId === 'default') ?? null;
     return {
       type: 'runner_hello',
+      agentExecution: this.config.agentExecution,
+      ...(strataInstances.length > 0 ? { strataInstances } : {}),
       runnerId: this.config.runnerId,
       hostname: os.hostname() || 'localhost',
       platform: process.platform,
@@ -668,7 +705,7 @@ export class RunnerDaemon {
       activeTurnIds: this.getActiveTurnIds(),
       selfUpdateSupported: this.selfUpdateSupported,
       ...(desktopLocked !== undefined ? { desktopLocked } : {}),
-      ...(strata !== undefined ? { strata } : {}),
+      ...(strata !== null ? { strata } : {}),
       timestamp: new Date().toISOString(),
     };
   }
@@ -678,13 +715,14 @@ export class RunnerDaemon {
   > {
     const load1m = os.loadavg()[0] ?? 0;
     const freeMemoryMb = Math.floor(os.freemem() / (1024 * 1024));
-    const [diskFreeMb, desktopLocked, strata] = await Promise.all([
+    const [diskFreeMb, desktopLocked, strataInstances] = await Promise.all([
       getDiskFreeMb(this.config.workspacesRoot),
       this.sessionMonitor.isSupported
         ? this.sessionMonitor.isDesktopLocked().catch(() => undefined)
         : Promise.resolve(undefined),
-      this.strataManager.getStatus({ maxAgeMs: 10_000 }).catch(() => undefined),
+      this.strataFleetManager.getStatuses({ maxAgeMs: 10_000 }).catch(() => []),
     ]);
+    const strata = strataInstances.find((entry) => entry.instanceId === 'default') ?? null;
 
     return {
       type: 'runner_heartbeat',
@@ -694,7 +732,8 @@ export class RunnerDaemon {
       freeMemoryMb: Math.max(0, freeMemoryMb),
       ...(diskFreeMb !== undefined ? { diskFreeMb } : {}),
       ...(desktopLocked !== undefined ? { desktopLocked } : {}),
-      ...(strata !== undefined ? { strata } : {}),
+      ...(strata !== null ? { strata } : {}),
+      ...(strataInstances.length > 0 ? { strataInstances } : {}),
       timestamp: new Date().toISOString(),
     };
   }
@@ -767,6 +806,19 @@ export class RunnerDaemon {
       case 'strata_config_update':
         void this.handleStrataConfigUpdate(message);
         break;
+      case 'strata_http_request':
+        void this.strataProxyHandler.handleRequest(message);
+        break;
+      case 'strata_http_abort':
+        this.strataProxyHandler.handleAbort(message.requestId);
+        break;
+      case 'strata_telemetry_subscribe':
+        if (message.enabled) {
+          this.strataTelemetryCollector.subscribe(message.instanceId, message.intervalMs);
+        } else {
+          this.strataTelemetryCollector.unsubscribe(message.instanceId);
+        }
+        break;
     }
   }
 
@@ -780,7 +832,7 @@ export class RunnerDaemon {
   }
 
   private async handleStrataControl(message: ServerStrataControlMessage): Promise<void> {
-    const outcome = await this.strataManager.control(message.action, {
+    const outcome = await this.strataFleetManager.control(message.instanceId, message.action, {
       preset: message.preset,
       reason: message.reason,
     });
@@ -795,13 +847,18 @@ export class RunnerDaemon {
       durationMs: outcome.durationMs,
     });
     this.sendStrataStatus(outcome.status);
-    if (message.action === 'start' || message.action === 'stop' || message.action === 'restart') {
+    if (
+      message.action === 'start' ||
+      message.action === 'stop' ||
+      message.action === 'restart' ||
+      message.action === 'unload'
+    ) {
       this.onStrataActionCompleted?.(outcome);
     }
   }
 
   private async handleStrataConfigUpdate(message: ServerStrataConfigUpdateMessage): Promise<void> {
-    const outcome = await this.strataManager.updateConfig({
+    const outcome = await this.strataFleetManager.updateConfig(message.instanceId, {
       autoStartEnabled: message.autoStartEnabled,
       idleStopMinutes: message.idleStopMinutes,
       preset: message.preset,
@@ -977,6 +1034,22 @@ export class RunnerDaemon {
   }
 
   private async handleDispatchTurn(message: ServerDispatchTurnMessage): Promise<void> {
+    if (!this.config.agentExecution) {
+      // Strata-only inference hosts never execute agent turns; the control
+      // plane should not select them, but reject defensively.
+      this.wsClient.send({
+        type: 'turn_result',
+        requestId: message.requestId,
+        sessionId: message.sessionId,
+        turnId: message.turnId,
+        status: 'failed',
+        error: `Runner "${this.config.runnerId}" is a Strata-only inference host (agent execution disabled)`,
+        errorCode: 'AGENT_EXECUTION_DISABLED',
+        durationMs: 0,
+      });
+      return;
+    }
+
     if (this.recentlyCancelledTurns.has(message.turnId)) {
       // The server cancelled this turn before (or while) it was dispatched:
       // resolve immediately without preparing worktrees or spawning a CLI.

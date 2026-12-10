@@ -30,7 +30,7 @@ export const RunnerLabelSchema = z
     'Runner label must not contain path traversal segments',
   );
 
-export const ProviderKindSchema = z.enum(['cli', 'openrouter', 'custom']);
+export const ProviderKindSchema = z.enum(['cli', 'openrouter', 'custom', 'strata']);
 export type ProviderKind = z.infer<typeof ProviderKindSchema>;
 
 export const RoutingTierSchema = z.enum(['high', 'medium', 'low']);
