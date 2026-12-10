@@ -61,7 +61,7 @@ describe('ApiClient', () => {
     await expect(client.getDiff('sess-1')).rejects.toBeInstanceOf(ApiError);
   });
 
-  it('sends multipart upload for attachments and JSON payloads for ship & batch dispatch', async () => {
+  it('sends multipart upload for attachments and a JSON payload for ship', async () => {
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
       const url = String(input);
       if (url.includes('/api/attachments')) {
@@ -108,13 +108,6 @@ describe('ApiClient', () => {
 
     const run = await client.startShip('sess-1', { mode: 'auto_merge' });
     expect(run.status).toBe('pr_open');
-
-    const batch = await client.createBatchSessions('repo-1', {
-      mode: 'milestone_markdown',
-      milestoneMarkdown: '## Task 1',
-      autoStart: true,
-    });
-    expect(batch.sessions).toEqual([]);
   });
 
   it('fetches CLI auth status and discovers provider models', async () => {

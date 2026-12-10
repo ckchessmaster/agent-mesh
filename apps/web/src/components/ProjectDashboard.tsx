@@ -18,7 +18,6 @@ import {
   GitPullRequest,
   ImagePlus,
   KeyRound,
-  Layers,
   Link2,
   Loader2,
   Lock,
@@ -78,7 +77,6 @@ export interface ProjectDashboardProps {
     patch: { pinned?: boolean; archivedAt?: string | null; projectId?: string | null },
   ) => Promise<void>;
   onDeleteSession: (sessionId: string) => Promise<void>;
-  onOpenBatchDispatch: (projectId: string, defaultRepoId?: string | null) => void;
   onOpenNewRepoAndLink: (projectId: string) => void;
   onOpenEditRepo: (repo: RepoDto) => void;
   onUpdateProject: (projectId: string, patch: UpdateProjectInput) => Promise<void>;
@@ -105,7 +103,6 @@ export function ProjectDashboard({
   onCreateSession,
   onUpdateSession,
   onDeleteSession,
-  onOpenBatchDispatch,
   onOpenNewRepoAndLink,
   onOpenEditRepo,
   onUpdateProject,
@@ -600,20 +597,6 @@ export function ProjectDashboard({
             >
               {project.pinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
               {project.pinned ? 'Unpin' : 'Pin'}
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenBatchDispatch(project.id, repos[0]?.id ?? null)}
-              disabled={repos.length === 0}
-              title={
-                repos.length === 0
-                  ? 'Link a repository to launch Batch Dispatch'
-                  : 'Launch parallel batch sessions in this project'
-              }
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
-            >
-              <Layers className="h-3.5 w-3.5 text-indigo-400" />
-              Batch
             </button>
           </div>
         </div>
