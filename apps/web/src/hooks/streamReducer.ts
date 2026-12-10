@@ -49,6 +49,12 @@ export interface LiveStreamState {
   liveToolCalls: LiveToolCall[];
   activity: MessageActivityItem[];
   seenEventIds: string[];
+  /**
+   * Turn ids for which a `turn_cancelled` event was observed (bounded, most
+   * recent last). Any later event carrying one of these turn ids is ignored so
+   * trailing SSE events can never flip `isStreaming` back on after a cancel.
+   */
+  cancelledTurnIds: string[];
   notices: LiveNotice[];
   lastError: string | null;
   lastUsage: {
@@ -71,11 +77,18 @@ export interface LiveStreamState {
 }
 
 const MAX_SEEN_EVENT_IDS = 500;
+const MAX_CANCELLED_TURN_IDS = 20;
 
 function recordEventId(seen: readonly string[], eventId?: string): string[] {
   if (!eventId) return [...seen];
   const next = [...seen, eventId];
   return next.length > MAX_SEEN_EVENT_IDS ? next.slice(-MAX_SEEN_EVENT_IDS) : next;
+}
+
+function recordCancelledTurnId(seen: readonly string[], turnId: string): string[] {
+  if (seen.includes(turnId)) return [...seen];
+  const next = [...seen, turnId];
+  return next.length > MAX_CANCELLED_TURN_IDS ? next.slice(-MAX_CANCELLED_TURN_IDS) : next;
 }
 
 export const SSE_EVENT_TYPES: readonly RunnerTurnEventType[] = [
@@ -112,6 +125,7 @@ export function createInitialStreamState(): LiveStreamState {
     liveToolCalls: [],
     activity: [],
     seenEventIds: [],
+    cancelledTurnIds: [],
     notices: [],
     lastError: null,
     lastUsage: null,
@@ -121,6 +135,13 @@ export function createInitialStreamState(): LiveStreamState {
 
 export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent): LiveStreamState {
   if (event.eventId && state.seenEventIds.includes(event.eventId)) {
+    return state;
+  }
+
+  // Ignore any trailing event for a turn that was already cancelled (other
+  // than the `turn_cancelled` event itself) so late SSE frames can never
+  // re-enter streaming state.
+  if (event.type !== 'turn_cancelled' && state.cancelledTurnIds.includes(event.turnId)) {
     return state;
   }
 
@@ -357,6 +378,11 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         activeTurnId: null,
         turnStartedAt: null,
         completedMessageId: null,
+        streamingText: '',
+        streamingThought: '',
+        liveToolCalls: [],
+        activity: [],
+        cancelledTurnIds: recordCancelledTurnId(state.cancelledTurnIds, event.turnId),
         lastError: event.reason ? `Cancelled: ${event.reason}` : null,
         seenEventIds,
       };

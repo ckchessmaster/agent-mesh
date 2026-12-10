@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
-import type { ServerToRunnerMessage } from '@agentmesh/shared';
+import type { RunnerTurnEvent, ServerToRunnerMessage } from '@agentmesh/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import webpush from 'web-push';
 import WebSocket from 'ws';
@@ -1026,6 +1026,228 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       prioritySource: 'runner',
       dedicated: false,
       dedicatedSource: 'runner',
+    });
+  });
+});
+
+describe('RunnerHub cancellation hygiene (suppress trailing events, normalize results)', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+  });
+
+  async function startHubApp() {
+    const config = loadConfig({
+      NODE_ENV: 'test',
+      STATIC_API_KEY: 'web-admin-key',
+      RUNNER_SHARED_SECRET: 'legacy-shared-secret',
+      MASTER_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
+    });
+    const app = await buildApp({
+      config,
+      openRouterPoller: new OpenRouterBalancePoller({ fetchFn: async () => new Response('{}') }),
+      startShipPoller: false,
+      logger: false,
+    });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const addr = app.server.address() as AddressInfo;
+    const wsUrl = `ws://127.0.0.1:${addr.port}/ws/runner`;
+    cleanups.push(() => app.close());
+    return { app, wsUrl };
+  }
+
+  /** Connects a runner that never auto-answers dispatch_turn. */
+  async function connectRawRunner(wsUrl: string, runnerId: string) {
+    const ws = new WebSocket(wsUrl, {
+      headers: { Authorization: 'Bearer legacy-shared-secret' },
+    });
+    const received: ServerToRunnerMessage[] = [];
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', (err) => reject(err));
+    });
+    ws.on('message', (raw) => {
+      received.push(JSON.parse(raw.toString('utf8')) as ServerToRunnerMessage);
+    });
+    ws.send(
+      JSON.stringify({
+        type: 'runner_hello',
+        runnerId,
+        hostname: runnerId,
+        platform: 'linux',
+        version: '3.6.3',
+        role: 'pooled',
+        labels: [],
+        capabilities: [
+          { harness: 'claude', available: true },
+          { harness: 'codex', available: true },
+        ],
+        activeTurnIds: [],
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    cleanups.push(async () => {
+      if (ws.readyState === WebSocket.CLOSED) return;
+      await new Promise<void>((resolve) => {
+        ws.once('close', () => resolve());
+        ws.close();
+      });
+    });
+    return {
+      ws,
+      received,
+      send(msg: Record<string, unknown>) {
+        ws.send(JSON.stringify(msg));
+      },
+      terminate() {
+        ws.terminate();
+      },
+    };
+  }
+
+  async function waitForRunnerRegistered(app: Awaited<ReturnType<typeof buildApp>>, runnerId: string) {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      if (app.ctx.runnerHub.listRunners().some((r) => r.runnerId === runnerId)) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`Runner ${runnerId} never registered`);
+  }
+
+  async function waitForReceived(
+    runner: { received: ServerToRunnerMessage[] },
+    predicate: (msg: ServerToRunnerMessage) => boolean,
+  ) {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      if (runner.received.some(predicate)) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error('Timed out waiting for runner message');
+  }
+
+  it('short-circuits dispatchTurn for a turn cancelled before dispatch', async () => {
+    const { app, wsUrl } = await startHubApp();
+    const runner = await connectRawRunner(wsUrl, 'runner-pre-cancel');
+    await waitForRunnerRegistered(app, 'runner-pre-cancel');
+
+    const cancelOk = await app.ctx.runnerHub.cancelTurn({
+      sessionId: 'sess-1',
+      turnId: 'turn-pre-cancel',
+      reason: 'User stopped',
+    });
+    // No dispatch was in flight, but the open runner still receives the frame
+    // and the hub remembers the cancelled turn id.
+    expect(cancelOk).toBe(true);
+
+    const result = await app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ turnId: 'turn-pre-cancel' }),
+    );
+    expect(result.status).toBe('cancelled');
+    expect(result.errorCode).toBe('cancelled');
+    expect(result.requestId).toBe('cancelled-before-dispatch');
+    expect(result.durationMs).toBe(0);
+    expect(runner.received.filter((m) => m.type === 'dispatch_turn')).toHaveLength(0);
+  });
+
+  it('suppresses trailing turn events and normalizes late failed results to cancelled', async () => {
+    const { app, wsUrl } = await startHubApp();
+    const runner = await connectRawRunner(wsUrl, 'runner-cancel-1');
+    await waitForRunnerRegistered(app, 'runner-cancel-1');
+
+    const seenEvents: RunnerTurnEvent[] = [];
+    const dispatchPromise = app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ turnId: 'turn-cancel-1' }),
+      { onEvent: (event) => void seenEvents.push(event) },
+    );
+    await waitForReceived(runner, (m) => m.type === 'dispatch_turn');
+    const dispatchMsg = runner.received.find((m) => m.type === 'dispatch_turn') as Extract<
+      ServerToRunnerMessage,
+      { type: 'dispatch_turn' }
+    >;
+
+    const cancelOk = await app.ctx.runnerHub.cancelTurn({
+      sessionId: 'sess-1',
+      turnId: 'turn-cancel-1',
+      reason: 'User stopped',
+    });
+    expect(cancelOk).toBe(true);
+    await waitForReceived(runner, (m) => m.type === 'cancel_turn');
+
+    // Trailing delta flushed while the CLI subprocess is killed
+    runner.send({
+      type: 'turn_event',
+      runnerId: 'runner-cancel-1',
+      event: {
+        type: 'assistant_delta',
+        sessionId: 'sess-1',
+        turnId: 'turn-cancel-1',
+        delta: 'trailing text',
+        timestamp: new Date().toISOString(),
+      },
+    });
+
+    // Late `failed` result (runner kill raced the disconnect detection)
+    runner.send({
+      type: 'turn_result',
+      requestId: dispatchMsg.requestId,
+      sessionId: 'sess-1',
+      turnId: 'turn-cancel-1',
+      status: 'failed',
+      error: 'stream disconnected',
+      errorCode: 'service_unavailable',
+      httpStatus: 503,
+      durationMs: 10,
+    });
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('cancelled');
+    expect(seenEvents).toHaveLength(0);
+  });
+
+  it('resolves a cancelled turn as cancelled when the runner disconnects mid-teardown', async () => {
+    const { app, wsUrl } = await startHubApp();
+    const runner = await connectRawRunner(wsUrl, 'runner-cancel-2');
+    await waitForRunnerRegistered(app, 'runner-cancel-2');
+
+    const dispatchPromise = app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ turnId: 'turn-cancel-2' }),
+    );
+    await waitForReceived(runner, (m) => m.type === 'dispatch_turn');
+
+    await app.ctx.runnerHub.cancelTurn({
+      sessionId: 'sess-1',
+      turnId: 'turn-cancel-2',
+      reason: 'User stopped',
+    });
+
+    // The runner dies while tearing the cancelled turn down
+    runner.terminate();
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('cancelled');
+    expect(result.errorCode).toBe('cancelled');
+    expect(result.turnId).toBe('turn-cancel-2');
+  });
+
+  it('still rejects non-cancelled pending turns when a runner disconnects', async () => {
+    const { app, wsUrl } = await startHubApp();
+    const runner = await connectRawRunner(wsUrl, 'runner-cancel-3');
+    await waitForRunnerRegistered(app, 'runner-cancel-3');
+
+    const dispatchPromise = app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ turnId: 'turn-cancel-3' }),
+    );
+    await waitForReceived(runner, (m) => m.type === 'dispatch_turn');
+
+    runner.terminate();
+
+    await expect(dispatchPromise).rejects.toMatchObject({
+      name: 'RunnerUnavailableError',
     });
   });
 });

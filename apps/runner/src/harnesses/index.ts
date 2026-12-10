@@ -281,6 +281,11 @@ export class HarnessTurnExecutor implements TurnExecutor {
     let resolvedAipContextWindowTokens: number | null = null;
 
     const emit = (event: RunnerTurnEvent) => {
+      if (signal.aborted && event.type !== 'turn_cancelled') {
+        // Drop trailing stdout-flush / artifact-extraction events emitted
+        // after the turn was cancelled (e.g. while the subprocess is killed).
+        return;
+      }
       let outEvent = event;
       if (event.type === 'usage_recorded' && resolvedAipContextWindowTokens !== null) {
         outEvent = {
@@ -745,6 +750,29 @@ export class HarnessTurnExecutor implements TurnExecutor {
     let exitSignal: NodeJS.Signals | null = null;
     let spawnError: Error | null = null;
     let killPromise: Promise<unknown> | null = null;
+
+    if (signal.aborted) {
+      // Cancelled during attachment/file/MCP staging: return `cancelled`
+      // without spawning a subprocess at all.
+      await mcpConfig?.cleanup().catch(() => undefined);
+      const reason =
+        typeof signal.reason === 'string' && signal.reason.trim()
+          ? signal.reason.trim()
+          : 'Turn cancelled before process launch';
+      emit({
+        type: 'turn_cancelled',
+        sessionId: req.sessionId,
+        turnId: req.turnId,
+        reason,
+        timestamp: new Date().toISOString(),
+      });
+      return {
+        status: 'cancelled',
+        error: reason,
+        errorCode: 'cancelled',
+        httpStatus: null,
+      };
+    }
 
     try {
       const child = spawnInProcessGroup(invocation.command, invocation.args, {
