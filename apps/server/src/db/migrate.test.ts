@@ -75,6 +75,7 @@ describe('Postgres SQL migration runner', () => {
       '0015_provider_max_concurrent_turns.sql',
       '0016_context_usage.sql',
       '0017_provider_timeout_and_fallback.sql',
+      '0018_context_breakdown.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('pg_advisory_lock'))).toBe(true);
@@ -212,6 +213,7 @@ describe('Postgres SQL migration runner', () => {
       '0015_provider_max_concurrent_turns.sql',
       '0016_context_usage.sql',
       '0017_provider_timeout_and_fallback.sql',
+      '0018_context_breakdown.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
   });

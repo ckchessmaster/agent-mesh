@@ -128,6 +128,7 @@ export interface HarnessExecutorOptions {
   playwrightHeadless?: boolean;
   playwrightMcpCommand?: string;
   allowVisionFallback?: boolean;
+  enableNativeContextProbe?: boolean;
 }
 
 export function sanitizeProfileSegment(input: string): string {

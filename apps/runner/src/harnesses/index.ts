@@ -49,8 +49,15 @@ import {
 import { ClaudeHarnessAdapter } from './claude-adapter.js';
 import { resolveAipModelContextWindows } from './cli-discovery.js';
 import { CodexHarnessAdapter } from './codex-adapter.js';
+import {
+  estimateContextBreakdown,
+  estimateDiscoveredSkillsChars,
+  probeNativeContextBreakdown,
+  readRepoInstructionStats,
+} from './context-breakdown.js';
 import { CopilotHarnessAdapter } from './copilot-adapter.js';
 import { classifyHarnessError } from './error-classifier.js';
+import { discoverRunnerSkills } from './skill-discovery.js';
 import { buildHomelabContextPrompt } from '../homelab/index.js';
 import type {
   ArtifactWatchEntry,
@@ -90,6 +97,7 @@ export * from './copilot-adapter.js';
 export * from './claude-adapter.js';
 export * from './codex-adapter.js';
 export * from './cli-discovery.js';
+export * from './context-breakdown.js';
 export * from './quota-probe.js';
 export * from './skill-discovery.js';
 
@@ -235,6 +243,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
   private readonly playwrightHeadless: boolean;
   private readonly playwrightMcpCommand?: string;
   private readonly allowVisionFallback: boolean;
+  private readonly enableNativeContextProbe: boolean;
   private readonly serverWsUrl?: string;
   private readonly artifactVersions = new Map<string, number>();
 
@@ -260,6 +269,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
     this.allowVisionFallback = options.allowVisionFallback ?? true;
     this.serverWsUrl = options.serverWsUrl;
     const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+    this.enableNativeContextProbe = options.enableNativeContextProbe ?? !isTestEnv;
     this.logger = options.logger ?? (isTestEnv ? NOOP_LOGGER : DEFAULT_RUNNER_LOGGER);
   }
 
@@ -279,6 +289,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
     let toolErrorCount = 0;
     let firstToolError: string | null = null;
     let resolvedAipContextWindowTokens: number | null = null;
+    let turnToolIoChars = 0;
 
     const emit = (event: RunnerTurnEvent) => {
       if (signal.aborted && event.type !== 'turn_cancelled') {
@@ -293,10 +304,26 @@ export class HarnessTurnExecutor implements TurnExecutor {
           contextWindowTokens: resolvedAipContextWindowTokens,
         };
       }
-      if (outEvent.type === 'tool_result' && outEvent.status === 'failed') {
-        toolErrorCount += 1;
-        if (!firstToolError) {
-          firstToolError = outEvent.error?.trim() || `Tool "${outEvent.toolName}" failed`;
+      if (outEvent.type === 'tool_call') {
+        try {
+          turnToolIoChars += outEvent.input !== undefined ? JSON.stringify(outEvent.input).length : 0;
+        } catch {
+          // Ignore non-serializable tool input
+        }
+      } else if (outEvent.type === 'tool_result') {
+        try {
+          turnToolIoChars += outEvent.output !== undefined ? JSON.stringify(outEvent.output).length : 0;
+        } catch {
+          // Ignore non-serializable tool output
+        }
+        if (outEvent.error) {
+          turnToolIoChars += outEvent.error.length;
+        }
+        if (outEvent.status === 'failed') {
+          toolErrorCount += 1;
+          if (!firstToolError) {
+            firstToolError = outEvent.error?.trim() || `Tool "${outEvent.toolName}" failed`;
+          }
         }
       }
       onEvent(outEvent);
@@ -1056,6 +1083,68 @@ export class HarnessTurnExecutor implements TurnExecutor {
       };
     }
 
+    if (summary.usage && !failed && !signal.aborted && !summary.usage.contextBreakdown) {
+      const effectiveContextTokens =
+        summary.usage.contextTokens ??
+        (summary.usage.inputTokens +
+          summary.usage.cacheReadTokens +
+          summary.usage.cacheWriteTokens);
+      if (effectiveContextTokens > 0) {
+        let contextBreakdown = this.enableNativeContextProbe
+          ? await probeNativeContextBreakdown({
+              harness: req.harness,
+              externalSessionId: summary.externalSessionId ?? req.externalSessionId,
+              binary: rawInvocation.command,
+              cwd: invocation.cwd,
+              env: invocation.env,
+              signal,
+            })
+          : null;
+        if (!contextBreakdown) {
+          const [repoInstructionFiles, discoveredSkills] = await Promise.all([
+            readRepoInstructionStats(req.worktreePath).catch(() => []),
+            discoverRunnerSkills({ stateRoot: this.stateRoot, baseEnv: this.baseEnv }).catch(
+              () => [],
+            ),
+          ]);
+          const harnessSkills = discoveredSkills.filter(
+            (s) => s.source === req.harness || s.source === 'agents' || s.source === 'agentmesh',
+          );
+          const mcpServerNames = mcpConfig ? Object.keys(mcpConfig.servers) : [];
+          const planModeChars = Math.max(0, modeWrappedPrompt.length - promptWithContextNotes.length);
+          const projectContextChars =
+            computerUseNote.length +
+            homelabNote.length +
+            planModeChars +
+            (req.handoffBrief?.length ?? 0) +
+            (req.projectContext?.instructions?.length ?? 0) +
+            stagedProjectFiles.length * 80;
+          contextBreakdown = estimateContextBreakdown({
+            currentContextTokens: effectiveContextTokens,
+            repoInstructionFiles,
+            memoryChars: memoryNote.length,
+            skillsChars: estimateDiscoveredSkillsChars(harnessSkills),
+            ...(harnessSkills.length > 0
+              ? { skillsDetail: `${harnessSkills.length} CLI skill${harnessSkills.length === 1 ? '' : 's'}` }
+              : {}),
+            projectContextChars,
+            ...(mcpServerNames.length > 0
+              ? {
+                  mcpChars: mcpServerNames.length * 600,
+                  mcpDetail: mcpServerNames.join(', '),
+                }
+              : {}),
+            messagesChars: req.prompt.length + (summary.finalText?.length ?? 0),
+            toolIoChars: turnToolIoChars,
+          });
+        }
+        summary.usage = {
+          ...summary.usage,
+          contextBreakdown,
+        };
+      }
+    }
+
     const finalText = extracted.cleanedText;
     if (!summary.emittedAssistantMessage) {
       emit({
@@ -1090,6 +1179,9 @@ export class HarnessTurnExecutor implements TurnExecutor {
           : {}),
         ...(summary.usage.contextWindowTokens !== undefined
           ? { contextWindowTokens: summary.usage.contextWindowTokens }
+          : {}),
+        ...(summary.usage.contextBreakdown !== undefined
+          ? { contextBreakdown: summary.usage.contextBreakdown }
           : {}),
         estimatedCostUsd: summary.usage.estimatedCostUsd,
         durationMs,

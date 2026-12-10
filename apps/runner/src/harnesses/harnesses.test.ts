@@ -177,6 +177,10 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       cacheReadTokens: 800,
       cacheWriteTokens: 100,
       estimatedCostUsd: 0.0125,
+      contextBreakdown: expect.objectContaining({
+        source: 'estimated',
+        items: expect.any(Array),
+      }),
     });
 
     const captured = JSON.parse(await fs.readFile(captureFile, 'utf8'));
@@ -293,6 +297,10 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       estimatedCostUsd: 0.02,
       contextTokens: 35000,
       contextWindowTokens: 200000,
+      contextBreakdown: expect.objectContaining({
+        source: 'estimated',
+        items: expect.any(Array),
+      }),
     });
 
     const usageEvents = events.filter((e) => e.type === 'usage_recorded');
@@ -363,6 +371,10 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       estimatedCostUsd: 0,
       // Derived from prompt-side tokens when the harness reports no explicit context fill
       contextTokens: 1100,
+      contextBreakdown: expect.objectContaining({
+        source: 'estimated',
+        items: expect.any(Array),
+      }),
     });
 
     const captured = JSON.parse(await fs.readFile(captureFile, 'utf8'));

@@ -143,4 +143,36 @@ describe('context-usage helpers', () => {
     expect(mergeSessionContextUsage(hydrated, null)).toEqual(hydrated);
     expect(mergeSessionContextUsage(null, null)).toBeNull();
   });
+
+  it('preserves and updates contextBreakdown across live events and merges', () => {
+    const nativeBreakdown = {
+      source: 'native' as const,
+      items: [
+        { key: 'system_prompt' as const, label: 'System Prompt', tokens: 3_200 },
+        { key: 'messages' as const, label: 'Messages', tokens: 12_000 },
+      ],
+    };
+    const next = applyUsageEventToContextUsage(null, {
+      type: 'usage_recorded',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: '2026-12-08T12:00:00.000Z',
+      accountId: 'claude',
+      harness: 'claude',
+      tier: 'high',
+      model: 'claude-sonnet-4-5',
+      inputTokens: 100,
+      outputTokens: 50,
+      contextTokens: 15_200,
+      contextWindowTokens: 200_000,
+      contextBreakdown: nativeBreakdown,
+    });
+    expect(next.contextBreakdown).toEqual(nativeBreakdown);
+
+    const hydrated = makeUsage({ contextBreakdown: nativeBreakdown });
+    const liveWithoutBreakdown = makeUsage({ contextBreakdown: null, turnCount: 1 });
+    expect(mergeSessionContextUsage(hydrated, liveWithoutBreakdown)?.contextBreakdown).toEqual(
+      nativeBreakdown,
+    );
+  });
 });
