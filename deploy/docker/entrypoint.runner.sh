@@ -28,6 +28,146 @@ done
 mkdir -p "${STATE_ROOT}/.local/bin"
 chmod 700 "${STATE_ROOT}/.local" 2>/dev/null || true
 
+# 1b. Safe SQLite backup & startup corruption quarantine helpers.
+# Raw `cp -au` on live SQLite files + -wal/-shm sidecars produces torn snapshots on the PVC.
+backup_sqlite_file() {
+    local src_db="$1"
+    local dst_db="$2"
+    [[ -f "$src_db" ]] || return 0
+    mkdir -p "$(dirname "$dst_db")"
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        return 0
+    fi
+
+    python3 - "$src_db" "$dst_db" <<'PY'
+import os
+import sqlite3
+import sys
+
+src, dst = sys.argv[1], sys.argv[2]
+tmp = f"{dst}.tmp.{os.getpid()}"
+
+try:
+    src_conn = sqlite3.connect(src, timeout=5.0)
+except sqlite3.Error as exc:
+    sys.stderr.write(f"[entrypoint] Warning: unable to open SQLite DB {src} for backup: {exc}\n")
+    sys.exit(1)
+
+try:
+    dst_conn = sqlite3.connect(tmp)
+    try:
+        src_conn.backup(dst_conn, pages=100, sleep=0.05)
+        row = dst_conn.execute("PRAGMA quick_check").fetchone()
+        if not row or row[0] != "ok":
+            raise sqlite3.DatabaseError(f"PRAGMA quick_check failed: {row}")
+    finally:
+        dst_conn.close()
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, dst)
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = dst + suffix
+        if os.path.exists(sidecar):
+            try:
+                os.remove(sidecar)
+            except OSError:
+                pass
+except Exception as exc:
+    sys.stderr.write(f"[entrypoint] Warning: skipping corrupt/busy SQLite backup for {src}: {exc}\n")
+    if os.path.exists(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    sys.exit(1)
+finally:
+    src_conn.close()
+PY
+}
+
+quarantine_corrupt_sqlite_dbs() {
+    local target_dir="$1"
+    local mirror_dir="${2:-}"
+    [[ -d "$target_dir" ]] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+
+    local has_db=0
+    local f
+    while IFS= read -r -d '' f; do
+        has_db=1
+        break
+    done < <(find "$target_dir" -maxdepth 2 -type f \( -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \) ! -path '*/corrupt-backups/*' -print0 2>/dev/null)
+    [[ "$has_db" -eq 1 ]] || return 0
+
+    python3 - "$target_dir" "$mirror_dir" <<'PY'
+import datetime
+import os
+import shutil
+import sqlite3
+import sys
+
+target_dir = sys.argv[1]
+mirror_dir = sys.argv[2] if len(sys.argv) > 2 else ""
+exts = (".sqlite", ".sqlite3", ".db")
+stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+def is_sqlite_ok(db_path: str) -> bool:
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path, timeout=5.0)
+        row = conn.execute("PRAGMA quick_check").fetchone()
+        return bool(row and row[0] == "ok")
+    except sqlite3.Error:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+def quarantine_path(db_path: str) -> None:
+    parent = os.path.dirname(db_path)
+    base = os.path.basename(db_path)
+    qdir = os.path.join(parent, "corrupt-backups")
+    os.makedirs(qdir, exist_ok=True)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        src = db_path + suffix
+        if os.path.exists(src):
+            dst = os.path.join(qdir, f"{base}{suffix}.corrupt.{stamp}")
+            try:
+                shutil.move(src, dst)
+            except OSError:
+                try:
+                    os.remove(src)
+                except OSError:
+                    pass
+
+for root, dirs, files in os.walk(target_dir):
+    dirs[:] = [d for d in dirs if d != "corrupt-backups" and not os.path.islink(os.path.join(root, d))]
+    rel_root = os.path.relpath(root, target_dir)
+    if rel_root != "." and rel_root.count(os.sep) >= 1:
+        dirs[:] = []
+    for fname in files:
+        if not fname.endswith(exts):
+            continue
+        db_path = os.path.join(root, fname)
+        if os.path.islink(db_path):
+            continue
+        if not is_sqlite_ok(db_path):
+            sys.stderr.write(f"[entrypoint] Quarantining corrupt SQLite DB: {db_path}\n")
+            quarantine_path(db_path)
+            if mirror_dir:
+                mirror_db = os.path.normpath(os.path.join(mirror_dir, rel_root, fname))
+                if os.path.exists(mirror_db) or any(os.path.exists(mirror_db + s) for s in ("-wal", "-shm", "-journal")):
+                    sys.stderr.write(f"[entrypoint] Quarantining corrupt PVC SQLite DB mirror: {mirror_db}\n")
+                    quarantine_path(mirror_db)
+PY
+}
+
 # 2. Ensure /root/<dir> are real directories (never stale symlinks) and restore persistent state
 mkdir -p /root/.agentmesh /root/.local/bin
 chmod 700 /root/.agentmesh 2>/dev/null || true
@@ -41,6 +181,7 @@ for d in "${STATE_DIRS[@]}"; do
     if [[ -d "${STATE_ROOT}/${d}" ]]; then
         cp -a "${STATE_ROOT}/${d}/." "/root/${d}/" 2>/dev/null || true
     fi
+    quarantine_corrupt_sqlite_dbs "/root/${d}" "${STATE_ROOT}/${d}" || true
 done
 
 # 2b. Symlink CLI conversation/session directories directly onto $STATE_ROOT so
@@ -153,7 +294,27 @@ sync_dir_non_symlink() {
         shopt -s dotglob nullglob
         for item in "$src_root"/*; do
             [[ -L "$item" ]] && continue
-            cp -au "$item" "$dst_root/" 2>/dev/null || true
+            local name
+            name="$(basename "$item")"
+            case "$name" in
+                *.tmp.*) continue ;;
+                *.sqlite-wal|*.sqlite-shm|*.sqlite-journal|*.sqlite3-wal|*.sqlite3-shm|*.sqlite3-journal|*.db-wal|*.db-shm|*.db-journal)
+                    # Never raw-copy live SQLite WAL/SHM/journal sidecars; backup_sqlite_file produces a clean single-file DB.
+                    continue
+                    ;;
+            esac
+            if [[ -d "$item" ]]; then
+                sync_dir_non_symlink "$item" "${dst_root}/${name}"
+            elif [[ -f "$item" ]]; then
+                case "$name" in
+                    *.sqlite|*.sqlite3|*.db)
+                        backup_sqlite_file "$item" "${dst_root}/${name}" || true
+                        ;;
+                    *)
+                        cp -au "$item" "$dst_root/" 2>/dev/null || true
+                        ;;
+                esac
+            fi
         done
     )
     chmod 700 "$dst_root" 2>/dev/null || true

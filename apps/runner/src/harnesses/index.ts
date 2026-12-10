@@ -58,6 +58,7 @@ import {
 import { CopilotHarnessAdapter } from './copilot-adapter.js';
 import { classifyHarnessError } from './error-classifier.js';
 import { discoverRunnerSkills } from './skill-discovery.js';
+import { quarantineCorruptCodexState } from './state-recovery.js';
 import { buildHomelabContextPrompt } from '../homelab/index.js';
 import { buildSkillsSystemPrompt } from '../skills/index.js';
 import type {
@@ -101,6 +102,7 @@ export * from './cli-discovery.js';
 export * from './context-breakdown.js';
 export * from './quota-probe.js';
 export * from './skill-discovery.js';
+export * from './state-recovery.js';
 
 export function createHarnessAdapter(harness: HarnessType): CliHarnessAdapter {
   switch (harness) {
@@ -1096,6 +1098,20 @@ export class HarnessTurnExecutor implements TurnExecutor {
         spawnError,
         resumingSessionId: req.externalSessionId,
       });
+
+      if (req.harness === 'codex' && classified.errorCode === 'corrupt_state') {
+        await quarantineCorruptCodexState({
+          outputText: [summary.errorMessage ?? '', capturedStderr, capturedStdout].join('\n'),
+          codexHome: invocation.env.CODEX_HOME,
+          stateRoot: this.stateRoot,
+          homeDir: this.baseEnv.HOME ?? os.homedir(),
+          logger: this.logger,
+        }).catch((quarantineErr) => {
+          this.logger.warn(
+            `[runner] failed to quarantine corrupt Codex state: ${quarantineErr instanceof Error ? quarantineErr.message : String(quarantineErr)}`,
+          );
+        });
+      }
 
       this.logger.warn(
         `[runner] turn failed session=${req.sessionId} turn=${req.turnId} harness=${req.harness} account=${req.accountId} exitCode=${String(exitCode)} errorCode=${classified.errorCode} httpStatus=${String(classified.httpStatus)} durationMs=${durationMs} error=${classified.message.slice(0, 300)}`,

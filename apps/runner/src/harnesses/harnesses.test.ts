@@ -16,7 +16,9 @@ import {
   HarnessTurnExecutor,
   classifyHarnessError,
   clearAipContextWindowCache,
+  extractCorruptDatabasePaths,
   isolateCopilotEnvironment,
+  quarantineCorruptCodexState,
   type HarnessTurnRequest,
 } from './index.js';
 
@@ -1549,6 +1551,110 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       stdout: '',
     });
     expect(nonResuming.errorCode).toBe('process_error');
+  });
+
+  it('classifies Codex SQLite corruption as corrupt_state and quarantines corrupt DBs + sidecars', async () => {
+    const sampleStderr = [
+      '2026-12-10T21:49:19.783038Z ERROR codex_state::sqlite: SQLite quick check detected corruption database=/root/.codex/thread_history_1.sqlite',
+      'Error: thread/resume: thread/resume failed: failed to list thread history: thread-store internal error: failed to access thread history: error returned from database: (code: 11) database disk image is malformed (code -32603)',
+    ].join('\n');
+
+    const classified = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: sampleStderr,
+      stdout: '',
+      resumingSessionId: 'thread-abc',
+    });
+    expect(classified.errorCode).toBe('corrupt_state');
+    expect(classified.retryable).toBe(true);
+
+    // Also classified as corrupt_state when not resuming
+    const nonResuming = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: sampleStderr,
+      stdout: '',
+    });
+    expect(nonResuming.errorCode).toBe('corrupt_state');
+    expect(extractCorruptDatabasePaths(sampleStderr)).toEqual([
+      '/root/.codex/thread_history_1.sqlite',
+    ]);
+
+    // End-to-end quarantine via HarnessTurnExecutor + mirror cleanup
+    const fakeHome = path.join(rootDir, 'fake-home');
+    const codexDir = path.join(fakeHome, '.codex');
+    const pvcCodexDir = path.join(stateDir, '.codex');
+    await fs.mkdir(codexDir, { recursive: true });
+    await fs.mkdir(pvcCodexDir, { recursive: true });
+
+    const corruptDb = path.join(codexDir, 'thread_history_1.sqlite');
+    const pvcMirrorDb = path.join(pvcCodexDir, 'thread_history_1.sqlite');
+    const authJson = path.join(codexDir, 'auth.json');
+
+    await fs.writeFile(corruptDb, 'corrupt-bytes', 'utf8');
+    await fs.writeFile(`${corruptDb}-wal`, 'wal-bytes', 'utf8');
+    await fs.writeFile(`${corruptDb}-shm`, 'shm-bytes', 'utf8');
+    await fs.writeFile(pvcMirrorDb, 'corrupt-pvc-bytes', 'utf8');
+    await fs.writeFile(`${pvcMirrorDb}-wal`, 'pvc-wal-bytes', 'utf8');
+    await fs.writeFile(authJson, '{"ok":true}', 'utf8');
+
+    const stubCodex = await writeStubCli(
+      binDir,
+      'codex-corrupt',
+      `
+console.error("ERROR codex_state::sqlite: SQLite quick check detected corruption database=" + ${JSON.stringify(corruptDb)});
+console.error("Error: thread/resume: error returned from database: (code: 11) database disk image is malformed");
+process.exit(1);
+`,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { codex: stubCodex },
+      baseEnv: { ...process.env, HOME: fakeHome },
+      enableNativeContextProbe: false,
+    });
+
+    const result = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        model: 'gpt-5.3-codex',
+        externalSessionId: 'thread-corrupt-1',
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.errorCode).toBe('corrupt_state');
+
+    // Corrupt DB + sidecars were quarantined in both active home and PVC mirror
+    await expect(fs.access(corruptDb)).rejects.toThrow();
+    await expect(fs.access(`${corruptDb}-wal`)).rejects.toThrow();
+    await expect(fs.access(`${corruptDb}-shm`)).rejects.toThrow();
+    await expect(fs.access(pvcMirrorDb)).rejects.toThrow();
+    await expect(fs.access(`${pvcMirrorDb}-wal`)).rejects.toThrow();
+
+    // Auth file untouched, backups created under corrupt-backups/
+    await expect(fs.access(authJson)).resolves.toBeUndefined();
+    const backups = await fs.readdir(path.join(codexDir, 'corrupt-backups'));
+    expect(backups.some((f) => f.startsWith('thread_history_1.sqlite.corrupt.'))).toBe(true);
+    const pvcBackups = await fs.readdir(path.join(pvcCodexDir, 'corrupt-backups'));
+    expect(pvcBackups.some((f) => f.startsWith('thread_history_1.sqlite.corrupt.'))).toBe(true);
+
+    // Direct helper ignores paths outside allowed Codex directories
+    const outsideFile = path.join(rootDir, 'outside.sqlite');
+    await fs.writeFile(outsideFile, 'keep-me', 'utf8');
+    const outRes = await quarantineCorruptCodexState({
+      outputText: `SQLite quick check detected corruption database=${outsideFile}`,
+      homeDir: fakeHome,
+      stateRoot: stateDir,
+    });
+    expect(outRes.quarantinedPaths).toEqual([]);
+    await expect(fs.access(outsideFile)).resolves.toBeUndefined();
   });
 
   it('wraps codex and claude invocations with commandPrefix when allowed and rejects disallowed binaries', async () => {

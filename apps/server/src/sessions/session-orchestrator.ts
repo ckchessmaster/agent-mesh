@@ -282,6 +282,13 @@ function isMissingNativeSessionErrorMessage(error: string | null | undefined): b
   return Boolean(error && MISSING_NATIVE_SESSION_RE.test(error));
 }
 
+const CORRUPT_STATE_ERROR_RE =
+  /\b(?:database\s+disk\s+image\s+is\s+malformed|sqlite\s+quick\s+check\s+detected\s+corruption|file\s+is\s+not\s+a\s+database|sqlite(?:_corrupt|\s+error)?[^\n]*(?:corrupt(?:ed|ion)?|malformed))\b/i;
+
+function isCorruptStateErrorMessage(error: string | null | undefined): boolean {
+  return Boolean(error && CORRUPT_STATE_ERROR_RE.test(error));
+}
+
 export function computeNextPatchBranchName(
   currentBranch: string | null | undefined,
   sessionId: string,
@@ -2819,26 +2826,40 @@ export class SessionOrchestrator {
         return 'completed';
       }
 
-      // Stale native CLI session recovery: if `--resume <externalSessionId>` failed because
-      // the runner lost its local conversation state (e.g. pod restart), clear the stale ID
-      // without penalizing provider quota health and immediately retry using a handoff brief.
-      if (
-        externalSessionId &&
-        !recoveredStaleResume &&
+      // Stale native CLI session / corrupt local SQLite state recovery:
+      // - If `--resume <externalSessionId>` failed because the runner lost its local conversation
+      //   state (e.g. pod restart), clear the stale ID and retry using a handoff brief.
+      // - If the runner reported `corrupt_state` (e.g. malformed Codex SQLite DB, which the runner
+      //   already quarantined), clear any stale native ID and immediately retry once without
+      //   penalizing provider quota health.
+      const isCorruptState =
+        result.errorCode === 'corrupt_state' ||
+        isCorruptStateErrorMessage(result.error);
+      const isStaleMissingSession =
+        Boolean(externalSessionId) &&
         (result.errorCode === 'session_not_found' ||
-          isMissingNativeSessionErrorMessage(result.error))
-      ) {
-        recoveredStaleResume = true;
-        forceRecoveryHandoff = true;
+          isMissingNativeSessionErrorMessage(result.error));
 
-        const clearedNativeMap = { ...session.nativeSessionMap };
-        delete clearedNativeMap[targetNativeKey];
-        if (isDefaultProviderModel) {
-          delete clearedNativeMap[provider.id];
+      if (!recoveredStaleResume && (isStaleMissingSession || isCorruptState)) {
+        recoveredStaleResume = true;
+        if (externalSessionId) {
+          forceRecoveryHandoff = true;
+
+          const clearedNativeMap = { ...session.nativeSessionMap };
+          delete clearedNativeMap[targetNativeKey];
+          if (isDefaultProviderModel) {
+            delete clearedNativeMap[provider.id];
+          }
+          await this.deps.sessionStore.update(session.id, {
+            nativeSessionMap: clearedNativeMap,
+          });
         }
-        await this.deps.sessionStore.update(session.id, {
-          nativeSessionMap: clearedNativeMap,
-        });
+
+        const recoverySummary = isCorruptState
+          ? externalSessionId
+            ? 'Corrupt runner SQLite state was quarantined; resumed from session history.'
+            : 'Corrupt runner SQLite state was quarantined; retrying turn cleanly.'
+          : 'Previous runner conversation was missing; resumed from session history.';
 
         this.deps.eventBus.publish(sessionId, {
           type: 'session_notice',
@@ -2846,7 +2867,7 @@ export class SessionOrchestrator {
           turnId: work.turnId,
           timestamp: this.getNow().toISOString(),
           kind: 'session_recovered',
-          summary: 'Previous runner conversation was missing; resumed from session history.',
+          summary: recoverySummary,
           ...(result.error ? { detail: result.error } : {}),
         });
 
