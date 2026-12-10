@@ -399,6 +399,8 @@ describe('StrataManager', () => {
       autoStartEnabled: true,
       idleStopMinutes: 30,
       preset: 'qwen4-lan',
+      model: null,
+      contextTokens: null,
     });
 
     // Concurrent start calls coalesce onto a single CLI launch
@@ -442,5 +444,62 @@ describe('StrataManager', () => {
       listenAddresses: [],
       bindStatus: 'not_listening',
     });
+  });
+
+  it('discovers models, persists model/contextTokens overrides, and passes launch flags', async () => {
+    const fx = makeFixtures();
+    fx.dirs.set('C:\\Users\\chris\\AppData\\Local\\Strata\\install', [
+      'strata-qwen4-35b-a3b.json',
+      'llama3.json',
+    ]);
+    fx.files.set(
+      'C:\\Users\\chris\\AppData\\Local\\Strata\\install\\llama3.json',
+      JSON.stringify({ model_id: 'llama3-70b-q4', max_context: 131072 }),
+    );
+
+    const badModel = await fx.manager.updateConfig({ model: 'bad\nmodel' });
+    expect(badModel.ok).toBe(false);
+    expect(badModel.error).toMatch(/Invalid Strata model name/);
+
+    const badCtx = await fx.manager.updateConfig({ contextTokens: 512 });
+    expect(badCtx.ok).toBe(false);
+    expect(badCtx.error).toMatch(/Invalid Strata contextTokens/);
+
+    const updated = await fx.manager.updateConfig({
+      model: 'llama3-70b-q4',
+      contextTokens: 131072,
+    });
+    expect(updated.ok).toBe(true);
+    expect(updated.status.availableModels).toEqual([
+      'llama3-70b-q4',
+      'qwen4-35b-a3b-gsq-rco-iq2_s',
+    ]);
+    expect(updated.status.configuredModel).toBe('llama3-70b-q4');
+    expect(updated.status.configuredContextTokens).toBe(131072);
+    expect(updated.status.expectedContextTokens).toBe(131072);
+
+    const startRes = await fx.manager.control('start', { reason: 'manual' });
+    expect(startRes.ok).toBe(true);
+    const launchCall = fx.execCalls.find((c) => c.args.includes('--no-tui'));
+    expect(launchCall?.args).toEqual([
+      '/d',
+      '/s',
+      '/c',
+      'C:\\Users\\chris\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd',
+      'launch',
+      '--preset',
+      'qwen4-lan',
+      '--no-tui',
+      '--yes',
+      '--model',
+      'llama3-70b-q4',
+      '--max-context',
+      '131072',
+    ]);
+
+    const cleared = await fx.manager.updateConfig({ model: null, contextTokens: null });
+    expect(cleared.ok).toBe(true);
+    expect(cleared.status.configuredModel).toBeNull();
+    expect(cleared.status.configuredContextTokens).toBeNull();
   });
 });

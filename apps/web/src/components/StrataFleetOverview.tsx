@@ -1,23 +1,72 @@
 import { useState } from 'react';
 import {
-  Cpu,
   Loader2,
   MemoryStick,
   Play,
   Power,
   RefreshCw,
+  Settings,
   Square,
   Trash2,
   Zap,
 } from 'lucide-react';
 import type {
+  RunnerStrataStatus,
   StrataControlAction,
   StrataInstanceDto,
   StrataRequestRecord,
   StrataTelemetrySample,
   UpdateRunnerStrataConfigInput,
 } from '../api/types';
-import { formatStrataStatePill } from './RunnersPanel';
+import { StrataSettingsForm } from './StrataSettingsForm';
+
+export function formatStrataStatePill(strata: RunnerStrataStatus): {
+  label: string;
+  className: string;
+  spinning?: boolean;
+} {
+  switch (strata.state) {
+    case 'running':
+      return strata.bindOk
+        ? {
+            label: 'Running (LAN OK)',
+            className: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300',
+          }
+        : {
+            label: 'Running (Local)',
+            className: 'border-amber-500/40 bg-amber-500/15 text-amber-300',
+          };
+    case 'starting':
+      return {
+        label: 'Starting…',
+        className: 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300',
+        spinning: true,
+      };
+    case 'stopping':
+      return {
+        label: 'Stopping…',
+        className: 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300',
+        spinning: true,
+      };
+    case 'misconfigured':
+      return {
+        label:
+          strata.bindStatus === 'loopback_only' ? 'Misconfigured (Loopback only)' : 'Misconfigured',
+        className: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
+      };
+    case 'error':
+      return {
+        label: 'Error',
+        className: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
+      };
+    case 'stopped':
+    default:
+      return {
+        label: 'Stopped',
+        className: 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-muted)]',
+      };
+  }
+}
 
 export interface StrataFleetOverviewProps {
   instances: StrataInstanceDto[];
@@ -78,6 +127,7 @@ export function StrataFleetOverview({
   onRefresh,
 }: StrataFleetOverviewProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [openSettingsKey, setOpenSettingsKey] = useState<string | null>(null);
 
   const runAction = async (
     instance: StrataInstanceDto,
@@ -129,16 +179,8 @@ export function StrataFleetOverview({
     );
   }
 
-  if (!loading && instances.length === 0) {
-    return (
-      <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center">
-        <Cpu className="mx-auto h-8 w-8 text-[var(--text-muted)]" />
-        <p className="mt-3 text-sm font-medium text-[var(--text-primary)]">No Strata instances</p>
-        <p className="mt-1 text-xs text-[var(--text-secondary)]">
-          Connect a runner with Strata Terminal installed to see its inference fleet here.
-        </p>
-      </div>
-    );
+  if (instances.length === 0) {
+    return null;
   }
 
   return (
@@ -319,7 +361,36 @@ export function StrataFleetOverview({
                     ))}
                   </select>
                 </label>
+                <button
+                  type="button"
+                  aria-label={`Settings for ${instance.displayName ?? instance.instanceId}`}
+                  aria-expanded={openSettingsKey === `${instance.runnerId}:${instance.instanceId}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const key = `${instance.runnerId}:${instance.instanceId}`;
+                    setOpenSettingsKey((prev) => (prev === key ? null : key));
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold transition ${
+                    openSettingsKey === `${instance.runnerId}:${instance.instanceId}`
+                      ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-300'
+                      : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Settings className="h-3 w-3" />
+                  Settings
+                </button>
               </div>
+
+              {openSettingsKey === `${instance.runnerId}:${instance.instanceId}` && (
+                <StrataSettingsForm
+                  instance={instance}
+                  onUpdateConfig={onUpdateConfig}
+                  onControl={onControl}
+                  onRefresh={onRefresh}
+                  onClose={() => setOpenSettingsKey(null)}
+                  compact
+                />
+              )}
 
               {instance.warnings.length > 0 && (
                 <div className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-300">

@@ -6,7 +6,8 @@ import type {
   StrataTelemetrySample,
   UpdateRunnerStrataConfigInput,
 } from '../api/types';
-import { formatStrataStatePill } from './RunnersPanel';
+import { formatStrataStatePill } from './StrataFleetOverview';
+import { StrataSettingsForm } from './StrataSettingsForm';
 
 export interface StrataMonitorDetailProps {
   instance: StrataInstanceDto;
@@ -213,6 +214,13 @@ export function StrataMonitorDetail({
           <span className="text-[var(--text-muted)]">{instance.endpoints[0]}</span>
         )}
       </div>
+
+      <StrataSettingsForm
+        instance={instance}
+        onUpdateConfig={onUpdateConfig}
+        onControl={onControl}
+        onRefresh={onRefresh}
+      />
 
       {/* Metric sparklines */}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">

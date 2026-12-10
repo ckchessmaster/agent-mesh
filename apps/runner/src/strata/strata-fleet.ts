@@ -210,6 +210,8 @@ export class StrataFleetManager {
       autoStartEnabled?: boolean;
       idleStopMinutes?: number;
       preset?: string;
+      model?: string | null;
+      contextTokens?: number | null;
     },
   ): Promise<StrataControlOutcome> {
     const manager = this.getManager(instanceId);

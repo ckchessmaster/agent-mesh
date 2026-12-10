@@ -862,6 +862,8 @@ export class RunnerDaemon {
       autoStartEnabled: message.autoStartEnabled,
       idleStopMinutes: message.idleStopMinutes,
       preset: message.preset,
+      model: message.model,
+      contextTokens: message.contextTokens,
     });
     this.wsClient.send({
       type: 'strata_control_result',

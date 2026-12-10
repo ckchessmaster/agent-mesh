@@ -112,11 +112,12 @@ In **Routing Console -> Providers -> Add Provider**:
 When a connected runner (for example, a Windows workstation runner) has **Strata Terminal** installed, it automatically discovers `strata.cmd` / `strata` and available presets under `<strataRoot>/launch/` and reports live status in `runner_hello`, `runner_heartbeat`, and `strata_status` events.
 
 ### Capabilities & Behavior
-- **Manual & On-Demand Control**: Start, stop, and restart Strata from either the Runner card (`Routing Console -> Runners`) or directly from a matching Custom Provider card (`Routing Console -> Providers`).
+- **Manual & On-Demand Control**: Start, stop, restart, and configure Strata from the unified **Fleet** view (Strata instances appear above Runners whenever at least one connected runner has Strata Terminal installed; runners without Strata are excluded from the Strata section), or start/stop directly from a matching Custom Provider card (`Routing Console -> Providers`).
 - **One-Click Auto-Start Toggle & Idle Auto-Stop**:
   - **Auto-start on demand** defaults to `OFF` so you stay in control while actively using your workstation. When toggled `ON`, turns targeting a matching custom provider automatically start Strata (emitting a live `Starting Strata…` session notice), clear provider cooldown, and dispatch the turn. If Strata fails to start or is misconfigured, the turn seamlessly fails over to `fallbackProviderId`.
-  - **Idle auto-stop** (`Off`, `15m`, `30m`, `60m`, `120m`) stops Strata centrally from the control plane once active turns across all runners reach `0` and the idle timeout elapses.
-  - Preferences (`autoStartEnabled`, `idleStopMinutes`, `preset`) are persisted on the runner in `<stateRoot>/strata-control.json`.
+  - **Idle auto-stop** (`Off`, `5m`, `10m`, `15m`, `30m`, `60m`, `120m`) stops Strata centrally from the control plane once active turns across all runners reach `0` and the idle timeout elapses.
+  - **Per-instance settings**: Each Strata card (via the **Settings** button) and the **Strata Monitor** detail view let you override the `preset`, default `model` (discovered from `<strataHome>/install/*.json` or custom), and default `contextTokens` (e.g. `64k`, `128k`, `256k`, `512k`). Overrides are applied via `strata launch --model ... --max-context ...` without mutating Strata's own preset files.
+  - Preferences (`autoStartEnabled`, `idleStopMinutes`, `preset`, `model`, `contextTokens`) are persisted on the runner in `<stateRoot>/strata-control.json` (or `strata-control-<instanceId>.json` for extra fleet instances).
 - **Read-Only Binding & Sanity Verification**:
   - Inspects `launch/<preset>.choices.json`, `launch/<preset>.json`, and `install/*.json` **read-only** (never mutating Strata's files).
   - Verifies OS listening sockets (`netstat` on Windows, `ss` on Linux) plus dual loopback and LAN `/health` and `/v1/models` probes.

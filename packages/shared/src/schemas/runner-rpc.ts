@@ -198,8 +198,11 @@ export const RunnerStrataStatusSchema = z.object({
   healthOk: z.boolean(),
   modelsOk: z.boolean(),
   modelId: z.string().nullable(),
+  availableModels: z.array(z.string()).default([]),
+  configuredModel: z.string().nullable().optional(),
   contextTokens: z.number().int().positive().nullable(),
   expectedContextTokens: z.number().int().positive().nullable(),
+  configuredContextTokens: z.number().int().positive().nullable().optional(),
   freeMemoryMb: z.number().nonnegative().nullable(),
   firewallRuleOk: z.boolean().nullable(),
   autoStartEnabled: z.boolean(),
@@ -416,6 +419,8 @@ export const UpdateRunnerStrataConfigInputSchema = z.object({
   autoStartEnabled: z.boolean().optional(),
   idleStopMinutes: z.number().int().min(0).max(1440).optional(),
   preset: z.string().min(1).max(64).optional(),
+  model: z.string().trim().min(1).max(256).nullable().optional(),
+  contextTokens: z.number().int().min(1024).max(2_097_152).nullable().optional(),
   instanceId: z.string().min(1).max(64).optional(),
 });
 export type UpdateRunnerStrataConfigInput = z.infer<typeof UpdateRunnerStrataConfigInputSchema>;
@@ -1075,6 +1080,8 @@ export const ServerStrataConfigUpdateMessageSchema = z.object({
   autoStartEnabled: z.boolean().optional(),
   idleStopMinutes: z.number().int().min(0).max(1440).optional(),
   preset: z.string().min(1).max(64).optional(),
+  model: z.string().trim().min(1).max(256).nullable().optional(),
+  contextTokens: z.number().int().min(1024).max(2_097_152).nullable().optional(),
   instanceId: z.string().min(1).max(64).optional(),
 });
 

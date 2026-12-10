@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Cpu, Server } from 'lucide-react';
+import { Cpu } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type {
   CreateRunnerTokenResponse,
@@ -34,8 +34,6 @@ export interface FleetViewProps {
   onUpdateRunnerToken?: (id: string, input: RunnersPatch) => Promise<RunnerTokenDto>;
   onDeleteRunnerToken?: (id: string) => Promise<void>;
 }
-
-type FleetTab = 'strata' | 'runners';
 
 const POLL_INTERVAL_MS = 5_000;
 const MAX_SAMPLES_KEPT = 450;
@@ -207,17 +205,22 @@ export function FleetView({
   onUpdateRunnerToken,
   onDeleteRunnerToken,
 }: FleetViewProps) {
-  const [tab, setTab] = useState<FleetTab>('strata');
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const fleet = useStrataFleet(tab === 'strata');
+  const fleet = useStrataFleet(true);
+
+  const installedInstances = useMemo(
+    () => fleet.instances.filter((instance) => instance.installed),
+    [fleet.instances],
+  );
 
   const selected = useMemo(
     () =>
       selectedKey
-        ? fleet.instances.find((instance) => instanceKey(instance.runnerId, instance.instanceId) === selectedKey) ??
-          null
+        ? installedInstances.find(
+            (instance) => instanceKey(instance.runnerId, instance.instanceId) === selectedKey,
+          ) ?? null
         : null,
-    [selectedKey, fleet.instances],
+    [selectedKey, installedInstances],
   );
 
   const handleControlInstance = useCallback(
@@ -236,46 +239,38 @@ export function FleetView({
     [onUpdateRunnerStrataConfig],
   );
 
-  const tabButton = (value: FleetTab, label: string, icon: React.ReactNode) => (
-    <button
-      type="button"
-      onClick={() => setTab(value)}
-      className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
-        tab === value
-          ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-400'
-          : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-      }`}
-    >
-      {icon}
-      {label}
-    </button>
-  );
+  if (selected) {
+    return (
+      <div className="mx-auto w-full max-w-6xl space-y-4 p-3 sm:p-4">
+        <StrataMonitorDetail
+          instance={selected}
+          samples={fleet.samplesFor(selected.runnerId, selected.instanceId)}
+          requests={fleet.requests.filter(
+            (record) =>
+              record.runnerId === selected.runnerId &&
+              record.instanceId === selected.instanceId,
+          )}
+          onControl={handleControlInstance}
+          onUpdateConfig={handleUpdateInstanceConfig}
+          onBack={() => setSelectedKey(null)}
+          onRefresh={fleet.refresh}
+        />
+      </div>
+    );
+  }
 
   return (
-    <div className="mx-auto w-full max-w-6xl space-y-4 p-3 sm:p-4">
-      <div className="flex flex-wrap items-center gap-2">
-        {tabButton('strata', 'Strata', <Cpu className="h-3.5 w-3.5" />)}
-        {tabButton('runners', 'Runners', <Server className="h-3.5 w-3.5" />)}
-      </div>
-
-      {tab === 'strata' ? (
-        selected ? (
-          <StrataMonitorDetail
-            instance={selected}
-            samples={fleet.samplesFor(selected.runnerId, selected.instanceId)}
-            requests={fleet.requests.filter(
-              (record) =>
-                record.runnerId === selected.runnerId &&
-                record.instanceId === selected.instanceId,
-            )}
-            onControl={handleControlInstance}
-            onUpdateConfig={handleUpdateInstanceConfig}
-            onBack={() => setSelectedKey(null)}
-            onRefresh={fleet.refresh}
-          />
-        ) : (
+    <div className="mx-auto w-full max-w-6xl space-y-6 p-3 sm:p-4">
+      {(installedInstances.length > 0 || fleet.error) && (
+        <section aria-label="Strata Local LLM Fleet" className="space-y-3">
+          <div className="flex items-center gap-2">
+            <Cpu className="h-4 w-4 text-cyan-400" />
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+              Strata Local LLM
+            </h2>
+          </div>
           <StrataFleetOverview
-            instances={fleet.instances}
+            instances={installedInstances}
             loading={fleet.loading}
             error={fleet.error}
             latestSampleFor={fleet.latestSampleFor}
@@ -287,22 +282,20 @@ export function FleetView({
             }
             onRefresh={fleet.refresh}
           />
-        )
-      ) : (
-        <RunnersPanel
-          runners={runners}
-          latestRelease={latestRunnerRelease}
-          onToggleAccepting={onToggleRunnerAccepting}
-          onTriggerRunnerUpdate={onTriggerRunnerUpdate}
-          onControlRunnerStrata={onControlRunnerStrata}
-          onUpdateRunnerStrataConfig={onUpdateRunnerStrataConfig}
-          onRefresh={onRefreshRunners}
-          runnerTokens={runnerTokens}
-          onCreateRunnerToken={onCreateRunnerToken}
-          onUpdateRunnerToken={onUpdateRunnerToken}
-          onDeleteRunnerToken={onDeleteRunnerToken}
-        />
+        </section>
       )}
+
+      <RunnersPanel
+        runners={runners}
+        latestRelease={latestRunnerRelease}
+        onToggleAccepting={onToggleRunnerAccepting}
+        onTriggerRunnerUpdate={onTriggerRunnerUpdate}
+        onRefresh={onRefreshRunners}
+        runnerTokens={runnerTokens}
+        onCreateRunnerToken={onCreateRunnerToken}
+        onUpdateRunnerToken={onUpdateRunnerToken}
+        onDeleteRunnerToken={onDeleteRunnerToken}
+      />
     </div>
   );
 }
