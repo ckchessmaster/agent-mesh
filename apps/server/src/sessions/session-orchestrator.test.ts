@@ -1863,6 +1863,119 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     await app.close();
   });
 
+  it('auto-recovers from corrupt_state SQLite errors without penalizing provider quota (both resuming and fresh turns)', async () => {
+    let attemptCount = 0;
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      attemptCount += 1;
+      if (attemptCount === 1 || attemptCount === 3) {
+        return {
+          type: 'turn_result',
+          requestId: `req-corrupt-${attemptCount}`,
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'failed',
+          error:
+            'ERROR codex_state::sqlite: SQLite quick check detected corruption database=/root/.codex/thread_history_1.sqlite\nerror returned from database: (code: 11) database disk image is malformed',
+          errorCode: 'corrupt_state',
+          durationMs: 35,
+        };
+      }
+      return {
+        type: 'turn_result',
+        requestId: `req-ok-${attemptCount}`,
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: `Recovered cleanly on attempt ${attemptCount}.`,
+        externalSessionId: `new-thread-${attemptCount}`,
+        durationMs: 90,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    // 1. Resuming turn hits corrupt_state -> clears stale native ID, retries with handoffBrief
+    const resumingSession = await app.ctx.sessionStore.create({
+      repoId: repo.id,
+      title: 'Codex SQLite recovery (resuming)',
+      mode: 'autopilot',
+      phase: 'implement',
+      routingOverride: 'openrouter-deepseek',
+    });
+    await app.ctx.sessionStore.update(resumingSession.id, {
+      activeProviderId: 'openrouter-deepseek',
+      nativeSessionMap: { 'openrouter-deepseek': 'old-corrupt-thread-1' },
+    });
+
+    const resumingEvents: RunnerTurnEvent[] = [];
+    const unsub1 = app.ctx.sessionEventBus.subscribe(resumingSession.id, (env) =>
+      resumingEvents.push(env.event),
+    );
+    const res1 = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${resumingSession.id}/messages`,
+      headers,
+      payload: { content: 'keep going' },
+    });
+    expect(res1.statusCode).toBe(201);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(resumingSession.id);
+    unsub1();
+
+    expect(mockRunner.dispatches).toHaveLength(2);
+    expect(mockRunner.dispatches[0]!.input.externalSessionId).toBe('old-corrupt-thread-1');
+    expect(mockRunner.dispatches[1]!.input.accountId).toBe('openrouter-deepseek');
+    expect(mockRunner.dispatches[1]!.input.externalSessionId).toBeNull();
+    expect(mockRunner.dispatches[1]!.input.handoffBrief).toContain('Cross-Harness Handoff Brief');
+    expect(resumingEvents.filter((e) => e.type === 'turn_failed')).toHaveLength(0);
+    expect(resumingEvents.find((e) => e.type === 'session_notice')).toMatchObject({
+      type: 'session_notice',
+      kind: 'session_recovered',
+    });
+
+    // 2. Fresh (non-resuming) turn hits corrupt_state -> retries once cleanly on same provider
+    const freshSession = await app.ctx.sessionStore.create({
+      repoId: repo.id,
+      title: 'Codex SQLite recovery (fresh)',
+      mode: 'autopilot',
+      phase: 'implement',
+      routingOverride: 'openrouter-deepseek',
+    });
+    await app.ctx.sessionStore.update(freshSession.id, {
+      activeProviderId: 'openrouter-deepseek',
+    });
+
+    const freshEvents: RunnerTurnEvent[] = [];
+    const unsub2 = app.ctx.sessionEventBus.subscribe(freshSession.id, (env) =>
+      freshEvents.push(env.event),
+    );
+    const res2 = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${freshSession.id}/messages`,
+      headers,
+      payload: { content: 'start fresh task' },
+    });
+    expect(res2.statusCode).toBe(201);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(freshSession.id);
+    unsub2();
+
+    expect(mockRunner.dispatches).toHaveLength(4);
+    expect(mockRunner.dispatches[2]!.input.externalSessionId).toBeNull();
+    expect(mockRunner.dispatches[3]!.input.accountId).toBe('openrouter-deepseek');
+    expect(mockRunner.dispatches[3]!.input.externalSessionId).toBeNull();
+    expect(freshEvents.filter((e) => e.type === 'turn_failed')).toHaveLength(0);
+
+    // Provider health was not degraded in either case
+    const codexProvider = await app.ctx.providerStore.getById('openrouter-deepseek');
+    expect(codexProvider?.healthState).toBe('healthy');
+
+    await app.close();
+  });
+
   it('lazily rolls over merged branches on post-ship Chat edits, preserves branch on read-only Plan/QA, and supports follow-up-patch + fork routes', async () => {
     const mockRunner = new MockRunnerDispatcher();
     const app = await buildApp({

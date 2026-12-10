@@ -26,6 +26,35 @@ export function isMissingNativeSessionText(text: string | null | undefined): boo
   return MISSING_SESSION_PATTERNS.some((pattern) => pattern.test(text));
 }
 
+const CORRUPT_STATE_PATTERNS: readonly RegExp[] = [
+  /\bdatabase\s+disk\s+image\s+is\s+malformed\b/i,
+  /\bsqlite\s+quick\s+check\s+detected\s+corruption\b/i,
+  /\bsqlite(?:_corrupt|\s+error)?\b[^\n]*\b(?:corrupt(?:ed|ion)?|malformed)\b/i,
+  /\bfile\s+is\s+not\s+a\s+database\b/i,
+];
+
+export function isCorruptStateErrorText(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return CORRUPT_STATE_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+const CORRUPT_DB_PATH_RE =
+  /\bdatabase=(?:"([^"\r\n]+\.(?:sqlite3?|db))"|'([^'\r\n]+\.(?:sqlite3?|db))'|([^\s"'`]+\.(?:sqlite3?|db)))/gi;
+
+export function extractCorruptDatabasePaths(text: string | null | undefined): string[] {
+  if (!text) return [];
+  const found = new Set<string>();
+  let match: RegExpExecArray | null;
+  CORRUPT_DB_PATH_RE.lastIndex = 0;
+  while ((match = CORRUPT_DB_PATH_RE.exec(text)) !== null) {
+    const candidate = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+    if (candidate) {
+      found.add(candidate);
+    }
+  }
+  return [...found];
+}
+
 function extractHttpStatus(text: string): number | null {
   const patterns = [
     /\bhttp(?:\s+status)?\s*[:/]?\s*(401|402|403|408|429|500|502|503|504|529)\b/i,
@@ -190,6 +219,16 @@ export function classifyHarnessError(
       errorCode: 'auth_failed',
       httpStatus: detectedStatus ?? 401,
       retryable: false,
+      message,
+    };
+  }
+
+  // 5a. Corrupt local CLI SQLite state (e.g. Codex thread_history_1.sqlite malformed)
+  if (isCorruptStateErrorText(combined)) {
+    return {
+      errorCode: 'corrupt_state',
+      httpStatus: null,
+      retryable: true,
       message,
     };
   }

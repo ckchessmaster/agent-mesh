@@ -18,6 +18,7 @@ export type HarnessErrorCode =
   | 'preflight_unreachable'
   | 'auth_failed'
   | 'session_not_found'
+  | 'corrupt_state'
   | 'desktop_error'
   | 'cancelled'
   | 'process_error';
