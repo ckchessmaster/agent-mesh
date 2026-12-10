@@ -1624,3 +1624,46 @@ describe('memory schemas', () => {
     ).toBe(true);
   });
 });
+
+describe('RunnerHeartbeatMessageSchema capabilities refresh', () => {
+  it('accepts an optional refreshed capabilities snapshot', () => {
+    const now = new Date().toISOString();
+
+    const legacy = RunnerHeartbeatMessageSchema.parse({
+      type: 'runner_heartbeat',
+      runnerId: 'runner-1',
+      activeTurnIds: [],
+      timestamp: now,
+    });
+    expect(legacy.capabilities).toBeUndefined();
+
+    const refreshed = RunnerHeartbeatMessageSchema.parse({
+      type: 'runner_heartbeat',
+      runnerId: 'runner-1',
+      activeTurnIds: [],
+      capabilities: [
+        { harness: 'codex', available: true, version: 'codex-cli 0.42.0', binaryPath: 'C:\\tools\\codex.cmd' },
+        { harness: 'claude', available: false, binaryPath: null, error: 'ENOENT' },
+      ],
+      timestamp: now,
+    });
+    expect(refreshed.capabilities).toHaveLength(2);
+    expect(refreshed.capabilities?.[0]).toMatchObject({
+      harness: 'codex',
+      available: true,
+      binaryPath: 'C:\\tools\\codex.cmd',
+    });
+  });
+
+  it('rejects malformed capability entries', () => {
+    expect(() =>
+      RunnerHeartbeatMessageSchema.parse({
+        type: 'runner_heartbeat',
+        runnerId: 'runner-1',
+        activeTurnIds: [],
+        capabilities: [{ harness: 'not-a-harness', available: true }],
+        timestamp: new Date().toISOString(),
+      }),
+    ).toThrow();
+  });
+});

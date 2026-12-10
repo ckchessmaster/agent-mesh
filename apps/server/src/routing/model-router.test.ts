@@ -1145,3 +1145,54 @@ describe('selectProvider per-provider concurrency capacity', () => {
     expect(disabledRes.selected?.id).toBe('cloud-fallback');
   });
 });
+
+describe('selectProvider runner harness availability filtering', () => {
+  const now = new Date('2026-07-15T14:00:00Z');
+
+  it('skips providers whose harness no eligible runner supports and spills within the tier', () => {
+    const providers = buildStandardProviders();
+    const selection = selectProvider({
+      policy: clonePolicy(),
+      providers,
+      mode: 'autopilot',
+      phase: 'chat',
+      availableHarnesses: new Set(['claude']),
+      now,
+    });
+    expect(selection.selected?.id).toBe('spence-qwen');
+    expect(selection.skipped).toContainEqual(
+      expect.objectContaining({ providerId: 'copilot', reason: 'runner_missing_harness' }),
+    );
+  });
+
+  it('leaves pinned overrides unfiltered so pins surface a clear runner-constraint error', () => {
+    const providers = buildStandardProviders();
+    const selection = selectProvider({
+      policy: clonePolicy(),
+      providers,
+      mode: 'autopilot',
+      phase: 'chat',
+      routingOverride: 'copilot',
+      availableHarnesses: new Set(['claude']),
+      now,
+    });
+    expect(selection.pinnedProvider).toBe(true);
+    expect(selection.selected?.id).toBe('copilot');
+  });
+
+  it('does not filter when availableHarnesses is null (legacy runners report no capabilities)', () => {
+    const providers = buildStandardProviders();
+    const unconstrained = selectProvider({
+      policy: clonePolicy(),
+      providers,
+      mode: 'autopilot',
+      phase: 'chat',
+      availableHarnesses: null,
+      now,
+    });
+    expect(unconstrained.selected?.id).toBe('copilot');
+    expect(
+      unconstrained.skipped.filter((s) => s.reason === 'runner_missing_harness'),
+    ).toHaveLength(0);
+  });
+});

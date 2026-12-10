@@ -57,6 +57,8 @@ export function createRunnerRuntime(
           allowedWrapperBinaries: config.allowedWrapperBinaries,
           getAllowedWrapperBinaries: () =>
             daemonRef?.getEffectiveAllowedWrapperBinaries() ?? config.allowedWrapperBinaries,
+          getBinaryOverride: (harness) =>
+            daemonRef?.getHarnessBinaryPath(harness) ?? undefined,
           enableBaseUrlPreflight: true,
           playwrightHeadless: config.playwrightHeadless,
           playwrightMcpCommand: config.playwrightMcpCommand,

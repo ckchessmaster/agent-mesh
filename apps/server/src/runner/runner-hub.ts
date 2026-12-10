@@ -150,6 +150,13 @@ export interface DispatchTurnOptions {
 export interface RunnerDispatcher {
   listRunners(): RunnerConnectionInfo[];
   hasOnlineRunner(harness?: HarnessType, requiredLabels?: readonly string[]): boolean;
+  /**
+   * Union of CLI harnesses available across online, work-accepting runners
+   * matching `requiredLabels`. Returns `null` when no runner matches or when
+   * matching runners report no capabilities (older runner binaries), meaning
+   * "unknown" rather than "none" so routing stays unconstrained.
+   */
+  getAvailableHarnesses?(requiredLabels?: readonly string[]): ReadonlySet<HarnessType> | null;
   setRunnerAcceptingWork?(runnerId: string, acceptingWork: boolean): RunnerConnectionInfo | null;
   dispatchTurn(
     input: ServerDispatchTurnInput,
@@ -1255,6 +1262,10 @@ export class RunnerHub implements RunnerDispatcher {
         runner.info.cpuLoad = message.cpuLoad;
         runner.info.freeMemoryMb = message.freeMemoryMb;
         runner.info.diskFreeMb = message.diskFreeMb;
+        if (message.capabilities !== undefined) {
+          // Refreshed capability snapshot (CLIs installed after startup, etc.)
+          runner.info.capabilities = message.capabilities;
+        }
         if (message.desktopLocked !== undefined) {
           runner.info.desktopLocked = message.desktopLocked;
         }
@@ -1944,6 +1955,31 @@ export class RunnerHub implements RunnerDispatcher {
     );
   }
 
+  getAvailableHarnesses(requiredLabels?: readonly string[]): ReadonlySet<HarnessType> | null {
+    const labels = (requiredLabels ?? []).map((l) => l.trim()).filter(Boolean);
+    const matches: ConnectedRunner[] = [];
+    for (const runner of this.runners.values()) {
+      if (runner.socket.readyState !== WS_OPEN) continue;
+      // Strata-only inference hosts never receive agent turns.
+      if (runner.info.agentExecution === false) continue;
+      if (!runner.info.acceptingWork) continue;
+      // Dedicated (label-only) runners are never eligible for untagged dispatches.
+      if (runner.info.dedicated && labels.length === 0) continue;
+      if (!this.runnerHasLabels(runner, labels)) continue;
+      matches.push(runner);
+    }
+    if (matches.length === 0) return null;
+    const harnesses = new Set<HarnessType>();
+    for (const runner of matches) {
+      for (const cap of runner.info.capabilities) {
+        if (cap.available) harnesses.add(cap.harness);
+      }
+    }
+    // Older runners omit capabilities entirely: treat as unknown (null) so
+    // routing stays unconstrained instead of filtering out every provider.
+    return harnesses.size > 0 ? harnesses : null;
+  }
+
   private normalizeSelectOptions(
     harnessOrOptions?: HarnessType | SelectRunnerOptions,
   ): SelectRunnerOptions {
@@ -2072,8 +2108,20 @@ export class RunnerHub implements RunnerDispatcher {
 
     const harnessMatches = acceptingMatches.filter((r) => this.runnerHasHarness(r, opts.harness));
     if (opts.harness && harnessMatches.length === 0) {
+      const labelSuffix =
+        requiredLabels.length > 0 ? ` with labels [${requiredLabels.join(', ')}]` : '';
+      const available = new Set<HarnessType>();
+      for (const runner of acceptingMatches) {
+        for (const cap of runner.info.capabilities) {
+          if (cap.available) available.add(cap.harness);
+        }
+      }
+      const detail =
+        available.size > 0
+          ? `available harnesses on matching runner(s): [${Array.from(available).join(', ')}]`
+          : 'no CLI harnesses detected on matching runner(s)';
       return new RunnerUnavailableError(
-        `No online runner supports harness "${opts.harness}"`,
+        `No online runner supports harness "${opts.harness}"${labelSuffix} — ${detail}`,
         'missing_harness',
       );
     }

@@ -1752,6 +1752,12 @@ export class SessionOrchestrator {
       this.providerConcurrency.syncLimits(providers);
 
       const autoStartableProviderIds = computeAutoStartableProviderIds(providers);
+      // Constrain tier-routed selection to harnesses the eligible runners can
+      // actually execute (null = unconstrained: no matching runner or the
+      // runner does not report capabilities). Pinned overrides bypass this.
+      const selectionRequiredLabels = computeEffectiveRequiredLabels(project, session);
+      const availableHarnesses =
+        this.deps.runnerDispatcher.getAvailableHarnesses?.(selectionRequiredLabels) ?? null;
       const selection = selectProvider({
         policy: currentPolicy,
         providers,
@@ -1762,6 +1768,7 @@ export class SessionOrchestrator {
         dailyUsageMap,
         activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
         autoStartableProviderIds,
+        availableHarnesses,
         now,
       });
 
@@ -2595,6 +2602,7 @@ export class SessionOrchestrator {
           err.reason &&
           (err.reason === 'missing_labels' ||
             err.reason === 'not_accepting_work' ||
+            err.reason === 'missing_harness' ||
             err.reason === 'insufficient_disk')
         ) {
           await this.handleUnrecoverableFailure(

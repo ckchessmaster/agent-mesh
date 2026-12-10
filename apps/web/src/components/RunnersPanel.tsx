@@ -4,6 +4,7 @@ import {
   DEFAULT_POOLED_RUNNER_PRIORITY,
   isNewerVersion,
 } from '@agentmesh/shared';
+import type { HarnessType, RunnerCapability } from '@agentmesh/shared';
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -53,6 +54,63 @@ export interface RunnersPanelProps {
   ) => Promise<RunnerTokenDto>;
   onDeleteRunnerToken?: (id: string) => Promise<void>;
   initialRevealedToken?: { name: string; token: string } | null;
+}
+
+const HARNESS_BADGE_ORDER: readonly HarnessType[] = ['claude', 'codex', 'copilot', 'agy'];
+
+/**
+ * Compact row of CLI harness badges for a runner card: green for harnesses
+ * whose CLI was detected (tooltip shows version + binary path), muted for
+ * missing ones, plus an amber warning when none were detected at all.
+ */
+function RunnerCapabilityBadges({
+  capabilities,
+}: {
+  capabilities: readonly RunnerCapability[];
+}) {
+  const available = new Map<HarnessType, RunnerCapability>();
+  for (const cap of capabilities) {
+    if (cap.available) available.set(cap.harness, cap);
+  }
+  return (
+    <span
+      className="inline-flex flex-wrap items-center gap-1"
+      title="CLI harnesses detected on this runner"
+    >
+      {HARNESS_BADGE_ORDER.map((harness) => {
+        const cap = available.get(harness);
+        return cap ? (
+          <span
+            key={harness}
+            className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300"
+            title={
+              [cap.version, cap.binaryPath].filter(Boolean).join(' — ') ||
+              `${harness} CLI available`
+            }
+          >
+            {harness}
+          </span>
+        ) : (
+          <span
+            key={harness}
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] opacity-60"
+            title={`${harness} CLI not detected on this runner`}
+          >
+            {harness}
+          </span>
+        );
+      })}
+      {available.size === 0 && (
+        <span
+          className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
+          title="No CLI harness (claude, codex, copilot, agy) was detected on this runner — install one so it can accept agent turns"
+        >
+          <AlertTriangle className="h-2.5 w-2.5" />
+          No CLI harnesses detected
+        </span>
+      )}
+    </span>
+  );
 }
 
 const ACTIVE_UPDATE_STATES = new Set([
@@ -508,6 +566,9 @@ export function RunnersPanel({
                             </span>
                           )}
                         </span>
+                      )}
+                      {runner.agentExecution !== false && (
+                        <RunnerCapabilityBadges capabilities={runner.capabilities ?? []} />
                       )}
                     </div>
 

@@ -2113,6 +2113,80 @@ describe('UI component render checks', () => {
     );
   });
 
+  it('renders RunnersPanel CLI harness capability badges and the zero-harness warning', () => {
+    const runners: RunnerDto[] = [
+      {
+        runnerId: 'win-cli-01',
+        hostname: 'DESKTOP-CLI',
+        platform: 'win32',
+        version: '3.6.3',
+        role: 'local',
+        labels: ['windows'],
+        priority: 100,
+        dedicated: false,
+        agentExecution: true,
+        acceptingWork: true,
+        capabilities: [
+          {
+            harness: 'claude',
+            available: true,
+            version: 'claude 2.0.9',
+            binaryPath: 'C:\\\\Users\\\\chris\\\\AppData\\\\Roaming\\\\npm\\\\claude.cmd',
+          },
+          { harness: 'codex', available: false, binaryPath: null },
+        ],
+        activeTurnIds: [],
+        connectedAt: '2026-12-01T00:00:00.000Z',
+        lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+        strataInstances: [],
+      },
+      {
+        runnerId: 'win-no-cli-01',
+        hostname: 'DESKTOP-NOCLI',
+        platform: 'win32',
+        version: '3.6.3',
+        role: 'local',
+        labels: ['windows'],
+        priority: 100,
+        dedicated: false,
+        agentExecution: true,
+        acceptingWork: true,
+        capabilities: [],
+        activeTurnIds: [],
+        connectedAt: '2026-12-01T00:00:00.000Z',
+        lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+        strataInstances: [],
+      },
+      {
+        runnerId: 'strata-only-01',
+        hostname: 'CHRIS-DESKTOP',
+        platform: 'win32',
+        version: '3.6.3',
+        role: 'local',
+        labels: ['windows'],
+        priority: 100,
+        dedicated: false,
+        agentExecution: false,
+        acceptingWork: true,
+        capabilities: [],
+        activeTurnIds: [],
+        connectedAt: '2026-12-01T00:00:00.000Z',
+        lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+        strataInstances: [],
+      },
+    ];
+
+    const html = renderToStaticMarkup(<RunnersPanel runners={runners} />);
+    // Detected harnesses render a badge with version + binary path tooltip.
+    expect(html).toContain('claude 2.0.9');
+    expect(html).toContain('claude.cmd');
+    // A runner with zero detected harnesses shows the amber warning...
+    expect(html).toContain('No CLI harnesses detected');
+    // ...while Strata-only (inference-only) runners skip capability badges entirely.
+    const strataOnlyCard = html.split('strata-only-01')[1] ?? '';
+    expect(strataOnlyCard).not.toContain('No CLI harnesses detected');
+  });
+
   it('renders RunnersPanel token label overrides, SideDrawer computerUse toggle + screenshot viewer, and ChatView screenshot gallery', () => {
     const runnersHtml = renderToStaticMarkup(
       <RunnersPanel
