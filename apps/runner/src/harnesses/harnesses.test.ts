@@ -859,6 +859,61 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(isProcessAlive(grandchildPid)).toBe(false);
   });
 
+  it('drops post-cancel artifact extraction and trailing events emitted while killing the subprocess', async () => {
+    const stubCancelledWriter = await writeStubCli(
+      binDir,
+      'cancelled-spec-writer',
+      `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const specDir = path.join(process.cwd(), '.agentmesh');
+      fs.mkdirSync(specDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(specDir, 'spec.md'),
+        '# Cancelled Spec\\n\\nwritten mid-turn\\n',
+      );
+      process.stdout.write(JSON.stringify({ type: 'system', session_id: 'cancelled-sess' }) + '\\n');
+      setInterval(() => {}, 1000);
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stubCancelledWriter },
+      killGraceMs: 250,
+    });
+
+    const controller = new AbortController();
+    const events: RunnerTurnEvent[] = [];
+    const turnPromise = executor.executeTurn(
+      makeTurnRequest(worktreeDir, { harness: 'claude' }),
+      (e) => events.push(e),
+      controller.signal,
+    );
+
+    // Wait until the stub wrote spec.md into the worktree
+    const specFile = path.join(worktreeDir, '.agentmesh', 'spec.md');
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      try {
+        await fs.access(specFile);
+        break;
+      } catch {
+        // Keep waiting
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    controller.abort('User clicked stop');
+    const result = await turnPromise;
+
+    expect(result.status).toBe('cancelled');
+    // The terminal turn_cancelled event still goes out, but the artifact
+    // extraction that runs after the kill is suppressed for cancelled turns.
+    expect(events.some((e) => e.type === 'turn_cancelled')).toBe(true);
+    expect(events.some((e) => e.type === 'artifact_updated')).toBe(false);
+  });
+
   it('detects newly created & updated .agentmesh/spec.md living artifacts and emits artifact_updated', async () => {
     const stubSpecWriter = await writeStubCli(
       binDir,

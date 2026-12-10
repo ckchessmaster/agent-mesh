@@ -355,6 +355,159 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     expect(daemon.activeTurnCount).toBe(0);
   });
 
+  it('short-circuits a dispatch_turn whose cancel arrived before dispatch without spawning', async () => {
+    let executorCalled = false;
+    const executor: TurnExecutor = {
+      async executeTurn() {
+        executorCalled = true;
+        return { status: 'completed', finalText: 'should never run' };
+      },
+    };
+
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-early-cancel',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      turnExecutor: executor,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    // cancel_turn arrives BEFORE dispatch_turn (server race)
+    server.sendToLatest({
+      type: 'cancel_turn',
+      requestId: 'req-cancel-early',
+      sessionId: 'sess-1',
+      turnId: 'turn-early',
+      reason: 'User clicked stop',
+    });
+    // Small gap so the cancel is processed first
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    server.sendToLatest(makeDispatchTurn({ requestId: 'req-dispatch-early', turnId: 'turn-early' }));
+
+    const result = await server.waitForMessage(
+      'turn_result',
+      (m) => m.turnId === 'turn-early',
+    );
+    expect(result.status).toBe('cancelled');
+    expect(result.errorCode).toBe('TURN_CANCELLED');
+    expect(result.durationMs).toBe(0);
+    expect(executorCalled).toBe(false);
+    expect(daemon.activeTurnCount).toBe(0);
+  });
+
+  it('drops trailing turn events emitted after cancellation before sending them over WS', async () => {
+    let abortSignal: AbortSignal | null = null;
+    let startedResolve!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+
+    const executor: TurnExecutor = {
+      async executeTurn(req: TurnExecutionRequest, onEvent: TurnEventCallback, signal) {
+        abortSignal = signal;
+        startedResolve();
+        // Keep "running" until the server cancels
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) {
+            resolve();
+            return;
+          }
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        // Trailing stdout-flush events emitted while the process is killed
+        onEvent({
+          type: 'assistant_delta',
+          sessionId: req.sessionId,
+          turnId: req.turnId,
+          delta: 'trailing after cancel',
+          timestamp: new Date().toISOString(),
+        });
+        onEvent({
+          type: 'tool_call',
+          sessionId: req.sessionId,
+          turnId: req.turnId,
+          toolCallId: 'tc-late',
+          toolName: 'bash',
+          timestamp: new Date().toISOString(),
+        });
+        return { status: 'cancelled', error: 'Stopped by user' };
+      },
+    };
+
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-trailing',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      turnExecutor: executor,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest(makeDispatchTurn({ requestId: 'req-trailing', turnId: 'turn-trailing' }));
+    await started;
+    expect(abortSignal).not.toBeNull();
+
+    server.sendToLatest({
+      type: 'cancel_turn',
+      requestId: 'req-cancel-trailing',
+      sessionId: 'sess-1',
+      turnId: 'turn-trailing',
+      reason: 'User clicked stop',
+    });
+
+    const result = await server.waitForMessage(
+      'turn_result',
+      (m) => m.turnId === 'turn-trailing',
+    );
+    expect(result.status).toBe('cancelled');
+
+    // Give the (dropped) trailing events a chance to arrive
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const trailingDeltas = server.messages.filter(
+      (m) =>
+        m.type === 'turn_event' &&
+        m.event.type === 'assistant_delta' &&
+        'delta' in m.event &&
+        (m.event as { delta?: string }).delta === 'trailing after cancel',
+    );
+    const trailingToolCalls = server.messages.filter(
+      (m) =>
+        m.type === 'turn_event' &&
+        m.event.type === 'tool_call' &&
+        m.event.toolCallId === 'tc-late',
+    );
+    expect(trailingDeltas).toHaveLength(0);
+    expect(trailingToolCalls).toHaveLength(0);
+    // The terminal turn_cancelled event still goes out
+    expect(
+      server.messages.some(
+        (m) => m.type === 'turn_event' && m.event.type === 'turn_cancelled',
+      ),
+    ).toBe(true);
+  });
+
   it('reconnects automatically with backoff after server disconnects socket', async () => {
     const config = loadRunnerConfig({
       SERVER_WS_URL: server.url,

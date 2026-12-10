@@ -3938,3 +3938,596 @@ describe('Per-provider max concurrency (queueing, spillover, cancellation)', () 
     await app.close();
   });
 });
+
+describe('Manual cancel lifecycle (no failover, queue clearing, send-now)', () => {
+  const headers = { authorization: 'Bearer test-api-key' };
+
+  function createGate() {
+    let release!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return { promise, release };
+  }
+
+  async function fetchSessionDetail(
+    app: Awaited<ReturnType<typeof buildApp>>,
+    sessionId: string,
+  ): Promise<any> {
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    expect(res.statusCode).toBe(200);
+    return res.json();
+  }
+
+  async function waitForDispatchCount(
+    mockRunner: MockRunnerDispatcher,
+    count: number,
+  ): Promise<void> {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && mockRunner.dispatches.length < count) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  it('never fails over or penalizes a provider when a manually cancelled turn reports failure afterwards', async () => {
+    const gate = createGate();
+    let dispatched!: () => void;
+    const dispatchedPromise = new Promise<void>((resolve) => {
+      dispatched = resolve;
+    });
+
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      dispatched();
+      // The runner keeps working while the user clicks Stop, then reports a
+      // disconnect-style 503 for the cancelled turn.
+      await gate.promise;
+      return {
+        type: 'turn_result',
+        requestId: 'req-late-fail',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'failed',
+        error: 'stream disconnected',
+        errorCode: 'service_unavailable',
+        httpStatus: 503,
+        durationMs: 15,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Cancel mid-turn',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'spence-qwen',
+        initialMessage: 'Long task',
+      },
+    });
+    expect(sessRes.statusCode).toBe(201);
+    const sessionId = sessRes.json().session.id;
+    await dispatchedPromise;
+    expect(mockRunner.dispatches[0]!.input.accountId).toBe('spence-qwen');
+
+    const events: RunnerTurnEvent[] = [];
+    const unsub = app.ctx.sessionEventBus.subscribe(sessionId, (env) => events.push(env.event));
+
+    const cancelRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/cancel`,
+      headers,
+      payload: { reason: 'User stopped' },
+    });
+    expect(cancelRes.statusCode).toBe(200);
+    expect(mockRunner.cancelledTurnIds).toHaveLength(1);
+
+    // The runner reports a 503 failure for the already-cancelled turn.
+    gate.release();
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    unsub();
+
+    // Zero failover hops: no re-dispatch, no failover_notice, no turn_failed.
+    expect(mockRunner.dispatches).toHaveLength(1);
+    expect(mockRunner.cancelledTurnIds).toHaveLength(1);
+    expect(events.some((e) => e.type === 'failover_notice')).toBe(false);
+    expect(events.some((e) => e.type === 'turn_failed')).toBe(false);
+    expect(events.some((e) => e.type === 'turn_cancelled')).toBe(true);
+
+    const detail = await fetchSessionDetail(app, sessionId);
+    expect(detail.session.status).toBe('idle');
+
+    // Provider quota health stays untouched: no cooldown, no 503 streak.
+    const provider = await app.ctx.providerStore.getById('spence-qwen');
+    expect(provider).not.toBeNull();
+    expect(provider!.cooldownUntil).toBeNull();
+    expect(app.ctx.quotaHealth.getConsecutive503Count('spence-qwen')).toBe(0);
+
+    await app.close();
+  });
+
+  it('suppresses trailing runner events emitted after cancellation', async () => {
+    const gate = createGate();
+    let dispatched!: () => void;
+    const dispatchedPromise = new Promise<void>((resolve) => {
+      dispatched = resolve;
+    });
+
+    const mockRunner = new MockRunnerDispatcher(async (input, opts) => {
+      dispatched();
+      await gate.promise;
+      // Trailing events flushed while the CLI subprocess is being killed
+      await opts?.onEvent?.({
+        type: 'assistant_delta',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: new Date().toISOString(),
+        delta: 'trailing text after cancel',
+      });
+      await opts?.onEvent?.({
+        type: 'tool_call',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        timestamp: new Date().toISOString(),
+        toolCallId: 'tc-late',
+        toolName: 'bash',
+        input: { cmd: 'late' },
+      });
+      return {
+        type: 'turn_result',
+        requestId: 'req-late',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'cancelled',
+        errorCode: 'cancelled',
+        durationMs: 5,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Trailing events',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'spence-qwen',
+        initialMessage: 'Task with trailing output',
+      },
+    });
+    const sessionId = sessRes.json().session.id;
+    await dispatchedPromise;
+
+    const events: RunnerTurnEvent[] = [];
+    const unsub = app.ctx.sessionEventBus.subscribe(sessionId, (env) => events.push(env.event));
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/cancel`,
+      headers,
+      payload: {},
+    });
+    gate.release();
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    unsub();
+
+    expect(events.some((e) => e.type === 'assistant_delta')).toBe(false);
+    expect(events.some((e) => e.type === 'tool_call')).toBe(false);
+    expect(events.some((e) => e.type === 'turn_cancelled')).toBe(true);
+
+    const detail = await fetchSessionDetail(app, sessionId);
+    expect(detail.session.status).toBe('idle');
+    // No assistant message persisted for the cancelled turn
+    expect(detail.messages.some((m: { role: string }) => m.role === 'assistant')).toBe(false);
+
+    await app.close();
+  });
+
+  it('clears pending queued prompts on manual stop and leaves an active ship run untouched', async () => {
+    const gate = createGate();
+    let dispatched!: () => void;
+    const dispatchedPromise = new Promise<void>((resolve) => {
+      dispatched = resolve;
+    });
+
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      dispatched();
+      await gate.promise;
+      return {
+        type: 'turn_result',
+        requestId: 'req-gated',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'cancelled',
+        errorCode: 'cancelled',
+        durationMs: 5,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Clear queue on stop',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'spence-qwen',
+        initialMessage: 'Running task',
+      },
+    });
+    const sessionId = sessRes.json().session.id;
+    await dispatchedPromise;
+
+    // Queue two steering prompts while the turn is running
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Queued one' },
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Queued two' },
+    });
+    let detail = await fetchSessionDetail(app, sessionId);
+    expect(detail.session.queuedPrompts).toHaveLength(2);
+
+    // Create an active ship run for the same session
+    const shipRun = await app.ctx.shipStore.create({
+      sessionId,
+      branchName: 'agentmesh/ship-cancel-test',
+      status: 'pr_open',
+    });
+    expect(shipRun.status).toBe('pr_open');
+
+    const cancelRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/cancel`,
+      headers,
+      payload: { reason: 'User stopped' },
+    });
+    expect(cancelRes.statusCode).toBe(200);
+    expect(cancelRes.json().session.queuedPrompts).toHaveLength(0);
+    expect(cancelRes.json().session.status).toBe('idle');
+
+    gate.release();
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    detail = await fetchSessionDetail(app, sessionId);
+    expect(detail.session.queuedPrompts).toHaveLength(0);
+    expect(detail.session.status).toBe('idle');
+
+    // The ship run is untouched: only POST /ship/cancel may cancel it.
+    const untouched = await app.ctx.shipStore.getById(shipRun.id);
+    expect(untouched?.status).toBe('pr_open');
+
+    // Only the original turn dispatched; queued prompts were dropped, not run
+    expect(mockRunner.dispatches).toHaveLength(1);
+
+    await app.close();
+  });
+
+  it('runs a follow-up message cleanly when sent while a cancelled turn is still tearing down', async () => {
+    const gate = createGate();
+    let dispatched!: () => void;
+    const dispatchedPromise = new Promise<void>((resolve) => {
+      dispatched = resolve;
+    });
+
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      dispatched();
+      await gate.promise;
+      return {
+        type: 'turn_result',
+        requestId: 'req-teardown',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'cancelled',
+        errorCode: 'cancelled',
+        durationMs: 5,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Teardown race',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'spence-qwen',
+        initialMessage: 'First task',
+      },
+    });
+    const sessionId = sessRes.json().session.id;
+    await dispatchedPromise;
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/cancel`,
+      headers,
+      payload: {},
+    });
+
+    // Send a follow-up immediately while the cancelled run is still in-flight
+    const followUpPromise = app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Second task' },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    gate.release();
+    const followUpRes = await followUpPromise;
+
+    // The follow-up must start a fresh turn, not strand itself in queuedPrompts
+    expect(followUpRes.statusCode).toBe(201);
+    expect(followUpRes.json().queued).toBe(false);
+    expect(followUpRes.json().turnId).toBeTruthy();
+
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    await waitForDispatchCount(mockRunner, 2);
+
+    expect(mockRunner.dispatches).toHaveLength(2);
+    expect(mockRunner.dispatches[1]!.input.prompt).toContain('Second task');
+
+    const detail = await fetchSessionDetail(app, sessionId);
+    expect(detail.session.queuedPrompts).toHaveLength(0);
+    expect(detail.session.status).toBe('idle');
+
+    await app.close();
+  });
+
+  it('send-now interrupts the active turn without failover, runs the target prompt without duplicating it, and preserves FIFO order', async () => {
+    const gate = createGate();
+    let dispatched!: () => void;
+    const dispatchedPromise = new Promise<void>((resolve) => {
+      dispatched = resolve;
+    });
+
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      if (input.prompt.includes('First task')) {
+        dispatched();
+        await gate.promise;
+      }
+      return {
+        type: 'turn_result',
+        requestId: 'req-send-now',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'done',
+        durationMs: 5,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Send now',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'spence-qwen',
+        initialMessage: 'First task',
+      },
+    });
+    const sessionId = sessRes.json().session.id;
+    await dispatchedPromise;
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Queued B' },
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Queued C' },
+    });
+
+    let detail = await fetchSessionDetail(app, sessionId);
+    const queued = detail.session.queuedPrompts as Array<{ id: string; content: string }>;
+    expect(queued.map((q) => q.content)).toEqual(['Queued B', 'Queued C']);
+    const promptC = queued[1]!.id;
+
+    const events: RunnerTurnEvent[] = [];
+    const unsub = app.ctx.sessionEventBus.subscribe(sessionId, (env) => events.push(env.event));
+
+    // Fire send-now for the *second* queued prompt; it must interrupt the
+    // running turn (which is still gated) before it can proceed.
+    const sendNowPromise = app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/queued-prompts/${promptC}/send-now`,
+      headers,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    gate.release();
+    const sendNowRes = await sendNowPromise;
+    unsub();
+
+    expect(sendNowRes.statusCode).toBe(202);
+    const body = sendNowRes.json();
+    expect(body.interruptedPreviousTurn).toBe(true);
+    expect(body.turnId).toBeTruthy();
+    expect(body.session.status).toBe('running');
+
+    // The interrupted turn was cancelled, never failed over
+    expect(mockRunner.cancelledTurnIds).toHaveLength(1);
+    expect(events.some((e) => e.type === 'failover_notice')).toBe(false);
+
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    await waitForDispatchCount(mockRunner, 3);
+
+    // Dispatch order: First (interrupted), C (sent now), then B drained FIFO
+    expect(mockRunner.dispatches.map((d) => d.input.prompt)).toEqual([
+      'First task',
+      'Queued C',
+      'Queued B',
+    ]);
+
+    detail = await fetchSessionDetail(app, sessionId);
+    expect(detail.session.queuedPrompts).toHaveLength(0);
+    expect(detail.session.status).toBe('idle');
+
+    // The user message for "Queued C" is persisted exactly once (no duplicate)
+    const cMessages = detail.messages.filter(
+      (m: { role: string; content: string }) => m.role === 'user' && m.content.includes('Queued C'),
+    );
+    expect(cMessages).toHaveLength(1);
+
+    await app.close();
+  });
+
+  it('DELETE /api/sessions/:id/queued-prompts/:promptId removes only that item and 404s otherwise', async () => {
+    const gate = createGate();
+    let dispatched!: () => void;
+    const dispatchedPromise = new Promise<void>((resolve) => {
+      dispatched = resolve;
+    });
+
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      dispatched();
+      await gate.promise;
+      return {
+        type: 'turn_result',
+        requestId: 'req-del',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'cancelled',
+        errorCode: 'cancelled',
+        durationMs: 5,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Remove queued',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'spence-qwen',
+        initialMessage: 'Running task',
+      },
+    });
+    const sessionId = sessRes.json().session.id;
+    await dispatchedPromise;
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Queued one' },
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Queued two' },
+    });
+
+    let detail = await fetchSessionDetail(app, sessionId);
+    const queued = detail.session.queuedPrompts as Array<{ id: string; content: string }>;
+    expect(queued.map((q) => q.content)).toEqual(['Queued one', 'Queued two']);
+
+    const delRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/sessions/${sessionId}/queued-prompts/${queued[0]!.id}`,
+      headers,
+    });
+    expect(delRes.statusCode).toBe(200);
+    expect(delRes.json().removed).toBe(true);
+    expect(delRes.json().session.queuedPrompts.map((q: { content: string }) => q.content)).toEqual([
+      'Queued two',
+    ]);
+
+    // Deleting the same prompt again 404s; unknown session 404s
+    const delAgain = await app.inject({
+      method: 'DELETE',
+      url: `/api/sessions/${sessionId}/queued-prompts/${queued[0]!.id}`,
+      headers,
+    });
+    expect(delAgain.statusCode).toBe(404);
+
+    const delMissingSession = await app.inject({
+      method: 'DELETE',
+      url: `/api/sessions/00000000-0000-4000-8000-000000000000/queued-prompts/whatever`,
+      headers,
+    });
+    expect(delMissingSession.statusCode).toBe(404);
+
+    // send-now for a missing prompt also 404s
+    const sendNowMissing = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/queued-prompts/does-not-exist/send-now`,
+      headers,
+    });
+    expect(sendNowMissing.statusCode).toBe(404);
+
+    gate.release();
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    // The running turn was never dispatched a second time; only "Running task"
+    expect(mockRunner.dispatches).toHaveLength(1);
+
+    await app.close();
+  });
+});

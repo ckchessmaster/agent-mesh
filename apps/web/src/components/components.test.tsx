@@ -2625,3 +2625,66 @@ describe('UI component render checks', () => {
     expect(consoleHtml).toContain('Auto-start: OFF');
   });
 });
+
+describe('ChatView queued steering prompt controls', () => {
+  it('renders Send now and discard buttons for each queued prompt', () => {
+    const html = renderToStaticMarkup(
+      <ChatView
+        session={{
+          ...sampleSession,
+          status: 'running',
+          queuedPrompts: [
+            { id: 'qp-1', content: 'Queued one', createdAt: '2026-12-01T15:00:00.000Z' },
+            { id: 'qp-2', content: 'Queued two', createdAt: '2026-12-01T15:00:01.000Z' },
+          ],
+        }}
+        repo={sampleRepo}
+        reposCount={1}
+        messages={[]}
+        streamState={createInitialStreamState()}
+        loading={false}
+        onQuickPrompt={vi.fn()}
+        onSendQueuedPromptNow={vi.fn(async () => {})}
+        onRemoveQueuedPrompt={vi.fn(async () => {})}
+        onOpenNewSession={vi.fn()}
+        onOpenNewRepo={vi.fn()}
+        onOpenBatchDispatch={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('Queued steering (2)');
+    expect(html).toContain('Queued one');
+    expect(html).toContain('Queued two');
+    expect(html).toContain('Send now');
+    expect(html).toContain('Stop the current turn and run this prompt immediately');
+    expect(html).toContain('Discard queued prompt');
+  });
+
+  it('omits the send-now/discard controls when handlers are not provided', () => {
+    const html = renderToStaticMarkup(
+      <ChatView
+        session={{
+          ...sampleSession,
+          status: 'running',
+          queuedPrompts: [
+            { id: 'qp-1', content: 'Queued one', createdAt: '2026-12-01T15:00:00.000Z' },
+          ],
+        }}
+        repo={sampleRepo}
+        reposCount={1}
+        messages={[]}
+        streamState={createInitialStreamState()}
+        loading={false}
+        onQuickPrompt={vi.fn()}
+        onOpenNewSession={vi.fn()}
+        onOpenNewRepo={vi.fn()}
+        onOpenBatchDispatch={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('Queued steering (1)');
+    expect(html).toContain('Queued one');
+    expect(html).not.toContain('Send now');
+    expect(html).not.toContain('Discard queued prompt');
+  });
+});

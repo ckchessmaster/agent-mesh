@@ -430,6 +430,12 @@ export class RunnerDaemon {
   private readonly activeTurns = new Map<string, ActiveTurnRecord>();
   private readonly activeTurnPromises = new Set<Promise<void>>();
   private readonly activeComputerUseTurnIds = new Set<string>();
+  /**
+   * Bounded TTL memory of turn ids the server cancelled, so a `cancel_turn`
+   * that arrives before its `dispatch_turn` still short-circuits the turn
+   * instead of spawning a CLI process for an already-cancelled turn.
+   */
+  private readonly recentlyCancelledTurns = new Map<string, number>();
   private readonly activeShipControllers = new Map<string, AbortController>();
   private readonly installingCompanions = new Set<string>();
   private readonly executionLocks = new Map<string, Promise<void>>();
@@ -971,6 +977,22 @@ export class RunnerDaemon {
   }
 
   private async handleDispatchTurn(message: ServerDispatchTurnMessage): Promise<void> {
+    if (this.recentlyCancelledTurns.has(message.turnId)) {
+      // The server cancelled this turn before (or while) it was dispatched:
+      // resolve immediately without preparing worktrees or spawning a CLI.
+      this.recentlyCancelledTurns.delete(message.turnId);
+      this.wsClient.send({
+        type: 'turn_result',
+        requestId: message.requestId,
+        sessionId: message.sessionId,
+        turnId: message.turnId,
+        status: 'cancelled',
+        errorCode: 'TURN_CANCELLED',
+        durationMs: 0,
+      });
+      return;
+    }
+
     if (this.drainingForUpdate) {
       this.wsClient.send({
         type: 'turn_result',
@@ -1053,6 +1075,10 @@ export class RunnerDaemon {
     const onEvent: TurnEventCallback = (event) => {
       if (event.type === 'turn_cancelled') {
         emittedCancelledEvent = true;
+      } else if (controller.signal.aborted) {
+        // Drop trailing events emitted while the CLI subprocess is being
+        // killed so nothing re-enters the stream after cancellation.
+        return;
       }
       this.wsClient.send({
         type: 'turn_event',
@@ -1347,11 +1373,36 @@ export class RunnerDaemon {
   }
 
   private handleCancelTurn(message: ServerCancelTurnMessage): void {
+    // Remember the cancellation even when the turn has not been dispatched
+    // (or not yet registered) so `handleDispatchTurn` can short-circuit it.
+    this.rememberCancelledTurn(message.turnId);
     const active = this.activeTurns.get(message.turnId);
     if (!active) {
       return;
     }
     active.controller.abort(message.reason ?? 'Cancelled by server');
+  }
+
+  private static readonly CANCELLED_TURN_TTL_MS = 60_000;
+  private static readonly MAX_RECENTLY_CANCELLED_TURNS = 200;
+
+  private rememberCancelledTurn(turnId: string): void {
+    const now = Date.now();
+    for (const [id, ts] of this.recentlyCancelledTurns.entries()) {
+      if (now - ts > RunnerDaemon.CANCELLED_TURN_TTL_MS) {
+        this.recentlyCancelledTurns.delete(id);
+      }
+    }
+    if (
+      !this.recentlyCancelledTurns.has(turnId) &&
+      this.recentlyCancelledTurns.size >= RunnerDaemon.MAX_RECENTLY_CANCELLED_TURNS
+    ) {
+      const oldest = this.recentlyCancelledTurns.keys().next().value;
+      if (oldest !== undefined) {
+        this.recentlyCancelledTurns.delete(oldest);
+      }
+    }
+    this.recentlyCancelledTurns.set(turnId, now);
   }
 
   private async handleRequestDiff(message: ServerRequestDiffMessage): Promise<void> {

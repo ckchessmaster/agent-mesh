@@ -234,6 +234,14 @@ export class NoUserMessageToRetryError extends Error {
   }
 }
 
+export class QueuedPromptNotFoundError extends Error {
+  readonly statusCode = 404;
+  constructor(promptId: string) {
+    super(`Queued prompt "${promptId}" not found`);
+    this.name = 'QueuedPromptNotFoundError';
+  }
+}
+
 interface TurnWorkItem {
   turnId: string;
   prompt: string;
@@ -395,7 +403,21 @@ function buildProviderEnv(
 export class SessionOrchestrator {
   private readonly activeRuns = new Map<string, Promise<void>>();
   private readonly activeTurnIds = new Map<string, string>();
-  private readonly cancelledSessions = new Set<string>();
+  /**
+   * Per-run abort controllers: every `startBackgroundLoop()` creates a fresh
+   * controller. Once a run is cancelled its controller stays aborted forever,
+   * so a new run started right after can never inherit the cancellation (and
+   * vice versa: a cancel can never leak into an unrelated newer run).
+   */
+  private readonly activeRunAborts = new Map<string, AbortController>();
+  /** Per-turn cancellation tracking; entries are cleaned up in the `finally` of `executeSingleTurnWithFailover()`. */
+  private readonly cancelledTurnIds = new Set<string>();
+  /**
+   * Monotonic per-session cancel counter. Incremented by `cancelActiveTurn()`
+   * and re-checked after pre-loop DB awaits in the turn entry points so a
+   * cancel racing with turn startup aborts cleanly instead of running a turn.
+   */
+  private readonly cancelSeq = new Map<string, number>();
   private readonly getNow: () => Date;
   private readonly providerConcurrency: ProviderConcurrencyLimiter;
   /** Per-session abort controllers for pending provider-slot queue waits. */
@@ -513,6 +535,7 @@ export class SessionOrchestrator {
   }
 
   async sendMessage(sessionId: string, input: SendMessageInput): Promise<SendMessageResult> {
+    const cancelSeqAtStart = this.cancelSeq.get(sessionId) ?? 0;
     let session = await this.deps.sessionStore.getById(sessionId);
     if (!session) {
       throw new SessionNotFoundError(sessionId);
@@ -607,15 +630,21 @@ export class SessionOrchestrator {
 
     const effectivePrompt = `${rolloverNote}${parsedSlash.strippedPrompt}`;
 
+    // A manually cancelled run may still be tearing down (runner cleanup).
+    // Wait for it (bounded) so this prompt starts a fresh turn instead of
+    // being stranded in `queuedPrompts`.
+    await this.settleCancelledRunIfNeeded(sessionId);
+    const latestSession = (await this.deps.sessionStore.getById(sessionId)) ?? session;
+
     // Mid-flight steering: queue prompt instead of rejecting when session is running
-    if (this.activeRuns.has(sessionId) || session.status === 'running') {
+    if (this.activeRuns.has(sessionId) || latestSession.status === 'running') {
       const updated =
         (await this.deps.sessionStore.enqueuePrompt(sessionId, {
           id: randomUUID(),
           content: effectivePrompt,
           attachments,
           createdAt: this.getNow().toISOString(),
-        })) ?? session;
+        })) ?? latestSession;
 
       return {
         message,
@@ -630,7 +659,20 @@ export class SessionOrchestrator {
     const runningSession =
       (await this.deps.sessionStore.update(sessionId, {
         status: 'running',
-      })) ?? session;
+      })) ?? latestSession;
+
+    if ((this.cancelSeq.get(sessionId) ?? 0) !== cancelSeqAtStart) {
+      // A manual cancel raced with this turn's startup: don't start the loop.
+      const idleSession =
+        (await this.deps.sessionStore.update(sessionId, { status: 'idle' })) ?? runningSession;
+      return {
+        message,
+        queued: false,
+        turnId: null,
+        session: idleSession,
+        slashCommand: parsedSlash.command,
+      };
+    }
 
     this.startBackgroundLoop(sessionId, {
       turnId,
@@ -656,6 +698,7 @@ export class SessionOrchestrator {
     sessionId: string,
     input: ExecuteAutopilotInput = {},
   ): Promise<SendMessageResult> {
+    const cancelSeqAtStart = this.cancelSeq.get(sessionId) ?? 0;
     let existing = await this.deps.sessionStore.getById(sessionId);
     if (!existing) {
       throw new SessionNotFoundError(sessionId);
@@ -711,14 +754,17 @@ export class SessionOrchestrator {
         : '[Execute in Autopilot]',
     });
 
-    if (this.activeRuns.has(sessionId) || updated.status === 'running') {
+    await this.settleCancelledRunIfNeeded(sessionId);
+    const latestSession = (await this.deps.sessionStore.getById(sessionId)) ?? updated;
+
+    if (this.activeRuns.has(sessionId) || latestSession.status === 'running') {
       const queuedSession =
         (await this.deps.sessionStore.enqueuePrompt(sessionId, {
           id: randomUUID(),
           content: fullPrompt,
           attachments: [],
           createdAt: this.getNow().toISOString(),
-        })) ?? updated;
+        })) ?? latestSession;
 
       return {
         message,
@@ -732,7 +778,19 @@ export class SessionOrchestrator {
     const runningSession =
       (await this.deps.sessionStore.update(sessionId, {
         status: 'running',
-      })) ?? updated;
+      })) ?? latestSession;
+
+    if ((this.cancelSeq.get(sessionId) ?? 0) !== cancelSeqAtStart) {
+      // A manual cancel raced with this turn's startup: don't start the loop.
+      const idleSession =
+        (await this.deps.sessionStore.update(sessionId, { status: 'idle' })) ?? runningSession;
+      return {
+        message,
+        queued: false,
+        turnId: null,
+        session: idleSession,
+      };
+    }
 
     this.startBackgroundLoop(sessionId, {
       turnId,
@@ -1024,6 +1082,7 @@ export class SessionOrchestrator {
     sessionId: string,
     input: { tier?: RoutingTier; routingOverride?: string | null } = {},
   ): Promise<{ session: SessionDto; turnId: string | null; queued: boolean }> {
+    const cancelSeqAtStart = this.cancelSeq.get(sessionId) ?? 0;
     const existing = await this.deps.sessionStore.getById(sessionId);
     if (!existing) {
       throw new SessionNotFoundError(sessionId);
@@ -1067,14 +1126,17 @@ export class SessionOrchestrator {
         ...modePatch,
       })) ?? existing;
 
-    if (this.activeRuns.has(sessionId) || updated.status === 'running') {
+    await this.settleCancelledRunIfNeeded(sessionId);
+    const latestSession = (await this.deps.sessionStore.getById(sessionId)) ?? updated;
+
+    if (this.activeRuns.has(sessionId) || latestSession.status === 'running') {
       const queuedSession =
         (await this.deps.sessionStore.enqueuePrompt(sessionId, {
           id: randomUUID(),
           content: effectivePrompt,
           attachments,
           createdAt: this.getNow().toISOString(),
-        })) ?? updated;
+        })) ?? latestSession;
 
       return {
         session: queuedSession,
@@ -1087,7 +1149,18 @@ export class SessionOrchestrator {
     const runningSession =
       (await this.deps.sessionStore.update(sessionId, {
         status: 'running',
-      })) ?? updated;
+      })) ?? latestSession;
+
+    if ((this.cancelSeq.get(sessionId) ?? 0) !== cancelSeqAtStart) {
+      // A manual cancel raced with this turn's startup: don't start the loop.
+      const idleSession =
+        (await this.deps.sessionStore.update(sessionId, { status: 'idle' })) ?? runningSession;
+      return {
+        session: idleSession,
+        turnId: null,
+        queued: false,
+      };
+    }
 
     this.startBackgroundLoop(sessionId, {
       turnId,
@@ -1103,22 +1176,34 @@ export class SessionOrchestrator {
     };
   }
 
-  async cancelActiveTurn(sessionId: string, reason = 'Cancelled by user'): Promise<{
+  async cancelActiveTurn(
+    sessionId: string,
+    reason = 'Cancelled by user',
+    options: { clearQueuedPrompts?: boolean } = {},
+  ): Promise<{
     cancelled: boolean;
     session: SessionDto;
   }> {
+    const { clearQueuedPrompts = true } = options;
     const existing = await this.deps.sessionStore.getById(sessionId);
     if (!existing) {
       throw new SessionNotFoundError(sessionId);
     }
 
-    this.cancelledSessions.add(sessionId);
-    // Abort any pending provider-concurrency queue wait immediately
+    // Signal any turn-startup races and abort the current run (per-run
+    // controller: never leaks into a subsequently started run) plus any
+    // pending provider-concurrency queue wait.
+    this.cancelSeq.set(sessionId, (this.cancelSeq.get(sessionId) ?? 0) + 1);
+    this.activeRunAborts.get(sessionId)?.abort();
     this.slotWaitAborts.get(sessionId)?.abort();
     const activeTurnId = this.activeTurnIds.get(sessionId);
     let cancelled = false;
 
     if (activeTurnId) {
+      // Track the cancelled turn id so late runner events/results for it are
+      // normalized instead of triggering failover.
+      this.cancelledTurnIds.add(activeTurnId);
+      this.pruneCancelledTurnIds();
       cancelled = await this.deps.runnerDispatcher.cancelTurn({
         sessionId,
         turnId: activeTurnId,
@@ -1127,9 +1212,12 @@ export class SessionOrchestrator {
     }
 
     const updated =
-      (await this.deps.sessionStore.update(sessionId, {
-        status: 'idle',
-      })) ?? existing;
+      (await this.deps.sessionStore.update(
+        sessionId,
+        clearQueuedPrompts
+          ? { status: 'idle', queuedPrompts: [] }
+          : { status: 'idle' },
+      )) ?? existing;
 
     this.deps.eventBus.publish(sessionId, {
       type: 'turn_cancelled',
@@ -1140,6 +1228,121 @@ export class SessionOrchestrator {
     });
 
     return { cancelled: cancelled || Boolean(activeTurnId), session: updated };
+  }
+
+  /**
+   * Removes a single queued steering prompt, preserving the FIFO order of any
+   * remaining queued items.
+   */
+  async removeQueuedPrompt(
+    sessionId: string,
+    promptId: string,
+  ): Promise<{ removed: boolean; session: SessionDto | null }> {
+    const existing = await this.deps.sessionStore.getById(sessionId);
+    if (!existing) {
+      throw new SessionNotFoundError(sessionId);
+    }
+    const result = await this.deps.sessionStore.removeQueuedPrompt(sessionId, promptId);
+    if (!result.item) {
+      throw new QueuedPromptNotFoundError(promptId);
+    }
+    return { removed: true, session: result.session };
+  }
+
+  /**
+   * Interrupts the active turn (if any) and immediately runs a specific queued
+   * steering prompt. Remaining queued prompts keep their FIFO order and will
+   * drain after this turn completes. The user message for the queued prompt is
+   * already persisted, so no duplicate message is appended here.
+   */
+  async sendQueuedPromptNow(
+    sessionId: string,
+    promptId: string,
+  ): Promise<{
+    session: SessionDto;
+    turnId: string;
+    interruptedPreviousTurn: boolean;
+  }> {
+    const existing = await this.deps.sessionStore.getById(sessionId);
+    if (!existing) {
+      throw new SessionNotFoundError(sessionId);
+    }
+
+    const removed = await this.deps.sessionStore.removeQueuedPrompt(sessionId, promptId);
+    if (!removed.item) {
+      throw new QueuedPromptNotFoundError(promptId);
+    }
+    const item = removed.item;
+
+    const hasActiveRun = this.activeRuns.has(sessionId);
+    const interruptible =
+      hasActiveRun || existing.status === 'running' || existing.status === 'queued';
+    let interruptedPreviousTurn = false;
+    if (interruptible) {
+      interruptedPreviousTurn = true;
+      await this.cancelActiveTurn(sessionId, 'Interrupted to send queued prompt now', {
+        clearQueuedPrompts: false,
+      });
+      // Ensure the worktree & CLI session are free before starting the new turn.
+      await this.awaitCancelledRunTeardown(sessionId);
+    }
+
+    const turnId = randomUUID();
+    const runningSession =
+      (await this.deps.sessionStore.update(sessionId, {
+        status: 'running',
+      })) ??
+      removed.session ??
+      existing;
+
+    this.startBackgroundLoop(sessionId, {
+      turnId,
+      prompt: item.content,
+      attachments: item.attachments ?? [],
+    });
+
+    return { session: runningSession, turnId, interruptedPreviousTurn };
+  }
+
+  private pruneCancelledTurnIds(maxEntries = 200): void {
+    if (this.cancelledTurnIds.size <= maxEntries) return;
+    const excess = this.cancelledTurnIds.size - maxEntries;
+    let removed = 0;
+    for (const turnId of this.cancelledTurnIds) {
+      if (removed >= excess) break;
+      this.cancelledTurnIds.delete(turnId);
+      removed += 1;
+    }
+  }
+
+  /**
+   * When a manually cancelled run is still finishing runner cleanup, awaits
+   * its teardown (bounded) so follow-up sends can start a fresh turn instead
+   * of stranding the prompt in `queuedPrompts`.
+   */
+  async awaitCancelledRunTeardown(sessionId: string, timeoutMs = 5_000): Promise<void> {
+    const pending = this.activeRuns.get(sessionId);
+    if (!pending) return;
+    const runAbort = this.activeRunAborts.get(sessionId);
+    if (!runAbort?.signal.aborted) return;
+
+    let timer: NodeJS.Timeout | undefined;
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    });
+    try {
+      await Promise.race([pending.catch(() => undefined), timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async settleCancelledRunIfNeeded(sessionId: string): Promise<void> {
+    const pending = this.activeRuns.get(sessionId);
+    if (!pending) return;
+    const runAbort = this.activeRunAborts.get(sessionId);
+    if (!runAbort?.signal.aborted) return;
+    await this.awaitCancelledRunTeardown(sessionId);
   }
 
   async getDiff(
@@ -1215,9 +1418,11 @@ export class SessionOrchestrator {
   }
 
   private startBackgroundLoop(sessionId: string, initialWork: TurnWorkItem): void {
-    this.cancelledSessions.delete(sessionId);
-    const runPromise = this.runSessionLoop(sessionId, initialWork)
+    const runAbort = new AbortController();
+    this.activeRunAborts.set(sessionId, runAbort);
+    const runPromise: Promise<void> = this.runSessionLoop(sessionId, initialWork, runAbort)
       .catch(async (err) => {
+        if (runAbort.signal.aborted) return;
         const errorMessage = err instanceof Error ? err.message : String(err);
         const currentTurnId = this.activeTurnIds.get(sessionId) ?? initialWork.turnId;
         try {
@@ -1235,24 +1440,38 @@ export class SessionOrchestrator {
         }
       })
       .finally(() => {
+        // Only clean up when this run is still the current one for the session:
+        // a newer run may have replaced the entries while we were exiting.
         if (this.activeRuns.get(sessionId) === runPromise) {
           this.activeRuns.delete(sessionId);
+          this.activeTurnIds.delete(sessionId);
+          if (this.activeRunAborts.get(sessionId) === runAbort) {
+            this.activeRunAborts.delete(sessionId);
+          }
         }
-        this.activeTurnIds.delete(sessionId);
       });
     this.activeRuns.set(sessionId, runPromise);
   }
 
-  private async runSessionLoop(sessionId: string, firstWork: TurnWorkItem): Promise<void> {
+  private async runSessionLoop(
+    sessionId: string,
+    firstWork: TurnWorkItem,
+    runAbort: AbortController,
+  ): Promise<void> {
     let currentWork: TurnWorkItem | null = firstWork;
 
     while (currentWork) {
-      if (this.cancelledSessions.has(sessionId)) {
+      if (runAbort.signal.aborted) {
         break;
       }
 
-      const outcome = await this.executeSingleTurnWithFailover(sessionId, currentWork);
-      if (outcome !== 'completed' || this.cancelledSessions.has(sessionId)) {
+      let outcome: 'completed' | 'failed' | 'cancelled';
+      try {
+        outcome = await this.executeSingleTurnWithFailover(sessionId, currentWork, runAbort);
+      } finally {
+        this.cancelledTurnIds.delete(currentWork.turnId);
+      }
+      if (outcome !== 'completed' || runAbort.signal.aborted) {
         return;
       }
 
@@ -1269,8 +1488,10 @@ export class SessionOrchestrator {
       }
     }
 
+    if (runAbort.signal.aborted) return;
+
     const latest = await this.deps.sessionStore.getById(sessionId);
-    if (!latest || this.cancelledSessions.has(sessionId)) return;
+    if (!latest) return;
 
     const finalStatus = latest.mode === 'grill_me' ? 'waiting_user' : 'idle';
     await this.deps.sessionStore.update(sessionId, { status: finalStatus });
@@ -1302,8 +1523,14 @@ export class SessionOrchestrator {
   private async executeSingleTurnWithFailover(
     sessionId: string,
     work: TurnWorkItem,
+    runAbort: AbortController,
   ): Promise<'completed' | 'failed' | 'cancelled'> {
     this.activeTurnIds.set(sessionId, work.turnId);
+    // Strict per-run/per-turn cancellation check: the run's own abort
+    // controller (never a shared session-scoped flag) plus the turn id
+    // recorded by `cancelActiveTurn()`.
+    const isCancelled = () =>
+      runAbort.signal.aborted || this.cancelledTurnIds.has(work.turnId);
 
     const computeAutoStartableProviderIds = (
       providerList: readonly ProviderAccountDto[],
@@ -1344,7 +1571,7 @@ export class SessionOrchestrator {
     const maxFailoverHops = policy.failoverConfig.maxFailoverHops ?? 3;
 
     while (true) {
-      if (this.cancelledSessions.has(sessionId)) {
+      if (isCancelled()) {
         return 'cancelled';
       }
 
@@ -1398,7 +1625,8 @@ export class SessionOrchestrator {
 
       const queueOnCandidates = async (
         candidates: AtCapacityCandidate[],
-      ): Promise<QueuedSlot | null> => this.queueForProviderSlot(session, work, candidates);
+      ): Promise<QueuedSlot | null> =>
+        this.queueForProviderSlot(session, work, candidates, runAbort);
 
       if (selection.selected && !selection.atCapacity) {
         const lease = this.providerConcurrency.tryAcquire(
@@ -1451,6 +1679,9 @@ export class SessionOrchestrator {
       }
 
       if (!provider) {
+        if (isCancelled()) {
+          return 'cancelled';
+        }
         if (selection.pinnedProvider) {
           const parsedOverride = parseRoutingOverride(session.routingOverride);
           const overrideRef =
@@ -1524,6 +1755,9 @@ export class SessionOrchestrator {
       // released in `finally` so failover, errors, timeouts, and cancellations
       // never leak slots.
       try {
+      if (isCancelled()) {
+        return 'cancelled';
+      }
       const attemptTargetKey = formatProviderModelOverride(provider.id, effectiveModel);
       const matchedStrataRunner =
         provider.baseUrl && this.deps.runnerDispatcher.findStrataRunnerForBaseUrl
@@ -1761,6 +1995,10 @@ export class SessionOrchestrator {
           reason,
         );
 
+        if (isCancelled()) {
+          return 'cancelled';
+        }
+
         this.deps.eventBus.publish(sessionId, {
           type: 'model_switched',
           sessionId,
@@ -1799,6 +2037,10 @@ export class SessionOrchestrator {
 
       const memoryContext = await this.buildTurnMemoryContext(session, work.turnId, now);
 
+      if (isCancelled()) {
+        return 'cancelled';
+      }
+
       // Emit turn_started
       this.deps.eventBus.publish(sessionId, {
         type: 'turn_started',
@@ -1819,6 +2061,11 @@ export class SessionOrchestrator {
       let pendingText = '';
 
       const onRunnerEvent = async (event: RunnerTurnEvent) => {
+        // Once cancelled, suppress every trailing delta/tool/artifact event so
+        // nothing re-enters the stream or the session artifact store.
+        if (isCancelled()) {
+          return;
+        }
         if (
           event.type === 'assistant_delta' ||
           event.type === 'thought_delta' ||
@@ -2045,6 +2292,11 @@ export class SessionOrchestrator {
           }
         }
       } catch (err) {
+        if (isCancelled()) {
+          // Cancel raced with a dispatch rejection (e.g. runner disconnect
+          // during teardown): never treat it as a failover-eligible failure.
+          return 'cancelled';
+        }
         if (
           err instanceof RunnerUnavailableError &&
           err.reason &&
@@ -2085,7 +2337,15 @@ export class SessionOrchestrator {
         };
       }
 
-      if (result.status === 'cancelled' || this.cancelledSessions.has(sessionId)) {
+      // A cancelled turn is NEVER failover-eligible: skip quota-health
+      // penalties and retry loops entirely, regardless of how the runner
+      // reported the outcome (cancelled, failed, or disconnected mid-kill).
+      if (
+        isCancelled() ||
+        result.status === 'cancelled' ||
+        result.errorCode === 'cancelled' ||
+        result.errorCode === 'TURN_CANCELLED'
+      ) {
         const cancelledContext = this.resolveContextUsageFields(
           effectiveModel,
           provider,
@@ -2107,7 +2367,11 @@ export class SessionOrchestrator {
           outcome: 'cancelled',
           createdAt: this.getNow(),
         });
-        await this.deps.sessionStore.update(sessionId, { status: 'idle' });
+        // Only reset to idle while this run still owns the session: a newer
+        // run (e.g. "send now" for a queued prompt) must not be clobbered.
+        if (this.activeRunAborts.get(sessionId) === runAbort) {
+          await this.deps.sessionStore.update(sessionId, { status: 'idle' });
+        }
         return 'cancelled';
       }
 
@@ -2332,6 +2596,11 @@ export class SessionOrchestrator {
         // Peek next candidate so failover_notice can include target details
         const refreshedProviders = await this.deps.providerStore.list();
         this.providerConcurrency.syncLimits(refreshedProviders);
+        if (isCancelled()) {
+          // Cancelled during the post-failure provider refresh: stop before
+          // publishing any failover_notice or re-dispatching.
+          return 'cancelled';
+        }
         const peekNext = selectProvider({
           policy: currentPolicy,
           providers: refreshedProviders,
@@ -2399,6 +2668,9 @@ export class SessionOrchestrator {
       }
 
       // Unrecoverable error, pinned provider unavailable, or failover hops exhausted
+      if (isCancelled()) {
+        return 'cancelled';
+      }
       const failureDetail = result.error || result.errorCode || 'connection failed';
       const finalError =
         result.errorCode === 'preflight_unreachable' && !hasConfiguredFallback
@@ -2452,6 +2724,7 @@ export class SessionOrchestrator {
     session: SessionDto,
     work: TurnWorkItem,
     candidates: AtCapacityCandidate[],
+    runAbort: AbortController,
   ): Promise<QueuedSlot | null> {
     const controller = new AbortController();
     this.slotWaitAborts.set(session.id, controller);
@@ -2510,7 +2783,7 @@ export class SessionOrchestrator {
       this.slotWaitAborts.delete(session.id);
     }
 
-    if (this.cancelledSessions.has(session.id)) {
+    if (runAbort.signal.aborted || this.cancelledTurnIds.has(work.turnId)) {
       // Cancelled while a slot was being granted: release it and abort.
       grant.release();
       return null;

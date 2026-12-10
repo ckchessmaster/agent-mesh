@@ -761,12 +761,36 @@ export class ApiClient {
     );
   }
 
-  cancelSession(id: string, reason?: string): Promise<{ cancelled: boolean }> {
-    return this.request<{ cancelled: boolean }>(
+  cancelSession(
+    id: string,
+    reason?: string,
+  ): Promise<{ cancelled: boolean; session?: SessionDto }> {
+    return this.request<{ cancelled: boolean; session?: SessionDto }>(
       `/api/sessions/${encodeURIComponent(id)}/cancel`,
       {
         method: 'POST',
         body: JSON.stringify(reason ? { reason } : {}),
+      },
+    );
+  }
+
+  sendQueuedPromptNow(
+    id: string,
+    promptId: string,
+  ): Promise<{ session: SessionDto; turnId: string; interruptedPreviousTurn: boolean }> {
+    return this.request<{ session: SessionDto; turnId: string; interruptedPreviousTurn: boolean }>(
+      `/api/sessions/${encodeURIComponent(id)}/queued-prompts/${encodeURIComponent(promptId)}/send-now`,
+      {
+        method: 'POST',
+      },
+    );
+  }
+
+  removeQueuedPrompt(id: string, promptId: string): Promise<{ removed: boolean; session?: SessionDto }> {
+    return this.request<{ removed: boolean; session?: SessionDto }>(
+      `/api/sessions/${encodeURIComponent(id)}/queued-prompts/${encodeURIComponent(promptId)}`,
+      {
+        method: 'DELETE',
       },
     );
   }
