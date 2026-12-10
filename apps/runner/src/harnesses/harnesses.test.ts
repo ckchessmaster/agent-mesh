@@ -2404,6 +2404,84 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     await expect(fs.stat(captured.mcpConfigPath!)).rejects.toThrow();
   });
 
+  it('stages agentmesh-skills MCP server + catalog snapshot and injects [AgentMesh Auto-Trigger Skills] prompt block', async () => {
+    const captureFile = path.join(rootDir, 'skills-mcp-capture.json');
+    const stubBin = await writeStubCli(
+      binDir,
+      'fake-claude-skills',
+      `
+      const fs = require('node:fs');
+      const argv = process.argv.slice(2);
+      const mcpIdx = argv.indexOf('--mcp-config');
+      const mcpConfigPath = mcpIdx >= 0 ? argv[mcpIdx + 1] : null;
+      const mcpConfig = mcpConfigPath && fs.existsSync(mcpConfigPath)
+        ? JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8'))
+        : null;
+      const skillsFile = mcpConfig?.mcpServers?.['agentmesh-skills']?.env?.AGENTMESH_SKILLS_FILE ?? null;
+      const skillsSnapshot = skillsFile && fs.existsSync(skillsFile)
+        ? JSON.parse(fs.readFileSync(skillsFile, 'utf8'))
+        : null;
+      fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+        prompt: argv[argv.length - 1],
+        mcpConfigPath,
+        mcpConfig,
+        skillsFile,
+        skillsSnapshot,
+      }));
+      console.log(JSON.stringify({ type: 'result', subtype: 'success', result: 'Skills check done', session_id: 'sess-1' }));
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stubBin },
+    });
+
+    const res = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'claude',
+        skillContext: {
+          skills: [
+            {
+              id: 'skill-1',
+              name: 'Memory Manager',
+              description: 'Save and search durable memories.',
+              slashCommand: '/memory',
+              projectId: null,
+              content: 'FULL_MEMORY_INSTRUCTIONS',
+            },
+          ],
+        },
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+
+    expect(res.status).toBe('completed');
+    const captured = JSON.parse(await fs.readFile(captureFile, 'utf8')) as {
+      prompt: string;
+      mcpConfigPath: string | null;
+      mcpConfig: { mcpServers: Record<string, { command: string; args: string[]; env?: Record<string, string> }> } | null;
+      skillsFile: string | null;
+      skillsSnapshot: { skills: Array<{ name: string; content: string }> } | null;
+    };
+
+    const skillsServer = captured.mcpConfig?.mcpServers['agentmesh-skills'];
+    expect(skillsServer).toBeDefined();
+    expect(skillsServer!.args).toContain('--skills-mcp-server');
+    expect(captured.skillsSnapshot?.skills[0]?.name).toBe('Memory Manager');
+    expect(captured.skillsSnapshot?.skills[0]?.content).toBe('FULL_MEMORY_INSTRUCTIONS');
+
+    // Catalog prompt lists name, slashCommand, and description, but NOT full body
+    expect(captured.prompt).toContain('[AgentMesh Auto-Trigger Skills]');
+    expect(captured.prompt).toContain('- Memory Manager (/memory): Save and search durable memories.');
+    expect(captured.prompt).not.toContain('FULL_MEMORY_INSTRUCTIONS');
+
+    // Both MCP config and staged skills snapshot are cleaned up after the turn
+    await expect(fs.stat(captured.mcpConfigPath!)).rejects.toThrow();
+    await expect(fs.stat(captured.skillsFile!)).rejects.toThrow();
+  });
+
   it('does not stage memory MCP or inject memory guidance when memory is disabled or tokenless', async () => {
     const captureFile = path.join(rootDir, 'memory-mcp-off-capture.json');
     const stubBin = await writeStubCli(

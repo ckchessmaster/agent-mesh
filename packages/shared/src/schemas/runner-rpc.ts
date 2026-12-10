@@ -674,6 +674,27 @@ export const TurnMemoryContextSchema = z.object({
 });
 export type TurnMemoryContext = z.infer<typeof TurnMemoryContextSchema>;
 
+/**
+ * Per-turn auto-trigger custom skill catalog. When `skills` is non-empty, the
+ * runner stages a per-turn JSON snapshot and the built-in `agentmesh-skills`
+ * MCP server, and injects a compact catalog into the turn prompt so the agent
+ * can load full instructions on demand via `skill_get`.
+ */
+export const TurnSkillCatalogEntrySchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().default(''),
+  slashCommand: z.string().nullable().default(null),
+  projectId: z.string().min(1).nullable().default(null),
+  content: z.string().min(1),
+});
+export type TurnSkillCatalogEntry = z.infer<typeof TurnSkillCatalogEntrySchema>;
+
+export const TurnSkillContextSchema = z.object({
+  skills: z.array(TurnSkillCatalogEntrySchema).default([]),
+});
+export type TurnSkillContext = z.infer<typeof TurnSkillContextSchema>;
+
 export const ServerDispatchTurnMessageSchema = z.object({
   type: z.literal('dispatch_turn'),
   requestId: z.string().min(1),
@@ -704,6 +725,7 @@ export const ServerDispatchTurnMessageSchema = z.object({
   attachments: z.array(TurnAttachmentInputSchema).optional(),
   projectContext: TurnProjectContextSchema.nullable().optional(),
   memoryContext: TurnMemoryContextSchema.nullable().optional(),
+  skillContext: TurnSkillContextSchema.nullable().optional(),
   homelabContextEnabled: z.boolean().default(false),
   homelabNamespaces: z.array(z.string()).default([]),
   requiredLabels: z.array(RunnerLabelSchema).optional(),

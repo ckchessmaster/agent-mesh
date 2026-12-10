@@ -361,14 +361,35 @@ describe('UI component render checks', () => {
             input: { command: 'npm run typecheck' },
             timestamp: '2026-12-01T15:00:02.000Z',
           },
+          {
+            id: 't-skill-1',
+            kind: 'tool',
+            toolCallId: 'tc-skill-1',
+            toolName: 'mcp__agentmesh-skills__skill_get',
+            status: 'completed',
+            input: { name: 'Memory Manager' },
+            output: JSON.stringify({ name: 'Memory Manager', content: '# Memory' }),
+            timestamp: '2026-12-01T15:00:03.000Z',
+          },
+          {
+            id: 't-skill-2',
+            kind: 'tool',
+            toolCallId: 'tc-skill-2',
+            toolName: 'agentmesh-skills-skill_get',
+            status: 'completed',
+            input: { name: 'K8s Diagnostics' },
+            timestamp: '2026-12-01T15:00:04.000Z',
+          },
         ]}
       />,
     );
 
-    expect(expandedHtml).toContain('Worked 12.0s · 3 tool calls');
+    expect(expandedHtml).toContain('Worked 12.0s · 5 tool calls');
     expect(expandedHtml).toContain('Inspecting components first');
     expect(expandedHtml).toContain('Explored 2 files');
     expect(expandedHtml).toContain('npm run typecheck');
+    expect(expandedHtml).toContain('Skill: Memory Manager');
+    expect(expandedHtml).toContain('Skill: K8s Diagnostics');
   });
 
   it('renders Composer with 2-mode Plan / Chat chips, read-only Plan escape bar, Homelab K8s toggle, Stop and Queue / Steer when running', () => {
@@ -2448,10 +2469,30 @@ describe('UI component render checks', () => {
     expect(skillsHtml).toContain('Custom (1)');
     expect(skillsHtml).toContain('Security Audit');
     expect(skillsHtml).toContain('Alpha App');
-    expect(skillsHtml).toContain('Auto-inject');
+    expect(skillsHtml).toContain('Always inject');
     expect(skillsHtml).toContain('Export SKILL.md');
     expect(skillsHtml).toContain('Edit');
     expect(skillsHtml).toContain('Delete');
+
+    const autoSkillHtml = renderToStaticMarkup(
+      <SkillsView
+        projects={[projectA]}
+        activeProjectId="proj-a"
+        initialData={{
+          runnerOnline: false,
+          runnerError: null,
+          skills: [
+            {
+              ...customSkillInfo,
+              triggerMode: 'auto' as const,
+              autoInject: false,
+            },
+          ],
+        }}
+        onStartWithSkill={vi.fn()}
+      />,
+    );
+    expect(autoSkillHtml).toContain('Auto-trigger');
 
     const modalHtml = renderToStaticMarkup(
       <CustomSkillModal
@@ -2466,7 +2507,9 @@ describe('UI component render checks', () => {
     expect(modalHtml).toContain('Import SKILL.md');
     expect(modalHtml).toContain('Security Audit');
     expect(modalHtml).toContain('/sec-audit');
-    expect(modalHtml).toContain('Auto-inject into every turn');
+    expect(modalHtml).toContain('Activation');
+    expect(modalHtml).toContain('Auto-trigger (when relevant)');
+    expect(modalHtml).toContain('Always inject (every turn)');
 
     const slashOptions = buildSlashMenuOptions(
       [

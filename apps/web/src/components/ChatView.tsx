@@ -222,6 +222,46 @@ function ToolIcon({ toolName }: { toolName: string }) {
   return <Wrench className="h-3.5 w-3.5 shrink-0 text-indigo-400" />;
 }
 
+function isSkillGetToolName(toolName: string): boolean {
+  const normalized = toolName.trim().toLowerCase();
+  return (
+    normalized === 'skill_get' ||
+    normalized.endsWith('__skill_get') ||
+    normalized.endsWith('-skill_get')
+  );
+}
+
+function extractLoadedSkillName(
+  tool: Pick<MessageActivityTool, 'toolName' | 'input' | 'output' | 'status'>,
+): string | null {
+  if (!isSkillGetToolName(tool.toolName)) return null;
+  if (tool.status === 'failed') return null;
+
+  if (tool.output && typeof tool.output === 'object') {
+    const outName = (tool.output as Record<string, unknown>).name;
+    if (typeof outName === 'string' && outName.trim()) {
+      return outName.trim();
+    }
+  }
+  if (typeof tool.output === 'string' && tool.output.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(tool.output) as Record<string, unknown>;
+      if (typeof parsed.name === 'string' && parsed.name.trim()) {
+        return parsed.name.trim();
+      }
+    } catch {
+      // ignore non-JSON output
+    }
+  }
+  if (tool.input && typeof tool.input === 'object') {
+    const inName = (tool.input as Record<string, unknown>).name;
+    if (typeof inName === 'string' && inName.trim()) {
+      return inName.trim();
+    }
+  }
+  return null;
+}
+
 function ToolCallRow({
   tool,
   compact = false,
@@ -236,6 +276,7 @@ function ToolCallRow({
     () => summarizeToolInput(tool.toolName, tool.input),
     [tool.toolName, tool.input],
   );
+  const loadedSkillName = useMemo(() => extractLoadedSkillName(tool), [tool]);
   const mcpImages = useMemo(() => extractMcpImagesFromOutput(tool.output), [tool.output]);
   const hasDetails =
     tool.input !== undefined || tool.output !== undefined || Boolean(tool.error);
@@ -266,6 +307,11 @@ function ToolCallRow({
         <span className="shrink-0 font-mono text-[11px] font-medium text-[var(--text-primary)]">
           {tool.toolName}
         </span>
+        {loadedSkillName && (
+          <span className="shrink-0 rounded-full border border-teal-500/35 bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-medium text-teal-300">
+            Skill: {loadedSkillName}
+          </span>
+        )}
         {summary && (
           <span className="min-w-0 truncate text-[11px] text-[var(--text-secondary)]">
             {summary}
@@ -493,6 +539,19 @@ export function ActivityBlock({
 
   const entries = useMemo(() => groupActivityForDisplay(items), [items]);
   const stats = useMemo(() => summarizeActivityStats(items), [items]);
+  const loadedSkills = useMemo(() => {
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const item of items) {
+      if (item.kind !== 'tool') continue;
+      const skillName = extractLoadedSkillName(item);
+      if (skillName && !seen.has(skillName.toLowerCase())) {
+        seen.add(skillName.toLowerCase());
+        names.push(skillName);
+      }
+    }
+    return names;
+  }, [items]);
 
   useEffect(() => {
     if (streaming && viewMode === 'preview' && previewContainerRef.current) {
@@ -590,6 +649,15 @@ export function ActivityBlock({
         <span className="min-w-0 truncate font-medium text-[var(--text-secondary)]">
           {summaryParts.join(' · ')}
         </span>
+
+        {loadedSkills.map((skillName) => (
+          <span
+            key={skillName}
+            className="shrink-0 rounded-full border border-teal-500/35 bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-medium text-teal-300"
+          >
+            Skill: {skillName}
+          </span>
+        ))}
 
         {stats.failedToolCount > 0 && (
           <span className="shrink-0 rounded-full bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-400">

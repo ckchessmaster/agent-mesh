@@ -36,6 +36,7 @@ export class CustomSkillConflictError extends Error {
 }
 
 export function customSkillToSkillInfo(skill: CustomSkill): SkillInfo {
+  const triggerMode = skill.triggerMode;
   return {
     id: `custom:${skill.id}`,
     name: skill.name,
@@ -50,13 +51,15 @@ export function customSkillToSkillInfo(skill: CustomSkill): SkillInfo {
     customSkillId: skill.id,
     projectId: skill.projectId,
     modeHint: skill.modeHint,
-    autoInject: skill.autoInject,
+    triggerMode,
+    autoInject: triggerMode === 'always',
     enabled: skill.enabled,
     updatedAt: skill.updatedAt,
   };
 }
 
 function rowToDto(row: CustomSkillRow): CustomSkill {
+  const triggerMode = row.triggerMode ?? (row.autoInject ? 'always' : 'manual');
   return {
     id: row.id,
     projectId: row.projectId ?? null,
@@ -64,7 +67,8 @@ function rowToDto(row: CustomSkillRow): CustomSkill {
     description: row.description,
     slashCommand: row.slashCommand ?? null,
     modeHint: row.modeHint,
-    autoInject: row.autoInject,
+    triggerMode,
+    autoInject: triggerMode === 'always',
     enabled: row.enabled,
     content: row.content,
     createdAt: row.createdAt.toISOString(),
@@ -173,7 +177,8 @@ export class InMemoryCustomSkillStore implements CustomSkillStore {
       description: parsed.description,
       slashCommand: parsed.slashCommand,
       modeHint: parsed.modeHint,
-      autoInject: parsed.autoInject,
+      triggerMode: parsed.triggerMode,
+      autoInject: parsed.triggerMode === 'always',
       enabled: parsed.enabled,
       content: parsed.content,
       createdAt: now,
@@ -190,6 +195,8 @@ export class InMemoryCustomSkillStore implements CustomSkillStore {
     if (!existing) return null;
 
     const parsed = UpdateCustomSkillSchema.parse(input);
+    const nextTriggerMode =
+      parsed.triggerMode !== undefined ? parsed.triggerMode : existing.triggerMode;
     const next: CustomSkill = {
       ...existing,
       ...(parsed.name !== undefined ? { name: parsed.name } : {}),
@@ -197,7 +204,8 @@ export class InMemoryCustomSkillStore implements CustomSkillStore {
       ...(parsed.slashCommand !== undefined ? { slashCommand: parsed.slashCommand } : {}),
       ...(parsed.projectId !== undefined ? { projectId: parsed.projectId } : {}),
       ...(parsed.modeHint !== undefined ? { modeHint: parsed.modeHint } : {}),
-      ...(parsed.autoInject !== undefined ? { autoInject: parsed.autoInject } : {}),
+      triggerMode: nextTriggerMode,
+      autoInject: nextTriggerMode === 'always',
       ...(parsed.enabled !== undefined ? { enabled: parsed.enabled } : {}),
       ...(parsed.content !== undefined ? { content: parsed.content } : {}),
       updatedAt: new Date().toISOString(),
@@ -300,7 +308,8 @@ export class DrizzleCustomSkillStore implements CustomSkillStore {
           description: parsed.description,
           slashCommand: parsed.slashCommand,
           modeHint: parsed.modeHint,
-          autoInject: parsed.autoInject,
+          triggerMode: parsed.triggerMode,
+          autoInject: parsed.triggerMode === 'always',
           enabled: parsed.enabled,
           content: parsed.content,
           createdAt: now,
@@ -345,6 +354,9 @@ export class DrizzleCustomSkillStore implements CustomSkillStore {
       slashCommand: nextSlash,
     });
 
+    const nextTriggerMode =
+      parsed.triggerMode !== undefined ? parsed.triggerMode : existing.triggerMode;
+
     try {
       const [updated] = await this.db
         .update(customSkills)
@@ -355,7 +367,8 @@ export class DrizzleCustomSkillStore implements CustomSkillStore {
             parsed.description !== undefined ? parsed.description : existing.description,
           slashCommand: nextSlash,
           modeHint: parsed.modeHint !== undefined ? parsed.modeHint : existing.modeHint,
-          autoInject: parsed.autoInject !== undefined ? parsed.autoInject : existing.autoInject,
+          triggerMode: nextTriggerMode,
+          autoInject: nextTriggerMode === 'always',
           enabled: parsed.enabled !== undefined ? parsed.enabled : existing.enabled,
           content: parsed.content !== undefined ? parsed.content : existing.content,
           updatedAt: new Date(),

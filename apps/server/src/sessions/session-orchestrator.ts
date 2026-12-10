@@ -30,6 +30,7 @@ import type {
   TurnMemoryContext,
   TurnProjectContext,
   TurnProjectFileInput,
+  TurnSkillContext,
   TurnUsageSummary,
 } from '@agentmesh/shared';
 import { createMemoryTurnToken } from '../memories/memory-token.js';
@@ -2036,6 +2037,10 @@ export class SessionOrchestrator {
       );
 
       const memoryContext = await this.buildTurnMemoryContext(session, work.turnId, now);
+      const skillContext = await this.buildTurnSkillContext(
+        session.projectId ?? null,
+        work.invokedCustomSkillId ?? null,
+      );
 
       if (isCancelled()) {
         return 'cancelled';
@@ -2276,6 +2281,7 @@ export class SessionOrchestrator {
                 : {}),
               projectContext,
               memoryContext,
+              skillContext,
               homelabContextEnabled: session.homelabContextEnabled,
               homelabNamespaces: mergedHomelabNamespaces,
               ...(effectiveRequiredLabels.length > 0
@@ -2853,7 +2859,7 @@ export class SessionOrchestrator {
     });
     const toInject = candidates.filter(
       (s) =>
-        s.autoInject &&
+        s.triggerMode === 'always' &&
         s.id !== invokedCustomSkillId &&
         !prompt.includes(`[Custom Skill: ${s.name}`),
     );
@@ -2865,6 +2871,56 @@ export class SessionOrchestrator {
       (s) => `### ${s.name}${s.slashCommand ? ` (${s.slashCommand})` : ''}\n${s.content}`,
     );
     return `[Auto-Injected Custom Skills:\n${blocks.join('\n\n')}\n]\n\n${prompt}`;
+  }
+
+  /**
+   * Builds the per-turn auto-trigger custom skill catalog (`triggerMode === 'auto'`),
+   * applying project-over-global precedence by name and excluding any skill
+   * explicitly invoked via `/slash` on this turn.
+   */
+  private async buildTurnSkillContext(
+    projectId: string | null,
+    invokedCustomSkillId: string | null,
+  ): Promise<TurnSkillContext | null> {
+    if (!this.deps.customSkillStore) {
+      return null;
+    }
+    const candidates = await this.deps.customSkillStore.list({
+      projectId,
+      includeGlobal: true,
+      enabledOnly: true,
+    });
+
+    const byName = new Map<string, (typeof candidates)[number]>();
+    for (const skill of candidates) {
+      if (skill.projectId === null) {
+        byName.set(skill.name.trim().toLowerCase(), skill);
+      }
+    }
+    for (const skill of candidates) {
+      if (skill.projectId !== null) {
+        byName.set(skill.name.trim().toLowerCase(), skill);
+      }
+    }
+
+    const autoSkills = Array.from(byName.values())
+      .filter((s) => s.triggerMode === 'auto' && s.id !== invokedCustomSkillId)
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    if (autoSkills.length === 0) {
+      return null;
+    }
+
+    return {
+      skills: autoSkills.map((s) => ({
+        id: s.id,
+        name: s.name,
+        description: s.description,
+        slashCommand: s.slashCommand,
+        projectId: s.projectId,
+        content: s.content,
+      })),
+    };
   }
 
   /**

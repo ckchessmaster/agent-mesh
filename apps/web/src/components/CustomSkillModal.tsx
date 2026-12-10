@@ -4,6 +4,7 @@ import {
   parseSkillFrontmatter,
   RESERVED_SKILL_SLASH_COMMANDS,
   type CustomSkillModeHint,
+  type CustomSkillTriggerMode,
 } from '@agentmesh/shared';
 import { Eye, FileText, Loader2, Sparkles, Upload, X } from 'lucide-react';
 import { apiClient } from '../api/client';
@@ -62,7 +63,9 @@ export function CustomSkillModal({
   const [modeHint, setModeHint] = useState<CustomSkillModeHint>(
     () => editingSkill?.modeHint ?? 'inherit',
   );
-  const [autoInject, setAutoInject] = useState(() => editingSkill?.autoInject ?? false);
+  const [triggerMode, setTriggerMode] = useState<CustomSkillTriggerMode>(
+    () => editingSkill?.triggerMode ?? (editingSkill?.autoInject ? 'always' : 'auto'),
+  );
   const [enabled, setEnabled] = useState(() => editingSkill?.enabled ?? true);
   const [content, setContent] = useState(() => sourceSkill?.content ?? '');
   const [editorTab, setEditorTab] = useState<'write' | 'preview'>('write');
@@ -133,7 +136,7 @@ export function CustomSkillModal({
         slashCommand: normalizedSlash,
         projectId: projectId.trim() || null,
         modeHint,
-        autoInject,
+        triggerMode,
         enabled,
         content: content.trim(),
       };
@@ -346,17 +349,19 @@ export function CustomSkillModal({
             </label>
           </div>
 
-          <div className="flex flex-wrap items-center gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5">
-            <label className="inline-flex cursor-pointer items-center gap-2">
-              <input
-                type="checkbox"
-                checked={autoInject}
-                onChange={(e) => setAutoInject(e.target.checked)}
-                className="h-4 w-4 rounded border-[var(--border-strong)] accent-indigo-600"
-              />
-              <span className="font-medium text-[var(--text-primary)]">
-                Auto-inject into every turn
-              </span>
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5">
+            <label className="flex flex-wrap items-center gap-2">
+              <span className="font-medium text-[var(--text-primary)]">Activation</span>
+              <select
+                aria-label="Activation"
+                value={triggerMode}
+                onChange={(e) => setTriggerMode(e.target.value as CustomSkillTriggerMode)}
+                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-base text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none sm:text-xs"
+              >
+                <option value="auto">Auto-trigger (when relevant)</option>
+                <option value="manual">Manual (/slash only)</option>
+                <option value="always">Always inject (every turn)</option>
+              </select>
             </label>
 
             <label className="inline-flex cursor-pointer items-center gap-2">

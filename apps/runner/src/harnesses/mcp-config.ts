@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { HarnessType } from '@agentmesh/shared';
+import type { HarnessType, TurnSkillCatalogEntry } from '@agentmesh/shared';
 import { sanitizeProfileSegment } from './types.js';
 
 export interface McpServerSpec {
@@ -13,6 +13,7 @@ export interface McpServerSpec {
 export interface StagedMcpConfig {
   servers: Record<string, McpServerSpec>;
   browserProfileDir: string | null;
+  skillsFilePath?: string | null;
   claudeConfigPath: string | null;
   copilotConfigPath: string | null;
   codexConfigArgs: string[];
@@ -114,6 +115,36 @@ export function resolveMemoryMcpCommand(
     Boolean(argv1 && (argv1.includes('$bunfs') || argv1.includes('~BUN')));
 
   const mcpFlags = ['--memory-mcp-server'];
+
+  if (isCompiledRunnerBinary || !argv1) {
+    return { command: execPath, args: mcpFlags };
+  }
+
+  const resolvedEntry = path.resolve(argv1);
+  if (resolvedEntry.endsWith('.ts') || resolvedEntry.endsWith('.mts')) {
+    return { command: execPath, args: ['--import', 'tsx', resolvedEntry, ...mcpFlags] };
+  }
+
+  return { command: execPath, args: [resolvedEntry, ...mcpFlags] };
+}
+
+/**
+ * Resolves the command + args to launch the built-in `agentmesh-skills` MCP
+ * server in both compiled standalone executables and Node/tsx source runs.
+ */
+export function resolveSkillsMcpCommand(
+  options: ResolveMemoryMcpCommandOptions = {},
+): McpServerSpec {
+  const execPath = options.execPath ?? process.execPath;
+  const argv1 = options.argv1 ?? process.argv[1];
+  const isSea = options.isSea ?? detectIsSea();
+  const baseName = path.basename(execPath).toLowerCase();
+  const isCompiledRunnerBinary =
+    isSea ||
+    baseName.startsWith('agentmesh-runner') ||
+    Boolean(argv1 && (argv1.includes('$bunfs') || argv1.includes('~BUN')));
+
+  const mcpFlags = ['--skills-mcp-server'];
 
   if (isCompiledRunnerBinary || !argv1) {
     return { command: execPath, args: mcpFlags };
@@ -281,6 +312,12 @@ export interface StageMcpConfigOptions extends BuildComputerUseMcpServersOptions
    * the session has memory enabled.
    */
   memoryServer?: McpServerSpec | null;
+  /**
+   * Optional per-turn auto-trigger custom skill catalog. When non-empty, stages
+   * a per-turn JSON snapshot and registers the `agentmesh-skills` MCP server.
+   */
+  skillCatalog?: readonly TurnSkillCatalogEntry[] | null;
+  skillsServerCommand?: McpServerSpec | null;
 }
 
 /**
@@ -295,11 +332,15 @@ export async function stageMcpConfigForTurn(
   if (opts.memoryServer) {
     servers['agentmesh-memory'] = opts.memoryServer;
   }
-  const serverNames = Object.keys(servers);
-  if (serverNames.length === 0) {
+
+  const skillCatalog = opts.skillCatalog ?? [];
+  const hasSkills = skillCatalog.length > 0;
+
+  if (Object.keys(servers).length === 0 && !hasSkills) {
     return {
       servers: {},
       browserProfileDir: null,
+      skillsFilePath: null,
       claudeConfigPath: null,
       copilotConfigPath: null,
       codexConfigArgs: [],
@@ -318,6 +359,25 @@ export async function stageMcpConfigForTurn(
 
   const createdFiles: string[] = [];
   const createdDirsToPruneIfEmpty: string[] = [];
+
+  let skillsFilePath: string | null = null;
+  if (hasSkills) {
+    skillsFilePath = path.join(mcpRootDir, `${filePrefix}-skills.json`);
+    await fs.writeFile(
+      skillsFilePath,
+      JSON.stringify({ skills: skillCatalog }, null, 2),
+      'utf8',
+    );
+    createdFiles.push(skillsFilePath);
+    const baseSpec = opts.skillsServerCommand ?? resolveSkillsMcpCommand();
+    servers['agentmesh-skills'] = {
+      ...baseSpec,
+      env: {
+        ...(baseSpec.env ?? {}),
+        AGENTMESH_SKILLS_FILE: skillsFilePath,
+      },
+    };
+  }
 
   let claudeConfigPath: string | null = null;
   let copilotConfigPath: string | null = null;
@@ -404,6 +464,7 @@ export async function stageMcpConfigForTurn(
   return {
     servers,
     browserProfileDir,
+    skillsFilePath,
     claudeConfigPath,
     copilotConfigPath,
     codexConfigArgs,
