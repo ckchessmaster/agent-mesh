@@ -26,10 +26,12 @@ import {
   Pencil,
   RotateCcw,
   Search,
+  Send,
   Sparkles,
   Terminal,
   User,
   Wrench,
+  X,
   XCircle,
 } from 'lucide-react';
 import type { MessageDto, RepoDto, SessionArtifactDto, SessionDto } from '../api/types';
@@ -61,6 +63,10 @@ export interface ChatViewProps {
   providerNameById?: Record<string, string>;
   onQuickPrompt: (prompt: string, mode?: SessionMode) => void;
   onRetryTurn?: (tier?: RoutingTier) => Promise<void>;
+  /** Interrupts the active turn and immediately runs the given queued prompt. */
+  onSendQueuedPromptNow?: (promptId: string) => Promise<void>;
+  /** Discards a single queued prompt (remaining items keep FIFO order). */
+  onRemoveQueuedPrompt?: (promptId: string) => Promise<void>;
   onOpenNewSession: () => void;
   onOpenNewRepo: () => void;
   onOpenBatchDispatch: () => void;
@@ -674,6 +680,8 @@ export function ChatView({
   providerNameById,
   onQuickPrompt,
   onRetryTurn,
+  onSendQueuedPromptNow,
+  onRemoveQueuedPrompt,
   onOpenNewSession,
   onOpenNewRepo,
   onOpenBatchDispatch,
@@ -685,6 +693,7 @@ export function ChatView({
     null,
   );
   const [retryingTier, setRetryingTier] = useState<string | null>(null);
+  const [queuedPromptBusyId, setQueuedPromptBusyId] = useState<string | null>(null);
 
   const handleScroll = () => {
     const el = scrollContainerRef.current;
@@ -1043,10 +1052,53 @@ export function ChatView({
             <div className="font-semibold">
               Queued steering ({session.queuedPrompts.length}) — will run next:
             </div>
-            <ul className="mt-1 space-y-1 text-[11px] opacity-90">
+            <ul className="mt-1.5 space-y-1.5">
               {session.queuedPrompts.map((qp) => (
-                <li key={qp.id} className="truncate">
-                  • {qp.content}
+                <li
+                  key={qp.id}
+                  className="flex items-center gap-2 rounded-lg border border-sky-500/20 bg-[var(--bg-surface)]/60 px-2 py-1.5"
+                >
+                  <span className="min-w-0 flex-1 truncate text-[11px] opacity-90" title={qp.content}>
+                    {qp.content}
+                  </span>
+                  {onSendQueuedPromptNow && (
+                    <button
+                      type="button"
+                      disabled={queuedPromptBusyId !== null}
+                      onClick={() => {
+                        setQueuedPromptBusyId(qp.id);
+                        void onSendQueuedPromptNow(qp.id).finally(() =>
+                          setQueuedPromptBusyId(null),
+                        );
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300 transition hover:bg-sky-500/25 disabled:opacity-50"
+                      title="Stop the current turn and run this prompt immediately"
+                    >
+                      {queuedPromptBusyId === qp.id ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Send className="h-3 w-3" />
+                      )}
+                      Send now
+                    </button>
+                  )}
+                  {onRemoveQueuedPrompt && (
+                    <button
+                      type="button"
+                      disabled={queuedPromptBusyId !== null}
+                      onClick={() => {
+                        setQueuedPromptBusyId(qp.id);
+                        void onRemoveQueuedPrompt(qp.id).finally(() =>
+                          setQueuedPromptBusyId(null),
+                        );
+                      }}
+                      className="inline-flex shrink-0 items-center rounded-md p-1 text-sky-400/70 transition hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-50"
+                      title="Discard this queued prompt"
+                      aria-label="Discard queued prompt"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>

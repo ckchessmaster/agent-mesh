@@ -336,6 +336,7 @@ interface PendingRpc<T> {
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
   turnId?: string;
+  sessionId?: string;
 }
 
 export interface ServerStructuredLogger {
@@ -429,6 +430,13 @@ export class RunnerHub implements RunnerDispatcher {
     (event: RunnerTurnEvent) => void | Promise<void>
   >();
   private readonly turnRunnerMap = new Map<string, string>();
+  /**
+   * Turn ids cancelled via `cancelTurn()`. Late `turn_event` frames for these
+   * turns are dropped, late `failed` `turn_result` frames are normalized to
+   * `cancelled`, and runner disconnects resolve them as `cancelled` so the
+   * orchestrator never fails over a manually cancelled turn.
+   */
+  private readonly cancelledTurnIds = new Set<string>();
   private readonly terminalRunnerMap = new Map<string, string>();
   private readonly terminalListeners = new Map<string, Set<TerminalEventListener>>();
   /**
@@ -994,6 +1002,14 @@ export class RunnerHub implements RunnerDispatcher {
       }
 
       case 'turn_event': {
+        if (
+          message.event.type !== 'turn_cancelled' &&
+          this.cancelledTurnIds.has(message.event.turnId)
+        ) {
+          // Drop trailing events from cancelled turns so nothing leaks to the
+          // event bus or the dispatch's onEvent listener.
+          break;
+        }
         const listener = this.turnEventListeners.get(message.event.turnId);
         if (listener) {
           void Promise.resolve(listener(message.event));
@@ -1004,6 +1020,18 @@ export class RunnerHub implements RunnerDispatcher {
       }
 
       case 'turn_result': {
+        const wasCancelled = this.cancelledTurnIds.has(message.turnId);
+        this.cancelledTurnIds.delete(message.turnId);
+        // Normalize late `failed` results for cancelled turns so they can
+        // never trigger quota-health penalties or failover upstream.
+        const normalized: RunnerTurnResultMessage =
+          wasCancelled && message.status !== 'cancelled'
+            ? {
+                ...message,
+                status: 'cancelled',
+                errorCode: message.errorCode ?? 'cancelled',
+              }
+            : message;
         const pending = this.pendingTurnResults.get(message.requestId);
         if (pending) {
           clearTimeout(pending.timer);
@@ -1015,7 +1043,7 @@ export class RunnerHub implements RunnerDispatcher {
             runner.activeTurns.delete(message.turnId);
             runner.info.activeTurnIds = Array.from(runner.activeTurns);
           }
-          pending.resolve(message);
+          pending.resolve(normalized);
         }
         break;
       }
@@ -1180,6 +1208,28 @@ export class RunnerHub implements RunnerDispatcher {
     const disconnectError = new RunnerUnavailableError(
       `Runner "${runnerId}" disconnected unexpectedly`,
     );
+
+    // A cancelled turn whose runner disconnected mid-teardown resolves as
+    // `cancelled` instead of rejecting with a 503 (which would look like a
+    // failover-eligible failure upstream).
+    for (const [reqId, pending] of Array.from(this.pendingTurnResults.entries())) {
+      if (pending.runnerId !== runnerId || !pending.turnId) continue;
+      if (!this.cancelledTurnIds.has(pending.turnId)) continue;
+      clearTimeout(pending.timer);
+      this.pendingTurnResults.delete(reqId);
+      this.turnEventListeners.delete(pending.turnId);
+      this.turnRunnerMap.delete(pending.turnId);
+      this.cancelledTurnIds.delete(pending.turnId);
+      pending.resolve({
+        type: 'turn_result',
+        requestId: reqId,
+        sessionId: pending.sessionId ?? 'unknown',
+        turnId: pending.turnId,
+        status: 'cancelled',
+        errorCode: 'cancelled',
+        durationMs: 0,
+      });
+    }
 
     const rejectMap = <T>(map: Map<string, PendingRpc<T>>) => {
       for (const [reqId, pending] of map.entries()) {
@@ -1581,6 +1631,21 @@ export class RunnerHub implements RunnerDispatcher {
     input: ServerDispatchTurnInput,
     options: DispatchTurnOptions = {},
   ): Promise<RunnerTurnResultMessage> {
+    if (this.cancelledTurnIds.has(input.turnId)) {
+      // Turn was cancelled before dispatch: resolve immediately as cancelled
+      // without selecting a runner or sending `dispatch_turn`.
+      this.cancelledTurnIds.delete(input.turnId);
+      return {
+        type: 'turn_result',
+        requestId: 'cancelled-before-dispatch',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'cancelled',
+        errorCode: 'cancelled',
+        durationMs: 0,
+      };
+    }
+
     const selectOpts: SelectRunnerOptions = {
       harness: input.harness,
       requiredLabels: input.requiredLabels,
@@ -1627,6 +1692,7 @@ export class RunnerHub implements RunnerDispatcher {
 
       this.pendingTurnResults.set(requestId, {
         runnerId: runner.info.runnerId,
+        sessionId: input.sessionId,
         resolve,
         reject,
         timer,
@@ -1656,6 +1722,11 @@ export class RunnerHub implements RunnerDispatcher {
     turnId: string;
     reason?: string;
   }): Promise<boolean> {
+    // Remember the cancelled turn so late `turn_event` / `turn_result` frames
+    // are suppressed/normalized even if the runner is slow to acknowledge.
+    this.cancelledTurnIds.add(params.turnId);
+    this.pruneCancelledTurnIds();
+
     const runnerId = this.turnRunnerMap.get(params.turnId);
     const runner = runnerId
       ? this.runners.get(runnerId)
@@ -1672,6 +1743,17 @@ export class RunnerHub implements RunnerDispatcher {
       reason: params.reason,
     });
     return true;
+  }
+
+  private pruneCancelledTurnIds(maxEntries = 500): void {
+    if (this.cancelledTurnIds.size <= maxEntries) return;
+    const excess = this.cancelledTurnIds.size - maxEntries;
+    let removed = 0;
+    for (const turnId of this.cancelledTurnIds) {
+      if (removed >= excess) break;
+      this.cancelledTurnIds.delete(turnId);
+      removed += 1;
+    }
   }
 
   async requestDiff(
@@ -2317,6 +2399,7 @@ export class RunnerHub implements RunnerDispatcher {
     this.runners.clear();
     this.turnEventListeners.clear();
     this.turnRunnerMap.clear();
+    this.cancelledTurnIds.clear();
     this.terminalRunnerMap.clear();
     this.terminalListeners.clear();
   }

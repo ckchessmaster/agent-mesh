@@ -377,3 +377,123 @@ describe('streamReducer', () => {
     expect(state.contextUsage!.updatedAt).toBe('2026-12-01T15:05:00.000Z');
   });
 });
+
+describe('streamReducer cancellation hygiene', () => {
+  const TS = '2026-12-01T15:00:00.000Z';
+
+  it('ignores trailing events for a cancelled turn so streaming state never re-enters', () => {
+    let state = createInitialStreamState();
+
+    state = applyStreamEvent(state, {
+      type: 'turn_started',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      harness: 'copilot',
+      accountId: 'copilot',
+      model: 'claude-sonnet-4.5',
+      tier: 'medium',
+      phase: 'chat',
+    });
+    state = applyStreamEvent(state, {
+      type: 'thought_delta',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      delta: 'Thinking… ',
+    });
+    state = applyStreamEvent(state, {
+      type: 'assistant_delta',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      delta: 'partial',
+    });
+    expect(state.isStreaming).toBe(true);
+
+    state = applyStreamEvent(state, {
+      type: 'turn_cancelled',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      reason: 'User stopped',
+    });
+    expect(state.isStreaming).toBe(false);
+    expect(state.streamingText).toBe('');
+    expect(state.streamingThought).toBe('');
+    expect(state.liveToolCalls).toHaveLength(0);
+    expect(state.activity).toHaveLength(0);
+    expect(state.lastError).toBe('Cancelled: User stopped');
+    expect(state.cancelledTurnIds).toContain('t1');
+
+    // Trailing events for the cancelled turn must be ignored entirely
+    state = applyStreamEvent(state, {
+      type: 'assistant_delta',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      delta: 'trailing',
+    });
+    expect(state.isStreaming).toBe(false);
+    expect(state.streamingText).toBe('');
+
+    state = applyStreamEvent(state, {
+      type: 'thought_delta',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      delta: 'trailing thought',
+    });
+    expect(state.isStreaming).toBe(false);
+    expect(state.streamingThought).toBe('');
+
+    state = applyStreamEvent(state, {
+      type: 'tool_call',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      toolCallId: 'tc-late',
+      toolName: 'bash',
+    });
+    expect(state.isStreaming).toBe(false);
+    expect(state.liveToolCalls).toHaveLength(0);
+
+    // A subsequent turn on a fresh turnId still streams normally
+    state = applyStreamEvent(state, {
+      type: 'turn_started',
+      sessionId: 's1',
+      turnId: 't2',
+      timestamp: TS,
+      harness: 'copilot',
+      accountId: 'copilot',
+      model: 'claude-sonnet-4.5',
+      tier: 'medium',
+      phase: 'chat',
+    });
+    expect(state.isStreaming).toBe(true);
+    state = applyStreamEvent(state, {
+      type: 'assistant_delta',
+      sessionId: 's1',
+      turnId: 't2',
+      timestamp: TS,
+      delta: 'fresh',
+    });
+    expect(state.streamingText).toBe('fresh');
+  });
+
+  it('bounds the cancelled-turn memory to the most recent entries', () => {
+    let state = createInitialStreamState();
+    for (let i = 0; i < 30; i += 1) {
+      state = applyStreamEvent(state, {
+        type: 'turn_cancelled',
+        sessionId: 's1',
+        turnId: `t-${i}`,
+        timestamp: TS,
+        reason: 'stop',
+      });
+    }
+    expect(state.cancelledTurnIds).toHaveLength(20);
+    expect(state.cancelledTurnIds[0]).toBe('t-10');
+    expect(state.cancelledTurnIds).toContain('t-29');
+  });
+});

@@ -21,6 +21,7 @@ import {
   DirtyWorktreeError,
   NoUserMessageToRetryError,
   ProjectNotFoundError,
+  QueuedPromptNotFoundError,
   RepoNotFoundError,
   RepoRequiredError,
   SessionNotFoundError,
@@ -354,6 +355,42 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
       throw err;
     }
   });
+
+  app.post<{ Params: { id: string; promptId: string } }>(
+    '/api/sessions/:id/queued-prompts/:promptId/send-now',
+    async (request, reply) => {
+      try {
+        const result = await deps.orchestrator.sendQueuedPromptNow(
+          request.params.id,
+          request.params.promptId,
+        );
+        return reply.code(202).send(result);
+      } catch (err) {
+        if (err instanceof SessionNotFoundError || err instanceof QueuedPromptNotFoundError) {
+          return reply.code(404).send({ error: 'not_found', message: err.message });
+        }
+        throw err;
+      }
+    },
+  );
+
+  app.delete<{ Params: { id: string; promptId: string } }>(
+    '/api/sessions/:id/queued-prompts/:promptId',
+    async (request, reply) => {
+      try {
+        const result = await deps.orchestrator.removeQueuedPrompt(
+          request.params.id,
+          request.params.promptId,
+        );
+        return reply.code(200).send(result);
+      } catch (err) {
+        if (err instanceof SessionNotFoundError || err instanceof QueuedPromptNotFoundError) {
+          return reply.code(404).send({ error: 'not_found', message: err.message });
+        }
+        throw err;
+      }
+    },
+  );
 
   app.get<{ Params: { id: string } }>('/api/sessions/:id/stream', async (request, reply) => {
     const session = await deps.sessionStore.getById(request.params.id);

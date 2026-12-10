@@ -1181,7 +1181,7 @@ export function Composer({
                 }
               }}
               className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 text-xs font-medium text-rose-400 transition hover:bg-rose-500/25 disabled:opacity-50"
-              title="Stop active turn"
+              title="Stop active or queued turn"
             >
               <Square className="h-3.5 w-3.5 fill-current" />
               <span className="hidden sm:inline">Stop</span>

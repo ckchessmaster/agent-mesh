@@ -166,6 +166,10 @@ export interface SessionStore {
 
   enqueuePrompt(sessionId: string, item: QueuedPromptItem): Promise<SessionDto | null>;
   dequeuePrompt(sessionId: string): Promise<{ item: QueuedPromptItem | null; session: SessionDto | null }>;
+  removeQueuedPrompt(
+    sessionId: string,
+    promptId: string,
+  ): Promise<{ item: QueuedPromptItem | null; session: SessionDto | null }>;
 }
 
 const DEFAULT_CONTEXT_SELECTION: ProjectContextSelection = {
@@ -582,6 +586,20 @@ export class DrizzleSessionStore implements SessionStore {
     const updated = await this.update(sessionId, { queuedPrompts: rest });
     return { item: next ?? null, session: updated };
   }
+
+  async removeQueuedPrompt(
+    sessionId: string,
+    promptId: string,
+  ): Promise<{ item: QueuedPromptItem | null; session: SessionDto | null }> {
+    const current = await this.getById(sessionId);
+    if (!current) return { item: null, session: null };
+    const item = current.queuedPrompts.find((qp) => qp.id === promptId) ?? null;
+    if (!item) return { item: null, session: current };
+    const updated = await this.update(sessionId, {
+      queuedPrompts: current.queuedPrompts.filter((qp) => qp.id !== promptId),
+    });
+    return { item, session: updated };
+  }
 }
 
 export class InMemorySessionStore implements SessionStore {
@@ -812,5 +830,19 @@ export class InMemorySessionStore implements SessionStore {
     const [next, ...rest] = current.queuedPrompts;
     const updated = await this.update(sessionId, { queuedPrompts: rest });
     return { item: next ?? null, session: updated };
+  }
+
+  async removeQueuedPrompt(
+    sessionId: string,
+    promptId: string,
+  ): Promise<{ item: QueuedPromptItem | null; session: SessionDto | null }> {
+    const current = this.sessionRows.get(sessionId);
+    if (!current) return { item: null, session: null };
+    const item = current.queuedPrompts.find((qp) => qp.id === promptId) ?? null;
+    if (!item) return { item: null, session: structuredClone(current) };
+    const updated = await this.update(sessionId, {
+      queuedPrompts: current.queuedPrompts.filter((qp) => qp.id !== promptId),
+    });
+    return { item, session: updated };
   }
 }

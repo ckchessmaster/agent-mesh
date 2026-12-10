@@ -968,10 +968,39 @@ function WorkspaceShell() {
   const handleCancelTurn = async () => {
     if (!activeSession) return;
     try {
-      await apiClient.cancelSession(activeSession.id, 'Cancelled by user');
+      const res = await apiClient.cancelSession(activeSession.id, 'Cancelled by user');
+      if (res.session) {
+        setSessions((prev) => prev.map((s) => (s.id === res.session!.id ? res.session! : s)));
+      }
       await loadSessionDetail(activeSession.id);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Failed to cancel active turn');
+    }
+  };
+
+  const handleSendQueuedPromptNow = async (promptId: string) => {
+    if (!activeSession) return;
+    setBannerError(null);
+    try {
+      const res = await apiClient.sendQueuedPromptNow(activeSession.id, promptId);
+      setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
+      await loadSessionDetail(activeSession.id);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to send queued prompt now');
+    }
+  };
+
+  const handleRemoveQueuedPrompt = async (promptId: string) => {
+    if (!activeSession) return;
+    setBannerError(null);
+    try {
+      const res = await apiClient.removeQueuedPrompt(activeSession.id, promptId);
+      if (res.session) {
+        setSessions((prev) => prev.map((s) => (s.id === res.session!.id ? res.session! : s)));
+      }
+      await loadSessionDetail(activeSession.id);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to remove queued prompt');
     }
   };
 
@@ -1159,7 +1188,12 @@ function WorkspaceShell() {
     }
   };
 
-  const isRunning = activeSession?.status === 'running' || streamState.isStreaming;
+  const isRunning =
+    activeSession?.status === 'running' ||
+    // Queued turns (waiting for a provider concurrency slot) must expose the
+    // Stop button so users can cancel them cleanly.
+    activeSession?.status === 'queued' ||
+    streamState.isStreaming;
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -1394,6 +1428,8 @@ function WorkspaceShell() {
                   });
                 }}
                 onRetryTurn={handleRetryLastTurn}
+                onSendQueuedPromptNow={handleSendQueuedPromptNow}
+                onRemoveQueuedPrompt={handleRemoveQueuedPrompt}
                 onOpenNewSession={() =>
                   setNewSessionState({ open: true, defaultProjectId: activeSession?.projectId ?? null })
                 }
