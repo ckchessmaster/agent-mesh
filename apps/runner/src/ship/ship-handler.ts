@@ -406,6 +406,85 @@ async function handleOpenPr(ctx: ActionContext): Promise<ShipActionOutcome> {
   );
 
   if (createRes.exitCode !== 0) {
+    const combinedOutput = `${createRes.stderr}\n${createRes.stdout}`;
+    if (/already exists/i.test(combinedOutput)) {
+      let existingUrl =
+        extractFirstUrl(createRes.stderr) ?? extractFirstUrl(createRes.stdout);
+      let existingNumber = existingUrl ? parsePrUrlNumber(existingUrl) : null;
+
+      if (!existingUrl || !existingNumber) {
+        const fallbackListRes = await execCommand(
+          'gh',
+          ['pr', 'list', '--head', req.branchName, '--state', 'open', '--json', 'number,url'],
+          {
+            cwd: worktreePath,
+            env: ghEnv,
+            timeoutMs,
+            signal,
+          },
+        );
+        if (fallbackListRes.exitCode === 0 && fallbackListRes.stdout.trim().length > 0) {
+          try {
+            const parsed: unknown = JSON.parse(fallbackListRes.stdout);
+            if (Array.isArray(parsed)) {
+              const found = (parsed as Array<{ number?: number; url?: string }>).find(
+                (item) =>
+                  typeof item.number === 'number' &&
+                  typeof item.url === 'string' &&
+                  item.url.length > 0,
+              );
+              if (found?.number && found?.url) {
+                existingNumber = found.number;
+                existingUrl = found.url;
+              }
+            }
+          } catch {
+            // Fall through to gh pr view / error
+          }
+        }
+      }
+
+      if (!existingUrl || !existingNumber) {
+        const viewRes = await execCommand(
+          'gh',
+          ['pr', 'view', req.branchName, '--json', 'number,url'],
+          {
+            cwd: worktreePath,
+            env: ghEnv,
+            timeoutMs,
+            signal,
+          },
+        );
+        if (viewRes.exitCode === 0 && viewRes.stdout.trim().length > 0) {
+          try {
+            const viewed = JSON.parse(viewRes.stdout) as { number?: number; url?: string };
+            if (typeof viewed.url === 'string' && viewed.url.length > 0) {
+              existingUrl = viewed.url;
+            }
+            if (typeof viewed.number === 'number') {
+              existingNumber = viewed.number;
+            }
+          } catch {
+            // Fall through to error
+          }
+        }
+      }
+
+      if (existingUrl && existingNumber) {
+        const payload: OpenPrActionResult = {
+          prNumber: existingNumber,
+          prUrl: existingUrl,
+          branchName: req.branchName,
+          existing: true,
+        };
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(payload),
+          stderr: '',
+        };
+      }
+    }
+
     const errMsg = createRes.stderr.trim() || createRes.stdout.trim() || 'gh pr create failed';
     return {
       exitCode: createRes.exitCode,
