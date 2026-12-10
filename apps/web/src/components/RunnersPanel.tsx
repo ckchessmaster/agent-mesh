@@ -96,6 +96,22 @@ function formatUpdateStatusLabel(status: RunnerUpdateStatus): string {
   }
 }
 
+function isRunnerDisconnectError(err: unknown): boolean {
+  const status = (err as { status?: unknown; statusCode?: unknown } | null)?.status ??
+    (err as { status?: unknown; statusCode?: unknown } | null)?.statusCode;
+  if (status === 404 || status === 503) {
+    return true;
+  }
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes('disconnected') ||
+    msg.includes('not connected') ||
+    msg.includes('not open') ||
+    msg.includes('not found') ||
+    msg.includes('offline')
+  );
+}
+
 const SUGGESTED_TOKEN_LABELS = ['computer-use', 'windows', 'godot'] as const;
 const IDLE_STOP_OPTIONS = [0, 15, 30, 60, 120] as const;
 
@@ -288,6 +304,9 @@ export function RunnersPanel({
       await onToggleAccepting(runner.runnerId, !runner.acceptingWork);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update runner state');
+      if (isRunnerDisconnectError(err)) {
+        void onRefresh?.();
+      }
     } finally {
       setTogglingId(null);
     }
@@ -303,6 +322,9 @@ export function RunnersPanel({
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to trigger runner update');
+      if (isRunnerDisconnectError(err)) {
+        void onRefresh?.();
+      }
     } finally {
       setUpdatingId(null);
     }
@@ -316,6 +338,9 @@ export function RunnersPanel({
       await onControlRunnerStrata(runnerId, input);
     } catch (err) {
       setError(err instanceof Error ? err.message : `Failed to ${input.action} Strata`);
+      if (isRunnerDisconnectError(err)) {
+        void onRefresh?.();
+      }
     } finally {
       setStrataBusyId(null);
     }
@@ -332,6 +357,9 @@ export function RunnersPanel({
       await onUpdateRunnerStrataConfig(runnerId, input);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update Strata configuration');
+      if (isRunnerDisconnectError(err)) {
+        void onRefresh?.();
+      }
     } finally {
       setStrataBusyId(null);
     }
