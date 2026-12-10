@@ -156,4 +156,43 @@ describe('loadRunnerConfig', () => {
       process.platform === 'win32' ? 'accepting_work' : 'off',
     );
   });
+
+  it('parses RUNNER_STRATA_* config defaults and overrides', () => {
+    const defaults = loadRunnerConfig({});
+    expect(defaults.strata).toEqual({
+      expectedAccess: 'lan',
+      autoStartDefault: false,
+      idleStopMinutesDefault: 0,
+      startTimeoutMs: 120_000,
+      minFreeRamMb: 12_288,
+      publicHosts: [],
+    });
+
+    const explicit = loadRunnerConfig({
+      RUNNER_STRATA_BINARY: 'C:\\Users\\chris\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd',
+      RUNNER_STRATA_HOME: 'C:\\Users\\chris\\AppData\\Local\\Strata',
+      RUNNER_STRATA_PRESET: 'qwen4-lan',
+      RUNNER_STRATA_ACCESS: 'local',
+      RUNNER_STRATA_PORT: '8081',
+      RUNNER_STRATA_AUTO_START: 'true',
+      RUNNER_STRATA_IDLE_STOP_MINUTES: '45',
+      RUNNER_STRATA_START_TIMEOUT_MS: '180000',
+      RUNNER_STRATA_MIN_FREE_RAM_MB: '16384',
+      RUNNER_STRATA_EXPECTED_CONTEXT: '262144',
+      RUNNER_STRATA_PUBLIC_HOSTS: '192.168.20.159, chris-pc.ts.net',
+    });
+    expect(explicit.strata).toEqual({
+      binaryPath: 'C:\\Users\\chris\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd',
+      homeDir: 'C:\\Users\\chris\\AppData\\Local\\Strata',
+      preset: 'qwen4-lan',
+      expectedAccess: 'local',
+      port: 8081,
+      autoStartDefault: true,
+      idleStopMinutesDefault: 45,
+      startTimeoutMs: 180_000,
+      minFreeRamMb: 16_384,
+      expectedContextTokens: 262_144,
+      publicHosts: ['192.168.20.159', 'chris-pc.ts.net'],
+    });
+  });
 });

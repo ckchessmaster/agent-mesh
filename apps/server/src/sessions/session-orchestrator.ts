@@ -1532,6 +1532,33 @@ export class SessionOrchestrator {
     const isCancelled = () =>
       runAbort.signal.aborted || this.cancelledTurnIds.has(work.turnId);
 
+    const computeAutoStartableProviderIds = (
+      providerList: readonly ProviderAccountDto[],
+    ): Set<string> => {
+      const ids = new Set<string>();
+      const findRunner = this.deps.runnerDispatcher.findStrataRunnerForBaseUrl?.bind(
+        this.deps.runnerDispatcher,
+      );
+      if (!findRunner) {
+        return ids;
+      }
+      for (const candidate of providerList) {
+        if (!candidate.enabled || candidate.healthState === 'disabled' || !candidate.baseUrl) {
+          continue;
+        }
+        const strataRunner = findRunner(candidate.baseUrl);
+        const strata = strataRunner?.strata;
+        if (
+          strata?.installed &&
+          strata.autoStartEnabled &&
+          (strata.state === 'stopped' || strata.state === 'starting')
+        ) {
+          ids.add(candidate.id);
+        }
+      }
+      return ids;
+    };
+
     const excludeTargets: string[] = [];
     let failoverAttempt = 0;
     let lastAttemptProvider: ProviderAccountDto | null = null;
@@ -1572,6 +1599,7 @@ export class SessionOrchestrator {
       // checks evaluate against the latest provider configuration.
       this.providerConcurrency.syncLimits(providers);
 
+      const autoStartableProviderIds = computeAutoStartableProviderIds(providers);
       const selection = selectProvider({
         policy: currentPolicy,
         providers,
@@ -1581,6 +1609,7 @@ export class SessionOrchestrator {
         excludeTargets,
         dailyUsageMap,
         activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
+        autoStartableProviderIds,
         now,
       });
 
@@ -1729,6 +1758,126 @@ export class SessionOrchestrator {
       if (isCancelled()) {
         return 'cancelled';
       }
+      const attemptTargetKey = formatProviderModelOverride(provider.id, effectiveModel);
+      const matchedStrataRunner =
+        provider.baseUrl && this.deps.runnerDispatcher.findStrataRunnerForBaseUrl
+          ? this.deps.runnerDispatcher.findStrataRunnerForBaseUrl(provider.baseUrl)
+          : null;
+      if (
+        matchedStrataRunner?.strata?.installed &&
+        matchedStrataRunner.strata.autoStartEnabled &&
+        (matchedStrataRunner.strata.state === 'stopped' ||
+          matchedStrataRunner.strata.state === 'starting') &&
+        this.deps.runnerDispatcher.controlStrata
+      ) {
+        const presetLabel = matchedStrataRunner.strata.preset ?? 'default';
+        this.deps.eventBus.publish(sessionId, {
+          type: 'session_notice',
+          sessionId: session.id,
+          turnId: work.turnId,
+          timestamp: this.getNow().toISOString(),
+          kind: 'info',
+          summary: `Starting Strata (${presetLabel}) on ${matchedStrataRunner.hostname}…`,
+        });
+
+        let startOk = false;
+        let startError: string | null = null;
+        let startBindOk = false;
+        try {
+          const startRes = await this.deps.runnerDispatcher.controlStrata({
+            runnerId: matchedStrataRunner.runnerId,
+            action: 'start',
+            reason: 'auto_start',
+            timeoutMs: 135_000,
+          });
+          startOk = startRes.ok;
+          startBindOk = startRes.strata.bindOk;
+          startError = startRes.error ?? startRes.strata.lastError ?? null;
+        } catch (err) {
+          startError = err instanceof Error ? err.message : String(err);
+        }
+
+        if (startOk && startBindOk) {
+          await this.deps.quotaHealth.resetHealth(provider.id);
+          this.deps.eventBus.publish(sessionId, {
+            type: 'session_notice',
+            sessionId: session.id,
+            turnId: work.turnId,
+            timestamp: this.getNow().toISOString(),
+            kind: 'info',
+            summary: `Strata ready (${presetLabel}) on ${matchedStrataRunner.hostname}.`,
+          });
+        } else {
+          const failureTime = this.getNow();
+          const detail = startError ?? 'Strata auto-start failed or failed binding verification';
+          const recorded = await this.deps.quotaHealth.recordFailure(
+            provider,
+            {
+              httpStatus: 503,
+              errorCode: 'strata_start_failed',
+              errorMessage: detail,
+            },
+            failureTime,
+          );
+          const hasConfiguredFallback = Boolean(provider.fallbackProviderId?.trim());
+          const canAttemptFailover =
+            recorded.failoverEligible &&
+            failoverAttempt < maxFailoverHops &&
+            (!selection.pinnedProvider || hasConfiguredFallback);
+
+          if (canAttemptFailover) {
+            const nextExcludeTargets = [...excludeTargets, attemptTargetKey];
+            const refreshedProviders = await this.deps.providerStore.list();
+            this.providerConcurrency.syncLimits(refreshedProviders);
+            const peekNext = selectProvider({
+              policy: currentPolicy,
+              providers: refreshedProviders,
+              phase: session.phase,
+              mode: session.mode,
+              routingOverride: session.routingOverride,
+              excludeTargets: nextExcludeTargets,
+              dailyUsageMap,
+              activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
+              autoStartableProviderIds: computeAutoStartableProviderIds(refreshedProviders),
+              now: failureTime,
+            });
+            if (peekNext.selected || (!selection.pinnedProvider && !hasConfiguredFallback)) {
+              failoverAttempt += 1;
+              excludeTargets.push(attemptTargetKey);
+              lastAttemptProvider = provider;
+              lastAttemptModel = effectiveModel;
+              lastFailoverReason = detail;
+              this.deps.eventBus.publish(sessionId, {
+                type: 'failover_notice',
+                sessionId: session.id,
+                turnId: work.turnId,
+                timestamp: failureTime.toISOString(),
+                fromAccountId: provider.id,
+                toAccountId: peekNext.selected?.id ?? null,
+                fromHarness: provider.harnessType,
+                toHarness: peekNext.selected?.harnessType ?? null,
+                reason: detail,
+                httpStatus: 503,
+                cooldownSeconds: recorded.cooldownSeconds,
+                attempt: failoverAttempt,
+              });
+              continue;
+            }
+          }
+
+          await this.handleUnrecoverableFailure(
+            session,
+            work.turnId,
+            `Provider "${provider.name}" could not auto-start Strata (${detail}).`,
+            'strata_start_failed',
+            503,
+            provider.id,
+            provider.harnessType,
+          );
+          return 'failed';
+        }
+      }
+
       if (
         failoverAttempt === 0 &&
         selection.usedFallbackProvider &&
@@ -2078,60 +2227,70 @@ export class SessionOrchestrator {
           isCustomEndpointBaseUrl(effectiveBaseUrl) ||
           Boolean(provider.fallbackProviderId));
 
+      const strataActivityRunnerId = matchedStrataRunner?.runnerId ?? null;
+      if (strataActivityRunnerId) {
+        this.deps.runnerDispatcher.markStrataActivity?.(strataActivityRunnerId, 1);
+      }
       try {
-        result = await this.deps.runnerDispatcher.dispatchTurn(
-          {
-            sessionId: session.id,
-            turnId: work.turnId,
-            repoLocalPath: repo ? `/repos/${repo.slug}` : null,
-            repoRemoteUrl: repo ? repo.cloneUrl : null,
-            worktreePath:
-              session.worktreePath ??
-              (repo ? `/workspaces/sessions/${session.id}` : `/scratch/${session.id}`),
-            branchName: repo ? (session.branchName ?? `agentmesh/${session.id.slice(0, 8)}`) : null,
-            baseBranch: repo ? repo.defaultBranch : null,
-            harness: provider.harnessType,
-            accountId: provider.id,
-            model: effectiveModel,
-            tier: effectiveTier,
-            phase: session.phase,
-            mode: session.mode,
-            prompt: dispatchPrompt,
-            handoffBrief,
-            externalSessionId,
-            cliProfile,
-            ...(effectiveCommandPrefix.length > 0
-              ? { commandPrefix: effectiveCommandPrefix }
-              : {}),
-            ...(provider.maxAutopilotContinues != null
-              ? { maxAutopilotContinues: provider.maxAutopilotContinues }
-              : {}),
-            ...(provider.httpTimeoutMs != null
-              ? { httpTimeoutMs: provider.httpTimeoutMs }
-              : {}),
-            ...(shouldPreflight ? { preflightRequired: true } : {}),
-            baseUrl: effectiveBaseUrl,
-            ...(companionHealthCommand && companionHealthCommand.length > 0
-              ? { healthCheckCommand: companionHealthCommand }
-              : {}),
-            ...(repoPat ? { githubPat: repoPat } : {}),
-            env: mergedEnv,
-            attachmentPaths: resolvedAttachments.unresolvedPaths,
-            ...(resolvedAttachments.turnAttachments.length > 0
-              ? { attachments: resolvedAttachments.turnAttachments }
-              : {}),
-            projectContext,
-            memoryContext,
-            homelabContextEnabled: session.homelabContextEnabled,
-            homelabNamespaces: mergedHomelabNamespaces,
-            ...(effectiveRequiredLabels.length > 0
-              ? { requiredLabels: effectiveRequiredLabels }
-              : {}),
-            useWorktrees: project ? project.useWorktrees : true,
-            computerUse: session.computerUse,
-          },
-          { onEvent: onRunnerEvent },
-        );
+        try {
+          result = await this.deps.runnerDispatcher.dispatchTurn(
+            {
+              sessionId: session.id,
+              turnId: work.turnId,
+              repoLocalPath: repo ? `/repos/${repo.slug}` : null,
+              repoRemoteUrl: repo ? repo.cloneUrl : null,
+              worktreePath:
+                session.worktreePath ??
+                (repo ? `/workspaces/sessions/${session.id}` : `/scratch/${session.id}`),
+              branchName: repo ? (session.branchName ?? `agentmesh/${session.id.slice(0, 8)}`) : null,
+              baseBranch: repo ? repo.defaultBranch : null,
+              harness: provider.harnessType,
+              accountId: provider.id,
+              model: effectiveModel,
+              tier: effectiveTier,
+              phase: session.phase,
+              mode: session.mode,
+              prompt: dispatchPrompt,
+              handoffBrief,
+              externalSessionId,
+              cliProfile,
+              ...(effectiveCommandPrefix.length > 0
+                ? { commandPrefix: effectiveCommandPrefix }
+                : {}),
+              ...(provider.maxAutopilotContinues != null
+                ? { maxAutopilotContinues: provider.maxAutopilotContinues }
+                : {}),
+              ...(provider.httpTimeoutMs != null
+                ? { httpTimeoutMs: provider.httpTimeoutMs }
+                : {}),
+              ...(shouldPreflight ? { preflightRequired: true } : {}),
+              baseUrl: effectiveBaseUrl,
+              ...(companionHealthCommand && companionHealthCommand.length > 0
+                ? { healthCheckCommand: companionHealthCommand }
+                : {}),
+              ...(repoPat ? { githubPat: repoPat } : {}),
+              env: mergedEnv,
+              attachmentPaths: resolvedAttachments.unresolvedPaths,
+              ...(resolvedAttachments.turnAttachments.length > 0
+                ? { attachments: resolvedAttachments.turnAttachments }
+                : {}),
+              projectContext,
+              memoryContext,
+              homelabContextEnabled: session.homelabContextEnabled,
+              homelabNamespaces: mergedHomelabNamespaces,
+              ...(effectiveRequiredLabels.length > 0
+                ? { requiredLabels: effectiveRequiredLabels }
+                : {}),
+              useWorktrees: project ? project.useWorktrees : true,
+              computerUse: session.computerUse,
+            },
+            { onEvent: onRunnerEvent },
+          );
+        } finally {
+          if (strataActivityRunnerId) {
+            this.deps.runnerDispatcher.markStrataActivity?.(strataActivityRunnerId, -1);
+          }
+        }
       } catch (err) {
         if (isCancelled()) {
           // Cancel raced with a dispatch rejection (e.g. runner disconnect
@@ -2451,6 +2610,7 @@ export class SessionOrchestrator {
           excludeTargets: nextExcludeTargets,
           dailyUsageMap,
           activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
+          autoStartableProviderIds: computeAutoStartableProviderIds(refreshedProviders),
           now: failureTime,
         });
 

@@ -10,7 +10,7 @@ import type {
 } from '@agentmesh/shared';
 import type { RoutingPolicyConfig, RoutingPolicyStore } from './policy-store.js';
 import type { ProviderAccountDto, ProviderAccountStore } from './provider-store.js';
-import { evaluateQuotaStatus, isProviderInCooldown } from './quota-health.js';
+import { evaluateQuotaStatus, isProviderInCooldown, classifyProviderFailure } from './quota-health.js';
 import { isWithinScheduleWindow } from './schedule.js';
 import type { ProviderUsageStats, UsageLedgerStore } from './usage-store.js';
 
@@ -31,6 +31,8 @@ export interface SelectProviderInput {
   dailyUsageMap?: Map<string, ProviderUsageStats> | Record<string, ProviderUsageStats>;
   /** Live active-turn counts per provider (from `ProviderConcurrencyLimiter`). */
   activeConcurrencyMap?: Map<string, number> | Record<string, number>;
+  /** Providers backed by a Strata runner with auto-start enabled (bypasses unreachable cooldown). */
+  autoStartableProviderIds?: ReadonlySet<string>;
   now?: Date;
 }
 
@@ -130,6 +132,7 @@ function checkHardEligibility(
   excludedTargets: Set<string>,
   policy: RoutingPolicyConfig,
   now: Date,
+  autoStartableProviderIds?: ReadonlySet<string>,
 ): string | null {
   if (excludedProviders.has(provider.id)) {
     return 'excluded_from_attempt';
@@ -141,7 +144,12 @@ function checkHardEligibility(
     return 'disabled';
   }
   if (isProviderInCooldown(provider, now)) {
-    return `cooldown_until_${provider.cooldownUntil}`;
+    const canBypassForAutoStart =
+      Boolean(autoStartableProviderIds?.has(provider.id)) &&
+      classifyProviderFailure({ errorMessage: provider.lastError }) !== 'rate_limit';
+    if (!canBypassForAutoStart) {
+      return `cooldown_until_${provider.cooldownUntil}`;
+    }
   }
   const scheduleResult = isWithinScheduleWindow(
     provider.scheduleJson,
@@ -235,6 +243,7 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
         excludedTargets,
         input.policy,
         now,
+        input.autoStartableProviderIds,
       );
       if (fbBlockReason) {
         skipped.push({
@@ -320,6 +329,7 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
         excludedTargets,
         input.policy,
         now,
+        input.autoStartableProviderIds,
       );
       if (!hardBlockReason) {
         // Pinned turns queue at the pinned provider instead of failing with
@@ -421,6 +431,7 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
       excludedTargets,
       input.policy,
       now,
+      input.autoStartableProviderIds,
     );
     if (hardBlockReason) {
       skipped.push({

@@ -173,6 +173,7 @@ const UNAVAILABLE_CODES = new Set([
   'network_error',
   'connection_failed',
   'preflight_unreachable',
+  'strata_start_failed',
 ]);
 
 export function normalizeBaseUrl(url: string): string {

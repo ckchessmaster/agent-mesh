@@ -4,6 +4,7 @@ import {
   DEFAULT_OPENROUTER_OPENAI_BASE_URL,
   getDefaultOpenRouterBaseUrl,
   HarnessTypeSchema,
+  matchProviderToStrataRunner,
   MAX_PROVIDER_HTTP_TIMEOUT_MS,
   MIN_PROVIDER_HTTP_TIMEOUT_MS,
   resolveProviderKind,
@@ -32,12 +33,14 @@ import {
   Layers,
   Loader2,
   LogIn,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
   ShieldAlert,
   Sparkles,
+  Square,
   Star,
   Terminal,
   Trash2,
@@ -59,9 +62,11 @@ import type {
   RunnerDto,
   RunnerReleaseInfo,
   RunnerTokenDto,
+  StrataControlInput,
   TriggerRunnerUpdateInput,
   UpdateCliCompanionInput,
   UpdateProviderInput,
+  UpdateRunnerStrataConfigInput,
   UsageRollupResult,
   WorkHoursOverride,
 } from '../api/types';
@@ -76,7 +81,7 @@ import {
 import { resolveProvider } from '../utils/providers';
 import { getTimezoneOptions } from '../utils/timezones';
 import { CliLoginModal } from './CliLoginModal';
-import { RunnersPanel, type RunnerTokenOverridesPatch } from './RunnersPanel';
+import { formatStrataStatePill, RunnersPanel, type RunnerTokenOverridesPatch } from './RunnersPanel';
 
 export function shouldSyncPolicyFromProp(isDirty: boolean, isSaving: boolean): boolean {
   return !isDirty && !isSaving;
@@ -121,6 +126,13 @@ export interface RoutingConsoleProps {
   onToggleRunnerAccepting?: (runnerId: string, acceptingWork: boolean) => Promise<void>;
   /** Trigger remote self-update for a standalone runner. */
   onTriggerRunnerUpdate?: (runnerId: string, opts?: TriggerRunnerUpdateInput) => Promise<void>;
+  /** Start, stop, restart, or probe Strata on a runner. */
+  onControlRunnerStrata?: (runnerId: string, input: StrataControlInput) => Promise<void>;
+  /** Update Strata auto-start / idle-stop / preset config on a runner. */
+  onUpdateRunnerStrataConfig?: (
+    runnerId: string,
+    input: UpdateRunnerStrataConfigInput,
+  ) => Promise<void>;
   /** Refresh connected runners list. */
   onRefreshRunners?: () => Promise<void>;
   /** Managed local runner tokens. */
@@ -254,6 +266,8 @@ export function RoutingConsole({
   latestRunnerRelease = null,
   onToggleRunnerAccepting,
   onTriggerRunnerUpdate,
+  onControlRunnerStrata,
+  onUpdateRunnerStrataConfig,
   onRefreshRunners,
   runnerTokens = [],
   onCreateRunnerToken,
@@ -265,6 +279,7 @@ export function RoutingConsole({
   const [usageLoading, setUsageLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [resettingId, setResettingId] = useState<string | null>(null);
+  const [strataActionProviderId, setStrataActionProviderId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -776,6 +791,8 @@ export function RoutingConsole({
           latestRelease={latestRunnerRelease}
           onToggleAccepting={onToggleRunnerAccepting}
           onTriggerRunnerUpdate={onTriggerRunnerUpdate}
+          onControlRunnerStrata={onControlRunnerStrata}
+          onUpdateRunnerStrataConfig={onUpdateRunnerStrataConfig}
           onRefresh={onRefreshRunners}
           runnerTokens={runnerTokens}
           onCreateRunnerToken={onCreateRunnerToken}
@@ -1234,6 +1251,18 @@ export function RoutingConsole({
                       (policyDraft.tiers[t] ?? []).some((target) => target.providerId === p.id),
                     )
                   : [];
+                const matchedStrataRunner = p.baseUrl
+                  ? matchProviderToStrataRunner(p.baseUrl, runners)
+                  : null;
+                const matchedStrata =
+                  matchedStrataRunner?.strata?.installed ? matchedStrataRunner.strata : null;
+                const matchedStrataPill = matchedStrata
+                  ? formatStrataStatePill(matchedStrata)
+                  : null;
+                const strataCardBusy =
+                  strataActionProviderId === p.id ||
+                  matchedStrata?.state === 'starting' ||
+                  matchedStrata?.state === 'stopping';
 
                 return (
                   <div
@@ -1335,6 +1364,113 @@ export function RoutingConsole({
                             <div>Consecutive 503s: {item.consecutive503Count}</div>
                           )}
                           {p.lastError && <div className="truncate opacity-90">{p.lastError}</div>}
+                        </div>
+                      )}
+
+                      {/* Inline Runner-Managed Strata Quick Controls */}
+                      {matchedStrataRunner && matchedStrata && matchedStrataPill && (
+                        <div className="space-y-2 rounded-xl border border-sky-500/25 bg-sky-500/10 px-2.5 py-2 text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="truncate font-medium text-[var(--text-primary)]">
+                              Strata on {matchedStrataRunner.hostname}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${matchedStrataPill.className}`}
+                            >
+                              {matchedStrataPill.spinning && (
+                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              )}
+                              {matchedStrataPill.label}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            {onControlRunnerStrata && (
+                              <button
+                                type="button"
+                                disabled={strataCardBusy}
+                                onClick={async () => {
+                                  const action =
+                                    matchedStrata.state === 'running' ||
+                                    matchedStrata.state === 'misconfigured'
+                                      ? 'stop'
+                                      : 'start';
+                                  setStrataActionProviderId(p.id);
+                                  setError(null);
+                                  try {
+                                    await onControlRunnerStrata(matchedStrataRunner.runnerId, {
+                                      action,
+                                      ...(matchedStrata.preset
+                                        ? { preset: matchedStrata.preset }
+                                        : {}),
+                                    });
+                                  } catch (err) {
+                                    setError(
+                                      err instanceof Error
+                                        ? err.message
+                                        : `Failed to ${action} Strata`,
+                                    );
+                                  } finally {
+                                    setStrataActionProviderId(null);
+                                  }
+                                }}
+                                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold transition disabled:opacity-50 ${
+                                  matchedStrata.state === 'running' ||
+                                  matchedStrata.state === 'misconfigured'
+                                    ? 'border-rose-500/35 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25'
+                                    : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                                }`}
+                              >
+                                {matchedStrata.state === 'running' ||
+                                matchedStrata.state === 'misconfigured' ? (
+                                  <>
+                                    <Square className="h-2.5 w-2.5" />
+                                    Stop
+                                  </>
+                                ) : (
+                                  <>
+                                    <Play className="h-2.5 w-2.5" />
+                                    Start
+                                  </>
+                                )}
+                              </button>
+                            )}
+                            {onUpdateRunnerStrataConfig && (
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={matchedStrata.autoStartEnabled}
+                                aria-label={`Auto-start Strata for ${p.name}`}
+                                disabled={strataCardBusy}
+                                onClick={async () => {
+                                  setStrataActionProviderId(p.id);
+                                  setError(null);
+                                  try {
+                                    await onUpdateRunnerStrataConfig(
+                                      matchedStrataRunner.runnerId,
+                                      {
+                                        autoStartEnabled: !matchedStrata.autoStartEnabled,
+                                      },
+                                    );
+                                  } catch (err) {
+                                    setError(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Failed to update Strata auto-start',
+                                    );
+                                  } finally {
+                                    setStrataActionProviderId(null);
+                                  }
+                                }}
+                                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold transition disabled:opacity-50 ${
+                                  matchedStrata.autoStartEnabled
+                                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                                    : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                }`}
+                              >
+                                Auto-start: {matchedStrata.autoStartEnabled ? 'ON' : 'OFF'}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       )}
 

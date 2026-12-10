@@ -12,18 +12,24 @@ import type {
   RunnerCapability,
   RunnerInfo,
   RunnerRole,
+  RunnerStrataStatus,
   RunnerToServerMessage,
   RunnerTurnEvent,
   ServerToRunnerMessage,
   SkillInfo,
+  StrataControlAction,
+  StrataControlReason,
 } from '@agentmesh/shared';
 import {
   compareSemver,
   DEFAULT_LOCAL_RUNNER_PRIORITY,
   DEFAULT_POOLED_RUNNER_PRIORITY,
+  matchProviderToStrataRunner,
   RunnerToServerMessageSchema,
   SetRunnerAcceptingInputSchema,
+  StrataControlInputSchema,
   TriggerRunnerUpdateInputSchema,
+  UpdateRunnerStrataConfigInputSchema,
   type RunnerUpdateStatus,
 } from '@agentmesh/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -71,6 +77,18 @@ export type RunnerBranchPreparedResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'branch_prepared_result' }
 >;
+export type RunnerStrataControlResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'strata_control_result' }
+>;
+
+export interface StrataControlRpcResult {
+  ok: boolean;
+  runner: RunnerConnectionInfo;
+  strata: RunnerStrataStatus;
+  error?: string | null;
+  durationMs: number;
+}
 
 export type ServerDispatchTurnInput = Omit<
   Extract<ServerToRunnerMessage, { type: 'dispatch_turn' }>,
@@ -157,7 +175,27 @@ export interface RunnerDispatcher {
     error?: string | null;
   }>;
   syncCompanions?(companions: CompanionProbeSpec[], runnerId?: string): void;
-  syncProviderProbes?(targets: ProviderHealthProbeTarget[], runnerId?: string): void;
+  syncProviderProbes?(
+    targets: ProviderHealthProbeTarget[],
+    runnerId?: string,
+    options?: { forceProbe?: boolean },
+  ): void;
+  controlStrata?(params: {
+    runnerId: string;
+    action: StrataControlAction;
+    preset?: string;
+    reason?: StrataControlReason;
+    timeoutMs?: number;
+  }): Promise<StrataControlRpcResult>;
+  updateStrataConfig?(params: {
+    runnerId: string;
+    autoStartEnabled?: boolean;
+    idleStopMinutes?: number;
+    preset?: string;
+    timeoutMs?: number;
+  }): Promise<StrataControlRpcResult>;
+  findStrataRunnerForBaseUrl?(baseUrl: string | null | undefined): RunnerConnectionInfo | null;
+  markStrataActivity?(runnerId: string, deltaActiveTurns?: 1 | -1 | 0): void;
   installCompanion?(params: {
     companionId: string;
     name: string;
@@ -362,6 +400,12 @@ export interface RunnerHubOptions {
     reports: ProviderHealthReportItem[],
   ) => Promise<void> | void;
   onRunnerConnected?: (runnerId: string) => Promise<void> | void;
+  onStrataStateChange?: (
+    runnerId: string,
+    prev: RunnerStrataStatus | null,
+    next: RunnerStrataStatus,
+  ) => Promise<void> | void;
+  idleStopCheckIntervalMs?: number;
   defaultTurnTimeoutMs?: number;
   defaultRpcTimeoutMs?: number;
   logger?: ServerStructuredLogger;
@@ -425,6 +469,17 @@ export class RunnerHub implements RunnerDispatcher {
     string,
     PendingRpc<RunnerInstallCompanionResultMessage>
   >();
+  private readonly pendingStrataControls = new Map<
+    string,
+    PendingRpc<RunnerStrataControlResultMessage>
+  >();
+  private readonly strataActivity = new Map<
+    string,
+    { activeTurns: number; lastActivityAt: number }
+  >();
+  private readonly strataIdleStopInFlight = new Set<string>();
+  private readonly strataIdleTimer: NodeJS.Timeout | null = null;
+  private onStrataStateChange?: RunnerHubOptions['onStrataStateChange'];
   private readonly turnEventListeners = new Map<
     string,
     (event: RunnerTurnEvent) => void | Promise<void>
@@ -482,13 +537,26 @@ export class RunnerHub implements RunnerDispatcher {
     this.pendingUpdateTtlMs = options.pendingUpdateTtlMs ?? 5 * 60 * 1000;
     this.onProviderHealthReports = options.onProviderHealthReports;
     this.onRunnerConnected = options.onRunnerConnected;
+    this.onStrataStateChange = options.onStrataStateChange;
     this.defaultTurnTimeoutMs = options.defaultTurnTimeoutMs ?? 30 * 60 * 1000;
     this.defaultRpcTimeoutMs = options.defaultRpcTimeoutMs ?? 30_000;
     this.logger = options.logger;
+
+    const idleIntervalMs = options.idleStopCheckIntervalMs ?? 30_000;
+    if (idleIntervalMs > 0) {
+      this.strataIdleTimer = setInterval(() => {
+        void this.checkIdleStrataStops();
+      }, idleIntervalMs);
+      this.strataIdleTimer.unref?.();
+    }
   }
 
   setOnRunnerConnected(handler: RunnerHubOptions['onRunnerConnected']): void {
     this.onRunnerConnected = handler;
+  }
+
+  setOnStrataStateChange(handler: RunnerHubOptions['onStrataStateChange']): void {
+    this.onStrataStateChange = handler;
   }
 
   /**
@@ -621,6 +689,84 @@ export class RunnerHub implements RunnerDispatcher {
           });
         }
         return { runner: updated };
+      },
+    );
+
+    app.post<{ Params: { runnerId: string } }>(
+      '/api/runners/:runnerId/strata/control',
+      async (request, reply) => {
+        const parsed = StrataControlInputSchema.parse(request.body ?? {});
+        const runner = this.runners.get(request.params.runnerId);
+        if (!runner) {
+          return reply.code(404).send({
+            error: 'not_found',
+            message: `Runner "${request.params.runnerId}" is not connected`,
+          });
+        }
+        try {
+          const result = await this.controlStrata({
+            runnerId: request.params.runnerId,
+            action: parsed.action,
+            preset: parsed.preset,
+            reason: 'manual',
+          });
+          return {
+            ok: result.ok,
+            runner: result.runner,
+            strata: result.strata,
+            ...(result.error ? { error: result.error } : {}),
+          };
+        } catch (err) {
+          const statusCode =
+            typeof (err as { httpStatus?: unknown }).httpStatus === 'number'
+              ? (err as { httpStatus: number }).httpStatus
+              : 500;
+          return reply.code(statusCode).send({
+            error: (err as { code?: string }).code ?? 'strata_control_failed',
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      },
+    );
+
+    app.put<{ Params: { runnerId: string } }>(
+      '/api/runners/:runnerId/strata/config',
+      async (request, reply) => {
+        const parsed = UpdateRunnerStrataConfigInputSchema.parse(request.body ?? {});
+        const runner = this.runners.get(request.params.runnerId);
+        if (!runner) {
+          return reply.code(404).send({
+            error: 'not_found',
+            message: `Runner "${request.params.runnerId}" is not connected`,
+          });
+        }
+        try {
+          const result = await this.updateStrataConfig({
+            runnerId: request.params.runnerId,
+            autoStartEnabled: parsed.autoStartEnabled,
+            idleStopMinutes: parsed.idleStopMinutes,
+            preset: parsed.preset,
+          });
+          if (!result.ok) {
+            return reply.code(400).send({
+              error: 'invalid_strata_config',
+              message: result.error ?? 'Failed to update Strata configuration',
+            });
+          }
+          return {
+            runner: result.runner,
+            strata: result.strata,
+          };
+        } catch (err) {
+          const statusCode =
+            typeof (err as { httpStatus?: unknown }).httpStatus === 'number'
+              ? (err as { httpStatus: number }).httpStatus
+              : 500;
+          return reply.code(statusCode).send({
+            error: (err as { code?: string }).code ?? 'strata_config_failed',
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
       },
     );
   }
@@ -894,9 +1040,13 @@ export class RunnerHub implements RunnerDispatcher {
             ...(message.desktopLocked !== undefined
               ? { desktopLocked: message.desktopLocked }
               : {}),
+            ...(message.strata !== undefined ? { strata: message.strata } : {}),
           },
         };
         this.runners.set(message.runnerId, connectedRunner);
+        if (message.strata) {
+          this.handleStrataStatusUpdated(connectedRunner, null, message.strata);
+        }
 
         try {
           this.sendToRunner(connectedRunner, {
@@ -954,6 +1104,13 @@ export class RunnerHub implements RunnerDispatcher {
         runner.info.diskFreeMb = message.diskFreeMb;
         if (message.desktopLocked !== undefined) {
           runner.info.desktopLocked = message.desktopLocked;
+        }
+        if (message.strata !== undefined) {
+          const prevStrata = runner.info.strata ?? null;
+          runner.info.strata = message.strata;
+          if (message.strata) {
+            this.handleStrataStatusUpdated(runner, prevStrata, message.strata);
+          }
         }
         break;
       }
@@ -1197,6 +1354,31 @@ export class RunnerHub implements RunnerDispatcher {
         }
         break;
       }
+
+      case 'strata_status': {
+        const runner = this.runners.get(message.runnerId);
+        if (!runner) return;
+        const prevStrata = runner.info.strata ?? null;
+        runner.info.strata = message.strata;
+        this.handleStrataStatusUpdated(runner, prevStrata, message.strata);
+        break;
+      }
+
+      case 'strata_control_result': {
+        const runner = this.runners.get(message.runnerId);
+        if (runner) {
+          const prevStrata = runner.info.strata ?? null;
+          runner.info.strata = message.strata;
+          this.handleStrataStatusUpdated(runner, prevStrata, message.strata);
+        }
+        const pending = this.pendingStrataControls.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingStrataControls.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
     }
   }
 
@@ -1255,6 +1437,7 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingListSkills);
     rejectMap(this.pendingBranchPrepared);
     rejectMap(this.pendingInstallCompanion);
+    rejectMap(this.pendingStrataControls);
 
     for (const [terminalId, mappedRunnerId] of this.terminalRunnerMap.entries()) {
       if (mappedRunnerId === runnerId) {
@@ -1980,7 +2163,11 @@ export class RunnerHub implements RunnerDispatcher {
     }
   }
 
-  syncProviderProbes(probeTargets: ProviderHealthProbeTarget[], runnerId?: string): void {
+  syncProviderProbes(
+    probeTargets: ProviderHealthProbeTarget[],
+    runnerId?: string,
+    options?: { forceProbe?: boolean },
+  ): void {
     const runners = runnerId
       ? (() => {
           const single = this.resolveRunner(runnerId);
@@ -1993,11 +2180,222 @@ export class RunnerHub implements RunnerDispatcher {
         this.sendToRunner(runner, {
           type: 'sync_provider_probes',
           targets: probeTargets,
+          ...(options?.forceProbe ? { forceProbe: true } : {}),
         });
       } catch {
         // ignore send errors to closing sockets
       }
     }
+  }
+
+  private handleStrataStatusUpdated(
+    runner: ConnectedRunner,
+    prev: RunnerStrataStatus | null,
+    next: RunnerStrataStatus,
+  ): void {
+    const runnerId = runner.info.runnerId;
+    const existingActivity = this.strataActivity.get(runnerId);
+    if (!existingActivity || (prev?.state !== 'running' && next.state === 'running')) {
+      this.strataActivity.set(runnerId, {
+        activeTurns: existingActivity?.activeTurns ?? 0,
+        lastActivityAt: Date.now(),
+      });
+    }
+
+    const transitioned =
+      !prev ||
+      prev.state !== next.state ||
+      prev.bindOk !== next.bindOk;
+    if (transitioned && this.onStrataStateChange) {
+      void Promise.resolve(this.onStrataStateChange(runnerId, prev, next)).catch(() => {
+        // isolate strata state change listener errors
+      });
+    }
+  }
+
+  findStrataRunnerForBaseUrl(baseUrl: string | null | undefined): RunnerConnectionInfo | null {
+    return matchProviderToStrataRunner(baseUrl, this.listRunners());
+  }
+
+  markStrataActivity(runnerId: string, deltaActiveTurns: 1 | -1 | 0 = 0): void {
+    const existing = this.strataActivity.get(runnerId) ?? {
+      activeTurns: 0,
+      lastActivityAt: Date.now(),
+    };
+    this.strataActivity.set(runnerId, {
+      activeTurns: Math.max(0, existing.activeTurns + deltaActiveTurns),
+      lastActivityAt: Date.now(),
+    });
+  }
+
+  async controlStrata(params: {
+    runnerId: string;
+    action: StrataControlAction;
+    preset?: string;
+    reason?: StrataControlReason;
+    timeoutMs?: number;
+  }): Promise<StrataControlRpcResult> {
+    const runner = this.runners.get(params.runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
+      throw new RunnerUnavailableError(`Runner "${params.runnerId}" is not connected`);
+    }
+
+    const requestId = randomUUID();
+    const timeoutMs =
+      params.timeoutMs ??
+      (params.action === 'start' || params.action === 'restart' ? 140_000 : 45_000);
+
+    const result = await new Promise<RunnerStrataControlResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingStrataControls.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`Strata ${params.action} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingStrataControls.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner, {
+          type: 'strata_control',
+          requestId,
+          action: params.action,
+          ...(params.preset !== undefined ? { preset: params.preset } : {}),
+          ...(params.reason !== undefined ? { reason: params.reason } : {}),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingStrataControls.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    const updatedRunner = this.runners.get(params.runnerId) ?? runner;
+    return {
+      ok: result.ok,
+      runner: {
+        ...updatedRunner.info,
+        activeTurnIds: Array.from(updatedRunner.activeTurns),
+      },
+      strata: result.strata,
+      error: result.error ?? null,
+      durationMs: result.durationMs,
+    };
+  }
+
+  async updateStrataConfig(params: {
+    runnerId: string;
+    autoStartEnabled?: boolean;
+    idleStopMinutes?: number;
+    preset?: string;
+    timeoutMs?: number;
+  }): Promise<StrataControlRpcResult> {
+    const runner = this.runners.get(params.runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
+      throw new RunnerUnavailableError(`Runner "${params.runnerId}" is not connected`);
+    }
+
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? this.defaultRpcTimeoutMs;
+
+    const result = await new Promise<RunnerStrataControlResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingStrataControls.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`Strata config update timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingStrataControls.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner, {
+          type: 'strata_config_update',
+          requestId,
+          ...(params.autoStartEnabled !== undefined
+            ? { autoStartEnabled: params.autoStartEnabled }
+            : {}),
+          ...(params.idleStopMinutes !== undefined
+            ? { idleStopMinutes: params.idleStopMinutes }
+            : {}),
+          ...(params.preset !== undefined ? { preset: params.preset } : {}),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingStrataControls.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    const updatedRunner = this.runners.get(params.runnerId) ?? runner;
+    return {
+      ok: result.ok,
+      runner: {
+        ...updatedRunner.info,
+        activeTurnIds: Array.from(updatedRunner.activeTurns),
+      },
+      strata: result.strata,
+      error: result.error ?? null,
+      durationMs: result.durationMs,
+    };
+  }
+
+  async checkIdleStrataStops(nowMs: number = Date.now()): Promise<string[]> {
+    const stoppedRunners: string[] = [];
+    for (const [runnerId, runner] of this.runners.entries()) {
+      const strata = runner.info.strata;
+      if (
+        runner.socket.readyState !== WS_OPEN ||
+        !strata?.installed ||
+        strata.state !== 'running' ||
+        strata.idleStopMinutes <= 0
+      ) {
+        continue;
+      }
+      if (this.strataIdleStopInFlight.has(runnerId)) {
+        continue;
+      }
+      const activity = this.strataActivity.get(runnerId);
+      const activeTurns = activity?.activeTurns ?? 0;
+      const lastActivityAt = activity?.lastActivityAt ?? nowMs;
+      if (activeTurns > 0) {
+        continue;
+      }
+      if (nowMs - lastActivityAt < strata.idleStopMinutes * 60_000) {
+        continue;
+      }
+
+      this.strataIdleStopInFlight.add(runnerId);
+      try {
+        this.logger?.info(
+          {
+            event: 'strata_idle_auto_stop',
+            runnerId,
+            idleStopMinutes: strata.idleStopMinutes,
+          },
+          'strata_idle_auto_stop',
+        );
+        const res = await this.controlStrata({
+          runnerId,
+          action: 'stop',
+          reason: 'idle_timeout',
+        });
+        if (res.ok) {
+          stoppedRunners.push(runnerId);
+        }
+      } catch {
+        // Best-effort idle stop
+      } finally {
+        this.strataIdleStopInFlight.delete(runnerId);
+      }
+    }
+    return stoppedRunners;
   }
 
   async installCompanion(params: {
@@ -2388,6 +2786,11 @@ export class RunnerHub implements RunnerDispatcher {
     clearPending(this.pendingProviderQuotas);
     clearPending(this.pendingListSkills);
     clearPending(this.pendingBranchPrepared);
+    clearPending(this.pendingInstallCompanion);
+    clearPending(this.pendingStrataControls);
+    if (this.strataIdleTimer) {
+      clearInterval(this.strataIdleTimer);
+    }
 
     for (const runner of this.runners.values()) {
       try {

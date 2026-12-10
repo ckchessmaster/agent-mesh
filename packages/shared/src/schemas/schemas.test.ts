@@ -57,7 +57,12 @@ import {
   RunnerListResponseSchema,
   RunnerReleaseInfoSchema,
   RunnerRoleSchema,
+  RunnerStrataStatusSchema,
   RunnerToServerMessageSchema,
+  StrataControlInputSchema,
+  StrataControlResponseSchema,
+  UpdateRunnerStrataConfigInputSchema,
+  UpdateRunnerStrataConfigResponseSchema,
   RunnerTokenListResponseSchema,
   RunnerTokenSchema,
   RunnerTurnEventSchema,
@@ -1462,5 +1467,144 @@ describe('memory schemas', () => {
       expect(dispatch.httpTimeoutMs).toBe(180_000);
       expect(dispatch.preflightRequired).toBe(true);
     }
+  });
+
+  it('validates runner-managed Strata lifecycle RPC and REST schemas', () => {
+    const now = new Date().toISOString();
+    const strataStatus = RunnerStrataStatusSchema.parse({
+      installed: true,
+      state: 'running',
+      preset: 'qwen4-lan',
+      availablePresets: ['qwen4-lan', 'qwen4-local'],
+      expectedAccess: 'lan',
+      configuredAccess: 'lan',
+      port: 8080,
+      lanAddresses: ['192.168.20.159'],
+      endpoints: ['http://192.168.20.159:8080'],
+      bindStatus: 'lan',
+      bindOk: true,
+      listenAddresses: ['0.0.0.0:8080'],
+      healthOk: true,
+      modelsOk: true,
+      modelId: 'Qwen4-35B-A3B',
+      contextTokens: 262144,
+      expectedContextTokens: 262144,
+      freeMemoryMb: 42000,
+      firewallRuleOk: true,
+      autoStartEnabled: true,
+      idleStopMinutes: 30,
+      warnings: [],
+      lastError: null,
+      checkedAt: now,
+    });
+    expect(strataStatus.bindOk).toBe(true);
+    expect(strataStatus.idleStopMinutes).toBe(30);
+
+    const hello = RunnerHelloMessageSchema.parse({
+      type: 'runner_hello',
+      runnerId: 'chris-desktop',
+      hostname: 'CHRIS-DESKTOP',
+      platform: 'win32',
+      version: '3.14.0',
+      role: 'local',
+      capabilities: [],
+      strata: strataStatus,
+      timestamp: now,
+    });
+    expect(hello.strata?.preset).toBe('qwen4-lan');
+
+    const heartbeat = RunnerHeartbeatMessageSchema.parse({
+      type: 'runner_heartbeat',
+      runnerId: 'chris-desktop',
+      strata: strataStatus,
+      timestamp: now,
+    });
+    expect(heartbeat.strata?.state).toBe('running');
+
+    const strataPush = RunnerToServerMessageSchema.parse({
+      type: 'strata_status',
+      runnerId: 'chris-desktop',
+      strata: strataStatus,
+      timestamp: now,
+    });
+    expect(strataPush.type).toBe('strata_status');
+
+    const strataResult = RunnerToServerMessageSchema.parse({
+      type: 'strata_control_result',
+      requestId: 'req-strata-1',
+      runnerId: 'chris-desktop',
+      action: 'start',
+      ok: true,
+      strata: strataStatus,
+      durationMs: 4200,
+    });
+    expect(strataResult.type).toBe('strata_control_result');
+
+    const controlMsg = ServerToRunnerMessageSchema.parse({
+      type: 'strata_control',
+      requestId: 'req-strata-1',
+      action: 'start',
+      preset: 'qwen4-lan',
+      reason: 'auto_start',
+    });
+    expect(controlMsg.type).toBe('strata_control');
+
+    const configMsg = ServerToRunnerMessageSchema.parse({
+      type: 'strata_config_update',
+      requestId: 'req-strata-2',
+      autoStartEnabled: false,
+      idleStopMinutes: 60,
+      preset: 'qwen4-lan',
+    });
+    expect(configMsg.type).toBe('strata_config_update');
+
+    const forceProbeSync = ServerToRunnerMessageSchema.parse({
+      type: 'sync_provider_probes',
+      targets: [],
+      forceProbe: true,
+    });
+    expect(forceProbeSync.type).toBe('sync_provider_probes');
+    if (forceProbeSync.type === 'sync_provider_probes') {
+      expect(forceProbeSync.forceProbe).toBe(true);
+    }
+
+    const runnerInfo = RunnerInfoSchema.parse({
+      runnerId: 'chris-desktop',
+      hostname: 'CHRIS-DESKTOP',
+      platform: 'win32',
+      version: '3.14.0',
+      role: 'local',
+      acceptingWork: true,
+      capabilities: [],
+      connectedAt: now,
+      lastHeartbeatAt: now,
+      strata: strataStatus,
+    });
+
+    expect(StrataControlInputSchema.parse({ action: 'restart', preset: 'qwen4-lan' }).action).toBe(
+      'restart',
+    );
+    expect(
+      StrataControlResponseSchema.parse({
+        ok: true,
+        runner: runnerInfo,
+        strata: strataStatus,
+      }).ok,
+    ).toBe(true);
+    expect(
+      UpdateRunnerStrataConfigInputSchema.parse({
+        autoStartEnabled: true,
+        idleStopMinutes: 15,
+      }).idleStopMinutes,
+    ).toBe(15);
+    expect(() =>
+      UpdateRunnerStrataConfigInputSchema.parse({ idleStopMinutes: 2000 }),
+    ).toThrow();
+    expect(
+      UpdateRunnerStrataConfigResponseSchema.parse({
+        runner: runnerInfo,
+        strata: strataStatus,
+      }).strata.autoStartEnabled,
+    ).toBe(true);
   });
 });

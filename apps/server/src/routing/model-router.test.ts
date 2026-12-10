@@ -1051,4 +1051,97 @@ describe('selectProvider per-provider concurrency capacity', () => {
       }),
     ).toBe('other');
   });
+
+  it('allows autoStartableProviderIds to bypass unreachable cooldowns without bypassing 429, disabled, or excludeTargets', () => {
+    const now = new Date('2026-07-15T14:00:00Z');
+    const futureCooldown = new Date(now.getTime() + 60_000).toISOString();
+
+    const strataProvider = makeProvider({
+      id: 'strata-qwen4',
+      name: 'Strata Qwen4',
+      kind: 'custom',
+      harnessType: 'codex',
+      baseUrl: 'http://192.168.20.159:8080/v1',
+      modelId: 'qwen4-35b-a3b',
+      healthState: 'cooldown',
+      cooldownUntil: futureCooldown,
+      lastError: 'Custom endpoint unreachable (ECONNREFUSED)',
+      fallbackProviderId: 'cloud-fallback',
+    });
+    const cloudFallback = makeProvider({
+      id: 'cloud-fallback',
+      name: 'Cloud Fallback',
+      kind: 'openrouter',
+      harnessType: 'claude',
+      modelId: 'anthropic/claude-sonnet-4.5',
+    });
+
+    const policy = clonePolicy({
+      tiers: {
+        high: [],
+        medium: [{ providerId: 'strata-qwen4' }],
+        low: [],
+      },
+    });
+
+    // Without autoStartableProviderIds: falls back to cloud-fallback
+    const withoutAutoStart = selectProvider({
+      policy,
+      providers: [strataProvider, cloudFallback],
+      phase: 'chat',
+      mode: 'autopilot',
+      now,
+    });
+    expect(withoutAutoStart.selected?.id).toBe('cloud-fallback');
+
+    // With autoStartableProviderIds: selects strata-qwen4 despite unreachable cooldown
+    const withAutoStart = selectProvider({
+      policy,
+      providers: [strataProvider, cloudFallback],
+      phase: 'chat',
+      mode: 'autopilot',
+      autoStartableProviderIds: new Set(['strata-qwen4']),
+      now,
+    });
+    expect(withAutoStart.selected?.id).toBe('strata-qwen4');
+
+    // Rate-limit (429) cooldown must NOT be bypassed
+    const rateLimitedStrata = {
+      ...strataProvider,
+      lastError: 'HTTP 429 rate limit exceeded',
+    };
+    const rateLimitedRes = selectProvider({
+      policy,
+      providers: [rateLimitedStrata, cloudFallback],
+      phase: 'chat',
+      mode: 'autopilot',
+      autoStartableProviderIds: new Set(['strata-qwen4']),
+      now,
+    });
+    expect(rateLimitedRes.selected?.id).toBe('cloud-fallback');
+
+    // excludeTargets (after auto-start failed in current turn) must NOT be bypassed
+    const excludedRes = selectProvider({
+      policy,
+      providers: [strataProvider, cloudFallback],
+      phase: 'chat',
+      mode: 'autopilot',
+      excludeTargets: ['strata-qwen4::qwen4-35b-a3b'],
+      autoStartableProviderIds: new Set(['strata-qwen4']),
+      now,
+    });
+    expect(excludedRes.selected?.id).toBe('cloud-fallback');
+
+    // Disabled provider must NOT be bypassed
+    const disabledStrata = { ...strataProvider, enabled: false };
+    const disabledRes = selectProvider({
+      policy,
+      providers: [disabledStrata, cloudFallback],
+      phase: 'chat',
+      mode: 'autopilot',
+      autoStartableProviderIds: new Set(['strata-qwen4']),
+      now,
+    });
+    expect(disabledRes.selected?.id).toBe('cloud-fallback');
+  });
 });

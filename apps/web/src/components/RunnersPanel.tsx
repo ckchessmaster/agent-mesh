@@ -5,18 +5,23 @@ import {
   isNewerVersion,
 } from '@agentmesh/shared';
 import {
+  AlertTriangle,
   ArrowUpCircle,
   Check,
   Copy,
+  Cpu,
   HardDrive,
   KeyRound,
   Laptop,
   Loader2,
   Lock,
+  Play,
   Plus,
   RefreshCw,
+  RotateCw,
   Server,
   ShieldAlert,
+  Square,
   Tag,
   Trash2,
   X,
@@ -25,10 +30,14 @@ import type {
   CreateRunnerTokenResponse,
   RunnerDto,
   RunnerReleaseInfo,
+  RunnerStrataStatus,
   RunnerTokenDto,
   RunnerUpdateStatus,
+  StrataControlInput,
   TriggerRunnerUpdateInput,
+  UpdateRunnerStrataConfigInput,
 } from '../api/types';
+import { formatContextTokens } from '../utils/context-usage';
 import { formatRelativeTime } from '../utils/format';
 
 export interface RunnerTokenOverridesPatch {
@@ -43,6 +52,11 @@ export interface RunnersPanelProps {
   onRefresh?: () => Promise<void>;
   latestRelease?: RunnerReleaseInfo | null;
   onTriggerRunnerUpdate?: (runnerId: string, opts?: TriggerRunnerUpdateInput) => Promise<void>;
+  onControlRunnerStrata?: (runnerId: string, input: StrataControlInput) => Promise<void>;
+  onUpdateRunnerStrataConfig?: (
+    runnerId: string,
+    input: UpdateRunnerStrataConfigInput,
+  ) => Promise<void>;
   runnerTokens?: RunnerTokenDto[];
   onCreateRunnerToken?: (name: string) => Promise<CreateRunnerTokenResponse>;
   onUpdateRunnerToken?: (
@@ -83,6 +97,54 @@ function formatUpdateStatusLabel(status: RunnerUpdateStatus): string {
 }
 
 const SUGGESTED_TOKEN_LABELS = ['computer-use', 'windows', 'godot'] as const;
+const IDLE_STOP_OPTIONS = [0, 15, 30, 60, 120] as const;
+
+export function formatStrataStatePill(strata: RunnerStrataStatus): {
+  label: string;
+  className: string;
+  spinning?: boolean;
+} {
+  switch (strata.state) {
+    case 'running':
+      return strata.bindOk
+        ? {
+            label: 'Running (LAN OK)',
+            className: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300',
+          }
+        : {
+            label: 'Running (Local)',
+            className: 'border-amber-500/40 bg-amber-500/15 text-amber-300',
+          };
+    case 'starting':
+      return {
+        label: 'Starting…',
+        className: 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300',
+        spinning: true,
+      };
+    case 'stopping':
+      return {
+        label: 'Stopping…',
+        className: 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300',
+        spinning: true,
+      };
+    case 'misconfigured':
+      return {
+        label: strata.bindStatus === 'loopback_only' ? 'Misconfigured (Loopback only)' : 'Misconfigured',
+        className: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
+      };
+    case 'error':
+      return {
+        label: 'Error',
+        className: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
+      };
+    case 'stopped':
+    default:
+      return {
+        label: 'Stopped',
+        className: 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)]',
+      };
+  }
+}
 
 export function formatDiskFreeMb(diskFreeMb?: number): string {
   if (diskFreeMb === undefined || !Number.isFinite(diskFreeMb)) {
@@ -120,6 +182,8 @@ export function RunnersPanel({
   onRefresh,
   latestRelease = null,
   onTriggerRunnerUpdate,
+  onControlRunnerStrata,
+  onUpdateRunnerStrataConfig,
   runnerTokens = [],
   onCreateRunnerToken,
   onUpdateRunnerToken,
@@ -128,6 +192,7 @@ export function RunnersPanel({
 }: RunnersPanelProps) {
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [strataBusyId, setStrataBusyId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -240,6 +305,35 @@ export function RunnersPanel({
       setError(err instanceof Error ? err.message : 'Failed to trigger runner update');
     } finally {
       setUpdatingId(null);
+    }
+  };
+
+  const handleStrataControl = async (runnerId: string, input: StrataControlInput) => {
+    if (!onControlRunnerStrata) return;
+    setStrataBusyId(runnerId);
+    setError(null);
+    try {
+      await onControlRunnerStrata(runnerId, input);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to ${input.action} Strata`);
+    } finally {
+      setStrataBusyId(null);
+    }
+  };
+
+  const handleStrataConfigUpdate = async (
+    runnerId: string,
+    input: UpdateRunnerStrataConfigInput,
+  ) => {
+    if (!onUpdateRunnerStrataConfig) return;
+    setStrataBusyId(runnerId);
+    setError(null);
+    try {
+      await onUpdateRunnerStrataConfig(runnerId, input);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update Strata configuration');
+    } finally {
+      setStrataBusyId(null);
     }
   };
 
@@ -362,12 +456,24 @@ export function RunnersPanel({
                   isNewerVersion(latestRelease.version, runner.version),
               );
               const updateFailed = updateStatus?.state === 'failed';
+              const strata = runner.strata?.installed ? runner.strata : null;
+              const strataPill = strata ? formatStrataStatePill(strata) : null;
+              const strataTransitioning =
+                strata?.state === 'starting' || strata?.state === 'stopping';
+              const strataBusy = strataBusyId === runner.runnerId || strataTransitioning;
+              const strataAlerts = strata
+                ? [
+                    ...(strata.lastError ? [strata.lastError] : []),
+                    ...strata.warnings.filter((w) => w !== strata.lastError),
+                  ]
+                : [];
               return (
                 <div
                   key={runner.runnerId}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 px-3.5 py-2.5 text-xs"
+                  className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 px-3.5 py-2.5 text-xs"
                 >
-                  <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
                         className={`inline-block h-2 w-2 shrink-0 rounded-full ${
@@ -523,7 +629,180 @@ export function RunnersPanel({
                         {runner.acceptingWork ? 'Accepting work' : 'Paused'}
                       </span>
                     )}
+                    </div>
                   </div>
+
+                  {strata && strataPill && (
+                    <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                            <Cpu className="h-3.5 w-3.5 text-sky-400" />
+                            Strata Local LLM
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${strataPill.className}`}
+                          >
+                            {strataPill.spinning && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
+                            {strataPill.label}
+                          </span>
+                          {strata.availablePresets.length > 1 && onUpdateRunnerStrataConfig ? (
+                            <select
+                              aria-label={`Strata preset for ${runner.hostname}`}
+                              value={strata.preset ?? ''}
+                              disabled={strataBusy}
+                              onChange={(e) =>
+                                void handleStrataConfigUpdate(runner.runnerId, {
+                                  preset: e.target.value,
+                                })
+                              }
+                              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none disabled:opacity-50"
+                            >
+                              {strata.availablePresets.map((p) => (
+                                <option key={p} value={p}>
+                                  {p}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            strata.preset && (
+                              <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                                {strata.preset}
+                              </span>
+                            )
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {(strata.state === 'stopped' || strata.state === 'error') &&
+                            onControlRunnerStrata && (
+                              <button
+                                type="button"
+                                disabled={strataBusy}
+                                onClick={() =>
+                                  void handleStrataControl(runner.runnerId, {
+                                    action: 'start',
+                                    ...(strata.preset ? { preset: strata.preset } : {}),
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
+                              >
+                                <Play className="h-3 w-3" />
+                                Start
+                              </button>
+                            )}
+                          {(strata.state === 'running' ||
+                            strata.state === 'misconfigured' ||
+                            strata.state === 'error') &&
+                            onControlRunnerStrata && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={strataBusy}
+                                  onClick={() =>
+                                    void handleStrataControl(runner.runnerId, {
+                                      action: 'stop',
+                                      ...(strata.preset ? { preset: strata.preset } : {}),
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                                >
+                                  <Square className="h-3 w-3" />
+                                  Stop
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={strataBusy}
+                                  onClick={() =>
+                                    void handleStrataControl(runner.runnerId, {
+                                      action: 'restart',
+                                      ...(strata.preset ? { preset: strata.preset } : {}),
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)] disabled:opacity-50"
+                                >
+                                  <RotateCw className="h-3 w-3" />
+                                  Restart
+                                </button>
+                              </>
+                            )}
+
+                          {onUpdateRunnerStrataConfig && (
+                            <>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={strata.autoStartEnabled}
+                                aria-label={`Auto-start on demand for ${runner.hostname}`}
+                                disabled={strataBusy}
+                                onClick={() =>
+                                  void handleStrataConfigUpdate(runner.runnerId, {
+                                    autoStartEnabled: !strata.autoStartEnabled,
+                                  })
+                                }
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                                  strata.autoStartEnabled
+                                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                                    : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                } disabled:opacity-50`}
+                              >
+                                Auto-start on demand: {strata.autoStartEnabled ? 'ON' : 'OFF'}
+                              </button>
+                              <label className="inline-flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
+                                <span>Idle auto-stop</span>
+                                <select
+                                  aria-label={`Idle auto-stop for ${runner.hostname}`}
+                                  value={String(strata.idleStopMinutes)}
+                                  disabled={strataBusy}
+                                  onChange={(e) =>
+                                    void handleStrataConfigUpdate(runner.runnerId, {
+                                      idleStopMinutes: Number.parseInt(e.target.value, 10),
+                                    })
+                                  }
+                                  className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 py-1 text-[11px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none disabled:opacity-50"
+                                >
+                                  {IDLE_STOP_OPTIONS.map((mins) => (
+                                    <option key={mins} value={String(mins)}>
+                                      {mins === 0 ? 'Off' : `${mins}m`}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-[var(--text-secondary)]">
+                        {strata.endpoints[0] && <span>{strata.endpoints[0]}</span>}
+                        {strata.modelId && <span>model: {strata.modelId}</span>}
+                        {strata.contextTokens != null && (
+                          <span>{formatContextTokens(strata.contextTokens)} ctx</span>
+                        )}
+                        {strata.freeMemoryMb != null && (
+                          <span>{formatDiskFreeMb(strata.freeMemoryMb)} RAM</span>
+                        )}
+                      </div>
+
+                      {strataAlerts.length > 0 && (
+                        <div className="space-y-1">
+                          {strataAlerts.map((msg) => (
+                            <div
+                              key={msg}
+                              className={`flex items-start gap-1.5 rounded-lg border px-2 py-1 text-[11px] ${
+                                strata.state === 'misconfigured' || msg === strata.lastError
+                                  ? 'border-rose-500/35 bg-rose-500/10 text-rose-300'
+                                  : 'border-amber-500/35 bg-amber-500/10 text-amber-300'
+                              }`}
+                            >
+                              <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                              <span>{msg}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}

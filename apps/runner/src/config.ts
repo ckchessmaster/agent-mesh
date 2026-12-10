@@ -70,6 +70,24 @@ export const RunnerKeepAwakePolicySchema = z.enum([
 ]);
 export type RunnerKeepAwakePolicy = z.infer<typeof RunnerKeepAwakePolicySchema>;
 
+export const StrataAccessModeSchema = z.enum(['lan', 'local']);
+export type StrataAccessMode = z.infer<typeof StrataAccessModeSchema>;
+
+const optionalStrataAccessSchema = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+  StrataAccessModeSchema.default('lan'),
+);
+
+const optionalPositiveInt = z.preprocess(
+  (value) => (value === undefined || value === null || value === '' ? undefined : value),
+  z.coerce.number().int().positive().optional(),
+);
+
+const optionalPortInt = z.preprocess(
+  (value) => (value === undefined || value === null || value === '' ? undefined : value),
+  z.coerce.number().int().min(1).max(65535).optional(),
+);
+
 export const RunnerEnvSchema = z.object({
   SERVER_WS_URL: wsUrlSchema.optional(),
   RUNNER_SERVER_URL: wsUrlSchema.optional(),
@@ -96,6 +114,26 @@ export const RunnerEnvSchema = z.object({
     RunnerKeepAwakePolicySchema.optional(),
   ),
   RUNNER_UPDATE_ALLOWED_HOSTS: optionalNonEmptyString,
+  RUNNER_STRATA_BINARY: optionalNonEmptyString,
+  RUNNER_STRATA_HOME: optionalNonEmptyString,
+  RUNNER_STRATA_PRESET: optionalNonEmptyString,
+  RUNNER_STRATA_ACCESS: optionalStrataAccessSchema,
+  RUNNER_STRATA_PORT: optionalPortInt,
+  RUNNER_STRATA_AUTO_START: optionalBooleanFalseDefault,
+  RUNNER_STRATA_IDLE_STOP_MINUTES: z.preprocess(
+    (value) => (value === undefined || value === null || value === '' ? 0 : value),
+    z.coerce.number().int().min(0).max(1440).default(0),
+  ),
+  RUNNER_STRATA_START_TIMEOUT_MS: z.preprocess(
+    (value) => (value === undefined || value === null || value === '' ? 120_000 : value),
+    z.coerce.number().int().min(15_000).max(300_000).default(120_000),
+  ),
+  RUNNER_STRATA_MIN_FREE_RAM_MB: z.preprocess(
+    (value) => (value === undefined || value === null || value === '' ? 12_288 : value),
+    z.coerce.number().int().nonnegative().default(12_288),
+  ),
+  RUNNER_STRATA_EXPECTED_CONTEXT: optionalPositiveInt,
+  RUNNER_STRATA_PUBLIC_HOSTS: optionalNonEmptyString,
 });
 
 export type RunnerEnv = z.infer<typeof RunnerEnvSchema>;
@@ -124,6 +162,19 @@ export interface RunnerConfig {
   allowVisionFallback?: boolean;
   keepAwakePolicy: RunnerKeepAwakePolicy;
   updateAllowedHosts?: string[];
+  strata: {
+    binaryPath?: string;
+    homeDir?: string;
+    preset?: string;
+    expectedAccess: StrataAccessMode;
+    port?: number;
+    autoStartDefault: boolean;
+    idleStopMinutesDefault: number;
+    startTimeoutMs: number;
+    minFreeRamMb: number;
+    expectedContextTokens?: number;
+    publicHosts: string[];
+  };
 }
 
 export function parseRunnerLabels(raw: string | undefined): string[] {
@@ -224,6 +275,11 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
         .map((h) => h.trim())
         .filter(Boolean)
     : undefined;
+  const strataPublicHosts = parsed.RUNNER_STRATA_PUBLIC_HOSTS
+    ? parsed.RUNNER_STRATA_PUBLIC_HOSTS.split(',')
+        .map((h) => h.trim())
+        .filter(Boolean)
+    : [];
 
   return {
     serverWsUrl,
@@ -253,5 +309,20 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
     allowVisionFallback: parsed.RUNNER_DESKTOP_ALLOW_VISION_FALLBACK,
     keepAwakePolicy,
     ...(updateAllowedHosts && updateAllowedHosts.length > 0 ? { updateAllowedHosts } : {}),
+    strata: {
+      ...(parsed.RUNNER_STRATA_BINARY ? { binaryPath: parsed.RUNNER_STRATA_BINARY } : {}),
+      ...(parsed.RUNNER_STRATA_HOME ? { homeDir: parsed.RUNNER_STRATA_HOME } : {}),
+      ...(parsed.RUNNER_STRATA_PRESET ? { preset: parsed.RUNNER_STRATA_PRESET } : {}),
+      expectedAccess: parsed.RUNNER_STRATA_ACCESS,
+      ...(parsed.RUNNER_STRATA_PORT !== undefined ? { port: parsed.RUNNER_STRATA_PORT } : {}),
+      autoStartDefault: parsed.RUNNER_STRATA_AUTO_START,
+      idleStopMinutesDefault: parsed.RUNNER_STRATA_IDLE_STOP_MINUTES,
+      startTimeoutMs: parsed.RUNNER_STRATA_START_TIMEOUT_MS,
+      minFreeRamMb: parsed.RUNNER_STRATA_MIN_FREE_RAM_MB,
+      ...(parsed.RUNNER_STRATA_EXPECTED_CONTEXT !== undefined
+        ? { expectedContextTokens: parsed.RUNNER_STRATA_EXPECTED_CONTEXT }
+        : {}),
+      publicHosts: strataPublicHosts,
+    },
   };
 }

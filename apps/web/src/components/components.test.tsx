@@ -2498,6 +2498,132 @@ describe('UI component render checks', () => {
     expect(slashOptions.map((o) => o.command)).not.toContain('/disabled-cmd');
     expect(slashOptions.find((o) => o.command === '/sec-audit')?.scopeLabel).toBe('Alpha App');
   });
+
+  it('renders Strata controls, warnings, and toggles in RunnersPanel and matching RoutingConsole provider cards', () => {
+    const strataRunner = {
+      runnerId: 'chris-desktop',
+      hostname: 'CHRIS-DESKTOP',
+      platform: 'win32',
+      arch: 'x64',
+      version: '3.14.0',
+      role: 'local' as const,
+      labels: ['windows'],
+      priority: 10,
+      dedicated: false,
+      acceptingWork: true,
+      capabilities: [],
+      activeTurnIds: [],
+      connectedAt: '2026-12-10T00:00:00.000Z',
+      lastHeartbeatAt: '2026-12-10T00:00:00.000Z',
+      strata: {
+        installed: true,
+        state: 'misconfigured' as const,
+        preset: 'qwen4-lan',
+        availablePresets: ['qwen4-lan', 'qwen4-local'],
+        expectedAccess: 'lan' as const,
+        configuredAccess: 'local' as const,
+        port: 8080,
+        lanAddresses: ['192.168.20.159'],
+        endpoints: ['http://192.168.20.159:8080'],
+        bindStatus: 'loopback_only' as const,
+        bindOk: false,
+        listenAddresses: ['127.0.0.1:8080'],
+        healthOk: false,
+        modelsOk: false,
+        modelId: 'qwen4-35b-a3b-gsq-rco-iq2_s',
+        contextTokens: 262144,
+        expectedContextTokens: 262144,
+        freeMemoryMb: 24576,
+        firewallRuleOk: false,
+        autoStartEnabled: true,
+        idleStopMinutes: 30,
+        warnings: ['No enabled inbound Windows Firewall Allow rule detected for TCP port 8080.'],
+        lastError: 'Strata is bound to loopback only (127.0.0.1:8080) on port 8080; expected LAN access.',
+        checkedAt: '2026-12-10T00:00:00.000Z',
+      },
+    };
+    const plainRunner = {
+      runnerId: 'pooled-k8s',
+      hostname: 'k8s-runner-0',
+      platform: 'linux',
+      version: '3.14.0',
+      role: 'pooled' as const,
+      labels: [],
+      priority: 100,
+      dedicated: false,
+      acceptingWork: true,
+      capabilities: [],
+      activeTurnIds: [],
+      connectedAt: '2026-12-10T00:00:00.000Z',
+      lastHeartbeatAt: '2026-12-10T00:00:00.000Z',
+      strata: null,
+    };
+
+    const panelHtml = renderToStaticMarkup(
+      <RunnersPanel
+        runners={[strataRunner, plainRunner]}
+        onControlRunnerStrata={vi.fn(async () => {})}
+        onUpdateRunnerStrataConfig={vi.fn(async () => {})}
+      />,
+    );
+    expect(panelHtml).toContain('Strata Local LLM');
+    expect(panelHtml).toContain('Misconfigured (Loopback only)');
+    expect(panelHtml).toContain('http://192.168.20.159:8080');
+    expect(panelHtml).toContain('Auto-start on demand: ON');
+    expect(panelHtml).toContain('Idle auto-stop');
+    expect(panelHtml).toContain('Windows Firewall Allow rule');
+
+    const strataProvider: ProviderStatusItem = {
+      ...sampleProviderStatus,
+      provider: {
+        ...sampleProviderStatus.provider,
+        id: 'strata-qwen4',
+        name: 'Strata Qwen4',
+        kind: 'custom',
+        harnessType: 'codex',
+        baseUrl: 'http://192.168.20.159:8080/v1',
+        modelId: 'qwen4-35b-a3b',
+      },
+    };
+    const unrelatedProvider: ProviderStatusItem = {
+      ...sampleProviderStatus,
+      provider: {
+        ...sampleProviderStatus.provider,
+        id: 'cloud-openrouter',
+        name: 'Cloud OpenRouter',
+        kind: 'openrouter',
+        harnessType: 'claude',
+        baseUrl: 'https://openrouter.ai/api/v1',
+      },
+    };
+
+    const consoleHtml = renderToStaticMarkup(
+      <RoutingConsole
+        providerStatuses={[strataProvider, unrelatedProvider]}
+        policy={samplePolicy}
+        workHoursOverride="auto"
+        runners={[
+          {
+            ...strataRunner,
+            strata: {
+              ...strataRunner.strata,
+              state: 'stopped',
+              bindStatus: 'not_listening',
+              lastError: null,
+              warnings: [],
+              autoStartEnabled: false,
+            },
+          },
+        ]}
+        onChangeWorkHours={vi.fn(async () => {})}
+        onRefreshAll={vi.fn(async () => {})}
+        onControlRunnerStrata={vi.fn(async () => {})}
+        onUpdateRunnerStrataConfig={vi.fn(async () => {})}
+      />,
+    );
+    expect(consoleHtml).toContain('Strata on CHRIS-DESKTOP');
+    expect(consoleHtml).toContain('Auto-start: OFF');
+  });
 });
 
 describe('ChatView queued steering prompt controls', () => {

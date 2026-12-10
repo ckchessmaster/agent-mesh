@@ -152,6 +152,62 @@ export const ShipActionTypeSchema = z.enum([
 export type ShipActionType = z.infer<typeof ShipActionTypeSchema>;
 
 // ---------------------------------------------------------------------------
+// Runner-Managed Strata Lifecycle Schemas
+// ---------------------------------------------------------------------------
+
+export const RunnerStrataStateSchema = z.enum([
+  'stopped',
+  'starting',
+  'running',
+  'stopping',
+  'misconfigured',
+  'error',
+]);
+export type RunnerStrataState = z.infer<typeof RunnerStrataStateSchema>;
+
+export const RunnerStrataBindStatusSchema = z.enum([
+  'lan',
+  'loopback_only',
+  'not_listening',
+  'unknown',
+]);
+export type RunnerStrataBindStatus = z.infer<typeof RunnerStrataBindStatusSchema>;
+
+export const StrataControlActionSchema = z.enum(['start', 'stop', 'restart', 'status']);
+export type StrataControlAction = z.infer<typeof StrataControlActionSchema>;
+
+export const StrataControlReasonSchema = z.enum(['manual', 'auto_start', 'idle_timeout']);
+export type StrataControlReason = z.infer<typeof StrataControlReasonSchema>;
+
+export const RunnerStrataStatusSchema = z.object({
+  installed: z.boolean(),
+  state: RunnerStrataStateSchema,
+  preset: z.string().nullable(),
+  availablePresets: z.array(z.string()).default([]),
+  expectedAccess: z.enum(['lan', 'local']),
+  configuredAccess: z.enum(['lan', 'local']).nullable(),
+  port: z.number().int().min(1).max(65535),
+  lanAddresses: z.array(z.string()).default([]),
+  endpoints: z.array(z.string()).default([]),
+  bindStatus: RunnerStrataBindStatusSchema,
+  bindOk: z.boolean(),
+  listenAddresses: z.array(z.string()).default([]),
+  healthOk: z.boolean(),
+  modelsOk: z.boolean(),
+  modelId: z.string().nullable(),
+  contextTokens: z.number().int().positive().nullable(),
+  expectedContextTokens: z.number().int().positive().nullable(),
+  freeMemoryMb: z.number().nonnegative().nullable(),
+  firewallRuleOk: z.boolean().nullable(),
+  autoStartEnabled: z.boolean(),
+  idleStopMinutes: z.number().int().min(0).max(1440),
+  warnings: z.array(z.string()).default([]),
+  lastError: z.string().nullable(),
+  checkedAt: z.string().datetime(),
+});
+export type RunnerStrataStatus = z.infer<typeof RunnerStrataStatusSchema>;
+
+// ---------------------------------------------------------------------------
 // Runner -> Server WebSocket RPC Messages
 // ---------------------------------------------------------------------------
 
@@ -217,6 +273,7 @@ export const RunnerHelloMessageSchema = z.object({
   activeTurnIds: z.array(z.string().min(1)).default([]),
   selfUpdateSupported: z.boolean().optional(),
   desktopLocked: z.boolean().optional(),
+  strata: RunnerStrataStatusSchema.nullable().optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -250,8 +307,36 @@ export const RunnerInfoSchema = z.object({
   selfUpdateSupported: z.boolean().optional(),
   updateStatus: RunnerUpdateStatusSchema.nullable().optional(),
   desktopLocked: z.boolean().optional(),
+  strata: RunnerStrataStatusSchema.nullable().optional(),
 });
 export type RunnerInfo = z.infer<typeof RunnerInfoSchema>;
+
+export const StrataControlInputSchema = z.object({
+  action: StrataControlActionSchema,
+  preset: z.string().min(1).max(64).optional(),
+});
+export type StrataControlInput = z.infer<typeof StrataControlInputSchema>;
+
+export const StrataControlResponseSchema = z.object({
+  ok: z.boolean(),
+  runner: RunnerInfoSchema,
+  strata: RunnerStrataStatusSchema,
+  error: z.string().nullable().optional(),
+});
+export type StrataControlResponse = z.infer<typeof StrataControlResponseSchema>;
+
+export const UpdateRunnerStrataConfigInputSchema = z.object({
+  autoStartEnabled: z.boolean().optional(),
+  idleStopMinutes: z.number().int().min(0).max(1440).optional(),
+  preset: z.string().min(1).max(64).optional(),
+});
+export type UpdateRunnerStrataConfigInput = z.infer<typeof UpdateRunnerStrataConfigInputSchema>;
+
+export const UpdateRunnerStrataConfigResponseSchema = z.object({
+  runner: RunnerInfoSchema,
+  strata: RunnerStrataStatusSchema,
+});
+export type UpdateRunnerStrataConfigResponse = z.infer<typeof UpdateRunnerStrataConfigResponseSchema>;
 
 export const TriggerRunnerUpdateInputSchema = z.object({
   targetVersion: z.string().min(1).optional(),
@@ -339,6 +424,7 @@ export const RunnerHeartbeatMessageSchema = z.object({
   freeMemoryMb: z.number().nonnegative().optional(),
   diskFreeMb: z.number().nonnegative().optional(),
   desktopLocked: z.boolean().optional(),
+  strata: RunnerStrataStatusSchema.nullable().optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -497,6 +583,24 @@ export const RunnerDesktopLockAlertMessageSchema = z.object({
   timestamp: z.string().datetime(),
 });
 
+export const RunnerStrataStatusMessageSchema = z.object({
+  type: z.literal('strata_status'),
+  runnerId: z.string().min(1),
+  strata: RunnerStrataStatusSchema,
+  timestamp: z.string().datetime(),
+});
+
+export const RunnerStrataControlResultMessageSchema = z.object({
+  type: z.literal('strata_control_result'),
+  requestId: z.string().min(1),
+  runnerId: z.string().min(1),
+  action: z.enum(['start', 'stop', 'restart', 'status', 'config_update']),
+  ok: z.boolean(),
+  strata: RunnerStrataStatusSchema,
+  error: z.string().nullable().optional(),
+  durationMs: z.number().int().nonnegative(),
+});
+
 export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHelloMessageSchema,
   RunnerHeartbeatMessageSchema,
@@ -516,6 +620,8 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerBranchPreparedResultMessageSchema,
   RunnerUpdateStatusMessageSchema,
   RunnerDesktopLockAlertMessageSchema,
+  RunnerStrataStatusMessageSchema,
+  RunnerStrataControlResultMessageSchema,
 ]);
 
 export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
@@ -710,6 +816,7 @@ export const ServerSyncCompanionsMessageSchema = z.object({
 export const ServerSyncProviderProbesMessageSchema = z.object({
   type: z.literal('sync_provider_probes'),
   targets: z.array(ProviderHealthProbeTargetSchema).default([]),
+  forceProbe: z.boolean().optional(),
 });
 
 export const ServerInstallCompanionMessageSchema = z.object({
@@ -774,6 +881,22 @@ export const ServerSyncRunnerStateMessageSchema = z.object({
   acceptingWork: z.boolean(),
 });
 
+export const ServerStrataControlMessageSchema = z.object({
+  type: z.literal('strata_control'),
+  requestId: z.string().min(1),
+  action: StrataControlActionSchema,
+  preset: z.string().min(1).max(64).optional(),
+  reason: StrataControlReasonSchema.optional(),
+});
+
+export const ServerStrataConfigUpdateMessageSchema = z.object({
+  type: z.literal('strata_config_update'),
+  requestId: z.string().min(1),
+  autoStartEnabled: z.boolean().optional(),
+  idleStopMinutes: z.number().int().min(0).max(1440).optional(),
+  preset: z.string().min(1).max(64).optional(),
+});
+
 export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerDispatchTurnMessageSchema,
   ServerCancelTurnMessageSchema,
@@ -793,6 +916,8 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerPrepareBranchMessageSchema,
   ServerUpdateRunnerMessageSchema,
   ServerSyncRunnerStateMessageSchema,
+  ServerStrataControlMessageSchema,
+  ServerStrataConfigUpdateMessageSchema,
 ]);
 
 export type ServerToRunnerMessage = z.infer<typeof ServerToRunnerMessageSchema>;

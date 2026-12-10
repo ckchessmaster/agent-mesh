@@ -1,6 +1,6 @@
 # External Local LLM Integration
 
-AgentMesh treats workstation-hosted inference servers (such as llama.cpp, vLLM, LM Studio, Ollama, or other OpenAI/Anthropic-compatible local servers) strictly as **external HTTP providers** (`kind: "custom"`). AgentMesh does **not** install, launch, or manage the local inference server or GPU/VRAM state.
+AgentMesh treats workstation-hosted inference servers (such as llama.cpp, vLLM, LM Studio, Ollama, or other OpenAI/Anthropic-compatible local servers) as **external HTTP providers** (`kind: "custom"`). When a connected runner has **Strata Terminal** installed, the runner can optionally detect, verify, start, stop, and restart Strata on demand without mutating Strata's own configuration files.
 
 ---
 
@@ -104,3 +104,41 @@ In **Routing Console -> Providers -> Add Provider**:
    - Both **pinned** sessions (`routingOverride = "workstation-local-codex"`) and **tier-routed** sessions follow the provider's `fallbackProviderId` chain first (with cycle protection and `maxFailoverHops`), emitting a `turn_failover` log and `failover_notice` SSE event.
    - Tier-routed sessions then continue to remaining tier/cross-tier targets if needed.
    - If a local provider fails pre-flight with no `fallbackProviderId` configured, AgentMesh surfaces a clear structured `preflight_unreachable` error immediately.
+
+---
+
+## 4. Runner-Managed Strata Lifecycle & Binding Verification
+
+When a connected runner (for example, a Windows workstation runner) has **Strata Terminal** installed, it automatically discovers `strata.cmd` / `strata` and available presets under `<strataRoot>/launch/` and reports live status in `runner_hello`, `runner_heartbeat`, and `strata_status` events.
+
+### Capabilities & Behavior
+- **Manual & On-Demand Control**: Start, stop, and restart Strata from either the Runner card (`Routing Console -> Runners`) or directly from a matching Custom Provider card (`Routing Console -> Providers`).
+- **One-Click Auto-Start Toggle & Idle Auto-Stop**:
+  - **Auto-start on demand** defaults to `OFF` so you stay in control while actively using your workstation. When toggled `ON`, turns targeting a matching custom provider automatically start Strata (emitting a live `Starting Strata…` session notice), clear provider cooldown, and dispatch the turn. If Strata fails to start or is misconfigured, the turn seamlessly fails over to `fallbackProviderId`.
+  - **Idle auto-stop** (`Off`, `15m`, `30m`, `60m`, `120m`) stops Strata centrally from the control plane once active turns across all runners reach `0` and the idle timeout elapses.
+  - Preferences (`autoStartEnabled`, `idleStopMinutes`, `preset`) are persisted on the runner in `<stateRoot>/strata-control.json`.
+- **Read-Only Binding & Sanity Verification**:
+  - Inspects `launch/<preset>.choices.json`, `launch/<preset>.json`, and `install/*.json` **read-only** (never mutating Strata's files).
+  - Verifies OS listening sockets (`netstat` on Windows, `ss` on Linux) plus dual loopback and LAN `/health` and `/v1/models` probes.
+  - Refuses to report healthy (`state: "misconfigured"`, `bindOk: false`) if Strata is bound to `127.0.0.1` only when LAN access is expected.
+  - Surfaces warnings for context-window auto-tuner downgrades, low free RAM, and missing Windows Firewall inbound allow rules for the Strata port.
+- **Detached Lifecycle**: Stopping, restarting, or self-updating the runner does **not** stop Strata; an already-loaded model and KV cache stay warm and are re-detected on reconnect.
+- **Immediate Health Refresh**: Starting or stopping Strata resets matching provider cooldowns and broadcasts `forceProbe: true` to all connected runners (including pooled cluster runners) so routing recovers immediately.
+
+### Optional Runner `.env` Overrides
+
+All settings are optional; zero configuration is needed when Strata is installed in the standard location (`%LOCALAPPDATA%\Strata\terminal\current\bin\strata.cmd` on Windows or on `PATH`).
+
+| Env Var | Default | Purpose |
+| --- | --- | --- |
+| `RUNNER_STRATA_BINARY` | Auto-detected | Explicit path to `strata.cmd` / `strata`. |
+| `RUNNER_STRATA_HOME` | Auto-detected | Override Strata state directory containing `launch/` and `install/`. |
+| `RUNNER_STRATA_PRESET` | Auto-selected (`qwen4-lan` / `*-lan`) | Default Strata preset name. |
+| `RUNNER_STRATA_ACCESS` | `lan` | Expected access mode (`lan` or `local`). |
+| `RUNNER_STRATA_PORT` | From preset (`8080`) | Expected listening TCP port (`1`–`65535`). |
+| `RUNNER_STRATA_AUTO_START` | `false` | Initial `autoStartEnabled` seed when `strata-control.json` does not exist yet. |
+| `RUNNER_STRATA_IDLE_STOP_MINUTES` | `0` (Off) | Initial idle auto-stop timeout (`0`–`1440` minutes). |
+| `RUNNER_STRATA_START_TIMEOUT_MS` | `120000` | Timeout for `strata launch --no-tui --yes` (`15000`–`300000`). |
+| `RUNNER_STRATA_MIN_FREE_RAM_MB` | `12288` | Free RAM warning threshold in MiB. |
+| `RUNNER_STRATA_EXPECTED_CONTEXT` | From `.choices.json` | Expected context tokens for detecting auto-tuner downgrades. |
+| `RUNNER_STRATA_PUBLIC_HOSTS` | Empty | Comma-separated extra hostnames/IPs (e.g. Tailscale MagicDNS) matched against provider `baseUrl`s. |

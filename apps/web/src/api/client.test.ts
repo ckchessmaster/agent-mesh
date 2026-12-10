@@ -645,4 +645,78 @@ describe('ApiClient', () => {
     await client.deleteMemory('mem-1');
     expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBe('DELETE');
   });
+
+  it('calls runner Strata control and config endpoints', async () => {
+    const strata = {
+      installed: true,
+      state: 'running' as const,
+      preset: 'qwen4-lan',
+      availablePresets: ['qwen4-lan'],
+      expectedAccess: 'lan' as const,
+      configuredAccess: 'lan' as const,
+      port: 8080,
+      lanAddresses: ['192.168.20.159'],
+      endpoints: ['http://192.168.20.159:8080'],
+      bindStatus: 'lan' as const,
+      bindOk: true,
+      listenAddresses: ['0.0.0.0:8080'],
+      healthOk: true,
+      modelsOk: true,
+      modelId: 'qwen4-35b-a3b',
+      contextTokens: 262144,
+      expectedContextTokens: 262144,
+      freeMemoryMb: 30000,
+      firewallRuleOk: true,
+      autoStartEnabled: true,
+      idleStopMinutes: 30,
+      warnings: [],
+      lastError: null,
+      checkedAt: '2026-12-10T00:00:00.000Z',
+    };
+    const runner = {
+      runnerId: 'chris-desktop',
+      hostname: 'CHRIS-DESKTOP',
+      platform: 'win32',
+      version: '3.14.0',
+      role: 'local' as const,
+      labels: [],
+      priority: 10,
+      dedicated: false,
+      acceptingWork: true,
+      capabilities: [],
+      activeTurnIds: [],
+      connectedAt: '2026-12-10T00:00:00.000Z',
+      lastHeartbeatAt: '2026-12-10T00:00:00.000Z',
+      strata,
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/runners/chris-desktop/strata/control') && init?.method === 'POST') {
+        expect(init.body).toBe(JSON.stringify({ action: 'start', preset: 'qwen4-lan' }));
+        return mockJsonResponse({ ok: true, runner, strata });
+      }
+      if (url.endsWith('/api/runners/chris-desktop/strata/config') && init?.method === 'PUT') {
+        expect(init.body).toBe(JSON.stringify({ autoStartEnabled: true, idleStopMinutes: 30 }));
+        return mockJsonResponse({ runner, strata });
+      }
+      return mockJsonResponse({ error: 'unexpected' }, 404);
+    });
+
+    const client = new ApiClient({ baseUrl: 'http://localhost:3000', fetchImpl: fetchMock });
+
+    const ctrlRes = await client.controlRunnerStrata('chris-desktop', {
+      action: 'start',
+      preset: 'qwen4-lan',
+    });
+    expect(ctrlRes.ok).toBe(true);
+    expect(ctrlRes.strata.state).toBe('running');
+
+    const cfgRes = await client.updateRunnerStrataConfig('chris-desktop', {
+      autoStartEnabled: true,
+      idleStopMinutes: 30,
+    });
+    expect(cfgRes.strata.autoStartEnabled).toBe(true);
+    expect(cfgRes.strata.idleStopMinutes).toBe(30);
+  });
 });

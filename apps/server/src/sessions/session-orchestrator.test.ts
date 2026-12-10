@@ -30,6 +30,9 @@ class MockRunnerDispatcher implements RunnerDispatcher {
   readonly diffRequests: Array<{ sessionId: string; baseBranch: string; requiredLabels?: string[]; useWorktrees?: boolean }> = [];
   readonly preparedBranches: ServerPrepareBranchInput[] = [];
   readonly cancelledTurnIds: string[] = [];
+  findStrataRunnerForBaseUrl?: RunnerDispatcher['findStrataRunnerForBaseUrl'];
+  controlStrata?: RunnerDispatcher['controlStrata'];
+  markStrataActivity?: RunnerDispatcher['markStrataActivity'];
   private handler: (
     input: ServerDispatchTurnInput,
     options?: DispatchTurnOptions,
@@ -3678,6 +3681,259 @@ describe('Per-provider max concurrency (queueing, spillover, cancellation)', () 
       headers,
     });
     expect(noFbDetail.json().session.status).toBe('error');
+
+    await app.close();
+  });
+
+  it('auto-starts Strata on demand when autoStartEnabled=true, fails over when disabled or start fails, and tracks activity', async () => {
+    const mockRunner = new MockRunnerDispatcher();
+    const baseStrata = {
+      installed: true,
+      state: 'stopped' as const,
+      preset: 'qwen4-lan',
+      availablePresets: ['qwen4-lan'],
+      expectedAccess: 'lan' as const,
+      configuredAccess: 'lan' as const,
+      port: 8080,
+      lanAddresses: ['192.168.20.159'],
+      endpoints: ['http://192.168.20.159:8080'],
+      bindStatus: 'not_listening' as const,
+      bindOk: false,
+      listenAddresses: [],
+      healthOk: false,
+      modelsOk: false,
+      modelId: 'qwen4-35b-a3b',
+      contextTokens: 262144,
+      expectedContextTokens: 262144,
+      freeMemoryMb: 32000,
+      firewallRuleOk: true,
+      autoStartEnabled: true,
+      idleStopMinutes: 30,
+      warnings: [],
+      lastError: null,
+      checkedAt: new Date().toISOString(),
+    };
+
+    let currentStrata: typeof baseStrata & { state: 'stopped' | 'running' | 'misconfigured' } = {
+      ...baseStrata,
+    };
+    let controlOutcomeOk = true;
+    let controlBindOk = true;
+    const controlCalls: Array<{ runnerId: string; action: string; reason?: string }> = [];
+    const activityCalls: number[] = [];
+
+    mockRunner.findStrataRunnerForBaseUrl = (baseUrl) => {
+      if (baseUrl?.includes('192.168.20.159:8080')) {
+        return {
+          runnerId: 'chris-desktop',
+          hostname: 'CHRIS-DESKTOP',
+          platform: 'win32',
+          version: '3.14.0',
+          role: 'local',
+          labels: [],
+          priority: 10,
+          dedicated: false,
+          acceptingWork: true,
+          capabilities: [],
+          activeTurnIds: [],
+          connectedAt: baseStrata.checkedAt,
+          lastHeartbeatAt: baseStrata.checkedAt,
+          strata: currentStrata,
+        };
+      }
+      return null;
+    };
+    mockRunner.controlStrata = async ({ runnerId, action, reason }) => {
+      controlCalls.push({ runnerId, action, reason });
+      if (controlOutcomeOk) {
+        currentStrata = {
+          ...currentStrata,
+          state: 'running',
+          bindStatus: 'lan' as never,
+          bindOk: controlBindOk,
+          healthOk: true,
+          modelsOk: true,
+        };
+      } else {
+        currentStrata = {
+          ...currentStrata,
+          state: 'misconfigured',
+          bindOk: false,
+          lastError: 'Bound to 127.0.0.1 only',
+        };
+      }
+      return {
+        ok: controlOutcomeOk && controlBindOk,
+        runner: mockRunner.findStrataRunnerForBaseUrl('http://192.168.20.159:8080/v1')!,
+        strata: currentStrata,
+        error: controlOutcomeOk ? null : 'Bound to 127.0.0.1 only',
+        durationMs: 15,
+      };
+    };
+    mockRunner.markStrataActivity = (_runnerId, delta = 0) => {
+      activityCalls.push(delta);
+    };
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+      startShipPoller: false,
+      logger: false,
+    });
+    await app.ready();
+    const headers = { authorization: 'Bearer test-api-key' };
+
+    const repoRes = await app.inject({
+      method: 'POST',
+      url: '/api/repos',
+      headers,
+      payload: {
+        name: 'strata-app',
+        cloneUrl: 'https://github.com/acme/strata-app.git',
+      },
+    });
+    expect(repoRes.statusCode).toBe(201);
+    const repo = repoRes.json().repo as { id: string };
+
+    await app.ctx.providerStore.create({
+      id: 'cloud-sonnet',
+      name: 'Cloud Sonnet',
+      kind: 'openrouter',
+      harnessType: 'claude',
+      modelId: 'anthropic/claude-sonnet-4.5',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+    const strataProvider = await app.ctx.providerStore.create({
+      id: 'strata-qwen4',
+      name: 'Strata Qwen4',
+      kind: 'custom',
+      harnessType: 'codex',
+      baseUrl: 'http://192.168.20.159:8080/v1',
+      modelId: 'qwen4-35b-a3b',
+      fallbackProviderId: 'cloud-sonnet',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+    await app.ctx.providerStore.updateHealth(strataProvider.id, {
+      healthState: 'cooldown',
+      cooldownUntil: new Date(Date.now() + 60_000).toISOString(),
+      lastError: 'ECONNREFUSED',
+    });
+    await app.ctx.policyStore.updateDefault({
+      modeDefaults: { plan: 'high', chat: 'medium' },
+      tiers: {
+        high: [{ providerId: 'cloud-sonnet' }],
+        medium: [{ providerId: 'strata-qwen4' }, { providerId: 'cloud-sonnet' }],
+        low: [{ providerId: 'cloud-sonnet' }],
+      },
+      failoverConfig: { allowCrossTierFallback: true, maxFailoverHops: 3 },
+    });
+
+    // 1. Auto-start ON + Strata stopped -> emits session_notice, calls controlStrata(start), resets health, dispatches turn & tracks activity
+    const s1 = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: { repoId: repo.id, title: 'Auto-Start Success', mode: 'autopilot', phase: 'chat' },
+      })
+    ).json().session.id as string;
+    const s1Events: RunnerTurnEvent[] = [];
+    const unsub1 = app.ctx.sessionEventBus.subscribe(s1, (env) => s1Events.push(env.event));
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${s1}/messages`,
+      headers,
+      payload: { content: 'Wake Strata and answer' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(s1);
+    unsub1();
+
+    expect(controlCalls).toEqual([
+      { runnerId: 'chris-desktop', action: 'start', reason: 'auto_start' },
+    ]);
+    expect(mockRunner.dispatches.map((d) => d.input.accountId)).toEqual(['strata-qwen4']);
+    expect(activityCalls).toEqual([1, -1]);
+    expect(
+      s1Events.some(
+        (e) =>
+          e.type === 'session_notice' &&
+          e.kind === 'info' &&
+          e.summary.includes('Starting Strata (qwen4-lan) on CHRIS-DESKTOP'),
+      ),
+    ).toBe(true);
+    expect((await app.ctx.providerStore.getById('strata-qwen4'))?.healthState).toBe('healthy');
+
+    // 2. Auto-start OFF + Strata stopped (in cooldown) -> does NOT call controlStrata, fails over immediately to cloud-sonnet
+    controlCalls.length = 0;
+    mockRunner.dispatches.length = 0;
+    currentStrata = { ...baseStrata, state: 'stopped', autoStartEnabled: false };
+    await app.ctx.providerStore.updateHealth('strata-qwen4', {
+      healthState: 'cooldown',
+      cooldownUntil: new Date(Date.now() + 60_000).toISOString(),
+      lastError: 'ECONNREFUSED',
+    });
+
+    const s2 = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: { repoId: repo.id, title: 'Auto-Start Disabled', mode: 'autopilot', phase: 'chat' },
+      })
+    ).json().session.id as string;
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${s2}/messages`,
+      headers,
+      payload: { content: 'Should failover without starting Strata' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(s2);
+
+    expect(controlCalls).toEqual([]);
+    expect(mockRunner.dispatches.map((d) => d.input.accountId)).toEqual(['cloud-sonnet']);
+
+    // 3. Auto-start ON + Strata start fails/misconfigured -> records failure and fails over to cloud-sonnet
+    controlCalls.length = 0;
+    mockRunner.dispatches.length = 0;
+    controlOutcomeOk = false;
+    controlBindOk = false;
+    currentStrata = { ...baseStrata, state: 'stopped', autoStartEnabled: true };
+
+    const s3 = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: { repoId: repo.id, title: 'Auto-Start Misconfigured Failover', mode: 'autopilot', phase: 'chat' },
+      })
+    ).json().session.id as string;
+    const s3Events: RunnerTurnEvent[] = [];
+    const unsub3 = app.ctx.sessionEventBus.subscribe(s3, (env) => s3Events.push(env.event));
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${s3}/messages`,
+      headers,
+      payload: { content: 'Failover on misconfigured Strata' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(s3);
+    unsub3();
+
+    expect(controlCalls).toEqual([
+      { runnerId: 'chris-desktop', action: 'start', reason: 'auto_start' },
+    ]);
+    expect(mockRunner.dispatches.map((d) => d.input.accountId)).toEqual(['cloud-sonnet']);
+    expect(
+      s3Events.some(
+        (e) =>
+          e.type === 'failover_notice' &&
+          e.fromAccountId === 'strata-qwen4' &&
+          e.toAccountId === 'cloud-sonnet',
+      ),
+    ).toBe(true);
 
     await app.close();
   });
