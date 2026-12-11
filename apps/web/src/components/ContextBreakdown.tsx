@@ -2,17 +2,17 @@ import type { ContextBreakdown as ContextBreakdownData, ContextBreakdownItem } f
 import { formatContextTokens } from '../utils/context-usage';
 
 export const CONTEXT_BREAKDOWN_COLORS: Record<string, string> = {
-  system_prompt: 'bg-slate-400',
-  system_tools: 'bg-indigo-400',
-  mcp_tools: 'bg-violet-400',
-  repo_instructions: 'bg-sky-400',
-  memory: 'bg-emerald-400',
-  skills: 'bg-amber-400',
-  project_context: 'bg-cyan-400',
-  messages: 'bg-blue-400',
-  reasoning: 'bg-fuchsia-400',
-  tool_io: 'bg-orange-400',
-  unattributed: 'bg-slate-400',
+  system_prompt: 'bg-slate-500 dark:bg-slate-400',
+  system_tools: 'bg-indigo-500 dark:bg-indigo-400',
+  mcp_tools: 'bg-violet-500 dark:bg-violet-400',
+  repo_instructions: 'bg-sky-500 dark:bg-sky-400',
+  memory: 'bg-emerald-500 dark:bg-emerald-400',
+  skills: 'bg-amber-500 dark:bg-amber-400',
+  project_context: 'bg-cyan-500 dark:bg-cyan-400',
+  messages: 'bg-blue-500 dark:bg-blue-400',
+  reasoning: 'bg-fuchsia-500 dark:bg-fuchsia-400',
+  tool_io: 'bg-orange-500 dark:bg-orange-400',
+  unattributed: 'bg-slate-500 dark:bg-slate-400',
   buffer: 'bg-zinc-500',
 };
 

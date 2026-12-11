@@ -415,12 +415,12 @@ export function ModelSelectorDropdown({
                 {trimmedValue}
               </span>
               {selectedModelMeta?.isDefault && (
-                <span className="shrink-0 rounded bg-indigo-500/20 px-1 py-0.5 text-[9px] font-semibold uppercase text-indigo-300">
+                <span className="shrink-0 rounded bg-indigo-500/20 px-1 py-0.5 text-[9px] font-semibold uppercase text-indigo-700 dark:text-indigo-300">
                   Default
                 </span>
               )}
               {!isKnownModel && orderedModels.length > 0 && (
-                <span className="shrink-0 rounded bg-zinc-700/70 px-1 py-0.5 text-[9px] font-medium text-zinc-300">
+                <span className="shrink-0 rounded bg-slate-200 px-1 py-0.5 text-[9px] font-medium text-slate-700 dark:bg-zinc-700/70 dark:text-zinc-300">
                   Custom
                 </span>
               )}
@@ -433,7 +433,7 @@ export function ModelSelectorDropdown({
         </span>
 
         <span className="flex shrink-0 items-center gap-1">
-          {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />}
+          {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-700 dark:text-indigo-400" />}
           <ChevronDown
             className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform ${
               open ? 'rotate-180' : ''
@@ -509,7 +509,7 @@ export function ModelSelectorDropdown({
                 }`}
               >
                 <span className="truncate font-medium">{resolvedEmptyLabel}</span>
-                {trimmedValue === '' && <Check className="h-3.5 w-3.5 shrink-0 text-indigo-400" />}
+                {trimmedValue === '' && <Check className="h-3.5 w-3.5 shrink-0 text-indigo-700 dark:text-indigo-400" />}
               </button>
             )}
 
@@ -532,7 +532,7 @@ export function ModelSelectorDropdown({
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="truncate font-mono text-[11px] font-medium">{m.id}</span>
                       {m.isDefault && (
-                        <span className="rounded bg-indigo-500/20 px-1 py-0.5 text-[9px] font-semibold uppercase text-indigo-300">
+                        <span className="rounded bg-indigo-500/20 px-1 py-0.5 text-[9px] font-semibold uppercase text-indigo-700 dark:text-indigo-300">
                           Default
                         </span>
                       )}
@@ -549,7 +549,7 @@ export function ModelSelectorDropdown({
                         {formatContextTokens(m.contextWindowTokens)}
                       </span>
                     )}
-                    {selected && <Check className="h-3.5 w-3.5 text-indigo-400" />}
+                    {selected && <Check className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />}
                   </div>
                 </button>
               );
@@ -559,7 +559,7 @@ export function ModelSelectorDropdown({
               <button
                 type="button"
                 onClick={() => handleSelectModel(trimmedSearch)}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-indigo-300 hover:bg-indigo-500/15"
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/15"
               >
                 <Pencil className="h-3 w-3 shrink-0" />
                 <span className="truncate">
@@ -595,7 +595,7 @@ export function ModelSelectorDropdown({
               }}
               className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
             >
-              <Pencil className="h-3 w-3 shrink-0 text-indigo-400" />
+              <Pencil className="h-3 w-3 shrink-0 text-indigo-700 dark:text-indigo-400" />
               <span>Custom…</span>
             </button>
           </div>

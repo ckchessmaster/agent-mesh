@@ -576,12 +576,12 @@ export function ProjectDashboard({
                   {project.name}
                 </h2>
                 {project.pinned && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-400">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-400">
                     <Pin className="h-2.5 w-2.5" />
                     Pinned
                   </span>
                 )}
-                {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />}
+                {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-700 dark:text-indigo-400" />}
               </div>
               <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
                 {project.description || 'Project workspace for sessions, repositories, files, and instructions.'}
@@ -634,7 +634,7 @@ export function ProjectDashboard({
         </div>
 
         {tabError && (
-          <div className="flex items-center justify-between rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
+          <div className="flex items-center justify-between rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-400">
             <span>{tabError}</span>
             <button type="button" onClick={() => setTabError(null)}>
               <X className="h-3.5 w-3.5" />
@@ -648,11 +648,11 @@ export function ProjectDashboard({
             {/* Quick-Start Chat Bar */}
             <form
               onSubmit={(e) => void handleQuickLaunch(e)}
-              className="rounded-2xl border border-indigo-500/30 bg-[var(--bg-surface)] p-4 shadow-sm"
+              className="rounded-2xl border border-indigo-600/35 dark:border-indigo-500/30 bg-[var(--bg-surface)] p-4 shadow-sm"
             >
               <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-                  <MessageSquarePlus className="h-4 w-4 text-indigo-400" />
+                  <MessageSquarePlus className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
                   <span>Start a session in {project.name}</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -664,8 +664,8 @@ export function ProjectDashboard({
                       className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
                         quickMode === m
                           ? m === 'grill_me'
-                            ? 'bg-amber-500/20 text-amber-400'
-                            : 'bg-emerald-500/20 text-emerald-400'
+                            ? 'bg-amber-500/20 text-amber-800 dark:text-amber-400'
+                            : 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-400'
                           : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
                       }`}
                     >
@@ -684,7 +684,7 @@ export function ProjectDashboard({
                       key={item.localId}
                       className={`relative flex items-center gap-2 rounded-xl border p-1.5 pr-7 text-xs ${
                         item.error
-                          ? 'border-rose-500/40 bg-rose-500/10 text-rose-400'
+                          ? 'border-rose-600/40 dark:border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-400'
                           : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                       }`}
                     >
@@ -696,7 +696,7 @@ export function ProjectDashboard({
                         />
                       ) : (
                         <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[var(--bg-subtle)]">
-                          <FileText className="h-4 w-4 text-indigo-400" />
+                          <FileText className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
                         </div>
                       )}
                       <div className="max-w-[140px]">
@@ -706,7 +706,7 @@ export function ProjectDashboard({
                         </div>
                       </div>
                       {item.uploading && (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-700 dark:text-indigo-400" />
                       )}
                       <button
                         type="button"
@@ -768,7 +768,7 @@ export function ProjectDashboard({
                   className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 font-medium text-[var(--text-secondary)] transition hover:border-indigo-500/50 hover:text-[var(--text-primary)]"
                   title="Attach screenshot or file (or paste directly)"
                 >
-                  <ImagePlus className="h-3.5 w-3.5 text-indigo-400" />
+                  <ImagePlus className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />
                   <span>Attach File</span>
                 </button>
                 <select
@@ -804,7 +804,7 @@ export function ProjectDashboard({
                     onClick={() => setQuickContextOpen((p) => !p)}
                     className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-medium transition ${
                       totalSelectedContextCount > 0
-                        ? 'border-indigo-500/40 bg-indigo-500/15 text-indigo-400'
+                        ? 'border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                         : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
                     }`}
                   >
@@ -814,7 +814,7 @@ export function ProjectDashboard({
                 )}
 
                 {project.instructions.trim() && (
-                  <span className="ml-auto text-[10px] text-emerald-400">
+                  <span className="ml-auto text-[10px] text-emerald-700 dark:text-emerald-400">
                     ✓ Project instructions auto-applied
                   </span>
                 )}
@@ -835,7 +835,7 @@ export function ProjectDashboard({
                                 prev.fileIds.length === files.length ? [] : files.map((f) => f.id),
                             }))
                           }
-                          className="text-[10px] text-indigo-400 hover:underline"
+                          className="text-[10px] text-indigo-700 dark:text-indigo-400 hover:underline"
                         >
                           {quickContextSelection.fileIds.length === files.length
                             ? 'Clear'
@@ -880,7 +880,7 @@ export function ProjectDashboard({
                                   : artifacts.map((a) => a.id),
                             }))
                           }
-                          className="text-[10px] text-indigo-400 hover:underline"
+                          className="text-[10px] text-indigo-700 dark:text-indigo-400 hover:underline"
                         >
                           {quickContextSelection.artifactIds.length === artifacts.length
                             ? 'Clear'
@@ -925,7 +925,7 @@ export function ProjectDashboard({
                                   : envVars.map((v) => v.key),
                             }))
                           }
-                          className="text-[10px] text-indigo-400 hover:underline"
+                          className="text-[10px] text-indigo-700 dark:text-indigo-400 hover:underline"
                         >
                           {quickContextSelection.envKeys.length === envVars.length
                             ? 'Clear'
@@ -967,7 +967,7 @@ export function ProjectDashboard({
                     {projectSessions.length}
                   </span>
                   {activeSessionsCount > 0 && (
-                    <span className="text-[11px] font-medium text-emerald-400">
+                    <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
                       {activeSessionsCount} active
                     </span>
                   )}
@@ -998,7 +998,7 @@ export function ProjectDashboard({
 
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
                 <div className="flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)]">
-                  <Coins className="h-3 w-3 text-amber-400" />
+                  <Coins className="h-3 w-3 text-amber-800 dark:text-amber-400" />
                   Estimated Spend
                 </div>
                 <div className="mt-1 text-xl font-semibold text-[var(--text-primary)]">
@@ -1053,7 +1053,7 @@ export function ProjectDashboard({
                       return (
                         <div
                           key={sess.id}
-                          className="group flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3 py-2 transition hover:border-indigo-500/40"
+                          className="group flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3 py-2 transition hover:border-indigo-600/40 dark:hover:border-indigo-500/40"
                         >
                           <button
                             type="button"
@@ -1061,7 +1061,7 @@ export function ProjectDashboard({
                             className="min-w-0 flex-1 text-left"
                           >
                             <div className="flex items-center gap-1.5">
-                              {sess.pinned && <Pin className="h-3 w-3 shrink-0 text-amber-400" />}
+                              {sess.pinned && <Pin className="h-3 w-3 shrink-0 text-amber-800 dark:text-amber-400" />}
                               <span className="truncate text-xs font-medium text-[var(--text-primary)]">
                                 {sess.title}
                               </span>
@@ -1088,7 +1088,7 @@ export function ProjectDashboard({
                                 void onUpdateSession(sess.id, { pinned: !sess.pinned })
                               }
                               title={sess.pinned ? 'Unpin' : 'Pin'}
-                              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-amber-400 sm:p-1"
+                              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-amber-800 dark:hover:text-amber-400 sm:p-1"
                             >
                               {sess.pinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
                             </button>
@@ -1112,7 +1112,7 @@ export function ProjectDashboard({
                               type="button"
                               onClick={() => void onDeleteSession(sess.id)}
                               title="Delete session"
-                              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400 sm:p-1"
+                              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400 sm:p-1"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -1136,7 +1136,7 @@ export function ProjectDashboard({
                         <button
                           type="button"
                           onClick={() => setLinkRepoPickerOpen((p) => !p)}
-                          className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-indigo-400 hover:bg-indigo-500/15"
+                          className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-400 hover:bg-indigo-500/15"
                         >
                           <Link2 className="h-3 w-3" />
                           Link Existing
@@ -1154,7 +1154,7 @@ export function ProjectDashboard({
                   </div>
 
                   {linkRepoPickerOpen && unlinkedRepos.length > 0 && (
-                    <div className="mb-2.5 flex items-center gap-1.5 rounded-xl border border-indigo-500/30 bg-indigo-500/10 p-2 text-xs">
+                    <div className="mb-2.5 flex items-center gap-1.5 rounded-xl border border-indigo-600/35 dark:border-indigo-500/30 bg-indigo-500/10 p-2 text-xs">
                       <select
                         value={linkingRepoId || unlinkedRepos[0]?.id || ''}
                         onChange={(e) => setLinkingRepoId(e.target.value)}
@@ -1193,7 +1193,7 @@ export function ProjectDashboard({
                             onClick={() => onOpenEditRepo(r)}
                             className="flex min-w-0 flex-1 items-center gap-2 text-left"
                           >
-                            <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                            <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-indigo-700 dark:text-indigo-400" />
                             <div className="min-w-0">
                               <div className="truncate font-medium text-[var(--text-primary)]">
                                 {r.name}
@@ -1207,7 +1207,7 @@ export function ProjectDashboard({
                             type="button"
                             onClick={() => void handleUnlinkRepo(r.id)}
                             title="Unlink repository from project"
-                            className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                            className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400"
                           >
                             <Unlink className="h-3.5 w-3.5" />
                           </button>
@@ -1228,13 +1228,13 @@ export function ProjectDashboard({
                             className="flex items-center justify-between gap-2 text-[11px]"
                           >
                             <span className="inline-flex items-center gap-1 truncate text-[var(--text-secondary)]">
-                              <GitPullRequest className="h-3 w-3 shrink-0 text-indigo-400" />
+                              <GitPullRequest className="h-3 w-3 shrink-0 text-indigo-700 dark:text-indigo-400" />
                               {run.prUrl ? (
                                 <a
                                   href={run.prUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  className="text-indigo-400 hover:underline"
+                                  className="text-indigo-700 dark:text-indigo-400 hover:underline"
                                 >
                                   PR #{run.prNumber}
                                 </a>
@@ -1261,7 +1261,7 @@ export function ProjectDashboard({
                     <button
                       type="button"
                       onClick={() => setActiveTab('settings')}
-                      className="text-[11px] text-indigo-400 hover:underline"
+                      className="text-[11px] text-indigo-700 dark:text-indigo-400 hover:underline"
                     >
                       Manage
                     </button>
@@ -1278,10 +1278,10 @@ export function ProjectDashboard({
                           href={lnk.url}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 px-2.5 py-1.5 text-xs text-[var(--text-primary)] hover:border-indigo-500/40"
+                          className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 px-2.5 py-1.5 text-xs text-[var(--text-primary)] hover:border-indigo-600/40 dark:hover:border-indigo-500/40"
                         >
                           <span className="flex min-w-0 items-center gap-1.5 truncate">
-                            <Bookmark className="h-3 w-3 shrink-0 text-indigo-400" />
+                            <Bookmark className="h-3 w-3 shrink-0 text-indigo-700 dark:text-indigo-400" />
                             <span className="truncate">{lnk.title}</span>
                           </span>
                           <ExternalLink className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
@@ -1364,7 +1364,7 @@ export function ProjectDashboard({
                           type="button"
                           onClick={() => void handleDeleteFile(f.id)}
                           title="Delete file"
-                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -1401,7 +1401,7 @@ export function ProjectDashboard({
               </div>
 
               {creatingArtifact && (
-                <div className="space-y-2 rounded-xl border border-indigo-500/35 bg-[var(--bg-elevated)]/60 p-3 text-xs">
+                <div className="space-y-2 rounded-xl border border-indigo-600/35 dark:border-indigo-500/35 bg-[var(--bg-elevated)]/60 p-3 text-xs">
                   <input
                     type="text"
                     value={newArtifactName}
@@ -1448,7 +1448,7 @@ export function ProjectDashboard({
                       }}
                       className={`rounded-lg px-2.5 py-1 font-mono text-[11px] transition ${
                         selectedArtifact?.id === a.id
-                          ? 'bg-indigo-500/20 font-semibold text-indigo-400'
+                          ? 'bg-indigo-500/20 font-semibold text-indigo-700 dark:text-indigo-400'
                           : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
                       }`}
                     >
@@ -1470,7 +1470,7 @@ export function ProjectDashboard({
                         <button
                           type="button"
                           onClick={() => onSelectSession(selectedArtifact.sourceSessionId!)}
-                          className="text-indigo-400 hover:underline"
+                          className="text-indigo-700 dark:text-indigo-400 hover:underline"
                         >
                           From session
                         </button>
@@ -1512,7 +1512,7 @@ export function ProjectDashboard({
                           <button
                             type="button"
                             onClick={() => void handleDeleteArtifact(selectedArtifact.id)}
-                            className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                            className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400"
                           >
                             <Trash2 className="h-3 w-3" />
                           </button>
@@ -1637,7 +1637,7 @@ export function ProjectDashboard({
                     <button
                       type="button"
                       onClick={() => void handleRemoveLink(lnk.id)}
-                      className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                      className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -1650,7 +1650,7 @@ export function ProjectDashboard({
             <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
               <div>
                 <h3 className="flex items-center gap-1.5 text-sm font-semibold text-[var(--text-primary)]">
-                  <Lock className="h-4 w-4 text-emerald-400" />
+                  <Lock className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
                   Environment Variables &amp; Secrets
                 </h3>
                 <p className="text-[11px] text-[var(--text-muted)]">
@@ -1708,7 +1708,7 @@ export function ProjectDashboard({
                           {v.key}
                         </span>
                         {v.isSecret ? (
-                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-400">
+                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-400">
                             secret ••••••
                           </span>
                         ) : (
@@ -1721,7 +1721,7 @@ export function ProjectDashboard({
                     <button
                       type="button"
                       onClick={() => void handleDeleteEnvVar(v.key)}
-                      className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                      className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -1832,7 +1832,7 @@ export function ProjectDashboard({
 
                   <label className="block">
                     <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                      <Server className="mr-1 inline h-3 w-3 text-emerald-400" />
+                      <Server className="mr-1 inline h-3 w-3 text-emerald-700 dark:text-emerald-400" />
                       Homelab K8s Namespaces
                     </span>
                     <input
@@ -1855,10 +1855,10 @@ export function ProjectDashboard({
               </form>
 
               {/* Danger Zone */}
-              <div className="rounded-2xl border border-rose-500/35 bg-rose-500/5 p-4 text-xs">
+              <div className="rounded-2xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 dark:bg-rose-500/5 p-4 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <div className="font-semibold text-rose-400">Delete Project</div>
+                    <div className="font-semibold text-rose-700 dark:text-rose-400">Delete Project</div>
                     <div className="text-[11px] text-[var(--text-secondary)]">
                       Linked repositories are never deleted. Choose what happens to project sessions.
                     </div>
@@ -1869,14 +1869,14 @@ export function ProjectDashboard({
                       setDeleteSessionsChoice(false);
                       setDeleteDialogOpen(true);
                     }}
-                    className="rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 font-semibold text-rose-400 hover:bg-rose-500/25"
+                    className="rounded-xl border border-rose-600/40 dark:border-rose-500/40 bg-rose-500/15 px-3 py-1.5 font-semibold text-rose-700 dark:text-rose-400 hover:bg-rose-500/25"
                   >
                     Delete Project
                   </button>
                 </div>
 
                 {deleteDialogOpen && (
-                  <div className="mt-3 space-y-2.5 rounded-xl border border-rose-500/30 bg-[var(--bg-surface)] p-3">
+                  <div className="mt-3 space-y-2.5 rounded-xl border border-rose-600/35 dark:border-rose-500/30 bg-[var(--bg-surface)] p-3">
                     <div className="font-medium text-[var(--text-primary)]">
                       What should happen to the {projectSessions.length} session
                       {projectSessions.length === 1 ? '' : 's'} in this project?
@@ -1891,7 +1891,7 @@ export function ProjectDashboard({
                       />
                       <span>Move sessions to ungrouped &quot;Chats&quot; (Recommended)</span>
                     </label>
-                    <label className="flex cursor-pointer items-center gap-2 text-rose-400">
+                    <label className="flex cursor-pointer items-center gap-2 text-rose-700 dark:text-rose-400">
                       <input
                         type="radio"
                         name="delete-project-sessions"

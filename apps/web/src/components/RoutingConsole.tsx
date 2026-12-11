@@ -137,7 +137,7 @@ export function resolveCliAuthBadge(
     if (loading) {
       return {
         label: 'Checking...',
-        badgeClass: 'border-zinc-500/35 bg-zinc-500/15 text-zinc-400',
+        badgeClass: 'border-zinc-500/35 bg-zinc-500/15 text-slate-700 dark:text-zinc-400',
         canSignIn: true,
         isAuthenticated: false,
         detail: null,
@@ -145,7 +145,7 @@ export function resolveCliAuthBadge(
     }
     return {
       label: 'Runner offline',
-      badgeClass: 'border-amber-500/35 bg-amber-500/15 text-amber-400',
+      badgeClass: 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-400',
       canSignIn: false,
       isAuthenticated: false,
       detail: null,
@@ -155,7 +155,7 @@ export function resolveCliAuthBadge(
   if (!cliAuthStatus.runnerOnline) {
     return {
       label: 'Runner offline',
-      badgeClass: 'border-amber-500/35 bg-amber-500/15 text-amber-400',
+      badgeClass: 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-400',
       canSignIn: false,
       isAuthenticated: false,
       detail: cliAuthStatus.error,
@@ -168,7 +168,7 @@ export function resolveCliAuthBadge(
   if (!entry || !entry.available) {
     return {
       label: 'CLI missing',
-      badgeClass: 'border-zinc-500/35 bg-zinc-500/15 text-zinc-400',
+      badgeClass: 'border-zinc-500/35 bg-zinc-500/15 text-slate-700 dark:text-zinc-400',
       canSignIn: false,
       isAuthenticated: false,
       detail: entry?.detail ?? null,
@@ -178,7 +178,7 @@ export function resolveCliAuthBadge(
   if (entry.authenticated) {
     return {
       label: 'Signed in',
-      badgeClass: 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400',
+      badgeClass: 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400',
       canSignIn: true,
       isAuthenticated: true,
       detail: entry.authMethod ?? entry.detail ?? null,
@@ -187,7 +187,7 @@ export function resolveCliAuthBadge(
 
   return {
     label: 'Sign in needed',
-    badgeClass: 'border-amber-500/35 bg-amber-500/15 text-amber-400',
+    badgeClass: 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-400',
     canSignIn: true,
     isAuthenticated: false,
     detail: entry.detail ?? null,
@@ -209,13 +209,13 @@ const TIER_DESCRIPTIONS: Record<RoutingTier, string> = {
 function healthBadgeStyle(state: string): string {
   switch (state) {
     case 'healthy':
-      return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400';
+      return 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400';
     case 'degraded':
-      return 'border-amber-500/35 bg-amber-500/15 text-amber-400';
+      return 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-400';
     case 'cooldown':
-      return 'border-rose-500/35 bg-rose-500/15 text-rose-400';
+      return 'border-rose-600/35 dark:border-rose-500/35 bg-rose-500/15 text-rose-700 dark:text-rose-400';
     default:
-      return 'border-zinc-500/35 bg-zinc-500/15 text-zinc-400';
+      return 'border-zinc-500/35 bg-zinc-500/15 text-slate-700 dark:text-zinc-400';
   }
 }
 
@@ -739,7 +739,7 @@ export function RoutingConsole({
         </div>
 
         {error && (
-          <div className="flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400">
+          <div className="flex items-center gap-2 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-400">
             <ShieldAlert className="h-4 w-4 shrink-0" />
             <span>{error}</span>
           </div>
@@ -750,7 +750,7 @@ export function RoutingConsole({
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-                <Terminal className="h-4 w-4 text-indigo-400" />
+                <Terminal className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
                 CLI Authentication
               </h3>
               <p className="text-xs text-[var(--text-secondary)]">
@@ -759,7 +759,7 @@ export function RoutingConsole({
             </div>
             <div className="flex items-center gap-2">
               {cliAuthStatus && !cliAuthStatus.runnerOnline && (
-                <span className="rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-400">
+                <span className="rounded-full border border-amber-600/35 dark:border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-400">
                   Runner offline
                 </span>
               )}
@@ -787,8 +787,8 @@ export function RoutingConsole({
             <div
               className={`mb-3 flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
                 companionInstallNotice.ok
-                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
-                  : 'border-rose-500/35 bg-rose-500/10 text-rose-400'
+                  ? 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-400'
               }`}
             >
               <span className="min-w-0 break-words font-mono text-[11px]">
@@ -919,18 +919,18 @@ export function RoutingConsole({
                         ? 'Sign in needed'
                         : 'Configured';
                 const badgeClass = !runnerOnline || !available
-                  ? 'border-rose-500/35 bg-rose-500/15 text-rose-400'
+                  ? 'border-rose-600/35 dark:border-rose-500/35 bg-rose-500/15 text-rose-700 dark:text-rose-400'
                   : isAuthed
-                    ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400'
+                    ? 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
                     : isUnauthed
-                      ? 'border-amber-500/35 bg-amber-500/15 text-amber-400'
-                      : 'border-indigo-500/35 bg-indigo-500/15 text-indigo-300';
+                      ? 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-400'
+                      : 'border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300';
                 const canSignIn = Boolean(runnerOnline && available && hasLogin);
 
                 return (
                   <div
                     key={key}
-                    className="flex min-w-0 flex-col justify-between gap-2.5 rounded-xl border border-indigo-500/30 bg-[var(--bg-elevated)]/60 p-3"
+                    className="flex min-w-0 flex-col justify-between gap-2.5 rounded-xl border border-indigo-600/35 dark:border-indigo-500/30 bg-[var(--bg-elevated)]/60 p-3"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">
@@ -938,7 +938,7 @@ export function RoutingConsole({
                           <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
                             {displayName}
                           </span>
-                          <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                          <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300">
                             {db?.binary ?? st?.binary ?? 'companion'}
                           </span>
                           {st?.source === 'helm' && (
@@ -1022,7 +1022,7 @@ export function RoutingConsole({
                             disabled={isDeleting}
                             onClick={() => void handleDeleteCompanion(db)}
                             title={`Delete ${displayName}`}
-                            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-45"
+                            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400 disabled:opacity-45"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -1041,7 +1041,7 @@ export function RoutingConsole({
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-                <KeyRound className="h-4 w-4 text-indigo-400" />
+                <KeyRound className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
                 GitHub PATs ({githubPats.length})
               </h3>
               <p className="text-xs text-[var(--text-secondary)]">
@@ -1075,7 +1075,7 @@ export function RoutingConsole({
                     key={pat.id}
                     className={`flex min-w-0 flex-col justify-between gap-2.5 rounded-xl border bg-[var(--bg-elevated)]/60 p-3 ${
                       pat.isDefault
-                        ? 'border-indigo-500/40'
+                        ? 'border-indigo-600/40 dark:border-indigo-500/40'
                         : 'border-[var(--border-subtle)]'
                     }`}
                   >
@@ -1086,7 +1086,7 @@ export function RoutingConsole({
                             {pat.name}
                           </span>
                           {pat.isDefault && (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
+                            <span className="inline-flex items-center gap-1 rounded-full border border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
                               <Star className="h-2.5 w-2.5 fill-current" />
                               Default
                             </span>
@@ -1100,7 +1100,7 @@ export function RoutingConsole({
 
                     <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
                       {pat.isDefault ? (
-                        <span className="text-[11px] font-medium text-indigo-400">
+                        <span className="text-[11px] font-medium text-indigo-700 dark:text-indigo-400">
                           Used by repos set to Default
                         </span>
                       ) : (
@@ -1132,7 +1132,7 @@ export function RoutingConsole({
                           type="button"
                           disabled={busy}
                           onClick={() => void handleDeletePat(pat)}
-                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-50"
+                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400 disabled:opacity-50"
                           title="Delete GitHub PAT"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -1150,7 +1150,7 @@ export function RoutingConsole({
         <section>
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-              <Activity className="h-4 w-4 text-indigo-400" />
+              <Activity className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
               Provider Accounts ({providerStatuses.length})
             </h3>
             <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-secondary)]">
@@ -1201,7 +1201,7 @@ export function RoutingConsole({
                     className={`flex min-w-0 flex-col justify-between rounded-2xl border bg-[var(--bg-surface)] p-3.5 transition sm:p-4 ${
                       item.eligible
                         ? 'border-[var(--border-subtle)]'
-                        : 'border-amber-500/30 opacity-90'
+                        : 'border-amber-600/35 dark:border-amber-500/30 opacity-90'
                     }`}
                   >
                     <div className="min-w-0 space-y-2.5">
@@ -1215,17 +1215,17 @@ export function RoutingConsole({
                               {p.harnessType}
                             </span>
                             {resolveProviderKind(p) === 'openrouter' && (
-                              <span className="shrink-0 rounded border border-violet-500/35 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-300">
+                              <span className="shrink-0 rounded border border-violet-600/35 dark:border-violet-500/35 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
                                 OpenRouter
                               </span>
                             )}
                             {resolveProviderKind(p) === 'custom' && (
-                              <span className="shrink-0 rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                              <span className="shrink-0 rounded border border-sky-600/35 dark:border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
                                 Custom URL
                               </span>
                             )}
                             {resolveProviderKind(p) === 'strata' && (
-                              <span className="shrink-0 rounded border border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300">
+                              <span className="shrink-0 rounded border border-cyan-600/35 dark:border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-700 dark:text-cyan-300">
                                 Strata
                               </span>
                             )}
@@ -1233,14 +1233,14 @@ export function RoutingConsole({
                               <button
                                 type="button"
                                 onClick={onOpenFleet}
-                                className="shrink-0 rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-300 transition hover:bg-cyan-500/20"
+                                className="shrink-0 rounded border border-cyan-600/35 dark:border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-700 dark:text-cyan-300 transition hover:bg-cyan-500/20"
                               >
                                 Open in Fleet
                               </button>
                             )}
                           </div>
                           {resolveProviderKind(p) === 'strata' && p.strataRunnerId && (
-                            <div className="mt-0.5 truncate font-mono text-[11px] text-cyan-300/80">
+                            <div className="mt-0.5 truncate font-mono text-[11px] text-cyan-700 dark:text-cyan-300/80">
                               {`runner: ${p.strataRunnerId}${p.strataInstanceId ? ` · instance: ${p.strataInstanceId}` : ''}`}
                             </div>
                           )}
@@ -1255,7 +1255,7 @@ export function RoutingConsole({
                           </div>
                           {p.fallbackProviderId && (
                             <div className="mt-1">
-                              <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                              <span className="rounded-md border border-amber-600/35 dark:border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
                                 {`Fallback → ${
                                   providerStatuses.find(
                                     (s) => s.provider.id === p.fallbackProviderId,
@@ -1268,7 +1268,7 @@ export function RoutingConsole({
                             (item.concurrency.maxConcurrentTurns != null ||
                               item.concurrency.activeTurns > 0) && (
                               <div className="mt-1">
-                                <span className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-300">
+                                <span className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-700 dark:text-cyan-300">
                                   {`${item.concurrency.activeTurns}${
                                     item.concurrency.maxConcurrentTurns != null
                                       ? ` / ${item.concurrency.maxConcurrentTurns}`
@@ -1286,7 +1286,7 @@ export function RoutingConsole({
                               {assignedTiers.map((t) => (
                                 <span
                                   key={t}
-                                  className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300"
+                                  className="rounded-md border border-indigo-600/35 dark:border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300"
                                 >
                                   {TIER_LABELS[t]}
                                 </span>
@@ -1306,7 +1306,7 @@ export function RoutingConsole({
 
                       {/* Cooldown & Error */}
                       {(cooldownText || p.lastError || item.consecutive503Count > 0) && (
-                        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-400">
+                        <div className="rounded-xl border border-amber-600/35 dark:border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-400">
                           {cooldownText && (
                             <div className="font-semibold">Cooldown: {cooldownText} left</div>
                           )}
@@ -1325,8 +1325,8 @@ export function RoutingConsole({
                               key={idx}
                               className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-medium ${
                                 item.schedule.eligible
-                                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
-                                  : 'border-amber-500/30 bg-amber-500/10 text-amber-400'
+                                  ? 'border-emerald-600/35 dark:border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                                  : 'border-amber-600/35 dark:border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-400'
                               }`}
                             >
                               <Clock className="h-3 w-3" />
@@ -1338,9 +1338,9 @@ export function RoutingConsole({
 
                       {/* Remaining Quota (unified for agy, Copilot, Claude, Codex, OpenRouter, manual) */}
                       {item.providerQuota && item.providerQuota.supported ? (
-                        <div className="space-y-1.5 rounded-xl border border-indigo-500/25 bg-indigo-500/10 px-2.5 py-2 text-[11px]">
+                        <div className="space-y-1.5 rounded-xl border border-indigo-600/35 dark:border-indigo-500/25 bg-indigo-500/10 px-2.5 py-2 text-[11px]">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="inline-flex items-center gap-1.5 font-medium text-indigo-400">
+                            <span className="inline-flex items-center gap-1.5 font-medium text-indigo-700 dark:text-indigo-400">
                               {item.providerQuota.source === 'openrouter' ? (
                                 <Coins className="h-3.5 w-3.5" />
                               ) : (
@@ -1349,7 +1349,7 @@ export function RoutingConsole({
                               Remaining Quota
                             </span>
                             {item.providerQuota.plan && (
-                              <span className="truncate rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
+                              <span className="truncate rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
                                 {item.providerQuota.plan}
                               </span>
                             )}
@@ -1357,7 +1357,7 @@ export function RoutingConsole({
 
                           {item.providerQuota.error && item.providerQuota.windows.length === 0 ? (
                             <div
-                              className="truncate text-[10px] text-amber-400"
+                              className="truncate text-[10px] text-amber-800 dark:text-amber-400"
                               title={item.providerQuota.error}
                             >
                               Quota check failed: {item.providerQuota.error}
@@ -1454,8 +1454,8 @@ export function RoutingConsole({
                         </div>
                       ) : (
                         item.openRouterBalance && (
-                          <div className="flex items-center justify-between rounded-xl border border-indigo-500/25 bg-indigo-500/10 px-2.5 py-1.5 text-[11px]">
-                            <span className="inline-flex items-center gap-1.5 font-medium text-indigo-400">
+                          <div className="flex items-center justify-between rounded-xl border border-indigo-600/35 dark:border-indigo-500/25 bg-indigo-500/10 px-2.5 py-1.5 text-[11px]">
+                            <span className="inline-flex items-center gap-1.5 font-medium text-indigo-700 dark:text-indigo-400">
                               <Coins className="h-3.5 w-3.5" />
                               OpenRouter Balance
                             </span>
@@ -1494,7 +1494,7 @@ export function RoutingConsole({
                           <div className="truncate font-semibold text-[var(--text-primary)]">
                             {item.usage.weeklyTurns}
                             {weeklyCap ? ` / ${weeklyCap}` : ''} ·{' '}
-                            <span className="text-emerald-400">
+                            <span className="text-emerald-700 dark:text-emerald-400">
                               {formatUsd(item.usage.weeklyCostUsd)}
                             </span>
                           </div>
@@ -1531,8 +1531,8 @@ export function RoutingConsole({
                           onClick={() => void handleToggleEnabled(p)}
                           className={`rounded-lg px-2 py-1 text-[11px] font-medium transition ${
                             p.enabled
-                              ? 'bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25'
-                              : 'bg-zinc-500/15 text-zinc-400 hover:bg-zinc-500/25'
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/25'
+                              : 'bg-zinc-500/15 text-slate-700 dark:text-zinc-400 hover:bg-zinc-500/25'
                           }`}
                         >
                           {p.enabled ? 'Enabled' : 'Disabled'}
@@ -1554,7 +1554,7 @@ export function RoutingConsole({
                         <button
                           type="button"
                           onClick={() => void handleDeleteProvider(p)}
-                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400"
                           title="Delete provider"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -1574,7 +1574,7 @@ export function RoutingConsole({
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-                  <Layers className="h-4 w-4 text-indigo-400" />
+                  <Layers className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
                   Routing Tiers &amp; Failover
                 </h3>
                 <p className="text-xs text-[var(--text-secondary)]">
@@ -1600,7 +1600,7 @@ export function RoutingConsole({
             </div>
 
             {policyError && (
-              <div className="mb-4 flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
+              <div className="mb-4 flex items-center gap-2 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-400">
                 <ShieldAlert className="h-4 w-4 shrink-0" />
                 <span>{policyError}</span>
               </div>
@@ -1821,7 +1821,7 @@ export function RoutingConsole({
                                   <button
                                     type="button"
                                     onClick={() => removeTierTarget(tier, idx)}
-                                    className="rounded p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400 sm:p-1"
+                                    className="rounded p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400 sm:p-1"
                                     aria-label={`Remove ${provider.name}`}
                                   >
                                     <X className="h-3 w-3" />
@@ -1840,7 +1840,7 @@ export function RoutingConsole({
                         </div>
 
                         {addState.open && (
-                          <div className="mt-2 space-y-2 rounded-lg border border-indigo-500/35 bg-[var(--bg-surface)] p-2.5">
+                          <div className="mt-2 space-y-2 rounded-lg border border-indigo-600/35 dark:border-indigo-500/35 bg-[var(--bg-surface)] p-2.5">
                             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                               <select
                                 aria-label={`Select provider for ${TIER_LABELS[tier]}`}
@@ -1931,7 +1931,7 @@ export function RoutingConsole({
         <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-              <BarChart3 className="h-4 w-4 text-indigo-400" />
+              <BarChart3 className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
               Usage Ledger
             </h3>
             <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
@@ -1978,13 +1978,13 @@ export function RoutingConsole({
                 </div>
                 <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
                   <div className="text-[11px] text-[var(--text-muted)]">Est. Spend</div>
-                  <div className="mt-0.5 text-lg font-semibold text-emerald-400">
+                  <div className="mt-0.5 text-lg font-semibold text-emerald-700 dark:text-emerald-400">
                     {formatUsd(usage.totals.costUsd)}
                   </div>
                 </div>
                 <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
                   <div className="text-[11px] text-[var(--text-muted)]">Failovers</div>
-                  <div className="mt-0.5 text-lg font-semibold text-amber-400">
+                  <div className="mt-0.5 text-lg font-semibold text-amber-800 dark:text-amber-400">
                     {usage.totals.failoverTurns}
                   </div>
                 </div>
@@ -2012,7 +2012,7 @@ export function RoutingConsole({
                             >
                               {providerLabel}
                             </span>
-                            <span className="shrink-0 font-mono text-emerald-400">
+                            <span className="shrink-0 font-mono text-emerald-700 dark:text-emerald-400">
                               {formatUsd(row.costUsd)}
                             </span>
                           </div>
@@ -2026,7 +2026,7 @@ export function RoutingConsole({
                             <span>
                               <strong className="text-[var(--text-primary)]">{row.turns}</strong> turns
                             </span>
-                            <span className="text-amber-400">{row.failoverTurns} failovers</span>
+                            <span className="text-amber-800 dark:text-amber-400">{row.failoverTurns} failovers</span>
                             <span className="font-mono">
                               {formatTokens(row.inputTokens + row.outputTokens)} tok
                             </span>
@@ -2073,13 +2073,13 @@ export function RoutingConsole({
                                 </div>
                               </td>
                               <td className="py-2.5 pr-3 text-right">{row.turns}</td>
-                              <td className="py-2.5 pr-3 text-right text-amber-400">
+                              <td className="py-2.5 pr-3 text-right text-amber-800 dark:text-amber-400">
                                 {row.failoverTurns}
                               </td>
                               <td className="py-2.5 pr-3 text-right font-mono text-[var(--text-secondary)]">
                                 {formatTokens(row.inputTokens + row.outputTokens)}
                               </td>
-                              <td className="py-2.5 text-right font-mono text-emerald-400">
+                              <td className="py-2.5 text-right font-mono text-emerald-700 dark:text-emerald-400">
                                 {formatUsd(row.costUsd)}
                               </td>
                             </tr>
@@ -2164,11 +2164,11 @@ export function RoutingConsole({
 function sourceBadgeStyle(source: DiscoveredModel['source']): string {
   switch (source) {
     case 'cli':
-      return 'border-indigo-500/35 bg-indigo-500/15 text-indigo-300';
+      return 'border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300';
     case 'api':
-      return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400';
+      return 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400';
     case 'alias':
-      return 'border-amber-500/35 bg-amber-500/15 text-amber-300';
+      return 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-300';
   }
 }
 
@@ -2680,7 +2680,7 @@ export function ProviderFormModal({
         </div>
 
         {error && (
-          <div className="mb-3 rounded-xl border border-rose-500/35 bg-rose-500/10 p-2.5 text-xs text-rose-400">
+          <div className="mb-3 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 p-2.5 text-xs text-rose-700 dark:text-rose-400">
             {error}
           </div>
         )}
@@ -2789,8 +2789,8 @@ export function ProviderFormModal({
           </div>
 
           {providerKind === 'openrouter' && (
-            <div className="flex items-start gap-2 rounded-xl border border-violet-500/30 bg-violet-500/10 px-3 py-2 text-[11px] text-violet-200">
-              <Coins className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-300" />
+            <div className="flex items-start gap-2 rounded-xl border border-violet-600/35 dark:border-violet-500/30 bg-violet-500/10 px-3 py-2 text-[11px] text-violet-700 dark:text-violet-200">
+              <Coins className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-300" />
               <span>
                 First-class OpenRouter provider: routes requests with your{' '}
                 <code className="font-mono">OPENROUTER_API_KEY</code> and automatically tracks key
@@ -2800,14 +2800,14 @@ export function ProviderFormModal({
           )}
 
           {providerKind === 'strata' && (
-            <div className="space-y-2.5 rounded-xl border border-cyan-500/25 bg-cyan-500/5 p-3">
-              <p className="text-[11px] text-cyan-200">
+            <div className="space-y-2.5 rounded-xl border border-cyan-600/35 dark:border-cyan-500/25 bg-cyan-500/10 dark:bg-cyan-500/5 p-3">
+              <p className="text-[11px] text-cyan-700 dark:text-cyan-200">
                 Route turns through a private Strata fleet instance. Inference is proxied over the
                 runner&apos;s outbound WebSocket tunnel — Strata stays bound to{' '}
                 <code className="font-mono">127.0.0.1</code> and no API key is needed here.
               </p>
               {strataInstancesError && (
-                <p className="text-[11px] text-rose-400">{strataInstancesError}</p>
+                <p className="text-[11px] text-rose-700 dark:text-rose-400">{strataInstancesError}</p>
               )}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <label className="block">
@@ -2857,7 +2857,7 @@ export function ProviderFormModal({
               </div>
               {strataRunnerId &&
                 strataInstances.filter((i) => i.runnerId === strataRunnerId).length === 0 && (
-                  <p className="text-[11px] text-amber-400">
+                  <p className="text-[11px] text-amber-800 dark:text-amber-400">
                     No Strata instances are reporting from this runner yet.
                   </p>
                 )}
@@ -2913,7 +2913,7 @@ export function ProviderFormModal({
                   type="button"
                   disabled={!harnessAuthBadge.canSignIn}
                   onClick={() => onOpenCliLogin(harnessType, cliProfile.trim() || undefined)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-300 transition hover:bg-indigo-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 transition hover:bg-indigo-500/25 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <LogIn className="h-3 w-3" />
                   Sign in to {harnessType}
@@ -2940,7 +2940,7 @@ export function ProviderFormModal({
                 {discovering ? (
                   <Loader2 className="h-3 w-3 animate-spin" />
                 ) : (
-                  <Sparkles className="h-3 w-3 text-indigo-400" />
+                  <Sparkles className="h-3 w-3 text-indigo-700 dark:text-indigo-400" />
                 )}
                 Discover Models
               </button>
@@ -2962,7 +2962,7 @@ export function ProviderFormModal({
             />
 
             {requiresAuth && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-600/35 dark:border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
                 <div className="min-w-0 flex-1">
                   <div className="font-semibold">Authentication required to list models</div>
                   {discovery?.detail && (
@@ -3003,7 +3003,7 @@ export function ProviderFormModal({
               )}
 
             {discoverError && (
-              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">
+              <div className="rounded-xl border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-400">
                 {discoverError}
               </div>
             )}
@@ -3061,7 +3061,7 @@ export function ProviderFormModal({
                           >
                             {m.source}
                           </span>
-                          {selected && <Check className="h-3.5 w-3.5 text-indigo-400" />}
+                          {selected && <Check className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />}
                         </div>
                       </button>
                     );
@@ -3256,7 +3256,7 @@ export function ProviderFormModal({
           {/* Credentials Hint & Inputs */}
           <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3">
             <div className="flex items-start gap-2 text-[11px] text-[var(--text-secondary)]">
-              <KeyRound className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-400" />
+              <KeyRound className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-700 dark:text-indigo-400" />
               <span>
                 {providerKind === 'openrouter' ? (
                   <>
@@ -3367,7 +3367,7 @@ export function ProviderFormModal({
                         <button
                           type="button"
                           onClick={() => setRemovedEnvKeys((prev) => [...prev, envKey])}
-                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400"
                           title={`Remove ${envKey}`}
                           aria-label={`Remove ${envKey}`}
                         >
@@ -3415,7 +3415,7 @@ export function ProviderFormModal({
                         onClick={() =>
                           setNewEnvRows((prev) => prev.filter((_, i) => i !== idx))
                         }
-                        className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                        className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400"
                         title="Remove variable row"
                         aria-label={`Remove variable row ${idx + 1}`}
                       >
@@ -3633,7 +3633,7 @@ export function GitHubPatFormModal({ pat, onClose, onSaved }: GitHubPatFormModal
       <div className="safe-bottom max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 shadow-2xl sm:rounded-2xl sm:p-5">
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <KeyRound className="h-5 w-5 text-indigo-400" />
+            <KeyRound className="h-5 w-5 text-indigo-700 dark:text-indigo-400" />
             <h3 className="text-base font-semibold text-[var(--text-primary)]">
               {isEdit ? `Edit GitHub PAT: ${pat?.name}` : 'Add GitHub PAT'}
             </h3>
@@ -3648,7 +3648,7 @@ export function GitHubPatFormModal({ pat, onClose, onSaved }: GitHubPatFormModal
         </div>
 
         {error && (
-          <div className="mb-3 rounded-xl border border-rose-500/35 bg-rose-500/10 p-2.5 text-xs text-rose-400">
+          <div className="mb-3 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 p-2.5 text-xs text-rose-700 dark:text-rose-400">
             {error}
           </div>
         )}
@@ -3799,7 +3799,7 @@ export function CompanionFormModal({
       <div className="safe-bottom max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 shadow-2xl sm:rounded-2xl sm:p-5">
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Terminal className="h-5 w-5 text-indigo-400" />
+            <Terminal className="h-5 w-5 text-indigo-700 dark:text-indigo-400" />
             <h3 className="text-base font-semibold text-[var(--text-primary)]">
               {isEdit ? `Edit CLI Companion: ${companion?.name}` : 'Add CLI Companion'}
             </h3>
@@ -3814,7 +3814,7 @@ export function CompanionFormModal({
         </div>
 
         {error && (
-          <div className="mb-3 rounded-xl border border-rose-500/35 bg-rose-500/10 p-2.5 text-xs text-rose-400">
+          <div className="mb-3 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 p-2.5 text-xs text-rose-700 dark:text-rose-400">
             {error}
           </div>
         )}

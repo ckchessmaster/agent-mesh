@@ -69,7 +69,7 @@ function Sparkline({
         <polyline
           points={points}
           fill="none"
-          stroke={color}
+          className={color}
           strokeWidth="1.5"
           strokeLinejoin="round"
           strokeLinecap="round"
@@ -127,7 +127,13 @@ function ContextDonut({ used, total }: { used: number | null; total: number | nu
           cy="48"
           r={radius}
           fill="none"
-          stroke={pct > 0.9 ? '#f43f5e' : pct > 0.7 ? '#f59e0b' : '#10b981'}
+          className={
+            pct > 0.9
+              ? 'stroke-rose-600 dark:stroke-rose-500'
+              : pct > 0.7
+                ? 'stroke-amber-600 dark:stroke-amber-500'
+                : 'stroke-emerald-600 dark:stroke-emerald-500'
+          }
           strokeWidth="8"
           strokeLinecap="round"
           strokeDasharray={`${(pct * circumference).toFixed(1)} ${circumference.toFixed(1)}`}
@@ -196,7 +202,7 @@ export function StrataMonitorDetail({
             type="button"
             onClick={() => void runAction('stop')}
             disabled={instance.state !== 'running'}
-            className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-semibold text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-40"
+            className="rounded-lg border border-rose-600/40 dark:border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-semibold text-rose-700 dark:text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-40"
           >
             Stop
           </button>
@@ -238,49 +244,49 @@ export function StrataMonitorDetail({
         <MetricCard
           title="Decode Speed"
           unit="t/s"
-          color="#22d3ee"
+          color="stroke-cyan-700 dark:stroke-cyan-400"
           values={series((s) => s.decodeTokensPerSec)}
         />
         <MetricCard
           title="Prefill Speed"
           unit="t/s"
-          color="#818cf8"
+          color="stroke-indigo-700 dark:stroke-indigo-400"
           values={series((s) => s.prefillTokensPerSec)}
         />
         <MetricCard
           title="GPU Load"
           unit="%"
-          color="#22d3ee"
+          color="stroke-cyan-700 dark:stroke-cyan-400"
           values={series((s) => s.gpu?.loadPct)}
         />
         <MetricCard
           title="VRAM Used"
           unit="MiB"
-          color="#a78bfa"
+          color="stroke-violet-700 dark:stroke-violet-400"
           values={series((s) => s.gpu?.vramUsedMb)}
         />
         <MetricCard
           title="GPU Temp"
           unit="°C"
-          color="#fb923c"
+          color="stroke-orange-700 dark:stroke-orange-400"
           values={series((s) => s.gpu?.tempC)}
         />
         <MetricCard
           title="Power"
           unit="W"
-          color="#f472b6"
+          color="stroke-pink-700 dark:stroke-pink-400"
           values={series((s) => s.gpu?.powerW)}
         />
         <MetricCard
           title="CPU Load"
           unit="%"
-          color="#34d399"
+          color="stroke-emerald-700 dark:stroke-emerald-400"
           values={series((s) => s.cpuLoadPct)}
         />
         <MetricCard
           title="Memory Used"
           unit="MiB"
-          color="#38bdf8"
+          color="stroke-sky-700 dark:stroke-sky-400"
           values={series((s) => s.memoryUsedMb)}
         />
       </div>
@@ -332,8 +338,8 @@ export function StrataMonitorDetail({
                         <span
                           className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
                             record.httpStatus != null && record.httpStatus < 400
-                              ? 'bg-emerald-500/15 text-emerald-300'
-                              : 'bg-rose-500/15 text-rose-300'
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
                           }`}
                         >
                           {record.error ? 'ERR' : (record.httpStatus ?? '—')}
@@ -365,13 +371,13 @@ export function StrataMonitorDetail({
           {instance.warnings.map((warning) => (
             <div
               key={warning}
-              className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-300"
+              className="rounded-lg border border-amber-600/35 dark:border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-300"
             >
               {warning}
             </div>
           ))}
           {instance.lastError && (
-            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300">
+            <div className="rounded-lg border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
               {instance.lastError}
             </div>
           )}

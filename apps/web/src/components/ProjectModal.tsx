@@ -85,7 +85,7 @@ export function ProjectModal({
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4 text-xs">
           {error && (
-            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-2.5 text-rose-400">
+            <div className="rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 p-2.5 text-rose-700 dark:text-rose-400">
               {error}
             </div>
           )}
@@ -148,7 +148,7 @@ export function ProjectModal({
                     type="button"
                     onClick={() => setColor(swatch)}
                     className={`flex h-7 w-7 items-center justify-center rounded-full border-2 transition ${
-                      color === swatch ? 'border-white scale-110' : 'border-transparent opacity-80 hover:opacity-100'
+                      color === swatch ? 'border-slate-900 dark:border-white scale-110' : 'border-transparent opacity-80 hover:opacity-100'
                     }`}
                     style={{ backgroundColor: swatch }}
                     aria-label={`Select color ${swatch}`}

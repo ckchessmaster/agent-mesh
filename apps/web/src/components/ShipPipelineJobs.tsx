@@ -38,10 +38,10 @@ function StatusIcon({
   sizeClass?: string;
 }) {
   if (status === 'in_progress') {
-    return <Loader2 className={`${sizeClass} shrink-0 animate-spin text-indigo-400`} />;
+    return <Loader2 className={`${sizeClass} shrink-0 animate-spin text-indigo-700 dark:text-indigo-400`} />;
   }
   if (isFailing(status, conclusion)) {
-    return <XCircle className={`${sizeClass} shrink-0 text-rose-400`} />;
+    return <XCircle className={`${sizeClass} shrink-0 text-rose-700 dark:text-rose-400`} />;
   }
   if (isSkippedOrNeutral(status, conclusion)) {
     return (
@@ -54,7 +54,7 @@ function StatusIcon({
     );
   }
   if (status === 'completed') {
-    return <CheckCircle2 className={`${sizeClass} shrink-0 text-emerald-400`} />;
+    return <CheckCircle2 className={`${sizeClass} shrink-0 text-emerald-700 dark:text-emerald-400`} />;
   }
   return <Clock className={`${sizeClass} shrink-0 text-[var(--text-muted)]`} />;
 }
@@ -156,7 +156,7 @@ export function ShipPipelineJobs({ jobs, emptyText }: ShipPipelineJobsProps) {
                   rel="noopener noreferrer"
                   title={`View ${job.name} on GitHub`}
                   aria-label={`View ${job.name} on GitHub`}
-                  className="mt-0.5 shrink-0 text-[var(--text-muted)] hover:text-indigo-400"
+                  className="mt-0.5 shrink-0 text-[var(--text-muted)] hover:text-indigo-700 dark:hover:text-indigo-400"
                 >
                   <ExternalLink className="h-3 w-3" />
                 </a>
@@ -187,7 +187,7 @@ export function ShipPipelineJobs({ jobs, emptyText }: ShipPipelineJobsProps) {
                         <span
                           className={`truncate ${
                             isFailing(step.status, step.conclusion)
-                              ? 'text-rose-400'
+                              ? 'text-rose-700 dark:text-rose-400'
                               : step.status === 'in_progress'
                                 ? 'font-medium text-[var(--text-primary)]'
                                 : 'text-[var(--text-secondary)]'

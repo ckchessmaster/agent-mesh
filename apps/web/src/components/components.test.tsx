@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import type {
@@ -56,6 +58,8 @@ import { TopBar } from './TopBar';
 import { ArtifactPreviewFrame } from './benchmarks/ArtifactPreviewFrame';
 import { BenchmarkConfigEditor } from './benchmarks/BenchmarkConfigEditor';
 import { BenchmarkRunDetail, buildBlindLabelMap } from './benchmarks/BenchmarkRunDetail';
+import { BenchmarkScreenshotGallery } from './benchmarks/BenchmarkScreenshotGallery';
+import { BenchmarksView } from './benchmarks/BenchmarksView';
 
 const sampleRepo: RepoDto = {
   id: 'repo-1',
@@ -416,7 +420,7 @@ describe('UI component render checks', () => {
     expect(runningHtml).toContain('Plan');
     expect(runningHtml).toContain('Chat');
     expect(runningHtml).not.toContain('>Autopilot<');
-    expect(runningHtml).toContain('bg-amber-500/20 text-amber-400');
+    expect(runningHtml).toContain('bg-amber-500/20 text-amber-800 dark:text-amber-400');
     expect(runningHtml).toContain('Homelab K8s (RO)');
     expect(runningHtml).toContain('Queue / Steer');
     expect(runningHtml).toContain('aria-label="Send options"');
@@ -3529,5 +3533,107 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     );
     expect(runDetailHtml).toContain('Gemini Antigravity (cli · agy');
     expect(runDetailHtml).toContain('aria-label="Judge Model"');
+  });
+
+  it('configures Tailwind dark variant, high-contrast light tokens, and paired component classes', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+    expect(css).toContain('@custom-variant dark (&:where(.dark, .dark *));');
+    expect(css).toContain('--bg-canvas: #f1f5f9;');
+    expect(css).toContain('--border-subtle: #d5dde8;');
+    expect(css).toContain('--text-muted: #475569;');
+
+    const indexHtml = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8');
+    expect(indexHtml).toContain('content="#f1f5f9" media="(prefers-color-scheme: light)"');
+
+    const benchmarksHtml = renderToStaticMarkup(
+      <BenchmarksView
+        providers={[sampleProviderStatus.provider]}
+        repos={[sampleRepo]}
+        runners={[]}
+      />,
+    );
+    expect(benchmarksHtml).toContain('border-[var(--border-subtle)]');
+    expect(benchmarksHtml).toContain('text-indigo-700 dark:text-indigo-300');
+    expect(benchmarksHtml).not.toMatch(/\bbg-zinc-(?:800|900|950)\b/);
+    expect(benchmarksHtml).not.toMatch(/\btext-zinc-(?:100|200|300|400|500)\b/);
+
+    const galleryHtml = renderToStaticMarkup(<BenchmarkScreenshotGallery screenshots={[]} />);
+    expect(galleryHtml).toContain('border-[var(--border-subtle)]');
+    expect(galleryHtml).not.toContain('bg-zinc-950');
+
+    const previewHtml = renderToStaticMarkup(<ArtifactPreviewFrame htmlContent="<p>ok</p>" />);
+    expect(previewHtml).toContain('text-emerald-700 dark:text-emerald-300');
+    expect(previewHtml).not.toContain('bg-zinc-950');
+
+    const detailHtml = renderToStaticMarkup(
+      <StrataMonitorDetail
+        instance={{
+          installed: true,
+          runnerId: 'r1',
+          hostname: 'host',
+          instanceId: 'default',
+          displayName: 'Local',
+          state: 'running',
+          preset: 'qwen4-local',
+          availablePresets: ['qwen4-local'],
+          expectedAccess: 'local',
+          configuredAccess: 'local',
+          port: 8080,
+          lanAddresses: [],
+          endpoints: ['http://127.0.0.1:8080'],
+          bindStatus: 'loopback_only',
+          bindOk: true,
+          listenAddresses: ['127.0.0.1:8080'],
+          healthOk: true,
+          modelsOk: true,
+          modelId: 'm1',
+          availableModels: ['m1'],
+          contextTokens: 8192,
+          expectedContextTokens: 8192,
+          freeMemoryMb: 16384,
+          firewallRuleOk: true,
+          autoStartEnabled: false,
+          idleStopMinutes: 30,
+          lastError: null,
+          warnings: [],
+          checkedAt: '2026-12-10T00:00:00.000Z',
+        }}
+        samples={[
+          {
+            instanceId: 'default',
+            capturedAt: '2026-12-10T00:00:00.000Z',
+            state: 'running',
+            modelId: 'm1',
+            gpu: { name: 'RTX', loadPct: 50, vramUsedMb: 1000, vramTotalMb: 2000 },
+            memoryUsedMb: 1000,
+            memoryTotalMb: 2000,
+            decodeTokensPerSec: 40,
+            prefillTokensPerSec: 200,
+            contextTokens: 1000,
+            contextWindowTokens: 8192,
+          },
+          {
+            instanceId: 'default',
+            capturedAt: '2026-12-10T00:00:05.000Z',
+            state: 'running',
+            modelId: 'm1',
+            gpu: { name: 'RTX', loadPct: 55, vramUsedMb: 1100, vramTotalMb: 2000 },
+            memoryUsedMb: 1100,
+            memoryTotalMb: 2000,
+            decodeTokensPerSec: 42,
+            prefillTokensPerSec: 210,
+            contextTokens: 1200,
+            contextWindowTokens: 8192,
+          },
+        ]}
+        requests={[]}
+        onControl={vi.fn(async () => {})}
+        onUpdateConfig={vi.fn(async () => {})}
+        onBack={vi.fn()}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+    expect(detailHtml).toContain('stroke-cyan-700 dark:stroke-cyan-400');
+    expect(detailHtml).not.toContain('stroke="#22d3ee"');
   });
 });

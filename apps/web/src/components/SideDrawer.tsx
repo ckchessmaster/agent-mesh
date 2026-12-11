@@ -112,14 +112,14 @@ function contextUsageToneClasses(tone: 'ok' | 'warn' | 'danger' | null): {
 } {
   switch (tone) {
     case 'ok':
-      return { text: 'text-emerald-400', track: 'bg-emerald-500/20', fill: 'bg-emerald-400' };
+      return { text: 'text-emerald-700 dark:text-emerald-400', track: 'bg-emerald-500/20', fill: 'bg-emerald-400' };
     case 'warn':
-      return { text: 'text-amber-300', track: 'bg-amber-500/20', fill: 'bg-amber-400' };
+      return { text: 'text-amber-800 dark:text-amber-300', track: 'bg-amber-500/20', fill: 'bg-amber-400' };
     case 'danger':
-      return { text: 'text-rose-300', track: 'bg-rose-500/20', fill: 'bg-rose-400' };
+      return { text: 'text-rose-700 dark:text-rose-300', track: 'bg-rose-500/20', fill: 'bg-rose-400' };
     default:
       return {
-        text: 'text-indigo-400',
+        text: 'text-indigo-700 dark:text-indigo-400',
         track: 'bg-[var(--bg-subtle)]',
         fill: 'bg-indigo-400',
       };
@@ -309,8 +309,8 @@ export function SideDrawer({
         {activeTab === 'spec' && (
           <div className="space-y-4">
             {/* Approve & Execute Plan Action Card */}
-            <div className="rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-3.5">
-              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-400">
+            <div className="rounded-2xl border border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/10 p-3.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                 <Rocket className="h-4 w-4" />
                 <span>Approve &amp; Execute Plan</span>
               </div>
@@ -388,7 +388,7 @@ export function SideDrawer({
                         }}
                         className={`rounded-lg px-2 py-1 font-mono text-[11px] transition ${
                           active
-                            ? 'bg-indigo-500/20 font-semibold text-indigo-400'
+                            ? 'bg-indigo-500/20 font-semibold text-indigo-700 dark:text-indigo-400'
                             : exists
                               ? 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                               : 'border border-dashed border-[var(--border-strong)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
@@ -474,7 +474,7 @@ export function SideDrawer({
                             setPromotingArtifact(false);
                           }
                         }}
-                        className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-medium text-indigo-400 hover:bg-indigo-500/20 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-lg border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-400 hover:bg-indigo-500/20 disabled:opacity-50"
                       >
                         <UploadCloud className="h-3 w-3" />
                         {promotingArtifact ? 'Promoting…' : 'Promote to Project'}
@@ -484,7 +484,7 @@ export function SideDrawer({
                   </div>
                 </div>
                 {promotedNotice && (
-                  <div className="mb-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-400">
+                  <div className="mb-2 rounded-lg border border-emerald-600/35 dark:border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-700 dark:text-emerald-400">
                     {promotedNotice}
                   </div>
                 )}
@@ -511,7 +511,7 @@ export function SideDrawer({
                       <a
                         href={activeArtifact.content}
                         download={activeArtifact.name.replace(/^.*\//, '') || 'screenshot.png'}
-                        className="text-indigo-400 hover:underline"
+                        className="text-indigo-700 dark:text-indigo-400 hover:underline"
                       >
                         Download
                       </a>
@@ -524,7 +524,7 @@ export function SideDrawer({
             ) : (
               <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] p-6 text-center text-xs text-[var(--text-muted)]">
                 No <code className="font-mono">{selectedArtifactName}</code> artifact yet. Run{' '}
-                <code className="font-mono text-indigo-400">/grill-me</code> or click{' '}
+                <code className="font-mono text-indigo-700 dark:text-indigo-400">/grill-me</code> or click{' '}
                 <strong>Edit</strong> to draft one.
               </div>
             )}
@@ -542,7 +542,7 @@ export function SideDrawer({
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-[var(--text-secondary)]">
-                <GitBranch className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                <GitBranch className="h-3.5 w-3.5 shrink-0 text-indigo-700 dark:text-indigo-400" />
                 <span className="truncate font-mono">
                   {diff?.branchName ?? session.branchName ?? 'worktree'}
                 </span>
@@ -557,7 +557,7 @@ export function SideDrawer({
                   aria-pressed={wrapDiffLines}
                   className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition ${
                     wrapDiffLines
-                      ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
+                      ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                       : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                   title="Toggle diff line wrapping"
@@ -577,7 +577,7 @@ export function SideDrawer({
             </div>
 
             {diffError && (
-              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-400">
+              <div className="rounded-xl border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-400">
                 {diffError}
               </div>
             )}
@@ -590,7 +590,7 @@ export function SideDrawer({
                     <button
                       type="button"
                       onClick={() => setSelectedDiffFile(null)}
-                      className="text-indigo-400 hover:underline"
+                      className="text-indigo-700 dark:text-indigo-400 hover:underline"
                     >
                       Show all
                     </button>
@@ -601,12 +601,12 @@ export function SideDrawer({
                     const selected = selectedDiffFile === file.path;
                     const badge =
                       file.status === 'added' || file.status === 'untracked'
-                        ? { text: 'A', cls: 'text-emerald-400' }
+                        ? { text: 'A', cls: 'text-emerald-700 dark:text-emerald-400' }
                         : file.status === 'deleted'
-                          ? { text: 'D', cls: 'text-rose-400' }
+                          ? { text: 'D', cls: 'text-rose-700 dark:text-rose-400' }
                           : file.status === 'renamed'
-                            ? { text: 'R', cls: 'text-sky-400' }
-                            : { text: 'M', cls: 'text-amber-400' };
+                            ? { text: 'R', cls: 'text-sky-700 dark:text-sky-400' }
+                            : { text: 'M', cls: 'text-amber-800 dark:text-amber-400' };
                     return (
                       <button
                         key={file.path}
@@ -616,7 +616,7 @@ export function SideDrawer({
                         }
                         className={`flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left font-mono text-[11px] transition ${
                           selected
-                            ? 'bg-indigo-500/20 text-indigo-300'
+                            ? 'bg-indigo-500/20 text-indigo-700 dark:text-indigo-300'
                             : 'hover:bg-[var(--bg-subtle)]'
                         }`}
                       >
@@ -624,10 +624,10 @@ export function SideDrawer({
                         <span className="min-w-0 flex-1 truncate text-[var(--text-primary)]">
                           {file.path}
                         </span>
-                        <span className="shrink-0 text-[10px] text-emerald-400">
+                        <span className="shrink-0 text-[10px] text-emerald-700 dark:text-emerald-400">
                           +{file.additions}
                         </span>
-                        <span className="shrink-0 text-[10px] text-rose-400">
+                        <span className="shrink-0 text-[10px] text-rose-700 dark:text-rose-400">
                           -{file.deletions}
                         </span>
                       </button>
@@ -720,7 +720,7 @@ export function SideDrawer({
             </div>
 
             {shipError && (
-              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-400">
+              <div className="rounded-xl border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-400">
                 {shipError}
               </div>
             )}
@@ -729,7 +729,7 @@ export function SideDrawer({
             {activeRun && (
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3.5">
                 <div className="mb-3 flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/15 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-indigo-400">
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/15 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-indigo-700 dark:text-indigo-400">
                     {activeRun.status.replace(/_/g, ' ')}
                   </span>
                   {isShipActive && (
@@ -744,7 +744,7 @@ export function SideDrawer({
                           setCancellingShip(false);
                         }
                       }}
-                      className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-400 hover:bg-rose-500/20 disabled:opacity-50"
+                      className="rounded-lg border border-rose-600/40 dark:border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-400 hover:bg-rose-500/20 disabled:opacity-50"
                     >
                       {cancellingShip ? 'Cancelling…' : 'Cancel Ship'}
                     </button>
@@ -783,7 +783,7 @@ export function SideDrawer({
                         <span className="inline-flex flex-wrap items-center gap-1.5">
                           <span>Waiting for release pipeline…</span>
                           {activeRun.releaseTag && (
-                            <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                            <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300">
                               {activeRun.releaseTag}
                             </span>
                           )}
@@ -794,18 +794,18 @@ export function SideDrawer({
                             href={activeRun.releaseUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-emerald-400 hover:underline"
+                            className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 hover:underline"
                           >
                             {activeRun.releaseTag}
                             <ExternalLink className="h-3 w-3" />
                           </a>
                         ) : (
-                          <span className="font-mono text-emerald-400">
+                          <span className="font-mono text-emerald-700 dark:text-emerald-400">
                             Tag {activeRun.releaseTag}
                           </span>
                         )
                       ) : activeRun.status === 'failed' && activeRun.releaseTag ? (
-                        <span className="text-rose-400">
+                        <span className="text-rose-700 dark:text-rose-400">
                           Release failed ({activeRun.releaseTag})
                         </span>
                       ) : (
@@ -829,7 +829,7 @@ export function SideDrawer({
                               href={activeRun.prUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-indigo-400 hover:underline"
+                              className="inline-flex items-center gap-1 text-indigo-700 dark:text-indigo-400 hover:underline"
                             >
                               PR #{activeRun.prNumber}
                               <ExternalLink className="h-3 w-3" />
@@ -872,7 +872,7 @@ export function SideDrawer({
                               detail: (
                                 <span className="inline-flex flex-wrap items-center gap-1.5">
                                   {activeRun.releaseTag && (
-                                    <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                                    <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300">
                                       {activeRun.releaseTag}
                                     </span>
                                   )}
@@ -898,7 +898,7 @@ export function SideDrawer({
                                                 target="_blank"
                                                 rel="noopener noreferrer"
                                                 aria-label={`View ${wfRun.name} workflow on GitHub`}
-                                                className="text-indigo-400 hover:underline"
+                                                className="text-indigo-700 dark:text-indigo-400 hover:underline"
                                               >
                                                 <ExternalLink className="h-3 w-3" />
                                               </a>
@@ -928,11 +928,11 @@ export function SideDrawer({
                         <li key={step.key} className="flex items-start gap-2.5">
                           <div className="mt-0.5">
                             {state === 'done' ? (
-                              <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                              <CheckCircle2 className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
                             ) : state === 'active' ? (
-                              <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
+                              <Loader2 className="h-4 w-4 animate-spin text-indigo-700 dark:text-indigo-400" />
                             ) : state === 'failed' ? (
-                              <XCircle className="h-4 w-4 text-rose-400" />
+                              <XCircle className="h-4 w-4 text-rose-700 dark:text-rose-400" />
                             ) : (
                               <StepIcon className="h-4 w-4 text-[var(--text-muted)]" />
                             )}
@@ -953,7 +953,7 @@ export function SideDrawer({
                 </ol>
 
                 {(activeRun.lastError || activeRun.error) && (
-                  <div className="mt-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-2.5 text-[11px] text-rose-400">
+                  <div className="mt-3 rounded-xl border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 p-2.5 text-[11px] text-rose-700 dark:text-rose-400">
                     {activeRun.lastError ?? activeRun.error}
                   </div>
                 )}
@@ -962,8 +962,8 @@ export function SideDrawer({
 
             {/* Post-Merge Follow-up Actions */}
             {isMergedOnCurrentBranch && (onStartFollowUpPatch || onForkSession) && (
-              <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-3.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-400">
+              <div className="rounded-2xl border border-emerald-600/35 dark:border-emerald-500/30 bg-emerald-500/10 p-3.5">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                   <GitMerge className="h-3.5 w-3.5" />
                   <span>Merged &amp; Ready for Follow-up</span>
                 </div>
@@ -1157,7 +1157,7 @@ export function SideDrawer({
             <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <Monitor className="h-4 w-4 text-amber-400" />
+                  <Monitor className="h-4 w-4 text-amber-800 dark:text-amber-400" />
                   <span className="font-semibold text-[var(--text-primary)]">
                     Computer Use (Desktop &amp; Browser)
                   </span>
@@ -1179,7 +1179,7 @@ export function SideDrawer({
                   }}
                   className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition ${
                     session.computerUse
-                      ? 'border-amber-500/45 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                      ? 'border-amber-600/45 dark:border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300 hover:bg-amber-500/25'
                       : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   } disabled:opacity-50`}
                 >
@@ -1191,7 +1191,7 @@ export function SideDrawer({
                 Injects native Windows UI Automation (<code className="font-mono">agentmesh-desktop</code>) and an isolated Playwright browser profile, and routes turns to runners labeled <code className="font-mono">computer-use</code>.
               </p>
               {session.computerUse && (
-                <div className="mt-2 flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-300">
+                <div className="mt-2 flex items-start gap-2 rounded-xl border border-amber-600/35 dark:border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
                   <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                   <span>
                     Warning: The agent can view your screen and control native desktop apps and an isolated browser window. Local runners also require <strong>Accepting work</strong> to be enabled.
@@ -1206,7 +1206,7 @@ export function SideDrawer({
                   <span className="font-semibold text-[var(--text-primary)]">
                     Custom Instructions
                   </span>
-                  <span className="text-[10px] text-emerald-400">Auto-applied</span>
+                  <span className="text-[10px] text-emerald-700 dark:text-emerald-400">Auto-applied</span>
                 </div>
                 {projectDetail?.project.instructions.trim() ? (
                   <div className="mt-2 max-h-40 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-[11px]">
@@ -1246,7 +1246,7 @@ export function SideDrawer({
                             setSavingContextSelection(false);
                           }
                         }}
-                        className="text-[11px] text-indigo-400 hover:underline"
+                        className="text-[11px] text-indigo-700 dark:text-indigo-400 hover:underline"
                       >
                         {session.projectContextSelection.fileIds.length ===
                         projectDetail.files.length
@@ -1323,7 +1323,7 @@ export function SideDrawer({
                             setSavingContextSelection(false);
                           }
                         }}
-                        className="text-[11px] text-indigo-400 hover:underline"
+                        className="text-[11px] text-indigo-700 dark:text-indigo-400 hover:underline"
                       >
                         {session.projectContextSelection.artifactIds.length ===
                         projectDetail.artifacts.length
@@ -1379,7 +1379,7 @@ export function SideDrawer({
                 <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5">
                   <div className="mb-2 flex items-center justify-between">
                     <span className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
-                      <Lock className="h-3.5 w-3.5 text-emerald-400" />
+                      <Lock className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
                       Env Vars &amp; Secrets ({projectDetail.envVars.length})
                     </span>
                     {projectDetail.envVars.length > 0 && (
@@ -1402,7 +1402,7 @@ export function SideDrawer({
                             setSavingContextSelection(false);
                           }
                         }}
-                        className="text-[11px] text-indigo-400 hover:underline"
+                        className="text-[11px] text-indigo-700 dark:text-indigo-400 hover:underline"
                       >
                         {session.projectContextSelection.envKeys.length ===
                         projectDetail.envVars.length
@@ -1451,7 +1451,7 @@ export function SideDrawer({
                               {envVar.key}
                             </span>
                             {envVar.isSecret && (
-                              <span className="ml-auto text-[10px] text-emerald-400">secret</span>
+                              <span className="ml-auto text-[10px] text-emerald-700 dark:text-emerald-400">secret</span>
                             )}
                           </label>
                         );
@@ -1509,7 +1509,7 @@ function ContextUsageCard({ usage }: { usage: SessionContextUsage }) {
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Gauge className="h-4 w-4 text-indigo-400" />
+          <Gauge className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
           <span className="font-semibold text-[var(--text-primary)]">Context Usage</span>
         </div>
         {usage.model && (

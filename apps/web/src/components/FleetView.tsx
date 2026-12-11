@@ -264,7 +264,7 @@ export function FleetView({
       {(installedInstances.length > 0 || fleet.error) && (
         <section aria-label="Strata Local LLM Fleet" className="space-y-3">
           <div className="flex items-center gap-2">
-            <Cpu className="h-4 w-4 text-cyan-400" />
+            <Cpu className="h-4 w-4 text-cyan-700 dark:text-cyan-400" />
             <h2 className="text-sm font-semibold text-[var(--text-primary)]">
               Strata Local LLM
             </h2>

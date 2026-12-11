@@ -30,34 +30,34 @@ export function formatStrataStatePill(strata: RunnerStrataStatus): {
       return strata.bindOk
         ? {
             label: 'Running (LAN OK)',
-            className: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300',
+            className: 'border-emerald-600/40 dark:border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
           }
         : {
             label: 'Running (Local)',
-            className: 'border-amber-500/40 bg-amber-500/15 text-amber-300',
+            className: 'border-amber-600/40 dark:border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300',
           };
     case 'starting':
       return {
         label: 'Starting…',
-        className: 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300',
+        className: 'border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300',
         spinning: true,
       };
     case 'stopping':
       return {
         label: 'Stopping…',
-        className: 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300',
+        className: 'border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300',
         spinning: true,
       };
     case 'misconfigured':
       return {
         label:
           strata.bindStatus === 'loopback_only' ? 'Misconfigured (Loopback only)' : 'Misconfigured',
-        className: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
+        className: 'border-rose-600/40 dark:border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300',
       };
     case 'error':
       return {
         label: 'Error',
-        className: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
+        className: 'border-rose-600/40 dark:border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300',
       };
     case 'stopped':
     default:
@@ -173,7 +173,7 @@ export function StrataFleetOverview({
 
   if (error) {
     return (
-      <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400">
+      <div className="rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-400">
         {error}
       </div>
     );
@@ -242,7 +242,7 @@ export function StrataFleetOverview({
                   onSelect(instance);
                 }
               }}
-              className="cursor-pointer rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 transition hover:border-cyan-500/40 focus:outline-none focus:ring-1 focus:ring-cyan-500/50"
+              className="cursor-pointer rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 transition hover:border-cyan-600/40 dark:hover:border-cyan-500/40 focus:outline-none focus:ring-1 focus:ring-cyan-500/50"
             >
               <div className="flex w-full items-start justify-between gap-2 text-left">
                 <div>
@@ -263,7 +263,7 @@ export function StrataFleetOverview({
                   </div>
                 </div>
                 <div className="text-right">
-                  <div className="font-mono text-sm font-semibold text-cyan-400">
+                  <div className="font-mono text-sm font-semibold text-cyan-700 dark:text-cyan-400">
                     {decodeTps != null ? `${decodeTps.toFixed(1)} t/s` : '—'}
                   </div>
                   <div className="text-[10px] text-[var(--text-muted)]">decode</div>
@@ -319,7 +319,7 @@ export function StrataFleetOverview({
                   type="button"
                   disabled={busy || running}
                   onClick={() => void runAction(instance, 'start')}
-                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[10px] font-semibold text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-40"
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/40 dark:border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-40"
                 >
                   <Play className="h-3 w-3" /> Start
                 </button>
@@ -335,7 +335,7 @@ export function StrataFleetOverview({
                   type="button"
                   disabled={busy || !running}
                   onClick={() => void runAction(instance, 'stop')}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] font-semibold text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-40"
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-600/40 dark:border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] font-semibold text-rose-700 dark:text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-40"
                 >
                   <Square className="h-3 w-3" /> Stop
                 </button>
@@ -344,7 +344,7 @@ export function StrataFleetOverview({
                   disabled={busy || !running}
                   onClick={() => void runAction(instance, 'unload')}
                   title="Unload model from memory"
-                  className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] font-semibold text-amber-300 transition hover:bg-amber-500/20 disabled:opacity-40"
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-600/40 dark:border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] font-semibold text-amber-800 dark:text-amber-300 transition hover:bg-amber-500/20 disabled:opacity-40"
                 >
                   <Trash2 className="h-3 w-3" /> Unload
                 </button>
@@ -355,7 +355,7 @@ export function StrataFleetOverview({
                   title="Auto-start on demand"
                   className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold transition disabled:opacity-40 ${
                     instance.autoStartEnabled
-                      ? 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300'
+                      ? 'border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
                       : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-muted)]'
                   }`}
                 >
@@ -388,7 +388,7 @@ export function StrataFleetOverview({
                   }}
                   className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold transition ${
                     openSettingsKey === `${instance.runnerId}:${instance.instanceId}`
-                      ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-300'
+                      ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
                       : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                 >
@@ -409,12 +409,12 @@ export function StrataFleetOverview({
               )}
 
               {instance.warnings.length > 0 && (
-                <div className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-300">
+                <div className="mt-2 rounded-lg border border-amber-600/35 dark:border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-800 dark:text-amber-300">
                   {instance.warnings[0]}
                 </div>
               )}
               {instance.lastError && (
-                <div className="mt-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-300">
+                <div className="mt-2 rounded-lg border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-700 dark:text-rose-300">
                   {instance.lastError}
                 </div>
               )}
