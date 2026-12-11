@@ -1,5 +1,32 @@
 import { z } from 'zod';
+import {
+  BenchmarkArtifactKindSchema,
+  BenchmarkCaptureConfigSchema,
+  BenchmarkCaptureStepSchema,
+  BenchmarkConsoleEntrySchema,
+  RunnerBenchmarkScreenshotPayloadSchema,
+  type BenchmarkArtifactKind,
+  type BenchmarkCaptureConfig,
+  type BenchmarkCaptureStep,
+  type BenchmarkConsoleEntry,
+  type RunnerBenchmarkScreenshotPayload,
+} from './benchmark-capture.js';
 import { GitFileChangeSchema } from './runner-rpc.js';
+
+export {
+  BenchmarkArtifactKindSchema,
+  BenchmarkCaptureConfigSchema,
+  BenchmarkCaptureStepSchema,
+  BenchmarkConsoleEntrySchema,
+  RunnerBenchmarkScreenshotPayloadSchema,
+};
+export type {
+  BenchmarkArtifactKind,
+  BenchmarkCaptureConfig,
+  BenchmarkCaptureStep,
+  BenchmarkConsoleEntry,
+  RunnerBenchmarkScreenshotPayload,
+};
 
 // ---------------------------------------------------------------------------
 // Benchmark Enums
@@ -22,12 +49,99 @@ export const BenchmarkCellStatusSchema = z.enum([
   'preparing',
   'running',
   'verifying',
+  'capturing',
   'judging',
   'completed',
   'failed',
   'cancelled',
 ]);
 export type BenchmarkCellStatus = z.infer<typeof BenchmarkCellStatusSchema>;
+
+// ---------------------------------------------------------------------------
+// Visual Rubric, Screenshot, & Comparative Ranking Schemas
+// ---------------------------------------------------------------------------
+
+export const BenchmarkRubricCriterionSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1).max(120),
+  weight: z.number().min(0).max(100),
+  description: z.string().max(1000),
+});
+export type BenchmarkRubricCriterion = z.infer<typeof BenchmarkRubricCriterionSchema>;
+
+export const BenchmarkJudgeCriterionScoreSchema = z.object({
+  criterionId: z.string().min(1),
+  name: z.string().min(1),
+  score: z.number().min(0),
+  maxScore: z.number().positive(),
+  notes: z.string().default(''),
+});
+export type BenchmarkJudgeCriterionScore = z.infer<typeof BenchmarkJudgeCriterionScoreSchema>;
+
+export const BenchmarkScreenshotSchema = z.object({
+  label: z.string().min(1),
+  storageKey: z.string().min(1),
+  url: z.string().min(1),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
+  capturedAt: z.string().datetime(),
+  diffFromPrevPct: z.number().min(0).max(100).optional(),
+});
+export type BenchmarkScreenshot = z.infer<typeof BenchmarkScreenshotSchema>;
+
+export const BenchmarkCellArtifactSchema = z.object({
+  kind: BenchmarkArtifactKindSchema,
+  source: z.enum(['output_text', 'worktree_file']),
+  filePath: z.string().nullable().optional(),
+  htmlContent: z.string().nullable().optional(),
+  truncatedOutputWarning: z.boolean().default(false),
+  captureStatus: z.enum(['pending', 'captured', 'skipped', 'failed']).default('pending'),
+  captureError: z.string().nullable().optional(),
+  screenshots: z.array(BenchmarkScreenshotSchema).default([]),
+  consoleLogs: z.array(BenchmarkConsoleEntrySchema).default([]),
+  runtimeErrorCount: z.number().int().nonnegative().default(0),
+  nonEmptyRender: z.boolean().nullable().optional(),
+  animationDeltaPct: z.number().min(0).max(100).nullable().optional(),
+  capturedAt: z.string().datetime().nullable().optional(),
+});
+export type BenchmarkCellArtifact = z.infer<typeof BenchmarkCellArtifactSchema>;
+
+export const BenchmarkComparativeRankingEntrySchema = z.object({
+  rank: z.number().int().positive(),
+  cellId: z.string().min(1),
+  targetLabel: z.string().min(1),
+  score: z.number().nullable().optional(),
+  summary: z.string(),
+});
+export type BenchmarkComparativeRankingEntry = z.infer<typeof BenchmarkComparativeRankingEntrySchema>;
+
+export const BenchmarkComparativeRankingSchema = z.object({
+  promptId: z.string().min(1),
+  promptLabel: z.string().min(1),
+  providerId: z.string().min(1),
+  modelId: z.string().min(1),
+  usedVision: z.boolean().default(false),
+  verdict: z.string(),
+  rankings: z.array(BenchmarkComparativeRankingEntrySchema).default([]),
+  judgedAt: z.string().datetime(),
+  error: z.string().nullable().optional(),
+});
+export type BenchmarkComparativeRanking = z.infer<typeof BenchmarkComparativeRankingSchema>;
+
+export const BenchmarkPresetSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  category: z.string().min(1),
+  description: z.string(),
+  artifactKind: z.enum(['html', 'svg']),
+  recommendedMaxOutputTokens: z.number().int().positive(),
+  prompt: z.string().min(1),
+  systemPrompt: z.string().optional(),
+  captureProbe: BenchmarkCaptureConfigSchema,
+  rubricCriteria: z.array(BenchmarkRubricCriterionSchema).min(1),
+  tags: z.array(z.string()).default([]),
+});
+export type BenchmarkPreset = z.infer<typeof BenchmarkPresetSchema>;
 
 // ---------------------------------------------------------------------------
 // Target & Mode Configuration Schemas
@@ -48,6 +162,10 @@ export const InferencePromptSchema = z.object({
   label: z.string().trim().min(1).max(120),
   content: z.string().min(1),
   systemPrompt: z.string().max(16_000).optional(),
+  presetId: z.string().min(1).optional(),
+  artifactKind: BenchmarkArtifactKindSchema.optional(),
+  captureProbe: BenchmarkCaptureConfigSchema.optional(),
+  rubricCriteria: z.array(BenchmarkRubricCriterionSchema).optional(),
 });
 export type InferencePrompt = z.infer<typeof InferencePromptSchema>;
 
@@ -65,6 +183,10 @@ export const AgenticPromptSchema = z.object({
   id: z.string().min(1),
   label: z.string().trim().min(1).max(120),
   content: z.string().min(1),
+  presetId: z.string().min(1).optional(),
+  artifactKind: BenchmarkArtifactKindSchema.optional(),
+  captureProbe: BenchmarkCaptureConfigSchema.optional(),
+  rubricCriteria: z.array(BenchmarkRubricCriterionSchema).optional(),
 });
 export type AgenticPrompt = z.infer<typeof AgenticPromptSchema>;
 
@@ -90,6 +212,9 @@ export const JudgeConfigSchema = z.object({
     .max(8_000)
     .default('Evaluate correctness, completeness, clarity, and adherence to instructions.'),
   scaleMax: z.number().int().min(2).max(100).default(10),
+  criteria: z.array(BenchmarkRubricCriterionSchema).optional(),
+  includeScreenshots: z.boolean().default(true),
+  runComparativeRanking: z.boolean().default(true),
 });
 export type JudgeConfig = z.infer<typeof JudgeConfigSchema>;
 
@@ -151,6 +276,9 @@ export const BenchmarkJudgeResultSchema = z.object({
   providerId: z.string().min(1),
   modelId: z.string().min(1),
   judgedAt: z.string().datetime(),
+  criteriaScores: z.array(BenchmarkJudgeCriterionScoreSchema).optional(),
+  usedVision: z.boolean().optional(),
+  visualSummary: z.string().nullable().optional(),
   error: z.string().nullable().optional(),
 });
 export type BenchmarkJudgeResult = z.infer<typeof BenchmarkJudgeResultSchema>;
@@ -196,6 +324,7 @@ export const BenchmarkRunSummarySchema = z.object({
   cancelledCells: z.number().int().nonnegative().default(0),
   totalCostUsd: z.number().nonnegative().default(0),
   aggregates: z.array(BenchmarkTargetAggregateSchema).default([]),
+  comparativeRankings: z.array(BenchmarkComparativeRankingSchema).default([]),
 });
 export type BenchmarkRunSummary = z.infer<typeof BenchmarkRunSummarySchema>;
 
@@ -259,6 +388,7 @@ export const BenchmarkCellDtoSchema = z.object({
   diffSummary: BenchmarkDiffSummarySchema.nullable().optional(),
   verifyOutput: BenchmarkVerifyOutputSchema.nullable().optional(),
   metrics: BenchmarkMetricsSchema.nullable().optional(),
+  artifact: BenchmarkCellArtifactSchema.nullable().optional(),
   judgeResult: BenchmarkJudgeResultSchema.nullable().optional(),
   humanReview: BenchmarkHumanReviewSchema.nullable().optional(),
   error: z.string().nullable().optional(),
@@ -311,6 +441,11 @@ export const TriggerBenchmarkJudgeInputSchema = z.object({
   cellIds: z.array(z.string().min(1)).optional(),
 });
 export type TriggerBenchmarkJudgeInput = z.infer<typeof TriggerBenchmarkJudgeInputSchema>;
+
+export const TriggerBenchmarkCaptureInputSchema = z.object({
+  cellIds: z.array(z.string().min(1)).optional(),
+});
+export type TriggerBenchmarkCaptureInput = z.infer<typeof TriggerBenchmarkCaptureInputSchema>;
 
 // ---------------------------------------------------------------------------
 // SSE Stream Events

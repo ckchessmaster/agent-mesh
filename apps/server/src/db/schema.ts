@@ -14,6 +14,7 @@ import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import type {
   ArtifactKind,
   Attachment,
+  BenchmarkCellArtifact,
   BenchmarkCellStatus,
   BenchmarkConfigSnapshot,
   BenchmarkDiffSummary,
@@ -561,6 +562,7 @@ export const benchmarkCells = pgTable(
     diffSummaryJson: jsonb('diff_summary_json').$type<BenchmarkDiffSummary | null>(),
     verifyOutputJson: jsonb('verify_output_json').$type<BenchmarkVerifyOutput | null>(),
     metricsJson: jsonb('metrics_json').$type<BenchmarkMetrics | null>(),
+    artifactJson: jsonb('artifact_json').$type<BenchmarkCellArtifact | null>(),
     judgeResultJson: jsonb('judge_result_json').$type<BenchmarkJudgeResult | null>(),
     humanReviewJson: jsonb('human_review_json').$type<BenchmarkHumanReview | null>(),
     error: text('error'),

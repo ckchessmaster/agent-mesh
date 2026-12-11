@@ -1,8 +1,10 @@
 import {
+  BUILTIN_BENCHMARK_PRESETS,
   BenchmarkModeSchema,
   BenchmarkRunStatusSchema,
   CreateBenchmarkRunInputSchema,
   CreateBenchmarkSuiteInputSchema,
+  TriggerBenchmarkCaptureInputSchema,
   TriggerBenchmarkJudgeInputSchema,
   UpdateBenchmarkReviewInputSchema,
   UpdateBenchmarkSuiteInputSchema,
@@ -49,6 +51,14 @@ export function registerBenchmarkRoutes(
   app: FastifyInstance,
   deps: BenchmarkRoutesDeps,
 ): void {
+  // -------------------------------------------------------------------------
+  // Built-in Visual Benchmark Presets
+  // -------------------------------------------------------------------------
+
+  app.get('/api/benchmarks/presets', async () => {
+    return { presets: BUILTIN_BENCHMARK_PRESETS };
+  });
+
   // -------------------------------------------------------------------------
   // Suites
   // -------------------------------------------------------------------------
@@ -302,8 +312,12 @@ export function registerBenchmarkRoutes(
       }
     }
 
+    const existingRun = await deps.benchmarkStore.getRunById(runId);
     const cells = await deps.benchmarkStore.listCells(runId);
-    const summary = computeBenchmarkRunSummary(cells);
+    const summary = computeBenchmarkRunSummary(
+      cells,
+      existingRun?.summary?.comparativeRankings ?? [],
+    );
     const updatedRun = await deps.benchmarkStore.updateRun(runId, { summary });
 
     if (updatedCell) {
@@ -314,6 +328,18 @@ export function registerBenchmarkRoutes(
     }
 
     return { cell: updatedCell, run: updatedRun };
+  });
+
+  app.post('/api/benchmarks/runs/:runId/capture', async (request, reply) => {
+    const { runId } = JudgeParamsSchema.parse(request.params);
+    const input = TriggerBenchmarkCaptureInputSchema.parse(request.body ?? {});
+    const run = await deps.benchmarkStore.getRunById(runId);
+    if (!run) {
+      return reply.code(404).send({ error: 'not_found', message: 'Benchmark run not found' });
+    }
+
+    const result = await deps.benchmarkRunner.captureRunArtifacts(runId, input.cellIds);
+    return result;
   });
 
   app.post('/api/benchmarks/runs/:runId/judge', async (request, reply) => {

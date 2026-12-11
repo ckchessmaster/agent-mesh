@@ -2,6 +2,7 @@ import {
   formatProviderModelOverride,
   type AgenticConfig,
   type AgenticPrompt,
+  type BenchmarkCellArtifact,
   type BenchmarkCellDto,
   type BenchmarkDiffSummary,
   type BenchmarkMetrics,
@@ -12,6 +13,8 @@ import type { UsageLedgerStore } from '../routing/usage-store.js';
 import type { RunnerDispatcher } from '../runner/runner-hub.js';
 import type { SessionOrchestrator } from '../sessions/session-orchestrator.js';
 import type { SessionStore } from '../sessions/session-store.js';
+import type { AttachmentStorage } from '../storage/s3.js';
+import { captureAndStoreCellArtifact } from './artifact-capture.js';
 
 export interface ExecuteAgenticCellParams {
   cell: BenchmarkCellDto;
@@ -22,9 +25,11 @@ export interface ExecuteAgenticCellParams {
   sessionStore: SessionStore;
   usageStore?: UsageLedgerStore;
   runnerHub: RunnerDispatcher;
+  attachmentStorage?: AttachmentStorage;
   signal: AbortSignal;
   onSessionCreated?: (sessionId: string) => Promise<void> | void;
   onVerifying?: () => Promise<void> | void;
+  onCapturing?: () => Promise<void> | void;
 }
 
 export interface ExecuteAgenticCellResult {
@@ -32,6 +37,7 @@ export interface ExecuteAgenticCellResult {
   outputText: string;
   diffSummary: BenchmarkDiffSummary | null;
   verifyOutput: BenchmarkVerifyOutput | null;
+  artifact: BenchmarkCellArtifact | null;
   metrics: BenchmarkMetrics;
 }
 
@@ -47,9 +53,11 @@ export async function executeAgenticCell(
     sessionStore,
     usageStore,
     runnerHub,
+    attachmentStorage,
     signal,
     onSessionCreated,
     onVerifying,
+    onCapturing,
   } = params;
 
   if (signal.aborted) {
@@ -127,6 +135,12 @@ export async function executeAgenticCell(
 
   let diffSummary: BenchmarkDiffSummary | null = null;
   let verifyOutput: BenchmarkVerifyOutput | null = null;
+  let artifact: BenchmarkCellArtifact | null = null;
+
+  const worktreePath =
+    refreshedSession?.worktreePath ??
+    session.worktreePath ??
+    (config.repoId ? `/workspaces/sessions/${session.id}` : null);
 
   if (config.repoId) {
     try {
@@ -159,14 +173,10 @@ export async function executeAgenticCell(
       if (onVerifying) {
         await onVerifying();
       }
-      const worktreePath =
-        refreshedSession?.worktreePath ??
-        session.worktreePath ??
-        `/workspaces/sessions/${session.id}`;
       try {
         const res = await runnerHub.requestBenchmarkVerify({
           sessionId: session.id,
-          worktreePath,
+          worktreePath: worktreePath!,
           command: config.verifyCommand,
           timeoutMs: config.verifyTimeoutMs ?? 120_000,
         });
@@ -191,17 +201,30 @@ export async function executeAgenticCell(
         };
       }
     }
+  }
 
-    if (config.cleanupWorktree !== false && session.worktreePath) {
-      try {
-        await runnerHub.requestWorktreeCleanup({
-          repoLocalPath: session.worktreePath,
-          worktreePaths: [session.worktreePath],
-          pruneAllMerged: false,
-        });
-      } catch {
-        // Worktree cleanup is best-effort
-      }
+  // Extract & capture visual artifact BEFORE cleaning up the worktree
+  artifact = await captureAndStoreCellArtifact({
+    runId: cell.runId,
+    cellId: cell.id,
+    outputText,
+    artifactKind: prompt.artifactKind,
+    captureProbe: prompt.captureProbe,
+    worktreePath,
+    runnerHub,
+    attachmentStorage,
+    onCapturing,
+  });
+
+  if (config.repoId && config.cleanupWorktree !== false && session.worktreePath) {
+    try {
+      await runnerHub.requestWorktreeCleanup({
+        repoLocalPath: session.worktreePath,
+        worktreePaths: [session.worktreePath],
+        pruneAllMerged: false,
+      });
+    } catch {
+      // Worktree cleanup is best-effort
     }
   }
 
@@ -224,6 +247,7 @@ export async function executeAgenticCell(
     outputText,
     diffSummary,
     verifyOutput,
+    artifact,
     metrics,
   };
 }

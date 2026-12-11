@@ -1,50 +1,92 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Camera,
   CheckCircle2,
+  Code2,
   Download,
+  Eye,
+  EyeOff,
+  Image as ImageIcon,
   Loader2,
   Play,
   Scale,
   Star,
   StopCircle,
+  Terminal,
   Trophy,
   XCircle,
 } from 'lucide-react';
 import { apiClient } from '../../api/client';
 import type {
   BenchmarkCellDto,
+  BenchmarkConsoleEntry,
   BenchmarkRunDto,
   BenchmarkStreamEvent,
   ProviderAccountDto,
 } from '../../api/types';
+import { ArtifactPreviewFrame } from './ArtifactPreviewFrame';
+import { BenchmarkScreenshotGallery } from './BenchmarkScreenshotGallery';
 
 export interface BenchmarkRunDetailProps {
   initialRun: BenchmarkRunDto;
   initialCells: BenchmarkCellDto[];
   allRuns: BenchmarkRunDto[];
   providers: ProviderAccountDto[];
+  initialBlindMode?: boolean;
   onBack: () => void;
   onRerun: (run: BenchmarkRunDto) => void;
   onOpenSession?: (sessionId: string) => void;
 }
+
+type CellInspectorTab = 'preview' | 'screenshots' | 'console' | 'source';
 
 const STATUS_BADGE: Record<string, string> = {
   queued: 'bg-zinc-800 text-zinc-300 border-zinc-700',
   preparing: 'bg-amber-950/60 text-amber-300 border-amber-700/60',
   running: 'bg-indigo-950/70 text-indigo-300 border-indigo-600/60',
   verifying: 'bg-cyan-950/70 text-cyan-300 border-cyan-600/60',
+  capturing: 'bg-sky-950/70 text-sky-300 border-sky-600/60',
   judging: 'bg-purple-950/70 text-purple-300 border-purple-600/60',
   completed: 'bg-emerald-950/70 text-emerald-300 border-emerald-700/60',
   failed: 'bg-rose-950/70 text-rose-300 border-rose-700/60',
   cancelled: 'bg-zinc-900 text-zinc-400 border-zinc-700',
 };
 
+function hashSeed(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+export function buildBlindLabelMap(runId: string, cells: BenchmarkCellDto[]): Map<string, string> {
+  const targetIds = Array.from(new Set(cells.map((c) => c.targetId))).sort();
+  const arr = [...targetIds];
+  let seed = hashSeed(runId);
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    const j = seed % (i + 1);
+    const tmp = arr[i]!;
+    arr[i] = arr[j]!;
+    arr[j] = tmp;
+  }
+  const map = new Map<string, string>();
+  arr.forEach((tid, idx) => {
+    const suffix = idx < 26 ? String.fromCharCode(65 + idx) : `#${idx + 1}`;
+    map.set(tid, `Model ${suffix}`);
+  });
+  return map;
+}
+
 export function BenchmarkRunDetail({
   initialRun,
   initialCells,
   allRuns,
   providers,
+  initialBlindMode = false,
   onBack,
   onRerun,
   onOpenSession,
@@ -61,11 +103,19 @@ export function BenchmarkRunDetail({
     initialRun.configSnapshot.judgeConfig?.providerId ?? '',
   );
   const [judgeBusy, setJudgeBusy] = useState(false);
+  const [captureBusy, setCaptureBusy] = useState(false);
+  const [blindMode, setBlindMode] = useState(initialBlindMode);
+  const [cellTabs, setCellTabs] = useState<Record<string, CellInspectorTab>>({});
+  const [liveIframeErrors, setLiveIframeErrors] = useState<
+    Record<string, BenchmarkConsoleEntry[]>
+  >({});
 
   useEffect(() => {
     setRun(initialRun);
     setCells(initialCells);
     setSelectedCellIds(initialCells.slice(0, 2).map((c) => c.id));
+    setCellTabs({});
+    setLiveIframeErrors({});
   }, [initialRun.id]);
 
   // Live SSE subscription while run is active
@@ -123,12 +173,22 @@ export function BenchmarkRunDetail({
       .catch(() => setBaselineRun(null));
   }, [baselineRunId]);
 
+  const blindLabelMap = useMemo(() => buildBlindLabelMap(run.id, cells), [run.id, cells]);
+
+  const formatTargetLabel = (targetId: string, realLabel: string): string =>
+    blindMode ? blindLabelMap.get(targetId) ?? 'Blind Model' : realLabel;
+
+  const formatModelSubLabel = (targetId: string, realModel: string): string =>
+    blindMode ? 'Identity hidden (Blind Arena)' : realModel;
+
   const comparableRuns = useMemo(
     () => allRuns.filter((r) => r.id !== run.id && r.mode === run.mode && r.status === 'completed'),
     [allRuns, run.id, run.mode],
   );
 
   const aggregates = run.summary?.aggregates ?? [];
+  const comparativeRankings = run.summary?.comparativeRankings ?? [];
+
   const bestDecodeTps = useMemo(() => {
     const vals = aggregates
       .map((a) => a.medianDecodeTps)
@@ -170,14 +230,18 @@ export function BenchmarkRunDetail({
     if (!pid) return;
     setJudgeBusy(true);
     try {
+      const existingJudge = run.configSnapshot.judgeConfig;
       const res = await apiClient.judgeBenchmarkRun(run.id, {
         judgeConfig: {
           enabled: true,
           providerId: pid,
+          ...(existingJudge?.modelId ? { modelId: existingJudge.modelId } : {}),
           rubric:
-            run.configSnapshot.judgeConfig?.rubric ??
-            'Evaluate correctness, completeness, and clarity.',
-          scaleMax: run.configSnapshot.judgeConfig?.scaleMax ?? 10,
+            existingJudge?.rubric ?? 'Evaluate correctness, completeness, and clarity.',
+          scaleMax: existingJudge?.scaleMax ?? 10,
+          includeScreenshots: existingJudge?.includeScreenshots ?? true,
+          runComparativeRanking: existingJudge?.runComparativeRanking ?? true,
+          ...(existingJudge?.criteria ? { criteria: existingJudge.criteria } : {}),
         },
       });
       setRun(res.run);
@@ -187,7 +251,25 @@ export function BenchmarkRunDetail({
     }
   };
 
+  const handleCaptureVisuals = async () => {
+    setCaptureBusy(true);
+    try {
+      const res = await apiClient.captureBenchmarkRun(run.id);
+      setRun(res.run);
+      setCells(res.cells);
+    } finally {
+      setCaptureBusy(false);
+    }
+  };
+
+  const cellById = useMemo(() => new Map(cells.map((c) => [c.id, c])), [cells]);
   const inspectedCells = cells.filter((c) => selectedCellIds.includes(c.id));
+
+  const getActiveTab = (cell: BenchmarkCellDto): CellInspectorTab => {
+    const explicit = cellTabs[cell.id];
+    if (explicit) return explicit;
+    return cell.artifact?.htmlContent ? 'preview' : 'source';
+  };
 
   return (
     <div className="space-y-6">
@@ -220,6 +302,19 @@ export function BenchmarkRunDetail({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setBlindMode((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+              blindMode
+                ? 'border-amber-500/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                : 'border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700'
+            }`}
+          >
+            {blindMode ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+            {blindMode ? 'Reveal Models' : 'Blind Arena Mode'}
+          </button>
+
           {(run.status === 'queued' || run.status === 'running') && (
             <button
               type="button"
@@ -251,6 +346,21 @@ export function BenchmarkRunDetail({
         </div>
       </div>
 
+      {blindMode && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-600/40 bg-amber-950/30 px-4 py-2.5 text-xs text-amber-200">
+          <span>
+            Blind Arena Mode is active: model identities are randomized and masked as Model A, B, C… until you reveal.
+          </span>
+          <button
+            type="button"
+            onClick={() => setBlindMode(false)}
+            className="rounded-md border border-amber-500/60 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
+          >
+            Reveal Identities
+          </button>
+        </div>
+      )}
+
       {/* Progress Bar */}
       {(run.status === 'queued' || run.status === 'running') && (
         <div className="space-y-1">
@@ -259,6 +369,78 @@ export function BenchmarkRunDetail({
               className="h-full bg-indigo-500 transition-all duration-300"
               style={{ width: `${progressPct}%` }}
             />
+          </div>
+        </div>
+      )}
+
+      {/* Judge Comparative Podium */}
+      {comparativeRankings.length > 0 && (
+        <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
+          <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-300">
+            <Trophy className="h-3.5 w-3.5 text-amber-400" />
+            Judge Comparative Podium
+          </h3>
+          <div className="space-y-4">
+            {comparativeRankings.map((ranking) => (
+              <div
+                key={ranking.promptId}
+                className="space-y-2.5 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-zinc-100">
+                    {ranking.promptLabel}
+                  </span>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                      ranking.usedVision
+                        ? 'border-purple-600/60 bg-purple-950/60 text-purple-200'
+                        : 'border-zinc-700 bg-zinc-900 text-zinc-400'
+                    }`}
+                  >
+                    {ranking.usedVision ? 'VLM Vision' : 'Code Only'}
+                  </span>
+                </div>
+                {ranking.error ? (
+                  <div className="text-xs text-rose-300">{ranking.error}</div>
+                ) : (
+                  <>
+                    <p className="text-xs text-zinc-300">{ranking.verdict}</p>
+                    <div className="grid gap-2 sm:grid-cols-3">
+                      {ranking.rankings.map((entry) => {
+                        const cell = cellById.get(entry.cellId);
+                        const label = cell
+                          ? formatTargetLabel(cell.targetId, entry.targetLabel)
+                          : entry.targetLabel;
+                        const rankAccent =
+                          entry.rank === 1
+                            ? 'border-amber-500/60 bg-amber-950/25'
+                            : entry.rank === 2
+                              ? 'border-zinc-500/60 bg-zinc-900/70'
+                              : 'border-orange-800/60 bg-orange-950/20';
+                        return (
+                          <div
+                            key={entry.cellId}
+                            className={`rounded-lg border p-2.5 text-xs ${rankAccent}`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="font-bold text-zinc-100">
+                                #{entry.rank} · {label}
+                              </span>
+                              {entry.score !== null && entry.score !== undefined && (
+                                <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-purple-200">
+                                  {entry.score}
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-1 text-[11px] text-zinc-400">{entry.summary}</p>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+            ))}
           </div>
         </div>
       )}
@@ -330,8 +512,10 @@ export function BenchmarkRunDetail({
                 return (
                   <tr key={`${agg.targetId}-${agg.contextLength}`} className="text-zinc-200">
                     <td className="py-2.5 pr-3 font-medium">
-                      <div>{agg.targetLabel}</div>
-                      <div className="text-[11px] text-zinc-500">{agg.modelId}</div>
+                      <div>{formatTargetLabel(agg.targetId, agg.targetLabel)}</div>
+                      <div className="text-[11px] text-zinc-500">
+                        {formatModelSubLabel(agg.targetId, agg.modelId)}
+                      </div>
                     </td>
                     {run.mode === 'inference' && (
                       <td className="px-2 py-2.5">
@@ -437,7 +621,7 @@ export function BenchmarkRunDetail({
               return (
                 <div key={`bar-${agg.targetId}-${agg.contextLength}`} className="flex items-center gap-3 text-xs">
                   <div className="w-44 truncate text-zinc-300">
-                    {agg.targetLabel} ({agg.contextLength === 0 ? '0' : `${Math.round(agg.contextLength / 1024)}k`})
+                    {formatTargetLabel(agg.targetId, agg.targetLabel)} ({agg.contextLength === 0 ? '0' : `${Math.round(agg.contextLength / 1024)}k`})
                   </div>
                   <div className="h-4 flex-1 overflow-hidden rounded bg-zinc-800">
                     <div
@@ -455,13 +639,27 @@ export function BenchmarkRunDetail({
         </div>
       )}
 
-      {/* Judge Trigger Bar */}
+      {/* Visual Capture & Judge Trigger Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
         <div className="flex items-center gap-2 text-xs text-zinc-300">
           <Scale className="h-4 w-4 text-purple-400" />
-          <span>Run or re-score completed cells with an LLM Judge:</span>
+          <span>Capture browser screenshots or score completed cells with a VLM Judge:</span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={captureBusy || run.status === 'running' || run.status === 'queued'}
+            onClick={() => void handleCaptureVisuals()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-700/60 bg-sky-950/60 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-900/60 disabled:opacity-40"
+          >
+            {captureBusy ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Camera className="h-3.5 w-3.5" />
+            )}
+            Capture Visuals
+          </button>
+
           <select
             value={judgeProviderId}
             onChange={(e) => setJudgeProviderId(e.target.value)}
@@ -494,7 +692,7 @@ export function BenchmarkRunDetail({
           <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
             Cells (select up to 4 to compare)
           </h3>
-          <div className="max-h-[600px] space-y-2 overflow-y-auto pr-1">
+          <div className="max-h-[700px] space-y-2 overflow-y-auto pr-1">
             {cells.map((cell) => {
               const selected = selectedCellIds.includes(cell.id);
               const isWinner = run.winnerCellId === cell.id || cell.humanReview?.winner;
@@ -511,7 +709,7 @@ export function BenchmarkRunDetail({
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="truncate text-xs font-semibold text-zinc-100">
-                      {cell.targetLabel}
+                      {formatTargetLabel(cell.targetId, cell.targetLabel)}
                     </span>
                     <span
                       className={`rounded-full border px-1.5 py-0.5 text-[10px] ${
@@ -525,6 +723,11 @@ export function BenchmarkRunDetail({
                     <span>{cell.promptLabel}</span>
                     {cell.contextLength > 0 && <span>· {Math.round(cell.contextLength / 1024)}k</span>}
                     {cell.repeatIndex > 0 && <span>· #{cell.repeatIndex + 1}</span>}
+                    {cell.artifact?.htmlContent && (
+                      <span className="rounded bg-indigo-950/60 px-1 text-[10px] text-indigo-300">
+                        {cell.artifact.kind.toUpperCase()}
+                      </span>
+                    )}
                     {isWinner && (
                       <span className="inline-flex items-center gap-0.5 text-amber-400">
                         <Trophy className="h-3 w-3" /> Winner
@@ -538,6 +741,11 @@ export function BenchmarkRunDetail({
                       )}
                       {cell.metrics.ttftMs !== undefined && <span>{cell.metrics.ttftMs}ms TTFT</span>}
                       <span>{(cell.metrics.totalDurationMs / 1000).toFixed(2)}s</span>
+                      {cell.judgeResult && !cell.judgeResult.error && (
+                        <span className="text-purple-300">
+                          Judge {cell.judgeResult.score}/{cell.judgeResult.maxScore}
+                        </span>
+                      )}
                       {cell.verifyOutput && (
                         <span
                           className={
@@ -558,17 +766,23 @@ export function BenchmarkRunDetail({
         {/* Side-by-Side Comparison Panels */}
         <div className="lg:col-span-8">
           <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            Side-by-Side Inspector ({inspectedCells.length})
+            Side-by-Side Interactive Arena ({inspectedCells.length})
           </h3>
           {inspectedCells.length === 0 ? (
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-8 text-center text-xs text-zinc-500">
-              Select one or more cells on the left to inspect outputs, diffs, verification logs, and rate them.
+              Select one or more cells on the left to play with live previews, inspect judge screenshots, and rate them.
             </div>
           ) : (
             <div className="grid gap-4 md:grid-cols-2">
               {inspectedCells.map((cell) => {
                 const isWinner = run.winnerCellId === cell.id || cell.humanReview?.winner;
                 const displayOutput = cell.outputText ?? livePreview[cell.id] ?? '';
+                const activeTab = getActiveTab(cell);
+                const capturedErrors = cell.artifact?.consoleLogs ?? [];
+                const liveErrors = liveIframeErrors[cell.id] ?? [];
+                const combinedErrors = [...capturedErrors, ...liveErrors];
+                const screenshotCount = cell.artifact?.screenshots?.length ?? 0;
+
                 return (
                   <div
                     key={cell.id}
@@ -578,10 +792,10 @@ export function BenchmarkRunDetail({
                       <div className="flex items-start justify-between gap-2">
                         <div>
                           <div className="text-xs font-semibold text-zinc-100">
-                            {cell.targetLabel}
+                            {formatTargetLabel(cell.targetId, cell.targetLabel)}
                           </div>
                           <div className="text-[11px] text-zinc-400">
-                            {cell.promptLabel} · {cell.modelId}
+                            {cell.promptLabel} · {formatModelSubLabel(cell.targetId, cell.modelId)}
                           </div>
                         </div>
                         <button
@@ -604,48 +818,238 @@ export function BenchmarkRunDetail({
                         </div>
                       )}
 
-                      <div>
-                        <div className="mb-1 text-[11px] font-medium text-zinc-400">Output</div>
-                        <pre className="max-h-56 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-[11px] text-zinc-200">
-                          {displayOutput || '(no output yet)'}
-                        </pre>
+                      {/* Cell Inspector Tabs */}
+                      <div className="flex flex-wrap gap-1 border-b border-zinc-800 pb-1.5 text-[11px]">
+                        {cell.artifact?.htmlContent && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCellTabs((prev) => ({ ...prev, [cell.id]: 'preview' }))
+                            }
+                            className={`inline-flex items-center gap-1 rounded px-2 py-1 font-medium ${
+                              activeTab === 'preview'
+                                ? 'bg-indigo-600 text-white'
+                                : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200'
+                            }`}
+                          >
+                            <Play className="h-3 w-3" /> Live Preview
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCellTabs((prev) => ({ ...prev, [cell.id]: 'screenshots' }))
+                          }
+                          className={`inline-flex items-center gap-1 rounded px-2 py-1 font-medium ${
+                            activeTab === 'screenshots'
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200'
+                          }`}
+                        >
+                          <ImageIcon className="h-3 w-3" /> Screenshots ({screenshotCount})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCellTabs((prev) => ({ ...prev, [cell.id]: 'console' }))
+                          }
+                          className={`inline-flex items-center gap-1 rounded px-2 py-1 font-medium ${
+                            activeTab === 'console'
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200'
+                          }`}
+                        >
+                          <Terminal className="h-3 w-3" /> Console ({combinedErrors.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCellTabs((prev) => ({ ...prev, [cell.id]: 'source' }))
+                          }
+                          className={`inline-flex items-center gap-1 rounded px-2 py-1 font-medium ${
+                            activeTab === 'source'
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200'
+                          }`}
+                        >
+                          <Code2 className="h-3 w-3" /> Source
+                        </button>
                       </div>
 
-                      {cell.verifyOutput && (
-                        <div>
-                          <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
-                            {cell.verifyOutput.exitCode === 0 ? (
-                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-                            ) : (
-                              <XCircle className="h-3.5 w-3.5 text-rose-400" />
-                            )}
-                            Verify ({cell.verifyOutput.command}) — exit {cell.verifyOutput.exitCode}
-                          </div>
-                          <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">
-                            {cell.verifyOutput.stdout || cell.verifyOutput.stderr || '(no output)'}
-                          </pre>
+                      {activeTab === 'preview' && cell.artifact?.htmlContent && (
+                        <ArtifactPreviewFrame
+                          htmlContent={cell.artifact.htmlContent}
+                          title={`${formatTargetLabel(cell.targetId, cell.targetLabel)} — ${cell.promptLabel}`}
+                          truncatedOutputWarning={cell.artifact.truncatedOutputWarning}
+                          onRuntimeErrorsChange={(errs) =>
+                            setLiveIframeErrors((prev) => ({ ...prev, [cell.id]: errs }))
+                          }
+                        />
+                      )}
+
+                      {activeTab === 'screenshots' && (
+                        <div className="space-y-2">
+                          {cell.artifact && (
+                            <div className="flex flex-wrap gap-1.5 text-[10px]">
+                              <span className="rounded border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-zinc-300">
+                                Status: {cell.artifact.captureStatus}
+                              </span>
+                              {cell.artifact.nonEmptyRender !== null &&
+                                cell.artifact.nonEmptyRender !== undefined && (
+                                  <span
+                                    className={`rounded border px-2 py-0.5 ${
+                                      cell.artifact.nonEmptyRender
+                                        ? 'border-emerald-700/60 bg-emerald-950/50 text-emerald-300'
+                                        : 'border-rose-700/60 bg-rose-950/50 text-rose-300'
+                                    }`}
+                                  >
+                                    {cell.artifact.nonEmptyRender ? 'Non-empty render' : 'Blank render'}
+                                  </span>
+                                )}
+                              {cell.artifact.animationDeltaPct !== null &&
+                                cell.artifact.animationDeltaPct !== undefined && (
+                                  <span className="rounded border border-indigo-700/60 bg-indigo-950/50 px-2 py-0.5 text-indigo-300">
+                                    Motion Δ {cell.artifact.animationDeltaPct.toFixed(1)}%
+                                  </span>
+                                )}
+                            </div>
+                          )}
+                          {cell.artifact?.captureError && (
+                            <div className="rounded border border-amber-700/50 bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-200">
+                              {cell.artifact.captureError}
+                            </div>
+                          )}
+                          <BenchmarkScreenshotGallery
+                            screenshots={cell.artifact?.screenshots ?? []}
+                          />
                         </div>
                       )}
 
-                      {cell.diffSummary && cell.diffSummary.filesChanged > 0 && (
-                        <div>
-                          <div className="mb-1 text-[11px] font-medium text-zinc-400">
-                            Git Diff ({cell.diffSummary.filesChanged} files, +{cell.diffSummary.additions}/-{cell.diffSummary.deletions})
-                          </div>
-                          <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">
-                            {cell.diffSummary.patch || '(empty patch)'}
-                          </pre>
+                      {activeTab === 'console' && (
+                        <div className="max-h-64 space-y-1.5 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-[11px]">
+                          {combinedErrors.length === 0 ? (
+                            <div className="text-emerald-400">
+                              No runtime console or page errors recorded.
+                            </div>
+                          ) : (
+                            combinedErrors.map((entry, idx) => (
+                              <div
+                                key={`${entry.level}-${idx}`}
+                                className={`rounded px-2 py-1 ${
+                                  entry.level === 'warn'
+                                    ? 'bg-amber-950/40 text-amber-200'
+                                    : 'bg-rose-950/40 text-rose-200'
+                                }`}
+                              >
+                                <span className="mr-1.5 uppercase opacity-75">[{entry.level}]</span>
+                                <span>{entry.text}</span>
+                              </div>
+                            ))
+                          )}
                         </div>
                       )}
 
+                      {activeTab === 'source' && (
+                        <div className="space-y-3">
+                          <div>
+                            <div className="mb-1 text-[11px] font-medium text-zinc-400">
+                              {cell.artifact?.htmlContent ? 'Extracted Artifact Source' : 'Output'}
+                            </div>
+                            <pre className="max-h-56 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-[11px] text-zinc-200">
+                              {cell.artifact?.htmlContent || displayOutput || '(no output yet)'}
+                            </pre>
+                          </div>
+
+                          {cell.verifyOutput && (
+                            <div>
+                              <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
+                                {cell.verifyOutput.exitCode === 0 ? (
+                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                                ) : (
+                                  <XCircle className="h-3.5 w-3.5 text-rose-400" />
+                                )}
+                                Verify ({cell.verifyOutput.command}) — exit {cell.verifyOutput.exitCode}
+                              </div>
+                              <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">
+                                {cell.verifyOutput.stdout || cell.verifyOutput.stderr || '(no output)'}
+                              </pre>
+                            </div>
+                          )}
+
+                          {cell.diffSummary && cell.diffSummary.filesChanged > 0 && (
+                            <div>
+                              <div className="mb-1 text-[11px] font-medium text-zinc-400">
+                                Git Diff ({cell.diffSummary.filesChanged} files, +{cell.diffSummary.additions}/-{cell.diffSummary.deletions})
+                              </div>
+                              <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">
+                                {cell.diffSummary.patch || '(empty patch)'}
+                              </pre>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Structured Judge Scorecard */}
                       {cell.judgeResult && (
-                        <div className="rounded-lg border border-purple-800/50 bg-purple-950/30 p-2.5 text-xs">
-                          <div className="font-semibold text-purple-200">
-                            Judge Score: {cell.judgeResult.score} / {cell.judgeResult.maxScore}
+                        <div className="space-y-2 rounded-lg border border-purple-800/50 bg-purple-950/30 p-3 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="font-semibold text-purple-200">
+                              Judge Score: {cell.judgeResult.score} / {cell.judgeResult.maxScore}
+                            </div>
+                            <span
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                                cell.judgeResult.usedVision
+                                  ? 'border-purple-500/60 bg-purple-900/50 text-purple-100'
+                                  : 'border-zinc-700 bg-zinc-900 text-zinc-300'
+                              }`}
+                            >
+                              {cell.judgeResult.usedVision ? 'VLM Vision' : 'Code Only'}
+                            </span>
                           </div>
-                          <div className="mt-1 text-[11px] text-purple-200/80">
-                            {cell.judgeResult.rationale}
-                          </div>
+                          {cell.judgeResult.error ? (
+                            <div className="text-[11px] text-rose-300">{cell.judgeResult.error}</div>
+                          ) : (
+                            <>
+                              {cell.judgeResult.visualSummary && (
+                                <div className="text-[11px] text-purple-100/90">
+                                  {cell.judgeResult.visualSummary}
+                                </div>
+                              )}
+                              <div className="text-[11px] text-purple-200/80">
+                                {cell.judgeResult.rationale}
+                              </div>
+                              {cell.judgeResult.criteriaScores &&
+                                cell.judgeResult.criteriaScores.length > 0 && (
+                                  <div className="space-y-1.5 pt-1">
+                                    {cell.judgeResult.criteriaScores.map((crit) => {
+                                      const pct =
+                                        crit.maxScore > 0
+                                          ? Math.min(100, Math.round((crit.score / crit.maxScore) * 100))
+                                          : 0;
+                                      return (
+                                        <div key={crit.criterionId} className="space-y-0.5 text-[10px]">
+                                          <div className="flex items-center justify-between text-purple-100">
+                                            <span>{crit.name}</span>
+                                            <span className="font-mono">
+                                              {crit.score}/{crit.maxScore}
+                                            </span>
+                                          </div>
+                                          <div className="h-1.5 w-full overflow-hidden rounded bg-purple-950">
+                                            <div
+                                              className="h-full rounded bg-purple-400"
+                                              style={{ width: `${pct}%` }}
+                                            />
+                                          </div>
+                                          {crit.notes && (
+                                            <div className="text-purple-200/70">{crit.notes}</div>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                            </>
+                          )}
                         </div>
                       )}
                     </div>
@@ -672,7 +1076,7 @@ export function BenchmarkRunDetail({
                           );
                         })}
                       </div>
-                      {cell.sessionId && onOpenSession && (
+                      {cell.sessionId && onOpenSession && !blindMode && (
                         <button
                           type="button"
                           onClick={() => onOpenSession(cell.sessionId!)}

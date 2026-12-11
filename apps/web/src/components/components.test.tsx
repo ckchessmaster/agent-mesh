@@ -52,6 +52,9 @@ import { SkillsView } from './SkillsView';
 import { StrataFleetOverview } from './StrataFleetOverview';
 import { StrataMonitorDetail } from './StrataMonitorDetail';
 import { TopBar } from './TopBar';
+import { ArtifactPreviewFrame } from './benchmarks/ArtifactPreviewFrame';
+import { BenchmarkConfigEditor } from './benchmarks/BenchmarkConfigEditor';
+import { BenchmarkRunDetail, buildBlindLabelMap } from './benchmarks/BenchmarkRunDetail';
 
 const sampleRepo: RepoDto = {
   id: 'repo-1',
@@ -3044,5 +3047,206 @@ describe('ChatView queued steering prompt controls', () => {
     expect(html).toContain('Queued one');
     expect(html).not.toContain('Send now');
     expect(html).not.toContain('Discard queued prompt');
+  });
+});
+
+describe('Interactive Visual Benchmarks & Arena UI', () => {
+  it('renders Standardized Visual Presets and VLM judge options in BenchmarkConfigEditor', () => {
+    const html = renderToStaticMarkup(
+      <BenchmarkConfigEditor
+        providers={[sampleProviderStatus.provider]}
+        repos={[sampleRepo]}
+        runners={[]}
+        onRunNow={vi.fn(async () => {})}
+        onSaveSuite={vi.fn(async () => {})}
+      />,
+    );
+
+    expect(html).toContain('Standardized Visual Presets');
+    expect(html).toContain('Load Full 5-Pack Suite');
+    expect(html).toContain('3D Interactive Rubik' + '&#x27;s Cube');
+    expect(html).toContain('Bouncing Balls in Rotating Hexagon');
+    expect(html).toContain('Interactive 3D Solar System Sandbox');
+    expect(html).toContain('Animated SVG: Pelican Riding a Bicycle');
+    expect(html).toContain('WebAudio Step Sequencer &amp; Drum Machine');
+  });
+
+  it('renders ArtifactPreviewFrame with strict allow-scripts sandbox and truncation warning', () => {
+    const html = renderToStaticMarkup(
+      <ArtifactPreviewFrame
+        htmlContent={`<!DOCTYPE html><html><head></head><body><canvas id="c"></canvas></body></html>`}
+        title="Cube Preview"
+        truncatedOutputWarning={true}
+      />,
+    );
+
+    expect(html).toContain('sandbox="allow-scripts"');
+    expect(html).not.toContain('allow-same-origin');
+    expect(html).toContain('0 errors');
+    expect(html).toContain('Truncated output');
+    expect(html).toContain('srcDoc="');
+  });
+
+  it('renders Comparative Podium, structured Judge Scorecard, and Blind Arena masking in BenchmarkRunDetail', () => {
+    const now = '2026-12-11T00:00:00.000Z';
+    const cells = [
+      {
+        id: 'cell-1',
+        runId: 'run-arena-1',
+        targetId: 't-alpha',
+        targetLabel: 'Secret Alpha Provider',
+        providerId: 'p1',
+        modelId: 'claude-sonnet-secret',
+        promptId: 'rubiks-cube-3d',
+        promptLabel: '3D Cube',
+        contextLength: 0,
+        repeatIndex: 0,
+        status: 'completed' as const,
+        outputText: '<html></html>',
+        artifact: {
+          kind: 'html' as const,
+          source: 'output_text' as const,
+          htmlContent: '<!DOCTYPE html><html><body><div>Cube</div></body></html>',
+          truncatedOutputWarning: false,
+          captureStatus: 'captured' as const,
+          screenshots: [],
+          consoleLogs: [],
+          runtimeErrorCount: 0,
+          nonEmptyRender: true,
+          animationDeltaPct: 18.5,
+        },
+        judgeResult: {
+          score: 9.2,
+          maxScore: 10,
+          rationale: 'Smooth rotations and clean cubie colors.',
+          visualSummary: 'Rendered crisp 3x3x3 cube.',
+          usedVision: true,
+          providerId: 'p-judge',
+          modelId: 'vlm-judge',
+          judgedAt: now,
+          criteriaScores: [
+            { criterionId: 'visual-clarity', name: '3D Visual Clarity', score: 23, maxScore: 25, notes: 'Sharp bevels' },
+          ],
+        },
+        createdAt: now,
+      },
+      {
+        id: 'cell-2',
+        runId: 'run-arena-1',
+        targetId: 't-beta',
+        targetLabel: 'Secret Beta Provider',
+        providerId: 'p2',
+        modelId: 'gpt-secret',
+        promptId: 'rubiks-cube-3d',
+        promptLabel: '3D Cube',
+        contextLength: 0,
+        repeatIndex: 0,
+        status: 'completed' as const,
+        outputText: '<html></html>',
+        createdAt: now,
+      },
+    ];
+
+    const run = {
+      id: 'run-arena-1',
+      name: 'Arena Test',
+      mode: 'inference' as const,
+      status: 'completed' as const,
+      configSnapshot: {
+        targets: [
+          { id: 't-alpha', providerId: 'p1', modelId: 'claude-sonnet-secret' },
+          { id: 't-beta', providerId: 'p2', modelId: 'gpt-secret' },
+        ],
+      },
+      summary: {
+        totalCells: 2,
+        completedCells: 2,
+        failedCells: 0,
+        cancelledCells: 0,
+        totalCostUsd: 0.02,
+        aggregates: [
+          {
+            targetId: 't-alpha',
+            targetLabel: 'Secret Alpha Provider',
+            providerId: 'p1',
+            modelId: 'claude-sonnet-secret',
+            contextLength: 0,
+            totalCells: 1,
+            completedCells: 1,
+            failedCells: 0,
+            avgJudgeScore: 9.2,
+            totalCostUsd: 0.01,
+          },
+          {
+            targetId: 't-beta',
+            targetLabel: 'Secret Beta Provider',
+            providerId: 'p2',
+            modelId: 'gpt-secret',
+            contextLength: 0,
+            totalCells: 1,
+            completedCells: 1,
+            failedCells: 0,
+            avgJudgeScore: 7.1,
+            totalCostUsd: 0.01,
+          },
+        ],
+        comparativeRankings: [
+          {
+            promptId: 'rubiks-cube-3d',
+            promptLabel: '3D Cube',
+            providerId: 'p-judge',
+            modelId: 'vlm-judge',
+            usedVision: true,
+            verdict: 'Alpha won on rotation accuracy.',
+            rankings: [
+              { rank: 1, cellId: 'cell-1', targetLabel: 'Secret Alpha Provider', score: 9.2, summary: 'Crisp cube' },
+              { rank: 2, cellId: 'cell-2', targetLabel: 'Secret Beta Provider', score: 7.1, summary: 'Slower' },
+            ],
+            judgedAt: now,
+          },
+        ],
+      },
+      createdAt: now,
+    };
+
+    const normalHtml = renderToStaticMarkup(
+      <BenchmarkRunDetail
+        initialRun={run}
+        initialCells={cells}
+        allRuns={[]}
+        providers={[sampleProviderStatus.provider]}
+        onBack={vi.fn()}
+        onRerun={vi.fn()}
+      />,
+    );
+    expect(normalHtml).toContain('Judge Comparative Podium');
+    expect(normalHtml).toContain('Secret Alpha Provider');
+    expect(normalHtml).toContain('VLM Vision');
+    expect(normalHtml).toContain('3D Visual Clarity');
+    expect(normalHtml).toContain('23/25');
+    expect(normalHtml).toContain('Capture Visuals');
+
+    const blindMap = buildBlindLabelMap(run.id, cells);
+    expect(blindMap.get('t-alpha')).toMatch(/^Model [AB]$/);
+    expect(blindMap.get('t-beta')).toMatch(/^Model [AB]$/);
+    expect(blindMap.get('t-alpha')).not.toBe(blindMap.get('t-beta'));
+
+    const blindHtml = renderToStaticMarkup(
+      <BenchmarkRunDetail
+        initialRun={run}
+        initialCells={cells}
+        allRuns={[]}
+        providers={[sampleProviderStatus.provider]}
+        initialBlindMode={true}
+        onBack={vi.fn()}
+        onRerun={vi.fn()}
+      />,
+    );
+    expect(blindHtml).toContain('Reveal Identities');
+    expect(blindHtml).toContain('Model A');
+    expect(blindHtml).toContain('Model B');
+    expect(blindHtml).not.toContain('Secret Alpha Provider');
+    expect(blindHtml).not.toContain('Secret Beta Provider');
+    expect(blindHtml).not.toContain('claude-sonnet-secret');
   });
 });

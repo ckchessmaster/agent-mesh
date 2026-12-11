@@ -2,6 +2,8 @@ export * from './schemas/domain.js';
 export * from './schemas/events.js';
 export * from './schemas/runner-rpc.js';
 export * from './schemas/benchmarks.js';
+export * from './benchmark-artifact.js';
+export * from './benchmark-presets.js';
 export * from './prompts/handoff.js';
 export * from './skills/builtin-skills.js';
 export * from './skills/skill-markdown.js';

@@ -15,6 +15,11 @@ import {
   SkillInfoSchema,
 } from './domain.js';
 import { RunnerTurnEventSchema } from './events.js';
+import {
+  BenchmarkCaptureConfigSchema,
+  BenchmarkConsoleEntrySchema,
+  RunnerBenchmarkScreenshotPayloadSchema,
+} from './benchmark-capture.js';
 
 // ---------------------------------------------------------------------------
 // Supporting RPC Schemas
@@ -357,6 +362,8 @@ export const RunnerHelloMessageSchema = z.object({
   agentExecution: z.boolean().optional(),
   /** Multi-instance Strata fleet statuses (defaults to the legacy single `strata` status). */
   strataInstances: z.array(RunnerStrataInstanceStatusSchema).optional(),
+  /** True when the runner has headless Chromium + Playwright available for visual benchmark capture. */
+  visualCaptureAvailable: z.boolean().optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -396,6 +403,7 @@ export const RunnerInfoSchema = z.object({
   reportedAgentExecution: z.boolean().optional(),
   agentExecutionSource: z.enum(['runner', 'token']).optional(),
   strataInstances: z.array(RunnerStrataInstanceStatusSchema).default([]),
+  visualCaptureAvailable: z.boolean().optional(),
 });
 export type RunnerInfo = z.infer<typeof RunnerInfoSchema>;
 
@@ -531,6 +539,7 @@ export const RunnerHeartbeatMessageSchema = z.object({
   strata: RunnerStrataStatusSchema.nullable().optional(),
   agentExecution: z.boolean().optional(),
   strataInstances: z.array(RunnerStrataInstanceStatusSchema).optional(),
+  visualCaptureAvailable: z.boolean().optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -773,6 +782,24 @@ export type RunnerBenchmarkVerifyResultMessage = z.infer<
   typeof RunnerBenchmarkVerifyResultMessageSchema
 >;
 
+export const RunnerBenchmarkCaptureResultMessageSchema = z.object({
+  type: z.literal('benchmark_capture_result'),
+  requestId: z.string().min(1),
+  ok: z.boolean(),
+  extractedHtml: z.string().optional(),
+  extractedFilePath: z.string().optional(),
+  screenshots: z.array(RunnerBenchmarkScreenshotPayloadSchema).default([]),
+  consoleLogs: z.array(BenchmarkConsoleEntrySchema).default([]),
+  runtimeErrorCount: z.number().int().nonnegative().default(0),
+  nonEmptyRender: z.boolean().nullable().optional(),
+  animationDeltaPct: z.number().min(0).max(100).nullable().optional(),
+  durationMs: z.number().int().nonnegative().default(0),
+  error: z.string().nullable().optional(),
+});
+export type RunnerBenchmarkCaptureResultMessage = z.infer<
+  typeof RunnerBenchmarkCaptureResultMessageSchema
+>;
+
 export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHelloMessageSchema,
   RunnerHeartbeatMessageSchema,
@@ -799,6 +826,7 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerStrataHttpResponseEndMessageSchema,
   RunnerStrataTelemetrySampleMessageSchema,
   RunnerBenchmarkVerifyResultMessageSchema,
+  RunnerBenchmarkCaptureResultMessageSchema,
 ]);
 
 export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
@@ -1155,6 +1183,17 @@ export const ServerBenchmarkVerifyMessageSchema = z.object({
 });
 export type ServerBenchmarkVerifyMessage = z.infer<typeof ServerBenchmarkVerifyMessageSchema>;
 
+export const ServerBenchmarkCaptureMessageSchema = z.object({
+  type: z.literal('benchmark_capture'),
+  requestId: z.string().min(1),
+  htmlContent: z.string().optional(),
+  worktreePath: z.string().optional(),
+  artifactFilePath: z.string().optional(),
+  probe: BenchmarkCaptureConfigSchema.optional(),
+  timeoutMs: z.number().int().positive().default(30_000),
+});
+export type ServerBenchmarkCaptureMessage = z.infer<typeof ServerBenchmarkCaptureMessageSchema>;
+
 export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerDispatchTurnMessageSchema,
   ServerCancelTurnMessageSchema,
@@ -1180,6 +1219,7 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerStrataHttpAbortMessageSchema,
   ServerStrataTelemetrySubscribeMessageSchema,
   ServerBenchmarkVerifyMessageSchema,
+  ServerBenchmarkCaptureMessageSchema,
 ]);
 
 export type ServerToRunnerMessage = z.infer<typeof ServerToRunnerMessageSchema>;

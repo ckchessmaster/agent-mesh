@@ -1,13 +1,19 @@
-import { useState } from 'react';
-import { Play, Plus, Save, Trash2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { BUILTIN_BENCHMARK_PRESETS } from '@agentmesh/shared';
+import { Play, Plus, Save, Sparkles, Trash2 } from 'lucide-react';
+import { apiClient } from '../../api/client';
 import type {
   AgenticConfig,
+  AgenticPrompt,
   BenchmarkMode,
+  BenchmarkPreset,
+  BenchmarkRubricCriterion,
   BenchmarkSuiteDto,
   BenchmarkTarget,
   CreateBenchmarkRunInput,
   CreateBenchmarkSuiteInput,
   InferenceConfig,
+  InferencePrompt,
   JudgeConfig,
   ProviderAccountDto,
   RepoDto,
@@ -60,7 +66,7 @@ export function BenchmarkConfigEditor({
   const initialAg =
     initialSuite?.mode === 'agentic' ? (initialSuite.config as AgenticConfig) : null;
 
-  const [infPrompts, setInfPrompts] = useState(
+  const [infPrompts, setInfPrompts] = useState<InferencePrompt[]>(
     initialInf?.prompts ?? [
       {
         id: makeId('p'),
@@ -81,7 +87,7 @@ export function BenchmarkConfigEditor({
   const [infRepeats, setInfRepeats] = useState(initialInf?.repeats ?? 1);
   const [warmup, setWarmup] = useState(initialInf?.warmup ?? false);
 
-  const [agPrompts, setAgPrompts] = useState(
+  const [agPrompts, setAgPrompts] = useState<AgenticPrompt[]>(
     initialAg?.prompts ?? [
       {
         id: makeId('p'),
@@ -120,7 +126,103 @@ export function BenchmarkConfigEditor({
   const [judgeScaleMax, setJudgeScaleMax] = useState<number>(
     initialSuite?.judgeConfig?.scaleMax ?? 10,
   );
+  const [judgeIncludeScreenshots, setJudgeIncludeScreenshots] = useState<boolean>(
+    initialSuite?.judgeConfig?.includeScreenshots ?? true,
+  );
+  const [judgeComparativeRanking, setJudgeComparativeRanking] = useState<boolean>(
+    initialSuite?.judgeConfig?.runComparativeRanking ?? true,
+  );
+  const [judgeCriteria, setJudgeCriteria] = useState<BenchmarkRubricCriterion[]>(
+    initialSuite?.judgeConfig?.criteria ?? [],
+  );
+  const [presets, setPresets] = useState<BenchmarkPreset[]>(BUILTIN_BENCHMARK_PRESETS);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void apiClient
+      .listBenchmarkPresets()
+      .then((loaded) => {
+        if (active && loaded.length > 0) setPresets(loaded);
+      })
+      .catch(() => {
+        // Keep built-in fallback presets
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const applyPreset = (preset: BenchmarkPreset) => {
+    if (mode === 'inference') {
+      setInfPrompts([
+        {
+          id: preset.id,
+          label: preset.name,
+          content: preset.prompt,
+          ...(preset.systemPrompt ? { systemPrompt: preset.systemPrompt } : {}),
+          presetId: preset.id,
+          artifactKind: preset.artifactKind,
+          captureProbe: preset.captureProbe,
+          rubricCriteria: preset.rubricCriteria,
+        },
+      ]);
+      setMaxOutputTokens((prev) => Math.max(prev, preset.recommendedMaxOutputTokens));
+    } else {
+      setAgPrompts([
+        {
+          id: preset.id,
+          label: preset.name,
+          content: preset.prompt,
+          presetId: preset.id,
+          artifactKind: preset.artifactKind,
+          captureProbe: preset.captureProbe,
+          rubricCriteria: preset.rubricCriteria,
+        },
+      ]);
+    }
+    setJudgeCriteria(preset.rubricCriteria);
+    if (!name.trim()) {
+      setName(preset.name);
+    }
+  };
+
+  const loadFullPresetPack = () => {
+    if (mode === 'inference') {
+      setInfPrompts(
+        presets.map((preset) => ({
+          id: preset.id,
+          label: preset.name,
+          content: preset.prompt,
+          ...(preset.systemPrompt ? { systemPrompt: preset.systemPrompt } : {}),
+          presetId: preset.id,
+          artifactKind: preset.artifactKind,
+          captureProbe: preset.captureProbe,
+          rubricCriteria: preset.rubricCriteria,
+        })),
+      );
+      const maxRecommended = presets.reduce(
+        (max, p) => Math.max(max, p.recommendedMaxOutputTokens),
+        16384,
+      );
+      setMaxOutputTokens((prev) => Math.max(prev, maxRecommended));
+    } else {
+      setAgPrompts(
+        presets.map((preset) => ({
+          id: preset.id,
+          label: preset.name,
+          content: preset.prompt,
+          presetId: preset.id,
+          artifactKind: preset.artifactKind,
+          captureProbe: preset.captureProbe,
+          rubricCriteria: preset.rubricCriteria,
+        })),
+      );
+    }
+    if (!name.trim()) {
+      setName('Visual Benchmarks 5-Pack');
+    }
+  };
 
   const eligibleProviders =
     mode === 'inference'
@@ -245,6 +347,9 @@ export function BenchmarkConfigEditor({
           ...(judgeModelId.trim() ? { modelId: judgeModelId.trim() } : {}),
           rubric: judgeRubric.trim() || 'Evaluate quality and correctness.',
           scaleMax: Math.max(2, judgeScaleMax),
+          includeScreenshots: judgeIncludeScreenshots,
+          runComparativeRanking: judgeComparativeRanking,
+          ...(judgeCriteria.length > 0 ? { criteria: judgeCriteria } : {}),
         }
       : undefined;
 
@@ -472,6 +577,50 @@ export function BenchmarkConfigEditor({
               </div>
             );
           })}
+        </div>
+      </div>
+
+      {/* Standardized Visual Benchmark Presets */}
+      <div className="space-y-2.5 rounded-lg border border-zinc-800 bg-zinc-950/50 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Sparkles className="h-4 w-4 text-indigo-400" />
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+              Standardized Visual Presets
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={loadFullPresetPack}
+            className="inline-flex items-center gap-1 rounded-md border border-indigo-500/50 bg-indigo-600/20 px-2.5 py-1 text-xs font-medium text-indigo-200 hover:bg-indigo-600/30"
+          >
+            <Sparkles className="h-3 w-3" /> Load Full 5-Pack Suite
+          </button>
+        </div>
+        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+          {presets.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              onClick={() => applyPreset(preset)}
+              className="flex flex-col justify-between rounded-lg border border-zinc-800 bg-zinc-900/70 p-2.5 text-left transition hover:border-indigo-500/70 hover:bg-zinc-900"
+            >
+              <div>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
+                    {preset.category}
+                  </span>
+                  <span className="text-[10px] text-zinc-500">
+                    {preset.recommendedMaxOutputTokens} tok
+                  </span>
+                </div>
+                <div className="mt-1.5 text-xs font-semibold text-zinc-100">{preset.name}</div>
+                <p className="mt-1 line-clamp-2 text-[11px] text-zinc-400">
+                  {preset.description}
+                </p>
+              </div>
+            </button>
+          ))}
         </div>
       </div>
 
@@ -831,6 +980,99 @@ export function BenchmarkConfigEditor({
                 onChange={(e) => setJudgeRubric(e.target.value)}
                 className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
               />
+            </div>
+            <div className="flex flex-wrap items-center gap-4 sm:col-span-3">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={judgeIncludeScreenshots}
+                  onChange={(e) => setJudgeIncludeScreenshots(e.target.checked)}
+                />
+                Include Browser Screenshots (VLM Judge)
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={judgeComparativeRanking}
+                  onChange={(e) => setJudgeComparativeRanking(e.target.checked)}
+                />
+                Run Comparative Podium Ranking
+              </label>
+            </div>
+            <div className="space-y-2 sm:col-span-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-zinc-400">
+                  Checklist Rubric Criteria ({judgeCriteria.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setJudgeCriteria((prev) => [
+                      ...prev,
+                      {
+                        id: makeId('crit'),
+                        name: `Criterion ${prev.length + 1}`,
+                        weight: 20,
+                        description: '',
+                      },
+                    ])
+                  }
+                  className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                >
+                  <Plus className="h-3 w-3" /> Add Criterion
+                </button>
+              </div>
+              {judgeCriteria.map((crit, cIdx) => (
+                <div key={crit.id} className="grid gap-2 sm:grid-cols-12">
+                  <input
+                    type="text"
+                    value={crit.name}
+                    onChange={(e) =>
+                      setJudgeCriteria((prev) =>
+                        prev.map((x, i) => (i === cIdx ? { ...x, name: e.target.value } : x)),
+                      )
+                    }
+                    placeholder="Criterion name"
+                    className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 sm:col-span-4"
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={crit.weight}
+                    onChange={(e) =>
+                      setJudgeCriteria((prev) =>
+                        prev.map((x, i) =>
+                          i === cIdx ? { ...x, weight: Number(e.target.value) || 10 } : x,
+                        ),
+                      )
+                    }
+                    className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 sm:col-span-2"
+                    title="Weight"
+                  />
+                  <input
+                    type="text"
+                    value={crit.description}
+                    onChange={(e) =>
+                      setJudgeCriteria((prev) =>
+                        prev.map((x, i) => (i === cIdx ? { ...x, description: e.target.value } : x)),
+                      )
+                    }
+                    placeholder="What should the judge check?"
+                    className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 sm:col-span-5"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setJudgeCriteria((prev) => prev.filter((_, i) => i !== cIdx))
+                    }
+                    className="flex items-center justify-center rounded border border-zinc-800 text-zinc-400 hover:text-rose-400 sm:col-span-1"
+                    title="Remove criterion"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
             </div>
           </div>
         )}
