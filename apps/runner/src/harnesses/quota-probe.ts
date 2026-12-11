@@ -9,6 +9,10 @@ import type {
 } from '@agentmesh/shared';
 import { isValidCommandToken } from '../config.js';
 import {
+  findExecutableInPath,
+  isBinaryInAllowSet,
+} from '../process/path-resolver.js';
+import {
   buildHarnessAuthEnv,
   defaultExecFile,
   findStoredCopilotToken,
@@ -1097,8 +1101,7 @@ function isQuotaBinaryAllowed(
       allowSet.add(trimmed);
     }
   }
-  const base = path.basename(binary);
-  return allowSet.has(binary) || allowSet.has(base);
+  return isBinaryInAllowSet(binary, allowSet);
 }
 
 async function probeCompanionQuotaRaw(
@@ -1143,7 +1146,10 @@ async function probeCompanionQuotaRaw(
     };
   }
 
-  const res = await execFileImpl(binary, args, { env, timeoutMs });
+  const resolvedBinary =
+    (await findExecutableInPath(binary, { baseEnv: env })) ?? binary;
+
+  const res = await execFileImpl(resolvedBinary, args, { env, timeoutMs });
   if (res.errorCode === 'ENOENT' || res.exitCode === 127) {
     return {
       source: 'companion',

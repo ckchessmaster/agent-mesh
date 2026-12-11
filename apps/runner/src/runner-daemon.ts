@@ -1,8 +1,6 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import {
   formatAuthVaultBundleKey,
   HarnessTypeSchema,
@@ -54,6 +52,11 @@ import {
   tightenSensitiveDirPermissions,
 } from './harnesses/index.js';
 import { execInProcessGroup } from './process/kill-tree.js';
+import {
+  expandWindowsEnvVars,
+  findExecutableInPath,
+  isBinaryInAllowSet,
+} from './process/path-resolver.js';
 import {
   detectVisualCaptureAvailable,
   runVisualCapture,
@@ -290,147 +293,10 @@ function resolveDefaultRunnerVersion(): string {
   return DEFAULT_RUNNER_VERSION;
 }
 
-const execFileAsync = promisify(execFile);
-
 /** Capability refresh cadence: CLIs installed after runner startup are picked up within this window. */
 const RUNNER_CAPABILITY_TTL_MS = 60_000;
 
-/** Registry keys carrying the refreshed User/Machine PATH on Windows. */
-const WIN_PATH_REGISTRY_KEYS = [
-  'HKCU\\Environment',
-  'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment',
-] as const;
-
-let winRegistryPathCache: { dirs: string[]; fetchedAt: number } | null = null;
-
-/**
- * Expands `%VAR%` placeholders using a case-insensitive lookup against `env`
- * (used for Windows `REG_EXPAND_SZ` registry `Path` entries). Unknown tokens
- * are preserved unchanged.
- */
-export function expandWindowsEnvVars(
-  value: string,
-  env: NodeJS.ProcessEnv = process.env,
-): string {
-  if (!value.includes('%')) {
-    return value;
-  }
-  const byUpper = new Map<string, string>();
-  for (const [k, v] of Object.entries(env)) {
-    if (typeof v === 'string') {
-      byUpper.set(k.toUpperCase(), v);
-    }
-  }
-  return value.replace(/%([A-Za-z_][A-Za-z0-9_()]*)%/g, (full, name: string) => {
-    const resolved = byUpper.get(name.toUpperCase());
-    return resolved !== undefined ? resolved : full;
-  });
-}
-
-/**
- * Reads the `Path` value from a Windows registry key via `reg query`.
- * Returns an empty list when unavailable (non-Windows, missing reg.exe,
- * permission errors) so callers can degrade gracefully.
- */
-async function readWindowsRegistryPathDirs(regKey: string): Promise<string[]> {
-  try {
-    const { stdout } = await execFileAsync(
-      'reg',
-      ['query', regKey, '/v', 'Path'],
-      { windowsHide: true, timeout: 5_000 },
-    );
-    const match = /REG_(?:SZ|EXPAND_SZ)\s+(.+?)\s*$/m.exec(stdout);
-    if (!match?.[1]) return [];
-    return match[1]
-      .split(path.delimiter)
-      .map((dir) => expandWindowsEnvVars(dir.trim()))
-      .filter((dir) => dir.length > 0);
-  } catch {
-    return [];
-  }
-}
-
-/** Refreshed User+Machine PATH entries (cached briefly; rarely change). */
-async function getWindowsRegistryPathDirs(): Promise<string[]> {
-  if (process.platform !== 'win32') return [];
-  if (winRegistryPathCache && Date.now() - winRegistryPathCache.fetchedAt < 5 * 60_000) {
-    return winRegistryPathCache.dirs;
-  }
-  const results = await Promise.all(
-    WIN_PATH_REGISTRY_KEYS.map((key) => readWindowsRegistryPathDirs(key)),
-  );
-  const dirs = Array.from(new Set(results.flat()));
-  winRegistryPathCache = { dirs, fetchedAt: Date.now() };
-  return dirs;
-}
-
-/** Standard user-scoped CLI install locations on Windows. */
-function windowsUserBinDirs(): string[] {
-  if (process.platform !== 'win32') return [];
-  const userProfile = process.env.USERPROFILE ?? os.homedir();
-  const dirs = [
-    process.env.APPDATA ? path.join(process.env.APPDATA, 'npm') : '',
-    process.env.LOCALAPPDATA
-      ? path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links')
-      : '',
-    userProfile ? path.join(userProfile, '.local', 'bin') : '',
-    userProfile ? path.join(userProfile, '.claude', 'local') : '',
-    userProfile ? path.join(userProfile, '.bun', 'bin') : '',
-    userProfile ? path.join(userProfile, 'scoop', 'shims') : '',
-    process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'nodejs') : '',
-  ];
-  return dirs.filter((dir) => dir.length > 0);
-}
-
-/**
- * Resolves a CLI binary to an absolute path, searching (in order) the
- * runner's startup `PATH`, the refreshed User/Machine registry `PATH`, and
- * standard user-scoped install dirs on Windows. PATH entries are stripped of
- * surrounding quotes and matches must be regular files (avoids directory
- * false positives and `X_OK` quirks on Windows).
- */
-export async function findExecutableInPath(binaryName: string): Promise<string | null> {
-  const dirs: string[] = [];
-  const seenDirs = new Set<string>();
-  const addDir = (raw: string | undefined | null): void => {
-    const dir = (raw ?? '').trim().replace(/^"+|"+$/g, '');
-    if (!dir || seenDirs.has(dir)) return;
-    seenDirs.add(dir);
-    dirs.push(dir);
-  };
-
-  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
-    addDir(dir);
-  }
-  if (process.platform === 'win32') {
-    for (const dir of await getWindowsRegistryPathDirs()) {
-      addDir(dir);
-    }
-    for (const dir of windowsUserBinDirs()) {
-      addDir(dir);
-    }
-  }
-
-  const extensions =
-    process.platform === 'win32'
-      ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';')
-      : [''];
-
-  for (const dir of dirs) {
-    for (const ext of extensions) {
-      const candidate = path.join(dir, `${binaryName}${ext}`);
-      try {
-        const stat = await fs.stat(candidate);
-        if (stat.isFile()) {
-          return candidate;
-        }
-      } catch {
-        // Keep searching
-      }
-    }
-  }
-  return null;
-}
+export { expandWindowsEnvVars, findExecutableInPath };
 
 /**
  * Probes PATH for installed CLI binaries (`agy`, `copilot`, `claude`, `codex`)
@@ -757,7 +623,7 @@ export class RunnerDaemon {
     if (!this.config.allowDbCompanions) return false;
     if (!this.config.hasExplicitWrapperAllowlist) return true;
     const allowed = new Set(this.config.allowedWrapperBinaries);
-    return allowed.has(binary) || allowed.has(path.basename(binary));
+    return isBinaryInAllowSet(binary, allowed);
   }
 
   async getStatus(): Promise<RunnerDaemonStatus> {
@@ -2402,8 +2268,10 @@ export class RunnerDaemon {
         await tightenSensitiveDirPermissions(path.join(homeForCompanion, '.aip')).catch(
           () => undefined,
         );
+        const resolvedLoginBin =
+          (await findExecutableInPath(loginBin, { baseEnv: process.env })) ?? loginBin;
         const launchSpec = this.buildCompanionLoginLaunchSpecImpl({
-          loginCommand,
+          loginCommand: [resolvedLoginBin, ...loginCommand.slice(1)],
           baseEnv: process.env,
         });
         const extraStateDirs = this.getExtraStateDirs(message.companionStateDirs);

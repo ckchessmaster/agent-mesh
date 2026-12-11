@@ -673,7 +673,7 @@ Configuration options:
       loginCommand: ['aip', 'login'],
       authCheckCommand: ['aip', 'status'],
       execFileImpl: async (cmd, args) => {
-        expect(cmd).toBe('aip');
+        expect(cmd === 'aip' || /[\\/]aip(?:\.exe)?$/i.test(cmd)).toBe(true);
         expect(args).toEqual(['status']);
         return {
           exitCode: 0,
@@ -878,7 +878,9 @@ Configuration options:
     let fetchCalls = 0;
 
     const execMock: ExecFileFn = async (cmd, args) => {
-      if (cmd !== 'aip') return { exitCode: 127, stdout: '', stderr: 'not found', errorCode: 'ENOENT' };
+      if (cmd !== 'aip' && !/[\\/]aip(?:\.exe)?$/i.test(cmd)) {
+        return { exitCode: 127, stdout: '', stderr: 'not found', errorCode: 'ENOENT' };
+      }
       if (args[0] === 'models') {
         return {
           exitCode: 0,

@@ -20,6 +20,11 @@ import {
   spawnInProcessGroup,
   type execInProcessGroup,
 } from '../process/kill-tree.js';
+import {
+  findExecutableInPath,
+  isBinaryInAllowSet,
+  stripWindowsExecutableExtension,
+} from '../process/path-resolver.js';
 import type {
   TurnEventCallback,
   TurnExecutionRequest,
@@ -214,6 +219,7 @@ export function applyCommandPrefix(
   invocation: HarnessInvocation,
   commandPrefix: readonly string[] | undefined,
   allowedWrapperBinaries: readonly string[],
+  resolvedWrapperBin?: string,
 ): HarnessInvocation {
   if (!commandPrefix || commandPrefix.length === 0) {
     return invocation;
@@ -244,8 +250,7 @@ export function applyCommandPrefix(
     }
   }
 
-  const binaryName = path.basename(wrapperBin);
-  if (!allowSet.has(wrapperBin) && !allowSet.has(binaryName)) {
+  if (!isBinaryInAllowSet(wrapperBin, allowSet)) {
     throw new Error(
       `Wrapper binary "${wrapperBin}" is not allowed by runner ALLOWED_WRAPPER_BINARIES`,
     );
@@ -253,7 +258,7 @@ export function applyCommandPrefix(
 
   return {
     ...invocation,
-    command: wrapperBin,
+    command: resolvedWrapperBin?.trim() || wrapperBin,
     args: [...wrapperArgs, invocation.command, ...invocation.args],
   };
 }
@@ -552,11 +557,23 @@ export class HarnessTurnExecutor implements TurnExecutor {
       const allowedBinaries = this.getAllowedWrapperBinaries
         ? this.getAllowedWrapperBinaries()
         : this.allowedWrapperBinaries;
+      const healthBin = req.healthCheckCommand[0]?.trim();
+      const healthKey = healthBin
+        ? stripWindowsExecutableExtension(path.basename(healthBin))
+        : '';
+      const baseHealthEnv: NodeJS.ProcessEnv = req.env
+        ? { ...this.baseEnv, ...req.env }
+        : this.baseEnv;
+      const healthEnv =
+        healthKey && !req.env?.XDG_CONFIG_HOME
+          ? await buildCompanionVaultEnv(this.stateRoot, [healthKey], baseHealthEnv)
+          : baseHealthEnv;
       const probe = await probeCompanionHealthCommand(req.healthCheckCommand, {
         timeoutMs: Math.max(this.preflightTimeoutMs, 4_000),
         signal,
         allowedBinaries,
         execImpl: this.preflightExecImpl,
+        env: healthEnv,
       });
 
       if (signal.aborted) {
@@ -809,11 +826,32 @@ export class HarnessTurnExecutor implements TurnExecutor {
         mcpConfig,
       });
 
+      const rawWrapperBin = req.commandPrefix?.[0]?.trim();
+      const resolvedWrapperBin = rawWrapperBin
+        ? (await findExecutableInPath(rawWrapperBin, {
+            baseEnv: req.env ? { ...this.baseEnv, ...req.env } : this.baseEnv,
+            platform: this.platform,
+          })) ?? rawWrapperBin
+        : undefined;
+
       invocation = applyCommandPrefix(
         rawInvocation,
         req.commandPrefix,
         allowedWrapperBinaries,
+        resolvedWrapperBin,
       );
+      if (
+        resolvedWrapperBin &&
+        (resolvedWrapperBin.includes('/') || resolvedWrapperBin.includes('\\'))
+      ) {
+        const wrapperDir = getBinaryDir(resolvedWrapperBin);
+        if (wrapperDir) {
+          invocation = {
+            ...invocation,
+            env: prependDirToPath(invocation.env, wrapperDir, this.platform),
+          };
+        }
+      }
       if (binaryDir) {
         invocation = {
           ...invocation,
@@ -822,7 +860,9 @@ export class HarnessTurnExecutor implements TurnExecutor {
       }
       if (hasCommandPrefix && !req.env?.XDG_CONFIG_HOME) {
         const wrapperBin = req.commandPrefix?.[0]?.trim();
-        const wrapperKey = wrapperBin ? path.basename(wrapperBin).replace(/\.exe$/i, '') : '';
+        const wrapperKey = wrapperBin
+          ? stripWindowsExecutableExtension(path.basename(wrapperBin))
+          : '';
         if (wrapperKey) {
           invocation = {
             ...invocation,
@@ -870,13 +910,13 @@ export class HarnessTurnExecutor implements TurnExecutor {
     const wrapperBin = req.commandPrefix?.[0]?.trim();
     const isAipWrapper =
       Boolean(wrapperBin) &&
-      path.basename(wrapperBin!).toLowerCase().replace(/\.exe$/, '') === 'aip';
+      stripWindowsExecutableExtension(path.basename(wrapperBin!)).toLowerCase() === 'aip';
     if (isAipWrapper && wrapperBin && req.model.trim()) {
       try {
         const windows = await resolveAipModelContextWindows({
           binary: wrapperBin,
           allowedWrapperBinaries,
-          baseEnv: this.baseEnv,
+          baseEnv: invocation.env,
           fetchImpl: this.fetchImpl,
           timeoutMs: 3_000,
         });

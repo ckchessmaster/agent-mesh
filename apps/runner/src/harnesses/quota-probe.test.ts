@@ -535,7 +535,7 @@ describe('probeProviderQuotas', () => {
 
   it('probes companion quotaCommand via execFile and enforces allowedWrapperBinaries', async () => {
     const execMock: ExecFileFn = async (cmd, args) => {
-      expect(cmd).toBe('aip');
+      expect(cmd === 'aip' || /[\\/]aip(?:\.exe)?$/i.test(cmd)).toBe(true);
       expect(args).toEqual(['status']);
       return {
         exitCode: 0,

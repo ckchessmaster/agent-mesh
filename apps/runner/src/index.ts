@@ -11,6 +11,7 @@ import { parseSkillsMcpCliArgs, runSkillsMcpServerStdio } from './skills/index.j
 import { loadEnvFileIfPresent, loadRunnerConfig, type RunnerConfig } from './config.js';
 import { HarnessTurnExecutor } from './harnesses/index.js';
 import { CompanionMonitor } from './health/companion-monitor.js';
+import { hydrateProcessPathFromWindowsRegistry } from './process/path-resolver.js';
 import { RunnerDaemon, type RunnerDaemonOptions } from './runner-daemon.js';
 import { createRunnerShipHandler } from './ship/index.js';
 import {
@@ -21,6 +22,7 @@ import {
 
 export * from './config.js';
 export * from './process/kill-tree.js';
+export * from './process/path-resolver.js';
 export * from './process/terminal-manager.js';
 export * from './git/worktree-manager.js';
 export * from './ws/runner-client.js';
@@ -66,6 +68,7 @@ export function createRunnerRuntime(
         });
   const companionMonitor = new CompanionMonitor({
     runnerId: config.runnerId,
+    stateRoot: config.stateRoot,
     detectCapabilities: options.detectCapabilities,
     getAllowedWrapperBinaries: () =>
       daemonRef?.getEffectiveAllowedWrapperBinaries() ?? config.allowedWrapperBinaries,
@@ -233,6 +236,8 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
       `[runner] No .env file found (checked ${envCandidates.join(', ')}); using process environment`,
     );
   }
+
+  await hydrateProcessPathFromWindowsRegistry(process.env);
 
   const config = loadRunnerConfig();
   const runtime = createRunnerRuntime(config);
