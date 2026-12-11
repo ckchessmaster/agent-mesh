@@ -715,7 +715,7 @@ export async function findStoredCopilotToken(copilotHome: string): Promise<strin
 }
 
 function mentionsSignInRequired(text: string): boolean {
-  return /please\s+sign\s+in|not\s+signed\s+in|sign\s+in\s+required|not\s+logged\s+in|login\s+required|unauthorized|unauthenticated/i.test(
+  return /please\s+sign\s+in|not\s+signed\s+in|sign\s+in\s+required|not\s+logged\s+in|login\s+required|unauthorized|unauthenticated|re-?authentication\s+required|authentication\s+required/i.test(
     stripAnsi(text),
   );
 }
@@ -957,6 +957,7 @@ async function checkSingleHarnessAuth(
 
 export interface BuildCompanionLoginLaunchSpecOptions {
   loginCommand?: readonly string[];
+  resolvedBinary?: string;
   baseEnv?: NodeJS.ProcessEnv;
 }
 
@@ -1066,7 +1067,7 @@ export function buildCompanionLoginLaunchSpec(
   }
   const [command, ...args] = tokens;
   return {
-    command: command!,
+    command: options.resolvedBinary?.trim() || command!,
     args,
     env: { ...(options.baseEnv ?? process.env) },
   };
