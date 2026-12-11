@@ -3,6 +3,7 @@ import { describe, it } from 'vitest';
 import { BUILTIN_BENCHMARK_PRESETS } from '@agentmesh/shared';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
+import { ProviderConcurrencyLimiter } from '../routing/provider-concurrency.js';
 import { InMemoryProviderAccountStore } from '../routing/provider-store.js';
 import { InMemorySessionStore } from '../sessions/session-store.js';
 import { InMemoryAttachmentStorage } from '../storage/s3.js';
@@ -183,6 +184,18 @@ describe('Benchmarks subsystem', () => {
       },
     };
 
+    const slotCalls: string[] = [];
+    const recordingLimiter = {
+      tryAcquire: (providerId: string) => {
+        slotCalls.push(`tryAcquire:${providerId}`);
+        return { release: () => {} };
+      },
+      waitForSlot: async (providerIds: string[]) => {
+        slotCalls.push(`waitForSlot:${providerIds.join(',')}`);
+        return { providerId: providerIds[0]!, release: () => {} };
+      },
+    };
+
     const runner = new BenchmarkRunner({
       benchmarkStore,
       benchmarkEventBus,
@@ -190,6 +203,7 @@ describe('Benchmarks subsystem', () => {
       runnerHub: mockRunnerHub,
       sessionOrchestrator: {} as never,
       sessionStore,
+      concurrencyLimiter: recordingLimiter as never,
     });
 
     const { run } = await runner.startRun({
@@ -216,6 +230,105 @@ describe('Benchmarks subsystem', () => {
     assert.equal(cells.length, 2);
     assert.equal(cells[0]?.outputText, 'Hello world');
     assert.deepEqual(controlCalls, ['256k', '512k']);
+    // Inference cells execute directly against the runner hub (bypassing the
+    // session orchestrator), so benchmark-level provider slot grants must
+    // still be acquired for them — one per cell.
+    assert.equal(slotCalls.filter((c) => c.startsWith('tryAcquire:')).length, 2);
+  });
+
+  it('agentic cells defer provider concurrency to the orchestrator (no benchmark-level slot)', async () => {
+    const benchmarkStore = new InMemoryBenchmarkStore();
+    const benchmarkEventBus = new BenchmarkEventBus();
+    const providerStore = new InMemoryProviderAccountStore('0123456789abcdef0123456789abcdef');
+    const sessionStore = new InMemorySessionStore();
+    const limiter = new ProviderConcurrencyLimiter();
+
+    const provider = await providerStore.create({
+      name: 'Capped Agent Provider',
+      kind: 'custom',
+      harnessType: 'claude',
+      modelId: 'agent-model',
+      maxConcurrentTurns: 1,
+    });
+    // The real orchestrator syncs provider caps into the limiter on every
+    // runTurn iteration; without this, queued waiters would resolve against
+    // an (uncapped) empty limits map and the deadlock would not reproduce.
+    limiter.syncLimits([provider]);
+
+    // Mimics SessionOrchestrator.runTurn's per-turn slot acquisition on the
+    // pinned provider: tryAcquire immediately, else queue FIFO via waitForSlot
+    // (which has no timeout in production). The watchdog converts a
+    // double-acquisition deadlock into a fast, explicit cell failure instead
+    // of hanging the test.
+    let turnSeq = 0;
+    const sessionOrchestrator = {
+      createSession: async (input: { title: string; benchmarkCellId?: string | null }) => ({
+        session: await sessionStore.create({
+          title: input.title,
+          benchmarkCellId: input.benchmarkCellId ?? null,
+        }),
+      }),
+      sendMessage: async (sessionId: string) => {
+        const turnId = `bench-turn-${(turnSeq += 1)}`;
+        const watchdog = new AbortController();
+        const timer = setTimeout(() => watchdog.abort(), 800);
+        try {
+          const lease = limiter.tryAcquire(provider.id, provider.maxConcurrentTurns, turnId);
+          if (lease) {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            lease.release();
+            return;
+          }
+          const grant = await limiter.waitForSlot([provider.id], {
+            turnId,
+            sessionId,
+            abortSignal: watchdog.signal,
+          });
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          grant.release();
+        } catch {
+          throw new Error('benchmark turn deadlocked waiting for a provider slot');
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+      waitForSessionIdle: async () => {},
+      cancelActiveTurn: async () => {},
+    };
+
+    const runner = new BenchmarkRunner({
+      benchmarkStore,
+      benchmarkEventBus,
+      providerStore,
+      runnerHub: { listRunners: () => [], hasOnlineRunner: () => true } as never,
+      sessionOrchestrator: sessionOrchestrator as never,
+      sessionStore,
+      concurrencyLimiter: limiter,
+    });
+
+    const { run } = await runner.startRun({
+      name: 'Agentic concurrency regression',
+      mode: 'agentic',
+      targets: [{ id: 't1', providerId: provider.id }],
+      agenticConfig: {
+        prompts: [{ id: 'p1', label: 'Ping', content: 'Say hello' }],
+        verifyTimeoutMs: 120_000,
+        cleanupWorktree: true,
+        mode: 'autopilot',
+        requiredLabels: [],
+        repeats: 2,
+      },
+    });
+
+    await runner.waitForRun(run.id);
+
+    const cells = await benchmarkStore.listCells(run.id);
+    assert.equal(cells.length, 2);
+    for (const cell of cells) {
+      // Before the fix, the benchmark-level grant held the provider's only
+      // slot while the cell's own pinned turn queued forever for one.
+      assert.equal(cell.status, 'completed', cell.error ?? 'cell did not complete');
+    }
   });
 
   it('serves /api/benchmarks suites, review, and CSV/JSON export routes', async () => {

@@ -858,8 +858,16 @@ export class BenchmarkRunner {
     }
 
     const target = run.configSnapshot.targets.find((t) => t.id === cell.targetId);
+    // Benchmark-level provider slots are only acquired for inference cells:
+    // those execute directly against the runner hub (bypassing the session
+    // orchestrator), so this grant is their only per-provider concurrency cap.
+    // Agentic cells run their turns through SessionOrchestrator, which acquires
+    // its own per-turn provider slot and queues FIFO when the provider is at
+    // capacity. Taking a second, benchmark-level grant on the same provider
+    // would double-count its capacity and deadlock the cell: the cell holds
+    // the last free slots while its own pinned turn waits forever for one.
     let grant = null;
-    if (this.deps.concurrencyLimiter) {
+    if (this.deps.concurrencyLimiter && run.mode === 'inference') {
       grant =
         this.deps.concurrencyLimiter.tryAcquire(
           provider.id,
