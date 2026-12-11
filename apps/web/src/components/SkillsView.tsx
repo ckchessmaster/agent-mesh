@@ -389,7 +389,7 @@ export function SkillsView({
         <div
           className={`${
             mobileDetailOpen ? 'hidden md:block' : 'flex-1 md:flex-none'
-          } overflow-y-auto border-b border-[var(--border-subtle)] p-3 md:w-80 md:border-b-0 md:border-r lg:w-96`}
+          } overflow-y-auto overscroll-contain border-b border-[var(--border-subtle)] p-3 md:w-80 md:border-b-0 md:border-r lg:w-96`}
         >
           {loading && skills.length === 0 ? (
             <div className="flex items-center justify-center py-12 text-xs text-[var(--text-muted)]">
@@ -458,7 +458,7 @@ export function SkillsView({
         <div
           className={`${
             mobileDetailOpen ? 'flex-1' : 'hidden md:block md:flex-1'
-          } min-h-0 min-w-0 overflow-y-auto p-3.5 sm:p-6`}
+          } min-h-0 min-w-0 overflow-y-auto overscroll-contain p-3.5 sm:p-6`}
         >
           {!selectedSkill ? (
             <div className="flex h-full items-center justify-center text-xs text-[var(--text-muted)]">

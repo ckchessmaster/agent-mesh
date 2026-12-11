@@ -855,7 +855,7 @@ export function ChatView({
     <div
       ref={scrollContainerRef}
       onScroll={handleScroll}
-      className="min-w-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6"
+      className="min-w-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-6"
     >
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
         {loading && messages.length === 0 && (

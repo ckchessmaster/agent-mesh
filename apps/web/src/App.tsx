@@ -165,6 +165,9 @@ function WorkspaceShell() {
   const [hydratedContextUsage, setHydratedContextUsage] = useState<SessionContextUsage | null>(null);
   // Bound after useSessionStream is initialized (below); loadSessionDetail may run first.
   const resetLiveContextUsageRef = useRef<(() => void) | null>(null);
+  // Shell scroll ports that must never accumulate offsets (see guard below).
+  const rootScrollRef = useRef<HTMLDivElement | null>(null);
+  const columnScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Diff & Ship state
   const [diff, setDiff] = useState<DiffResultDto | null>(null);
@@ -206,6 +209,28 @@ function WorkspaceShell() {
   useEffect(() => {
     if (pushError) setBannerError(pushError);
   }, [pushError]);
+
+  // Mobile self-healing scroll guard: offsets on the document, #root, or the
+  // main column push the sticky TopBar off-screen, where touch gestures cannot
+  // bring it back (only a manual refresh recovers). Reset those offsets as they
+  // happen; inner scrollers (message list, view bodies) are left untouched.
+  useEffect(() => {
+    const resetShellOffset = (event: Event) => {
+      const target = event.target as HTMLElement | Document | Window;
+      if (target === document || target === window) {
+        window.scrollTo(0, 0);
+        return;
+      }
+      if (target === rootScrollRef.current || target === columnScrollRef.current) {
+        (target as HTMLElement).scrollTop = 0;
+        (target as HTMLElement).scrollLeft = 0;
+      }
+    };
+    // Scroll events do not bubble; a capture-phase window listener still sees
+    // scrolls originating from descendant elements.
+    window.addEventListener('scroll', resetShellOffset, true);
+    return () => window.removeEventListener('scroll', resetShellOffset, true);
+  }, []);
 
   // Sync URL query params
   useEffect(() => {
@@ -1232,7 +1257,10 @@ function WorkspaceShell() {
     streamState.isStreaming;
 
   return (
-    <div className="flex h-dvh w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div
+      ref={rootScrollRef}
+      className="flex h-dvh w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]"
+    >
       {/* Left Sidebar (Desktop collapsible + Mobile slide-over) */}
       <Sidebar
         open={sidebarOpen}
@@ -1273,7 +1301,10 @@ function WorkspaceShell() {
       />
 
       {/* Main Column */}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden">
+      <div
+        ref={columnScrollRef}
+        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      >
         <TopBar
           activeView={activeView}
           onChangeView={setActiveView}
