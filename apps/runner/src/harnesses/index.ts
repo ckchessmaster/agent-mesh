@@ -840,12 +840,6 @@ export class HarnessTurnExecutor implements TurnExecutor {
         allowedWrapperBinaries,
         resolvedWrapperBin,
       );
-      if (binaryDir) {
-        invocation = {
-          ...invocation,
-          env: prependDirToPath(invocation.env, binaryDir, this.platform),
-        };
-      }
       if (
         resolvedWrapperBin &&
         (resolvedWrapperBin.includes('/') || resolvedWrapperBin.includes('\\'))
@@ -857,6 +851,12 @@ export class HarnessTurnExecutor implements TurnExecutor {
             env: prependDirToPath(invocation.env, wrapperDir, this.platform),
           };
         }
+      }
+      if (binaryDir) {
+        invocation = {
+          ...invocation,
+          env: prependDirToPath(invocation.env, binaryDir, this.platform),
+        };
       }
       if (hasCommandPrefix && !req.env?.XDG_CONFIG_HOME) {
         const wrapperBin = req.commandPrefix?.[0]?.trim();
