@@ -250,7 +250,7 @@ export function SkillsView({
   };
 
   return (
-    <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Header & Filters */}
       <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-3 sm:px-6 sm:py-3.5">
         <div className="mx-auto max-w-6xl space-y-3">
@@ -389,7 +389,7 @@ export function SkillsView({
         <div
           className={`${
             mobileDetailOpen ? 'hidden md:block' : 'flex-1 md:flex-none'
-          } overflow-y-auto overscroll-contain border-b border-[var(--border-subtle)] p-3 md:w-80 md:border-b-0 md:border-r lg:w-96`}
+          } min-h-0 overflow-y-auto overscroll-contain border-b border-[var(--border-subtle)] p-3 md:w-80 md:border-b-0 md:border-r lg:w-96`}
         >
           {loading && skills.length === 0 ? (
             <div className="flex items-center justify-center py-12 text-xs text-[var(--text-muted)]">

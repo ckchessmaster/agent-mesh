@@ -1487,7 +1487,7 @@ function WorkspaceShell() {
         ) : (
           <div className="flex min-h-0 flex-1">
             {/* Center Chat Column */}
-            <div className="flex min-w-0 flex-1 flex-col">
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
               <ChatView
                 session={activeSession}
                 repo={activeRepo}
