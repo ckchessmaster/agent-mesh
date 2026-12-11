@@ -241,26 +241,29 @@ export function FleetView({
 
   if (selected) {
     return (
-      <div className="mx-auto w-full max-w-6xl space-y-4 p-3 sm:p-4">
-        <StrataMonitorDetail
-          instance={selected}
-          samples={fleet.samplesFor(selected.runnerId, selected.instanceId)}
-          requests={fleet.requests.filter(
-            (record) =>
-              record.runnerId === selected.runnerId &&
-              record.instanceId === selected.instanceId,
-          )}
-          onControl={handleControlInstance}
-          onUpdateConfig={handleUpdateInstanceConfig}
-          onBack={() => setSelectedKey(null)}
-          onRefresh={fleet.refresh}
-        />
+      <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
+        <div className="mx-auto w-full max-w-6xl space-y-4 p-3 sm:p-4">
+          <StrataMonitorDetail
+            instance={selected}
+            samples={fleet.samplesFor(selected.runnerId, selected.instanceId)}
+            requests={fleet.requests.filter(
+              (record) =>
+                record.runnerId === selected.runnerId &&
+                record.instanceId === selected.instanceId,
+            )}
+            onControl={handleControlInstance}
+            onUpdateConfig={handleUpdateInstanceConfig}
+            onBack={() => setSelectedKey(null)}
+            onRefresh={fleet.refresh}
+          />
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="mx-auto w-full max-w-6xl space-y-6 p-3 sm:p-4">
+    <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
+      <div className="mx-auto w-full max-w-6xl space-y-6 p-3 sm:p-4">
       {(installedInstances.length > 0 || fleet.error) && (
         <section aria-label="Strata Local LLM Fleet" className="space-y-3">
           <div className="flex items-center gap-2">
@@ -296,6 +299,7 @@ export function FleetView({
         onUpdateRunnerToken={onUpdateRunnerToken}
         onDeleteRunnerToken={onDeleteRunnerToken}
       />
+      </div>
     </div>
   );
 }
