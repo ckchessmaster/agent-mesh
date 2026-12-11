@@ -17,6 +17,17 @@ const DROPPED_REQUEST_HEADERS = new Set([
   'content-length',
 ]);
 
+const DROPPED_RESPONSE_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'upgrade',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailers',
+]);
+
 export interface StrataProxySendFn {
   (message: Record<string, unknown>): void;
 }
@@ -149,79 +160,89 @@ export class StrataProxyHandler {
 
     let response: Response;
     try {
-      response = await this.fetchImpl(`http://127.0.0.1:${endpoint.port}${path}`, {
+      try {
+        response = await this.fetchImpl(`http://127.0.0.1:${endpoint.port}${path}`, {
+          method,
+          headers,
+          ...(body ? { body } : {}),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      const hasContentEncoding = Boolean(response.headers.get('content-encoding'));
+      const responseHeaders: Record<string, string> = {};
+      response.headers.forEach((value, key) => {
+        const lower = key.toLowerCase();
+        if (DROPPED_RESPONSE_HEADERS.has(lower)) return;
+        // fetch() transparently decompresses encoded bodies, so content-encoding
+        // and the compressed content-length would corrupt downstream framing.
+        if (hasContentEncoding && (lower === 'content-encoding' || lower === 'content-length')) {
+          return;
+        }
+        responseHeaders[key] = value;
+      });
+
+      this.send({
+        type: 'strata_http_response_head',
+        runnerId: this.runnerId,
+        requestId,
+        instanceId,
+        status: response.status,
+        headers: responseHeaders,
+      });
+
+      const usage = this.createUsageTracker();
+      const isSse = (responseHeaders['content-type'] ?? '').includes('text/event-stream');
+
+      if (response.body) {
+        const reader = response.body.getReader();
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              if (isSse) {
+                usage.consume(new TextDecoder().decode(value, { stream: true }));
+              }
+              this.send({
+                type: 'strata_http_response_chunk',
+                runnerId: this.runnerId,
+                requestId,
+                chunkBase64: Buffer.from(value).toString('base64'),
+              });
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      }
+
+      const durationMs = Math.max(0, this.nowImpl() - startedAtMs);
+      const record = usage.toRecord({
+        requestId,
+        instanceId,
+        runnerId: this.runnerId,
         method,
-        headers,
-        ...(body ? { body } : {}),
-        signal: controller.signal,
+        path,
+        startedAtMs,
+        durationMs,
+        httpStatus: response.status,
+      });
+
+      this.send({
+        type: 'strata_http_response_end',
+        runnerId: this.runnerId,
+        requestId,
+        instanceId,
+        durationMs,
+        record,
+        error: null,
       });
     } finally {
-      clearTimeout(timeout);
+      this.inFlight.delete(requestId);
     }
-
-    const responseHeaders: Record<string, string> = {};
-    response.headers.forEach((value, key) => {
-      responseHeaders[key] = value;
-    });
-
-    this.send({
-      type: 'strata_http_response_head',
-      runnerId: this.runnerId,
-      requestId,
-      instanceId,
-      status: response.status,
-      headers: responseHeaders,
-    });
-
-    const usage = this.createUsageTracker();
-    const isSse = (responseHeaders['content-type'] ?? '').includes('text/event-stream');
-    let totalBytes = 0;
-
-    if (response.body) {
-      const reader = response.body.getReader();
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            totalBytes += value.byteLength;
-            if (isSse) {
-              usage.consume(new TextDecoder().decode(value, { stream: true }));
-            }
-            this.send({
-              type: 'strata_http_response_chunk',
-              runnerId: this.runnerId,
-              requestId,
-              chunkBase64: Buffer.from(value).toString('base64'),
-            });
-          }
-        }
-      } finally {
-        reader.releaseLock();
-      }
-    }
-
-    const durationMs = Math.max(0, this.nowImpl() - startedAtMs);
-    const record = usage.toRecord({
-      requestId,
-      instanceId,
-      runnerId: this.runnerId,
-      method,
-      path,
-      startedAtMs,
-      durationMs,
-      httpStatus: response.status,
-    });
-
-    this.send({
-      type: 'strata_http_response_end',
-      runnerId: this.runnerId,
-      requestId,
-      instanceId,
-      durationMs,
-      record,
-      error: null,
-    });
   }
 
   private createUsageTracker() {
@@ -233,7 +254,34 @@ export class StrataProxyHandler {
       firstTokenAtMs: null,
       lastTokenAtMs: null,
     };
+    let model: string | null = null;
     let lineBuffer = '';
+
+    const applyAnthropicUsage = (usageObj: Record<string, unknown>, now: number) => {
+      const inputBase = typeof usageObj.input_tokens === 'number' ? usageObj.input_tokens : 0;
+      const cacheCreate =
+        typeof usageObj.cache_creation_input_tokens === 'number'
+          ? usageObj.cache_creation_input_tokens
+          : 0;
+      const cacheRead =
+        typeof usageObj.cache_read_input_tokens === 'number'
+          ? usageObj.cache_read_input_tokens
+          : 0;
+      const totalInput = inputBase + cacheCreate + cacheRead;
+      if (totalInput > 0) {
+        snapshot.promptTokens = totalInput;
+      }
+      if (cacheRead > 0) {
+        snapshot.cachedPromptTokens = cacheRead;
+      }
+      if (typeof usageObj.output_tokens === 'number' && usageObj.output_tokens > 0) {
+        snapshot.outputTokens = usageObj.output_tokens;
+        if (snapshot.firstTokenAtMs === null) {
+          snapshot.firstTokenAtMs = now;
+        }
+        snapshot.lastTokenAtMs = now;
+      }
+    };
 
     return {
       consume(text: string): void {
@@ -246,9 +294,28 @@ export class StrataProxyHandler {
           if (!payload || payload === '[DONE]') continue;
           try {
             const parsed = JSON.parse(payload) as Record<string, unknown>;
+            const now = nowImpl();
+            if (typeof parsed.model === 'string' && parsed.model) {
+              model = parsed.model;
+            }
+            const msg = parsed.message as Record<string, unknown> | undefined;
+            if (msg) {
+              if (typeof msg.model === 'string' && msg.model) {
+                model = msg.model;
+              }
+              const msgUsage = msg.usage as Record<string, unknown> | undefined;
+              if (msgUsage) {
+                applyAnthropicUsage(msgUsage, now);
+              }
+            }
+            if (parsed.type === 'content_block_delta') {
+              if (snapshot.firstTokenAtMs === null) {
+                snapshot.firstTokenAtMs = now;
+              }
+              snapshot.lastTokenAtMs = now;
+            }
             const usage = parsed.usage as Record<string, unknown> | undefined;
             if (!usage) continue;
-            const now = nowImpl();
             if (typeof usage.prompt_tokens === 'number') {
               snapshot.promptTokens = usage.prompt_tokens;
             }
@@ -262,6 +329,14 @@ export class StrataProxyHandler {
                 snapshot.firstTokenAtMs = now;
               }
               snapshot.lastTokenAtMs = now;
+            }
+            if (
+              typeof usage.input_tokens === 'number' ||
+              typeof usage.output_tokens === 'number' ||
+              typeof usage.cache_read_input_tokens === 'number' ||
+              typeof usage.cache_creation_input_tokens === 'number'
+            ) {
+              applyAnthropicUsage(usage, now);
             }
           } catch {
             // Non-JSON SSE payloads (comment frames, partial events) are ignored.
@@ -310,6 +385,7 @@ export class StrataProxyHandler {
           runnerId: input.runnerId,
           method: input.method,
           path: input.path,
+          ...(model ? { model } : {}),
           startedAt: new Date(input.startedAtMs).toISOString(),
           finishedAt: new Date(input.startedAtMs + input.durationMs).toISOString(),
           durationMs: input.durationMs,

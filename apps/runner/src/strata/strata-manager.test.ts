@@ -12,6 +12,7 @@ function makeFixtures(overrides: {
   ssStdout?: string;
   loopbackHealthOk?: boolean;
   lanHealthOk?: boolean;
+  healthMaxContext?: number;
   modelsOk?: boolean;
   modelsRequireAuth?: boolean;
   modelId?: string;
@@ -224,14 +225,34 @@ function makeFixtures(overrides: {
       fetchCalls.push({ url, auth: headers.Authorization });
 
       if (url === 'http://127.0.0.1:8080/health') {
-        return new Response(loopbackHealthOk ? '{"status":"ok"}' : 'down', {
-          status: loopbackHealthOk ? 200 : 503,
-        });
+        return new Response(
+          loopbackHealthOk
+            ? JSON.stringify({
+                status: 'ok',
+                ...(overrides.healthMaxContext !== undefined
+                  ? { max_context: overrides.healthMaxContext }
+                  : {}),
+              })
+            : 'down',
+          {
+            status: loopbackHealthOk ? 200 : 503,
+          },
+        );
       }
       if (url === 'http://192.168.20.159:8080/health') {
-        return new Response(lanHealthOk ? '{"status":"ok"}' : 'down', {
-          status: lanHealthOk ? 200 : 503,
-        });
+        return new Response(
+          lanHealthOk
+            ? JSON.stringify({
+                status: 'ok',
+                ...(overrides.healthMaxContext !== undefined
+                  ? { max_context: overrides.healthMaxContext }
+                  : {}),
+              })
+            : 'down',
+          {
+            status: lanHealthOk ? 200 : 503,
+          },
+        );
       }
       if (url.endsWith('/v1/models')) {
         if (overrides.modelsRequireAuth && !headers.Authorization) {
@@ -501,5 +522,27 @@ describe('StrataManager', () => {
     expect(cleared.ok).toBe(true);
     expect(cleared.status.configuredModel).toBeNull();
     expect(cleared.status.configuredContextTokens).toBeNull();
+  });
+
+  it('prefers live /health max_context over stale install context when running', async () => {
+    const fx = makeFixtures({
+      netstatStdout: '  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       4242\n',
+      loopbackHealthOk: true,
+      lanHealthOk: true,
+      modelsOk: true,
+      healthMaxContext: 262144,
+      envOverrides: { RUNNER_STRATA_ACCESS: 'lan' },
+      files: {
+        'C:\\Users\\chris\\AppData\\Local\\Strata\\install\\strata-qwen4-35b-a3b.json':
+          JSON.stringify({
+            model: 'qwen4-35b-a3b-gsq-rco-iq2_s',
+            args_written: ['--max-context', '131072'],
+          }),
+      },
+    });
+
+    const status = await fx.manager.getStatus();
+    expect(status.state).toBe('running');
+    expect(status.contextTokens).toBe(262144);
   });
 });

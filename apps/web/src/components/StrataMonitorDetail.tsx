@@ -35,8 +35,19 @@ function Sparkline({
   color: string;
 }) {
   const nums = values.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
-  if (nums.length < 2) {
+  if (nums.length === 0) {
     return <div className="h-8 text-[10px] text-[var(--text-muted)]">collecting…</div>;
+  }
+  const latest = nums[nums.length - 1] ?? 0;
+  if (nums.length === 1) {
+    return (
+      <div className="flex h-8 items-end justify-between gap-2">
+        <span className="text-[10px] text-[var(--text-muted)]">collecting…</span>
+        <span className="shrink-0 font-mono text-[11px] font-semibold text-[var(--text-primary)]">
+          {latest >= 100 ? Math.round(latest) : latest.toFixed(1)}
+        </span>
+      </div>
+    );
   }
   const min = Math.min(...nums);
   const max = Math.max(...nums);
@@ -52,7 +63,6 @@ function Sparkline({
     })
     .filter((p): p is string => p !== null)
     .join(' ');
-  const latest = nums[nums.length - 1] ?? 0;
   return (
     <div className="flex items-end gap-2">
       <svg viewBox={`0 0 ${width} ${height}`} className="h-8 w-full" preserveAspectRatio="none">
@@ -97,14 +107,15 @@ function MetricCard({
 }
 
 function ContextDonut({ used, total }: { used: number | null; total: number | null }) {
-  if (used == null || total == null || total <= 0) {
+  if (total == null || total <= 0) {
     return (
       <div className="flex h-24 items-center justify-center text-[10px] text-[var(--text-muted)]">
         no context data
       </div>
     );
   }
-  const pct = Math.min(1, used / total);
+  const effectiveUsed = used ?? 0;
+  const pct = Math.min(1, effectiveUsed / total);
   const radius = 36;
   const circumference = 2 * Math.PI * radius;
   return (
@@ -133,7 +144,7 @@ function ContextDonut({ used, total }: { used: number | null; total: number | nu
           {Math.round(pct * 100)}%
         </text>
         <text x="48" y="62" textAnchor="middle" className="fill-[var(--text-muted)]" fontSize="9">
-          {(used / 1024).toFixed(0)}k / {(total / 1024).toFixed(0)}k
+          {(effectiveUsed / 1024).toFixed(0)}k / {(total / 1024).toFixed(0)}k
         </text>
       </svg>
       <span className="mt-1 text-[10px] text-[var(--text-muted)]">Context Fill</span>
@@ -277,8 +288,13 @@ export function StrataMonitorDetail({
       <div className="grid grid-cols-1 gap-2 lg:grid-cols-3">
         <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
           <ContextDonut
-            used={latest?.contextTokens ?? instance.contextTokens ?? null}
-            total={latest?.contextWindowTokens ?? instance.expectedContextTokens ?? null}
+            used={latest?.contextTokens ?? null}
+            total={
+              latest?.contextWindowTokens ??
+              instance.contextTokens ??
+              instance.expectedContextTokens ??
+              null
+            }
           />
         </div>
         <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 lg:col-span-2">
