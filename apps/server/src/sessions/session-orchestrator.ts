@@ -2920,7 +2920,7 @@ export class SessionOrchestrator {
         continue;
       }
 
-      // Failed turn -> classify for automatic 503/429 failover
+      // Failed turn -> classify for automatic 503/429 failover (or runner-scoped model_unavailable)
       const failureTime = this.getNow();
       const failureInput = {
         httpStatus: result.httpStatus,
@@ -2928,11 +2928,22 @@ export class SessionOrchestrator {
         errorMessage: result.error,
       };
       const failureKind = classifyProviderFailure(failureInput);
-      const recorded = await this.deps.quotaHealth.recordFailure(
-        provider,
-        failureInput,
-        failureTime,
-      );
+      const isRunnerModelUnavailable = result.errorCode === 'model_unavailable';
+      const recorded = isRunnerModelUnavailable
+        ? {
+            kind: failureKind,
+            failoverEligible: true,
+            cooldownSeconds: 0,
+            cooldownUntil: null,
+            healthState: provider.healthState,
+            outcome: 'error' as const,
+            consecutive503Count: this.deps.quotaHealth.getConsecutive503Count(provider.id),
+          }
+        : await this.deps.quotaHealth.recordFailure(
+            provider,
+            failureInput,
+            failureTime,
+          );
 
       const failedContext = this.resolveContextUsageFields(
         effectiveModel,

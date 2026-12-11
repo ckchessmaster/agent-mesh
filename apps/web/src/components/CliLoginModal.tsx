@@ -50,6 +50,7 @@ export interface CliLoginModalProps {
   companionId?: string;
   companionName?: string;
   cliProfile?: string;
+  runnerId?: string;
   reauthenticate?: boolean;
   onClose: () => void;
   onCompleted: () => void;
@@ -273,6 +274,7 @@ export function CliLoginModal({
   companionId,
   companionName,
   cliProfile,
+  runnerId,
   reauthenticate,
   onClose,
   onCompleted,
@@ -467,6 +469,7 @@ export function CliLoginModal({
         ? { target: 'companion' as const, ...(companionId ? { companionId } : {}) }
         : { harness }),
       cliProfile,
+      ...(runnerId ? { runnerId } : {}),
       reauthenticate,
       cols: initialCols,
       rows: initialRows,
@@ -564,7 +567,7 @@ export function CliLoginModal({
         // ignore
       }
     };
-  }, [target, companionId, harness, cliProfile, reauthenticate, sessionNonce, sendResize]);
+  }, [target, companionId, harness, cliProfile, runnerId, reauthenticate, sessionNonce, sendResize]);
 
   useEffect(() => {
     const el = fallbackPreRef.current;
@@ -656,6 +659,11 @@ export function CliLoginModal({
                 {cliProfile?.trim() && (
                   <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                     profile: {cliProfile.trim()}
+                  </span>
+                )}
+                {runnerId?.trim() && (
+                  <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                    runner: {runnerId.trim()}
                   </span>
                 )}
               </div>

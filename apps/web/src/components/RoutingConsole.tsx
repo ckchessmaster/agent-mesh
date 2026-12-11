@@ -55,6 +55,7 @@ import type {
   ProviderQuotaWindow,
   ProviderStatusItem,
   RoutingPolicyDto,
+  RunnerDto,
   StrataInstanceDto,
   UpdateCliCompanionInput,
   UpdateProviderInput,
@@ -111,6 +112,8 @@ export interface RoutingConsoleProps {
   initialCompanions?: CliCompanionDto[];
   /** Navigate to the top-level Fleet view (Strata fleet & runners). */
   onOpenFleet?: () => void;
+  /** Connected runners (for per-runner CLI authentication inspection & login). */
+  runners?: RunnerDto[];
 }
 
 const HARNESS_LABELS: Record<HarnessType, string> = {
@@ -181,7 +184,7 @@ export function resolveCliAuthBadge(
       badgeClass: 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400',
       canSignIn: true,
       isAuthenticated: true,
-      detail: entry.authMethod ?? entry.detail ?? null,
+      detail: entry.detail ?? entry.authMethod ?? null,
     };
   }
 
@@ -231,6 +234,7 @@ export function RoutingConsole({
   initialCliAuthStatus = null,
   initialCompanions = [],
   onOpenFleet,
+  runners = [],
 }: RoutingConsoleProps) {
   const [usageDays, setUsageDays] = useState<number>(7);
   const [usage, setUsage] = useState<UsageRollupResult | null>(null);
@@ -245,12 +249,16 @@ export function RoutingConsole({
     initialCliAuthStatus,
   );
   const [cliAuthLoading, setCliAuthLoading] = useState(initialCliAuthStatus === null);
+  const [selectedAuthRunnerId, setSelectedAuthRunnerId] = useState<string | undefined>(
+    initialCliAuthStatus?.runnerId ?? undefined,
+  );
   const [cliLoginTarget, setCliLoginTarget] = useState<{
     target?: 'harness' | 'companion';
     harness?: HarnessType;
     companionId?: string;
     companionName?: string;
     cliProfile?: string;
+    runnerId?: string;
     reauthenticate?: boolean;
   } | null>(null);
   const [cliAuthRevision, setCliAuthRevision] = useState(0);
@@ -320,21 +328,29 @@ export function RoutingConsole({
     }
   }, []);
 
-  const loadCliAuthStatus = useCallback(async () => {
-    setCliAuthLoading(true);
-    try {
-      const res = await apiClient.getCliAuthStatus();
-      setCliAuthStatus(res);
-    } catch (err) {
-      setCliAuthStatus({
-        runnerOnline: false,
-        statuses: [],
-        error: err instanceof Error ? err.message : 'Failed to check CLI auth status',
-      });
-    } finally {
-      setCliAuthLoading(false);
-    }
-  }, []);
+  const loadCliAuthStatus = useCallback(
+    async (runnerIdOverride?: string) => {
+      const targetRunnerId =
+        runnerIdOverride !== undefined ? runnerIdOverride : selectedAuthRunnerId;
+      setCliAuthLoading(true);
+      try {
+        const res = await apiClient.getCliAuthStatus(undefined, targetRunnerId);
+        setCliAuthStatus(res);
+        if (!targetRunnerId && res.runnerId) {
+          setSelectedAuthRunnerId(res.runnerId);
+        }
+      } catch (err) {
+        setCliAuthStatus({
+          runnerOnline: false,
+          statuses: [],
+          error: err instanceof Error ? err.message : 'Failed to check CLI auth status',
+        });
+      } finally {
+        setCliAuthLoading(false);
+      }
+    },
+    [selectedAuthRunnerId],
+  );
 
   useEffect(() => {
     let active = true;
@@ -342,11 +358,14 @@ export function RoutingConsole({
       setCliAuthLoading(true);
       try {
         const [authRes, compList] = await Promise.all([
-          apiClient.getCliAuthStatus(),
+          apiClient.getCliAuthStatus(undefined, selectedAuthRunnerId),
           apiClient.listCompanions().catch(() => null),
         ]);
         if (active) {
           setCliAuthStatus(authRes);
+          if (!selectedAuthRunnerId && authRes.runnerId) {
+            setSelectedAuthRunnerId(authRes.runnerId);
+          }
           if (compList) setCompanions(compList);
         }
       } catch (err) {
@@ -783,6 +802,43 @@ export function RoutingConsole({
             </div>
           </div>
 
+          {runners.length > 1 && (
+            <div
+              className="mb-3 flex flex-wrap items-center gap-1.5"
+              role="group"
+              aria-label="Target runner for CLI authentication"
+            >
+              <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                Runner:
+              </span>
+              {runners.map((runner) => {
+                const activeRunnerId =
+                  selectedAuthRunnerId ?? cliAuthStatus?.runnerId ?? runners[0]?.runnerId;
+                const isSelected = runner.runnerId === activeRunnerId;
+                return (
+                  <button
+                    key={runner.runnerId}
+                    type="button"
+                    onClick={() => {
+                      setSelectedAuthRunnerId(runner.runnerId);
+                      void loadCliAuthStatus(runner.runnerId);
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                      isSelected
+                        ? 'border-indigo-600/45 dark:border-indigo-500/45 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <span>{runner.runnerId}</span>
+                    <span className="rounded bg-[var(--bg-surface)] px-1 py-0.5 font-mono text-[9px] text-[var(--text-muted)]">
+                      {runner.platform}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {companionInstallNotice && (
             <div
               className={`mb-3 flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
@@ -842,6 +898,7 @@ export function RoutingConsole({
                       setCliLoginTarget({
                         target: 'harness',
                         harness,
+                        runnerId: selectedAuthRunnerId ?? cliAuthStatus?.runnerId ?? undefined,
                         reauthenticate: info.isAuthenticated,
                       })
                     }
@@ -973,6 +1030,7 @@ export function RoutingConsole({
                               target: 'companion',
                               companionId: db?.id ?? st?.id,
                               companionName: displayName,
+                              runnerId: selectedAuthRunnerId ?? cliAuthStatus?.runnerId ?? undefined,
                               reauthenticate: isAuthed,
                             })
                           }
@@ -2108,9 +2166,20 @@ export function RoutingConsole({
           cliAuthStatus={cliAuthStatus}
           cliAuthLoading={cliAuthLoading}
           cliAuthRevision={cliAuthRevision}
-          onOpenCliLogin={(harness, cliProfile) => setCliLoginTarget({ harness, cliProfile })}
+          onOpenCliLogin={(harness, cliProfile) =>
+            setCliLoginTarget({
+              harness,
+              cliProfile,
+              runnerId: selectedAuthRunnerId ?? cliAuthStatus?.runnerId ?? undefined,
+            })
+          }
           onOpenCompanionLogin={(id, name) =>
-            setCliLoginTarget({ target: 'companion', companionId: id, companionName: name })
+            setCliLoginTarget({
+              target: 'companion',
+              companionId: id,
+              companionName: name,
+              runnerId: selectedAuthRunnerId ?? cliAuthStatus?.runnerId ?? undefined,
+            })
           }
           onClose={() => setProviderModalOpen(false)}
           onSaved={async () => {
@@ -2140,6 +2209,7 @@ export function RoutingConsole({
           companionId={cliLoginTarget.companionId}
           companionName={cliLoginTarget.companionName}
           cliProfile={cliLoginTarget.cliProfile}
+          runnerId={cliLoginTarget.runnerId}
           reauthenticate={cliLoginTarget.reauthenticate}
           onClose={handleCliLoginClosed}
           onCompleted={() => void handleCliLoginCompleted()}

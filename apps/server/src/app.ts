@@ -268,6 +268,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
           RUNNER_MEMORY_PUBLIC_PATH,
           // Strata inference proxy: guarded by scoped HMAC proxy tokens.
           RUNNER_STRATA_PROXY_PUBLIC_PATH,
+          // Runner startup telemetry: guarded directly by RUNNER_SHARED_SECRET / RUNNER_TOKENS.
+          '/api/runners/startup-status',
         ],
       },
     );

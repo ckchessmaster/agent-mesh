@@ -257,6 +257,19 @@ export function classifyHarnessError(
     };
   }
 
+  // 5d. Model unavailable on this runner/account (eligible for runner-scoped failover)
+  if (
+    /\bmodel\s+(?:"[^"]+"|'[^']+'|[^\s]+)\s+(?:is\s+)?not\s+available\b/i.test(combined) ||
+    /\bunknown\s+model\b/i.test(combined)
+  ) {
+    return {
+      errorCode: 'model_unavailable',
+      httpStatus: 400,
+      retryable: true,
+      message,
+    };
+  }
+
   // 6. Generic process error
   return {
     errorCode: 'process_error',

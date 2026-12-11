@@ -23,6 +23,7 @@ import type {
   RoutingPolicyDto,
   RunnerDto,
   RunnerReleaseInfo,
+  RunnerStartupStatus,
   RunnerTokenDto,
   SessionArtifactDto,
   SessionDto,
@@ -181,6 +182,7 @@ function WorkspaceShell() {
   // Providers & Routing policy
   const [providerStatuses, setProviderStatuses] = useState<ProviderStatusItem[]>([]);
   const [runners, setRunners] = useState<RunnerDto[]>([]);
+  const [bootingRunners, setBootingRunners] = useState<RunnerStartupStatus[]>([]);
   const [latestRunnerRelease, setLatestRunnerRelease] = useState<RunnerReleaseInfo | null>(null);
   const [pendingRestartRunners, setPendingRestartRunners] = useState<Record<string, number>>({});
   const [runnerTokens, setRunnerTokens] = useState<RunnerTokenDto[]>([]);
@@ -270,12 +272,13 @@ function WorkspaceShell() {
 
   const refreshRunners = useCallback(async () => {
     try {
-      const [list, tokens, releaseRes] = await Promise.all([
-        apiClient.listRunners(),
+      const [status, tokens, releaseRes] = await Promise.all([
+        apiClient.listRunnersWithStatus(),
         apiClient.listRunnerTokens().catch(() => null),
         apiClient.getLatestRunnerRelease(true).catch(() => null),
       ]);
-      setRunners(list);
+      setRunners(status.runners);
+      setBootingRunners(status.bootingRunners);
       if (tokens) {
         setRunnerTokens(tokens);
       }
@@ -365,9 +368,11 @@ function WorkspaceShell() {
     ]);
     const timer = window.setInterval(() => {
       void apiClient
-        .listRunners()
-        .then((list) => {
+        .listRunnersWithStatus()
+        .then((status) => {
+          const list = status.runners;
           setRunners(list);
+          setBootingRunners(status.bootingRunners);
           const now = Date.now();
           const byId = new Map(list.map((r) => [r.runnerId, r]));
           setPendingRestartRunners((prev) => {
@@ -392,6 +397,25 @@ function WorkspaceShell() {
     }, 2_000);
     return () => window.clearInterval(timer);
   }, [hasActiveRunnerUpdate]);
+
+  const shouldPollBootingRunners =
+    bootingRunners.length > 0 ||
+    (activeView === 'fleet' && !runners.some((r) => r.role === 'pooled'));
+
+  // Poll /api/runners every 3s while a runner is booting or while viewing Fleet with no pooled runner online
+  useEffect(() => {
+    if (!shouldPollBootingRunners || hasActiveRunnerUpdate) return;
+    const timer = window.setInterval(() => {
+      void apiClient
+        .listRunnersWithStatus()
+        .then((status) => {
+          setRunners(status.runners);
+          setBootingRunners(status.bootingRunners);
+        })
+        .catch(() => {});
+    }, 3_000);
+    return () => window.clearInterval(timer);
+  }, [shouldPollBootingRunners, hasActiveRunnerUpdate]);
 
   const handleCreateRunnerToken = useCallback(async (name: string) => {
     const created = await apiClient.createRunnerToken(name);
@@ -437,18 +461,19 @@ function WorkspaceShell() {
   }, [runners]);
 
   const refreshRoutingAndProviders = useCallback(async (refreshBalance = false) => {
-    const [statusResult, policyResult, runnersResult, tokensResult, releaseResult] =
-      await Promise.allSettled([
-        apiClient.getProvidersStatus({ refreshBalance }),
-        apiClient.getRoutingPolicy(),
-        apiClient.listRunners(),
-        apiClient.listRunnerTokens(),
-        apiClient.getLatestRunnerRelease(false),
-      ]);
+      const [statusResult, policyResult, runnersResult, tokensResult, releaseResult] =
+        await Promise.allSettled([
+          apiClient.getProvidersStatus({ refreshBalance }),
+          apiClient.getRoutingPolicy(),
+          apiClient.listRunnersWithStatus(),
+          apiClient.listRunnerTokens(),
+          apiClient.getLatestRunnerRelease(false),
+        ]);
 
-    if (runnersResult.status === 'fulfilled') {
-      setRunners(runnersResult.value);
-    }
+      if (runnersResult.status === 'fulfilled') {
+        setRunners(runnersResult.value.runners);
+        setBootingRunners(runnersResult.value.bootingRunners);
+      }
     if (tokensResult.status === 'fulfilled') {
       setRunnerTokens(tokensResult.value);
     }
@@ -1356,6 +1381,7 @@ function WorkspaceShell() {
         {activeView === 'fleet' ? (
           <FleetView
             runners={runners}
+            bootingRunners={bootingRunners}
             latestRunnerRelease={latestRunnerRelease}
             onToggleRunnerAccepting={handleToggleRunnerAccepting}
             onTriggerRunnerUpdate={handleTriggerRunnerUpdate}
@@ -1388,6 +1414,7 @@ function WorkspaceShell() {
             githubPats={githubPats}
             onRefreshGitHubPats={refreshGitHubPats}
             onOpenFleet={() => setActiveView('fleet')}
+            runners={runners}
           />
         ) : activeView === 'skills' ? (
           <SkillsView

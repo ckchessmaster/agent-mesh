@@ -19,6 +19,72 @@ git config --global --add safe.directory '*' 2>/dev/null || true
 
 STATE_DIRS=(.gemini .copilot .claude .codex .aip .config)
 
+BOOT_START_EPOCH="$(date +%s)"
+BOOT_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+log_step() {
+    local now_epoch elapsed
+    now_epoch="$(date +%s)"
+    elapsed=$((now_epoch - BOOT_START_EPOCH))
+    echo "[entrypoint +${elapsed}s] $*"
+}
+
+resolve_startup_status_url() {
+    local ws_url="${SERVER_WS_URL:-}"
+    [[ -n "$ws_url" ]] || return 1
+    local http_url="$ws_url"
+    http_url="${http_url%%\?*}"
+    http_url="${http_url%%\#*}"
+    if [[ "$http_url" == wss://* ]]; then
+        http_url="https://${http_url#wss://}"
+    elif [[ "$http_url" == ws://* ]]; then
+        http_url="http://${http_url#ws://}"
+    elif [[ "$http_url" != http://* && "$http_url" != https://* ]]; then
+        return 1
+    fi
+    http_url="${http_url%/}"
+    http_url="${http_url%/ws/runner}"
+    printf '%s/api/runners/startup-status' "$http_url"
+}
+
+report_startup_stage() {
+    local stage="$1"
+    local detail="$2"
+    local progress_pct="$3"
+    local status_url
+    status_url="$(resolve_startup_status_url)" || return 0
+    command -v curl >/dev/null 2>&1 || return 0
+
+    local rid="${RUNNER_ID:-$(hostname 2>/dev/null || echo runner)}"
+    local host_name="${HOSTNAME:-$(hostname 2>/dev/null || echo localhost)}"
+    local ver="${RUNNER_VERSION:-3.0.0}"
+    local token="${RUNNER_TOKEN:-${RUNNER_SHARED_SECRET:-}}"
+    local payload
+    if command -v python3 >/dev/null 2>&1; then
+        payload="$(python3 -c 'import json,sys; print(json.dumps({"runnerId":sys.argv[1],"stage":sys.argv[2],"detail":sys.argv[3],"progressPct":int(sys.argv[4]),"hostname":sys.argv[5],"version":sys.argv[6],"startedAt":sys.argv[7]}))' \
+            "$rid" "$stage" "$detail" "$progress_pct" "$host_name" "$ver" "$BOOT_STARTED_AT" 2>/dev/null)" || return 0
+    else
+        local safe_detail="${detail//\"/\'}"
+        payload="{\"runnerId\":\"${rid}\",\"stage\":\"${stage}\",\"detail\":\"${safe_detail}\",\"progressPct\":${progress_pct},\"hostname\":\"${host_name}\",\"version\":\"${ver}\",\"startedAt\":\"${BOOT_STARTED_AT}\"}"
+    fi
+
+    (
+        if [[ -n "$token" ]]; then
+            curl -fsS --max-time 2 -X POST "$status_url" \
+                -H "Content-Type: application/json" \
+                -H "Authorization: Bearer ${token}" \
+                -d "$payload" >/dev/null 2>&1 || true
+        else
+            curl -fsS --max-time 2 -X POST "$status_url" \
+                -H "Content-Type: application/json" \
+                -d "$payload" >/dev/null 2>&1 || true
+        fi
+    ) &
+}
+
+log_step "Booting runner ${RUNNER_ID:-$(hostname 2>/dev/null || echo runner)} (${RUNNER_VERSION:-unknown})"
+report_startup_stage "initializing" "Preparing persistent state directories" 10
+
 # 1. Prepare persistent state directories under $STATE_ROOT with restricted permissions
 chmod 700 "$STATE_ROOT" 2>/dev/null || true
 for d in "${STATE_DIRS[@]}"; do
@@ -168,7 +234,10 @@ for root, dirs, files in os.walk(target_dir):
 PY
 }
 
-# 2. Ensure /root/<dir> are real directories (never stale symlinks) and restore persistent state
+# 2. Link heavy persistent conversation/session subdirs directly onto $STATE_ROOT FIRST
+# so startup state restore skips them and never copies hundreds of MB of session history.
+log_step "Linking persistent session directories onto ${STATE_ROOT}..."
+report_startup_stage "linking_state" "Linking persistent session directories" 20
 mkdir -p /root/.agentmesh /root/.local/bin
 chmod 700 /root/.agentmesh 2>/dev/null || true
 
@@ -178,14 +247,8 @@ for d in "${STATE_DIRS[@]}"; do
     fi
     mkdir -p "/root/${d}"
     chmod 700 "/root/${d}" 2>/dev/null || true
-    if [[ -d "${STATE_ROOT}/${d}" ]]; then
-        cp -a "${STATE_ROOT}/${d}/." "/root/${d}/" 2>/dev/null || true
-    fi
-    quarantine_corrupt_sqlite_dbs "/root/${d}" "${STATE_ROOT}/${d}" || true
 done
 
-# 2b. Symlink CLI conversation/session directories directly onto $STATE_ROOT so
-# active conversation writes hit the persistent PVC immediately (not every 60s).
 link_persistent_subdir() {
     local src_dir="$1"
     local dst_dir="$2"
@@ -215,10 +278,94 @@ link_persistent_subdir /root/.claude/projects "${STATE_ROOT}/.claude/projects"
 link_persistent_subdir /root/.codex/sessions "${STATE_ROOT}/.codex/sessions"
 link_persistent_subdir /root/.copilot/session-state "${STATE_ROOT}/.copilot/session-state"
 
-if [[ -d "${STATE_ROOT}/.local/bin" ]]; then
-    cp -a "${STATE_ROOT}/.local/bin/." /root/.local/bin/ 2>/dev/null || true
-    chmod 755 /root/.local/bin/* 2>/dev/null || true
-fi
+# 2b. Fast single-pass restore of small CLI auth/config files (skipping symlinked session
+# subdirs and ephemeral bloat directories such as tmp/.tmp/logs/crashes/cache/corrupt-backups).
+log_step "Restoring CLI auth and config files..."
+report_startup_stage "restoring_state" "Restoring CLI auth and config files" 45
+
+restore_runner_state() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$STATE_ROOT" "/root" "${STATE_DIRS[@]}" <<'PY' || true
+import os
+import shutil
+import sys
+
+state_root = sys.argv[1]
+home_root = sys.argv[2]
+state_dirs = sys.argv[3:]
+skip_dirs = {
+    "tmp",
+    ".tmp",
+    "logs",
+    "log",
+    "crashes",
+    "cache",
+    "corrupt-backups",
+    "shell-snapshots",
+    "shell_snapshots",
+    "backups",
+}
+
+def restore_tree(src_root, dst_root, chmod_exec=False):
+    if not os.path.isdir(src_root) or os.path.islink(dst_root):
+        return
+    os.makedirs(dst_root, exist_ok=True)
+    for current_root, dirs, files in os.walk(src_root, followlinks=False):
+        rel_root = os.path.relpath(current_root, src_root)
+        dst_dir = dst_root if rel_root == "." else os.path.join(dst_root, rel_root)
+        if os.path.islink(dst_dir):
+            dirs[:] = []
+            continue
+        os.makedirs(dst_dir, exist_ok=True)
+
+        kept_dirs = []
+        for d in dirs:
+            if d in skip_dirs:
+                continue
+            src_sub = os.path.join(current_root, d)
+            dst_sub = os.path.join(dst_dir, d)
+            if os.path.islink(src_sub) or os.path.islink(dst_sub):
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for fname in files:
+            if ".tmp." in fname:
+                continue
+            src_file = os.path.join(current_root, fname)
+            dst_file = os.path.join(dst_dir, fname)
+            if os.path.islink(src_file) or os.path.islink(dst_file):
+                continue
+            try:
+                shutil.copy2(src_file, dst_file)
+                if chmod_exec:
+                    os.chmod(dst_file, 0o755)
+            except OSError:
+                pass
+
+for d in state_dirs:
+    restore_tree(os.path.join(state_root, d), os.path.join(home_root, d))
+
+restore_tree(os.path.join(state_root, ".local", "bin"), os.path.join(home_root, ".local", "bin"), chmod_exec=True)
+PY
+    else
+        for d in "${STATE_DIRS[@]}"; do
+            if [[ -d "${STATE_ROOT}/${d}" ]]; then
+                cp -a "${STATE_ROOT}/${d}/." "/root/${d}/" 2>/dev/null || true
+            fi
+        done
+        if [[ -d "${STATE_ROOT}/.local/bin" ]]; then
+            cp -a "${STATE_ROOT}/.local/bin/." /root/.local/bin/ 2>/dev/null || true
+            chmod 755 /root/.local/bin/* 2>/dev/null || true
+        fi
+    fi
+}
+
+restore_runner_state
+
+for d in "${STATE_DIRS[@]}"; do
+    quarantine_corrupt_sqlite_dbs "/root/${d}" "${STATE_ROOT}/${d}" || true
+done
 
 # 3. Seed Google AI Pro (agy) OAuth token if mounted or provided via environment
 if [[ -f /etc/agentmesh-creds/antigravity-oauth-token && ! -s /root/.gemini/antigravity-cli/antigravity-oauth-token ]]; then
@@ -284,78 +431,144 @@ if [[ -n "${GIT_AUTHOR_EMAIL:-}" ]]; then
     git config --global user.email "$GIT_AUTHOR_EMAIL" 2>/dev/null || true
 fi
 
-# 6. Helper to sync /root CLI auth state back to persistent $STATE_ROOT
-sync_dir_non_symlink() {
-    local src_root="$1"
-    local dst_root="$2"
-    [[ -d "$src_root" ]] || return 0
-    mkdir -p "$dst_root"
-    (
-        shopt -s dotglob nullglob
-        for item in "$src_root"/*; do
-            [[ -L "$item" ]] && continue
-            local name
-            name="$(basename "$item")"
-            case "$name" in
-                *.tmp.*) continue ;;
-                *.sqlite-wal|*.sqlite-shm|*.sqlite-journal|*.sqlite3-wal|*.sqlite3-shm|*.sqlite3-journal|*.db-wal|*.db-shm|*.db-journal)
-                    # Never raw-copy live SQLite WAL/SHM/journal sidecars; backup_sqlite_file produces a clean single-file DB.
-                    continue
-                    ;;
-            esac
-            if [[ -d "$item" ]]; then
-                sync_dir_non_symlink "$item" "${dst_root}/${name}"
-            elif [[ -f "$item" ]]; then
-                case "$name" in
-                    *.sqlite|*.sqlite3|*.db)
-                        backup_sqlite_file "$item" "${dst_root}/${name}" || true
-                        ;;
-                    *)
-                        cp -au "$item" "$dst_root/" 2>/dev/null || true
-                        ;;
-                esac
-            fi
-        done
-    )
-    chmod 700 "$dst_root" 2>/dev/null || true
-}
-
+# 6. Helper to incrementally sync /root CLI auth state back to persistent $STATE_ROOT
 sync_runner_state() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "/root" "$STATE_ROOT" "${STATE_DIRS[@]}" <<'PY' || true
+import os
+import shutil
+import sqlite3
+import sys
+
+home_root = sys.argv[1]
+state_root = sys.argv[2]
+state_dirs = sys.argv[3:]
+skip_dirs = {
+    "tmp",
+    ".tmp",
+    "logs",
+    "log",
+    "crashes",
+    "cache",
+    "corrupt-backups",
+    "shell-snapshots",
+    "shell_snapshots",
+    "backups",
+}
+sqlite_exts = (".sqlite", ".sqlite3", ".db")
+sqlite_sidecars = (
+    ".sqlite-wal", ".sqlite-shm", ".sqlite-journal",
+    ".sqlite3-wal", ".sqlite3-shm", ".sqlite3-journal",
+    ".db-wal", ".db-shm", ".db-journal",
+)
+
+def backup_sqlite(src_db, dst_db):
+    tmp = f"{dst_db}.tmp.{os.getpid()}"
+    src_conn = None
+    try:
+        src_conn = sqlite3.connect(src_db, timeout=5.0)
+        dst_conn = sqlite3.connect(tmp)
+        try:
+            src_conn.backup(dst_conn, pages=100, sleep=0.05)
+            row = dst_conn.execute("PRAGMA quick_check").fetchone()
+            if not row or row[0] != "ok":
+                raise sqlite3.DatabaseError(f"PRAGMA quick_check failed: {row}")
+        finally:
+            dst_conn.close()
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, dst_db)
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = dst_db + suffix
+            if os.path.exists(sidecar):
+                try:
+                    os.remove(sidecar)
+                except OSError:
+                    pass
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    finally:
+        if src_conn is not None:
+            try:
+                src_conn.close()
+            except sqlite3.Error:
+                pass
+
+def sync_tree(src_root, dst_root):
+    if not os.path.isdir(src_root) or os.path.islink(src_root):
+        return
+    os.makedirs(dst_root, exist_ok=True)
+    try:
+        os.chmod(dst_root, 0o700)
+    except OSError:
+        pass
+    for current_root, dirs, files in os.walk(src_root, followlinks=False):
+        rel_root = os.path.relpath(current_root, src_root)
+        dst_dir = dst_root if rel_root == "." else os.path.join(dst_root, rel_root)
+        os.makedirs(dst_dir, exist_ok=True)
+        try:
+            os.chmod(dst_dir, 0o700)
+        except OSError:
+            pass
+
+        kept_dirs = []
+        for d in dirs:
+            if d in skip_dirs:
+                continue
+            src_sub = os.path.join(current_root, d)
+            if os.path.islink(src_sub):
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for fname in files:
+            if ".tmp." in fname or fname.endswith(sqlite_sidecars):
+                continue
+            src_file = os.path.join(current_root, fname)
+            if os.path.islink(src_file):
+                continue
+            dst_file = os.path.join(dst_dir, fname)
+            try:
+                src_st = os.stat(src_file)
+            except OSError:
+                continue
+            try:
+                dst_st = os.stat(dst_file)
+                if dst_st.st_size == src_st.st_size and int(dst_st.st_mtime) == int(src_st.st_mtime):
+                    continue
+            except OSError:
+                pass
+
+            if fname.endswith(sqlite_exts):
+                backup_sqlite(src_file, dst_file)
+            else:
+                try:
+                    shutil.copy2(src_file, dst_file)
+                except OSError:
+                    pass
+
+for d in state_dirs:
+    sync_tree(os.path.join(home_root, d), os.path.join(state_root, d))
+
+sync_tree(os.path.join(home_root, ".local", "bin"), os.path.join(state_root, ".local", "bin"))
+try:
+    os.chmod(state_root, 0o700)
+except OSError:
+    pass
+PY
+        return 0
+    fi
+
     for d in .config .aip .claude .copilot .codex; do
-        sync_dir_non_symlink "/root/${d}" "${STATE_ROOT}/${d}"
+        mkdir -p "${STATE_ROOT}/${d}"
+        cp -au "/root/${d}/." "${STATE_ROOT}/${d}/" 2>/dev/null || true
     done
-
-    if [[ -d /root/.gemini ]]; then
-        mkdir -p "${STATE_ROOT}/.gemini"
-        (
-            shopt -s dotglob nullglob
-            for gitem in /root/.gemini/*; do
-                [[ -L "$gitem" ]] && continue
-                gname="$(basename "$gitem")"
-                if [[ "$gname" = "antigravity-cli" && -d "$gitem" ]]; then
-                    mkdir -p "${STATE_ROOT}/.gemini/antigravity-cli"
-                    for aitem in "$gitem"/*; do
-                        [[ -L "$aitem" ]] && continue
-                        aname="$(basename "$aitem")"
-                        case "$aname" in
-                            log|crashes|cache) continue ;;
-                        esac
-                        cp -au "$aitem" "${STATE_ROOT}/.gemini/antigravity-cli/" 2>/dev/null || true
-                    done
-                else
-                    cp -au "$gitem" "${STATE_ROOT}/.gemini/" 2>/dev/null || true
-                fi
-            done
-        )
-        chmod 700 "${STATE_ROOT}/.gemini" 2>/dev/null || true
-    fi
-
-    if [[ -d /root/.local/bin ]]; then
-        mkdir -p "${STATE_ROOT}/.local/bin"
-        cp -au /root/.local/bin/. "${STATE_ROOT}/.local/bin/" 2>/dev/null || true
-        chmod 700 "${STATE_ROOT}/.local" 2>/dev/null || true
-    fi
-
     chmod 700 "$STATE_ROOT" 2>/dev/null || true
 }
 
@@ -376,7 +589,8 @@ ensure_tailscale_dns() {
 }
 
 if [[ "${SIDECAR_ENABLED:-false}" = "true" ]]; then
-    echo "[entrypoint] Tailscale sidecar enabled; waiting for network readiness..."
+    log_step "Tailscale sidecar enabled; waiting for network readiness..."
+    report_startup_stage "waiting_tailscale" "Waiting for Tailscale sidecar network" 70
     ts_ready=0
     for _ in $(seq 1 30); do
         if [[ "${SIDECAR_USERSPACE:-false}" = "true" ]] || \
@@ -431,16 +645,18 @@ copilot() {
 EOF
 fi
 
-# 9. Persist initial normalized state before launching background workers
-sync_runner_state
-
-# Background periodic state sync so interactive logins survive pod restarts
+# 9. Background periodic state sync so interactive logins survive pod restarts
+# without blocking container startup.
 (
+    sleep 15
     while true; do
-        sleep 60
         sync_runner_state 2>/dev/null || true
+        sleep 60
     done
 ) &
+
+log_step "Starting runner daemon..."
+report_startup_stage "starting_daemon" "Starting Node runner daemon" 90
 
 echo "=========================================================="
 echo " AgentMesh v3 Pooled Runner"

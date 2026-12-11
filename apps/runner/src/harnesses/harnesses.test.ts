@@ -3087,4 +3087,73 @@ process.exit(1);
     expect(breakdownItems.some((i) => i.key === 'unattributed')).toBe(true);
     expect(breakdownItems.some((i) => i.key === 'system_prompt')).toBe(false);
   });
+
+  it('isolates GH_CONFIG_DIR in isolateCopilotEnvironment and enriches model_unavailable diagnostics', async () => {
+    const defaultEnv = await isolateCopilotEnvironment({
+      baseEnv: {},
+      stateRoot: stateDir,
+    });
+    expect(defaultEnv.GH_CONFIG_DIR).toBe(path.join(stateDir, '.copilot-gh-iso'));
+
+    const profileEnv = await isolateCopilotEnvironment({
+      baseEnv: {},
+      stateRoot: stateDir,
+      cliProfile: 'beeline-work',
+    });
+    expect(profileEnv.GH_CONFIG_DIR).toBe(
+      path.join(stateDir, 'copilot', 'beeline-work', '.gh-iso'),
+    );
+
+    const explicitEnv = await isolateCopilotEnvironment({
+      baseEnv: {},
+      requestEnv: { GH_CONFIG_DIR: '/custom/gh-config' },
+      stateRoot: stateDir,
+    });
+    expect(explicitEnv.GH_CONFIG_DIR).toBe('/custom/gh-config');
+
+    const classified = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: 'Execution failed: Model "gemini-4-neon" is not available.',
+      stdout: '',
+    });
+    expect(classified.errorCode).toBe('model_unavailable');
+    expect(classified.httpStatus).toBe(400);
+    expect(classified.retryable).toBe(true);
+
+    const fakeHome = path.join(rootDir, 'win-home');
+    await fs.mkdir(path.join(fakeHome, '.copilot'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHome, '.copilot', 'config.json'),
+      JSON.stringify({ lastLoggedInUser: { login: 'chris-personal' } }),
+    );
+    const stubCopilot = await writeStubCli(
+      binDir,
+      'fail-copilot-model',
+      `
+      process.stderr.write('Execution failed: Model "gemini-4-neon" is not available.\\n');
+      process.exit(1);
+      `,
+    );
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { copilot: stubCopilot },
+      baseEnv: { ...process.env, HOME: fakeHome },
+    });
+    const res = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'copilot',
+        model: 'gemini-4-neon',
+        runnerId: 'Chris Desktop',
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(res.status).toBe('failed');
+    expect(res.errorCode).toBe('model_unavailable');
+    expect(res.error).toContain('Chris Desktop');
+    expect(res.error).toContain('chris-personal');
+    expect(res.error).toContain('copilot update');
+  });
 });

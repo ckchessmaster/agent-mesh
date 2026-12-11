@@ -1,3 +1,6 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -9,7 +12,9 @@ vi.mock('node:child_process', () => ({
   execFile: execFileMock,
 }));
 
-const { killProcessTree, spawnInProcessGroup } = await import('./kill-tree.js');
+const { killProcessTree, resolveWindowsNpmCmdShim, spawnInProcessGroup } = await import(
+  './kill-tree.js'
+);
 
 describe('win32 process tree management', () => {
   const originalPlatform = process.platform;
@@ -170,5 +175,43 @@ describe('win32 process tree management', () => {
       alreadyExited: true,
     });
     expect(execFileMock).not.toHaveBeenCalled();
+  });
+
+  it('unwraps npm .cmd shims to direct node <script> invocation bypassing cmd.exe limits', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-shim-'));
+    try {
+      const targetScript = path.join(tmpDir, 'node_modules', '@github', 'copilot', 'npm-loader.js');
+      await fs.mkdir(path.dirname(targetScript), { recursive: true });
+      await fs.writeFile(targetScript, 'console.log("ok");\n', 'utf8');
+
+      const shimPath = path.join(tmpDir, 'copilot.cmd');
+      await fs.writeFile(
+        shimPath,
+        `@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@github\\copilot\\npm-loader.js" %*\r\n`,
+        'utf8',
+      );
+
+      const resolved = resolveWindowsNpmCmdShim(shimPath);
+      expect(resolved).not.toBeNull();
+      expect(resolved?.argsPrefix).toEqual([targetScript]);
+
+      const fakeChild = new EventEmitter();
+      spawnMock.mockReturnValue(fakeChild);
+      spawnInProcessGroup(shimPath, ['-p', 'line1\nline2'], { cwd: tmpDir });
+
+      expect(spawnMock).toHaveBeenCalledWith(
+        resolved!.command,
+        [targetScript, '-p', 'line1\nline2'],
+        expect.objectContaining({
+          cwd: tmpDir,
+          detached: false,
+          windowsHide: true,
+        }),
+      );
+      expect(spawnMock.mock.calls[0]?.[0]).not.toMatch(/cmd\.exe$/i);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

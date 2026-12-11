@@ -70,6 +70,8 @@ import type {
   RunnerReleaseAsset,
   RunnerReleaseInfo,
   RunnerRole,
+  RunnerStartupStage,
+  RunnerStartupStatus,
   RunnerStrataBindStatus,
   RunnerStrataInstanceStatus,
   RunnerStrataState,
@@ -173,6 +175,8 @@ export type {
   RunnerReleaseAsset,
   RunnerReleaseInfo,
   RunnerRole,
+  RunnerStartupStage,
+  RunnerStartupStatus,
   RunnerStrataBindStatus,
   RunnerStrataInstanceStatus,
   RunnerStrataState,
@@ -616,6 +620,7 @@ export interface ProviderStatusResponse {
 
 export interface CliAuthStatusResponse {
   runnerOnline: boolean;
+  runnerId?: string | null;
   statuses: CliHarnessAuthStatus[];
   companion?: CompanionAuthStatus | null;
   companions?: CompanionAuthStatus[];
@@ -632,6 +637,7 @@ export interface DiscoverModelsInput {
   companionId?: string | null;
   strataRunnerId?: string | null;
   strataInstanceId?: string | null;
+  runnerId?: string;
 }
 
 export interface DiscoverModelsResponse {
@@ -648,6 +654,7 @@ export interface CliLoginWsParams {
   target?: 'companion';
   companionId?: string;
   cliProfile?: string;
+  runnerId?: string;
   reauthenticate?: boolean;
   cols?: number;
   rows?: number;

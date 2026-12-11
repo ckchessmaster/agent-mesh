@@ -2,7 +2,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { detectRunnerCapabilities, findExecutableInPath } from './runner-daemon.js';
+import {
+  detectRunnerCapabilities,
+  expandWindowsEnvVars,
+  findExecutableInPath,
+} from './runner-daemon.js';
 
 describe('runner CLI capability discovery', () => {
   const originalPath = process.env.PATH;
@@ -69,5 +73,18 @@ describe('runner CLI capability discovery', () => {
       expect(cap.version).toContain('9.9.9');
       expect(cap.binaryPath).toBe(path.join(binDir, cap.harness));
     }
+  });
+
+  it('expands %VAR% placeholders case-insensitively for Windows registry Path entries', () => {
+    const expanded = expandWindowsEnvVars(
+      '%localappdata%\\Microsoft\\WinGet\\Links;%APPDATA%\\npm;%UNKNOWN_KEEP%',
+      {
+        LOCALAPPDATA: 'C:\\Users\\chris\\AppData\\Local',
+        appdata: 'C:\\Users\\chris\\AppData\\Roaming',
+      },
+    );
+    expect(expanded).toBe(
+      'C:\\Users\\chris\\AppData\\Local\\Microsoft\\WinGet\\Links;C:\\Users\\chris\\AppData\\Roaming\\npm;%UNKNOWN_KEEP%',
+    );
   });
 });

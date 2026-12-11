@@ -1844,4 +1844,247 @@ describe('RunnerHub heartbeat capability refresh and missing_harness diagnostics
       message: expect.stringContaining('available harnesses on matching runner(s): [claude]'),
     });
   });
+
+  it('aggregates provider_health_report across active runners without letting paused or missing-companion runners clobber healthy providers', async () => {
+    const { app, wsUrl } = await startHubApp();
+    const provider = await app.ctx.providerStore.create({
+      id: 'spence-ai-test',
+      name: 'Spence AI',
+      harnessType: 'claude',
+      kind: 'cli',
+      modelId: 'qwen4-35b-a3b',
+      enabled: true,
+    });
+
+    const pooled = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'homelab-runner-1',
+      role: 'pooled',
+      capabilities: [{ harness: 'claude', available: true }],
+    });
+    const winLocal = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'Chris Desktop',
+      role: 'local',
+      capabilities: [{ harness: 'claude', available: true }],
+    });
+    cleanups.push(() => pooled.close(), () => winLocal.close());
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Pooled runner reports Spence AI healthy
+    pooled.ws.send(
+      JSON.stringify({
+        type: 'provider_health_report',
+        runnerId: 'homelab-runner-1',
+        reports: [
+          {
+            accountId: provider.id,
+            harness: 'claude',
+            healthState: 'healthy',
+            httpStatus: 200,
+            detail: 'Companion health check OK (aip status)',
+            checkedAt: new Date().toISOString(),
+          },
+        ],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect((await app.ctx.providerStore.getById(provider.id))?.healthState).toBe('healthy');
+
+    // Paused local runner reports cooldown — ignored because acceptingWork=false
+    winLocal.ws.send(
+      JSON.stringify({
+        type: 'provider_health_report',
+        runnerId: 'Chris Desktop',
+        reports: [
+          {
+            accountId: provider.id,
+            harness: 'claude',
+            healthState: 'cooldown',
+            cooldownSeconds: 45,
+            detail: 'Executable not found: aip',
+            checkedAt: new Date().toISOString(),
+          },
+        ],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect((await app.ctx.providerStore.getById(provider.id))?.healthState).toBe('healthy');
+
+    // Even if local runner starts accepting work, pooled runner still reports healthy -> stays healthy!
+    await app.inject({
+      method: 'PUT',
+      url: `/api/runners/${encodeURIComponent('Chris Desktop')}/accepting`,
+      headers: { authorization: 'Bearer web-admin-key' },
+      payload: { acceptingWork: true },
+    });
+    winLocal.ws.send(
+      JSON.stringify({
+        type: 'provider_health_report',
+        runnerId: 'Chris Desktop',
+        reports: [
+          {
+            accountId: provider.id,
+            harness: 'claude',
+            healthState: 'cooldown',
+            cooldownSeconds: 45,
+            detail: 'Executable not found: aip',
+            checkedAt: new Date().toISOString(),
+          },
+        ],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect((await app.ctx.providerStore.getById(provider.id))?.healthState).toBe('healthy');
+
+    // Once the healthy pooled runner disconnects, the remaining active runner's cooldown takes effect
+    await pooled.close();
+    await new Promise((r) => setTimeout(r, 60));
+    expect((await app.ctx.providerStore.getById(provider.id))?.healthState).toBe('cooldown');
+  });
+
+  it('tracks booting runners via POST /api/runners/startup-status, exposes them in GET /api/runners, and clears on runner_hello', async () => {
+    const { app, wsUrl } = await startHubApp();
+
+    // Unauthenticated post is rejected
+    const unauth = await app.inject({
+      method: 'POST',
+      url: '/api/runners/startup-status',
+      payload: { runnerId: 'homelab-runner-1', stage: 'initializing' },
+    });
+    expect(unauth.statusCode).toBe(401);
+
+    // Authenticated startup status update succeeds and shows up in GET /api/runners
+    const postRes = await app.inject({
+      method: 'POST',
+      url: '/api/runners/startup-status',
+      headers: { authorization: 'Bearer legacy-shared-secret' },
+      payload: {
+        runnerId: 'homelab-runner-1',
+        stage: 'restoring_state',
+        detail: 'Restoring CLI auth and config files',
+        progressPct: 45,
+        hostname: 'agent-mesh-runner-abc',
+        version: '3.18.4',
+      },
+    });
+    expect(postRes.statusCode).toBe(200);
+
+    const listDuringBoot = await app.inject({
+      method: 'GET',
+      url: '/api/runners',
+      headers: { authorization: 'Bearer web-admin-key' },
+    });
+    expect(listDuringBoot.statusCode).toBe(200);
+    expect(listDuringBoot.json().runners).toHaveLength(0);
+    expect(listDuringBoot.json().bootingRunners).toHaveLength(1);
+    expect(listDuringBoot.json().bootingRunners[0]).toMatchObject({
+      runnerId: 'homelab-runner-1',
+      stage: 'restoring_state',
+      progressPct: 45,
+      version: '3.18.4',
+    });
+
+    // Connecting via runner_hello removes the booting entry
+    const runner = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'homelab-runner-1',
+      role: 'pooled',
+      capabilities: [{ harness: 'copilot', available: true }],
+    });
+    cleanups.push(() => runner.close());
+    await new Promise((r) => setTimeout(r, 60));
+
+    const listAfterConnect = await app.inject({
+      method: 'GET',
+      url: '/api/runners',
+      headers: { authorization: 'Bearer web-admin-key' },
+    });
+    expect(listAfterConnect.json().runners).toHaveLength(1);
+    expect(listAfterConnect.json().bootingRunners).toHaveLength(0);
+  });
+
+  it('forwards optional runnerId on cli-auth-status, discover-models, and /ws/cli-login', async () => {
+    const { app, wsUrl } = await startHubApp();
+    const linux = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'homelab-runner-1',
+      role: 'pooled',
+      priority: 100,
+      capabilities: [{ harness: 'copilot', available: true }],
+    });
+    const windows = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'Chris Desktop',
+      role: 'local',
+      priority: 10,
+      capabilities: [{ harness: 'copilot', available: true }],
+    });
+    cleanups.push(() => linux.close(), () => windows.close());
+    await new Promise((r) => setTimeout(r, 60));
+
+    windows.ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as ServerToRunnerMessage;
+      if (msg.type === 'cli_auth_status_request') {
+        windows.ws.send(
+          JSON.stringify({
+            type: 'cli_auth_status_result',
+            requestId: msg.requestId,
+            statuses: [
+              {
+                harness: 'copilot',
+                available: true,
+                authenticated: true,
+                authMethod: 'keyring',
+                detail: 'Signed in as win-user (OS keyring)',
+              },
+            ],
+            companions: [],
+          }),
+        );
+      } else if (msg.type === 'discover_models_request') {
+        windows.ws.send(
+          JSON.stringify({
+            type: 'discover_models_result',
+            requestId: msg.requestId,
+            harness: msg.harness,
+            models: [{ id: 'gpt-6.2-sol', displayName: null, description: null, source: 'cli' }],
+            requiresAuth: false,
+          }),
+        );
+      }
+    });
+
+    const authRes = await app.inject({
+      method: 'GET',
+      url: '/api/providers/cli-auth-status?runnerId=Chris%20Desktop',
+      headers: { authorization: 'Bearer web-admin-key' },
+    });
+    expect(authRes.statusCode).toBe(200);
+    expect(authRes.json().runnerId).toBe('Chris Desktop');
+    expect(authRes.json().statuses[0]?.authMethod).toBe('keyring');
+
+    const discoverRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers/discover-models',
+      headers: { authorization: 'Bearer web-admin-key' },
+      payload: { harnessType: 'copilot', runnerId: 'Chris Desktop' },
+    });
+    expect(discoverRes.statusCode).toBe(200);
+    expect(discoverRes.json().models.map((m: { id: string }) => m.id)).toEqual(['gpt-6.2-sol']);
+
+    const addr = app.server.address() as AddressInfo;
+    const loginWs = new WebSocket(
+      `ws://127.0.0.1:${addr.port}/ws/cli-login?token=web-admin-key&harness=copilot&runnerId=Chris%20Desktop`,
+    );
+    await new Promise<void>((resolve, reject) => {
+      loginWs.once('open', () => resolve());
+      loginWs.once('error', reject);
+    });
+    await vi.waitFor(() => {
+      expect(windows.received.some((m) => m.type === 'terminal_open')).toBe(true);
+    });
+    expect(linux.received.some((m) => m.type === 'terminal_open')).toBe(false);
+    loginWs.close();
+  });
 });

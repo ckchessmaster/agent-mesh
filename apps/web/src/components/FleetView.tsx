@@ -5,6 +5,7 @@ import type {
   CreateRunnerTokenResponse,
   RunnerDto,
   RunnerReleaseInfo,
+  RunnerStartupStatus,
   RunnerTokenDto,
   StrataControlAction,
   StrataControlInput,
@@ -20,6 +21,7 @@ import { StrataMonitorDetail } from './StrataMonitorDetail';
 
 export interface FleetViewProps {
   runners?: RunnerDto[];
+  bootingRunners?: RunnerStartupStatus[];
   latestRunnerRelease?: RunnerReleaseInfo | null;
   onToggleRunnerAccepting?: (runnerId: string, acceptingWork: boolean) => Promise<void>;
   onTriggerRunnerUpdate?: (runnerId: string, opts?: TriggerRunnerUpdateInput) => Promise<void>;
@@ -194,6 +196,7 @@ export function useStrataFleet(enabled: boolean) {
 
 export function FleetView({
   runners = [],
+  bootingRunners = [],
   latestRunnerRelease,
   onToggleRunnerAccepting,
   onTriggerRunnerUpdate,
@@ -290,6 +293,7 @@ export function FleetView({
 
       <RunnersPanel
         runners={runners}
+        bootingRunners={bootingRunners}
         latestRelease={latestRunnerRelease}
         onToggleAccepting={onToggleRunnerAccepting}
         onTriggerRunnerUpdate={onTriggerRunnerUpdate}

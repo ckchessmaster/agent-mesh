@@ -13,6 +13,7 @@ import type {
   RepoDto,
   RoutingPolicyDto,
   RunnerDto,
+  RunnerStartupStatus,
   RunnerTokenDto,
   SessionDto,
   ShipStatusResponse,
@@ -3675,5 +3676,97 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     expect(routingHtml).toMatch(
       /^<div class="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain/,
     );
+  });
+
+  it('renders bootingRunners startup progress cards in RunnersPanel and multi-runner selector in RoutingConsole', () => {
+    const booting: RunnerStartupStatus[] = [
+      {
+        runnerId: 'homelab-runner-1',
+        stage: 'restoring_state',
+        detail: 'Restoring CLI auth and config files',
+        progressPct: 45,
+        hostname: 'agent-mesh-runner-xyz',
+        version: '3.18.4',
+        startedAt: '2026-12-11T14:00:00.000Z',
+        updatedAt: '2026-12-11T14:00:02.000Z',
+      },
+    ];
+    const panelHtml = renderToStaticMarkup(
+      <RunnersPanel runners={[]} bootingRunners={booting} />,
+    );
+    expect(panelHtml).toContain('0 online');
+    expect(panelHtml).toContain('1 starting');
+    expect(panelHtml).toContain('homelab-runner-1');
+    expect(panelHtml).toContain('Starting up');
+    expect(panelHtml).toContain('Restoring state');
+    expect(panelHtml).toContain('Restoring CLI auth and config files');
+    expect(panelHtml).toContain('45%');
+    expect(panelHtml).not.toContain('No runners connected');
+
+    const runners: RunnerDto[] = [
+      {
+        runnerId: 'homelab-runner-1',
+        hostname: 'homelab-runner-1',
+        platform: 'linux',
+        version: '3.18.4',
+        role: 'pooled',
+        labels: [],
+        priority: 100,
+        dedicated: false,
+        agentExecution: true,
+        acceptingWork: true,
+        capabilities: [{ harness: 'copilot', available: true }],
+        activeTurnIds: [],
+        connectedAt: '2026-12-11T14:00:00.000Z',
+        lastHeartbeatAt: '2026-12-11T14:00:00.000Z',
+        strataInstances: [],
+      },
+      {
+        runnerId: 'Chris Desktop',
+        hostname: 'CHRIS-DESKTOP',
+        platform: 'win32',
+        version: '3.18.4',
+        role: 'local',
+        labels: ['windows'],
+        priority: 10,
+        dedicated: false,
+        agentExecution: true,
+        acceptingWork: false,
+        capabilities: [{ harness: 'copilot', available: true }],
+        activeTurnIds: [],
+        connectedAt: '2026-12-11T14:00:00.000Z',
+        lastHeartbeatAt: '2026-12-11T14:00:00.000Z',
+        strataInstances: [],
+      },
+    ];
+
+    const routingHtml = renderToStaticMarkup(
+      <RoutingConsole
+        providerStatuses={[sampleProviderStatus]}
+        policy={samplePolicy}
+        workHoursOverride="auto"
+        onChangeWorkHours={vi.fn(async () => {})}
+        onRefreshAll={vi.fn(async () => {})}
+        runners={runners}
+        initialCliAuthStatus={{
+          runnerOnline: true,
+          runnerId: 'Chris Desktop',
+          statuses: [
+            {
+              harness: 'copilot',
+              available: true,
+              authenticated: true,
+              authMethod: 'keyring',
+              detail: 'Signed in as chris_personal (OS keyring) · 1.0.124',
+            },
+          ],
+          error: null,
+        }}
+      />,
+    );
+    expect(routingHtml).toContain('Target runner for CLI authentication');
+    expect(routingHtml).toContain('homelab-runner-1');
+    expect(routingHtml).toContain('Chris Desktop');
+    expect(routingHtml).toContain('Signed in as chris_personal (OS keyring)');
   });
 });

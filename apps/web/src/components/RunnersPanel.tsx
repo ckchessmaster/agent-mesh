@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   DEFAULT_LOCAL_RUNNER_PRIORITY,
   DEFAULT_POOLED_RUNNER_PRIORITY,
@@ -27,6 +27,8 @@ import type {
   CreateRunnerTokenResponse,
   RunnerDto,
   RunnerReleaseInfo,
+  RunnerStartupStage,
+  RunnerStartupStatus,
   RunnerTokenDto,
   RunnerUpdateStatus,
   TriggerRunnerUpdateInput,
@@ -42,6 +44,7 @@ export interface RunnerTokenOverridesPatch {
 
 export interface RunnersPanelProps {
   runners: RunnerDto[];
+  bootingRunners?: RunnerStartupStatus[];
   onToggleAccepting?: (runnerId: string, acceptingWork: boolean) => Promise<void>;
   onRefresh?: () => Promise<void>;
   latestRelease?: RunnerReleaseInfo | null;
@@ -57,6 +60,24 @@ export interface RunnersPanelProps {
 }
 
 const HARNESS_BADGE_ORDER: readonly HarnessType[] = ['claude', 'codex', 'copilot', 'agy'];
+
+const STARTUP_STAGE_LABELS: Record<RunnerStartupStage, string> = {
+  initializing: 'Initializing',
+  linking_state: 'Linking state',
+  restoring_state: 'Restoring state',
+  waiting_tailscale: 'Waiting for Tailscale',
+  starting_daemon: 'Starting daemon',
+  probing_clis: 'Probing CLIs',
+};
+
+function formatElapsedSince(isoTimestamp: string, nowMs: number): string {
+  const startedMs = new Date(isoTimestamp).getTime();
+  if (!Number.isFinite(startedMs)) return '0s';
+  const totalSec = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+}
 
 /**
  * Compact row of CLI harness badges for a runner card: green for harnesses
@@ -192,6 +213,7 @@ export function buildRunnerEnvSnippet(params: {
 
 export function RunnersPanel({
   runners,
+  bootingRunners = [],
   onToggleAccepting,
   onRefresh,
   latestRelease = null,
@@ -221,6 +243,13 @@ export function RunnersPanel({
     initialRevealedToken,
   );
   const [copiedField, setCopiedField] = useState<'token' | 'env' | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (bootingRunners.length === 0) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [bootingRunners.length]);
 
   const startEditingLabels = (tok: RunnerTokenDto) => {
     setEditingTokenId(tok.id);
@@ -398,6 +427,12 @@ export function RunnersPanel({
               <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
                 {runners.length} online
               </span>
+              {bootingRunners.length > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                  {bootingRunners.length} starting
+                </span>
+              )}
             </h3>
             <p className="text-xs text-[var(--text-secondary)]">
               Pooled cluster and local workstation runners. Local runners start paused until enabled.
@@ -423,7 +458,58 @@ export function RunnersPanel({
           </div>
         )}
 
-        {runners.length === 0 ? (
+        {bootingRunners.length > 0 && (
+          <div className="mb-3 space-y-2">
+            {bootingRunners.map((boot) => {
+              const pct = Math.max(0, Math.min(100, Math.round(boot.progressPct ?? 10)));
+              return (
+                <div
+                  key={`booting-${boot.runnerId}`}
+                  className="space-y-2 rounded-xl border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/5 px-3.5 py-2.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
+                      <span className="font-semibold text-[var(--text-primary)]">
+                        {boot.runnerId}
+                      </span>
+                      {boot.hostname && boot.hostname !== boot.runnerId && (
+                        <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                          ({boot.hostname})
+                        </span>
+                      )}
+                      <span className="rounded-full border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                        Starting up
+                      </span>
+                      <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                        {STARTUP_STAGE_LABELS[boot.stage] ?? boot.stage}
+                      </span>
+                      {boot.version && (
+                        <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                          v{boot.version}
+                        </span>
+                      )}
+                    </div>
+                    <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                      {pct}% · {formatElapsedSince(boot.startedAt, nowMs)}
+                    </span>
+                  </div>
+                  {boot.detail && (
+                    <div className="text-[11px] text-[var(--text-secondary)]">{boot.detail}</div>
+                  )}
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+                    <div
+                      className="h-full rounded-full bg-indigo-500 transition-all duration-300"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {runners.length === 0 && bootingRunners.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-5 text-center text-xs text-[var(--text-muted)]">
             No runners connected. Start the cluster runner or connect a local runner to dispatch turns.
           </div>

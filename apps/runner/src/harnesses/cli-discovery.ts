@@ -17,6 +17,7 @@ import { execInProcessGroup } from '../process/kill-tree.js';
 import {
   isSupportedCopilotToken,
   isolateCopilotEnvironment,
+  readCopilotActiveAccount,
 } from './copilot-adapter.js';
 import { sanitizeProfileSegment } from './types.js';
 
@@ -54,6 +55,7 @@ export interface CheckCliAuthStatusOptions {
   baseEnv?: NodeJS.ProcessEnv;
   execFileImpl?: ExecFileFn;
   homeDir?: string;
+  binaryOverrides?: Partial<Record<HarnessType, string>>;
 }
 
 export interface DiscoverCliModelsOptions {
@@ -69,6 +71,7 @@ export interface DiscoverCliModelsOptions {
   baseEnv?: NodeJS.ProcessEnv;
   execFileImpl?: ExecFileFn;
   fetchImpl?: typeof fetch;
+  binaryOverrides?: Partial<Record<HarnessType, string>>;
 }
 
 export interface DiscoverCliModelsResult {
@@ -112,7 +115,18 @@ export const CLAUDE_CLI_ALIASES: readonly DiscoveredModel[] = [
 
 const SYNC_AUTH_DIRS = ['.gemini', '.copilot', '.claude', '.codex', '.aip', '.config'] as const;
 const SAFE_STATE_DIR_RE = /^\.[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
-const AGY_SKIP_DIRS = new Set(['log', 'crashes', 'cache']);
+const SYNC_SKIP_DIR_NAMES = new Set([
+  'tmp',
+  '.tmp',
+  'logs',
+  'log',
+  'crashes',
+  'cache',
+  'corrupt-backups',
+  'shell-snapshots',
+  'shell_snapshots',
+  'backups',
+]);
 
 export function sanitizeStateDirs(dirs?: readonly string[]): string[] {
   if (!dirs || dirs.length === 0) return [];
@@ -331,6 +345,7 @@ export async function buildHarnessAuthEnv(
 export interface BuildCliLoginLaunchSpecOptions extends BuildHarnessAuthEnvOptions {
   reauthenticate?: boolean;
   execFileImpl?: ExecFileFn;
+  binaryOverrides?: Partial<Record<HarnessType, string>>;
 }
 
 export async function buildCliLoginLaunchSpec(
@@ -338,11 +353,12 @@ export async function buildCliLoginLaunchSpec(
 ): Promise<CliLoginLaunchSpec> {
   const env = await buildHarnessAuthEnv(options);
   const execFileImpl = options.execFileImpl ?? defaultExecFile;
+  const binOverride = options.binaryOverrides?.[options.harness]?.trim() || undefined;
 
   switch (options.harness) {
     case 'agy': {
       if (options.reauthenticate) {
-        const home = env.HOME || os.homedir();
+        const home = env.HOME || env.USERPROFILE || os.homedir();
         const xdg = env.XDG_CONFIG_HOME || path.join(home, '.config');
         const pathsToClear = [
           path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
@@ -359,7 +375,7 @@ export async function buildCliLoginLaunchSpec(
         );
       }
       return {
-        command: 'agy',
+        command: binOverride ?? 'agy',
         args: [],
         env,
       };
@@ -386,7 +402,7 @@ export async function buildCliLoginLaunchSpec(
       env.GH_CONFIG_DIR = tempGhDir;
 
       return {
-        command: 'copilot',
+        command: binOverride ?? 'copilot',
         args: ['login', '--device-code'],
         env,
         cleanup: async () => {
@@ -396,24 +412,26 @@ export async function buildCliLoginLaunchSpec(
     }
 
     case 'claude': {
+      const claudeBin = binOverride ?? 'claude';
       if (options.reauthenticate) {
-        await execFileImpl('claude', ['auth', 'logout'], { env, timeoutMs: 5_000 }).catch(
+        await execFileImpl(claudeBin, ['auth', 'logout'], { env, timeoutMs: 5_000 }).catch(
           () => undefined,
         );
       }
       return {
-        command: 'claude',
+        command: claudeBin,
         args: ['auth', 'login'],
         env,
       };
     }
 
     case 'codex': {
+      const codexBin = binOverride ?? 'codex';
       if (options.reauthenticate) {
-        await execFileImpl('codex', ['logout'], { env, timeoutMs: 5_000 }).catch(() => undefined);
+        await execFileImpl(codexBin, ['logout'], { env, timeoutMs: 5_000 }).catch(() => undefined);
       }
       return {
-        command: 'codex',
+        command: codexBin,
         args: ['login', '--device-auth'],
         env,
       };
@@ -474,19 +492,12 @@ export async function syncCliAuthState(
           } catch {
             return false;
           }
-          if (dir !== '.gemini') {
-            return true;
-          }
           const rel = path.relative(srcDir, srcPath);
           if (!rel) {
             return true;
           }
           const parts = rel.split(path.sep);
-          if (
-            parts.length >= 2 &&
-            parts[0] === 'antigravity-cli' &&
-            AGY_SKIP_DIRS.has(parts[1]!)
-          ) {
+          if (parts.some((segment) => SYNC_SKIP_DIR_NAMES.has(segment))) {
             return false;
           }
           return true;
@@ -667,6 +678,7 @@ async function checkSingleHarnessAuth(
     baseEnv: NodeJS.ProcessEnv;
     execFileImpl: ExecFileFn;
     homeDir?: string;
+    binaryOverride?: string;
   },
 ): Promise<CliHarnessAuthStatus> {
   const cliProfile = options.cliProfile?.trim() || null;
@@ -676,9 +688,10 @@ async function checkSingleHarnessAuth(
     stateRoot: options.stateRoot,
     baseEnv: options.baseEnv,
   });
+  const harnessBin = options.binaryOverride?.trim() || harness;
 
   if (harness === 'claude') {
-    const res = await options.execFileImpl('claude', ['auth', 'status'], {
+    const res = await options.execFileImpl(harnessBin, ['auth', 'status'], {
       env,
       timeoutMs: 10_000,
     });
@@ -726,7 +739,7 @@ async function checkSingleHarnessAuth(
   }
 
   if (harness === 'codex') {
-    const res = await options.execFileImpl('codex', ['login', 'status'], {
+    const res = await options.execFileImpl(harnessBin, ['login', 'status'], {
       env,
       timeoutMs: 10_000,
     });
@@ -764,11 +777,18 @@ async function checkSingleHarnessAuth(
   }
 
   if (harness === 'copilot') {
-    const ver = await options.execFileImpl('copilot', ['--version'], {
+    const ver = await options.execFileImpl(harnessBin, ['--version'], {
       env,
       timeoutMs: 5_000,
     });
     const available = ver.errorCode !== 'ENOENT';
+    const versionText = available
+      ? stripAnsi(ver.stdout || ver.stderr)
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l.length > 0) ?? null
+      : null;
+    const withVersion = (msg: string) => (versionText ? `${msg} · ${versionText}` : msg);
 
     if (isSupportedCopilotToken(env.COPILOT_GITHUB_TOKEN)) {
       return {
@@ -776,12 +796,12 @@ async function checkSingleHarnessAuth(
         available,
         authenticated: true,
         authMethod: 'oauth_token',
-        detail: 'Authenticated via Copilot OAuth token',
+        detail: withVersion('Authenticated via Copilot OAuth token'),
         cliProfile,
       };
     }
 
-    const home = env.HOME || options.homeDir || os.homedir();
+    const home = env.HOME || env.USERPROFILE || options.homeDir || os.homedir();
     const copilotHome = env.COPILOT_HOME || path.join(home, '.copilot');
     const storedAuth = await findStoredCopilotOAuth(copilotHome);
     if (storedAuth) {
@@ -790,9 +810,26 @@ async function checkSingleHarnessAuth(
         available,
         authenticated: true,
         authMethod: 'oauth_file',
-        detail: storedAuth.login
-          ? `Signed in as ${storedAuth.login}`
-          : `Authenticated via ${storedAuth.source}`,
+        detail: withVersion(
+          storedAuth.login
+            ? `Signed in as ${storedAuth.login}`
+            : `Authenticated via ${storedAuth.source}`,
+        ),
+        cliProfile,
+      };
+    }
+
+    // On OS-keyring platforms (e.g. Windows Credential Manager, macOS Keychain),
+    // Copilot CLI writes config.json with lastLoggedInUser/logged_in_users without
+    // a plaintext token on disk.
+    const accountLogin = await readCopilotActiveAccount(copilotHome);
+    if (accountLogin) {
+      return {
+        harness,
+        available,
+        authenticated: true,
+        authMethod: 'keyring',
+        detail: withVersion(`Signed in as ${accountLogin} (OS keyring)`),
         cliProfile,
       };
     }
@@ -802,13 +839,13 @@ async function checkSingleHarnessAuth(
       available,
       authenticated: false,
       authMethod: null,
-      detail: available ? 'Not signed in' : 'copilot CLI not found on PATH',
+      detail: available ? withVersion('Not signed in') : 'copilot CLI not found on PATH',
       cliProfile,
     };
   }
 
   // harness === 'agy'
-  const home = env.HOME || options.homeDir || os.homedir();
+  const home = env.HOME || env.USERPROFILE || options.homeDir || os.homedir();
   const envToken = asNonEmptyString(env.ANTIGRAVITY_OAUTH_TOKEN);
   let hasTokenFile = false;
   if (!envToken) {
@@ -822,7 +859,7 @@ async function checkSingleHarnessAuth(
   }
 
   if (envToken || hasTokenFile) {
-    const ver = await options.execFileImpl('agy', ['--version'], {
+    const ver = await options.execFileImpl(harnessBin, ['--version'], {
       env,
       timeoutMs: 5_000,
     });
@@ -838,7 +875,7 @@ async function checkSingleHarnessAuth(
     };
   }
 
-  const res = await options.execFileImpl('agy', ['models'], {
+  const res = await options.execFileImpl(harnessBin, ['models'], {
     env,
     timeoutMs: 10_000,
   });
@@ -1171,6 +1208,7 @@ export async function checkCliAuthStatus(
         baseEnv,
         execFileImpl,
         homeDir: options.homeDir,
+        binaryOverride: options.binaryOverrides?.[harness],
       }),
     ),
   );
@@ -1995,9 +2033,11 @@ async function discoverCliModelsUncached(
     baseEnv,
   });
 
+  const harnessBin = options.binaryOverrides?.[options.harness]?.trim() || options.harness;
+
   switch (options.harness) {
     case 'agy': {
-      const res = await execFileImpl('agy', ['models'], {
+      const res = await execFileImpl(harnessBin, ['models'], {
         env,
         timeoutMs: 15_000,
       });
@@ -2034,7 +2074,7 @@ async function discoverCliModelsUncached(
     }
 
     case 'codex': {
-      const res = await execFileImpl('codex', ['debug', 'models'], {
+      const res = await execFileImpl(harnessBin, ['debug', 'models'], {
         env,
         timeoutMs: 15_000,
       });
@@ -2071,7 +2111,7 @@ async function discoverCliModelsUncached(
     }
 
     case 'copilot': {
-      const res = await execFileImpl('copilot', ['help', 'config'], {
+      const res = await execFileImpl(harnessBin, ['help', 'config'], {
         env,
         timeoutMs: 15_000,
       });
