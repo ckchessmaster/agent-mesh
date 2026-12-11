@@ -5,6 +5,7 @@ import {
   type SpawnOptions,
 } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -189,15 +190,101 @@ function quoteWindowsArg(arg: string): string {
 }
 
 /**
+ * Resolves standard npm/pnpm `.cmd`/`.bat` shims (e.g. `copilot.cmd`,
+ * `claude.cmd`, `codex.cmd`) directly to their underlying Node script or `.exe`,
+ * bypassing `cmd.exe`'s 8,191-char limit and newline truncation on Windows.
+ * Returns `null` for custom/non-npm batch files or missing targets so callers
+ * can fall back to `cmd.exe /d /s /c`.
+ */
+export function resolveWindowsNpmCmdShim(
+  cmdPath: string,
+): { command: string; argsPrefix: string[] } | null {
+  if (!/\.(cmd|bat)$/i.test(cmdPath)) {
+    return null;
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(cmdPath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.size === 0 || stat.size > 8_192) {
+    return null;
+  }
+
+  let content: string;
+  try {
+    content = fs.readFileSync(cmdPath, 'utf8');
+  } catch {
+    return null;
+  }
+
+  // Match npm/pnpm shim targets referencing %dp0% or %~dp0%:
+  //   "%_prog%"  "%dp0%\node_modules\@github\copilot\npm-loader.js" %*
+  //   "%~dp0\node_modules\.bin\..."
+  //   "%dp0%\some-tool.exe" %*
+  const targetMatch = /%(?:~)?dp0%[\\/]+([^"\r\n]+?\.(?:mjs|cjs|js|exe))(?=["\s]|$)/i.exec(
+    content,
+  );
+  if (!targetMatch?.[1]) {
+    return null;
+  }
+
+  const isWinPath = /^[A-Za-z]:[\\/]|^\\\\/.test(cmdPath);
+  const rawRel = targetMatch[1]
+    .replace(/[\\/]+/g, isWinPath ? path.win32.sep : path.sep)
+    .trim();
+  const cmdDir = isWinPath ? path.win32.dirname(cmdPath) : path.dirname(cmdPath);
+  const resolvedTarget = isWinPath
+    ? path.win32.resolve(cmdDir, rawRel)
+    : path.resolve(cmdDir, rawRel);
+
+  try {
+    if (!fs.statSync(resolvedTarget).isFile()) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  if (/\.exe$/i.test(resolvedTarget)) {
+    return { command: resolvedTarget, argsPrefix: [] };
+  }
+
+  // Prefer sibling node.exe next to the .cmd shim (npm global layout),
+  // else process.execPath if running under Node (not a Bun standalone binary),
+  // else 'node'.
+  const siblingNode = /^[A-Za-z]:[\\/]|^\\\\/.test(cmdPath)
+    ? path.win32.join(cmdDir, 'node.exe')
+    : path.join(cmdDir, 'node.exe');
+  let nodeCommand: string | null = null;
+  try {
+    if (fs.statSync(siblingNode).isFile()) {
+      nodeCommand = siblingNode;
+    }
+  } catch {
+    // No sibling node.exe
+  }
+  if (!nodeCommand) {
+    const execBase = path.basename(process.execPath).toLowerCase();
+    nodeCommand =
+      execBase === 'node' || execBase === 'node.exe' ? process.execPath : 'node';
+  }
+
+  return {
+    command: nodeCommand,
+    argsPrefix: [resolvedTarget],
+  };
+}
+
+/**
  * Spawns a subprocess in its own process group (`detached: true` on POSIX) so
  * `killProcessTree` can reliably terminate the entire descendant tree.
  *
- * On Windows, `.cmd`/`.bat`/`.com` shims (e.g. npm-installed `codex.cmd`,
- * `claude.cmd`) must be routed through `cmd.exe`: Node 20.12+/22+ rejects
- * direct spawns of batch files with `EINVAL` (CVE-2024-27980). The command
- * line is quoted per MSVCRT rules and passed verbatim under `cmd /d /s /c`,
- * which strips the outer quote pair and hands the inner tokens to the shim.
- * `killProcessTree` still tears down the whole tree via `taskkill /T`.
+ * On Windows, standard npm `.cmd` shims are unwrapped directly to `node <script>`
+ * (or `.exe`) to avoid `cmd.exe` newline truncation and 8,191-char command limits.
+ * Non-npm `.cmd`/`.bat`/`.com` shims fall back to `cmd.exe /d /s /c` with MSVCRT
+ * verbatim quoting (Node 20.12+/22+ rejects direct batch spawns with `EINVAL`).
  */
 export function spawnInProcessGroup(
   command: string,
@@ -206,6 +293,14 @@ export function spawnInProcessGroup(
 ): ChildProcess {
   const isWin32 = process.platform === 'win32';
   if (isWin32 && WIN_BATCH_SHIM_RE.test(command)) {
+    const unwrapped = resolveWindowsNpmCmdShim(command);
+    if (unwrapped) {
+      return spawn(unwrapped.command, [...unwrapped.argsPrefix, ...args], {
+        ...options,
+        detached: options.detached ?? false,
+        windowsHide: options.windowsHide ?? true,
+      });
+    }
     const innerCommandLine = [command, ...args].map(quoteWindowsArg).join(' ');
     return spawn(
       process.env.ComSpec ?? 'cmd.exe',

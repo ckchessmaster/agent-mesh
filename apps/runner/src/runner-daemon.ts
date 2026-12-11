@@ -36,6 +36,7 @@ import {
   discoverCliModels,
   installCompanion,
   isCompanionBinaryAvailable,
+  memoryApiBaseUrlFromServerUrl,
   probeProviderQuotas,
   restoreExtraStateDirs,
   discoverRunnerSkills,
@@ -292,6 +293,30 @@ const WIN_PATH_REGISTRY_KEYS = [
 let winRegistryPathCache: { dirs: string[]; fetchedAt: number } | null = null;
 
 /**
+ * Expands `%VAR%` placeholders using a case-insensitive lookup against `env`
+ * (used for Windows `REG_EXPAND_SZ` registry `Path` entries). Unknown tokens
+ * are preserved unchanged.
+ */
+export function expandWindowsEnvVars(
+  value: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (!value.includes('%')) {
+    return value;
+  }
+  const byUpper = new Map<string, string>();
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v === 'string') {
+      byUpper.set(k.toUpperCase(), v);
+    }
+  }
+  return value.replace(/%([A-Za-z_][A-Za-z0-9_()]*)%/g, (full, name: string) => {
+    const resolved = byUpper.get(name.toUpperCase());
+    return resolved !== undefined ? resolved : full;
+  });
+}
+
+/**
  * Reads the `Path` value from a Windows registry key via `reg query`.
  * Returns an empty list when unavailable (non-Windows, missing reg.exe,
  * permission errors) so callers can degrade gracefully.
@@ -307,7 +332,7 @@ async function readWindowsRegistryPathDirs(regKey: string): Promise<string[]> {
     if (!match?.[1]) return [];
     return match[1]
       .split(path.delimiter)
-      .map((dir) => dir.trim())
+      .map((dir) => expandWindowsEnvVars(dir.trim()))
       .filter((dir) => dir.length > 0);
   } catch {
     return [];
@@ -809,9 +834,62 @@ export class RunnerDaemon {
     return cap?.binaryPath ?? null;
   }
 
+  private getHarnessBinaryOverrides(): Partial<Record<HarnessType, string>> {
+    const overrides: Partial<Record<HarnessType, string>> = {};
+    for (const cap of this.cachedCapabilities ?? []) {
+      if (cap.available && cap.binaryPath) {
+        overrides[cap.harness] = cap.binaryPath;
+      }
+    }
+    return overrides;
+  }
+
+  private async reportStartupStage(
+    stage: 'probing_clis' | 'starting_daemon',
+    detail: string,
+    progressPct: number,
+  ): Promise<void> {
+    if (process.env.NODE_ENV === 'test' || process.env.VITEST) {
+      return;
+    }
+    const baseUrl = memoryApiBaseUrlFromServerUrl(this.config.serverWsUrl);
+    if (!baseUrl || typeof globalThis.fetch !== 'function') {
+      return;
+    }
+    const token = this.config.runnerToken ?? this.config.runnerSharedSecret;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2_000);
+    timer.unref?.();
+    try {
+      await globalThis.fetch(`${baseUrl}/api/runners/startup-status`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          runnerId: this.config.runnerId,
+          stage,
+          detail,
+          progressPct,
+          hostname: os.hostname() || 'localhost',
+          version: this.runnerVersion,
+        }),
+        signal: controller.signal,
+      });
+    } catch {
+      // Best-effort startup telemetry only
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private async buildHelloMessage(): Promise<
     Extract<RunnerToServerMessage, { type: 'runner_hello' }>
   > {
+    if (!this.cachedCapabilities) {
+      void this.reportStartupStage('probing_clis', 'Probing installed CLI harnesses…', 95);
+    }
     // Refresh on every (re)connect so CLIs installed after startup are seen
     // without a runner restart; bounded by per-probe timeouts.
     await this.refreshCapabilities(true);
@@ -2070,11 +2148,13 @@ export class RunnerDaemon {
         this.syncedCompanions = message.companions;
       }
 
+      const binaryOverrides = this.getHarnessBinaryOverrides();
       const [statuses, companions] = await Promise.all([
         this.checkCliAuthStatusImpl({
           harnesses: message.harnesses,
           cliProfile: message.cliProfile,
           stateRoot: this.config.stateRoot,
+          binaryOverrides,
         }),
         this.checkCompanionsAuthStatusImpl({
           dbCompanions: this.config.allowDbCompanions ? dbCompanions : [],
@@ -2115,6 +2195,7 @@ export class RunnerDaemon {
         companionLinked: message.companionLinked,
         allowedWrapperBinaries: this.getEffectiveAllowedWrapperBinaries(),
         stateRoot: this.config.stateRoot,
+        binaryOverrides: this.getHarnessBinaryOverrides(),
       });
       this.wsClient.send({
         type: 'discover_models_result',
@@ -2224,6 +2305,7 @@ export class RunnerDaemon {
           reauthenticate: message.reauthenticate,
           stateRoot: this.config.stateRoot,
           baseEnv: process.env,
+          binaryOverrides: this.getHarnessBinaryOverrides(),
         });
         await this.terminalManager.open(
           {

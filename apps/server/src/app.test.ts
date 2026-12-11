@@ -589,6 +589,7 @@ describe('Config & Fastify App Factory', () => {
     expect(onlineAuth.statusCode).toBe(200);
     expect(onlineAuth.json()).toEqual({
       runnerOnline: true,
+      runnerId: 'runner-test-1',
       statuses: [
         {
           harness: 'claude',

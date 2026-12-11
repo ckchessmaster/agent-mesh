@@ -53,6 +53,7 @@ import type {
   RoutingPolicyDto,
   RunnerDto,
   RunnerLatestReleaseResponse,
+  RunnerStartupStatus,
   RunnerTokenDto,
   SendMessageResponse,
   SessionArtifactDto,
@@ -509,10 +510,20 @@ export class ApiClient {
     return res.provider;
   }
 
-  getCliAuthStatus(cliProfile?: string): Promise<CliAuthStatusResponse> {
+  getCliAuthStatus(cliProfile?: string, runnerId?: string): Promise<CliAuthStatusResponse> {
+    const query = new URLSearchParams();
     const trimmed = cliProfile?.trim();
-    const qs = trimmed ? `?cliProfile=${encodeURIComponent(trimmed)}` : '';
-    return this.request<CliAuthStatusResponse>(`/api/providers/cli-auth-status${qs}`);
+    if (trimmed) {
+      query.set('cliProfile', trimmed);
+    }
+    const trimmedRunner = runnerId?.trim();
+    if (trimmedRunner) {
+      query.set('runnerId', trimmedRunner);
+    }
+    const qs = query.toString();
+    return this.request<CliAuthStatusResponse>(
+      `/api/providers/cli-auth-status${qs ? `?${qs}` : ''}`,
+    );
   }
 
   discoverProviderModels(input: DiscoverModelsInput): Promise<DiscoverModelsResponse> {
@@ -534,6 +545,9 @@ export class ApiClient {
     }
     if (params.cliProfile?.trim() && params.target !== 'companion') {
       query.set('cliProfile', params.cliProfile.trim());
+    }
+    if (params.runnerId?.trim()) {
+      query.set('runnerId', params.runnerId.trim());
     }
     if (params.reauthenticate) {
       query.set('reauthenticate', 'true');
@@ -1039,8 +1053,22 @@ export class ApiClient {
 
   // ---- Runners ----
 
+  async listRunnersWithStatus(): Promise<{
+    runners: RunnerDto[];
+    bootingRunners: RunnerStartupStatus[];
+  }> {
+    const res = await this.request<{
+      runners: RunnerDto[];
+      bootingRunners?: RunnerStartupStatus[];
+    }>('/api/runners');
+    return {
+      runners: res.runners,
+      bootingRunners: res.bootingRunners ?? [],
+    };
+  }
+
   async listRunners(): Promise<RunnerDto[]> {
-    const res = await this.request<{ runners: RunnerDto[] }>('/api/runners');
+    const res = await this.listRunnersWithStatus();
     return res.runners;
   }
 

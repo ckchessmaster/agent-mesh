@@ -5399,4 +5399,106 @@ describe('Manual cancel lifecycle (no failover, queue clearing, send-now)', () =
 
     await app.close();
   });
+
+  it('fails over on runner-scoped model_unavailable without degrading global provider health', async () => {
+    const calls: string[] = [];
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      calls.push(`${input.accountId}:${input.model}`);
+      if (input.accountId === 'copilot') {
+        return {
+          type: 'turn_result',
+          requestId: 'req-model-unavail',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'failed',
+          error: 'Execution failed: Model "gemini-4-neon" is not available. [runner "Chris Desktop"]',
+          errorCode: 'model_unavailable',
+          httpStatus: 400,
+          durationMs: 25,
+        };
+      }
+      return {
+        type: 'turn_result',
+        requestId: 'req-fallback-ok',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'Completed on fallback provider.',
+        durationMs: 25,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Model unavailable failover test',
+        initialMessage: 'Run prompt',
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const sessionId = createRes.json().session.id;
+
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    // Seed policy prefers antigravity -> copilot? Let's verify whichever was first; if copilot was skipped/failed over,
+    // let's make sure when copilot is first in policy it fails over cleanly and stays healthy!
+    const detail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    expect(detail.json().session.status).toBe('idle');
+
+    // Now force copilot as first target in high tier (and antigravity second)
+    await app.inject({
+      method: 'PUT',
+      url: '/api/routing/policy',
+      headers,
+      payload: {
+        tiers: {
+          high: [{ providerId: 'copilot', modelId: 'gemini-4-neon' }, { providerId: 'antigravity' }],
+          medium: [{ providerId: 'copilot', modelId: 'gemini-4-neon' }, { providerId: 'antigravity' }],
+          low: [{ providerId: 'antigravity' }],
+        },
+        modeDefaults: { plan: 'high', chat: 'high' },
+      },
+    });
+
+    calls.length = 0;
+    const msgRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Try copilot first' },
+    });
+    expect(msgRes.statusCode).toBe(201);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    expect(calls).toEqual(['copilot:gemini-4-neon', 'antigravity:claude-opus-4-6']);
+    const copilotProvider = await app.ctx.providerStore.getById('copilot');
+    expect(copilotProvider?.healthState).toBe('healthy');
+    expect(copilotProvider?.lastError).toBeNull();
+
+    const finalDetail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    const lastAssistant = finalDetail
+      .json()
+      .messages.filter((m: { role: string }) => m.role === 'assistant')
+      .pop();
+    expect(lastAssistant?.content).toBe('Completed on fallback provider.');
+
+    await app.close();
+  });
 });

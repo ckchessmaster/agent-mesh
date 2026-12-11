@@ -241,7 +241,7 @@ describe('CLI auth status, model discovery & interactive login specs', () => {
       available: true,
       authenticated: true,
       authMethod: 'oauth_file',
-      detail: 'Signed in as CKingdon_bee',
+      detail: 'Signed in as CKingdon_bee · 1.0.112',
     });
 
     const agyTokenPath = path.join(fakeHomeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
@@ -1038,5 +1038,72 @@ Configuration options:
       }),
     });
     expect(getDiscoveredModelContextWindow('agy', 'gemini-next-ultra')).toBe(1_500_000);
+  });
+
+  it('detects Windows OS-keyring Copilot auth via config.json, forwards binaryOverrides, and skips ephemeral dirs in syncCliAuthState', async () => {
+    const winHome = path.join(rootDir, 'win-profile');
+    await fs.mkdir(path.join(winHome, '.copilot'), { recursive: true });
+    await fs.writeFile(
+      path.join(winHome, '.copilot', 'config.json'),
+      `// managed by copilot\n${JSON.stringify({
+        lastLoggedInUser: { host: 'https://github.com', login: 'chris_beeline' },
+      })}`,
+    );
+
+    const seenCommands: string[] = [];
+    const [keyringStatus] = await checkCliAuthStatus({
+      harnesses: ['copilot'],
+      stateRoot: stateDir,
+      baseEnv: { USERPROFILE: winHome },
+      binaryOverrides: { copilot: 'C:\\npm\\copilot.cmd' },
+      execFileImpl: async (cmd) => {
+        seenCommands.push(cmd);
+        return { exitCode: 0, stdout: 'GitHub Copilot CLI 1.0.124.\n', stderr: '' };
+      },
+    });
+    expect(seenCommands).toEqual(['C:\\npm\\copilot.cmd']);
+    expect(keyringStatus).toMatchObject({
+      harness: 'copilot',
+      available: true,
+      authenticated: true,
+      authMethod: 'keyring',
+      detail: 'Signed in as chris_beeline (OS keyring) · GitHub Copilot CLI 1.0.124.',
+    });
+
+    const discovered = await discoverCliModels({
+      harness: 'copilot',
+      stateRoot: stateDir,
+      binaryOverrides: { copilot: 'C:\\npm\\copilot.cmd' },
+      execFileImpl: async (cmd) => {
+        seenCommands.push(cmd);
+        return { exitCode: 0, stdout: '  `model`:\n    - "gpt-6.2-sol"\n', stderr: '' };
+      },
+    });
+    expect(seenCommands).toEqual(['C:\\npm\\copilot.cmd', 'C:\\npm\\copilot.cmd']);
+    expect(discovered.models.map((m) => m.id)).toEqual(['auto', 'gpt-6.2-sol']);
+
+    const loginSpec = await buildCliLoginLaunchSpec({
+      harness: 'copilot',
+      stateRoot: stateDir,
+      binaryOverrides: { copilot: 'C:\\npm\\copilot.cmd' },
+    });
+    expect(loginSpec.command).toBe('C:\\npm\\copilot.cmd');
+    await loginSpec.cleanup?.();
+
+    // syncCliAuthState skips .codex/tmp, .codex/.tmp, and logs across all dotdirs
+    await fs.mkdir(path.join(winHome, '.codex', 'tmp'), { recursive: true });
+    await fs.mkdir(path.join(winHome, '.codex', '.tmp'), { recursive: true });
+    await fs.mkdir(path.join(winHome, '.copilot', 'logs'), { recursive: true });
+    await fs.writeFile(path.join(winHome, '.codex', 'tmp', 'big.bin'), 'junk');
+    await fs.writeFile(path.join(winHome, '.codex', '.tmp', 'big2.bin'), 'junk');
+    await fs.writeFile(path.join(winHome, '.copilot', 'logs', 'cli.log'), 'junk');
+    await fs.writeFile(path.join(winHome, '.codex', 'auth.json'), '{"ok":true}');
+
+    await syncCliAuthState(stateDir, winHome);
+
+    expect(await fs.readFile(path.join(stateDir, '.codex', 'auth.json'), 'utf8')).toBe('{"ok":true}');
+    await expect(fs.stat(path.join(stateDir, '.codex', 'tmp'))).rejects.toThrow();
+    await expect(fs.stat(path.join(stateDir, '.codex', '.tmp'))).rejects.toThrow();
+    await expect(fs.stat(path.join(stateDir, '.copilot', 'logs'))).rejects.toThrow();
   });
 });

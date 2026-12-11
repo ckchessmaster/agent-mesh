@@ -58,6 +58,7 @@ const DiscoverModelsBodySchema = z.object({
   companionId: z.string().min(1).nullable().optional(),
   strataRunnerId: z.string().min(1).nullable().optional(),
   strataInstanceId: z.string().min(1).nullable().optional(),
+  runnerId: z.string().min(1).optional(),
 });
 
 const WS_OPEN = 1;
@@ -254,6 +255,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
   app.get('/api/providers/cli-auth-status', async (request) => {
     const query = request.query as Record<string, unknown> | undefined;
     const cliProfile = parseNonEmptyString(query?.['cliProfile']);
+    const runnerId = parseNonEmptyString(query?.['runnerId']);
 
     if (!deps.runnerHub || !deps.runnerHub.hasOnlineRunner()) {
       return {
@@ -272,10 +274,12 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
         : undefined;
       const result = await deps.runnerHub.requestCliAuthStatus({
         cliProfile,
+        ...(runnerId ? { runnerId } : {}),
         ...(dbCompanions ? { companions: dbCompanions } : {}),
       });
       return {
         runnerOnline: true,
+        ...(result.runnerId ? { runnerId: result.runnerId } : {}),
         statuses: result.statuses,
         ...(result.companion ? { companion: result.companion } : {}),
         companions: result.companions,
@@ -434,6 +438,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
         cliProfile,
         baseUrl,
         apiKey,
+        ...(body.runnerId ? { runnerId: body.runnerId } : {}),
         ...(modelsCommand ? { modelsCommand } : {}),
         ...(companionName ? { companionName } : {}),
         ...(companionLinked !== undefined ? { companionLinked } : {}),
@@ -488,6 +493,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
     }
 
     const harness = harnessParsed?.success ? harnessParsed.data : undefined;
+    const runnerId = parseNonEmptyString(query?.['runnerId']);
     const companionId = isCompanionTarget ? parseNonEmptyString(query?.['companionId']) : undefined;
     const cliProfile = isCompanionTarget ? undefined : parseNonEmptyString(query?.['cliProfile']);
     const reauthenticate =
@@ -562,6 +568,7 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
           terminalId,
           sessionId: terminalId,
           pty: true,
+          ...(runnerId ? { runnerId } : {}),
           ...(isCompanionTarget ? { cliLoginCompanion: true } : { cliLoginHarness: harness }),
           ...(resolvedCompanionId ? { cliLoginCompanionId: resolvedCompanionId } : {}),
           ...(companionLoginCommand ? { cliLoginCommand: companionLoginCommand } : {}),

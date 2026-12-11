@@ -315,6 +315,39 @@ export const RunnerUpdateStatusSchema = z.object({
 });
 export type RunnerUpdateStatus = z.infer<typeof RunnerUpdateStatusSchema>;
 
+export const RunnerStartupStageSchema = z.enum([
+  'initializing',
+  'linking_state',
+  'restoring_state',
+  'waiting_tailscale',
+  'starting_daemon',
+  'probing_clis',
+]);
+export type RunnerStartupStage = z.infer<typeof RunnerStartupStageSchema>;
+
+export const RunnerStartupStatusSchema = z.object({
+  runnerId: z.string().min(1).max(128),
+  stage: RunnerStartupStageSchema,
+  detail: z.string().max(300).optional(),
+  progressPct: z.number().min(0).max(100).optional(),
+  hostname: z.string().max(255).optional(),
+  version: z.string().max(64).optional(),
+  startedAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type RunnerStartupStatus = z.infer<typeof RunnerStartupStatusSchema>;
+
+export const RunnerStartupStatusInputSchema = z.object({
+  runnerId: z.string().min(1).max(128),
+  stage: RunnerStartupStageSchema,
+  detail: z.string().max(300).optional(),
+  progressPct: z.number().min(0).max(100).optional(),
+  hostname: z.string().max(255).optional(),
+  version: z.string().max(64).optional(),
+  startedAt: z.string().datetime().optional(),
+});
+export type RunnerStartupStatusInput = z.infer<typeof RunnerStartupStatusInputSchema>;
+
 export const RunnerReleaseAssetSchema = z.object({
   target: z.string().min(1),
   filename: z.string().min(1),

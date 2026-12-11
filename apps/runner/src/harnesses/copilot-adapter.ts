@@ -129,6 +129,16 @@ export async function isolateCopilotEnvironment(
     env.COPILOT_HOME = profileHome;
   }
 
+  // Isolate GH_CONFIG_DIR so Copilot CLI never silently falls back to `gh` CLI's
+  // host account (e.g. %APPDATA%\GitHub CLI\hosts.yml on Windows).
+  if (!options.requestEnv?.GH_CONFIG_DIR) {
+    const ghIsoDir = profileSlug
+      ? path.join(options.stateRoot, 'copilot', profileSlug, '.gh-iso')
+      : path.join(options.stateRoot, '.copilot-gh-iso');
+    await fs.mkdir(ghIsoDir, { recursive: true });
+    env.GH_CONFIG_DIR = ghIsoDir;
+  }
+
   // Resolve COPILOT_GITHUB_TOKEN exclusively from validated Copilot OAuth credentials
   let resolvedOAuthToken: string | null = null;
 
@@ -171,6 +181,46 @@ export async function isolateCopilotEnvironment(
   }
 
   return env;
+}
+
+/**
+ * Reads the active logged-in GitHub username from Copilot CLI's `config.json`
+ * (`lastLoggedInUser.login` or `logged_in_users`), without ever reading or
+ * returning tokens. Works on OS-keyring systems (e.g. Windows Credential Manager)
+ * where Copilot CLI stores tokens in the OS keyring rather than plaintext JSON.
+ */
+export async function readCopilotActiveAccount(copilotHome: string): Promise<string | null> {
+  const configPath = path.join(copilotHome, 'config.json');
+  let raw: string;
+  try {
+    raw = await fs.readFile(configPath, 'utf8');
+  } catch {
+    return null;
+  }
+  try {
+    const stripped = raw.replace(/^\s*\/\/.*$/gm, '');
+    const parsed = asRecord(JSON.parse(stripped));
+    if (!parsed) return null;
+
+    const lastUser = asRecord(parsed.lastLoggedInUser);
+    const lastLogin = asString(lastUser?.login)?.trim();
+    if (lastLogin) {
+      return lastLogin;
+    }
+
+    if (Array.isArray(parsed.logged_in_users)) {
+      for (const entry of parsed.logged_in_users) {
+        const rec = asRecord(entry);
+        const login = asString(rec?.login)?.trim();
+        if (login) {
+          return login;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 function looksLikeRawJsonBlob(trimmed: string): boolean {

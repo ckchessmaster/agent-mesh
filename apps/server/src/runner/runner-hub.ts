@@ -12,6 +12,7 @@ import type {
   RunnerCapability,
   RunnerInfo,
   RunnerRole,
+  RunnerStartupStatus,
   RunnerStrataInstanceStatus,
   RunnerStrataStatus,
   RunnerToServerMessage,
@@ -28,6 +29,7 @@ import {
   DEFAULT_LOCAL_RUNNER_PRIORITY,
   DEFAULT_POOLED_RUNNER_PRIORITY,
   matchProviderToStrataRunner,
+  RunnerStartupStatusInputSchema,
   RunnerToServerMessageSchema,
   SetRunnerAcceptingInputSchema,
   StrataControlInputSchema,
@@ -127,6 +129,7 @@ export type ServerTerminalOpenInput = Omit<
 > & {
   cols?: number;
   rows?: number;
+  runnerId?: string;
 };
 
 export type RunnerConnectionInfo = RunnerInfo;
@@ -224,6 +227,7 @@ export interface RunnerDispatcher {
     runnerId?: string;
     timeoutMs?: number;
   }): Promise<{
+    runnerId?: string | null;
     statuses: CliHarnessAuthStatus[];
     companion?: CompanionAuthStatus | null;
     companions?: CompanionAuthStatus[];
@@ -547,6 +551,18 @@ function extractRunnerSecret(request: FastifyRequest): string | undefined {
   return undefined;
 }
 
+const BOOTING_RUNNER_TTL_MS = 5 * 60 * 1000;
+
+function providerHealthTargetKey(report: ProviderHealthReportItem): string {
+  if (report.accountId) {
+    return `account:${report.accountId}`;
+  }
+  if (report.baseUrl) {
+    return `url:${report.baseUrl.trim().replace(/\/+$/, '').toLowerCase()}:${report.harness}`;
+  }
+  return `harness:${report.harness}`;
+}
+
 export class RunnerHub implements RunnerDispatcher {
   private readonly runners = new Map<string, ConnectedRunner>();
   private readonly pendingTurnResults = new Map<string, PendingRpc<RunnerTurnResultMessage>>();
@@ -655,6 +671,9 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly defaultRpcTimeoutMs: number;
   private readonly logger?: ServerStructuredLogger;
   private readonly lastLoggedProviderStates = new Map<string, string>();
+  private readonly runnerHealthReports = new Map<string, Map<string, ProviderHealthReportItem>>();
+  private healthReportQueue: Promise<void> = Promise.resolve();
+  private readonly bootingRunners = new Map<string, RunnerStartupStatus>();
   private readonly pendingUpdateTargets = new Map<
     string,
     { targetVersion: string; priorAcceptingWork: boolean; startedAt: number }
@@ -787,7 +806,49 @@ export class RunnerHub implements RunnerDispatcher {
 
     app.get('/api/runners', async () => ({
       runners: this.listRunners(),
+      bootingRunners: this.listBootingRunners(),
     }));
+
+    app.post('/api/runners/startup-status', async (request, reply) => {
+      const providedSecret = extractRunnerSecret(request);
+      let authResult = verifyRunnerAuth(providedSecret, {
+        sharedSecret: this.runnerSharedSecret,
+        runnerTokens: this.runnerTokens,
+      });
+      if (
+        providedSecret &&
+        this.runnerTokenStore &&
+        (!authResult.authenticated || authResult.authMethod === 'none')
+      ) {
+        const dbToken = await this.runnerTokenStore.verifyToken(providedSecret).catch(() => null);
+        if (dbToken) {
+          authResult = {
+            authenticated: true,
+            authMethod: 'runner_token',
+            tokenId: dbToken.name,
+          };
+        }
+      }
+      if (!authResult.authenticated) {
+        return reply.code(401).send({
+          error: 'unauthorized',
+          message: 'Unauthorized runner secret',
+        });
+      }
+
+      const parsed = RunnerStartupStatusInputSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: 'validation_error',
+          message:
+            parsed.error.issues.map((i) => i.message).join('; ') ||
+            'Invalid runner startup status payload',
+        });
+      }
+
+      const status = this.upsertBootingRunner(parsed.data);
+      return { ok: true, status };
+    });
 
     app.get('/api/runners/latest-release', async (request) => {
       const checkedAt = new Date().toISOString();
@@ -1259,6 +1320,7 @@ export class RunnerHub implements RunnerDispatcher {
           },
         };
         this.runners.set(message.runnerId, connectedRunner);
+        this.bootingRunners.delete(message.runnerId);
         if (message.strata) {
           this.handleStrataStatusUpdated(connectedRunner, null, message.strata);
         }
@@ -1512,35 +1574,26 @@ export class RunnerHub implements RunnerDispatcher {
 
       case 'provider_health_report': {
         const runnerId = message.runnerId || boundRunnerId || 'unknown';
-        if (this.quotaHealth) {
-          void (async () => {
-            for (const report of message.reports) {
-              const updated = await this.quotaHealth!.applyRunnerHealthReport(report);
-              for (const provider of updated) {
-                const stateKey = `${provider.healthState}:${provider.lastError ?? ''}`;
-                const prevKey = this.lastLoggedProviderStates.get(provider.id);
-                if (prevKey !== stateKey) {
-                  this.lastLoggedProviderStates.set(provider.id, stateKey);
-                  const payload = {
-                    event: 'provider_health_transition',
-                    runnerId,
-                    providerId: provider.id,
-                    providerName: provider.name,
-                    harness: provider.harnessType,
-                    baseUrl: provider.baseUrl,
-                    healthState: provider.healthState,
-                    cooldownUntil: provider.cooldownUntil,
-                    lastError: provider.lastError,
-                  };
-                  if (provider.healthState === 'healthy') {
-                    this.logger?.info(payload, 'provider_health_transition');
-                  } else {
-                    this.logger?.warn(payload, 'provider_health_transition');
-                  }
-                }
-              }
-            }
-          })();
+        const runner = this.runners.get(runnerId);
+        // Ignore health reports from paused or inference-only runners so a
+        // local desktop lacking a companion or harness cannot clobber global
+        // provider health reported by work-accepting pooled runners.
+        if (!runner || !runner.info.acceptingWork || runner.info.agentExecution === false) {
+          break;
+        }
+        let perRunner = this.runnerHealthReports.get(runnerId);
+        if (!perRunner) {
+          perRunner = new Map();
+          this.runnerHealthReports.set(runnerId, perRunner);
+        }
+        const changedTargets = new Map<string, ProviderHealthReportItem>();
+        for (const report of message.reports) {
+          const key = providerHealthTargetKey(report);
+          perRunner.set(key, report);
+          changedTargets.set(key, report);
+        }
+        if (this.quotaHealth && changedTargets.size > 0) {
+          this.enqueueHealthAggregation(runnerId, changedTargets);
         }
         if (this.onProviderHealthReports) {
           void Promise.resolve(this.onProviderHealthReports(runnerId, message.reports));
@@ -1717,6 +1770,11 @@ export class RunnerHub implements RunnerDispatcher {
     if (!existing || existing.socket !== socket) return;
 
     this.runners.delete(runnerId);
+    const removedReports = this.runnerHealthReports.get(runnerId);
+    this.runnerHealthReports.delete(runnerId);
+    if (this.quotaHealth && removedReports && removedReports.size > 0) {
+      this.enqueueHealthAggregation('aggregation', removedReports, { onlyIfRemaining: true });
+    }
     const disconnectError = new RunnerUnavailableError(
       `Runner "${runnerId}" disconnected unexpectedly`,
     );
@@ -1811,6 +1869,139 @@ export class RunnerHub implements RunnerDispatcher {
       }));
   }
 
+  private upsertBootingRunner(input: {
+    runnerId: string;
+    stage: RunnerStartupStatus['stage'];
+    detail?: string;
+    progressPct?: number;
+    hostname?: string;
+    version?: string;
+    startedAt?: string;
+  }): RunnerStartupStatus {
+    const nowIso = new Date().toISOString();
+    const existing = this.bootingRunners.get(input.runnerId);
+    const status: RunnerStartupStatus = {
+      runnerId: input.runnerId,
+      stage: input.stage,
+      ...(input.detail !== undefined ? { detail: input.detail } : {}),
+      ...(input.progressPct !== undefined ? { progressPct: input.progressPct } : {}),
+      ...(input.hostname !== undefined
+        ? { hostname: input.hostname }
+        : existing?.hostname
+          ? { hostname: existing.hostname }
+          : {}),
+      ...(input.version !== undefined
+        ? { version: input.version }
+        : existing?.version
+          ? { version: existing.version }
+          : {}),
+      startedAt: input.startedAt ?? existing?.startedAt ?? nowIso,
+      updatedAt: nowIso,
+    };
+    this.bootingRunners.set(input.runnerId, status);
+    return status;
+  }
+
+  listBootingRunners(): RunnerStartupStatus[] {
+    const now = Date.now();
+    const result: RunnerStartupStatus[] = [];
+    for (const [runnerId, status] of Array.from(this.bootingRunners.entries())) {
+      const updatedMs = new Date(status.updatedAt).getTime();
+      if (!Number.isFinite(updatedMs) || now - updatedMs > BOOTING_RUNNER_TTL_MS) {
+        this.bootingRunners.delete(runnerId);
+        continue;
+      }
+      const connected = this.runners.get(runnerId);
+      if (connected && connected.socket.readyState === WS_OPEN) {
+        continue;
+      }
+      result.push(status);
+    }
+    return result;
+  }
+
+  private resolveAggregatedHealthReport(
+    targetKey: string,
+    fallback?: ProviderHealthReportItem,
+  ): { report: ProviderHealthReportItem; sourceRunnerId: string } | null {
+    let firstCandidate: { report: ProviderHealthReportItem; sourceRunnerId: string } | null = null;
+    for (const [candidateRunnerId, reportsMap] of this.runnerHealthReports.entries()) {
+      const candidateRunner = this.runners.get(candidateRunnerId);
+      if (
+        !candidateRunner ||
+        candidateRunner.socket.readyState !== WS_OPEN ||
+        !candidateRunner.info.acceptingWork ||
+        candidateRunner.info.agentExecution === false
+      ) {
+        continue;
+      }
+      const rep = reportsMap.get(targetKey);
+      if (!rep) continue;
+      if (rep.healthState === 'healthy') {
+        return { report: rep, sourceRunnerId: candidateRunnerId };
+      }
+      if (!firstCandidate) {
+        firstCandidate = { report: rep, sourceRunnerId: candidateRunnerId };
+      }
+    }
+    if (firstCandidate) {
+      return firstCandidate;
+    }
+    if (fallback) {
+      return { report: fallback, sourceRunnerId: 'unknown' };
+    }
+    return null;
+  }
+
+  private enqueueHealthAggregation(
+    defaultRunnerId: string,
+    targets: Map<string, ProviderHealthReportItem>,
+    options: { onlyIfRemaining?: boolean } = {},
+  ): void {
+    const quotaHealth = this.quotaHealth;
+    if (!quotaHealth) return;
+    const entries = Array.from(targets.entries());
+    this.healthReportQueue = this.healthReportQueue
+      .then(async () => {
+        for (const [targetKey, fallback] of entries) {
+          const resolved = this.resolveAggregatedHealthReport(
+            targetKey,
+            options.onlyIfRemaining ? undefined : fallback,
+          );
+          if (!resolved) continue;
+          const reportRunnerId =
+            resolved.sourceRunnerId === 'unknown' ? defaultRunnerId : resolved.sourceRunnerId;
+          const updated = await quotaHealth.applyRunnerHealthReport(resolved.report);
+          for (const provider of updated) {
+            const stateKey = `${provider.healthState}:${provider.lastError ?? ''}`;
+            const prevKey = this.lastLoggedProviderStates.get(provider.id);
+            if (prevKey !== stateKey) {
+              this.lastLoggedProviderStates.set(provider.id, stateKey);
+              const payload = {
+                event: 'provider_health_transition',
+                runnerId: reportRunnerId,
+                providerId: provider.id,
+                providerName: provider.name,
+                harness: provider.harnessType,
+                baseUrl: provider.baseUrl,
+                healthState: provider.healthState,
+                cooldownUntil: provider.cooldownUntil,
+                lastError: provider.lastError,
+              };
+              if (provider.healthState === 'healthy') {
+                this.logger?.info(payload, 'provider_health_transition');
+              } else {
+                this.logger?.warn(payload, 'provider_health_transition');
+              }
+            }
+          }
+        }
+      })
+      .catch(() => {
+        // Isolate background aggregation failures
+      });
+  }
+
   setRunnerAcceptingWork(runnerId: string, acceptingWork: boolean): RunnerConnectionInfo | null {
     const runner = this.runners.get(runnerId);
     if (!runner || runner.socket.readyState !== WS_OPEN) {
@@ -1825,6 +2016,12 @@ export class RunnerHub implements RunnerDispatcher {
       });
     } catch {
       // ignore send errors on closing socket
+    }
+    const runnerReports = this.runnerHealthReports.get(runnerId);
+    if (this.quotaHealth && runnerReports && runnerReports.size > 0) {
+      this.enqueueHealthAggregation(runnerId, runnerReports, {
+        onlyIfRemaining: !acceptingWork,
+      });
     }
     return {
       ...runner.info,
@@ -2635,6 +2832,7 @@ export class RunnerHub implements RunnerDispatcher {
       timeoutMs?: number;
     } = {},
   ): Promise<{
+    runnerId: string;
     statuses: CliHarnessAuthStatus[];
     companion?: CompanionAuthStatus | null;
     companions: CompanionAuthStatus[];
@@ -2684,6 +2882,7 @@ export class RunnerHub implements RunnerDispatcher {
           : [];
 
     return {
+      runnerId: runner.info.runnerId,
       statuses: result.statuses,
       companion: result.companion ?? companions[0] ?? null,
       companions,
@@ -3423,18 +3622,21 @@ export class RunnerHub implements RunnerDispatcher {
   }
 
   openTerminal(input: ServerTerminalOpenInput): string {
-    const runner = input.cliLoginHarness
-      ? (this.resolveRunner(undefined, input.cliLoginHarness) ?? this.resolveRunner())
-      : this.resolveRunner();
+    const { runnerId: requestedRunnerId, ...terminalOpenPayload } = input;
+    const runner = requestedRunnerId
+      ? this.resolveRunner(requestedRunnerId)
+      : input.cliLoginHarness
+        ? (this.resolveRunner(undefined, input.cliLoginHarness) ?? this.resolveRunner())
+        : this.resolveRunner();
     if (!runner) {
       throw new RunnerUnavailableError('No online runner available to open terminal');
     }
 
     this.terminalRunnerMap.set(input.terminalId, runner.info.runnerId);
     this.sendToRunner(runner, {
-      ...input,
-      cols: input.cols ?? 120,
-      rows: input.rows ?? 32,
+      ...terminalOpenPayload,
+      cols: terminalOpenPayload.cols ?? 120,
+      rows: terminalOpenPayload.rows ?? 32,
       type: 'terminal_open',
       requestId: randomUUID(),
     });

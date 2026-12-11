@@ -20,6 +20,7 @@ export type HarnessErrorCode =
   | 'session_not_found'
   | 'corrupt_state'
   | 'desktop_error'
+  | 'model_unavailable'
   | 'cancelled'
   | 'process_error';
 

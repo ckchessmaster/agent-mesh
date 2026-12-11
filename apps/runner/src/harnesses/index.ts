@@ -58,7 +58,7 @@ import {
   probeNativeContextBreakdown,
   readRepoInstructionStats,
 } from './context-breakdown.js';
-import { CopilotHarnessAdapter } from './copilot-adapter.js';
+import { CopilotHarnessAdapter, readCopilotActiveAccount } from './copilot-adapter.js';
 import { classifyHarnessError } from './error-classifier.js';
 import { discoverRunnerSkills } from './skill-discovery.js';
 import { quarantineCorruptCodexState } from './state-recovery.js';
@@ -1166,6 +1166,18 @@ export class HarnessTurnExecutor implements TurnExecutor {
         spawnError,
         resumingSessionId: req.externalSessionId,
       });
+
+      if (req.harness === 'copilot' && classified.errorCode === 'model_unavailable') {
+        const copilotHome =
+          invocation.env.COPILOT_HOME ||
+          path.join(
+            this.baseEnv.HOME || this.baseEnv.USERPROFILE || os.homedir(),
+            '.copilot',
+          );
+        const activeLogin = await readCopilotActiveAccount(copilotHome).catch(() => null);
+        const accountNote = activeLogin ? ` (Copilot user: ${activeLogin})` : '';
+        classified.message = `${classified.message} [runner "${req.runnerId}"${accountNote} — check GitHub account/org model access or run "copilot update"]`;
+      }
 
       if (req.harness === 'codex' && classified.errorCode === 'corrupt_state') {
         await quarantineCorruptCodexState({
