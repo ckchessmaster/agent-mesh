@@ -158,7 +158,7 @@ export function CustomSkillModal({
       <div className="safe-bottom max-h-[92dvh] w-full max-w-2xl overflow-y-auto rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 shadow-2xl sm:rounded-2xl sm:p-5">
         <div className="mb-4 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-indigo-500/35 bg-indigo-500/15 text-indigo-400">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 text-indigo-700 dark:text-indigo-400">
               <Sparkles className="h-4 w-4" />
             </div>
             <div>
@@ -205,7 +205,7 @@ export function CustomSkillModal({
             onClick={() => fileInputRef.current?.click()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
           >
-            <Upload className="h-3 w-3 text-indigo-400" />
+            <Upload className="h-3 w-3 text-indigo-700 dark:text-indigo-400" />
             Upload .md File
           </button>
           <button
@@ -213,13 +213,13 @@ export function CustomSkillModal({
             onClick={() => setPasteOpen((p) => !p)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
           >
-            <FileText className="h-3 w-3 text-indigo-400" />
+            <FileText className="h-3 w-3 text-indigo-700 dark:text-indigo-400" />
             {pasteOpen ? 'Hide Paste' : 'Paste SKILL.md'}
           </button>
         </div>
 
         {pasteOpen && (
-          <div className="mb-4 space-y-2 rounded-xl border border-indigo-500/35 bg-indigo-500/5 p-3 text-xs">
+          <div className="mb-4 space-y-2 rounded-xl border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/10 dark:bg-indigo-500/5 p-3 text-xs">
             <textarea
               rows={5}
               value={pasteRaw}
@@ -256,7 +256,7 @@ export function CustomSkillModal({
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5 text-xs">
           {error && (
-            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-2.5 text-rose-400">
+            <div className="rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 p-2.5 text-rose-700 dark:text-rose-400">
               {error}
             </div>
           )}
@@ -292,7 +292,7 @@ export function CustomSkillModal({
                 }`}
               />
               {slashValidationError ? (
-                <span className="mt-1 block text-[11px] text-rose-400">
+                <span className="mt-1 block text-[11px] text-rose-700 dark:text-rose-400">
                   {slashValidationError}
                 </span>
               ) : (

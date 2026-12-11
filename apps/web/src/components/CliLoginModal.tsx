@@ -614,12 +614,12 @@ export function CliLoginModal({
   const statusLabel = formatCliLoginStatusLabel(status, exitCode, exitSignal);
   const statusPillStyle =
     status === 'running'
-      ? 'border-indigo-500/35 bg-indigo-500/15 text-indigo-300'
+      ? 'border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
       : status === 'exited' && (exitCode === 0 || exitCode === null)
-        ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400'
+        ? 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
         : status === 'exited' || status === 'error'
-          ? 'border-rose-500/35 bg-rose-500/15 text-rose-400'
-          : 'border-amber-500/35 bg-amber-500/15 text-amber-300';
+          ? 'border-rose-600/35 dark:border-rose-500/35 bg-rose-500/15 text-rose-700 dark:text-rose-400'
+          : 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-300';
 
   const canSendInput = status === 'running';
 
@@ -634,7 +634,7 @@ export function CliLoginModal({
         {/* Header */}
         <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3 sm:px-5">
           <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-400">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-700 dark:text-indigo-400">
               <Terminal className="h-4 w-4" />
             </div>
             <div className="min-w-0">
@@ -675,7 +675,7 @@ export function CliLoginModal({
         {/* Body */}
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 sm:p-5">
           {errorMessage && (
-            <div className="flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
+            <div className="flex items-center gap-2 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-400">
               <ShieldAlert className="h-4 w-4 shrink-0" />
               <span className="break-words">{errorMessage}</span>
             </div>
@@ -683,8 +683,8 @@ export function CliLoginModal({
 
           {/* Detected OAuth URLs & Device Codes Action Banner */}
           {(detectedUrls.length > 0 || detectedCodes.length > 0) && (
-            <div className="space-y-2.5 rounded-xl border border-indigo-500/35 bg-indigo-500/10 p-3">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-indigo-300">
+            <div className="space-y-2.5 rounded-xl border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/10 p-3">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
                 Action Required — Sign-In Link &amp; Code Detected
               </div>
 
@@ -695,7 +695,7 @@ export function CliLoginModal({
                     return (
                       <div
                         key={code}
-                        className="inline-flex items-center gap-2 rounded-xl border border-indigo-400/40 bg-[var(--bg-surface)] px-3 py-1.5"
+                        className="inline-flex items-center gap-2 rounded-xl border border-indigo-600/40 dark:border-indigo-400/40 bg-[var(--bg-surface)] px-3 py-1.5"
                       >
                         <span className="text-[11px] text-[var(--text-secondary)]">Code:</span>
                         <span className="font-mono text-sm font-bold tracking-wider text-[var(--text-primary)]">
@@ -731,7 +731,7 @@ export function CliLoginModal({
                     return (
                       <div
                         key={url}
-                        className="flex items-center justify-between gap-2 rounded-xl border border-indigo-400/35 bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium text-indigo-300"
+                        className="flex items-center justify-between gap-2 rounded-xl border border-indigo-600/35 dark:border-indigo-400/35 bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium text-indigo-700 dark:text-indigo-300"
                       >
                         <span className="min-w-0 flex-1 truncate font-mono" title={url}>
                           {url}
@@ -740,7 +740,7 @@ export function CliLoginModal({
                           <button
                             type="button"
                             onClick={() => void handleCopyText(url, key)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-indigo-400/40 bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/25"
+                            className="inline-flex items-center gap-1 rounded-lg border border-indigo-600/40 dark:border-indigo-400/40 bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-200 transition hover:bg-indigo-500/25"
                           >
                             {copiedKey === key ? (
                               <>
@@ -890,7 +890,7 @@ export function CliLoginModal({
                 type="button"
                 disabled={!canSendInput}
                 onClick={() => handleQuickKey('\x03')}
-                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-400 transition hover:bg-rose-500/20 disabled:opacity-40"
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-400 transition hover:bg-rose-500/20 disabled:opacity-40"
               >
                 <Square className="h-2.5 w-2.5 fill-current" />
                 Ctrl+C

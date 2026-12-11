@@ -49,13 +49,13 @@ function ScreenshotThumbnail({
       onClick={() => {
         if (src) onOpen(src, `${shot.label}.png`);
       }}
-      className="group relative flex flex-col overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 text-left transition hover:border-indigo-500/70"
+      className="group relative flex flex-col overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-left transition hover:border-indigo-500/70"
     >
-      <div className="relative aspect-video w-full overflow-hidden bg-zinc-900">
+      <div className="relative aspect-video w-full overflow-hidden bg-[var(--bg-surface)]">
         {src ? (
           <img src={src} alt={shot.label} className="h-full w-full object-cover" />
         ) : (
-          <div className="flex h-full items-center justify-center text-[10px] text-zinc-500">
+          <div className="flex h-full items-center justify-center text-[10px] text-[var(--text-muted)]">
             Loading...
           </div>
         )}
@@ -63,10 +63,10 @@ function ScreenshotThumbnail({
           <Maximize2 className="h-3 w-3" />
         </div>
       </div>
-      <div className="flex items-center justify-between gap-1 px-2 py-1 text-[10px] text-zinc-300">
+      <div className="flex items-center justify-between gap-1 px-2 py-1 text-[10px] text-[var(--text-secondary)]">
         <span className="truncate font-medium">{shot.label}</span>
         {shot.diffFromPrevPct !== undefined && (
-          <span className="shrink-0 rounded bg-zinc-800 px-1 py-0.5 font-mono text-[9px] text-indigo-300">
+          <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1 py-0.5 font-mono text-[9px] text-indigo-700 dark:text-indigo-300">
             Δ {shot.diffFromPrevPct.toFixed(1)}%
           </span>
         )}
@@ -80,7 +80,7 @@ export function BenchmarkScreenshotGallery({ screenshots }: BenchmarkScreenshotG
 
   if (screenshots.length === 0) {
     return (
-      <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-4 text-center text-xs text-zinc-500">
+      <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 text-center text-xs text-[var(--text-muted)]">
         No headless browser screenshots captured yet.
       </div>
     );

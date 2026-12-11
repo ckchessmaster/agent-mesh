@@ -115,7 +115,7 @@ export function MemoryModal({
       <div className="safe-bottom max-h-[92dvh] w-full max-w-2xl overflow-y-auto rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 shadow-2xl sm:rounded-2xl sm:p-5">
         <div className="mb-4 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-violet-500/35 bg-violet-500/15 text-violet-400">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-violet-600/35 dark:border-violet-500/35 bg-violet-500/15 text-violet-700 dark:text-violet-400">
               <Brain className="h-4 w-4" />
             </div>
             <div>
@@ -264,7 +264,7 @@ export function MemoryModal({
               onChange={(e) => setPinned(e.target.checked)}
               className="mt-0.5 accent-violet-600"
             />
-            <Pin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-400" />
+            <Pin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-700 dark:text-violet-400" />
             <span className="min-w-0">
               <span className="block font-medium">Pin this memory</span>
               <span className="block text-[11px] text-[var(--text-muted)]">
@@ -275,7 +275,7 @@ export function MemoryModal({
           </label>
 
           {error && (
-            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-rose-400">
+            <div className="rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3 py-2 text-rose-700 dark:text-rose-400">
               {error}
             </div>
           )}

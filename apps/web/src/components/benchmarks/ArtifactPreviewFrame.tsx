@@ -132,13 +132,13 @@ export function ArtifactPreviewFrame({
   };
 
   const renderToolbar = (isModal: boolean) => (
-    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-950/90 px-2.5 py-1.5 text-[11px]">
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px]">
       <div className="flex items-center gap-2">
         <span
           className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium ${
             liveErrors.length === 0
-              ? 'border-emerald-700/50 bg-emerald-950/50 text-emerald-300'
-              : 'border-rose-700/60 bg-rose-950/60 text-rose-300'
+              ? 'border-emerald-600/35 dark:border-emerald-700/50 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+              : 'border-rose-600/35 dark:border-rose-700/60 bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
           }`}
         >
           {liveErrors.length === 0 ? (
@@ -151,7 +151,7 @@ export function ArtifactPreviewFrame({
             : `${liveErrors.length} runtime error${liveErrors.length === 1 ? '' : 's'}`}
         </span>
         {truncatedOutputWarning && (
-          <span className="inline-flex items-center gap-1 rounded-full border border-amber-600/60 bg-amber-950/60 px-2 py-0.5 text-amber-300">
+          <span className="inline-flex items-center gap-1 rounded-full border border-amber-600/35 dark:border-amber-600/60 bg-amber-50 dark:bg-amber-950/60 px-2 py-0.5 text-amber-800 dark:text-amber-300">
             <AlertTriangle className="h-3 w-3" /> Truncated output
           </span>
         )}
@@ -160,7 +160,7 @@ export function ArtifactPreviewFrame({
         <button
           type="button"
           onClick={() => setReloadNonce((n) => n + 1)}
-          className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-300 hover:bg-zinc-800"
+          className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
           title="Reload / Reset preview"
         >
           <RotateCcw className="h-3 w-3" /> Reset
@@ -168,7 +168,7 @@ export function ArtifactPreviewFrame({
         <button
           type="button"
           onClick={handleDownload}
-          className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-300 hover:bg-zinc-800"
+          className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
           title="Download standalone HTML"
         >
           <Download className="h-3 w-3" /> .html
@@ -176,7 +176,7 @@ export function ArtifactPreviewFrame({
         <button
           type="button"
           onClick={() => setFullscreen(!isModal)}
-          className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-300 hover:bg-zinc-800"
+          className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
           title={isModal ? 'Exit fullscreen' : 'Open fullscreen'}
         >
           {isModal ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
@@ -188,7 +188,7 @@ export function ArtifactPreviewFrame({
 
   return (
     <>
-      <div className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
+      <div className="overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
         {renderToolbar(false)}
         <iframe
           ref={iframeRef}
@@ -206,15 +206,15 @@ export function ArtifactPreviewFrame({
           onClick={() => setFullscreen(false)}
         >
           <div
-            className="flex h-[90vh] w-[94vw] max-w-6xl flex-col overflow-hidden rounded-xl border border-zinc-700 bg-zinc-950 shadow-2xl"
+            className="flex h-[90vh] w-[94vw] max-w-6xl flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900 px-4 py-2.5">
-              <span className="truncate text-sm font-semibold text-zinc-100">{title}</span>
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5">
+              <span className="truncate text-sm font-semibold text-[var(--text-primary)]">{title}</span>
               <button
                 type="button"
                 onClick={() => setFullscreen(false)}
-                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                 aria-label="Close fullscreen preview"
               >
                 <X className="h-4 w-4" />

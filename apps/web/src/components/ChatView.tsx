@@ -194,13 +194,13 @@ function ToolIcon({ toolName }: { toolName: string }) {
     n === 'exec' ||
     n === 'sh'
   ) {
-    return <Terminal className="h-3.5 w-3.5 shrink-0 text-indigo-400" />;
+    return <Terminal className="h-3.5 w-3.5 shrink-0 text-indigo-700 dark:text-indigo-400" />;
   }
   if (n === 'grep' || n === 'grep_search' || n === 'search' || n === 'ripgrep' || n === 'glob' || n === 'find' || n === 'find_files') {
-    return <Search className="h-3.5 w-3.5 shrink-0 text-sky-400" />;
+    return <Search className="h-3.5 w-3.5 shrink-0 text-sky-700 dark:text-sky-400" />;
   }
   if (n === 'view' || n === 'view_file' || n === 'read' || n === 'read_file' || n === 'list_dir' || n === 'ls') {
-    return <Eye className="h-3.5 w-3.5 shrink-0 text-sky-400" />;
+    return <Eye className="h-3.5 w-3.5 shrink-0 text-sky-700 dark:text-sky-400" />;
   }
   if (
     n === 'edit' ||
@@ -212,12 +212,12 @@ function ToolIcon({ toolName }: { toolName: string }) {
     n === 'apply_patch' ||
     n === 'file_change'
   ) {
-    return <Pencil className="h-3.5 w-3.5 shrink-0 text-amber-400" />;
+    return <Pencil className="h-3.5 w-3.5 shrink-0 text-amber-800 dark:text-amber-400" />;
   }
   if (n === 'web_fetch' || n === 'webfetch' || n === 'web_search' || n === 'websearch') {
-    return <Globe className="h-3.5 w-3.5 shrink-0 text-emerald-400" />;
+    return <Globe className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-400" />;
   }
-  return <Wrench className="h-3.5 w-3.5 shrink-0 text-indigo-400" />;
+  return <Wrench className="h-3.5 w-3.5 shrink-0 text-indigo-700 dark:text-indigo-400" />;
 }
 
 function isSkillGetToolName(toolName: string): boolean {
@@ -306,7 +306,7 @@ function ToolCallRow({
           {tool.toolName}
         </span>
         {loadedSkillName && (
-          <span className="shrink-0 rounded-full border border-teal-500/35 bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-medium text-teal-300">
+          <span className="shrink-0 rounded-full border border-teal-600/35 dark:border-teal-500/35 bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 dark:text-teal-300">
             Skill: {loadedSkillName}
           </span>
         )}
@@ -322,12 +322,12 @@ function ToolCallRow({
             </span>
           )}
           {tool.status === 'started' && (
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-700 dark:text-indigo-400" />
           )}
           {tool.status === 'completed' && (
-            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
           )}
-          {tool.status === 'failed' && <XCircle className="h-3.5 w-3.5 text-rose-400" />}
+          {tool.status === 'failed' && <XCircle className="h-3.5 w-3.5 text-rose-700 dark:text-rose-400" />}
         </span>
       </button>
 
@@ -373,7 +373,7 @@ function ToolCallRow({
             </div>
           )}
           {tool.error && (
-            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2 text-rose-400">
+            <div className="rounded-lg border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 p-2 text-rose-700 dark:text-rose-400">
               {tool.error}
             </div>
           )}
@@ -416,7 +416,7 @@ function ToolGroupRow({
         ) : (
           <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
         )}
-        <FolderSearch className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+        <FolderSearch className="h-3.5 w-3.5 shrink-0 text-sky-700 dark:text-sky-400" />
         <span className="shrink-0 text-[11px] font-medium text-[var(--text-primary)]">
           {group.label}
         </span>
@@ -425,7 +425,7 @@ function ToolGroupRow({
             {previewTargets}
           </span>
         )}
-        <CheckCircle2 className="ml-auto h-3.5 w-3.5 shrink-0 text-emerald-400" />
+        <CheckCircle2 className="ml-auto h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-400" />
       </button>
 
       {expanded && (
@@ -462,7 +462,7 @@ function ThoughtRow({ thought, streaming }: { thought: MessageActivityThought; s
         ) : (
           <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
         )}
-        <Brain className={`h-3.5 w-3.5 shrink-0 text-indigo-400 ${streaming ? 'animate-pulse' : ''}`} />
+        <Brain className={`h-3.5 w-3.5 shrink-0 text-indigo-700 dark:text-indigo-400 ${streaming ? 'animate-pulse' : ''}`} />
         <span className="shrink-0 font-medium">Reasoning</span>
         {!open && preview && (
           <span className="min-w-0 truncate text-[var(--text-muted)]">{preview}</span>
@@ -635,13 +635,13 @@ export function ActivityBlock({
         )}
 
         {streaming ? (
-          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-400" />
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-700 dark:text-indigo-400" />
         ) : stats.failedToolCount > 0 ? (
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-700 dark:text-rose-400" />
         ) : stats.toolCount > 0 ? (
-          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-400" />
         ) : (
-          <Brain className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+          <Brain className="h-3.5 w-3.5 shrink-0 text-indigo-700 dark:text-indigo-400" />
         )}
 
         <span className="min-w-0 truncate font-medium text-[var(--text-secondary)]">
@@ -651,20 +651,20 @@ export function ActivityBlock({
         {loadedSkills.map((skillName) => (
           <span
             key={skillName}
-            className="shrink-0 rounded-full border border-teal-500/35 bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-medium text-teal-300"
+            className="shrink-0 rounded-full border border-teal-600/35 dark:border-teal-500/35 bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 dark:text-teal-300"
           >
             Skill: {skillName}
           </span>
         ))}
 
         {stats.failedToolCount > 0 && (
-          <span className="shrink-0 rounded-full bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-400">
+          <span className="shrink-0 rounded-full bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:text-rose-400">
             · {stats.failedToolCount} failed
           </span>
         )}
 
         {streaming && !isCollapsed && entries.length > STREAMING_PREVIEW_LIMIT && (
-          <span className="ml-auto shrink-0 text-[10px] text-indigo-400">
+          <span className="ml-auto shrink-0 text-[10px] text-indigo-700 dark:text-indigo-400">
             {isPreview ? 'Expand all' : 'Collapse'}
           </span>
         )}
@@ -681,7 +681,7 @@ export function ActivityBlock({
             <button
               type="button"
               onClick={() => setViewMode('expanded')}
-              className="w-full rounded-md py-0.5 text-center text-[10px] font-medium text-indigo-400 transition hover:bg-indigo-500/10"
+              className="w-full rounded-md py-0.5 text-center text-[10px] font-medium text-indigo-700 dark:text-indigo-400 transition hover:bg-indigo-500/10"
             >
               Show {hiddenCount} earlier {hiddenCount === 1 ? 'item' : 'items'}
             </button>
@@ -705,10 +705,10 @@ function NoticePill({ notice }: { notice: LiveNotice }) {
   const isRecovered = notice.kind === 'session_recovered';
   const isBranchRollover = notice.kind === 'branch_rolled_over';
   const toneClass = isFailover || isRecovered
-    ? 'border-amber-500/35 bg-amber-500/10 text-amber-400'
+    ? 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-400'
     : isBranchRollover
-      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-400'
-      : 'border-indigo-500/35 bg-indigo-500/10 text-indigo-400';
+      ? 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+      : 'border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-400';
 
   return (
     <div className="flex justify-center py-1">
@@ -795,8 +795,8 @@ export function ChatView({
             Zero-ceremony AI coding, everywhere
           </h2>
           <p className="mt-2 text-sm text-[var(--text-secondary)]">
-            Design in <span className="font-medium text-amber-400">Plan</span> (grill-me) mode,
-            run quick tasks in <span className="font-medium text-emerald-400">Chat</span>, fail over
+            Design in <span className="font-medium text-amber-800 dark:text-amber-400">Plan</span> (grill-me) mode,
+            run quick tasks in <span className="font-medium text-emerald-700 dark:text-emerald-400">Chat</span>, fail over
             automatically across Antigravity, Copilot, Qwen &amp; OpenRouter, and ship to green CI.
           </p>
 
@@ -806,7 +806,7 @@ export function ChatView({
               onClick={onOpenNewSession}
               className="flex items-start gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-left transition hover:border-indigo-500/50 hover:bg-[var(--bg-elevated)]"
             >
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-400">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-700 dark:text-indigo-400">
                 <MessageSquarePlus className="h-4 w-4" />
               </div>
               <div>
@@ -823,7 +823,7 @@ export function ChatView({
               <button
                 type="button"
                 onClick={onOpenNewRepo}
-                className="flex items-start gap-3 rounded-2xl border border-indigo-500/40 bg-indigo-500/10 p-4 text-left transition hover:bg-indigo-500/15"
+                className="flex items-start gap-3 rounded-2xl border border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-500/10 p-4 text-left transition hover:bg-indigo-500/15"
               >
                 <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white">
                   <FolderGit2 className="h-4 w-4" />
@@ -867,14 +867,14 @@ export function ChatView({
 
         {!loading && messages.length === 0 && !isRunning && (
           <div className="my-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:my-6 sm:p-5">
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-indigo-400">
+            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-indigo-700 dark:text-indigo-400">
               <Sparkles className="h-3.5 w-3.5" />
               Ready on {repo?.name ?? 'repository'}
             </div>
             <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
-              Start in <span className="font-medium text-amber-400">Plan</span> mode to grill
+              Start in <span className="font-medium text-amber-800 dark:text-amber-400">Plan</span> mode to grill
               requirements and design safely, or switch to{' '}
-              <span className="font-medium text-emerald-400">Chat</span> for quick edits and
+              <span className="font-medium text-emerald-700 dark:text-emerald-400">Chat</span> for quick edits and
               builds:
             </p>
             <div className="mt-4 grid gap-2 sm:grid-cols-2">
@@ -957,7 +957,7 @@ export function ChatView({
 
           return (
             <div key={msg.id} className="flex items-start gap-2 sm:gap-3">
-              <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-indigo-400">
+              <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-indigo-700 dark:text-indigo-400">
                 <Bot className="h-4 w-4" />
               </div>
               <div className="min-w-0 flex-1">
@@ -1011,12 +1011,12 @@ export function ChatView({
         {/* Live Streaming Assistant Turn */}
         {showLiveStreamingBubble && (
           <div className="flex items-start gap-2 sm:gap-3">
-            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-indigo-500/40 bg-indigo-500/15 text-indigo-400">
+            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-500/15 text-indigo-700 dark:text-indigo-400">
               <Loader2 className="h-4 w-4 animate-spin" />
             </div>
             <div className="min-w-0 flex-1">
               <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                <span className="font-medium text-indigo-400">
+                <span className="font-medium text-indigo-700 dark:text-indigo-400">
                   {resolveProviderName(
                     streamState.activeAccountId ?? session.activeProviderId,
                     providerNameById,
@@ -1029,7 +1029,7 @@ export function ChatView({
                   </span>
                 )}
                 {streamState.activeTier && (
-                  <span className="rounded-md bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-400">
+                  <span className="rounded-md bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-400">
                     {streamState.activeTier}
                   </span>
                 )}
@@ -1042,7 +1042,7 @@ export function ChatView({
                 onOpenLightbox={(src, filename) => setLightboxImage({ src, filename })}
               />
 
-              <div className="rounded-2xl rounded-tl-md border border-indigo-500/30 bg-[var(--bg-surface)] px-4 py-3 text-[var(--text-primary)]">
+              <div className="rounded-2xl rounded-tl-md border border-indigo-600/35 dark:border-indigo-500/30 bg-[var(--bg-surface)] px-4 py-3 text-[var(--text-primary)]">
                 {streamState.streamingText ? (
                   <MarkdownContent content={streamState.streamingText} />
                 ) : (
@@ -1095,7 +1095,7 @@ export function ChatView({
 
         {/* Queued mid-flight steering prompts */}
         {session.queuedPrompts.length > 0 && (
-          <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-400">
+          <div className="rounded-xl border border-sky-600/35 dark:border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-700 dark:text-sky-400">
             <div className="font-semibold">
               Queued steering ({session.queuedPrompts.length}) — will run next:
             </div>
@@ -1103,7 +1103,7 @@ export function ChatView({
               {session.queuedPrompts.map((qp) => (
                 <li
                   key={qp.id}
-                  className="flex items-center gap-2 rounded-lg border border-sky-500/20 bg-[var(--bg-surface)]/60 px-2 py-1.5"
+                  className="flex items-center gap-2 rounded-lg border border-sky-600/35 dark:border-sky-500/20 bg-[var(--bg-surface)]/60 px-2 py-1.5"
                 >
                   <span className="min-w-0 flex-1 truncate text-[11px] opacity-90" title={qp.content}>
                     {qp.content}
@@ -1118,7 +1118,7 @@ export function ChatView({
                           setQueuedPromptBusyId(null),
                         );
                       }}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300 transition hover:bg-sky-500/25 disabled:opacity-50"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-600/40 dark:border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300 transition hover:bg-sky-500/25 disabled:opacity-50"
                       title="Stop the current turn and run this prompt immediately"
                     >
                       {queuedPromptBusyId === qp.id ? (
@@ -1139,7 +1139,7 @@ export function ChatView({
                           setQueuedPromptBusyId(null),
                         );
                       }}
-                      className="inline-flex shrink-0 items-center rounded-md p-1 text-sky-400/70 transition hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-50"
+                      className="inline-flex shrink-0 items-center rounded-md p-1 text-sky-700 dark:text-sky-400/70 transition hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400 disabled:opacity-50"
                       title="Discard this queued prompt"
                       aria-label="Discard queued prompt"
                     >
@@ -1154,7 +1154,7 @@ export function ChatView({
 
         {/* Stream Error Banner */}
         {(streamState.lastError || (session.status === 'error' && !isRunning)) && (
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-400">
             <div className="flex min-w-0 flex-1 items-start gap-2">
               <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
               <span className="min-w-0 break-words">
@@ -1176,7 +1176,7 @@ export function ChatView({
                         setRetryingTier(null);
                       }
                     }}
-                    className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-600/40 dark:border-rose-500/40 bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-elevated)] disabled:opacity-50"
                   >
                     <RotateCcw
                       className={`h-3 w-3 ${retryingTier === 'default' ? 'animate-spin' : ''}`}

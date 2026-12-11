@@ -247,7 +247,7 @@ export function StrataSettingsForm({
                 onClick={() => setContextInput(chip.tokens === null ? '' : formatContextInput(chip.tokens))}
                 className={`rounded-lg border px-2 py-1 text-[10px] font-semibold transition ${
                   active
-                    ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-300'
+                    ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
                     : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
@@ -296,7 +296,7 @@ export function StrataSettingsForm({
       </div>
 
       {error && (
-        <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+        <div className="rounded-lg border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
           {error}
         </div>
       )}
@@ -306,7 +306,7 @@ export function StrataSettingsForm({
           type="button"
           disabled={busy !== null}
           onClick={() => void handleSave(false)}
-          className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/50 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-300 transition hover:bg-cyan-500/25 disabled:opacity-40"
+          className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/50 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-700 dark:text-cyan-300 transition hover:bg-cyan-500/25 disabled:opacity-40"
         >
           {busy === 'save' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Save className="h-3 w-3" />}
           Save
@@ -316,7 +316,7 @@ export function StrataSettingsForm({
             type="button"
             disabled={busy !== null}
             onClick={() => void handleSave(true)}
-            className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 transition hover:bg-emerald-500/25 disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/40 dark:border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 transition hover:bg-emerald-500/25 disabled:opacity-40"
           >
             {busy === 'restart' ? (
               <Loader2 className="h-3 w-3 animate-spin" />

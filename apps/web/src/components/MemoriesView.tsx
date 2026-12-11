@@ -62,19 +62,19 @@ const PAGE_SIZE = 30;
 function categoryBadgeClass(category: MemoryCategory): string {
   switch (category) {
     case 'preference':
-      return 'border-pink-500/35 bg-pink-500/15 text-pink-400';
+      return 'border-pink-600/35 dark:border-pink-500/35 bg-pink-500/15 text-pink-700 dark:text-pink-400';
     case 'architecture':
-      return 'border-indigo-500/35 bg-indigo-500/15 text-indigo-400';
+      return 'border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 text-indigo-700 dark:text-indigo-400';
     case 'convention':
-      return 'border-sky-500/35 bg-sky-500/15 text-sky-400';
+      return 'border-sky-600/35 dark:border-sky-500/35 bg-sky-500/15 text-sky-700 dark:text-sky-400';
     case 'fact':
-      return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400';
+      return 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400';
     case 'workflow':
-      return 'border-amber-500/35 bg-amber-500/15 text-amber-400';
+      return 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-400';
     case 'troubleshooting':
-      return 'border-orange-500/35 bg-orange-500/15 text-orange-400';
+      return 'border-orange-600/35 dark:border-orange-500/35 bg-orange-500/15 text-orange-800 dark:text-orange-400';
     default:
-      return 'border-zinc-500/35 bg-zinc-500/15 text-zinc-300';
+      return 'border-zinc-500/35 bg-zinc-500/15 text-slate-700 dark:text-zinc-300';
   }
 }
 
@@ -254,7 +254,7 @@ export function MemoriesView({
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-violet-500/35 bg-violet-500/15 text-violet-400">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-violet-600/35 dark:border-violet-500/35 bg-violet-500/15 text-violet-700 dark:text-violet-400">
               <Brain className="h-4.5 w-4.5" />
             </div>
             <div>
@@ -367,7 +367,7 @@ export function MemoriesView({
               onClick={() => setPinnedOnly((p) => !p)}
               className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition ${
                 pinnedOnly
-                  ? 'border-violet-500/45 bg-violet-500/15 text-violet-300'
+                  ? 'border-violet-600/45 dark:border-violet-500/45 bg-violet-500/15 text-violet-700 dark:text-violet-300'
                   : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
               title="Show pinned memories only"
@@ -398,7 +398,7 @@ export function MemoriesView({
                   onClick={() => setTagFilter((prev) => (prev === tag ? null : tag))}
                   className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
                     tagFilter === tag
-                      ? 'border-violet-500/50 bg-violet-500/20 text-violet-300'
+                      ? 'border-violet-500/50 bg-violet-500/20 text-violet-700 dark:text-violet-300'
                       : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                 >
@@ -410,7 +410,7 @@ export function MemoriesView({
         </div>
 
         {error && (
-          <div className="flex items-center justify-between rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
+          <div className="flex items-center justify-between rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-400">
             <span>{error}</span>
             <button type="button" onClick={() => setError(null)}>
               <X className="h-3.5 w-3.5" />
@@ -449,7 +449,7 @@ export function MemoriesView({
                       <div className="flex flex-wrap items-center gap-1.5">
                         {memory.pinned && (
                           <span
-                            className="inline-flex items-center gap-1 rounded-full border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-300"
+                            className="inline-flex items-center gap-1 rounded-full border border-violet-600/40 dark:border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300"
                             title="Pinned memories are always injected into prompts and protected from model deletion"
                           >
                             <Pin className="h-2.5 w-2.5" />
@@ -457,7 +457,7 @@ export function MemoriesView({
                           </span>
                         )}
                         {memory.scope === 'global' ? (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
+                          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
                             <Globe className="h-2.5 w-2.5" />
                             Global
                           </span>
@@ -465,7 +465,7 @@ export function MemoriesView({
                           <button
                             type="button"
                             onClick={() => memory.projectId && onOpenProject?.(memory.projectId)}
-                            className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-400 hover:bg-sky-500/25"
+                            className="inline-flex items-center gap-1 rounded-full border border-sky-600/35 dark:border-sky-500/35 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-400 hover:bg-sky-500/25"
                             title={memory.projectId ? 'Open project' : undefined}
                           >
                             {projectNameById.get(memory.projectId ?? '') ?? 'Project'}
@@ -480,8 +480,8 @@ export function MemoriesView({
                         <span
                           className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
                             memory.source === 'user'
-                              ? 'border-zinc-500/35 bg-zinc-500/15 text-zinc-300'
-                              : 'border-amber-500/35 bg-amber-500/15 text-amber-400'
+                              ? 'border-zinc-500/35 bg-zinc-500/15 text-slate-700 dark:text-zinc-300'
+                              : 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-400'
                           }`}
                           title={
                             memory.source === 'user'
@@ -523,7 +523,7 @@ export function MemoriesView({
                               onClick={() => setTagFilter((prev) => (prev === tag ? null : tag))}
                               className={`rounded-full border px-1.5 py-0.5 text-[10px] transition ${
                                 tagFilter === tag
-                                  ? 'border-violet-500/50 bg-violet-500/20 text-violet-300'
+                                  ? 'border-violet-500/50 bg-violet-500/20 text-violet-700 dark:text-violet-300'
                                   : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                               }`}
                             >
@@ -542,7 +542,7 @@ export function MemoriesView({
                           <button
                             type="button"
                             onClick={() => onOpenSession(memory.sourceSessionId!)}
-                            className="inline-flex items-center gap-0.5 text-indigo-400 hover:text-indigo-300"
+                            className="inline-flex items-center gap-0.5 text-indigo-700 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300"
                             title="Open the session that created this memory"
                           >
                             <ExternalLink className="h-2.5 w-2.5" />
@@ -572,7 +572,7 @@ export function MemoriesView({
                           onClick={() => void handleTogglePin(memory)}
                           className={`rounded-lg p-1.5 hover:bg-[var(--bg-elevated)] ${
                             memory.pinned
-                              ? 'text-violet-400'
+                              ? 'text-violet-700 dark:text-violet-400'
                               : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                           }`}
                           title={
@@ -602,7 +602,7 @@ export function MemoriesView({
                             type="button"
                             disabled={busy}
                             onClick={() => void handlePromoteToGlobal(memory)}
-                            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-emerald-400"
+                            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-emerald-700 dark:hover:text-emerald-400"
                             title="Promote to global scope"
                           >
                             <Globe className="h-3.5 w-3.5" />
@@ -611,7 +611,7 @@ export function MemoriesView({
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(memory.id)}
-                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
+                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400"
                           title="Delete memory"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -619,8 +619,8 @@ export function MemoriesView({
                       </div>
 
                       {confirmDeleteId === memory.id && (
-                        <div className="flex items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-2 py-1.5">
-                          <span className="text-[10px] text-rose-300">Delete?</span>
+                        <div className="flex items-center gap-1.5 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-2 py-1.5">
+                          <span className="text-[10px] text-rose-700 dark:text-rose-300">Delete?</span>
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteId(null)}

@@ -284,7 +284,7 @@ export function NewSessionModal({
       <div className="safe-bottom max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 shadow-2xl sm:rounded-2xl sm:p-5">
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <MessageSquarePlus className="h-5 w-5 text-indigo-400" />
+            <MessageSquarePlus className="h-5 w-5 text-indigo-700 dark:text-indigo-400" />
             <h3 className="text-base font-semibold text-[var(--text-primary)]">New Session</h3>
           </div>
           <button
@@ -298,7 +298,7 @@ export function NewSessionModal({
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5 text-xs">
           {error && (
-            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-2.5 text-rose-400">
+            <div className="rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 p-2.5 text-rose-700 dark:text-rose-400">
               {error}
             </div>
           )}
@@ -333,7 +333,7 @@ export function NewSessionModal({
                     onClose();
                     onRequestAddRepo();
                   }}
-                  className="text-[10px] text-indigo-400 hover:underline"
+                  className="text-[10px] text-indigo-700 dark:text-indigo-400 hover:underline"
                 >
                   + Add Repo
                 </button>
@@ -406,8 +406,8 @@ export function NewSessionModal({
                     className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border px-3 py-2 font-medium transition ${
                       active
                         ? opt.value === 'grill_me'
-                          ? 'border-amber-500/60 bg-amber-500/15 text-amber-400'
-                          : 'border-emerald-500/60 bg-emerald-500/15 text-emerald-400'
+                          ? 'border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-400'
+                          : 'border-emerald-500/60 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
                         : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
                     }`}
                   >
@@ -459,7 +459,7 @@ export function NewSessionModal({
 
           <div>
             <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-              <Tag className="mr-1 inline h-3 w-3 text-indigo-400" />
+              <Tag className="mr-1 inline h-3 w-3 text-indigo-700 dark:text-indigo-400" />
               Runner Labels (optional)
             </span>
             {projectLabels.length > 0 && (
@@ -471,7 +471,7 @@ export function NewSessionModal({
                   {projectLabels.map((label) => (
                     <span
                       key={label}
-                      className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300"
+                      className="rounded-md border border-emerald-600/35 dark:border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300"
                       title="Project-level label — always applied to this session's dispatches"
                     >
                       {label}
@@ -509,14 +509,14 @@ export function NewSessionModal({
                 {sessionLabels.map((label) => (
                   <span
                     key={label}
-                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/35 bg-indigo-500/15 px-2 py-0.5 font-mono text-[11px] text-indigo-300"
+                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 px-2 py-0.5 font-mono text-[11px] text-indigo-700 dark:text-indigo-300"
                   >
                     {label}
                     <button
                       type="button"
                       onClick={() => removeSessionLabel(label)}
                       aria-label={`Remove label ${label}`}
-                      className="rounded p-0.5 text-indigo-300 hover:bg-indigo-500/25 hover:text-white"
+                      className="rounded p-0.5 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/25 hover:text-white"
                     >
                       <X className="h-2.5 w-2.5" />
                     </button>
@@ -532,7 +532,7 @@ export function NewSessionModal({
                     key={label}
                     type="button"
                     onClick={() => addSessionLabels(label)}
-                    className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
+                    className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:border-indigo-600/40 dark:hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
                   >
                     + {label}
                   </button>
@@ -552,7 +552,7 @@ export function NewSessionModal({
                 className="flex w-full items-center justify-between px-3 py-2 text-left font-medium text-[var(--text-primary)]"
               >
                 <span className="flex items-center gap-1.5">
-                  <FileText className="h-3.5 w-3.5 text-indigo-400" />
+                  <FileText className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />
                   Project Context Opt-In ({selectedContextCount} selected)
                 </span>
                 {contextOpen ? (
@@ -579,7 +579,7 @@ export function NewSessionModal({
                                   : projectDetail.files.map((f) => f.id),
                             }))
                           }
-                          className="text-[10px] text-indigo-400 hover:underline"
+                          className="text-[10px] text-indigo-700 dark:text-indigo-400 hover:underline"
                         >
                           {contextSelection.fileIds.length === projectDetail.files.length
                             ? 'Clear'
@@ -624,7 +624,7 @@ export function NewSessionModal({
                                   : projectDetail.artifacts.map((a) => a.id),
                             }))
                           }
-                          className="text-[10px] text-indigo-400 hover:underline"
+                          className="text-[10px] text-indigo-700 dark:text-indigo-400 hover:underline"
                         >
                           {contextSelection.artifactIds.length === projectDetail.artifacts.length
                             ? 'Clear'
@@ -669,7 +669,7 @@ export function NewSessionModal({
                                   : projectDetail.envVars.map((v) => v.key),
                             }))
                           }
-                          className="text-[10px] text-indigo-400 hover:underline"
+                          className="text-[10px] text-indigo-700 dark:text-indigo-400 hover:underline"
                         >
                           {contextSelection.envKeys.length === projectDetail.envVars.length
                             ? 'Clear'
@@ -710,7 +710,7 @@ export function NewSessionModal({
               onChange={(e) => setHomelabEnabled(e.target.checked)}
               className="accent-indigo-600"
             />
-            <Server className="h-3.5 w-3.5 text-emerald-400" />
+            <Server className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
             <span>Enable Homelab K8s (RO) context</span>
           </label>
 
@@ -721,7 +721,7 @@ export function NewSessionModal({
               onChange={(e) => setComputerUse(e.target.checked)}
               className="mt-0.5 accent-amber-500"
             />
-            <Monitor className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <Monitor className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-800 dark:text-amber-400" />
             <span className="min-w-0">
               <span className="block font-medium">Enable Computer Use (Desktop &amp; Browser)</span>
               <span className="block text-[11px] text-[var(--text-muted)]">
@@ -744,7 +744,7 @@ export function NewSessionModal({
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-indigo-500/50 hover:text-[var(--text-primary)]"
                 title="Attach screenshot or file (or paste/drop directly)"
               >
-                <ImagePlus className="h-3.5 w-3.5 text-indigo-400" />
+                <ImagePlus className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />
                 <span>Attach File</span>
               </button>
             </div>
@@ -769,7 +769,7 @@ export function NewSessionModal({
                     key={item.localId}
                     className={`relative flex items-center gap-2 rounded-xl border p-1.5 pr-7 text-xs ${
                       item.error
-                        ? 'border-rose-500/40 bg-rose-500/10 text-rose-400'
+                        ? 'border-rose-600/40 dark:border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-400'
                         : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                     }`}
                   >
@@ -781,7 +781,7 @@ export function NewSessionModal({
                       />
                     ) : (
                       <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[var(--bg-subtle)]">
-                        <FileText className="h-4 w-4 text-indigo-400" />
+                        <FileText className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
                       </div>
                     )}
                     <div className="max-w-[140px]">
@@ -791,7 +791,7 @@ export function NewSessionModal({
                       </div>
                     </div>
                     {item.uploading && (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-700 dark:text-indigo-400" />
                     )}
                     <button
                       type="button"

@@ -1337,7 +1337,7 @@ function WorkspaceShell() {
         />
 
         {bannerError && (
-          <div className="flex items-center justify-between gap-2 border-b border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs text-rose-400">
+          <div className="flex items-center justify-between gap-2 border-b border-rose-600/30 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-400">
             <div className="flex items-center gap-2">
               <AlertCircle className="h-4 w-4 shrink-0" />
               <span>{bannerError}</span>
