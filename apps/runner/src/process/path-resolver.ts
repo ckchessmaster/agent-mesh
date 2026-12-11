@@ -368,7 +368,8 @@ export function isBinaryInAllowSet(
 ): boolean {
   const trimmed = binary.trim();
   if (!trimmed) return false;
-  const base = path.basename(trimmed);
+  const pathBasename = platform === 'win32' ? path.win32.basename : path.basename;
+  const base = pathBasename(trimmed);
   const stripped = stripWindowsExecutableExtension(trimmed);
   const strippedBase = stripWindowsExecutableExtension(base);
 
@@ -385,7 +386,7 @@ export function isBinaryInAllowSet(
     const lowerBase = base.toLowerCase();
     const lowerStrippedBase = strippedBase.toLowerCase();
     for (const entry of allowSet) {
-      const entryBase = path.basename(entry.trim());
+      const entryBase = pathBasename(entry.trim());
       const entryStripped = stripWindowsExecutableExtension(entryBase).toLowerCase();
       if (entryBase.toLowerCase() === lowerBase || entryStripped === lowerStrippedBase) {
         return true;
