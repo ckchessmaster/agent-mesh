@@ -18,7 +18,7 @@ export function ReposView({
   onOpenProject,
 }: ReposViewProps) {
   return (
-    <div className="min-w-0 flex-1 overflow-y-auto overscroll-contain p-3 sm:p-6">
+    <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-3 sm:p-6">
       <div className="mx-auto max-w-5xl min-w-0 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>

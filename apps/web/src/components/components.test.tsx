@@ -33,6 +33,7 @@ import { buildSlashMenuOptions, Composer, shouldSendNowOnKeyDown } from './Compo
 import { CustomSkillModal } from './CustomSkillModal';
 import { FleetView } from './FleetView';
 import { MarkdownContent } from './MarkdownContent';
+import { MemoriesView } from './MemoriesView';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 import { NewSessionModal } from './NewSessionModal';
 import { ProjectDashboard } from './ProjectDashboard';
@@ -3635,5 +3636,44 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     );
     expect(detailHtml).toContain('stroke-cyan-700 dark:stroke-cyan-400');
     expect(detailHtml).not.toContain('stroke="#22d3ee"');
+  });
+
+  it('renders dedicated scroll containers on full-page views inside the locked Main Column', () => {
+    const benchmarksHtml = renderToStaticMarkup(
+      <BenchmarksView
+        providers={[sampleProviderStatus.provider]}
+        repos={[sampleRepo]}
+        runners={[]}
+        onOpenSession={vi.fn()}
+      />,
+    );
+    expect(benchmarksHtml).toMatch(
+      /^<div class="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">/,
+    );
+
+    const fleetHtml = renderToStaticMarkup(<FleetView runners={[]} />);
+    expect(fleetHtml).toMatch(
+      /^<div class="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">/,
+    );
+
+    const memoriesHtml = renderToStaticMarkup(
+      <MemoriesView projects={[]} onOpenProject={vi.fn()} onOpenSession={vi.fn()} />,
+    );
+    expect(memoriesHtml).toMatch(
+      /^<div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain">/,
+    );
+
+    const routingHtml = renderToStaticMarkup(
+      <RoutingConsole
+        providerStatuses={[sampleProviderStatus]}
+        policy={samplePolicy}
+        workHoursOverride="auto"
+        onChangeWorkHours={vi.fn(async () => {})}
+        onRefreshAll={vi.fn(async () => {})}
+      />,
+    );
+    expect(routingHtml).toMatch(
+      /^<div class="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain/,
+    );
   });
 });

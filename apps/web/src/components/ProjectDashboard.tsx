@@ -556,7 +556,7 @@ export function ProjectDashboard({
   };
 
   return (
-    <div className="min-w-0 flex-1 overflow-y-auto overscroll-contain overflow-x-hidden p-3 sm:p-6">
+    <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain overflow-x-hidden p-3 sm:p-6">
       <div className="mx-auto max-w-6xl min-w-0 space-y-5">
         {/* Project Header */}
         <div className="flex flex-wrap items-start justify-between gap-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">

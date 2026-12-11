@@ -784,7 +784,7 @@ export function ChatView({
 
   if (!session) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-10">
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto overscroll-contain px-4 py-10">
         <div className="w-full max-w-xl text-center">
           <img
             src="/icon.svg"
@@ -855,7 +855,7 @@ export function ChatView({
     <div
       ref={scrollContainerRef}
       onScroll={handleScroll}
-      className="min-w-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-6"
+      className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-6"
     >
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
         {loading && messages.length === 0 && (

@@ -702,7 +702,7 @@ export function RoutingConsole({
   );
 
   return (
-    <div className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-3 py-4 sm:px-6 sm:py-5">
+    <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain overflow-x-hidden px-3 py-4 sm:px-6 sm:py-5">
       <div className="mx-auto max-w-6xl min-w-0 space-y-6">
         {/* Console Header Actions */}
         <div className="flex flex-wrap items-center justify-between gap-3">

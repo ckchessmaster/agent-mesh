@@ -137,25 +137,28 @@ export function BenchmarksView({
 
   if (activeRun) {
     return (
-      <div className="mx-auto max-w-7xl p-4 sm:p-6">
-        <BenchmarkRunDetail
-          initialRun={activeRun.run}
-          initialCells={activeRun.cells}
-          allRuns={runs}
-          providers={providers}
-          onBack={() => {
-            setActiveRun(null);
-            void loadAll();
-          }}
-          onRerun={(r) => void handleRerun(r)}
-          onOpenSession={onOpenSession}
-        />
+      <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
+        <div className="mx-auto max-w-7xl p-4 sm:p-6">
+          <BenchmarkRunDetail
+            initialRun={activeRun.run}
+            initialCells={activeRun.cells}
+            allRuns={runs}
+            providers={providers}
+            onBack={() => {
+              setActiveRun(null);
+              void loadAll();
+            }}
+            onRerun={(r) => void handleRerun(r)}
+            onOpenSession={onOpenSession}
+          />
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6 p-4 sm:p-6">
+    <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
+      <div className="mx-auto max-w-6xl space-y-6 p-4 sm:p-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
           <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-500/20 dark:bg-indigo-600/20 text-indigo-700 dark:text-indigo-400">
@@ -338,6 +341,7 @@ export function BenchmarksView({
           )}
         </div>
       )}
+      </div>
     </div>
   );
 }
