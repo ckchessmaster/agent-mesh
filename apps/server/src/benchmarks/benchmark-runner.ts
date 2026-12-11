@@ -31,6 +31,11 @@ import type { BenchmarkStore, CreateBenchmarkCellRecordInput } from './benchmark
 import { executeInferenceCell } from './inference-executor.js';
 import { evaluateCellWithJudge, evaluateComparativeRanking } from './judge-evaluator.js';
 
+export interface BenchmarkLogger {
+  info(obj: Record<string, unknown>, msg?: string): void;
+  error(obj: Record<string, unknown>, msg?: string): void;
+}
+
 export interface BenchmarkRunnerDeps {
   benchmarkStore: BenchmarkStore;
   benchmarkEventBus: BenchmarkEventBus;
@@ -44,6 +49,7 @@ export interface BenchmarkRunnerDeps {
   strataTelemetryStore?: StrataTelemetryStore;
   concurrencyLimiter?: ProviderConcurrencyLimiter;
   maxParallelWorkers?: number;
+  logger?: BenchmarkLogger;
 }
 
 function percentile(sorted: number[], p: number): number | null {
@@ -317,12 +323,45 @@ export class BenchmarkRunner {
 
     const abortController = new AbortController();
     this.activeAbortControllers.set(runId, abortController);
-    const runPromise = this.executeRun(run, cells, providerMap, abortController.signal).finally(
-      () => {
+    this.deps.logger?.info(
+      {
+        event: 'benchmark_run_start',
+        runId,
+        mode,
+        cellCount: cells.length,
+        targetCount: targets.length,
+      },
+      'benchmark_run_start',
+    );
+    const runPromise = this.executeRun(run, cells, providerMap, abortController.signal)
+      .catch(async (err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        this.deps.logger?.error(
+          { event: 'benchmark_run_failed', runId, mode, error: message },
+          'benchmark_run_failed',
+        );
+        try {
+          const finalCells = await this.deps.benchmarkStore.listCells(runId);
+          const summary = computeBenchmarkRunSummary(finalCells);
+          const failedRun = await this.deps.benchmarkStore.updateRun(runId, {
+            status: 'failed',
+            summary,
+            finishedAt: new Date().toISOString(),
+          });
+          if (failedRun) {
+            this.deps.benchmarkEventBus.publish(runId, {
+              type: 'run_completed',
+              run: failedRun,
+            });
+          }
+        } catch {
+          // Best-effort failure persistence
+        }
+      })
+      .finally(() => {
         this.activeAbortControllers.delete(runId);
         this.activeRunPromises.delete(runId);
-      },
-    );
+      });
     this.activeRunPromises.set(runId, runPromise);
 
     return { run, cells };
@@ -625,6 +664,18 @@ export class BenchmarkRunner {
       finishedAt: new Date().toISOString(),
     });
     if (finishedRun) {
+      this.deps.logger?.info(
+        {
+          event: 'benchmark_run_complete',
+          runId,
+          mode: initialRun.mode,
+          status: finalStatus,
+          completedCells: summary.completedCells,
+          failedCells: summary.failedCells,
+          cancelledCells: summary.cancelledCells,
+        },
+        'benchmark_run_complete',
+      );
       this.deps.benchmarkEventBus.publish(runId, {
         type: 'run_completed',
         run: finishedRun,
@@ -674,6 +725,17 @@ export class BenchmarkRunner {
           }
 
           try {
+            this.deps.logger?.info(
+              {
+                event: 'benchmark_strata_switch',
+                runId: run.id,
+                cellId: cell.id,
+                runnerId,
+                instanceId,
+                preset: cell.strataPreset,
+              },
+              'benchmark_strata_switch',
+            );
             await this.deps.runnerHub.controlStrata({
               runnerId,
               instanceId,
@@ -683,9 +745,21 @@ export class BenchmarkRunner {
             });
             activePreset = cell.strataPreset;
           } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            this.deps.logger?.error(
+              {
+                event: 'benchmark_cell_failed',
+                runId: run.id,
+                cellId: cell.id,
+                providerId: cell.providerId,
+                modelId: cell.modelId,
+                error: errMsg,
+              },
+              'benchmark_cell_failed',
+            );
             const failed = await this.deps.benchmarkStore.updateCell(cell.id, {
               status: 'failed',
-              error: `Failed to switch Strata preset "${cell.strataPreset}": ${err instanceof Error ? err.message : String(err)}`,
+              error: `Failed to switch Strata preset "${cell.strataPreset}": ${errMsg}`,
               finishedAt: new Date().toISOString(),
             });
             if (failed) {
@@ -813,6 +887,18 @@ export class BenchmarkRunner {
       startedAt: cell.startedAt ?? new Date().toISOString(),
     });
     if (runningCell) {
+      this.deps.logger?.info(
+        {
+          event: 'benchmark_cell_start',
+          runId: run.id,
+          cellId: cell.id,
+          mode: run.mode,
+          providerId: cell.providerId,
+          modelId: cell.modelId,
+          contextLength: cell.contextLength,
+        },
+        'benchmark_cell_start',
+      );
       this.deps.benchmarkEventBus.publish(run.id, { type: 'cell_updated', cell: runningCell });
     }
 
@@ -874,6 +960,18 @@ export class BenchmarkRunner {
           finishedAt: new Date().toISOString(),
         });
         if (done) {
+          this.deps.logger?.info(
+            {
+              event: 'benchmark_cell_complete',
+              runId: run.id,
+              cellId: cell.id,
+              mode: run.mode,
+              providerId: cell.providerId,
+              modelId: cell.modelId,
+              durationMs: res.metrics.totalDurationMs,
+            },
+            'benchmark_cell_complete',
+          );
           this.deps.benchmarkEventBus.publish(run.id, { type: 'cell_updated', cell: done });
         }
       } else {
@@ -934,14 +1032,42 @@ export class BenchmarkRunner {
           finishedAt: new Date().toISOString(),
         });
         if (done) {
+          this.deps.logger?.info(
+            {
+              event: 'benchmark_cell_complete',
+              runId: run.id,
+              cellId: cell.id,
+              mode: run.mode,
+              providerId: cell.providerId,
+              modelId: cell.modelId,
+              sessionId: res.sessionId,
+              durationMs: res.metrics.totalDurationMs,
+            },
+            'benchmark_cell_complete',
+          );
           this.deps.benchmarkEventBus.publish(run.id, { type: 'cell_updated', cell: done });
         }
       }
     } catch (err) {
       const isCancelled = signal.aborted;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (!isCancelled) {
+        this.deps.logger?.error(
+          {
+            event: 'benchmark_cell_failed',
+            runId: run.id,
+            cellId: cell.id,
+            mode: run.mode,
+            providerId: cell.providerId,
+            modelId: cell.modelId,
+            error: errMsg,
+          },
+          'benchmark_cell_failed',
+        );
+      }
       const failed = await this.deps.benchmarkStore.updateCell(cell.id, {
         status: isCancelled ? 'cancelled' : 'failed',
-        error: isCancelled ? null : err instanceof Error ? err.message : String(err),
+        error: isCancelled ? null : errMsg,
         finishedAt: new Date().toISOString(),
       });
       if (failed) {

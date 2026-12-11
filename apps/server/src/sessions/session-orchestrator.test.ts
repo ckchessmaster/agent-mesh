@@ -5458,7 +5458,10 @@ describe('Manual cancel lifecycle (no failover, queue clearing, send-now)', () =
     });
     expect(detail.json().session.status).toBe('idle');
 
-    // Now force copilot as first target in high tier (and antigravity second)
+    // Now force copilot as first target in high tier (and antigravity second).
+    // workHoursOverride: 'force_on' keeps the seeded copilot business-hours
+    // schedule from making this test wall-clock dependent (copilot would be
+    // skipped as outside_schedule_window when run outside 8-17 America/New_York).
     await app.inject({
       method: 'PUT',
       url: '/api/routing/policy',
@@ -5470,6 +5473,7 @@ describe('Manual cancel lifecycle (no failover, queue clearing, send-now)', () =
           low: [{ providerId: 'antigravity' }],
         },
         modeDefaults: { plan: 'high', chat: 'high' },
+        workHoursOverride: 'force_on',
       },
     });
 

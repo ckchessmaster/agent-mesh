@@ -492,6 +492,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       attachmentStorage,
       strataTelemetryStore,
       concurrencyLimiter: providerConcurrency,
+      logger: app.log,
     });
 
   const ctx: AppContext = {
