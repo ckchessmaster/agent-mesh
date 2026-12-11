@@ -72,8 +72,31 @@ describe('path-resolver', () => {
     expect(new Set(lowerParts).size).toBe(lowerParts.length);
   });
 
-  it('resolves aip.exe from %LOCALAPPDATA%\\aip\\bin when missing from PATH', async () => {
-    const root = await makeTmpRoot('agentmesh-aip-localappdata-');
+  it.skipIf(process.platform !== 'win32')(
+    'resolves aip.exe from %LOCALAPPDATA%\\aip\\bin when missing from PATH',
+    async () => {
+      const root = await makeTmpRoot('agentmesh-aip-localappdata-');
+      const aipBinDir = path.join(root, 'aip', 'bin');
+      await fs.mkdir(aipBinDir, { recursive: true });
+      const aipPath = path.join(aipBinDir, 'aip.exe');
+      await fs.writeFile(aipPath, 'binary');
+
+      const found = await findExecutableInPath('aip', {
+        platform: 'win32',
+        baseEnv: {
+          PATH: '',
+          LOCALAPPDATA: root,
+          USERPROFILE: root,
+        },
+        readRegistryPathDirsImpl: async () => [],
+      });
+
+      expect(found?.toLowerCase()).toBe(aipPath.toLowerCase());
+    },
+  );
+
+  it('resolves aip from baseEnv PATH across platforms', async () => {
+    const root = await makeTmpRoot('agentmesh-aip-path-');
     const aipBinDir = path.join(root, 'aip', 'bin');
     await fs.mkdir(aipBinDir, { recursive: true });
     const ext = process.platform === 'win32' ? '.exe' : '';
@@ -84,11 +107,8 @@ describe('path-resolver', () => {
     }
 
     const found = await findExecutableInPath('aip', {
-      platform: 'win32',
       baseEnv: {
-        PATH: '',
-        LOCALAPPDATA: root,
-        USERPROFILE: root,
+        PATH: aipBinDir,
       },
       readRegistryPathDirsImpl: async () => [],
     });
