@@ -365,6 +365,18 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
     });
     expect(authRes).toMatchObject({ reachable: true, healthState: 'degraded', httpStatus: 401 });
 
+    const reauthRes = await probeCompanionHealthCommand(['aip', 'status'], {
+      allowedBinaries: ['aip'],
+      execImpl: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'aip: credential reauthentication required',
+        timedOut: false,
+        aborted: false,
+      }),
+    });
+    expect(reauthRes).toMatchObject({ reachable: true, healthState: 'degraded', httpStatus: 401 });
+
     const downRes = await probeCompanionHealthCommand(['aip', 'status'], {
       allowedBinaries: ['aip'],
       execImpl: async () => ({

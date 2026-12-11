@@ -644,6 +644,16 @@ Configuration options:
     expect(spec.args).toEqual(['login', '--device']);
     expect(spec.env.CUSTOM).toBe('1');
 
+    // Accepts a runner-resolved Windows absolute executable path with backslashes
+    // while still validating the configured loginCommand tokens strictly.
+    const winResolvedSpec = buildCompanionLoginLaunchSpec({
+      loginCommand: ['aip', 'login'],
+      resolvedBinary: 'C:\\Users\\ckche\\.local\\bin\\aip.EXE',
+      baseEnv: { PATH: 'C:\\Windows\\System32' },
+    });
+    expect(winResolvedSpec.command).toBe('C:\\Users\\ckche\\.local\\bin\\aip.EXE');
+    expect(winResolvedSpec.args).toEqual(['login']);
+
     // Unconfigured companion returns null
     expect(await checkCompanionAuthStatus({})).toBeNull();
 

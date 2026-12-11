@@ -161,7 +161,7 @@ export async function probeCustomEndpoint(
 
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const COMMAND_AUTH_ERROR_RE =
-  /\b(not\s+logged\s+in|not\s+authenticated|sign\s+in|login\s+required|unauthorized|401|403|expired\s+token|token\s+expired|run\s+[^\n]*\s+login)\b/i;
+  /\b(not\s+logged\s+in|not\s+authenticated|sign\s+in|login\s+required|unauthorized|401|403|expired\s+token|token\s+expired|run\s+[^\n]*\s+login|re-?authentication\s+required|authentication\s+required)\b/i;
 const COMMAND_TRANSPORT_ERROR_RE =
   /\b(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ETIMEDOUT|ENOTFOUND|connection\s+(?:refused|failed|reset|closed|timed\s+out|error)|error\s+sending\s+request|service\s+unavailable|timed\s+out|unreachable|502|503|504)\b/i;
 

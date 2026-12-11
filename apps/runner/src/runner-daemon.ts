@@ -2271,7 +2271,8 @@ export class RunnerDaemon {
         const resolvedLoginBin =
           (await findExecutableInPath(loginBin, { baseEnv: process.env })) ?? loginBin;
         const launchSpec = this.buildCompanionLoginLaunchSpecImpl({
-          loginCommand: [resolvedLoginBin, ...loginCommand.slice(1)],
+          loginCommand,
+          resolvedBinary: resolvedLoginBin,
           baseEnv: process.env,
         });
         const extraStateDirs = this.getExtraStateDirs(message.companionStateDirs);
