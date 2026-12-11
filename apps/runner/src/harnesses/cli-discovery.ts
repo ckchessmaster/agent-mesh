@@ -14,6 +14,11 @@ import {
 } from '@agentmesh/shared';
 import { isValidCommandToken } from '../config.js';
 import { execInProcessGroup } from '../process/kill-tree.js';
+import {
+  findExecutableInPath,
+  isBinaryInAllowSet,
+  stripWindowsExecutableExtension,
+} from '../process/path-resolver.js';
 import { buildCompanionVaultEnv, resolveVaultAuthDir } from './auth-bundle.js';
 import {
   isSupportedCopilotToken,
@@ -1068,33 +1073,7 @@ export function buildCompanionLoginLaunchSpec(
 }
 
 async function isBinaryInPath(binary: string, baseEnv: NodeJS.ProcessEnv): Promise<boolean> {
-  if (binary.includes('/') || binary.includes('\\')) {
-    try {
-      await fs.access(binary, fsSync.constants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  const pathEnv = baseEnv.PATH ?? '';
-  const dirs = pathEnv.split(path.delimiter).filter((dir) => dir.length > 0);
-  const extensions =
-    process.platform === 'win32'
-      ? (baseEnv.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';')
-      : [''];
-
-  for (const dir of dirs) {
-    for (const ext of extensions) {
-      try {
-        await fs.access(path.join(dir, `${binary}${ext}`), fsSync.constants.X_OK);
-        return true;
-      } catch {
-        // continue
-      }
-    }
-  }
-  return false;
+  return Boolean(await findExecutableInPath(binary, { baseEnv }));
 }
 
 /**
@@ -1146,7 +1125,10 @@ export async function checkCompanionAuthStatus(
     const homeForCheck = baseEnv.HOME || os.homedir();
     await tightenSensitiveDirPermissions(path.join(homeForCheck, '.config')).catch(() => undefined);
     await tightenSensitiveDirPermissions(path.join(homeForCheck, '.aip')).catch(() => undefined);
-    const res = await execFileImpl(authCheckCommand[0]!, authCheckCommand.slice(1), {
+    const resolvedAuthBin =
+      (await findExecutableInPath(authCheckCommand[0]!, { baseEnv })) ??
+      authCheckCommand[0]!;
+    const res = await execFileImpl(resolvedAuthBin, authCheckCommand.slice(1), {
       env: baseEnv,
       timeoutMs: 8_000,
     });
@@ -1174,7 +1156,9 @@ export async function checkCompanionAuthStatus(
 
   let available = await isBinaryInPath(primaryBin, baseEnv);
   if (!available && options.execFileImpl) {
-    const probe = await options.execFileImpl(primaryBin, ['--version'], {
+    const resolvedPrimary =
+      (await findExecutableInPath(primaryBin, { baseEnv })) ?? primaryBin;
+    const probe = await options.execFileImpl(resolvedPrimary, ['--version'], {
       env: baseEnv,
       timeoutMs: 3_000,
     });
@@ -1626,7 +1610,7 @@ function isCompanionBinaryAllowed(
   if (allowSet.size === 0) {
     return true;
   }
-  return allowSet.has(binary) || allowSet.has(path.basename(binary));
+  return isBinaryInAllowSet(binary, allowSet);
 }
 
 const AIP_CONTEXT_WINDOW_TTL_MS = 5 * 60 * 1_000;
@@ -1710,7 +1694,7 @@ export interface ResolveAipModelContextWindowsOptions {
 }
 
 function isAipBinaryName(binary: string): boolean {
-  const base = path.basename(binary.trim()).toLowerCase().replace(/\.exe$/, '');
+  const base = stripWindowsExecutableExtension(path.basename(binary.trim())).toLowerCase();
   return base === 'aip';
 }
 
@@ -1728,7 +1712,7 @@ function isAipWrapperAllowed(
       allowSet.add(trimmed);
     }
   }
-  return allowSet.has(binary) || allowSet.has(path.basename(binary));
+  return isBinaryInAllowSet(binary, allowSet);
 }
 
 /**
@@ -1763,6 +1747,8 @@ export async function resolveAipModelContextWindows(
   const execFileImpl = options.execFileImpl ?? defaultExecFile;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const timeoutMs = options.timeoutMs ?? 5_000;
+  const resolvedBinary =
+    (await findExecutableInPath(binary, { baseEnv })) ?? binary;
 
   const storeFailureBackoff = () => {
     aipContextWindowCache.set(cacheKey, {
@@ -1774,7 +1760,7 @@ export async function resolveAipModelContextWindows(
 
   let baseUrl: string;
   try {
-    const settingsRes = await execFileImpl(binary, ['claude-settings'], {
+    const settingsRes = await execFileImpl(resolvedBinary, ['claude-settings'], {
       env: baseEnv,
       timeoutMs,
     });
@@ -1798,7 +1784,7 @@ export async function resolveAipModelContextWindows(
 
   let token: string;
   try {
-    const tokenRes = await execFileImpl(binary, ['token'], {
+    const tokenRes = await execFileImpl(resolvedBinary, ['token'], {
       env: baseEnv,
       timeoutMs,
     });
@@ -1881,7 +1867,10 @@ async function discoverModelsFromCompanionCommand(
     };
   }
 
-  const res = await execFileImpl(binary, command.slice(1), {
+  const resolvedBinary =
+    (await findExecutableInPath(binary, { baseEnv })) ?? binary;
+
+  const res = await execFileImpl(resolvedBinary, command.slice(1), {
     env: baseEnv,
     timeoutMs: 10_000,
   });

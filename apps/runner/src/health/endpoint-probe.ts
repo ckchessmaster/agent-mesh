@@ -2,6 +2,10 @@ import path from 'node:path';
 import type { ProviderHealthState } from '@agentmesh/shared';
 import { isValidCommandToken } from '../config.js';
 import { execInProcessGroup } from '../process/kill-tree.js';
+import {
+  findExecutableInPath,
+  isBinaryInAllowSet,
+} from '../process/path-resolver.js';
 
 export interface CustomEndpointProbeResult {
   reachable: boolean;
@@ -175,7 +179,7 @@ function isBinaryAllowed(binary: string, allowedBinaries?: readonly string[]): b
   if (allowSet.size === 0) {
     return true;
   }
-  return allowSet.has(binary) || allowSet.has(path.basename(binary));
+  return isBinaryInAllowSet(binary, allowSet);
 }
 
 /**
@@ -193,6 +197,7 @@ export async function probeCompanionHealthCommand(
     signal?: AbortSignal;
     allowedBinaries?: readonly string[];
     execImpl?: typeof execInProcessGroup;
+    env?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<CustomEndpointProbeResult> {
   const checkedAt = new Date().toISOString();
@@ -248,12 +253,15 @@ export async function probeCompanionHealthCommand(
 
   const timeoutMs = options.timeoutMs ?? 4_000;
   const execFn = options.execImpl ?? execInProcessGroup;
+  const resolvedBinary =
+    (await findExecutableInPath(binary, { baseEnv: options.env })) ?? binary;
 
   try {
-    const res = await execFn(binary, command.slice(1), {
+    const res = await execFn(resolvedBinary, command.slice(1), {
       timeoutMs,
       signal: options.signal,
       graceMs: 500,
+      ...(options.env ? { env: options.env } : {}),
     });
     const doneAt = new Date().toISOString();
 

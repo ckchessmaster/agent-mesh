@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 import type {
   HarnessType,
   ProviderHealthProbeTarget,
@@ -7,7 +8,9 @@ import type {
   RunnerCapability,
   RunnerToServerMessage,
 } from '@agentmesh/shared';
+import { buildCompanionVaultEnv } from '../harnesses/auth-bundle.js';
 import type { execInProcessGroup } from '../process/kill-tree.js';
+import { stripWindowsExecutableExtension } from '../process/path-resolver.js';
 import {
   detectRunnerCapabilities,
   type CapabilityDetector,
@@ -68,6 +71,10 @@ export interface CompanionMonitorOptions {
   getAllowedWrapperBinaries?: () => readonly string[];
   /** Injectable command runner for testing command health probes. */
   execImpl?: typeof execInProcessGroup;
+  /** Runner state root for companion auth vault env resolution. */
+  stateRoot?: string;
+  /** Base environment for companion health command probes. */
+  baseEnv?: NodeJS.ProcessEnv;
   /** Run an immediate probe on `start()` (default: true). */
   probeOnStart?: boolean;
   logger?: CompanionMonitorLogger;
@@ -213,6 +220,8 @@ export class CompanionMonitor {
   private readonly fetchImpl?: typeof fetch;
   private readonly getAllowedWrapperBinaries?: () => readonly string[];
   private readonly execImpl?: typeof execInProcessGroup;
+  private readonly stateRoot?: string;
+  private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly probeOnStart: boolean;
   private readonly logger: CompanionMonitorLogger;
 
@@ -237,6 +246,8 @@ export class CompanionMonitor {
     this.fetchImpl = options.fetchImpl;
     this.getAllowedWrapperBinaries = options.getAllowedWrapperBinaries;
     this.execImpl = options.execImpl;
+    this.stateRoot = options.stateRoot;
+    this.baseEnv = options.baseEnv ?? process.env;
     this.probeOnStart = options.probeOnStart ?? true;
     this.logger = options.logger ?? defaultLogger;
   }
@@ -456,10 +467,19 @@ export class CompanionMonitor {
             probeResults.set(key, result);
           }),
           ...Array.from(uniqueCommands.entries()).map(async ([key, command]) => {
+            const binary = command[0];
+            const companionKey = binary
+              ? stripWindowsExecutableExtension(path.basename(binary))
+              : '';
+            const cmdEnv =
+              this.stateRoot && companionKey
+                ? await buildCompanionVaultEnv(this.stateRoot, [companionKey], this.baseEnv)
+                : this.baseEnv;
             const result = await probeCompanionHealthCommand(command, {
               timeoutMs: Math.max(this.probeTimeoutMs, 4_000),
               allowedBinaries,
               execImpl: this.execImpl,
+              env: cmdEnv,
             });
             probeResults.set(key, result);
           }),

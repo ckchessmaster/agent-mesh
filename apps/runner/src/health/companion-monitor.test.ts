@@ -486,4 +486,58 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
       monitor.stop();
     }
   });
+
+  it('probeCompanionHealthCommand resolves binary from env PATH, forwards env, and normalizes Windows .exe allowlist', async () => {
+    const fs = await import('node:fs/promises');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-probe-env-'));
+    try {
+      const ext = process.platform === 'win32' ? '.exe' : '';
+      const binPath = path.join(tmpDir, `aip${ext}`);
+      await fs.writeFile(binPath, 'binary');
+      if (process.platform !== 'win32') {
+        await fs.chmod(binPath, 0o755);
+      }
+
+      let seenCommand = '';
+      let seenEnv: NodeJS.ProcessEnv | undefined;
+      const res = await probeCompanionHealthCommand(['aip', 'status'], {
+        allowedBinaries: ['aip'],
+        env: {
+          PATH: tmpDir,
+          XDG_CONFIG_HOME: path.join(tmpDir, '.config'),
+        },
+        execImpl: async (command, _args, opts) => {
+          seenCommand = command;
+          seenEnv = opts?.env;
+          return {
+            exitCode: 0,
+            stdout: 'ok',
+            stderr: '',
+            timedOut: false,
+            aborted: false,
+          };
+        },
+      });
+
+      expect(res.healthState).toBe('healthy');
+      expect(seenCommand.toLowerCase()).toBe(binPath.toLowerCase());
+      expect(seenEnv?.XDG_CONFIG_HOME).toBe(path.join(tmpDir, '.config'));
+
+      const exeAllowed = await probeCompanionHealthCommand([`aip${ext || '.exe'}`, 'status'], {
+        allowedBinaries: ['aip'],
+        execImpl: async () => ({
+          exitCode: 0,
+          stdout: 'ok',
+          stderr: '',
+          timedOut: false,
+          aborted: false,
+        }),
+      });
+      expect(exeAllowed.healthState).toBe('healthy');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
