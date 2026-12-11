@@ -178,6 +178,36 @@ function appendBounded(current: string, chunk: string): string {
 
 const MAX_WRAPPER_PREFIX_TOKENS = 8;
 
+function getBinaryDir(binaryPath: string): string | undefined {
+  const isWinPath = /^[A-Za-z]:[\\/]|^\\\\/.test(binaryPath);
+  const dir = isWinPath ? path.win32.dirname(binaryPath) : path.dirname(binaryPath);
+  if (!dir || dir === '.') {
+    return undefined;
+  }
+  return dir;
+}
+
+function prependDirToPath(
+  env: NodeJS.ProcessEnv,
+  dir: string,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
+  const existingPath = env[pathKey] ?? '';
+  const delimiter = platform === 'win32' ? path.win32.delimiter : path.delimiter;
+  const parts = existingPath.split(delimiter).filter((p) => p.length > 0);
+  const isDuplicate = parts.some((p) =>
+    platform === 'win32' ? p.toLowerCase() === dir.toLowerCase() : p === dir,
+  );
+  if (isDuplicate) {
+    return env;
+  }
+  return {
+    ...env,
+    [pathKey]: parts.length > 0 ? `${dir}${delimiter}${existingPath}` : dir,
+  };
+}
+
 export function applyCommandPrefix(
   invocation: HarnessInvocation,
   commandPrefix: readonly string[] | undefined,
@@ -758,6 +788,12 @@ export class HarnessTurnExecutor implements TurnExecutor {
       ? this.getAllowedWrapperBinaries()
       : this.allowedWrapperBinaries;
 
+    const hasCommandPrefix = Boolean(req.commandPrefix && req.commandPrefix.length > 0);
+    const discoveredBinary =
+      this.binaryOverrides[req.harness] ?? this.getBinaryOverride?.(req.harness);
+    const binaryDir =
+      hasCommandPrefix && discoveredBinary ? getBinaryDir(discoveredBinary) : undefined;
+
     let rawInvocation: HarnessInvocation;
     let invocation: HarnessInvocation;
     try {
@@ -767,8 +803,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
         stagedAttachments,
         stateRoot: this.stateRoot,
         baseEnv: this.baseEnv,
-        binaryOverride:
-          this.binaryOverrides[req.harness] ?? this.getBinaryOverride?.(req.harness),
+        binaryOverride: hasCommandPrefix ? undefined : discoveredBinary,
         mcpConfig,
       });
 
@@ -777,6 +812,12 @@ export class HarnessTurnExecutor implements TurnExecutor {
         req.commandPrefix,
         allowedWrapperBinaries,
       );
+      if (binaryDir) {
+        invocation = {
+          ...invocation,
+          env: prependDirToPath(invocation.env, binaryDir, this.platform),
+        };
+      }
     } catch (err) {
       await mcpConfig?.cleanup().catch(() => undefined);
       const msg = err instanceof Error ? err.message : String(err);

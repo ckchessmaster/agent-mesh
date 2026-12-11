@@ -1763,6 +1763,122 @@ process.exit(1);
     expect(wildcardDenied.error).toContain('ALLOWED_WRAPPER_BINARIES');
   });
 
+  it('keeps bare harness command and prepends discovered binary dir to PATH when getBinaryOverride is set with commandPrefix', async () => {
+    const capturePath = path.join(rootDir, 'override-wrap-capture.json');
+    const wrapperScript = await writeStubCli(
+      binDir,
+      'wrapper-impl',
+      `
+      const fs = require('node:fs');
+      const args = process.argv.slice(2);
+      fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
+        args,
+        PATH: process.env.PATH,
+        Path: process.env.Path,
+      }));
+      if (args[0] === 'codex') {
+        process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'th-ovr-1' }) + '\\n');
+        process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Bare codex ok' } }) + '\\n');
+        process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 5, output_tokens: 2 } }) + '\\n');
+      } else {
+        process.stdout.write(JSON.stringify({ type: 'result', session_id: 'cl-ovr-1', result: 'Bare claude ok' }) + '\\n');
+      }
+      `,
+    );
+    const wrapperBin = path.join(binDir, 'custom-wrapper');
+    await fs.writeFile(
+      wrapperBin,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(wrapperScript)} "$@"\n`,
+      { encoding: 'utf8', mode: 0o755 },
+    );
+    await fs.chmod(wrapperBin, 0o755);
+
+    const directBinDir = path.join(rootDir, 'direct-bin');
+    await fs.mkdir(directBinDir, { recursive: true });
+    const directCodexStub = await writeStubCli(
+      directBinDir,
+      'direct-codex',
+      `
+      process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'th-direct-1' }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Direct override ok' } }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 3, output_tokens: 1 } }) + '\\n');
+      `,
+    );
+
+    // 1. POSIX getBinaryOverride + commandPrefix -> bare 'codex' + discovered dir prepended to PATH
+    const posixExecutor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      allowedWrapperBinaries: ['custom-wrapper'],
+      getBinaryOverride: (h) => (h === 'codex' ? '/opt/custom-harnesses/bin/codex' : directCodexStub),
+      baseEnv: {
+        ...process.env,
+        PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+
+    const posixRes = await posixExecutor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        model: 'gpt-5',
+        commandPrefix: ['custom-wrapper'],
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(posixRes.status).toBe('completed');
+    expect(posixRes.finalText).toBe('Bare codex ok');
+    const posixCaptured = JSON.parse(await fs.readFile(capturePath, 'utf8'));
+    expect(posixCaptured.args[0]).toBe('codex');
+    expect(posixCaptured.args[1]).toBe('exec');
+    expect(posixCaptured.PATH.split(path.delimiter)[0]).toBe('/opt/custom-harnesses/bin');
+
+    // 2. Windows .cmd getBinaryOverride + commandPrefix -> bare 'claude' + Path casing preserved
+    const winExecutor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      platform: 'win32',
+      allowedWrapperBinaries: ['custom-wrapper'],
+      getBinaryOverride: () => 'C:\\Users\\chris\\AppData\\Roaming\\npm\\claude.cmd',
+      baseEnv: {
+        Path: 'C:\\Windows\\System32',
+        PATH: binDir,
+      },
+    });
+
+    const winRes = await winExecutor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'claude',
+        model: 'sonnet',
+        commandPrefix: ['custom-wrapper'],
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(winRes.status).toBe('completed');
+    expect(winRes.finalText).toBe('Bare claude ok');
+    const winCaptured = JSON.parse(await fs.readFile(capturePath, 'utf8'));
+    expect(winCaptured.args[0]).toBe('claude');
+    expect(winCaptured.args).toContain('-p');
+    expect(winCaptured.Path).toBe(
+      'C:\\Users\\chris\\AppData\\Roaming\\npm;C:\\Windows\\System32',
+    );
+
+    // 3. Non-wrapped turn still executes the getBinaryOverride path directly
+    const directExecutor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      getBinaryOverride: () => directCodexStub,
+    });
+    const directRes = await directExecutor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        model: 'gpt-5',
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(directRes.status).toBe('completed');
+    expect(directRes.finalText).toBe('Direct override ok');
+  });
+
   it('copilot adapter: surfaces task_complete summary and passes --max-autopilot-continues in autopilot mode', async () => {
     const argvLogPath = path.join(rootDir, 'copilot-autopilot-argv.json');
     const stubCopilot = await writeStubCli(
