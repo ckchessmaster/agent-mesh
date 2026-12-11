@@ -309,14 +309,25 @@ skip_dirs = {
 def restore_tree(src_root, dst_root, chmod_exec=False):
     if not os.path.isdir(src_root) or os.path.islink(dst_root):
         return
-    os.makedirs(dst_root, exist_ok=True)
+    dir_mode = 0o755 if chmod_exec else 0o700
+    os.makedirs(dst_root, mode=dir_mode, exist_ok=True)
+    if not chmod_exec:
+        try:
+            os.chmod(dst_root, 0o700)
+        except OSError:
+            pass
     for current_root, dirs, files in os.walk(src_root, followlinks=False):
         rel_root = os.path.relpath(current_root, src_root)
         dst_dir = dst_root if rel_root == "." else os.path.join(dst_root, rel_root)
         if os.path.islink(dst_dir):
             dirs[:] = []
             continue
-        os.makedirs(dst_dir, exist_ok=True)
+        os.makedirs(dst_dir, mode=dir_mode, exist_ok=True)
+        if not chmod_exec:
+            try:
+                os.chmod(dst_dir, 0o700)
+            except OSError:
+                pass
 
         kept_dirs = []
         for d in dirs:

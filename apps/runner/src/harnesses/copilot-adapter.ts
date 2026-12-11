@@ -227,12 +227,15 @@ export async function readCopilotActiveAccount(copilotHome: string): Promise<str
       return lastLogin;
     }
 
-    if (Array.isArray(parsed.logged_in_users)) {
-      for (const entry of parsed.logged_in_users) {
-        const rec = asRecord(entry);
-        const login = asString(rec?.login)?.trim();
-        if (login) {
-          return login;
+    for (const key of ['logged_in_users', 'loggedInUsers'] as const) {
+      const users = parsed[key];
+      if (Array.isArray(users)) {
+        for (const entry of users) {
+          const rec = asRecord(entry);
+          const login = asString(rec?.login)?.trim();
+          if (login) {
+            return login;
+          }
         }
       }
     }

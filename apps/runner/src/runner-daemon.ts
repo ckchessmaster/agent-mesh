@@ -51,6 +51,7 @@ import {
   restoreExtraStateDirs,
   discoverRunnerSkills,
   syncCliAuthState,
+  tightenSensitiveDirPermissions,
 } from './harnesses/index.js';
 import { execInProcessGroup } from './process/kill-tree.js';
 import {
@@ -2199,6 +2200,7 @@ export class RunnerDaemon {
         }),
         this.checkCompanionsAuthStatusImpl({
           dbCompanions: this.config.allowDbCompanions ? dbCompanions : [],
+          stateRoot: this.config.authSyncEnabled ? this.config.stateRoot : undefined,
           baseEnv: process.env,
         }),
       ]);
@@ -2393,6 +2395,13 @@ export class RunnerDaemon {
             `Companion login binary "${loginBin ?? ''}" is not permitted by runner ALLOWED_WRAPPER_BINARIES`,
           );
         }
+        const homeForCompanion = process.env.HOME || os.homedir();
+        await tightenSensitiveDirPermissions(path.join(homeForCompanion, '.config')).catch(
+          () => undefined,
+        );
+        await tightenSensitiveDirPermissions(path.join(homeForCompanion, '.aip')).catch(
+          () => undefined,
+        );
         const launchSpec = this.buildCompanionLoginLaunchSpecImpl({
           loginCommand,
           baseEnv: process.env,
@@ -2590,22 +2599,7 @@ export class RunnerDaemon {
     const targets =
       message.targets && message.targets.length > 0
         ? message.targets
-        : [
-            ...HarnessTypeSchema.options.map((harness) => ({
-              scopeType: 'harness' as const,
-              scopeKey: harness,
-              cliProfile: '',
-              stateDirs: undefined,
-            })),
-            ...this.syncedCompanions
-              .filter((c) => c.stateDirs && c.stateDirs.length > 0)
-              .map((c) => ({
-                scopeType: 'companion' as const,
-                scopeKey: c.id,
-                cliProfile: '',
-                stateDirs: c.stateDirs,
-              })),
-          ];
+        : await this.buildDefaultCaptureTargets();
 
     for (const target of targets) {
       try {
@@ -2658,6 +2652,58 @@ export class RunnerDaemon {
       nonPortable,
       timestamp: new Date().toISOString(),
     });
+  }
+
+  private async buildDefaultCaptureTargets(): Promise<
+    Array<{
+      scopeType: 'harness' | 'companion';
+      scopeKey: string;
+      cliProfile: string;
+      stateDirs?: string[];
+    }>
+  > {
+    const targets: Array<{
+      scopeType: 'harness' | 'companion';
+      scopeKey: string;
+      cliProfile: string;
+      stateDirs?: string[];
+    }> = [];
+
+    for (const harness of HarnessTypeSchema.options) {
+      targets.push({
+        scopeType: 'harness',
+        scopeKey: harness,
+        cliProfile: '',
+      });
+      const harnessProfilesDir = path.join(this.config.stateRoot, harness);
+      try {
+        const entries = await fs.readdir(harnessProfilesDir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          if (entry.name.startsWith('.')) continue;
+          targets.push({
+            scopeType: 'harness',
+            scopeKey: harness,
+            cliProfile: entry.name,
+          });
+        }
+      } catch {
+        // no profile directory for this harness
+      }
+    }
+
+    for (const companion of this.syncedCompanions) {
+      if (companion.stateDirs && companion.stateDirs.length > 0) {
+        targets.push({
+          scopeType: 'companion',
+          scopeKey: companion.id,
+          cliProfile: '',
+          stateDirs: companion.stateDirs,
+        });
+      }
+    }
+
+    return targets;
   }
 
   private async captureAndEmitLoginBundle(
