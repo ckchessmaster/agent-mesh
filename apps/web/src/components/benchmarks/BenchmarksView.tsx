@@ -137,33 +137,36 @@ export function BenchmarksView({
 
   if (activeRun) {
     return (
-      <div className="mx-auto max-w-7xl p-4 sm:p-6">
-        <BenchmarkRunDetail
-          initialRun={activeRun.run}
-          initialCells={activeRun.cells}
-          allRuns={runs}
-          providers={providers}
-          onBack={() => {
-            setActiveRun(null);
-            void loadAll();
-          }}
-          onRerun={(r) => void handleRerun(r)}
-          onOpenSession={onOpenSession}
-        />
+      <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
+        <div className="mx-auto max-w-7xl p-4 sm:p-6">
+          <BenchmarkRunDetail
+            initialRun={activeRun.run}
+            initialCells={activeRun.cells}
+            allRuns={runs}
+            providers={providers}
+            onBack={() => {
+              setActiveRun(null);
+              void loadAll();
+            }}
+            onRerun={(r) => void handleRerun(r)}
+            onOpenSession={onOpenSession}
+          />
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6 p-4 sm:p-6">
+    <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
+      <div className="mx-auto max-w-6xl space-y-6 p-4 sm:p-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600/20 text-indigo-400">
+          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-500/20 dark:bg-indigo-600/20 text-indigo-700 dark:text-indigo-400">
             <BarChart3 className="h-5 w-5" />
           </div>
           <div>
-            <h1 className="text-lg font-semibold text-zinc-100">Benchmarks</h1>
-            <p className="text-xs text-zinc-400">
+            <h1 className="text-lg font-semibold text-[var(--text-primary)]">Benchmarks</h1>
+            <p className="text-xs text-[var(--text-muted)]">
               Inference throughput & TTFT matrices and isolated Agentic harness evaluations.
             </p>
           </div>
@@ -173,7 +176,7 @@ export function BenchmarksView({
           <button
             type="button"
             onClick={() => void loadAll()}
-            className="rounded-lg border border-zinc-700 bg-zinc-800 p-2 text-zinc-300 hover:bg-zinc-700"
+            className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-2 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
             title="Refresh"
           >
             <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
@@ -192,7 +195,7 @@ export function BenchmarksView({
       </div>
 
       {/* Tabs */}
-      <div className="flex gap-1 border-b border-zinc-800 text-xs font-medium">
+      <div className="flex gap-1 border-b border-[var(--border-subtle)] text-xs font-medium">
         {(
           [
             { id: 'runs', label: `Run History (${runs.length})` },
@@ -206,8 +209,8 @@ export function BenchmarksView({
             onClick={() => setTab(item.id)}
             className={`border-b-2 px-3 py-2 transition ${
               tab === item.id
-                ? 'border-indigo-500 text-indigo-300'
-                : 'border-transparent text-zinc-400 hover:text-zinc-200'
+                ? 'border-indigo-500 text-indigo-700 dark:text-indigo-300'
+                : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
             }`}
           >
             {item.label}
@@ -233,19 +236,19 @@ export function BenchmarksView({
           {suites.map((suite) => (
             <div
               key={suite.id}
-              className="flex flex-col justify-between space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/70 p-4"
+              className="flex flex-col justify-between space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4"
             >
               <div>
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-zinc-100">{suite.name}</h3>
-                  <span className="rounded-full border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10px] uppercase text-zinc-300">
+                  <h3 className="text-sm font-semibold text-[var(--text-primary)]">{suite.name}</h3>
+                  <span className="rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] uppercase text-[var(--text-secondary)]">
                     {suite.mode}
                   </span>
                 </div>
                 {suite.description && (
-                  <p className="mt-1 text-xs text-zinc-400">{suite.description}</p>
+                  <p className="mt-1 text-xs text-[var(--text-muted)]">{suite.description}</p>
                 )}
-                <p className="mt-2 text-[11px] text-zinc-500">
+                <p className="mt-2 text-[11px] text-[var(--text-muted)]">
                   {suite.targets.length} target(s) · Updated{' '}
                   {new Date(suite.updatedAt).toLocaleDateString()}
                 </p>
@@ -257,14 +260,14 @@ export function BenchmarksView({
                     setEditingSuite(suite);
                     setTab('new');
                   }}
-                  className="rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-700"
+                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
                 >
                   Edit
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleDeleteSuite(suite.id)}
-                  className="rounded-md border border-zinc-700 bg-zinc-800 p-1.5 text-zinc-400 hover:text-rose-400"
+                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] p-1.5 text-[var(--text-muted)] hover:text-rose-700 dark:hover:text-rose-400"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -280,7 +283,7 @@ export function BenchmarksView({
             </div>
           ))}
           {suites.length === 0 && !loading && (
-            <div className="col-span-full rounded-xl border border-zinc-800 bg-zinc-900/50 p-8 text-center text-xs text-zinc-500">
+            <div className="col-span-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center text-xs text-[var(--text-muted)]">
               No saved benchmark suites yet. Create one in &ldquo;Quick Compare / New Suite&rdquo;.
             </div>
           )}
@@ -292,7 +295,7 @@ export function BenchmarksView({
           {runs.map((run) => (
             <div
               key={run.id}
-              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/70 p-4 hover:border-zinc-700"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 hover:border-[var(--border-strong)]"
             >
               <button
                 type="button"
@@ -300,20 +303,20 @@ export function BenchmarksView({
                 className="flex-1 text-left"
               >
                 <div className="flex items-center gap-2">
-                  <span className="text-sm font-semibold text-zinc-100">{run.name}</span>
-                  <span className="rounded-full border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10px] uppercase text-zinc-300">
+                  <span className="text-sm font-semibold text-[var(--text-primary)]">{run.name}</span>
+                  <span className="rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] uppercase text-[var(--text-secondary)]">
                     {run.mode}
                   </span>
-                  <span className="rounded-full border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-[10px] text-zinc-300">
+                  <span className="rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
                     {run.status}
                   </span>
                   {run.winnerCellId && (
-                    <span className="inline-flex items-center gap-1 text-[11px] text-amber-400">
+                    <span className="inline-flex items-center gap-1 text-[11px] text-amber-800 dark:text-amber-400">
                       <Trophy className="h-3 w-3" /> Winner picked
                     </span>
                   )}
                 </div>
-                <div className="mt-1 text-xs text-zinc-400">
+                <div className="mt-1 text-xs text-[var(--text-muted)]">
                   {run.configSnapshot.targets.length} targets ·{' '}
                   {run.summary
                     ? `${run.summary.completedCells}/${run.summary.totalCells} completed · $${run.summary.totalCostUsd.toFixed(4)}`
@@ -324,7 +327,7 @@ export function BenchmarksView({
               <button
                 type="button"
                 onClick={() => void handleDeleteRun(run.id)}
-                className="rounded-md border border-zinc-800 p-1.5 text-zinc-400 hover:border-zinc-700 hover:text-rose-400"
+                className="rounded-md border border-[var(--border-subtle)] p-1.5 text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-rose-700 dark:hover:text-rose-400"
                 title="Delete run"
               >
                 <Trash2 className="h-4 w-4" />
@@ -332,12 +335,13 @@ export function BenchmarksView({
             </div>
           ))}
           {runs.length === 0 && !loading && (
-            <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-8 text-center text-xs text-zinc-500">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center text-xs text-[var(--text-muted)]">
               No benchmark runs yet. Click &ldquo;New Benchmark&rdquo; to start a Quick Compare or Suite run.
             </div>
           )}
         </div>
       )}
+      </div>
     </div>
   );
 }

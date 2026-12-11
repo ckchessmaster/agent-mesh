@@ -141,7 +141,7 @@ export function RepoModal({
       <div className="safe-bottom max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 shadow-2xl sm:rounded-2xl sm:p-5">
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <FolderGit2 className="h-5 w-5 text-indigo-400" />
+            <FolderGit2 className="h-5 w-5 text-indigo-700 dark:text-indigo-400" />
             <h3 className="text-base font-semibold text-[var(--text-primary)]">
               {isEdit ? `Edit Repository: ${repo?.name}` : 'Register Repository'}
             </h3>
@@ -156,7 +156,7 @@ export function RepoModal({
         </div>
 
         {error && (
-          <div className="mb-3 rounded-xl border border-rose-500/35 bg-rose-500/10 p-2.5 text-xs text-rose-400">
+          <div className="mb-3 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 p-2.5 text-xs text-rose-700 dark:text-rose-400">
             {error}
           </div>
         )}
@@ -229,7 +229,7 @@ export function RepoModal({
                 <button
                   type="button"
                   onClick={onManageGitHubPats}
-                  className="text-[11px] font-medium text-indigo-400 hover:text-indigo-300"
+                  className="text-[11px] font-medium text-indigo-700 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300"
                 >
                   Manage global PATs →
                 </button>
@@ -254,7 +254,7 @@ export function RepoModal({
               <option value="none">None (no GitHub PAT)</option>
             </select>
             {hadMissingSpecificPat && (
-              <p className="mt-1 text-[11px] text-amber-400">
+              <p className="mt-1 text-[11px] text-amber-800 dark:text-amber-400">
                 Previously selected PAT was deleted. Choose a PAT, Use Global Default, or None.
               </p>
             )}
@@ -301,7 +301,7 @@ export function RepoModal({
                 type="button"
                 disabled={deleting}
                 onClick={() => void handleDelete()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-400 hover:bg-rose-500/20 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-600/40 dark:border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-700 dark:text-rose-400 hover:bg-rose-500/20 disabled:opacity-50"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 Delete

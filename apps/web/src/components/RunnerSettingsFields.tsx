@@ -46,7 +46,7 @@ export function RunnerSettingsFields({
       <div>
         <label className="block">
           <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-            <Tag className="mr-1 inline h-3 w-3 text-indigo-400" />
+            <Tag className="mr-1 inline h-3 w-3 text-indigo-700 dark:text-indigo-400" />
             Required runner labels
           </span>
           <div className="flex gap-1.5">
@@ -88,14 +88,14 @@ export function RunnerSettingsFields({
             {requiredLabels.map((label) => (
               <span
                 key={label}
-                className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/35 bg-indigo-500/15 px-2 py-0.5 font-mono text-[11px] text-indigo-300"
+                className="inline-flex items-center gap-1 rounded-lg border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 px-2 py-0.5 font-mono text-[11px] text-indigo-700 dark:text-indigo-300"
               >
                 {label}
                 <button
                   type="button"
                   onClick={() => removeLabel(label)}
                   aria-label={`Remove label ${label}`}
-                  className="rounded p-0.5 text-indigo-300 hover:bg-indigo-500/25 hover:text-white"
+                  className="rounded p-0.5 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/25 hover:text-white"
                 >
                   <X className="h-2.5 w-2.5" />
                 </button>
@@ -112,7 +112,7 @@ export function RunnerSettingsFields({
                 key={label}
                 type="button"
                 onClick={() => addLabels(label)}
-                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:border-indigo-600/40 dark:hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
               >
                 + {label}
               </button>
@@ -130,7 +130,7 @@ export function RunnerSettingsFields({
         />
         <span className="min-w-0">
           <span className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
-            <GitBranch className="h-3.5 w-3.5 text-indigo-400" />
+            <GitBranch className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />
             Use git worktrees
           </span>
           <span className="mt-0.5 block text-[11px] text-[var(--text-muted)]">

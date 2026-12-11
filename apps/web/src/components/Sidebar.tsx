@@ -179,7 +179,7 @@ export function Sidebar({
           />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1">
-              {session.pinned && <Pin className="h-2.5 w-2.5 shrink-0 text-amber-400" />}
+              {session.pinned && <Pin className="h-2.5 w-2.5 shrink-0 text-amber-800 dark:text-amber-400" />}
               <span className="truncate text-xs font-medium text-[var(--text-primary)]">
                 {session.title}
               </span>
@@ -187,12 +187,12 @@ export function Sidebar({
             <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
               {repo && <span className="max-w-[85px] truncate">{repo.name}</span>}
               {isAutopilotMode(session.mode) ? (
-                <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1 text-emerald-400">
+                <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1 text-emerald-700 dark:text-emerald-400">
                   <MessageSquare className="h-2.5 w-2.5" />
                   Chat
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1 text-amber-400">
+                <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1 text-amber-800 dark:text-amber-400">
                   <Sparkles className="h-2.5 w-2.5" />
                   Plan
                 </span>
@@ -295,7 +295,7 @@ export function Sidebar({
                 onDeleteSession(session.id);
                 setMenuSessionId(null);
               }}
-              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-rose-400 hover:bg-rose-500/15"
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-rose-700 dark:text-rose-400 hover:bg-rose-500/15"
             >
               <Trash2 className="h-3.5 w-3.5" />
               Delete session
@@ -322,7 +322,7 @@ export function Sidebar({
               <div className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
                 AgentMesh
               </div>
-              <div className="text-[10px] font-medium uppercase tracking-wider text-indigo-400">
+              <div className="text-[10px] font-medium uppercase tracking-wider text-indigo-700 dark:text-indigo-400">
                 v3 workspace
               </div>
             </div>
@@ -399,7 +399,7 @@ export function Sidebar({
                 onOpenNewSession(null);
                 onCloseMobile();
               }}
-              className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-indigo-400"
+              className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-indigo-700 dark:hover:text-indigo-400"
               title="New ungrouped chat"
             >
               <Plus className="h-3.5 w-3.5" />
@@ -427,7 +427,7 @@ export function Sidebar({
                           chats: !prev['chats'],
                         }))
                       }
-                      className="w-full rounded-lg px-2 py-1 text-left text-[11px] font-medium text-indigo-400 hover:bg-[var(--bg-elevated)]"
+                      className="w-full rounded-lg px-2 py-1 text-left text-[11px] font-medium text-indigo-700 dark:text-indigo-400 hover:bg-[var(--bg-elevated)]"
                     >
                       {showAllByBucket['chats']
                         ? 'Show fewer'
@@ -452,7 +452,7 @@ export function Sidebar({
                 onOpenNewProject();
                 onCloseMobile();
               }}
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-indigo-400 transition hover:bg-indigo-500/10"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-400 transition hover:bg-indigo-500/10"
             >
               <FolderPlus className="h-3 w-3" />
               New Project
@@ -532,7 +532,7 @@ export function Sidebar({
                           onOpenNewSession(project.id);
                           onCloseMobile();
                         }}
-                        className="rounded-lg p-1.5 text-[var(--text-muted)] opacity-100 transition hover:bg-[var(--bg-subtle)] hover:text-indigo-400 sm:p-1 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100"
+                        className="rounded-lg p-1.5 text-[var(--text-muted)] opacity-100 transition hover:bg-[var(--bg-subtle)] hover:text-indigo-700 dark:hover:text-indigo-400 sm:p-1 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100"
                         title={`New chat in ${project.name}`}
                         aria-label={`New chat in ${project.name}`}
                       >
@@ -558,7 +558,7 @@ export function Sidebar({
                                     [project.id]: !showAll,
                                   }))
                                 }
-                                className="w-full rounded-lg px-2 py-1 text-left text-[11px] font-medium text-indigo-400 hover:bg-[var(--bg-elevated)]"
+                                className="w-full rounded-lg px-2 py-1 text-left text-[11px] font-medium text-indigo-700 dark:text-indigo-400 hover:bg-[var(--bg-elevated)]"
                               >
                                 {showAll ? 'Show fewer' : `See all (${projectSessions.length})`}
                               </button>
@@ -586,12 +586,12 @@ export function Sidebar({
             }}
             className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2.5 text-xs font-medium transition sm:py-2 ${
               activeView === 'repos'
-                ? 'bg-indigo-500/15 text-indigo-400'
+                ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                 : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
             }`}
           >
             <span className="flex items-center gap-2">
-              <FolderGit2 className="h-3.5 w-3.5 text-indigo-400" />
+              <FolderGit2 className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />
               <span>Repositories</span>
             </span>
             <span className="text-[10px] text-[var(--text-muted)]">{repos.length}</span>
@@ -606,12 +606,12 @@ export function Sidebar({
               }}
               className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2.5 text-xs font-medium transition sm:py-2 ${
                 activeView === 'skills'
-                  ? 'bg-indigo-500/15 text-indigo-400'
+                  ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
               }`}
             >
               <span className="flex items-center gap-2">
-                <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
+                <BookOpen className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />
                 <span>Skills</span>
               </span>
             </button>
@@ -626,12 +626,12 @@ export function Sidebar({
               }}
               className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2.5 text-xs font-medium transition sm:py-2 ${
                 activeView === 'memories'
-                  ? 'bg-violet-500/15 text-violet-400'
+                  ? 'bg-violet-500/15 text-violet-700 dark:text-violet-400'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
               }`}
             >
               <span className="flex items-center gap-2">
-                <Brain className="h-3.5 w-3.5 text-violet-400" />
+                <Brain className="h-3.5 w-3.5 text-violet-700 dark:text-violet-400" />
                 <span>Memory</span>
               </span>
             </button>
@@ -646,12 +646,12 @@ export function Sidebar({
               }}
               className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2.5 text-xs font-medium transition sm:py-2 ${
                 activeView === 'fleet'
-                  ? 'bg-cyan-500/15 text-cyan-400'
+                  ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-400'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
               }`}
             >
               <span className="flex items-center gap-2">
-                <Server className="h-3.5 w-3.5 text-cyan-400" />
+                <Server className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-400" />
                 <span>Fleet</span>
               </span>
             </button>
@@ -666,12 +666,12 @@ export function Sidebar({
               }}
               className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2.5 text-xs font-medium transition sm:py-2 ${
                 activeView === 'benchmarks'
-                  ? 'bg-indigo-500/15 text-indigo-400'
+                  ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
               }`}
             >
               <span className="flex items-center gap-2">
-                <BarChart3 className="h-3.5 w-3.5 text-indigo-400" />
+                <BarChart3 className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />
                 <span>Benchmarks</span>
               </span>
             </button>
@@ -686,11 +686,11 @@ export function Sidebar({
               }}
               className={`flex flex-1 items-center gap-2 rounded-xl px-2.5 py-2.5 text-xs font-medium transition sm:py-2 ${
                 activeView === 'routing'
-                  ? 'bg-indigo-500/15 text-indigo-400'
+                  ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
               }`}
             >
-              <SlidersHorizontal className="h-3.5 w-3.5 text-indigo-400" />
+              <SlidersHorizontal className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />
               <span>Routing &amp; Quotas</span>
             </button>
             {showSignOut && (
@@ -698,7 +698,7 @@ export function Sidebar({
                 type="button"
                 onClick={onSignOut}
                 title={`Sign out${userName ? ` (${userName})` : ''}`}
-                className="inline-flex h-9 w-9 items-center justify-center rounded-xl text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400 sm:h-8 sm:w-8"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-xl text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400 sm:h-8 sm:w-8"
                 aria-label="Sign out"
               >
                 <LogOut className="h-4 w-4" />

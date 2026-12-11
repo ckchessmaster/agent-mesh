@@ -50,17 +50,17 @@ const SOURCE_LABELS: Record<SkillSource, string> = {
 function sourceBadgeClass(source: SkillSource): string {
   switch (source) {
     case 'agentmesh':
-      return 'border-indigo-500/35 bg-indigo-500/15 text-indigo-400';
+      return 'border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 text-indigo-700 dark:text-indigo-400';
     case 'agy':
-      return 'border-amber-500/35 bg-amber-500/15 text-amber-400';
+      return 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-400';
     case 'copilot':
-      return 'border-sky-500/35 bg-sky-500/15 text-sky-400';
+      return 'border-sky-600/35 dark:border-sky-500/35 bg-sky-500/15 text-sky-700 dark:text-sky-400';
     case 'claude':
-      return 'border-orange-500/35 bg-orange-500/15 text-orange-400';
+      return 'border-orange-600/35 dark:border-orange-500/35 bg-orange-500/15 text-orange-800 dark:text-orange-400';
     case 'codex':
-      return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400';
+      return 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400';
     case 'agents':
-      return 'border-zinc-500/35 bg-zinc-500/15 text-zinc-300';
+      return 'border-zinc-500/35 bg-zinc-500/15 text-slate-700 dark:text-zinc-300';
   }
 }
 
@@ -212,36 +212,36 @@ export function SkillsView({
     const triggerMode = skill.triggerMode ?? (skill.autoInject ? 'always' : 'manual');
     return (
       <>
-        <span className="rounded-full border border-indigo-500/35 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
+        <span className="rounded-full border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
           {scopeText}
         </span>
         {triggerMode === 'auto' && (
-          <span className="rounded-full border border-teal-500/35 bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-medium text-teal-300">
+          <span className="rounded-full border border-teal-600/35 dark:border-teal-500/35 bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 dark:text-teal-300">
             Auto-trigger
           </span>
         )}
         {triggerMode === 'always' && (
-          <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400">
+          <span className="rounded-full border border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
             Always inject
           </span>
         )}
         {triggerMode === 'manual' && (
-          <span className="rounded-full border border-zinc-500/35 bg-zinc-500/10 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
+          <span className="rounded-full border border-zinc-500/35 bg-zinc-500/10 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-zinc-400">
             Manual
           </span>
         )}
         {skill.modeHint === 'grill_me' && (
-          <span className="rounded-full border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
+          <span className="rounded-full border border-amber-600/35 dark:border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-400">
             Plan
           </span>
         )}
         {skill.modeHint === 'autopilot' && (
-          <span className="rounded-full border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-400">
+          <span className="rounded-full border border-sky-600/35 dark:border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-400">
             Chat
           </span>
         )}
         {skill.enabled === false && (
-          <span className="rounded-full border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-400">
+          <span className="rounded-full border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:text-rose-400">
             Disabled
           </span>
         )}
@@ -250,14 +250,14 @@ export function SkillsView({
   };
 
   return (
-    <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Header & Filters */}
       <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-3 sm:px-6 sm:py-3.5">
         <div className="mx-auto max-w-6xl space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="flex items-center gap-2">
-                <BookOpen className="h-4 w-4 text-indigo-400" />
+                <BookOpen className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
                 <h2 className="text-base font-semibold text-[var(--text-primary)]">
                   Skills &amp; Workflows
                 </h2>
@@ -276,8 +276,8 @@ export function SkillsView({
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
                     data.runnerOnline
-                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-400'
-                      : 'border-amber-500/35 bg-amber-500/10 text-amber-400'
+                      ? 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                      : 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-400'
                   }`}
                 >
                   <span
@@ -315,13 +315,13 @@ export function SkillsView({
           </div>
 
           {error && (
-            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
+            <div className="rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-400">
               {error}
             </div>
           )}
 
           {data?.runnerError && data.runnerOnline && (
-            <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-400">
+            <div className="rounded-xl border border-amber-600/35 dark:border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-400">
               Runner skill scan warning: {data.runnerError}
             </div>
           )}
@@ -389,7 +389,7 @@ export function SkillsView({
         <div
           className={`${
             mobileDetailOpen ? 'hidden md:block' : 'flex-1 md:flex-none'
-          } overflow-y-auto overscroll-contain border-b border-[var(--border-subtle)] p-3 md:w-80 md:border-b-0 md:border-r lg:w-96`}
+          } min-h-0 overflow-y-auto overscroll-contain border-b border-[var(--border-subtle)] p-3 md:w-80 md:border-b-0 md:border-r lg:w-96`}
         >
           {loading && skills.length === 0 ? (
             <div className="flex items-center justify-center py-12 text-xs text-[var(--text-muted)]">
@@ -424,7 +424,7 @@ export function SkillsView({
                           {skill.name}
                         </span>
                         {skill.slashCommand && (
-                          <code className="shrink-0 rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-400">
+                          <code className="shrink-0 rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-400">
                             {skill.slashCommand}
                           </code>
                         )}
@@ -522,9 +522,9 @@ export function SkillsView({
                       className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
                     >
                       {copiedId === `${selectedSkill.id}:cmd` ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        <Check className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
                       ) : (
-                        <Terminal className="h-3.5 w-3.5 text-indigo-400" />
+                        <Terminal className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />
                       )}
                       {selectedSkill.slashCommand}
                     </button>
@@ -536,7 +536,7 @@ export function SkillsView({
                     className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
                   >
                     {copiedId === selectedSkill.id ? (
-                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      <Check className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
                     ) : (
                       <Copy className="h-3.5 w-3.5" />
                     )}
@@ -566,8 +566,8 @@ export function SkillsView({
                       </button>
 
                       {confirmDeleteId === selectedSkill.customSkillId ? (
-                        <div className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-2.5 py-1">
-                          <span className="text-[11px] text-rose-300">Delete?</span>
+                        <div className="inline-flex items-center gap-1.5 rounded-xl border border-rose-600/40 dark:border-rose-500/40 bg-rose-500/10 px-2.5 py-1">
+                          <span className="text-[11px] text-rose-700 dark:text-rose-300">Delete?</span>
                           <button
                             type="button"
                             disabled={deletingId === selectedSkill.customSkillId}
@@ -588,7 +588,7 @@ export function SkillsView({
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(selectedSkill.customSkillId!)}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-500/20"
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-400 hover:bg-rose-500/20"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                           Delete

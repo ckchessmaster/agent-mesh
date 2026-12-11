@@ -18,7 +18,7 @@ export function ReposView({
   onOpenProject,
 }: ReposViewProps) {
   return (
-    <div className="min-w-0 flex-1 overflow-y-auto overscroll-contain p-3 sm:p-6">
+    <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-3 sm:p-6">
       <div className="mx-auto max-w-5xl min-w-0 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -41,7 +41,7 @@ export function ReposView({
 
         {repos.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] p-10 text-center">
-            <FolderGit2 className="mx-auto h-9 w-9 text-indigo-400" />
+            <FolderGit2 className="mx-auto h-9 w-9 text-indigo-700 dark:text-indigo-400" />
             <div className="mt-3 text-sm font-semibold text-[var(--text-primary)]">
               No repositories registered yet
             </div>
@@ -69,7 +69,7 @@ export function ReposView({
                   <div className="space-y-2">
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2.5">
-                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-400">
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-700 dark:text-indigo-400">
                           <FolderGit2 className="h-4 w-4" />
                         </div>
                         <div className="min-w-0">
@@ -93,16 +93,16 @@ export function ReposView({
 
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-secondary)]">
                       <span className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-elevated)] px-2 py-0.5 font-mono">
-                        <GitBranch className="h-3 w-3 text-indigo-400" />
+                        <GitBranch className="h-3 w-3 text-indigo-700 dark:text-indigo-400" />
                         {repo.defaultBranch}
                       </span>
                       <span className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-elevated)] px-2 py-0.5">
-                        <KeyRound className="h-3 w-3 text-emerald-400" />
+                        <KeyRound className="h-3 w-3 text-emerald-700 dark:text-emerald-400" />
                         {repo.hasGithubPat ? 'PAT configured' : 'No PAT'}
                       </span>
                       {repo.homelabNamespaces.length > 0 && (
                         <span className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-elevated)] px-2 py-0.5">
-                          <Server className="h-3 w-3 text-sky-400" />
+                          <Server className="h-3 w-3 text-sky-700 dark:text-sky-400" />
                           {repo.homelabNamespaces.join(', ')}
                         </span>
                       )}

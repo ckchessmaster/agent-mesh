@@ -546,7 +546,7 @@ export function AuthSignInScreen({
     <div className="flex min-h-full items-center justify-center bg-[var(--bg-canvas)] p-4">
       <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-2xl">
         <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-400">
+          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-700 dark:text-indigo-400">
             <ShieldCheck className="h-6 w-6" />
           </div>
           <div>
@@ -558,7 +558,7 @@ export function AuthSignInScreen({
         </div>
 
         {authError && (
-          <div className="mb-4 flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-400">
+          <div className="mb-4 flex items-start gap-2 rounded-xl border border-rose-600/30 bg-rose-50 px-3 py-2.5 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-400">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>{authError}</span>
           </div>

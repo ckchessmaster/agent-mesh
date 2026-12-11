@@ -113,19 +113,19 @@ function contextToneClasses(tone: 'ok' | 'warn' | 'danger' | null): {
   switch (tone) {
     case 'ok':
       return {
-        border: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400',
+        border: 'border-emerald-600/40 dark:border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
         track: 'bg-emerald-500/20',
         fill: 'bg-emerald-400',
       };
     case 'warn':
       return {
-        border: 'border-amber-500/45 bg-amber-500/15 text-amber-300',
+        border: 'border-amber-600/45 dark:border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300',
         track: 'bg-amber-500/20',
         fill: 'bg-amber-400',
       };
     case 'danger':
       return {
-        border: 'border-rose-500/45 bg-rose-500/15 text-rose-300',
+        border: 'border-rose-600/45 dark:border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-300',
         track: 'bg-rose-500/20',
         fill: 'bg-rose-400',
       };
@@ -580,14 +580,14 @@ export function Composer({
       <div className="mx-auto w-full max-w-3xl">
         {/* Post-Ship Follow-up Banner */}
         {isShippedMerged && !isRunning && (onStartFollowUpPatch || onForkSession) && (
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] sm:gap-2 sm:px-3">
-            <span className="inline-flex items-center gap-1.5 font-medium text-emerald-400">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-emerald-600/35 dark:border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] sm:gap-2 sm:px-3">
+            <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-400">
               <GitMerge className="h-3 w-3 shrink-0" />
               <span>
                 {latestShipRun?.prNumber
                   ? `PR #${latestShipRun.prNumber} merged`
                   : 'Branch merged'}
-                <span className="hidden text-emerald-300/80 sm:inline">
+                <span className="hidden text-emerald-700 dark:text-emerald-300/80 sm:inline">
                   {' '}
                   · Send in Chat or branch from main for another patch
                 </span>
@@ -646,8 +646,8 @@ export function Composer({
 
         {/* Read-Only Plan Mode Escape Bar */}
         {normalizedMode === 'grill_me' && !isRunning && (
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] sm:gap-2 sm:px-3">
-            <span className="inline-flex items-center gap-1.5 font-medium text-amber-400">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-amber-600/35 dark:border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] sm:gap-2 sm:px-3">
+            <span className="inline-flex items-center gap-1.5 font-medium text-amber-800 dark:text-amber-400">
               <Lock className="h-3 w-3 shrink-0" />
               <span>Plan mode (read-only · grill-me)</span>
             </span>
@@ -658,7 +658,7 @@ export function Composer({
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-elevated)]"
                 title="Exit read-only Plan mode and switch to Chat (edits enabled)"
               >
-                <MessageSquare className="h-3 w-3 text-emerald-400" />
+                <MessageSquare className="h-3 w-3 text-emerald-700 dark:text-emerald-400" />
                 <span>Switch to Chat</span>
               </button>
               {canExecutePlan && onExecutePlan && (
@@ -704,8 +704,8 @@ export function Composer({
                     className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition ${
                       active
                         ? chip.value === 'grill_me'
-                          ? 'bg-amber-500/20 text-amber-400'
-                          : 'bg-emerald-500/20 text-emerald-400'
+                          ? 'bg-amber-500/20 text-amber-800 dark:text-amber-400'
+                          : 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-400'
                         : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                     }`}
                   >
@@ -723,7 +723,7 @@ export function Composer({
               onClick={() => setModelMenuOpen((prev) => !prev)}
               className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)] transition hover:border-indigo-500/50"
             >
-              <Cpu className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+              <Cpu className="h-3.5 w-3.5 shrink-0 text-indigo-700 dark:text-indigo-400" />
               <span className="max-w-[130px] truncate">{currentRoutingLabel}</span>
               <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
             </button>
@@ -759,7 +759,7 @@ export function Composer({
               onClick={() => void onToggleHomelab(!session.homelabContextEnabled)}
               className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
                 session.homelabContextEnabled
-                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
+                  ? 'border-emerald-600/40 dark:border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
               title="Inject read-only homelab Kubernetes context for this repo's namespaces"
@@ -775,7 +775,7 @@ export function Composer({
                 onClick={() => void onToggleComputerUse(!session.computerUse)}
                 className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
                   session.computerUse
-                    ? 'border-amber-500/45 bg-amber-500/15 text-amber-300'
+                    ? 'border-amber-600/45 dark:border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300'
                     : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
                 title="Opt-in: allow agent to view screen and control native desktop apps + isolated browser on a computer-use runner"
@@ -795,7 +795,7 @@ export function Composer({
                 }}
                 className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
                   labelsActive
-                    ? 'border-indigo-500/45 bg-indigo-500/15 text-indigo-300'
+                    ? 'border-indigo-600/45 dark:border-indigo-500/45 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
                     : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
                 title="Runner labels required for this session's dispatches"
@@ -803,7 +803,7 @@ export function Composer({
                 <Tag className="h-3.5 w-3.5 shrink-0" />
                 <span>Labels</span>
                 {labelsActive && (
-                  <span className="rounded-full bg-indigo-500/25 px-1.5 text-[10px] font-semibold text-indigo-200">
+                  <span className="rounded-full bg-indigo-500/25 px-1.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-200">
                     {new Set([...sessionProjectLabels, ...sessionLabels]).size}
                   </span>
                 )}
@@ -817,7 +817,7 @@ export function Composer({
                 <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                   Runner Labels
                 </span>
-                {savingLabels && <Loader2 className="h-3 w-3 animate-spin text-indigo-400" />}
+                {savingLabels && <Loader2 className="h-3 w-3 animate-spin text-indigo-700 dark:text-indigo-400" />}
               </div>
 
               {sessionProjectLabels.length > 0 && (
@@ -829,7 +829,7 @@ export function Composer({
                     {sessionProjectLabels.map((label) => (
                       <span
                         key={label}
-                        className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300"
+                        className="rounded-md border border-emerald-600/35 dark:border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300"
                       >
                         {label}
                       </span>
@@ -872,7 +872,7 @@ export function Composer({
                     {sessionLabels.map((label) => (
                       <span
                         key={label}
-                        className="inline-flex items-center gap-1 rounded-md border border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300"
+                        className="inline-flex items-center gap-1 rounded-md border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
                       >
                         {label}
                         <button
@@ -880,7 +880,7 @@ export function Composer({
                           aria-label={`Remove label ${label}`}
                           disabled={savingLabels}
                           onClick={() => removeSessionLabel(label)}
-                          className="rounded p-0.5 hover:bg-indigo-500/25 hover:text-white"
+                          className="rounded p-0.5 hover:bg-indigo-500/25 hover:text-indigo-900 dark:hover:text-white"
                         >
                           <X className="h-2.5 w-2.5" />
                         </button>
@@ -899,7 +899,7 @@ export function Composer({
                       type="button"
                       disabled={savingLabels}
                       onClick={() => void persistLabels([...sessionLabels, label])}
-                      className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
+                      className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:border-indigo-600/40 dark:hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
                     >
                       + {label}
                     </button>
@@ -934,7 +934,7 @@ export function Composer({
                         }}
                         className={`flex w-full items-start justify-between rounded-xl px-2.5 py-2 text-left transition sm:py-1.5 ${
                           active
-                            ? 'bg-indigo-500/15 text-indigo-400'
+                            ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                             : 'hover:bg-[var(--bg-elevated)]'
                         }`}
                       >
@@ -969,7 +969,7 @@ export function Composer({
                             }}
                             className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left transition sm:py-1.5 ${
                               active
-                                ? 'bg-indigo-500/15 text-indigo-400'
+                                ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                                 : 'hover:bg-[var(--bg-elevated)]'
                             }`}
                           >
@@ -1100,7 +1100,7 @@ export function Composer({
                 key={item.localId}
                 className={`relative flex items-center gap-2 rounded-xl border p-1.5 pr-7 text-xs ${
                   item.error
-                    ? 'border-rose-500/40 bg-rose-500/10 text-rose-400'
+                    ? 'border-rose-600/40 dark:border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-400'
                     : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                 }`}
               >
@@ -1126,7 +1126,7 @@ export function Composer({
                   </div>
                 </div>
                 {item.uploading && (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-700 dark:text-indigo-400" />
                 )}
                 <button
                   type="button"
@@ -1166,13 +1166,13 @@ export function Composer({
                     }}
                     className={`flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition ${
                       active
-                        ? 'bg-indigo-500/15 text-indigo-300'
+                        ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
                         : 'hover:bg-[var(--bg-elevated)]'
                     }`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <code className="font-mono text-xs font-semibold text-indigo-400">
+                        <code className="font-mono text-xs font-semibold text-indigo-700 dark:text-indigo-400">
                           {opt.command}
                         </code>
                         <span className="truncate text-xs font-medium text-[var(--text-primary)]">
@@ -1255,7 +1255,7 @@ export function Composer({
                   setCancelling(false);
                 }
               }}
-              className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 text-xs font-medium text-rose-400 transition hover:bg-rose-500/25 disabled:opacity-50"
+              className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-rose-600/40 dark:border-rose-500/40 bg-rose-500/15 px-3 text-xs font-medium text-rose-700 dark:text-rose-400 transition hover:bg-rose-500/25 disabled:opacity-50"
               title="Stop active or queued turn"
             >
               <Square className="h-3.5 w-3.5 fill-current" />
@@ -1321,7 +1321,7 @@ export function Composer({
                     className="flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition hover:bg-[var(--bg-elevated)]"
                   >
                     <div>
-                      <div className="text-xs font-semibold text-indigo-400">Send now</div>
+                      <div className="text-xs font-semibold text-indigo-700 dark:text-indigo-400">Send now</div>
                       <div className="text-[10px] text-[var(--text-muted)]">
                         Interrupt current turn and run immediately
                       </div>

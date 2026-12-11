@@ -45,7 +45,7 @@ export function AttachmentPreview({
   if (!isImage) {
     return (
       <div className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-secondary)]">
-        <FileText className="h-4 w-4 shrink-0 text-indigo-400" />
+        <FileText className="h-4 w-4 shrink-0 text-indigo-700 dark:text-indigo-400" />
         <span className="max-w-[180px] truncate font-medium text-[var(--text-primary)]">
           {attachment.filename}
         </span>

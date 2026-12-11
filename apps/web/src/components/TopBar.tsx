@@ -243,10 +243,10 @@ export function TopBar({
                     className={`rounded-lg px-2 py-1 text-[11px] font-medium transition ${
                       active
                         ? opt.value === 'force_on'
-                          ? 'bg-emerald-500/20 text-emerald-400'
+                          ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-400'
                           : opt.value === 'force_off'
-                            ? 'bg-amber-500/20 text-amber-400'
-                            : 'bg-indigo-500/20 text-indigo-400'
+                            ? 'bg-amber-500/20 text-amber-800 dark:text-amber-400'
+                            : 'bg-indigo-500/20 text-indigo-700 dark:text-indigo-400'
                         : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                     }`}
                   >
@@ -262,7 +262,7 @@ export function TopBar({
               onClick={() => onChangeView(activeView === 'skills' ? 'chat' : 'skills')}
               className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
                 activeView === 'skills'
-                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
+                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
               title="Skills & Workflows"
@@ -277,7 +277,7 @@ export function TopBar({
               onClick={() => onChangeView(activeView === 'memories' ? 'chat' : 'memories')}
               className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
                 activeView === 'memories'
-                  ? 'border-violet-500/50 bg-violet-500/15 text-violet-400'
+                  ? 'border-violet-500/50 bg-violet-500/15 text-violet-700 dark:text-violet-400'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
               title="Persistent Memory"
@@ -292,7 +292,7 @@ export function TopBar({
               onClick={() => onChangeView(activeView === 'fleet' ? 'chat' : 'fleet')}
               className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
                 activeView === 'fleet'
-                  ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-400'
+                  ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-700 dark:text-cyan-400'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
               title="Fleet & Strata"
@@ -307,7 +307,7 @@ export function TopBar({
               onClick={() => onChangeView(activeView === 'benchmarks' ? 'chat' : 'benchmarks')}
               className={`relative inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
                 activeView === 'benchmarks'
-                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
+                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
               title="Benchmarks"
@@ -322,7 +322,7 @@ export function TopBar({
               onClick={() => onChangeView(activeView === 'routing' ? 'chat' : 'routing')}
               className={`relative inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
                 activeView === 'routing'
-                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
+                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
               title="Routing & Quota Console"
@@ -343,7 +343,7 @@ export function TopBar({
               onClick={onTogglePush}
               className={`inline-flex h-9 w-9 items-center justify-center rounded-xl border transition ${
                 pushState === 'subscribed'
-                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
+                  ? 'border-emerald-600/40 dark:border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-40'
               }`}
               title={
@@ -388,7 +388,7 @@ export function TopBar({
               title="Quick Controls"
               className={`relative inline-flex h-9 w-9 items-center justify-center rounded-xl border transition ${
                 mobileMenuOpen
-                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
+                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
@@ -409,12 +409,12 @@ export function TopBar({
                     }}
                     className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium ${
                       activeView === 'skills'
-                        ? 'bg-indigo-500/15 text-indigo-400'
+                        ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                         : 'text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
                     }`}
                   >
                     <span className="flex items-center gap-2">
-                      <BookOpen className="h-4 w-4 text-indigo-400" />
+                      <BookOpen className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
                       <span>Skills &amp; Workflows</span>
                     </span>
                   </button>
@@ -427,12 +427,12 @@ export function TopBar({
                     }}
                     className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium ${
                       activeView === 'memories'
-                        ? 'bg-violet-500/15 text-violet-400'
+                        ? 'bg-violet-500/15 text-violet-700 dark:text-violet-400'
                         : 'text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
                     }`}
                   >
                     <span className="flex items-center gap-2">
-                      <Brain className="h-4 w-4 text-violet-400" />
+                      <Brain className="h-4 w-4 text-violet-700 dark:text-violet-400" />
                       <span>Persistent Memory</span>
                     </span>
                   </button>
@@ -445,12 +445,12 @@ export function TopBar({
                     }}
                     className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium ${
                       activeView === 'routing'
-                        ? 'bg-indigo-500/15 text-indigo-400'
+                        ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                         : 'text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
                     }`}
                   >
                     <span className="flex items-center gap-2">
-                      <SlidersHorizontal className="h-4 w-4 text-indigo-400" />
+                      <SlidersHorizontal className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
                       <span>Routing &amp; Quotas</span>
                     </span>
                     {degradedProviderCount > 0 && (
@@ -468,12 +468,12 @@ export function TopBar({
                     }}
                     className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium ${
                       activeView === 'repos'
-                        ? 'bg-indigo-500/15 text-indigo-400'
+                        ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                         : 'text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
                     }`}
                   >
                     <span className="flex items-center gap-2">
-                      <FolderGit2 className="h-4 w-4 text-indigo-400" />
+                      <FolderGit2 className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
                       <span>Repositories</span>
                     </span>
                   </button>
@@ -496,10 +496,10 @@ export function TopBar({
                           className={`rounded-lg py-1.5 text-[11px] font-medium transition ${
                             active
                               ? opt.value === 'force_on'
-                                ? 'bg-emerald-500/20 text-emerald-400'
+                                ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-400'
                                 : opt.value === 'force_off'
-                                  ? 'bg-amber-500/20 text-amber-400'
-                                  : 'bg-indigo-500/20 text-indigo-400'
+                                  ? 'bg-amber-500/20 text-amber-800 dark:text-amber-400'
+                                  : 'bg-indigo-500/20 text-indigo-700 dark:text-indigo-400'
                               : 'text-[var(--text-secondary)]'
                           }`}
                         >
@@ -524,7 +524,7 @@ export function TopBar({
                   >
                     <span className="flex items-center gap-2">
                       {pushState === 'subscribed' ? (
-                        <Bell className="h-4 w-4 text-emerald-400" />
+                        <Bell className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
                       ) : (
                         <BellOff className="h-4 w-4 text-[var(--text-secondary)]" />
                       )}
@@ -542,9 +542,9 @@ export function TopBar({
                   >
                     <span className="flex items-center gap-2">
                       {theme === 'dark' ? (
-                        <Sun className="h-4 w-4 text-amber-400" />
+                        <Sun className="h-4 w-4 text-amber-800 dark:text-amber-400" />
                       ) : (
-                        <Moon className="h-4 w-4 text-indigo-400" />
+                        <Moon className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
                       )}
                       <span>{theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}</span>
                     </span>
@@ -563,12 +563,12 @@ export function TopBar({
               const stage = summarizeShipStage(shipRun);
               const toneClasses =
                 stage.tone === 'rose'
-                  ? 'border-rose-500/45 bg-rose-500/15 text-rose-400 hover:bg-rose-500/25'
+                  ? 'border-rose-600/45 dark:border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-400 hover:bg-rose-500/25'
                   : stage.tone === 'amber'
-                    ? 'border-amber-500/45 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                    ? 'border-amber-600/45 dark:border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300 hover:bg-amber-500/25'
                     : stage.tone === 'emerald'
-                      ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25'
-                      : 'border-indigo-500/45 bg-indigo-500/15 text-indigo-300 hover:bg-indigo-500/25';
+                      ? 'border-emerald-600/45 dark:border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/25'
+                      : 'border-indigo-600/45 dark:border-indigo-500/45 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/25';
               return (
                 <button
                   type="button"
@@ -601,7 +601,7 @@ export function TopBar({
               onClick={onToggleRightDrawer}
               className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
                 rightDrawerOpen
-                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-400'
+                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
               title="Toggle Spec / Changes / Ship panel"

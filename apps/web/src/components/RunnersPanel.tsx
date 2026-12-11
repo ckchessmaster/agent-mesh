@@ -82,7 +82,7 @@ function RunnerCapabilityBadges({
         return cap ? (
           <span
             key={harness}
-            className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300"
+            className="rounded-md border border-emerald-600/35 dark:border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300"
             title={
               [cap.version, cap.binaryPath].filter(Boolean).join(' — ') ||
               `${harness} CLI available`
@@ -102,7 +102,7 @@ function RunnerCapabilityBadges({
       })}
       {available.size === 0 && (
         <span
-          className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
+          className="inline-flex items-center gap-1 rounded-md border border-amber-600/40 dark:border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300"
           title="No CLI harness (claude, codex, copilot, agy) was detected on this runner — install one so it can accept agent turns"
         >
           <AlertTriangle className="h-2.5 w-2.5" />
@@ -393,7 +393,7 @@ export function RunnersPanel({
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-              <Server className="h-4 w-4 text-emerald-400" />
+              <Server className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
               Runners
               <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
                 {runners.length} online
@@ -417,7 +417,7 @@ export function RunnersPanel({
         </div>
 
         {error && (
-          <div className="mb-3 flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
+          <div className="mb-3 flex items-center gap-2 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-400">
             <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
             <span>{error}</span>
           </div>
@@ -469,9 +469,9 @@ export function RunnersPanel({
                         }
                       />
                       {isLocal ? (
-                        <Laptop className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                        <Laptop className="h-3.5 w-3.5 shrink-0 text-indigo-700 dark:text-indigo-400" />
                       ) : (
-                        <Server className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        <Server className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-400" />
                       )}
                       <span className="font-semibold text-[var(--text-primary)]">
                         {runner.hostname}
@@ -484,8 +484,8 @@ export function RunnersPanel({
                       <span
                         className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
                           isLocal
-                            ? 'border-indigo-500/35 bg-indigo-500/15 text-indigo-300'
-                            : 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+                            ? 'border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                            : 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                         }`}
                       >
                         {runner.role}
@@ -498,7 +498,7 @@ export function RunnersPanel({
                       </span>
                       {runner.desktopLocked && (
                         <span
-                          className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300"
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-600/40 dark:border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300"
                           title="Windows desktop session is locked; computer-use screenshots and input are paused until unlocked."
                         >
                           <Lock className="h-2.5 w-2.5" />
@@ -511,7 +511,7 @@ export function RunnersPanel({
                         </span>
                       )}
                       <span
-                        className="rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-300"
+                        className="rounded-md border border-sky-600/35 dark:border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-700 dark:text-sky-300"
                         title={`Scheduling priority ${runner.priority}${
                           runner.prioritySource === 'token'
                             ? ' (token override)'
@@ -523,7 +523,7 @@ export function RunnersPanel({
                       </span>
                       {runner.dedicated && (
                         <span
-                          className="rounded-md border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
+                          className="rounded-md border border-amber-600/40 dark:border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300"
                           title="Dedicated (label-only): only receives dispatches whose required labels match"
                         >
                           Dedicated (label-only)
@@ -532,7 +532,7 @@ export function RunnersPanel({
                       )}
                       {runner.agentExecution === false && (
                         <span
-                          className="rounded-md border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300"
+                          className="rounded-md border border-cyan-600/40 dark:border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-700 dark:text-cyan-300"
                           title="Strata-only runner: hosts private Strata inference but never receives agent turns"
                         >
                           Strata-only
@@ -555,13 +555,13 @@ export function RunnersPanel({
                           {runner.labels.map((label) => (
                             <span
                               key={label}
-                              className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300"
+                              className="rounded-md border border-indigo-600/35 dark:border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
                             >
                               {label}
                             </span>
                           ))}
                           {runner.labelSource === 'token' && (
-                            <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">
+                            <span className="rounded-md border border-amber-600/35 dark:border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-800 dark:text-amber-300">
                               token override
                             </span>
                           )}
@@ -573,7 +573,7 @@ export function RunnersPanel({
                     </div>
 
                     {updateFailed && (
-                      <div className="mt-1 flex items-center gap-1.5 text-[11px] text-rose-400">
+                      <div className="mt-1 flex items-center gap-1.5 text-[11px] text-rose-700 dark:text-rose-400">
                         <ShieldAlert className="h-3 w-3 shrink-0" />
                         <span>
                           {updateStatus.message || `Failed to update to v${updateStatus.targetVersion ?? 'latest'}`}
@@ -584,7 +584,7 @@ export function RunnersPanel({
 
                   <div className="flex flex-wrap items-center gap-2">
                     {updateStatus && ACTIVE_UPDATE_STATES.has(updateStatus.state) ? (
-                      <span className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1.5 text-[11px] font-medium text-indigo-300">
+                      <span className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
                         <Loader2 className="h-3 w-3 animate-spin" />
                         <span>{formatUpdateStatusLabel(updateStatus)}</span>
                       </span>
@@ -595,7 +595,7 @@ export function RunnersPanel({
                           type="button"
                           disabled={isUpdating}
                           onClick={() => void handleTriggerUpdate(runner)}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-600/20 px-2.5 py-1.5 text-[11px] font-medium text-indigo-300 transition hover:bg-indigo-600/30 disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-600/20 px-2.5 py-1.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 transition hover:bg-indigo-600/30 disabled:opacity-50"
                         >
                           <ArrowUpCircle className="h-3 w-3" />
                           <span>
@@ -607,7 +607,7 @@ export function RunnersPanel({
                       )
                     )}
                     {runner.agentExecution === false ? (
-                      <span className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-300">
+                      <span className="rounded-xl border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-700 dark:text-cyan-300">
                         Strata-only
                       </span>
                     ) : isLocal ? (
@@ -620,7 +620,7 @@ export function RunnersPanel({
                         onClick={() => void handleToggle(runner)}
                         className={`inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition ${
                           runner.acceptingWork
-                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                            ? 'border-emerald-600/40 dark:border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25'
                             : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                         } disabled:opacity-50`}
                       >
@@ -628,7 +628,7 @@ export function RunnersPanel({
                         <span>{runner.acceptingWork ? 'Accepting work' : 'Paused'}</span>
                       </button>
                     ) : (
-                      <span className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300">
+                      <span className="rounded-xl border border-emerald-600/35 dark:border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
                         {runner.acceptingWork ? 'Accepting work' : 'Paused'}
                       </span>
                     )}
@@ -646,7 +646,7 @@ export function RunnersPanel({
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h4 className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
+                <KeyRound className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />
                 Local Runner Tokens
               </h4>
               <p className="text-[11px] text-[var(--text-muted)]">
@@ -683,28 +683,28 @@ export function RunnersPanel({
           )}
 
           {revealedToken && (
-            <div className="mb-3 space-y-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-xs">
+            <div className="mb-3 space-y-2 rounded-xl border border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/10 p-3 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-emerald-300">
+                <span className="font-semibold text-emerald-700 dark:text-emerald-300">
                   Token created for "{revealedToken.name}" — copy it now (shown once)
                 </span>
                 <button
                   type="button"
                   onClick={() => setRevealedToken(null)}
                   aria-label="Dismiss token"
-                  className="rounded p-0.5 text-emerald-300 hover:bg-emerald-500/20"
+                  className="rounded p-0.5 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <code className="flex-1 break-all rounded-lg border border-emerald-500/25 bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)]">
+                <code className="flex-1 break-all rounded-lg border border-emerald-600/35 dark:border-emerald-500/25 bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)]">
                   {revealedToken.token}
                 </code>
                 <button
                   type="button"
                   onClick={() => void copyText('token', revealedToken.token)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20"
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/35 dark:border-emerald-500/35 bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
                 >
                   {copiedField === 'token' ? (
                     <Check className="h-3 w-3" />
@@ -716,7 +716,7 @@ export function RunnersPanel({
               </div>
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] text-emerald-200/90">
+                  <span className="text-[11px] text-emerald-700 dark:text-emerald-200/90">
                     Sample <code className="font-mono">.env</code> next to{' '}
                     <code className="font-mono">agentmesh-runner-win32-x64.exe</code>:
                   </span>
@@ -731,7 +731,7 @@ export function RunnersPanel({
                         }),
                       )
                     }
-                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-[var(--bg-surface)] px-2 py-1 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/20"
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/35 dark:border-emerald-500/35 bg-[var(--bg-surface)] px-2 py-1 text-[10px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
                   >
                     {copiedField === 'env' ? (
                       <Check className="h-3 w-3" />
@@ -741,7 +741,7 @@ export function RunnersPanel({
                     {copiedField === 'env' ? 'Copied .env' : 'Copy .env'}
                   </button>
                 </div>
-                <pre className="overflow-x-auto rounded-lg border border-emerald-500/25 bg-[var(--bg-surface)] p-2 font-mono text-[10px] text-[var(--text-secondary)]">
+                <pre className="overflow-x-auto rounded-lg border border-emerald-600/35 dark:border-emerald-500/25 bg-[var(--bg-surface)] p-2 font-mono text-[10px] text-[var(--text-secondary)]">
                   {buildRunnerEnvSnippet({
                     name: revealedToken.name,
                     token: revealedToken.token,
@@ -779,25 +779,25 @@ export function RunnersPanel({
                               tok.labels!.map((label) => (
                                 <span
                                   key={label}
-                                  className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300"
+                                  className="rounded-md border border-indigo-600/35 dark:border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
                                 >
                                   {label}
                                 </span>
                               ))
                             ) : (
-                              <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">
+                              <span className="rounded-md border border-amber-600/35 dark:border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-800 dark:text-amber-300">
                                 No labels (override)
                               </span>
                             )}
                           </span>
                         ) : null}
                         {tok.priority !== null && tok.priority !== undefined && (
-                          <span className="rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                          <span className="rounded-md border border-sky-600/35 dark:border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-700 dark:text-sky-300">
                             Priority {tok.priority}
                           </span>
                         )}
                         {tok.dedicated === true && (
-                          <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">
+                          <span className="rounded-md border border-amber-600/35 dark:border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-800 dark:text-amber-300">
                             Dedicated (label-only)
                           </span>
                         )}
@@ -808,14 +808,14 @@ export function RunnersPanel({
                         )}
                         {tok.agentExecution === false && (
                           <span
-                            className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-300"
+                            className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-700 dark:text-cyan-300"
                             title="Runners using this token are Strata-only: they never receive agent turns"
                           >
                             Strata-only
                           </span>
                         )}
                         {tok.agentExecution === true && (
-                          <span className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-300">
+                          <span className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-700 dark:text-cyan-300">
                             Agent execution
                           </span>
                         )}
@@ -836,7 +836,7 @@ export function RunnersPanel({
                             onClick={() => startEditingLabels(tok)}
                             className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                           >
-                            <Tag className="h-3 w-3 text-indigo-400" />
+                            <Tag className="h-3 w-3 text-indigo-700 dark:text-indigo-400" />
                             Edit overrides
                           </button>
                         )}
@@ -845,7 +845,7 @@ export function RunnersPanel({
                             type="button"
                             disabled={revokingTokenId === tok.id}
                             onClick={() => void handleRevokeToken(tok.id)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                            className="inline-flex items-center gap-1 rounded-lg border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
                           >
                             {revokingTokenId === tok.id ? (
                               <Loader2 className="h-3 w-3 animate-spin" />
@@ -890,7 +890,7 @@ export function RunnersPanel({
                             {draftLabels.map((label) => (
                               <span
                                 key={label}
-                                className="inline-flex items-center gap-1 rounded-md border border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300"
+                                className="inline-flex items-center gap-1 rounded-md border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
                               >
                                 {label}
                                 <button
@@ -977,7 +977,7 @@ export function RunnersPanel({
                                   key={s}
                                   type="button"
                                   onClick={() => addDraftLabels(s)}
-                                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
+                                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:border-indigo-600/40 dark:hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
                                 >
                                   + {s}
                                 </button>

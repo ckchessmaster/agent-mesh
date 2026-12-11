@@ -394,25 +394,25 @@ export function BenchmarkConfigEditor({
   };
 
   return (
-    <div className="space-y-6 rounded-xl border border-zinc-800 bg-zinc-900/70 p-5">
+    <div className="space-y-6 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-zinc-100">
+          <h2 className="text-base font-semibold text-[var(--text-primary)]">
             {initialSuite ? `Edit Suite: ${initialSuite.name}` : 'Configure Benchmark'}
           </h2>
-          <p className="text-xs text-zinc-400">
+          <p className="text-xs text-[var(--text-muted)]">
             Compare models, providers, harnesses, and Strata presets side-by-side.
           </p>
         </div>
 
-        <div className="inline-flex rounded-lg border border-zinc-700 bg-zinc-950 p-0.5 text-xs">
+        <div className="inline-flex rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-0.5 text-xs">
           <button
             type="button"
             onClick={() => setMode('inference')}
             className={`rounded-md px-3 py-1.5 font-medium transition ${
               mode === 'inference'
                 ? 'bg-indigo-600 text-white'
-                : 'text-zinc-400 hover:text-zinc-200'
+                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
             }`}
           >
             Inference (tok/s & TTFT)
@@ -423,7 +423,7 @@ export function BenchmarkConfigEditor({
             className={`rounded-md px-3 py-1.5 font-medium transition ${
               mode === 'agentic'
                 ? 'bg-indigo-600 text-white'
-                : 'text-zinc-400 hover:text-zinc-200'
+                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
             }`}
           >
             Agentic (Isolated Worktree)
@@ -432,7 +432,7 @@ export function BenchmarkConfigEditor({
       </div>
 
       {errorMsg && (
-        <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
+        <div className="rounded-lg border border-rose-600/40 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
           {errorMsg}
         </div>
       )}
@@ -440,7 +440,7 @@ export function BenchmarkConfigEditor({
       {/* Name & Description */}
       <div className="grid gap-3 sm:grid-cols-2">
         <div>
-          <label className="mb-1 block text-xs font-medium text-zinc-300">
+          <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
             Run / Suite Name
           </label>
           <input
@@ -448,11 +448,11 @@ export function BenchmarkConfigEditor({
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="e.g., Qwen4 vs Sonnet 128k"
-            className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-indigo-500 focus:outline-none"
           />
         </div>
         <div>
-          <label className="mb-1 block text-xs font-medium text-zinc-300">
+          <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
             Description (optional)
           </label>
           <input
@@ -460,7 +460,7 @@ export function BenchmarkConfigEditor({
             value={description}
             onChange={(e) => setDescription(e.target.value)}
             placeholder="Notes about this benchmark suite"
-            className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-indigo-500 focus:outline-none"
           />
         </div>
       </div>
@@ -468,14 +468,14 @@ export function BenchmarkConfigEditor({
       {/* Targets Matrix */}
       <div className="space-y-2">
         <div className="flex items-center justify-between">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
             Targets ({targets.length})
           </h3>
           <button
             type="button"
             onClick={addTarget}
             disabled={eligibleProviders.length === 0}
-            className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
           >
             <Plus className="h-3.5 w-3.5" /> Add Target
           </button>
@@ -488,10 +488,10 @@ export function BenchmarkConfigEditor({
             return (
               <div
                 key={target.id}
-                className="grid gap-2 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 sm:grid-cols-12"
+                className="grid gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 sm:grid-cols-12"
               >
                 <div className="sm:col-span-4">
-                  <label className="mb-1 block text-[11px] text-zinc-400">Provider</label>
+                  <label className="mb-1 block text-[11px] text-[var(--text-muted)]">Provider</label>
                   <select
                     value={target.providerId}
                     onChange={(e) => {
@@ -502,7 +502,7 @@ export function BenchmarkConfigEditor({
                         strataPreset: undefined,
                       });
                     }}
-                    className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                    className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                   >
                     {eligibleProviders.map((p) => (
                       <option key={p.id} value={p.id}>
@@ -513,7 +513,7 @@ export function BenchmarkConfigEditor({
                 </div>
 
                 <div className="sm:col-span-3">
-                  <label className="mb-1 block text-[11px] text-zinc-400">Model ID</label>
+                  <label className="mb-1 block text-[11px] text-[var(--text-muted)]">Model ID</label>
                   <ModelSelectorDropdown
                     ariaLabel={`Model ID for target ${idx + 1}`}
                     value={target.modelId ?? ''}
@@ -530,25 +530,25 @@ export function BenchmarkConfigEditor({
                 </div>
 
                 <div className="sm:col-span-2">
-                  <label className="mb-1 block text-[11px] text-zinc-400">Label (opt.)</label>
+                  <label className="mb-1 block text-[11px] text-[var(--text-muted)]">Label (opt.)</label>
                   <input
                     type="text"
                     value={target.label ?? ''}
                     onChange={(e) => updateTarget(idx, { label: e.target.value })}
                     placeholder="Display name"
-                    className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                    className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                   />
                 </div>
 
                 <div className="sm:col-span-2">
-                  <label className="mb-1 block text-[11px] text-zinc-400">Strata Preset</label>
+                  <label className="mb-1 block text-[11px] text-[var(--text-muted)]">Strata Preset</label>
                   {presets.length > 0 ? (
                     <select
                       value={target.strataPreset ?? ''}
                       onChange={(e) =>
                         updateTarget(idx, { strataPreset: e.target.value || undefined })
                       }
-                      className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                      className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                     >
                       <option value="">Current / Default</option>
                       {presets.map((pr) => (
@@ -566,7 +566,7 @@ export function BenchmarkConfigEditor({
                       }
                       disabled={selectedProvider?.kind !== 'strata'}
                       placeholder={selectedProvider?.kind === 'strata' ? 'preset' : 'N/A'}
-                      className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 disabled:opacity-40"
+                      className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] disabled:opacity-40"
                     />
                   )}
                 </div>
@@ -577,7 +577,7 @@ export function BenchmarkConfigEditor({
                     onClick={() => removeTarget(idx)}
                     disabled={targets.length <= 1}
                     title="Remove target"
-                    className="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-rose-400 disabled:opacity-30"
+                    className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-rose-700 dark:hover:text-rose-400 disabled:opacity-30"
                   >
                     <Trash2 className="h-4 w-4" />
                   </button>
@@ -589,18 +589,18 @@ export function BenchmarkConfigEditor({
       </div>
 
       {/* Standardized Visual Benchmark Presets */}
-      <div className="space-y-2.5 rounded-lg border border-zinc-800 bg-zinc-950/50 p-4">
+      <div className="space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
-            <Sparkles className="h-4 w-4 text-indigo-400" />
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+            <Sparkles className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
               Standardized Visual Presets
             </h3>
           </div>
           <button
             type="button"
             onClick={loadFullPresetPack}
-            className="inline-flex items-center gap-1 rounded-md border border-indigo-500/50 bg-indigo-600/20 px-2.5 py-1 text-xs font-medium text-indigo-200 hover:bg-indigo-600/30"
+            className="inline-flex items-center gap-1 rounded-md border border-indigo-500/50 bg-indigo-500/20 dark:bg-indigo-600/20 px-2.5 py-1 text-xs font-medium text-indigo-700 dark:text-indigo-200 hover:bg-indigo-500/30 dark:hover:bg-indigo-600/30"
           >
             <Sparkles className="h-3 w-3" /> Load Full 5-Pack Suite
           </button>
@@ -611,19 +611,19 @@ export function BenchmarkConfigEditor({
               key={preset.id}
               type="button"
               onClick={() => applyPreset(preset)}
-              className="flex flex-col justify-between rounded-lg border border-zinc-800 bg-zinc-900/70 p-2.5 text-left transition hover:border-indigo-500/70 hover:bg-zinc-900"
+              className="flex flex-col justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-left transition hover:border-indigo-500/70 hover:bg-[var(--bg-surface)]"
             >
               <div>
                 <div className="flex items-center justify-between gap-1">
-                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
+                  <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
                     {preset.category}
                   </span>
-                  <span className="text-[10px] text-zinc-500">
+                  <span className="text-[10px] text-[var(--text-muted)]">
                     {preset.recommendedMaxOutputTokens} tok
                   </span>
                 </div>
-                <div className="mt-1.5 text-xs font-semibold text-zinc-100">{preset.name}</div>
-                <p className="mt-1 line-clamp-2 text-[11px] text-zinc-400">
+                <div className="mt-1.5 text-xs font-semibold text-[var(--text-primary)]">{preset.name}</div>
+                <p className="mt-1 line-clamp-2 text-[11px] text-[var(--text-muted)]">
                   {preset.description}
                 </p>
               </div>
@@ -634,9 +634,9 @@ export function BenchmarkConfigEditor({
 
       {/* Mode-specific Config */}
       {mode === 'inference' ? (
-        <div className="space-y-4 rounded-lg border border-zinc-800 bg-zinc-950/50 p-4">
+        <div className="space-y-4 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4">
           <div className="flex items-center justify-between">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
               Inference Prompts
             </h3>
             <button
@@ -647,7 +647,7 @@ export function BenchmarkConfigEditor({
                   { id: makeId('p'), label: `Prompt ${prev.length + 1}`, content: '', systemPrompt: '' },
                 ])
               }
-              className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
             >
               <Plus className="h-3.5 w-3.5" /> Add Prompt
             </button>
@@ -655,7 +655,7 @@ export function BenchmarkConfigEditor({
 
           <div className="space-y-3">
             {infPrompts.map((p, idx) => (
-              <div key={p.id} className="space-y-2 rounded-md border border-zinc-800 bg-zinc-900/60 p-3">
+              <div key={p.id} className="space-y-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
@@ -666,13 +666,13 @@ export function BenchmarkConfigEditor({
                       )
                     }
                     placeholder="Prompt label"
-                    className="flex-1 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
+                    className="flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs text-[var(--text-primary)]"
                   />
                   {infPrompts.length > 1 && (
                     <button
                       type="button"
                       onClick={() => setInfPrompts((prev) => prev.filter((_, i) => i !== idx))}
-                      className="text-zinc-400 hover:text-rose-400"
+                      className="text-[var(--text-muted)] hover:text-rose-700 dark:hover:text-rose-400"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -687,14 +687,14 @@ export function BenchmarkConfigEditor({
                     )
                   }
                   placeholder="Enter user prompt..."
-                  className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+                  className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                 />
               </div>
             ))}
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+            <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
               Context Fill Lengths (tokens)
             </label>
             <div className="flex flex-wrap items-center gap-2">
@@ -707,8 +707,8 @@ export function BenchmarkConfigEditor({
                     onClick={() => toggleContextLength(len)}
                     className={`rounded-full border px-2.5 py-1 text-xs font-medium transition ${
                       active
-                        ? 'border-indigo-500 bg-indigo-600/30 text-indigo-200'
-                        : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                        ? 'border-indigo-500 bg-indigo-500/30 dark:bg-indigo-600/30 text-indigo-700 dark:text-indigo-200'
+                        : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                     }`}
                   >
                     {len === 0 ? '0 (Base)' : `${Math.round(len / 1024)}k`}
@@ -722,12 +722,12 @@ export function BenchmarkConfigEditor({
                   value={customCtxInput}
                   onChange={(e) => setCustomCtxInput(e.target.value)}
                   placeholder="Custom tokens"
-                  className="w-28 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+                  className="w-28 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-primary)]"
                 />
                 <button
                   type="button"
                   onClick={addCustomContextLength}
-                  className="rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
                 >
                   Add
                 </button>
@@ -737,18 +737,18 @@ export function BenchmarkConfigEditor({
 
           <div className="grid gap-3 sm:grid-cols-4">
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">Max Output Tokens</label>
+              <label className="mb-1 block text-xs text-[var(--text-muted)]">Max Output Tokens</label>
               <input
                 type="number"
                 min={1}
                 max={65536}
                 value={maxOutputTokens}
                 onChange={(e) => setMaxOutputTokens(Number(e.target.value) || 512)}
-                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">Temperature</label>
+              <label className="mb-1 block text-xs text-[var(--text-muted)]">Temperature</label>
               <input
                 type="number"
                 step="0.1"
@@ -756,27 +756,27 @@ export function BenchmarkConfigEditor({
                 max={2}
                 value={temperature}
                 onChange={(e) => setTemperature(e.target.value)}
-                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">Repeats</label>
+              <label className="mb-1 block text-xs text-[var(--text-muted)]">Repeats</label>
               <input
                 type="number"
                 min={1}
                 max={50}
                 value={infRepeats}
                 onChange={(e) => setInfRepeats(Math.max(1, Number(e.target.value) || 1))}
-                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
               />
             </div>
             <div className="flex items-end pb-1.5">
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
                 <input
                   type="checkbox"
                   checked={warmup}
                   onChange={(e) => setWarmup(e.target.checked)}
-                  className="rounded border-zinc-600 bg-zinc-900"
+                  className="rounded border-[var(--border-strong)] bg-[var(--bg-surface)]"
                 />
                 Warmup call
               </label>
@@ -784,9 +784,9 @@ export function BenchmarkConfigEditor({
           </div>
         </div>
       ) : (
-        <div className="space-y-4 rounded-lg border border-zinc-800 bg-zinc-950/50 p-4">
+        <div className="space-y-4 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4">
           <div className="flex items-center justify-between">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
               Agentic Tasks (Isolated Worktrees)
             </h3>
             <button
@@ -797,7 +797,7 @@ export function BenchmarkConfigEditor({
                   { id: makeId('p'), label: `Task ${prev.length + 1}`, content: '' },
                 ])
               }
-              className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
             >
               <Plus className="h-3.5 w-3.5" /> Add Task
             </button>
@@ -805,7 +805,7 @@ export function BenchmarkConfigEditor({
 
           <div className="space-y-3">
             {agPrompts.map((p, idx) => (
-              <div key={p.id} className="space-y-2 rounded-md border border-zinc-800 bg-zinc-900/60 p-3">
+              <div key={p.id} className="space-y-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
@@ -816,13 +816,13 @@ export function BenchmarkConfigEditor({
                       )
                     }
                     placeholder="Task label"
-                    className="flex-1 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
+                    className="flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs text-[var(--text-primary)]"
                   />
                   {agPrompts.length > 1 && (
                     <button
                       type="button"
                       onClick={() => setAgPrompts((prev) => prev.filter((_, i) => i !== idx))}
-                      className="text-zinc-400 hover:text-rose-400"
+                      className="text-[var(--text-muted)] hover:text-rose-700 dark:hover:text-rose-400"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -837,7 +837,7 @@ export function BenchmarkConfigEditor({
                     )
                   }
                   placeholder="Describe the coding task..."
-                  className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+                  className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                 />
               </div>
             ))}
@@ -845,11 +845,11 @@ export function BenchmarkConfigEditor({
 
           <div className="grid gap-3 sm:grid-cols-3">
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">Repository (optional)</label>
+              <label className="mb-1 block text-xs text-[var(--text-muted)]">Repository (optional)</label>
               <select
                 value={repoId}
                 onChange={(e) => setRepoId(e.target.value)}
-                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
               >
                 <option value="">No repo (scratch session)</option>
                 {repos.map((r) => (
@@ -860,22 +860,22 @@ export function BenchmarkConfigEditor({
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">Base Branch (opt.)</label>
+              <label className="mb-1 block text-xs text-[var(--text-muted)]">Base Branch (opt.)</label>
               <input
                 type="text"
                 value={baseBranch}
                 onChange={(e) => setBaseBranch(e.target.value)}
                 placeholder="main"
-                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">Mode & Repeats</label>
+              <label className="mb-1 block text-xs text-[var(--text-muted)]">Mode & Repeats</label>
               <div className="flex gap-2">
                 <select
                   value={agMode}
                   onChange={(e) => setAgMode(e.target.value as 'autopilot' | 'grill_me')}
-                  className="flex-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100"
+                  className="flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
                 >
                   <option value="autopilot">Autopilot</option>
                   <option value="grill_me">Grill Me</option>
@@ -886,7 +886,7 @@ export function BenchmarkConfigEditor({
                   max={20}
                   value={agRepeats}
                   onChange={(e) => setAgRepeats(Math.max(1, Number(e.target.value) || 1))}
-                  className="w-16 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100"
+                  className="w-16 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
                   title="Repeats"
                 />
               </div>
@@ -895,7 +895,7 @@ export function BenchmarkConfigEditor({
 
           <div className="grid gap-3 sm:grid-cols-3">
             <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs text-zinc-400">
+              <label className="mb-1 block text-xs text-[var(--text-muted)]">
                 Verification Shell Command (optional)
               </label>
               <input
@@ -903,22 +903,22 @@ export function BenchmarkConfigEditor({
                 value={verifyCommand}
                 onChange={(e) => setVerifyCommand(e.target.value)}
                 placeholder="e.g., npm test -- --run"
-                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100"
+                className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
               />
             </div>
             <div className="flex items-end justify-between gap-2">
               <div className="w-24">
-                <label className="mb-1 block text-xs text-zinc-400">Timeout (s)</label>
+                <label className="mb-1 block text-xs text-[var(--text-muted)]">Timeout (s)</label>
                 <input
                   type="number"
                   min={5}
                   max={600}
                   value={verifyTimeoutSec}
                   onChange={(e) => setVerifyTimeoutSec(Number(e.target.value) || 120)}
-                  className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100"
+                  className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
                 />
               </div>
-              <label className="inline-flex cursor-pointer items-center gap-1.5 pb-1.5 text-xs text-zinc-300">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 pb-1.5 text-xs text-[var(--text-secondary)]">
                 <input
                   type="checkbox"
                   checked={cleanupWorktree}
@@ -932,8 +932,8 @@ export function BenchmarkConfigEditor({
       )}
 
       {/* Optional LLM-as-a-Judge */}
-      <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/50 p-4">
-        <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-zinc-200">
+      <div className="space-y-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4">
+        <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
           <input
             type="checkbox"
             checked={judgeEnabled}
@@ -945,14 +945,14 @@ export function BenchmarkConfigEditor({
         {judgeEnabled && (
           <div className="grid gap-3 pt-1 sm:grid-cols-3">
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">Judge Provider</label>
+              <label className="mb-1 block text-xs text-[var(--text-muted)]">Judge Provider</label>
               <select
                 value={judgeProviderId}
                 onChange={(e) => {
                   setJudgeProviderId(e.target.value);
                   setJudgeModelId('');
                 }}
-                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
               >
                 <option value="">Select judge provider...</option>
                 {judgeEligibleProviders.map((p) => (
@@ -964,7 +964,7 @@ export function BenchmarkConfigEditor({
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">Judge Model (opt.)</label>
+              <label className="mb-1 block text-xs text-[var(--text-muted)]">Judge Model (opt.)</label>
               <ModelSelectorDropdown
                 ariaLabel="Judge Model"
                 value={judgeModelId}
@@ -981,27 +981,27 @@ export function BenchmarkConfigEditor({
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">Max Score</label>
+              <label className="mb-1 block text-xs text-[var(--text-muted)]">Max Score</label>
               <input
                 type="number"
                 min={2}
                 max={100}
                 value={judgeScaleMax}
                 onChange={(e) => setJudgeScaleMax(Number(e.target.value) || 10)}
-                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
               />
             </div>
             <div className="sm:col-span-3">
-              <label className="mb-1 block text-xs text-zinc-400">Evaluation Rubric</label>
+              <label className="mb-1 block text-xs text-[var(--text-muted)]">Evaluation Rubric</label>
               <textarea
                 rows={2}
                 value={judgeRubric}
                 onChange={(e) => setJudgeRubric(e.target.value)}
-                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
               />
             </div>
             <div className="flex flex-wrap items-center gap-4 sm:col-span-3">
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
                 <input
                   type="checkbox"
                   checked={judgeIncludeScreenshots}
@@ -1009,7 +1009,7 @@ export function BenchmarkConfigEditor({
                 />
                 Include Browser Screenshots (VLM Judge)
               </label>
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
                 <input
                   type="checkbox"
                   checked={judgeComparativeRanking}
@@ -1020,7 +1020,7 @@ export function BenchmarkConfigEditor({
             </div>
             <div className="space-y-2 sm:col-span-3">
               <div className="flex items-center justify-between">
-                <span className="text-xs text-zinc-400">
+                <span className="text-xs text-[var(--text-muted)]">
                   Checklist Rubric Criteria ({judgeCriteria.length})
                 </span>
                 <button
@@ -1036,7 +1036,7 @@ export function BenchmarkConfigEditor({
                       },
                     ])
                   }
-                  className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
                 >
                   <Plus className="h-3 w-3" /> Add Criterion
                 </button>
@@ -1052,7 +1052,7 @@ export function BenchmarkConfigEditor({
                       )
                     }
                     placeholder="Criterion name"
-                    className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 sm:col-span-4"
+                    className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-primary)] sm:col-span-4"
                   />
                   <input
                     type="number"
@@ -1066,7 +1066,7 @@ export function BenchmarkConfigEditor({
                         ),
                       )
                     }
-                    className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 sm:col-span-2"
+                    className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-primary)] sm:col-span-2"
                     title="Weight"
                   />
                   <input
@@ -1078,14 +1078,14 @@ export function BenchmarkConfigEditor({
                       )
                     }
                     placeholder="What should the judge check?"
-                    className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 sm:col-span-5"
+                    className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-primary)] sm:col-span-5"
                   />
                   <button
                     type="button"
                     onClick={() =>
                       setJudgeCriteria((prev) => prev.filter((_, i) => i !== cIdx))
                     }
-                    className="flex items-center justify-center rounded border border-zinc-800 text-zinc-400 hover:text-rose-400 sm:col-span-1"
+                    className="flex items-center justify-center rounded border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-rose-700 dark:hover:text-rose-400 sm:col-span-1"
                     title="Remove criterion"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -1103,7 +1103,7 @@ export function BenchmarkConfigEditor({
           <button
             type="button"
             onClick={onCancelEdit}
-            className="rounded-lg border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-700"
+            className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
           >
             Cancel
           </button>
@@ -1112,7 +1112,7 @@ export function BenchmarkConfigEditor({
           type="button"
           onClick={() => void handleSaveSuite()}
           disabled={busy}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
         >
           <Save className="h-3.5 w-3.5" />
           {initialSuite ? 'Update Suite' : 'Save as Suite'}
