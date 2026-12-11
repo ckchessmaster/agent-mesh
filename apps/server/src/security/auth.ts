@@ -66,6 +66,7 @@ export const DEFAULT_PUBLIC_PATHS = [
 ];
 
 const SSE_STREAM_PATH_REGEX = /^\/api\/sessions\/[^/]+\/stream$/;
+const BENCHMARK_STREAM_PATH_REGEX = /^\/api\/benchmarks\/runs\/[^/]+\/stream$/;
 const STRATA_STREAM_PATH = '/api/strata/stream';
 const CLI_LOGIN_WS_PATH = '/ws/cli-login';
 
@@ -216,6 +217,7 @@ export function createAuthVerifier(
     options.allowQueryToken ??
     ((pathname: string) =>
       SSE_STREAM_PATH_REGEX.test(pathname) ||
+      BENCHMARK_STREAM_PATH_REGEX.test(pathname) ||
       pathname === STRATA_STREAM_PATH ||
       pathname === CLI_LOGIN_WS_PATH);
   const fetchFn = options.fetchFn ?? fetch;
