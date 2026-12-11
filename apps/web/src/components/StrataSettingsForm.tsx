@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import { Loader2, RotateCcw, Save, X } from 'lucide-react';
 import type {
+  DiscoveredModel,
   StrataControlAction,
   StrataInstanceDto,
   UpdateRunnerStrataConfigInput,
 } from '../api/types';
+import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 
 export interface StrataSettingsFormProps {
   instance: StrataInstanceDto;
@@ -70,15 +72,7 @@ export function StrataSettingsForm({
   const availablePresets = instance.availablePresets ?? [];
 
   const [preset, setPreset] = useState<string>(instance.preset ?? '');
-  const [modelSelect, setModelSelect] = useState<string>(() => {
-    const cur = instance.configuredModel ?? null;
-    if (!cur) return '';
-    return availableModels.includes(cur) ? cur : '__custom__';
-  });
-  const [customModel, setCustomModel] = useState<string>(() => {
-    const cur = instance.configuredModel ?? null;
-    return cur && !availableModels.includes(cur) ? cur : '';
-  });
+  const [model, setModel] = useState<string>(instance.configuredModel ?? '');
   const [contextInput, setContextInput] = useState<string>(() =>
     formatContextInput(instance.configuredContextTokens),
   );
@@ -89,18 +83,7 @@ export function StrataSettingsForm({
 
   useEffect(() => {
     setPreset(instance.preset ?? '');
-    const curModel = instance.configuredModel ?? null;
-    const models = instance.availableModels ?? [];
-    if (!curModel) {
-      setModelSelect('');
-      setCustomModel('');
-    } else if (models.includes(curModel)) {
-      setModelSelect(curModel);
-      setCustomModel('');
-    } else {
-      setModelSelect('__custom__');
-      setCustomModel(curModel);
-    }
+    setModel(instance.configuredModel ?? '');
     setContextInput(formatContextInput(instance.configuredContextTokens));
     setAutoStartEnabled(instance.autoStartEnabled);
     setIdleStopMinutes(instance.idleStopMinutes);
@@ -120,17 +103,7 @@ export function StrataSettingsForm({
       return null;
     }
 
-    let resolvedModel: string | null = null;
-    if (modelSelect === '__custom__') {
-      const trimmed = customModel.trim();
-      if (!trimmed) {
-        setError('Enter a custom model ID or choose "Preset default".');
-        return null;
-      }
-      resolvedModel = trimmed;
-    } else if (modelSelect) {
-      resolvedModel = modelSelect;
-    }
+    const resolvedModel = model.trim() || null;
 
     return {
       instanceId: instance.instanceId,
@@ -170,8 +143,7 @@ export function StrataSettingsForm({
         model: null,
         contextTokens: null,
       });
-      setModelSelect('');
-      setCustomModel('');
+      setModel('');
       setContextInput('');
       await onRefresh();
     } catch (err) {
@@ -189,8 +161,9 @@ export function StrataSettingsForm({
   const hasOverrides =
     instance.configuredModel != null ||
     instance.configuredContextTokens != null ||
-    modelSelect !== '' ||
+    model.trim() !== '' ||
     contextInput.trim() !== '';
+  const modelOptions: DiscoveredModel[] = availableModels.map((m) => ({ id: m, source: 'api' }));
 
   return (
     <div
@@ -236,37 +209,19 @@ export function StrataSettingsForm({
           </label>
         )}
 
-        <label className="block space-y-1 text-[11px]">
-          <span className="font-medium text-[var(--text-secondary)]">Default Model</span>
-          <select
-            value={modelSelect}
+        <div className="space-y-1 text-[11px]">
+          <span className="block font-medium text-[var(--text-secondary)]">Default Model</span>
+          <ModelSelectorDropdown
+            ariaLabel="Default Model"
+            value={model}
+            onChange={setModel}
+            models={modelOptions}
             disabled={busy !== null}
-            onChange={(e) => setModelSelect(e.target.value)}
-            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
-          >
-            <option value="">Preset default</option>
-            {availableModels.map((m) => (
-              <option key={m} value={m}>
-                {m}
-              </option>
-            ))}
-            <option value="__custom__">Custom…</option>
-          </select>
-        </label>
-
-        {modelSelect === '__custom__' && (
-          <label className="block space-y-1 text-[11px] sm:col-span-2">
-            <span className="font-medium text-[var(--text-secondary)]">Custom Model ID</span>
-            <input
-              type="text"
-              value={customModel}
-              disabled={busy !== null}
-              onChange={(e) => setCustomModel(e.target.value)}
-              placeholder="e.g. Qwen4-35B-A3B-IQ2_S"
-              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
-            />
-          </label>
-        )}
+            allowEmpty={true}
+            emptyLabel="Preset default"
+            customPlaceholder="e.g. Qwen4-35B-A3B-IQ2_S"
+          />
+        </div>
       </div>
 
       <div className="space-y-1.5 text-[11px]">

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { BUILTIN_BENCHMARK_PRESETS } from '@agentmesh/shared';
 import { Play, Plus, Save, Sparkles, Trash2 } from 'lucide-react';
 import { apiClient } from '../../api/client';
+import { ModelSelectorDropdown } from '../ModelSelectorDropdown';
 import type {
   AgenticConfig,
   AgenticPrompt,
@@ -229,7 +230,8 @@ export function BenchmarkConfigEditor({
       ? providers.filter((p) => p.kind !== 'cli')
       : providers;
 
-  const judgeEligibleProviders = providers.filter((p) => p.kind !== 'cli');
+  const judgeEligibleProviders = providers;
+  const selectedJudgeProvider = providers.find((p) => p.id === judgeProviderId) ?? null;
 
   const getStrataPresetsForProvider = (providerId: string): string[] => {
     const provider = providers.find((p) => p.id === providerId);
@@ -512,12 +514,18 @@ export function BenchmarkConfigEditor({
 
                 <div className="sm:col-span-3">
                   <label className="mb-1 block text-[11px] text-zinc-400">Model ID</label>
-                  <input
-                    type="text"
+                  <ModelSelectorDropdown
+                    ariaLabel={`Model ID for target ${idx + 1}`}
                     value={target.modelId ?? ''}
-                    onChange={(e) => updateTarget(idx, { modelId: e.target.value })}
-                    placeholder={selectedProvider?.modelId ?? 'model-id'}
-                    className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                    onChange={(nextModel) => updateTarget(idx, { modelId: nextModel })}
+                    provider={selectedProvider ?? null}
+                    allowEmpty={true}
+                    emptyLabel={
+                      selectedProvider?.modelId
+                        ? `Default (${selectedProvider.modelId})`
+                        : 'Provider default'
+                    }
+                    placeholder="Select model…"
                   />
                 </div>
 
@@ -940,25 +948,36 @@ export function BenchmarkConfigEditor({
               <label className="mb-1 block text-xs text-zinc-400">Judge Provider</label>
               <select
                 value={judgeProviderId}
-                onChange={(e) => setJudgeProviderId(e.target.value)}
+                onChange={(e) => {
+                  setJudgeProviderId(e.target.value);
+                  setJudgeModelId('');
+                }}
                 className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
               >
                 <option value="">Select judge provider...</option>
                 {judgeEligibleProviders.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.name} ({p.modelId})
+                    {p.name} ({p.kind} · {p.harnessType}
+                    {p.modelId ? ` · ${p.modelId}` : ''})
                   </option>
                 ))}
               </select>
             </div>
             <div>
               <label className="mb-1 block text-xs text-zinc-400">Judge Model (opt.)</label>
-              <input
-                type="text"
+              <ModelSelectorDropdown
+                ariaLabel="Judge Model"
                 value={judgeModelId}
-                onChange={(e) => setJudgeModelId(e.target.value)}
-                placeholder="Override model ID"
-                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+                onChange={setJudgeModelId}
+                provider={selectedJudgeProvider}
+                disabled={!judgeProviderId}
+                allowEmpty={true}
+                emptyLabel={
+                  selectedJudgeProvider?.modelId
+                    ? `Default (${selectedJudgeProvider.modelId})`
+                    : 'Provider default'
+                }
+                placeholder={judgeProviderId ? 'Select judge model…' : 'Select judge provider first'}
               />
             </div>
             <div>

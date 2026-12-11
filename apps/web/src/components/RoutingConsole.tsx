@@ -72,6 +72,7 @@ import {
 import { resolveProvider } from '../utils/providers';
 import { getTimezoneOptions } from '../utils/timezones';
 import { CliLoginModal } from './CliLoginModal';
+import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 
 export function shouldSyncPolicyFromProp(isDirty: boolean, isSaving: boolean): boolean {
   return !isDirty && !isSaving;
@@ -587,10 +588,10 @@ export function RoutingConsole({
   };
 
   const ensureDiscoveredModels = useCallback(
-    async (providerId: string) => {
+    async (providerId: string, forceRefresh = false) => {
       if (!providerId) return;
       const existing = discoveredByProvider[providerId];
-      if (existing && (existing.loading || existing.models.length > 0)) return;
+      if (!forceRefresh && existing && (existing.loading || existing.models.length > 0)) return;
       const status = providerStatuses.find((s) => s.provider.id === providerId);
       if (!status) return;
       const p = status.provider;
@@ -600,10 +601,13 @@ export function RoutingConsole({
       }));
       try {
         const res = await apiClient.discoverProviderModels({
+          kind: p.kind,
           harnessType: p.harnessType,
           accountId: p.id,
           baseUrl: p.baseUrl,
           companionId: p.companionId ?? null,
+          strataRunnerId: p.strataRunnerId ?? null,
+          strataInstanceId: p.strataInstanceId ?? null,
         });
         setDiscoveredByProvider((prev) => ({
           ...prev,
@@ -1719,7 +1723,9 @@ export function RoutingConsole({
                     const cachedDiscovery = addState.providerId
                       ? discoveredByProvider[addState.providerId]
                       : undefined;
-                    const datalistId = `tier-models-${tier}`;
+                    const selectedTierProvider = addState.providerId
+                      ? (providerDirectory.get(addState.providerId) ?? null)
+                      : null;
 
                     return (
                       <div
@@ -1861,58 +1867,30 @@ export function RoutingConsole({
                                 ))}
                               </select>
 
-                              <div className="flex items-center gap-1.5">
-                                <input
-                                  type="text"
-                                  list={datalistId}
-                                  aria-label={`Model ID for ${TIER_LABELS[tier]}`}
-                                  value={addState.modelId}
-                                  onChange={(e) =>
-                                    setTierAddDraft((prev) => ({
-                                      ...prev,
-                                      [tier]: { ...prev[tier], modelId: e.target.value },
-                                    }))
-                                  }
-                                  placeholder="Model ID (blank = provider default)"
-                                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
-                                />
-                                {cachedDiscovery?.loading && (
-                                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-400" />
-                                )}
-                              </div>
+                              <ModelSelectorDropdown
+                                ariaLabel={`Model ID for ${TIER_LABELS[tier]}`}
+                                value={addState.modelId}
+                                onChange={(nextModelId) =>
+                                  setTierAddDraft((prev) => ({
+                                    ...prev,
+                                    [tier]: { ...prev[tier], modelId: nextModelId },
+                                  }))
+                                }
+                                provider={selectedTierProvider}
+                                models={cachedDiscovery?.models}
+                                loading={cachedDiscovery?.loading ?? false}
+                                onRefreshDiscovery={() =>
+                                  void ensureDiscoveredModels(addState.providerId, true)
+                                }
+                                allowEmpty={true}
+                                emptyLabel={
+                                  selectedTierProvider?.modelId
+                                    ? `Default (${selectedTierProvider.modelId})`
+                                    : 'Provider default'
+                                }
+                                placeholder="Select model…"
+                              />
                             </div>
-
-                            <datalist id={datalistId}>
-                              {(cachedDiscovery?.models ?? []).map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {m.displayName || m.id}
-                                </option>
-                              ))}
-                            </datalist>
-
-                            {cachedDiscovery && cachedDiscovery.models.length > 0 && (
-                              <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
-                                {cachedDiscovery.models.slice(0, 12).map((m) => (
-                                  <button
-                                    key={m.id}
-                                    type="button"
-                                    onClick={() =>
-                                      setTierAddDraft((prev) => ({
-                                        ...prev,
-                                        [tier]: { ...prev[tier], modelId: m.id },
-                                      }))
-                                    }
-                                    className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] transition ${
-                                      addState.modelId.trim() === m.id
-                                        ? 'border-indigo-500 bg-indigo-500/20 text-indigo-300'
-                                        : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                                    }`}
-                                  >
-                                    {m.id}
-                                  </button>
-                                ))}
-                              </div>
-                            )}
 
                             <div className="flex justify-end gap-1.5">
                               <button
@@ -2305,8 +2283,18 @@ export function ProviderFormModal({
     apiKey,
     cliProfile,
     companionId,
+    strataRunnerId,
+    strataInstanceId,
   });
-  latestInputsRef.current = { kind: providerKind, baseUrl, apiKey, cliProfile, companionId };
+  latestInputsRef.current = {
+    kind: providerKind,
+    baseUrl,
+    apiKey,
+    cliProfile,
+    companionId,
+    strataRunnerId,
+    strataInstanceId,
+  };
 
   const runDiscoverModels = useCallback(
     async (
@@ -2322,19 +2310,21 @@ export function ProviderFormModal({
         apiKey: currentApiKey,
         cliProfile: currentCliProfile,
         companionId: currentCompanionId,
+        strataRunnerId: currentStrataRunnerId,
+        strataInstanceId: currentStrataInstanceId,
       } = latestInputsRef.current;
       const effectiveKind = overrides?.kind ?? currentKind;
       const effectiveBaseUrl =
         overrides?.baseUrl !== undefined
           ? overrides.baseUrl
-          : effectiveKind === 'cli'
+          : effectiveKind === 'cli' || effectiveKind === 'strata'
             ? null
             : currentBaseUrl.trim() ||
               (effectiveKind === 'openrouter' ? getDefaultOpenRouterBaseUrl(targetHarness) : null);
       const effectiveCompanionId =
         overrides?.companionId !== undefined
           ? overrides.companionId
-          : effectiveKind === 'openrouter'
+          : effectiveKind === 'openrouter' || effectiveKind === 'strata'
             ? null
             : currentCompanionId.trim() || null;
 
@@ -2347,6 +2337,12 @@ export function ProviderFormModal({
           cliProfile: currentCliProfile.trim() || undefined,
           accountId: provider?.id,
           companionId: effectiveCompanionId,
+          ...(effectiveKind === 'strata'
+            ? {
+                strataRunnerId: currentStrataRunnerId.trim() || null,
+                strataInstanceId: currentStrataInstanceId.trim() || null,
+              }
+            : {}),
         });
         if (discoverSeqRef.current !== seq) return;
         setDiscovery(res);
@@ -2367,7 +2363,7 @@ export function ProviderFormModal({
 
   useEffect(() => {
     void runDiscoverModels(harnessType);
-  }, [harnessType, companionId, cliAuthRevision, runDiscoverModels]);
+  }, [harnessType, companionId, cliAuthRevision, strataRunnerId, strataInstanceId, runDiscoverModels]);
 
   useEffect(() => {
     if (providerKind !== 'strata') return;
@@ -2427,6 +2423,11 @@ export function ProviderFormModal({
       });
     } else if (nextKind === 'strata') {
       setOpenRouterKeyCheck(false);
+      void runDiscoverModels(harnessType, {
+        kind: 'strata',
+        baseUrl: null,
+        companionId: null,
+      });
     } else {
       setOpenRouterKeyCheck(false);
       void runDiscoverModels(harnessType, {
@@ -2945,13 +2946,19 @@ export function ProviderFormModal({
               </button>
             </div>
 
-            <input
+            <ModelSelectorDropdown
               id="provider-model-id"
-              type="text"
+              ariaLabel="Default Model (optional)"
               value={modelId}
-              onChange={(e) => setModelId(e.target.value)}
-              placeholder="Optional default (e.g. claude-sonnet-4.5) — or pick per tier"
-              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-[var(--text-primary)]"
+              onChange={setModelId}
+              models={discoveredModels}
+              loading={discovering}
+              discoveryDetail={discovery?.detail ?? null}
+              onRefreshDiscovery={() => void runDiscoverModels(harnessType)}
+              allowEmpty={true}
+              emptyLabel="Optional default (e.g. claude-sonnet-4.5) — or pick per tier"
+              customPlaceholder="e.g. claude-sonnet-4.5"
+              size="md"
             />
 
             {requiresAuth && (

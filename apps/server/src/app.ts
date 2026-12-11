@@ -468,6 +468,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       benchmarkStore,
       benchmarkEventBus,
       providerStore,
+      companionStore,
       runnerHub: resolvedRunnerDispatcher,
       sessionOrchestrator,
       sessionStore,

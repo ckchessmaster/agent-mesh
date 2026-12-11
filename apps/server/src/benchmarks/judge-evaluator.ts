@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   BenchmarkCellDto,
   BenchmarkComparativeRanking,
@@ -7,8 +7,17 @@ import type {
   BenchmarkJudgeResult,
   BenchmarkRubricCriterion,
   JudgeConfig,
+  TurnAttachmentInput,
 } from '@agentmesh/shared';
-import { getDefaultOpenRouterBaseUrl } from '@agentmesh/shared';
+import {
+  DEFAULT_OPENROUTER_ANTHROPIC_BASE_URL,
+  DEFAULT_OPENROUTER_OPENAI_BASE_URL,
+  getDefaultOpenRouterBaseUrl,
+} from '@agentmesh/shared';
+import {
+  resolveCompanionHealthCommand,
+  type CliCompanionStore,
+} from '../routing/companion-store.js';
 import type { ProviderAccountDto, ProviderAccountStore } from '../routing/provider-store.js';
 import type { RunnerDispatcher } from '../runner/runner-hub.js';
 import type { AttachmentStorage } from '../storage/s3.js';
@@ -20,6 +29,7 @@ export interface EvaluateCellWithJudgeParams {
   judgeConfig: JudgeConfig;
   judgeProvider: ProviderAccountDto;
   providerStore: ProviderAccountStore;
+  companionStore?: CliCompanionStore;
   runnerHub: RunnerDispatcher;
   attachmentStorage?: AttachmentStorage;
   signal?: AbortSignal;
@@ -33,6 +43,7 @@ export interface EvaluateComparativeRankingParams {
   judgeConfig: JudgeConfig;
   judgeProvider: ProviderAccountDto;
   providerStore: ProviderAccountStore;
+  companionStore?: CliCompanionStore;
   runnerHub: RunnerDispatcher;
   attachmentStorage?: AttachmentStorage;
   signal?: AbortSignal;
@@ -110,16 +121,158 @@ function isVisionUnsupportedError(err: unknown): boolean {
   );
 }
 
+function extractPromptAndAttachments(content: string | OpenAiContentPart[]): {
+  prompt: string;
+  attachments: TurnAttachmentInput[];
+} {
+  if (typeof content === 'string') {
+    return { prompt: content, attachments: [] };
+  }
+  const textParts: string[] = [];
+  const attachments: TurnAttachmentInput[] = [];
+  let imageIndex = 0;
+  for (const part of content) {
+    if (part.type === 'text') {
+      textParts.push(part.text);
+    } else if (part.type === 'image_url') {
+      imageIndex += 1;
+      const match = /^data:([^;]+);base64,(.+)$/s.exec(part.image_url.url);
+      if (match) {
+        const mimeType = match[1]!;
+        const contentBase64 = match[2]!;
+        const ext = mimeType.split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'png';
+        attachments.push({
+          filename: `judge-screenshot-${imageIndex}.${ext}`,
+          mimeType,
+          contentBase64,
+        });
+      }
+    }
+  }
+  return { prompt: textParts.join('\n\n'), attachments };
+}
+
+async function callCliJudgeModel(params: {
+  judgeProvider: ProviderAccountDto;
+  modelId: string;
+  content: string | OpenAiContentPart[];
+  creds: Awaited<ReturnType<ProviderAccountStore['getDecryptedCredentials']>>;
+  companionStore?: CliCompanionStore;
+  runnerHub: RunnerDispatcher;
+  signal?: AbortSignal;
+}): Promise<string> {
+  const { judgeProvider, modelId, content, creds, companionStore, runnerHub, signal } = params;
+  if (signal?.aborted) {
+    throw new Error('Judge evaluation cancelled');
+  }
+
+  const { prompt, attachments } = extractPromptAndAttachments(content);
+
+  let effectiveCommandPrefix = judgeProvider.commandPrefix;
+  let companionHealthCommand: string[] | undefined;
+  if (judgeProvider.companionId && companionStore) {
+    const linked = await companionStore.getById(judgeProvider.companionId);
+    if (linked && linked.enabled) {
+      if (effectiveCommandPrefix.length === 0 && linked.binary) {
+        effectiveCommandPrefix = [linked.binary];
+      }
+      companionHealthCommand = resolveCompanionHealthCommand(linked);
+    }
+  }
+
+  const judgeSessionId = `bench-judge-${randomUUID()}`;
+  const judgeTurnId = `turn-${randomUUID()}`;
+  let streamedDeltas = '';
+  let lastAssistantMessage = '';
+
+  const onAbort = () => {
+    void runnerHub
+      .cancelTurn({
+        sessionId: judgeSessionId,
+        turnId: judgeTurnId,
+        reason: 'Judge evaluation cancelled',
+      })
+      .catch(() => {});
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    const result = await runnerHub.dispatchTurn(
+      {
+        sessionId: judgeSessionId,
+        turnId: judgeTurnId,
+        repoLocalPath: null,
+        repoRemoteUrl: null,
+        worktreePath: `/scratch/${judgeSessionId}`,
+        branchName: null,
+        baseBranch: null,
+        harness: judgeProvider.harnessType,
+        accountId: judgeProvider.id,
+        model: modelId,
+        tier: 'high',
+        phase: 'implement',
+        mode: 'autopilot',
+        prompt,
+        cliProfile: creds?.cliProfile ?? null,
+        ...(effectiveCommandPrefix.length > 0 ? { commandPrefix: effectiveCommandPrefix } : {}),
+        ...(judgeProvider.httpTimeoutMs != null
+          ? { httpTimeoutMs: judgeProvider.httpTimeoutMs }
+          : {}),
+        ...(companionHealthCommand && companionHealthCommand.length > 0
+          ? { healthCheckCommand: companionHealthCommand }
+          : {}),
+        ...(creds?.env ? { env: creds.env } : {}),
+        baseUrl: null,
+        attachmentPaths: [],
+        ...(attachments.length > 0 ? { attachments } : {}),
+        homelabContextEnabled: false,
+        homelabNamespaces: [],
+        useWorktrees: false,
+        computerUse: false,
+        timeoutMs: 180_000,
+      },
+      {
+        timeoutMs: 180_000,
+        onEvent: (event) => {
+          if (event.type === 'assistant_delta' && event.delta) {
+            streamedDeltas += event.delta;
+          } else if (event.type === 'assistant_message' && event.content) {
+            lastAssistantMessage = event.content;
+          }
+        },
+      },
+    );
+
+    if (result.status !== 'completed') {
+      throw new Error(result.error || `Judge CLI turn ${result.status}`);
+    }
+
+    return result.finalText || lastAssistantMessage || streamedDeltas;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
 async function callJudgeModel(params: {
   judgeProvider: ProviderAccountDto;
   modelId: string;
   content: string | OpenAiContentPart[];
   maxTokens: number;
   providerStore: ProviderAccountStore;
+  companionStore?: CliCompanionStore;
   runnerHub: RunnerDispatcher;
   signal?: AbortSignal;
 }): Promise<string> {
-  const { judgeProvider, modelId, content, maxTokens, providerStore, runnerHub, signal } = params;
+  const {
+    judgeProvider,
+    modelId,
+    content,
+    maxTokens,
+    providerStore,
+    companionStore,
+    runnerHub,
+    signal,
+  } = params;
   const requestBody = {
     model: modelId,
     messages: [{ role: 'user', content }],
@@ -188,10 +341,15 @@ async function callJudgeModel(params: {
   }
 
   if (judgeProvider.kind === 'openrouter' || judgeProvider.kind === 'custom') {
-    const baseUrl =
+    const rawBaseUrl =
       judgeProvider.kind === 'openrouter'
         ? judgeProvider.baseUrl || getDefaultOpenRouterBaseUrl(judgeProvider.harnessType)
         : judgeProvider.baseUrl;
+    const baseUrl =
+      judgeProvider.kind === 'openrouter' &&
+      rawBaseUrl?.replace(/\/+$/, '') === DEFAULT_OPENROUTER_ANTHROPIC_BASE_URL
+        ? DEFAULT_OPENROUTER_OPENAI_BASE_URL
+        : rawBaseUrl;
     if (!baseUrl) {
       throw new Error(`Judge provider "${judgeProvider.name}" has no baseUrl`);
     }
@@ -216,8 +374,20 @@ async function callJudgeModel(params: {
     return json.choices?.[0]?.message?.content ?? '';
   }
 
+  if (judgeProvider.kind === 'cli') {
+    return callCliJudgeModel({
+      judgeProvider,
+      modelId,
+      content,
+      creds,
+      companionStore,
+      runnerHub,
+      signal,
+    });
+  }
+
   throw new Error(
-    `Judge provider "${judgeProvider.name}" (kind: ${judgeProvider.kind}) is not an OpenAI-compatible HTTP/Strata provider`,
+    `Judge provider "${judgeProvider.name}" (kind: ${judgeProvider.kind}) is not supported`,
   );
 }
 
@@ -413,6 +583,7 @@ export async function evaluateCellWithJudge(
     judgeConfig,
     judgeProvider,
     providerStore,
+    companionStore,
     runnerHub,
     attachmentStorage,
     signal,
@@ -466,6 +637,7 @@ export async function evaluateCellWithJudge(
           content: [{ type: 'text', text: promptText }, ...loadedScreenshots.parts],
           maxTokens: 1500,
           providerStore,
+          companionStore,
           runnerHub,
           signal,
         });
@@ -481,6 +653,7 @@ export async function evaluateCellWithJudge(
           content: promptText,
           maxTokens: 1500,
           providerStore,
+          companionStore,
           runnerHub,
           signal,
         });
@@ -492,6 +665,7 @@ export async function evaluateCellWithJudge(
         content: promptText,
         maxTokens: 1500,
         providerStore,
+        companionStore,
         runnerHub,
         signal,
       });
@@ -547,6 +721,7 @@ export async function evaluateComparativeRanking(
     judgeConfig,
     judgeProvider,
     providerStore,
+    companionStore,
     runnerHub,
     attachmentStorage,
     signal,
@@ -620,6 +795,7 @@ export async function evaluateComparativeRanking(
           content: [{ type: 'text', text: promptText }, ...allImageParts],
           maxTokens: 1200,
           providerStore,
+          companionStore,
           runnerHub,
           signal,
         });
@@ -632,6 +808,7 @@ export async function evaluateComparativeRanking(
           content: promptText,
           maxTokens: 1200,
           providerStore,
+          companionStore,
           runnerHub,
           signal,
         });
@@ -643,6 +820,7 @@ export async function evaluateComparativeRanking(
         content: promptText,
         maxTokens: 1200,
         providerStore,
+        companionStore,
         runnerHub,
         signal,
       });

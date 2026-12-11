@@ -15,6 +15,7 @@ import type {
   InferencePrompt,
   JudgeConfig,
 } from '@agentmesh/shared';
+import type { CliCompanionStore } from '../routing/companion-store.js';
 import type { ProviderConcurrencyLimiter } from '../routing/provider-concurrency.js';
 import type { ProviderAccountDto, ProviderAccountStore } from '../routing/provider-store.js';
 import type { UsageLedgerStore } from '../routing/usage-store.js';
@@ -34,6 +35,7 @@ export interface BenchmarkRunnerDeps {
   benchmarkStore: BenchmarkStore;
   benchmarkEventBus: BenchmarkEventBus;
   providerStore: ProviderAccountStore;
+  companionStore?: CliCompanionStore;
   runnerHub: RunnerDispatcher;
   sessionOrchestrator: SessionOrchestrator;
   sessionStore: SessionStore;
@@ -484,6 +486,7 @@ export class BenchmarkRunner {
         judgeConfig,
         judgeProvider,
         providerStore: this.deps.providerStore,
+        companionStore: this.deps.companionStore,
         runnerHub: this.deps.runnerHub,
         attachmentStorage: this.deps.attachmentStorage,
       });
@@ -522,6 +525,7 @@ export class BenchmarkRunner {
           judgeConfig,
           judgeProvider,
           providerStore: this.deps.providerStore,
+          companionStore: this.deps.companionStore,
           runnerHub: this.deps.runnerHub,
           attachmentStorage: this.deps.attachmentStorage,
         });

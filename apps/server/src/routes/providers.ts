@@ -4,6 +4,7 @@ import {
   getDefaultOpenRouterBaseUrl,
   HarnessTypeSchema,
   ProviderKindSchema,
+  type DiscoveredModel,
 } from '@agentmesh/shared';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -55,6 +56,8 @@ const DiscoverModelsBodySchema = z.object({
   cliProfile: z.string().min(1).optional(),
   accountId: z.string().min(1).optional(),
   companionId: z.string().min(1).nullable().optional(),
+  strataRunnerId: z.string().min(1).nullable().optional(),
+  strataInstanceId: z.string().min(1).nullable().optional(),
 });
 
 const WS_OPEN = 1;
@@ -297,6 +300,8 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
     let apiKey = body.apiKey;
     let cliProfile = body.cliProfile;
     let companionId = body.companionId;
+    let strataRunnerId = body.strataRunnerId;
+    let strataInstanceId = body.strataInstanceId;
 
     if (body.accountId) {
       const [existing, creds] = await Promise.all([
@@ -317,6 +322,12 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
       }
       if (existing && companionId === undefined) {
         companionId = existing.companionId;
+      }
+      if (existing && strataRunnerId === undefined) {
+        strataRunnerId = existing.strataRunnerId;
+      }
+      if (existing && strataInstanceId === undefined) {
+        strataInstanceId = existing.strataInstanceId;
       }
       if (creds) {
         if (!apiKey) {
@@ -345,6 +356,62 @@ export function registerProviderRoutes(app: FastifyInstance, deps: ProviderRoute
         models: [],
         requiresAuth: false,
         detail: 'No online runner connected',
+      };
+    }
+
+    if (kind === 'strata') {
+      const instances = deps.runnerHub.listStrataInstances?.() ?? [];
+      const targetRunnerId =
+        strataRunnerId ??
+        (baseUrl ? deps.runnerHub.findStrataRunnerForBaseUrl?.(baseUrl)?.runnerId : undefined);
+      const targetInstanceId = strataInstanceId ?? 'default';
+      const matchedInstance =
+        (targetRunnerId
+          ? instances.find(
+              (inst) => inst.runnerId === targetRunnerId && inst.instanceId === targetInstanceId,
+            ) ?? instances.find((inst) => inst.runnerId === targetRunnerId)
+          : undefined) ?? (instances.length === 1 ? instances[0] : undefined);
+
+      const seenIds = new Set<string>();
+      const models: DiscoveredModel[] = [];
+      const addModelId = (rawId: string | null | undefined, description?: string | null) => {
+        const trimmed = rawId?.trim();
+        if (!trimmed || seenIds.has(trimmed)) return;
+        seenIds.add(trimmed);
+        const ctxTokens =
+          matchedInstance &&
+          trimmed === matchedInstance.modelId &&
+          (matchedInstance.contextTokens ?? matchedInstance.expectedContextTokens)
+            ? (matchedInstance.contextTokens ?? matchedInstance.expectedContextTokens)
+            : null;
+        models.push({
+          id: trimmed,
+          displayName: null,
+          description: description ?? null,
+          source: 'api',
+          ...(ctxTokens ? { contextWindowTokens: ctxTokens } : {}),
+        });
+      };
+
+      if (matchedInstance) {
+        for (const modelId of matchedInstance.availableModels ?? []) {
+          addModelId(modelId);
+        }
+        addModelId(matchedInstance.configuredModel, 'Configured Strata model');
+        addModelId(matchedInstance.modelId, 'Loaded Strata model');
+      }
+
+      return {
+        runnerOnline: true,
+        harness: body.harnessType,
+        models,
+        requiresAuth: false,
+        detail: matchedInstance
+          ? models.length > 0
+            ? `Strata models from ${matchedInstance.hostname} (${matchedInstance.instanceId})`
+            : `No models reported for Strata instance "${matchedInstance.instanceId}"`
+          : 'Select a Strata runner and instance to discover models',
+        error: null,
       };
     }
 

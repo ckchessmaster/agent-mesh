@@ -789,4 +789,155 @@ describe('Benchmarks subsystem', () => {
     assert.equal(res.artifact?.filePath, 'index.html');
     assert.equal(res.artifact?.captureStatus, 'captured');
   });
+
+  it('supports CLI harness providers (agy/claude/codex/copilot) for LLM-as-a-Judge with attachment fallback', async () => {
+    const providerStore = new InMemoryProviderAccountStore('0123456789abcdef0123456789abcdef');
+    const attachmentStorage = new InMemoryAttachmentStorage();
+
+    const cliJudge = await providerStore.create({
+      name: 'Gemini Antigravity',
+      kind: 'cli',
+      harnessType: 'agy',
+      modelId: 'gemini-pro-orchestrator-neon',
+    });
+
+    const stored = await attachmentStorage.uploadAttachment({
+      sessionId: 'bench-cli-judge',
+      filename: 'shot.png',
+      contentType: 'image/png',
+      body: Buffer.from('fake-png-bytes'),
+    });
+
+    const dispatchCalls: Array<{
+      harness: string;
+      model: string;
+      attachmentCount: number;
+    }> = [];
+
+    const mockHub = {
+      listRunners: () => [],
+      hasOnlineRunner: () => true,
+      dispatchTurn: async (input: {
+        sessionId: string;
+        turnId: string;
+        harness: string;
+        model: string;
+        attachments?: Array<{ filename: string }>;
+      }) => {
+        const attachmentCount = input.attachments?.length ?? 0;
+        dispatchCalls.push({ harness: input.harness, model: input.model, attachmentCount });
+        if (attachmentCount > 0) {
+          throw new Error('Image attachments unsupported for this model');
+        }
+        return {
+          type: 'turn_result' as const,
+          requestId: 'req-cli-judge',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'completed' as const,
+          finalText: JSON.stringify({
+            score: 8.5,
+            rationale: 'Clean implementation',
+            verdict: 'Candidate A leads',
+            rankings: [{ candidateLabel: 'Candidate A', rank: 1, summary: 'Best output' }],
+          }),
+          durationMs: 120,
+        };
+      },
+      cancelTurn: async () => false,
+      requestDiff: async () => {
+        throw new Error('not used');
+      },
+      requestShipAction: async () => {
+        throw new Error('not used');
+      },
+      requestWorktreeCleanup: async () => {
+        throw new Error('not used');
+      },
+    };
+
+    const cell = {
+      id: 'cell-cli-j1',
+      runId: 'run-cli-j1',
+      targetId: 't1',
+      targetLabel: 'Target A',
+      providerId: 'p1',
+      modelId: 'm1',
+      promptId: 'pr1',
+      promptLabel: 'Cube',
+      contextLength: 0,
+      repeatIndex: 0,
+      status: 'completed' as const,
+      outputText: '<html><body>ok</body></html>',
+      artifact: {
+        kind: 'html' as const,
+        source: 'output_text' as const,
+        htmlContent: '<html><body>ok</body></html>',
+        truncatedOutputWarning: false,
+        captureStatus: 'captured' as const,
+        screenshots: [
+          {
+            label: 'initial',
+            storageKey: stored.storageKey,
+            url: '/api/attachments/' + stored.storageKey,
+            width: 1280,
+            height: 800,
+            capturedAt: new Date().toISOString(),
+          },
+        ],
+        consoleLogs: [],
+        runtimeErrorCount: 0,
+      },
+      createdAt: new Date().toISOString(),
+    };
+
+    const res = await evaluateCellWithJudge({
+      cell,
+      promptContent: 'Build a cube',
+      judgeConfig: {
+        enabled: true,
+        providerId: cliJudge.id,
+        modelId: 'gemini-3-pro-high',
+        rubric: 'Score visuals and code',
+        scaleMax: 10,
+        includeScreenshots: true,
+        runComparativeRanking: true,
+      },
+      judgeProvider: cliJudge,
+      providerStore,
+      runnerHub: mockHub,
+      attachmentStorage,
+    });
+
+    assert.equal(res.score, 8.5);
+    assert.equal(res.usedVision, false);
+    assert.equal(res.modelId, 'gemini-3-pro-high');
+    assert.deepEqual(dispatchCalls, [
+      { harness: 'agy', model: 'gemini-3-pro-high', attachmentCount: 1 },
+      { harness: 'agy', model: 'gemini-3-pro-high', attachmentCount: 0 },
+    ]);
+
+    const comp = await evaluateComparativeRanking({
+      promptId: 'pr1',
+      promptLabel: 'Cube',
+      promptContent: 'Build a cube',
+      cells: [cell],
+      judgeConfig: {
+        enabled: true,
+        providerId: cliJudge.id,
+        rubric: 'Score visuals',
+        scaleMax: 10,
+        includeScreenshots: false,
+        runComparativeRanking: true,
+      },
+      judgeProvider: cliJudge,
+      providerStore,
+      runnerHub: mockHub,
+      attachmentStorage,
+    });
+
+    assert.equal(comp.verdict, 'Candidate A leads');
+    assert.equal(comp.rankings[0]?.cellId, 'cell-cli-j1');
+    assert.equal(comp.modelId, 'gemini-pro-orchestrator-neon');
+  });
 });

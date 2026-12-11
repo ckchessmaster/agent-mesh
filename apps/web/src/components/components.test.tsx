@@ -31,6 +31,7 @@ import { buildSlashMenuOptions, Composer, shouldSendNowOnKeyDown } from './Compo
 import { CustomSkillModal } from './CustomSkillModal';
 import { FleetView } from './FleetView';
 import { MarkdownContent } from './MarkdownContent';
+import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 import { NewSessionModal } from './NewSessionModal';
 import { ProjectDashboard } from './ProjectDashboard';
 import { ProjectModal } from './ProjectModal';
@@ -3426,5 +3427,107 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     expect(blindHtml).not.toContain('Secret Alpha Provider');
     expect(blindHtml).not.toContain('Secret Beta Provider');
     expect(blindHtml).not.toContain('claude-sonnet-secret');
+  });
+
+  it('renders ModelSelectorDropdown with pinned default, catalog truncation, and Custom fallback, plus CLI judges in Benchmarks', () => {
+    const manyModels = Array.from({ length: 210 }, (_, idx) => ({
+      id: `openrouter/model-${idx + 1}`,
+      displayName: `Model ${idx + 1}`,
+      source: 'api' as const,
+      contextWindowTokens: 131_072,
+    }));
+
+    const dropdownHtml = renderToStaticMarkup(
+      <ModelSelectorDropdown
+        value=""
+        onChange={vi.fn()}
+        provider={{
+          ...sampleProviderStatus.provider,
+          kind: 'openrouter',
+          modelId: 'deepseek/deepseek-v4.1-flash-1017',
+        }}
+        models={manyModels}
+        initialOpen={true}
+        allowEmpty={true}
+      />,
+    );
+    expect(dropdownHtml).toContain('deepseek/deepseek-v4.1-flash-1017');
+    expect(dropdownHtml).toContain('Default');
+    expect(dropdownHtml).toContain('Search models');
+    expect(dropdownHtml).toContain('Custom…');
+    expect(dropdownHtml).toContain('Showing 150 of 211 models');
+
+    const cliProvider = {
+      ...sampleProviderStatus.provider,
+      id: 'cli-agy',
+      name: 'Gemini Antigravity',
+      kind: 'cli' as const,
+      harnessType: 'agy' as const,
+      modelId: 'gemini-pro-orchestrator-neon',
+    };
+
+    const editorHtml = renderToStaticMarkup(
+      <BenchmarkConfigEditor
+        providers={[cliProvider]}
+        repos={[sampleRepo]}
+        runners={[]}
+        initialSuite={{
+          id: 'suite-cli-judge',
+          name: 'CLI Judge Suite',
+          description: '',
+          tags: [],
+          mode: 'agentic',
+          targets: [{ id: 't1', providerId: cliProvider.id, modelId: 'gemini-pro-orchestrator-neon' }],
+          config: {
+            prompts: [{ id: 'p1', label: 'Task', content: 'Build' }],
+            repoId: null,
+            baseBranch: null,
+            verifyCommand: null,
+            verifyTimeoutMs: 60000,
+            cleanupWorktree: true,
+            mode: 'autopilot',
+            requiredLabels: [],
+            repeats: 1,
+          },
+          judgeConfig: {
+            enabled: true,
+            providerId: cliProvider.id,
+            rubric: 'Score',
+            scaleMax: 10,
+            includeScreenshots: true,
+            runComparativeRanking: true,
+          },
+          createdAt: '2026-12-11T00:00:00.000Z',
+          updatedAt: '2026-12-11T00:00:00.000Z',
+        }}
+        onRunNow={vi.fn(async () => {})}
+        onSaveSuite={vi.fn(async () => {})}
+      />,
+    );
+    expect(editorHtml).toContain('Gemini Antigravity (cli · agy');
+    expect(editorHtml).toContain('aria-haspopup="listbox"');
+    expect(editorHtml).toContain('Judge Model (opt.)');
+
+    const runDetailHtml = renderToStaticMarkup(
+      <BenchmarkRunDetail
+        initialRun={{
+          id: 'run-cli-judge',
+          name: 'CLI Judge Run',
+          mode: 'agentic',
+          status: 'completed',
+          configSnapshot: {
+            targets: [{ id: 't1', providerId: cliProvider.id, modelId: 'gemini-pro-orchestrator-neon' }],
+          },
+          createdAt: '2026-12-11T00:00:00.000Z',
+        }}
+        initialCells={[]}
+        allRuns={[]}
+        providers={[cliProvider]}
+        onBack={vi.fn()}
+        onRerun={vi.fn()}
+      />,
+    );
+    expect(runDetailHtml).toContain('Gemini Antigravity (cli · agy');
+    expect(runDetailHtml).toContain('aria-label="Judge Model"');
   });
 });

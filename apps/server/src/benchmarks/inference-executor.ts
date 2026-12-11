@@ -5,7 +5,11 @@ import type {
   InferencePrompt,
   StrataRequestRecord,
 } from '@agentmesh/shared';
-import { getDefaultOpenRouterBaseUrl } from '@agentmesh/shared';
+import {
+  DEFAULT_OPENROUTER_ANTHROPIC_BASE_URL,
+  DEFAULT_OPENROUTER_OPENAI_BASE_URL,
+  getDefaultOpenRouterBaseUrl,
+} from '@agentmesh/shared';
 import type { ProviderAccountDto, ProviderAccountStore } from '../routing/provider-store.js';
 import type { RunnerDispatcher } from '../runner/runner-hub.js';
 import type { StrataTelemetryStore } from '../strata/strata-telemetry-store.js';
@@ -293,10 +297,15 @@ export async function executeInferenceCell(
       unsubscribeTelemetry?.();
     }
   } else if (provider.kind === 'openrouter' || provider.kind === 'custom') {
-    const baseUrl =
+    const rawBaseUrl =
       provider.kind === 'openrouter'
         ? provider.baseUrl || getDefaultOpenRouterBaseUrl(provider.harnessType)
         : provider.baseUrl;
+    const baseUrl =
+      provider.kind === 'openrouter' &&
+      rawBaseUrl?.replace(/\/+$/, '') === DEFAULT_OPENROUTER_ANTHROPIC_BASE_URL
+        ? DEFAULT_OPENROUTER_OPENAI_BASE_URL
+        : rawBaseUrl;
     if (!baseUrl) {
       throw new Error(`Provider "${provider.name}" has no baseUrl configured for inference`);
     }
