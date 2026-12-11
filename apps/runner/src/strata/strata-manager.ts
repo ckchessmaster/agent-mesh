@@ -874,7 +874,9 @@ export class StrataManager {
     return { listenAddresses: [], bindStatus: 'unknown' };
   }
 
-  private async probeHttpHealth(url: string): Promise<{ ok: boolean; status: number | null }> {
+  private async probeHttpHealth(
+    url: string,
+  ): Promise<{ ok: boolean; status: number | null; maxContext: number | null }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort('Timeout'), HTTP_PROBE_TIMEOUT_MS);
     try {
@@ -882,9 +884,18 @@ export class StrataManager {
         method: 'GET',
         signal: controller.signal,
       });
-      return { ok: response.ok, status: response.status };
+      let maxContext: number | null = null;
+      if (response.ok) {
+        try {
+          const payload = (await response.json()) as Record<string, unknown>;
+          maxContext = parseStrataContextValue(payload.max_context ?? payload.maxContext);
+        } catch {
+          // Non-JSON or empty health body is still valid
+        }
+      }
+      return { ok: response.ok, status: response.status, maxContext };
     } catch {
-      return { ok: false, status: null };
+      return { ok: false, status: null, maxContext: null };
     } finally {
       clearTimeout(timer);
     }
@@ -1081,13 +1092,13 @@ export class StrataManager {
 
     const loopbackHealth =
       bindStatus === 'not_listening'
-        ? { ok: false, status: null }
+        ? { ok: false, status: null, maxContext: null }
         : await this.probeHttpHealth(`http://127.0.0.1:${port}/health`);
 
     const lanHealth =
       expectedAccess === 'lan' && primaryLanHost && bindStatus !== 'not_listening'
         ? await this.probeHttpHealth(`http://${primaryLanHost}:${port}/health`)
-        : { ok: false, status: null };
+        : { ok: false, status: null, maxContext: null };
 
     const modelsHost =
       expectedAccess === 'lan' && primaryLanHost ? primaryLanHost : '127.0.0.1';
@@ -1172,6 +1183,14 @@ export class StrataManager {
     const configuredModel = this.persistedConfig.model;
     const configuredContextTokens = this.persistedConfig.contextTokens;
 
+    const liveContextTokens =
+      (expectedAccess === 'lan' ? lanHealth.maxContext : loopbackHealth.maxContext) ??
+      loopbackHealth.maxContext ??
+      lanHealth.maxContext;
+    const contextTokens = liveContextTokens ?? presetInfo.contextTokens ?? configuredContextTokens;
+    const expectedContextTokens =
+      configuredContextTokens ?? presetInfo.expectedContextTokens ?? liveContextTokens;
+
     const status: RunnerStrataStatus = {
       installed: true,
       state,
@@ -1190,8 +1209,8 @@ export class StrataManager {
       modelId: liveModelId ?? configuredModel ?? presetInfo.modelId,
       availableModels,
       configuredModel,
-      contextTokens: presetInfo.contextTokens ?? configuredContextTokens,
-      expectedContextTokens: configuredContextTokens ?? presetInfo.expectedContextTokens,
+      contextTokens,
+      expectedContextTokens,
       configuredContextTokens,
       freeMemoryMb,
       firewallRuleOk,

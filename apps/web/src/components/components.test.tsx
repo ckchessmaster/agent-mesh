@@ -2950,6 +2950,39 @@ describe('UI component render checks', () => {
     expect(detailHtml).toContain('Default Model');
     expect(detailHtml).toContain('Default Context Window');
     expect(detailHtml).toContain('Save &amp; Restart');
+    expect(overviewHtml).toContain('role="button"');
+
+    const idleInstance = { ...fleetInstance, contextTokens: 262144, expectedContextTokens: 262144 };
+    const idleOverviewHtml = renderToStaticMarkup(
+      <StrataFleetOverview
+        instances={[idleInstance]}
+        loading={false}
+        error={null}
+        latestSampleFor={() => undefined}
+        latestRequestFor={() => undefined}
+        onControl={vi.fn(async () => {})}
+        onUpdateConfig={vi.fn(async () => {})}
+        onSelect={vi.fn()}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+    expect(idleOverviewHtml).toContain('0k / 256k');
+    expect(idleOverviewHtml).not.toContain('256k / 256k');
+
+    const idleDetailHtml = renderToStaticMarkup(
+      <StrataMonitorDetail
+        instance={idleInstance}
+        samples={[]}
+        requests={[]}
+        onControl={vi.fn(async () => {})}
+        onUpdateConfig={vi.fn(async () => {})}
+        onBack={vi.fn()}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+    expect(idleDetailHtml).toContain('0%');
+    expect(idleDetailHtml).toContain('0k / 256k');
+    expect(idleDetailHtml).not.toContain('100%');
   });
 });
 

@@ -6,7 +6,12 @@ const DEFAULT_INTERVAL_MS = 2_000;
 const MONITOR_PROBE_TIMEOUT_MS = 1_500;
 
 /** Candidate local Strata monitor endpoints (auto-discovered; all optional). */
-const MONITOR_PATHS = ['/monitor', '/v1/monitor', '/status', '/api/monitor'];
+const MONITOR_PATHS = ['/metrics', '/status', '/monitor', '/v1/monitor', '/api/monitor'];
+
+export interface StrataTelemetryEndpoint {
+  port: number;
+  apiKey?: string | null;
+}
 
 export interface GpuTelemetry {
   name: string | null;
@@ -16,18 +21,23 @@ export interface GpuTelemetry {
   tempC: number | null;
   powerW: number | null;
   powerLimitW: number | null;
+  pcieRxMbPerSec?: number | null;
+  pcieTxMbPerSec?: number | null;
 }
 
 export interface StrataTelemetryCollectorOptions {
   runnerId: string;
   send: (message: Record<string, unknown>) => void;
   /** Resolves the loopback port for an instance (null when unavailable). */
-  resolvePort: (instanceId: string) => Promise<number | null>;
+  resolvePort?: (instanceId: string) => Promise<number | null>;
+  /** Resolves the loopback port + optional API key for authenticated monitor probes. */
+  resolveEndpoint?: (instanceId: string) => Promise<StrataTelemetryEndpoint | null>;
   execImpl?: StrataExecFn;
   fetchImpl?: typeof fetch;
   platform?: NodeJS.Platform;
   nowImpl?: () => number;
   loadAvgImpl?: () => number[];
+  cpusImpl?: () => os.CpuInfo[];
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
@@ -44,6 +54,27 @@ function toFiniteNumber(value: unknown): number | null {
     return Number(value);
   }
   return null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function bytesToMb(bytes: number | null): number | null {
+  if (bytes === null || bytes < 0) return null;
+  return Math.round((bytes / (1024 * 1024)) * 10) / 10;
+}
+
+function round1(value: number | null): number | null {
+  if (value === null) return null;
+  return Math.round(value * 10) / 10;
+}
+
+function clampPct(value: number | null): number | null {
+  if (value === null) return null;
+  return Math.min(100, Math.max(0, value));
 }
 
 function parseNvidiaSmiCsv(stdout: string): GpuTelemetry | null {
@@ -75,6 +106,7 @@ function parseNvidiaSmiCsv(stdout: string): GpuTelemetry | null {
 export class StrataTelemetryCollector {
   private readonly options: StrataTelemetryCollectorOptions;
   private readonly subscriptions = new Map<string, Subscription>();
+  private prevCpuTimes: { idle: number; total: number } | null = null;
 
   constructor(options: StrataTelemetryCollectorOptions) {
     this.options = options;
@@ -148,36 +180,118 @@ export class StrataTelemetryCollector {
 
   async collect(instanceId: string): Promise<StrataTelemetrySample> {
     const capturedAt = new Date((this.options.nowImpl?.() ?? Date.now())).toISOString();
-    const port = await this.options.resolvePort(instanceId).catch(() => null);
+    const endpoint = this.options.resolveEndpoint
+      ? await this.options.resolveEndpoint(instanceId).catch(() => null)
+      : this.options.resolvePort
+        ? await this.options
+            .resolvePort(instanceId)
+            .then((port) => (port ? { port, apiKey: null } : null))
+            .catch(() => null)
+        : null;
 
-    const [gpu, monitor] = await Promise.all([
+    const [gpuFromSmi, monitor] = await Promise.all([
       this.collectGpu(),
-      port ? this.probeMonitor(port).catch(() => null) : Promise.resolve(null),
+      endpoint
+        ? this.probeMonitor(endpoint.port, endpoint.apiKey ?? null).catch(() => null)
+        : Promise.resolve(null),
     ]);
-    const { diskReadMbPerSec, diskWriteMbPerSec } = this.collectDiskDelta();
-    const load1m = (this.options.loadAvgImpl?.() ?? os.loadavg())[0] ?? 0;
-    const cpuCount = Math.max(1, os.cpus().length);
-    const totalMemMb = Math.floor(os.totalmem() / (1024 * 1024));
+
+    const hardware = asRecord(monitor?.hardware);
+    const hardwareStatic = asRecord(monitor?.hardware_static);
+    const engine = asRecord(monitor?.engine);
+    const live = asRecord(monitor?.live);
+
+    const hasMetricsGpu =
+      hardware !== null &&
+      (hardware.gpu_util !== undefined ||
+        hardware.gpu_mem_used !== undefined ||
+        hardware.gpu_temp !== undefined ||
+        hardware.gpu_power !== undefined);
+    const gpu: GpuTelemetry | null = hasMetricsGpu
+      ? {
+          name:
+            typeof hardwareStatic?.gpu_name === 'string' && hardwareStatic.gpu_name.trim()
+              ? hardwareStatic.gpu_name.trim()
+              : (gpuFromSmi?.name ?? null),
+          loadPct: clampPct(toFiniteNumber(hardware?.gpu_util)) ?? gpuFromSmi?.loadPct ?? null,
+          vramUsedMb:
+            bytesToMb(toFiniteNumber(hardware?.gpu_mem_used)) ?? gpuFromSmi?.vramUsedMb ?? null,
+          vramTotalMb:
+            bytesToMb(toFiniteNumber(hardware?.gpu_mem_total)) ??
+            toFiniteNumber(hardwareStatic?.gpu_vram_total_mib) ??
+            gpuFromSmi?.vramTotalMb ??
+            null,
+          tempC: toFiniteNumber(hardware?.gpu_temp) ?? gpuFromSmi?.tempC ?? null,
+          powerW: round1(toFiniteNumber(hardware?.gpu_power)) ?? gpuFromSmi?.powerW ?? null,
+          powerLimitW:
+            round1(toFiniteNumber(hardware?.gpu_power_limit)) ?? gpuFromSmi?.powerLimitW ?? null,
+          pcieRxMbPerSec: round1(toFiniteNumber(hardware?.gpu_pcie_rx_mb)),
+          pcieTxMbPerSec: round1(toFiniteNumber(hardware?.gpu_pcie_tx_mb)),
+        }
+      : gpuFromSmi;
+
+    const { diskReadMbPerSec: procDiskRead, diskWriteMbPerSec: procDiskWrite } =
+      this.collectDiskDelta();
+    const diskReadMbPerSec =
+      round1(toFiniteNumber(hardware?.disk_read_mb)) ?? procDiskRead;
+    const diskWriteMbPerSec =
+      round1(toFiniteNumber(hardware?.disk_write_mb)) ?? procDiskWrite;
+
+    const metricsCpu = clampPct(toFiniteNumber(hardware?.cpu));
+    const cpuLoadPct = metricsCpu !== null ? Math.round(metricsCpu) : this.collectCpuLoadPct();
+
+    const totalMemMb =
+      bytesToMb(toFiniteNumber(hardware?.ram_total)) ??
+      Math.floor(os.totalmem() / (1024 * 1024));
+    const memoryUsedMb =
+      bytesToMb(toFiniteNumber(hardware?.ram_used)) ??
+      Math.max(0, totalMemMb - Math.floor(os.freemem() / (1024 * 1024)));
+
+    const liveState = typeof live?.state === 'string' ? live.state : null;
+    const liveActive = liveState !== null && liveState !== 'idle';
 
     const decodeTokensPerSec = toFiniteNumber(
-      monitor?.decodeTokensPerSec ?? monitor?.decodeTPS ?? monitor?.decode_tps,
+      (liveActive ? (live?.tok_s ?? live?.tok_s_mean) : undefined) ??
+        hardware?.tok_s ??
+        hardware?.tok_s_mean ??
+        monitor?.decodeTokensPerSec ??
+        monitor?.decodeTPS ??
+        monitor?.decode_tps,
     );
     const prefillTokensPerSec = toFiniteNumber(
-      monitor?.prefillTokensPerSec ?? monitor?.prefillTPS ?? monitor?.prefill_tps,
+      (liveActive ? live?.prefill_tok_s_mean : undefined) ??
+        hardware?.prefill_tok_s_mean ??
+        monitor?.prefillTokensPerSec ??
+        monitor?.prefillTPS ??
+        monitor?.prefill_tps,
     );
     const contextTokens = toFiniteNumber(
-      monitor?.contextTokens ?? monitor?.context_tokens ?? monitor?.ctxUsed,
+      live?.prompt_tokens ??
+        (monitor?.busy === true ? monitor?.prompt_tokens : undefined) ??
+        monitor?.contextTokens ??
+        monitor?.context_tokens ??
+        monitor?.ctxUsed,
     );
     const contextWindowTokens = toFiniteNumber(
-      monitor?.contextWindowTokens ?? monitor?.context_window ?? monitor?.ctxSize,
+      engine?.max_context ??
+        engine?.context ??
+        monitor?.contextWindowTokens ??
+        monitor?.context_window ??
+        monitor?.ctxSize,
     );
     const expertsCachedMb = toFiniteNumber(
-      monitor?.expertsCachedMb ?? monitor?.experts_cached_mb ?? monitor?.expertsCacheMb,
+      engine?.expert_cache_mib ??
+        monitor?.expertsCachedMb ??
+        monitor?.experts_cached_mb ??
+        monitor?.expertsCacheMb,
     );
+    const modelId =
+      typeof engine?.model === 'string' && engine.model.trim() ? engine.model.trim() : null;
 
     return {
       instanceId,
       capturedAt,
+      ...(modelId ? { modelId } : {}),
       ...(gpu
         ? {
             gpu: {
@@ -188,20 +302,50 @@ export class StrataTelemetryCollector {
               tempC: gpu.tempC,
               powerW: gpu.powerW,
               powerLimitW: gpu.powerLimitW,
+              ...(gpu.pcieRxMbPerSec != null ? { pcieRxMbPerSec: gpu.pcieRxMbPerSec } : {}),
+              ...(gpu.pcieTxMbPerSec != null ? { pcieTxMbPerSec: gpu.pcieTxMbPerSec } : {}),
             },
           }
         : {}),
-      cpuLoadPct: Math.min(100, Math.round((load1m / cpuCount) * 100)),
-      memoryUsedMb: Math.max(0, totalMemMb - Math.floor(os.freemem() / (1024 * 1024))),
-      memoryTotalMb: totalMemMb,
+      cpuLoadPct,
+      memoryUsedMb: Math.round(memoryUsedMb),
+      memoryTotalMb: Math.round(totalMemMb),
       ...(diskReadMbPerSec !== null ? { diskReadMbPerSec } : {}),
       ...(diskWriteMbPerSec !== null ? { diskWriteMbPerSec } : {}),
       ...(expertsCachedMb !== null ? { expertsCachedMb } : {}),
-      ...(contextTokens !== null ? { contextTokens } : {}),
-      ...(contextWindowTokens !== null ? { contextWindowTokens } : {}),
-      ...(decodeTokensPerSec !== null ? { decodeTokensPerSec } : {}),
-      ...(prefillTokensPerSec !== null ? { prefillTokensPerSec } : {}),
+      ...(contextTokens !== null ? { contextTokens: Math.round(contextTokens) } : {}),
+      ...(contextWindowTokens !== null
+        ? { contextWindowTokens: Math.round(contextWindowTokens) }
+        : {}),
+      ...(decodeTokensPerSec !== null ? { decodeTokensPerSec: round1(decodeTokensPerSec) } : {}),
+      ...(prefillTokensPerSec !== null
+        ? { prefillTokensPerSec: round1(prefillTokensPerSec) }
+        : {}),
     };
+  }
+
+  private collectCpuLoadPct(): number {
+    const platform = this.options.platform ?? process.platform;
+    if (platform !== 'win32' || this.options.loadAvgImpl) {
+      const load1m = (this.options.loadAvgImpl?.() ?? os.loadavg())[0] ?? 0;
+      const cpuCount = Math.max(1, (this.options.cpusImpl?.() ?? os.cpus()).length);
+      if (load1m > 0 || this.options.loadAvgImpl) {
+        return Math.min(100, Math.round((load1m / cpuCount) * 100));
+      }
+    }
+    const cpus = this.options.cpusImpl?.() ?? os.cpus();
+    let idle = 0;
+    let total = 0;
+    for (const cpu of cpus) {
+      idle += cpu.times.idle;
+      total += cpu.times.user + cpu.times.nice + cpu.times.sys + cpu.times.idle + cpu.times.irq;
+    }
+    const prev = this.prevCpuTimes;
+    this.prevCpuTimes = { idle, total };
+    if (!prev || total <= prev.total) return 0;
+    const deltaTotal = total - prev.total;
+    const deltaIdle = Math.max(0, idle - prev.idle);
+    return Math.min(100, Math.max(0, Math.round(((deltaTotal - deltaIdle) / deltaTotal) * 100)));
   }
 
   private async collectGpu(): Promise<GpuTelemetry | null> {
@@ -228,14 +372,22 @@ export class StrataTelemetryCollector {
     return { diskReadMbPerSec: null, diskWriteMbPerSec: null };
   }
 
-  private async probeMonitor(port: number): Promise<Record<string, unknown> | null> {
+  private async probeMonitor(
+    port: number,
+    apiKey: string | null = null,
+  ): Promise<Record<string, unknown> | null> {
     const fetchImpl = this.options.fetchImpl ?? globalThis.fetch;
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
     for (const monitorPath of MONITOR_PATHS) {
       try {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), MONITOR_PROBE_TIMEOUT_MS);
         try {
           const res = await fetchImpl(`http://127.0.0.1:${port}${monitorPath}`, {
+            headers,
             signal: controller.signal,
           });
           if (!res.ok) continue;

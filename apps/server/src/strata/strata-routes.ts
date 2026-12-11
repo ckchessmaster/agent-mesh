@@ -25,6 +25,26 @@ export interface StrataRoutesDeps {
   now?: () => Date;
 }
 
+const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'upgrade',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailers',
+]);
+
+function sanitizeProxyResponseHeaders(headers: Record<string, string>): Record<string, string> {
+  const clean: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (HOP_BY_HOP_RESPONSE_HEADERS.has(key.toLowerCase())) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
+
 function extractProxyToken(request: FastifyRequest): string | null {
   const headerToken = request.headers['x-strata-proxy-token'];
   if (typeof headerToken === 'string' && headerToken.trim()) {
@@ -172,7 +192,12 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
       raw.write(`data: ${JSON.stringify(event)}\n\n`);
     });
 
+    let cleanedUp = false;
     const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      raw.off('close', cleanup);
+      request.raw.off('aborted', cleanup);
       unsubscribe();
       sseViewerCount = Math.max(0, sseViewerCount - 1);
       if (sseViewerCount === 0 && reconcileTimer) {
@@ -184,7 +209,8 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
         raw.end();
       }
     };
-    request.raw.on('close', cleanup);
+    raw.on('close', cleanup);
+    request.raw.on('aborted', cleanup);
   });
 
   // ---------------------------------------------------------------------
@@ -251,8 +277,17 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
       const raw: ServerResponse = reply.raw;
       let headWritten = false;
       let finished = false;
+      let tunnel: { abort: () => void } | null = null;
 
-      const tunnel = deps.runnerHub.strataHttpRequest({
+      const abortIfDisconnected = () => {
+        if (!finished && !raw.writableEnded) {
+          tunnel?.abort();
+        }
+      };
+      raw.on('close', abortIfDisconnected);
+      request.raw.on('aborted', abortIfDisconnected);
+
+      tunnel = deps.runnerHub.strataHttpRequest({
         runnerId,
         instanceId,
         method,
@@ -263,7 +298,7 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
           if (headWritten || raw.writableEnded || raw.destroyed) return;
           headWritten = true;
           try {
-            raw.writeHead(status, headers);
+            raw.writeHead(status, sanitizeProxyResponseHeaders(headers));
           } catch {
             // socket may already be gone
           }
@@ -276,6 +311,8 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
         onEnd: (result) => {
           if (finished) return;
           finished = true;
+          raw.off('close', abortIfDisconnected);
+          request.raw.off('aborted', abortIfDisconnected);
           if (!headWritten && !raw.writableEnded && !raw.destroyed) {
             try {
               raw.writeHead(502, { 'Content-Type': 'application/json' });
@@ -296,15 +333,6 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
           }
         },
       });
-
-      const abortIfDisconnected = () => {
-        if (!finished) {
-          finished = true;
-          tunnel.abort();
-        }
-      };
-      request.raw.on('close', abortIfDisconnected);
-      request.raw.on('aborted', abortIfDisconnected);
     },
   });
 }

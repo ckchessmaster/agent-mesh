@@ -629,12 +629,10 @@ export class RunnerDaemon {
     this.strataTelemetryCollector = new StrataTelemetryCollector({
       runnerId: this.config.runnerId,
       send: (message) => this.wsClient.send(message as never),
-      resolvePort: async (instanceId) => {
-        const endpoint = await this.strataFleetManager
-          .resolveLocalEndpoint(instanceId)
-          .catch(() => null);
-        return endpoint?.port ?? null;
-      },
+      resolveEndpoint: async (instanceId) =>
+        this.strataFleetManager.resolveLocalEndpoint(instanceId).catch(() => null),
+      execImpl: (command, args, opts) =>
+        execInProcessGroup(command, args, { timeoutMs: opts?.timeoutMs ?? 3_000, graceMs: 1_000 }),
       logger: options.logger,
     });
 

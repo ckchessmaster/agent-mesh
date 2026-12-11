@@ -207,17 +207,24 @@ export function StrataFleetOverview({
           const sample = latestSampleFor(instance.runnerId, instance.instanceId);
           const lastRequest = latestRequestFor(instance.runnerId, instance.instanceId);
           const decodeTps =
-            sample?.decodeTokensPerSec ?? lastRequest?.decodeTokensPerSec ?? null;
+            sample?.decodeTokensPerSec != null && sample.decodeTokensPerSec > 0
+              ? sample.decodeTokensPerSec
+              : (lastRequest?.decodeTokensPerSec ?? sample?.decodeTokensPerSec ?? null);
           const prefillTps =
-            sample?.prefillTokensPerSec ?? lastRequest?.prefillTokensPerSec ?? null;
+            sample?.prefillTokensPerSec != null && sample.prefillTokensPerSec > 0
+              ? sample.prefillTokensPerSec
+              : (lastRequest?.prefillTokensPerSec ?? sample?.prefillTokensPerSec ?? null);
           const gpu = sample?.gpu;
           const vramPct =
             gpu?.vramUsedMb != null && gpu?.vramTotalMb
               ? (gpu.vramUsedMb / gpu.vramTotalMb) * 100
               : null;
-          const contextTokens = sample?.contextTokens ?? instance.contextTokens ?? null;
+          const contextTokens = sample?.contextTokens ?? null;
           const contextWindow =
-            sample?.contextWindowTokens ?? instance.expectedContextTokens ?? null;
+            sample?.contextWindowTokens ??
+            instance.contextTokens ??
+            instance.expectedContextTokens ??
+            null;
           const contextPct =
             contextTokens != null && contextWindow ? (contextTokens / contextWindow) * 100 : null;
           const busy = busyKey?.startsWith(`${instance.runnerId}:${instance.instanceId}`) ?? false;
@@ -226,13 +233,18 @@ export function StrataFleetOverview({
           return (
             <div
               key={`${instance.runnerId}:${instance.instanceId}`}
-              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 transition hover:border-cyan-500/40"
+              role="button"
+              tabIndex={0}
+              onClick={() => onSelect(instance)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSelect(instance);
+                }
+              }}
+              className="cursor-pointer rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 transition hover:border-cyan-500/40 focus:outline-none focus:ring-1 focus:ring-cyan-500/50"
             >
-              <button
-                type="button"
-                onClick={() => onSelect(instance)}
-                className="flex w-full items-start justify-between gap-2 text-left"
-              >
+              <div className="flex w-full items-start justify-between gap-2 text-left">
                 <div>
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-semibold text-[var(--text-primary)]">
@@ -256,7 +268,7 @@ export function StrataFleetOverview({
                   </div>
                   <div className="text-[10px] text-[var(--text-muted)]">decode</div>
                 </div>
-              </button>
+              </div>
 
               <div className="mt-2 truncate text-[11px] text-[var(--text-secondary)]">
                 {instance.modelId ?? 'no model loaded'}
@@ -289,8 +301,8 @@ export function StrataFleetOverview({
                 <MetricBar
                   label="Context"
                   valueText={
-                    contextTokens != null && contextWindow
-                      ? `${(contextTokens / 1024).toFixed(0)}k / ${(contextWindow / 1024).toFixed(0)}k`
+                    contextWindow != null
+                      ? `${contextTokens != null ? `${(contextTokens / 1024).toFixed(0)}k` : '0k'} / ${(contextWindow / 1024).toFixed(0)}k`
                       : '—'
                   }
                   pct={contextPct}
@@ -298,7 +310,11 @@ export function StrataFleetOverview({
                 />
               </div>
 
-              <div className="mt-3 flex flex-wrap items-center gap-1.5">
+              <div
+                className="mt-3 flex flex-wrap items-center gap-1.5"
+                onClick={(e) => e.stopPropagation()}
+                onKeyDown={(e) => e.stopPropagation()}
+              >
                 <button
                   type="button"
                   disabled={busy || running}
