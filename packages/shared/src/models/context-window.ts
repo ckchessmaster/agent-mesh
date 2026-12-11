@@ -23,7 +23,7 @@ interface BuiltinContextWindowRule {
 
 const CLAUDE_1M_VARIANT_RE = /(?:^|[^a-z0-9])1m(?:$|[^a-z0-9])/;
 const OPENAI_O_SERIES_RE = /(?:^|[^a-z0-9])o[134](?:-mini)?(?:$|[^a-z0-9])/;
-const GEMINI_MODERN_RE = /gemini[^a-z]*[23]/;
+const GEMINI_MODERN_RE = /gemini(?:[-_\s/]*[2-9]|-pro-orchestrator)/;
 
 /** Ordered most-specific first; each rule receives an already lowercased/trimmed model id. */
 const BUILTIN_CONTEXT_WINDOWS: readonly BuiltinContextWindowRule[] = [
@@ -44,10 +44,10 @@ const BUILTIN_CONTEXT_WINDOWS: readonly BuiltinContextWindowRule[] = [
       m.includes('gpt-5') || m.includes('codex') || OPENAI_O_SERIES_RE.test(m),
     tokens: 400_000,
   },
-  // Gemini 2.x / 3.x
+  // Gemini 2.x+ & Gemini Pro Orchestrator
   { test: (m) => m.includes('gemini') && GEMINI_MODERN_RE.test(m), tokens: 1_048_576 },
-  // Qwen3 (256K native context)
-  { test: (m) => m.includes('qwen3'), tokens: 262_144 },
+  // Qwen3 / Qwen4 (256K native context)
+  { test: (m) => m.includes('qwen3') || m.includes('qwen4'), tokens: 262_144 },
   // DeepSeek V3 / R1 chat context
   { test: (m) => m.includes('deepseek'), tokens: 128_000 },
 ];

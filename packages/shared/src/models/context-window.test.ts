@@ -43,11 +43,15 @@ describe('resolveModelContextWindow', () => {
     expect(resolveModelContextWindow('chatgpt-4o-latest')).toBe(128_000);
   });
 
-  it('maps Gemini 2.x/3.x, Qwen3, and DeepSeek', () => {
+  it('maps Gemini 2.x/3.x/4.x, Qwen3/Qwen4, and DeepSeek', () => {
     expect(resolveModelContextWindow('gemini-2.5-pro')).toBe(1_048_576);
     expect(resolveModelContextWindow('gemini-3-pro-preview')).toBe(1_048_576);
+    expect(resolveModelContextWindow('gemini-4-hydrogen-high')).toBe(1_048_576);
+    expect(resolveModelContextWindow('gemini-4-neon-high')).toBe(1_048_576);
+    expect(resolveModelContextWindow('gemini-pro-orchestrator-neon')).toBe(1_048_576);
     expect(resolveModelContextWindow('gemini-1.5-pro')).toBeNull();
     expect(resolveModelContextWindow('qwen3-coder')).toBe(262_144);
+    expect(resolveModelContextWindow('qwen4-35b-a3b')).toBe(262_144);
     expect(resolveModelContextWindow('deepseek-chat')).toBe(128_000);
   });
 

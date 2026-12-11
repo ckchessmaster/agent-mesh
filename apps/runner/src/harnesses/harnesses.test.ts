@@ -16,9 +16,11 @@ import {
   HarnessTurnExecutor,
   classifyHarnessError,
   clearAipContextWindowCache,
+  clearDiscoveredModelContextWindowCache,
   extractCorruptDatabasePaths,
   isolateCopilotEnvironment,
   quarantineCorruptCodexState,
+  recordDiscoveredModelContextWindows,
   type HarnessTurnRequest,
 } from './index.js';
 
@@ -72,6 +74,7 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
 
   beforeEach(async () => {
     clearAipContextWindowCache();
+    clearDiscoveredModelContextWindowCache();
     rootDir = path.resolve(
       process.cwd(),
       `.test-tmp-harnesses-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -2913,5 +2916,59 @@ process.exit(1);
       }),
     );
     expect(codexSingleParser.finalize(0, null).usage?.contextTokens).toBe(9_000);
+  });
+
+  it('propagates discovered model contextWindowTokens and reasoningChars into usage_recorded and breakdown', async () => {
+    recordDiscoveredModelContextWindows('codex', [
+      {
+        id: 'future-custom-codex',
+        displayName: 'Future Custom Codex',
+        description: null,
+        source: 'cli',
+        contextWindowTokens: 768_000,
+      },
+    ]);
+
+    const stubBin = await writeStubCli(
+      binDir,
+      'fake-codex-discovered',
+      `
+      const lines = [
+        { type: 'thread.started', thread_id: 'thr_disc_1' },
+        { type: 'item.completed', item: { id: 'r1', type: 'reasoning', text: 'Thinking deeply about context accounting across many tokens.' } },
+        { type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Done.' } },
+        { type: 'turn.completed', usage: { input_tokens: 10_000, cached_input_tokens: 2_000, output_tokens: 150 } },
+      ];
+      for (const l of lines) process.stdout.write(JSON.stringify(l) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { codex: stubBin },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const result = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        model: 'future-custom-codex',
+      }),
+      (e) => {
+        RunnerTurnEventSchema.parse(e);
+        events.push(e);
+      },
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('completed');
+    expect(result.usage?.contextWindowTokens).toBe(768_000);
+    const usageEvt = events.find((e) => e.type === 'usage_recorded');
+    expect(usageEvt?.type === 'usage_recorded' && usageEvt.contextWindowTokens).toBe(768_000);
+
+    const breakdownItems = result.usage?.contextBreakdown?.items ?? [];
+    expect(breakdownItems.some((i) => i.key === 'reasoning')).toBe(true);
+    expect(breakdownItems.some((i) => i.key === 'unattributed')).toBe(true);
+    expect(breakdownItems.some((i) => i.key === 'system_prompt')).toBe(false);
   });
 });

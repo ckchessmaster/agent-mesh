@@ -1537,6 +1537,62 @@ function isCompanionBinaryAllowed(
 
 const AIP_CONTEXT_WINDOW_TTL_MS = 5 * 60 * 1_000;
 const AIP_CONTEXT_WINDOW_ERROR_TTL_MS = 30 * 1_000;
+const DISCOVERED_CONTEXT_WINDOW_TTL_MS = 15 * 60 * 1_000;
+
+interface DiscoveredContextWindowCacheEntry {
+  tokens: number;
+  expiresAt: number;
+}
+
+const discoveredModelContextWindowCache = new Map<string, DiscoveredContextWindowCacheEntry>();
+
+function discoveredContextWindowKey(harness: HarnessType, modelId: string): string {
+  return `${harness}\0${modelId.trim().toLowerCase()}`;
+}
+
+export function clearDiscoveredModelContextWindowCache(): void {
+  discoveredModelContextWindowCache.clear();
+}
+
+export function recordDiscoveredModelContextWindows(
+  harness: HarnessType,
+  models: readonly DiscoveredModel[],
+  nowMs = Date.now(),
+): void {
+  const expiresAt = nowMs + DISCOVERED_CONTEXT_WINDOW_TTL_MS;
+  for (const model of models) {
+    const id = model.id.trim();
+    const tokens = model.contextWindowTokens;
+    if (!id || typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) {
+      continue;
+    }
+    discoveredModelContextWindowCache.set(discoveredContextWindowKey(harness, id), {
+      tokens: Math.floor(tokens),
+      expiresAt,
+    });
+  }
+}
+
+export function getDiscoveredModelContextWindow(
+  harness: HarnessType,
+  modelId: string,
+  nowMs = Date.now(),
+): number | null {
+  const trimmed = modelId.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const key = discoveredContextWindowKey(harness, trimmed);
+  const entry = discoveredModelContextWindowCache.get(key);
+  if (!entry) {
+    return null;
+  }
+  if (nowMs >= entry.expiresAt) {
+    discoveredModelContextWindowCache.delete(key);
+    return null;
+  }
+  return entry.tokens;
+}
 
 interface AipContextWindowCacheEntry {
   expiresAt: number;
@@ -1892,6 +1948,16 @@ export function parseCopilotConfigModels(stdout: string): DiscoveredModel[] {
  * Discovers available models for a harness (or custom `baseUrl` provider).
  */
 export async function discoverCliModels(
+  options: DiscoverCliModelsOptions,
+): Promise<DiscoverCliModelsResult> {
+  const result = await discoverCliModelsUncached(options);
+  if (result.models.length > 0) {
+    recordDiscoveredModelContextWindows(options.harness, result.models);
+  }
+  return result;
+}
+
+async function discoverCliModelsUncached(
   options: DiscoverCliModelsOptions,
 ): Promise<DiscoverCliModelsResult> {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;

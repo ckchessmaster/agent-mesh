@@ -661,6 +661,59 @@ describe('UI component render checks', () => {
     expect(breakdownHtml).toContain('Messages');
     expect(breakdownHtml).not.toContain('Skills');
 
+    const estimatedAgyHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="context"
+        onChangeTab={vi.fn()}
+        session={sampleSession}
+        contextUsage={{
+          ...contextUsage,
+          model: 'gemini-4-hydrogen-high',
+          currentContextTokens: 306_400,
+          contextWindowTokens: 1_048_576,
+          contextBreakdown: {
+            source: 'estimated',
+            items: [
+              { key: 'messages', label: 'Messages', tokens: 60_000 },
+              { key: 'reasoning', label: 'Reasoning / Thinking', tokens: 45_000 },
+              { key: 'tool_io', label: 'Tool I/O', tokens: 90_000 },
+              {
+                key: 'unattributed',
+                label: 'Harness & Unattributed',
+                tokens: 111_400,
+                detail:
+                  'CLI system prompt, built-in tool schemas, internal/truncated tool & subagent context, and tokenizer variance',
+              },
+            ],
+          },
+        }}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={null}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(estimatedAgyHtml).toContain('gemini-4-hydrogen-high');
+    expect(estimatedAgyHtml).toContain('306.4k / 1.05M tokens');
+    expect(estimatedAgyHtml).toContain('est.');
+    expect(estimatedAgyHtml).toContain('Reasoning / Thinking');
+    expect(estimatedAgyHtml).toContain('bg-fuchsia-400');
+    expect(estimatedAgyHtml).toContain('Harness &amp; Unattributed');
+    expect(estimatedAgyHtml).toContain(
+      'title="CLI system prompt, built-in tool schemas, internal/truncated tool &amp; subagent context, and tokenizer variance"',
+    );
+
     const composerPopoverHtml = renderToStaticMarkup(
       <Composer
         session={sampleSession}

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  HARNESS_UNATTRIBUTED_DETAIL,
   estimateContextBreakdown,
   parseClaudeContextMarkdown,
   parseTokenCount,
@@ -130,7 +131,7 @@ describe('context-breakdown', () => {
     expect(timedOut).toBeNull();
   });
 
-  it('estimates breakdown with residual System Prompt & Tools and scales if over total', () => {
+  it('estimates breakdown with Reasoning / Thinking, residual Harness & Unattributed, and scales if over total', () => {
     const est = estimateContextBreakdown({
       currentContextTokens: 10_000,
       repoInstructionFiles: [{ name: 'AGENTS.md', chars: 1_600 }],
@@ -139,6 +140,7 @@ describe('context-breakdown', () => {
       skillsDetail: '2 CLI skills',
       projectContextChars: 1_200,
       messagesChars: 2_000,
+      reasoningChars: 1_200,
       toolIoChars: 400,
     });
     expect(est.source).toBe('estimated');
@@ -151,8 +153,17 @@ describe('context-breakdown', () => {
     expect(byKey.get('skills')?.tokens).toBe(100);
     expect(byKey.get('project_context')?.tokens).toBe(300);
     expect(byKey.get('messages')?.tokens).toBe(500);
+    expect(byKey.get('reasoning')?.tokens).toBe(300);
+    expect(byKey.get('reasoning')?.label).toBe('Reasoning / Thinking');
     expect(byKey.get('tool_io')?.tokens).toBe(100);
-    expect(byKey.get('system_prompt')?.tokens).toBe(8_400);
+    expect(byKey.get('unattributed')).toEqual({
+      key: 'unattributed',
+      label: 'Harness & Unattributed',
+      tokens: 8_100,
+      detail: HARNESS_UNATTRIBUTED_DETAIL,
+    });
+    expect(byKey.get('system_prompt')).toBeUndefined();
+    expect(est.items[est.items.length - 1]?.key).toBe('unattributed');
 
     // When known estimates exceed currentContextTokens, scale proportionally
     const scaled = estimateContextBreakdown({

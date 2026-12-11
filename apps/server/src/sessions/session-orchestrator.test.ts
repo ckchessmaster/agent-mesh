@@ -6,7 +6,10 @@ import { loadConfig } from '../config.js';
 import { InMemoryPushSubscriptionStore, WebPushService } from '../notifications/webpush.js';
 import { OpenRouterBalancePoller } from '../routing/quota-health.js';
 import { RunnerUnavailableError } from '../runner/runner-hub.js';
-import { computeEffectiveRequiredLabels } from './session-orchestrator.js';
+import {
+  computeEffectiveRequiredLabels,
+  selectMessagesForActiveNativeSession,
+} from './session-orchestrator.js';
 import { verifyMemoryTurnToken } from '../memories/memory-token.js';
 import { stripNullBytes } from './session-store.js';
 import type {
@@ -5128,6 +5131,271 @@ describe('Manual cancel lifecycle (no failover, queue clearing, send-now)', () =
     // Impossible 17.01M was discarded; estimated breakdown sum (> 0 and <= 200k) is used instead
     expect(usage.currentContextTokens).toBeGreaterThan(0);
     expect(usage.currentContextTokens).toBeLessThanOrEqual(200_000);
+
+    await app.close();
+  });
+
+  it('counts activity note/thought without double-counting toolEvents, attributes residual to unattributed, and scopes fresh-session switches', async () => {
+    const noteText = 'a'.repeat(400); // 100 tokens added to messages
+    const thoughtText = 'b'.repeat(800); // 200 tokens in reasoning
+    const toolInput = { cmd: 'c'.repeat(400) };
+    const toolOutput = { stdout: 'd'.repeat(400) };
+
+    let turnNumber = 0;
+    const mockRunner = new MockRunnerDispatcher(async (input, options) => {
+      turnNumber += 1;
+      const nowIso = new Date().toISOString();
+      if (turnNumber === 1) {
+        await options?.onEvent?.({
+          type: 'thought_delta',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          delta: thoughtText,
+          timestamp: nowIso,
+        });
+        await options?.onEvent?.({
+          type: 'assistant_delta',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          delta: noteText,
+          timestamp: nowIso,
+        });
+        await options?.onEvent?.({
+          type: 'tool_call',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          toolCallId: 'tc-1',
+          toolName: 'bash',
+          input: toolInput,
+          timestamp: nowIso,
+        });
+        await options?.onEvent?.({
+          type: 'tool_result',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          toolCallId: 'tc-1',
+          toolName: 'bash',
+          status: 'completed',
+          output: toolOutput,
+          timestamp: nowIso,
+        });
+        return {
+          type: 'turn_result',
+          requestId: 'req-turn-1',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'completed',
+          finalText: 'Final answer 1',
+          externalSessionId: 'ext-turn-1',
+          usage: {
+            inputTokens: 10_000,
+            outputTokens: 200,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            estimatedCostUsd: 0.01,
+            contextTokens: 10_000,
+            contextBreakdown: {
+              source: 'estimated',
+              items: [
+                { key: 'repo_instructions', label: 'Repo Instructions', tokens: 100 },
+                { key: 'system_prompt', label: 'System Prompt & Tools', tokens: 9_900 },
+              ],
+            },
+          },
+          durationMs: 100,
+        };
+      }
+
+      if (turnNumber === 2) {
+        // Fresh native session after model switch (resume=false)
+        return {
+          type: 'turn_result',
+          requestId: 'req-turn-2',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'completed',
+          finalText: 'Switched answer',
+          externalSessionId: 'ext-agy-1',
+          usage: {
+            inputTokens: 2_000,
+            outputTokens: 50,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            estimatedCostUsd: 0.01,
+            contextTokens: 2_000,
+            contextBreakdown: {
+              source: 'estimated',
+              items: [{ key: 'project_context', label: 'Project & Mode Context', tokens: 200 }],
+            },
+          },
+          durationMs: 100,
+        };
+      }
+
+      // Turn 3: Resumed on antigravity (resume=true)
+      return {
+        type: 'turn_result',
+        requestId: 'req-turn-3',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'Resumed answer',
+        externalSessionId: 'ext-agy-1',
+        usage: {
+          inputTokens: 3_000,
+          outputTokens: 50,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          estimatedCostUsd: 0.01,
+          contextTokens: 3_000,
+          contextBreakdown: {
+            source: 'estimated',
+            items: [{ key: 'project_context', label: 'Project & Mode Context', tokens: 200 }],
+          },
+        },
+        durationMs: 100,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    // Turn 1
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'Activity breakdown session',
+        initialMessage: 'Inspect project',
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const sessionId = createRes.json().session.id;
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    const detail1 = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    const items1 = detail1.json().contextUsage.contextBreakdown.items as Array<{
+      key: string;
+      label: string;
+      tokens: number;
+      detail?: string;
+    }>;
+    const byKey1 = new Map(items1.map((i) => [i.key, i]));
+
+    // Messages = user ('Inspect project' = 15) + finalText ('Final answer 1' = 14) + note (400) = 429 chars -> 108 tokens
+    expect(byKey1.get('messages')?.tokens).toBe(Math.ceil((15 + 14 + 400) / 4));
+    // Reasoning = thought (800 chars -> 200 tokens)
+    expect(byKey1.get('reasoning')).toEqual({
+      key: 'reasoning',
+      label: 'Reasoning / Thinking',
+      tokens: 200,
+    });
+    // Tool I/O = JSON.stringify(toolInput).length + JSON.stringify(toolOutput).length (counted once, NOT doubled by activity tool item)
+    const expectedToolIoChars =
+      JSON.stringify(toolInput).length + JSON.stringify(toolOutput).length;
+    expect(byKey1.get('tool_io')?.tokens).toBe(Math.ceil(expectedToolIoChars / 4));
+    // Residual attributed to unattributed, NOT system_prompt
+    expect(byKey1.get('system_prompt')).toBeUndefined();
+    expect(byKey1.get('unattributed')?.label).toBe('Harness & Unattributed');
+    expect(byKey1.get('unattributed')?.detail).toContain('CLI system prompt');
+    expect(items1.reduce((s, i) => s + i.tokens, 0)).toBe(10_000);
+
+    // Turn 2: switch model -> fresh native session (resume=false)
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/switch-model`,
+      headers,
+      payload: { providerId: 'antigravity' },
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Short prompt 2' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    const detail2 = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    const items2 = detail2.json().contextUsage.contextBreakdown.items as Array<{
+      key: string;
+      tokens: number;
+    }>;
+    const byKey2 = new Map(items2.map((i) => [i.key, i]));
+    // Scoped to Turn 2 only: 'Short prompt 2' (14) + 'Switched answer' (15) = 29 chars -> 8 tokens (not Turn 1's 108!)
+    expect(byKey2.get('messages')?.tokens).toBe(Math.ceil((14 + 15) / 4));
+    expect(byKey2.get('reasoning')).toBeUndefined();
+    expect(byKey2.get('tool_io')).toBeUndefined();
+
+    // Turn 3: resumed on antigravity (resume=true) -> accumulates Turn 2 + Turn 3, still excluding Turn 1
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'Follow-up 3' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    const detail3 = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    const items3 = detail3.json().contextUsage.contextBreakdown.items as Array<{
+      key: string;
+      tokens: number;
+    }>;
+    const byKey3 = new Map(items3.map((i) => [i.key, i]));
+    // Turn 2 (14 + 15) + Turn 3 ('Follow-up 3' = 11 + 'Resumed answer' = 14) = 54 chars -> 14 tokens
+    expect(byKey3.get('messages')?.tokens).toBe(Math.ceil((14 + 15 + 11 + 14) / 4));
+    expect(byKey3.get('reasoning')).toBeUndefined();
+    expect(byKey3.get('tool_io')).toBeUndefined();
+
+    // Direct helper check for backwards compatibility with null providerId/modelId
+    const scopedNulls = selectMessagesForActiveNativeSession(
+      [
+        {
+          id: 'm1',
+          sessionId,
+          role: 'user',
+          content: 'hi',
+          attachments: [],
+          providerId: null,
+          modelId: null,
+          toolEvents: [],
+          activity: [],
+          turnDurationMs: null,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'm2',
+          sessionId,
+          role: 'assistant',
+          content: 'hello',
+          attachments: [],
+          providerId: null,
+          modelId: null,
+          toolEvents: [],
+          activity: [],
+          turnDurationMs: 10,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      { providerId: 'antigravity', modelId: 'gemini-4-hydrogen-high', startedFreshNativeSession: false },
+    );
+    expect(scopedNulls).toHaveLength(2);
 
     await app.close();
   });

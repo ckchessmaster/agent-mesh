@@ -418,6 +418,47 @@ function buildProviderEnv(
   };
 }
 
+const HARNESS_UNATTRIBUTED_DETAIL =
+  'CLI system prompt, built-in tool schemas, internal/truncated tool & subagent context, and tokenizer variance';
+
+export function selectMessagesForActiveNativeSession(
+  messages: readonly MessageDto[],
+  scope?: {
+    providerId: string;
+    modelId: string;
+    startedFreshNativeSession: boolean;
+  },
+): readonly MessageDto[] {
+  if (!scope || messages.length === 0) {
+    return messages;
+  }
+
+  if (scope.startedFreshNativeSession) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]!.role === 'user') {
+        return messages.slice(i);
+      }
+    }
+    return messages;
+  }
+
+  let startIndex = 0;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i]!;
+    if (msg.role === 'assistant') {
+      const providerMismatch =
+        msg.providerId !== null && msg.providerId !== scope.providerId;
+      const modelMismatch =
+        msg.modelId !== null && msg.modelId !== scope.modelId;
+      if (providerMismatch || modelMismatch) {
+        startIndex = i + 1;
+        break;
+      }
+    }
+  }
+  return messages.slice(startIndex);
+}
+
 export class SessionOrchestrator {
   private readonly activeRuns = new Map<string, Promise<void>>();
   private readonly activeTurnIds = new Map<string, string>();
@@ -2729,6 +2770,11 @@ export class SessionOrchestrator {
           session.id,
           contextUsageFields.contextTokens,
           result.usage?.contextBreakdown,
+          {
+            providerId: provider.id,
+            modelId: effectiveModel,
+            startedFreshNativeSession: !externalSessionId,
+          },
         );
         const estimatedContextTokens =
           contextUsageFields.contextTokens === null &&
@@ -3296,25 +3342,48 @@ export class SessionOrchestrator {
 
   /**
    * Enriches an estimated context breakdown with full multi-turn conversation
-   * history (`messages` and `tool_io` char counts) from `sessionStore` so
-   * multi-turn sessions reflect accumulated messages rather than only the last turn.
+   * history (`messages`, `reasoning`, and `tool_io` char counts) from `sessionStore`,
+   * scoped to the active native conversation when a switch starts fresh (`resume=false`).
    */
   private async enrichEstimatedContextBreakdown(
     sessionId: string,
     contextTokens: number | null,
     breakdown: ContextBreakdown | undefined,
+    scope?: {
+      providerId: string;
+      modelId: string;
+      startedFreshNativeSession: boolean;
+    },
   ): Promise<ContextBreakdown | null> {
     if (!breakdown) return null;
     if (breakdown.source === 'native') return breakdown;
 
     try {
-      const messages = await this.deps.sessionStore.listMessages(sessionId);
+      const allMessages = await this.deps.sessionStore.listMessages(sessionId);
+      const messages = selectMessagesForActiveNativeSession(allMessages, scope);
       if (messages.length === 0) return breakdown;
 
       let messageChars = 0;
+      let reasoningChars = 0;
       let toolIoChars = 0;
       for (const msg of messages) {
         messageChars += msg.content.length;
+        const hasToolEvents = (msg.toolEvents?.length ?? 0) > 0;
+        for (const item of msg.activity ?? []) {
+          if (item.kind === 'note') {
+            messageChars += item.text.length;
+          } else if (item.kind === 'thought') {
+            reasoningChars += item.text.length;
+          } else if (item.kind === 'tool' && !hasToolEvents) {
+            try {
+              if (item.input !== undefined) toolIoChars += JSON.stringify(item.input).length;
+              if (item.output !== undefined) toolIoChars += JSON.stringify(item.output).length;
+            } catch {
+              // Ignore non-serializable tool payloads
+            }
+            if (item.error) toolIoChars += item.error.length;
+          }
+        }
         for (const te of msg.toolEvents ?? []) {
           try {
             if (te.input !== undefined) toolIoChars += JSON.stringify(te.input).length;
@@ -3327,9 +3396,15 @@ export class SessionOrchestrator {
       }
 
       const messagesTokens = Math.ceil(messageChars / 4);
+      const reasoningTokens = Math.ceil(reasoningChars / 4);
       const toolIoTokens = Math.ceil(toolIoChars / 4);
       const nonSystemItems: ContextBreakdownItem[] = breakdown.items.filter(
-        (item) => item.key !== 'system_prompt' && item.key !== 'messages' && item.key !== 'tool_io',
+        (item) =>
+          item.key !== 'system_prompt' &&
+          item.key !== 'unattributed' &&
+          item.key !== 'messages' &&
+          item.key !== 'reasoning' &&
+          item.key !== 'tool_io',
       );
       if (messagesTokens > 0) {
         nonSystemItems.push({
@@ -3337,6 +3412,13 @@ export class SessionOrchestrator {
           label: 'Messages',
           tokens: messagesTokens,
           detail: `${messages.length} message${messages.length === 1 ? '' : 's'}`,
+        });
+      }
+      if (reasoningTokens > 0) {
+        nonSystemItems.push({
+          key: 'reasoning',
+          label: 'Reasoning / Thinking',
+          tokens: reasoningTokens,
         });
       }
       if (toolIoTokens > 0) {
@@ -3357,7 +3439,15 @@ export class SessionOrchestrator {
         const residual = totalContext - knownSum;
         const items =
           residual > 0
-            ? [{ key: 'system_prompt' as const, label: 'System Prompt & Tools', tokens: residual }, ...nonSystemItems]
+            ? [
+                ...nonSystemItems,
+                {
+                  key: 'unattributed' as const,
+                  label: 'Harness & Unattributed',
+                  tokens: residual,
+                  detail: HARNESS_UNATTRIBUTED_DETAIL,
+                },
+              ]
             : nonSystemItems;
         return { ...breakdown, items };
       }
@@ -3370,7 +3460,15 @@ export class SessionOrchestrator {
       const remainder = totalContext - scaledSum;
       const items =
         remainder > 0
-          ? [{ key: 'system_prompt' as const, label: 'System Prompt & Tools', tokens: remainder }, ...scaled]
+          ? [
+              ...scaled,
+              {
+                key: 'unattributed' as const,
+                label: 'Harness & Unattributed',
+                tokens: remainder,
+                detail: HARNESS_UNATTRIBUTED_DETAIL,
+              },
+            ]
           : scaled;
       return { ...breakdown, items };
     } catch {

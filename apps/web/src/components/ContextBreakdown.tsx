@@ -10,7 +10,9 @@ export const CONTEXT_BREAKDOWN_COLORS: Record<string, string> = {
   skills: 'bg-amber-400',
   project_context: 'bg-cyan-400',
   messages: 'bg-blue-400',
+  reasoning: 'bg-fuchsia-400',
   tool_io: 'bg-orange-400',
+  unattributed: 'bg-slate-400',
   buffer: 'bg-zinc-500',
 };
 
