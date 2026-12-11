@@ -53,6 +53,9 @@ describe('auth-bundle extraction, isolation, and rehash', () => {
       harness: 'claude',
       stateRoot,
       homeDir,
+      // Isolate from the host env: a real CLAUDE_CONFIG_DIR would otherwise
+      // take precedence over the temp homeDir in the candidate list.
+      baseEnv: {},
       platform: 'linux',
     });
     expect(res.ok).toBe(true);
@@ -217,6 +220,7 @@ describe('auth-bundle extraction, isolation, and rehash', () => {
       harness: 'copilot',
       stateRoot,
       homeDir,
+      baseEnv: {},
       platform: 'linux',
     });
     expect(copilotRes.ok).toBe(true);
