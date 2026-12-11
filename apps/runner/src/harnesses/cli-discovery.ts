@@ -14,7 +14,7 @@ import {
 } from '@agentmesh/shared';
 import { isValidCommandToken } from '../config.js';
 import { execInProcessGroup } from '../process/kill-tree.js';
-import { resolveVaultAuthDir } from './auth-bundle.js';
+import { buildCompanionVaultEnv, resolveVaultAuthDir } from './auth-bundle.js';
 import {
   isSupportedCopilotToken,
   isolateCopilotEnvironment,
@@ -478,6 +478,13 @@ export async function buildCliLoginLaunchSpec(
   }
 }
 
+export async function tightenSensitiveDirPermissions(dirPath: string): Promise<void> {
+  if (process.platform === 'win32') return;
+  await fs.chmod(dirPath, 0o700).catch(() => undefined);
+  const aipSub = path.join(dirPath, 'aip');
+  await fs.chmod(aipSub, 0o700).catch(() => undefined);
+}
+
 /**
  * Best-effort copy of CLI auth state from `/root/.{gemini,copilot,claude,codex,config}`
  * into `stateRoot`, skipping ephemeral `antigravity-cli/{log,crashes,cache}` directories.
@@ -539,6 +546,7 @@ export async function syncCliAuthState(
           return true;
         },
       });
+      await tightenSensitiveDirPermissions(dstDir);
     } catch {
       // Best-effort sync; ignore individual permission or race errors
     }
@@ -583,8 +591,9 @@ export async function restoreExtraStateDirs(
 
     const dstDir = path.join(resolvedTarget, dir);
     try {
-      await fs.mkdir(dstDir, { recursive: true });
+      await fs.mkdir(dstDir, { recursive: true, mode: 0o700 });
       await fs.cp(srcDir, dstDir, { recursive: true, force: false });
+      await tightenSensitiveDirPermissions(dstDir);
     } catch {
       // Best-effort restore
     }
@@ -1134,6 +1143,9 @@ export async function checkCompanionAuthStatus(
     }
 
     const execFileImpl = options.execFileImpl ?? defaultExecFile;
+    const homeForCheck = baseEnv.HOME || os.homedir();
+    await tightenSensitiveDirPermissions(path.join(homeForCheck, '.config')).catch(() => undefined);
+    await tightenSensitiveDirPermissions(path.join(homeForCheck, '.aip')).catch(() => undefined);
     const res = await execFileImpl(authCheckCommand[0]!, authCheckCommand.slice(1), {
       env: baseEnv,
       timeoutMs: 8_000,
@@ -1191,6 +1203,7 @@ export async function isCompanionBinaryAvailable(
 export async function checkCompanionsAuthStatus(options: {
   dbCompanions?: readonly CompanionProbeSpec[];
   allowDbCompanions?: boolean;
+  stateRoot?: string;
   baseEnv?: NodeJS.ProcessEnv;
   execFileImpl?: ExecFileFn;
 }): Promise<CompanionAuthStatus[]> {
@@ -1198,8 +1211,15 @@ export async function checkCompanionsAuthStatus(options: {
 
   if (options.allowDbCompanions !== false && options.dbCompanions && options.dbCompanions.length > 0) {
     const dbStatuses = await Promise.all(
-      options.dbCompanions.map((spec) =>
-        checkCompanionAuthStatus({
+      options.dbCompanions.map(async (spec) => {
+        const compEnv = options.stateRoot
+          ? await buildCompanionVaultEnv(
+              options.stateRoot,
+              [spec.id, spec.binary, spec.name],
+              options.baseEnv ?? process.env,
+            )
+          : options.baseEnv;
+        return checkCompanionAuthStatus({
           id: spec.id,
           source: 'db',
           binary: spec.binary,
@@ -1207,10 +1227,10 @@ export async function checkCompanionsAuthStatus(options: {
           companionName: spec.name,
           loginCommand: spec.loginCommand,
           authCheckCommand: spec.authCheckCommand,
-          baseEnv: options.baseEnv,
+          baseEnv: compEnv,
           execFileImpl: options.execFileImpl,
-        }),
-      ),
+        });
+      }),
     );
     for (const status of dbStatuses) {
       if (status) {

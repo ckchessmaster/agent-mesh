@@ -27,6 +27,7 @@ import type {
   TurnExecutor,
 } from '../runner-daemon.js';
 import { AgyHarnessAdapter } from './agy-adapter.js';
+import { buildCompanionVaultEnv } from './auth-bundle.js';
 import {
   DEFAULT_WATCHED_ARTIFACTS,
   detectChangedArtifacts,
@@ -50,6 +51,7 @@ import { ClaudeHarnessAdapter } from './claude-adapter.js';
 import {
   getDiscoveredModelContextWindow,
   resolveAipModelContextWindows,
+  tightenSensitiveDirPermissions,
 } from './cli-discovery.js';
 import { CodexHarnessAdapter } from './codex-adapter.js';
 import {
@@ -817,6 +819,26 @@ export class HarnessTurnExecutor implements TurnExecutor {
           ...invocation,
           env: prependDirToPath(invocation.env, binaryDir, this.platform),
         };
+      }
+      if (hasCommandPrefix && !req.env?.XDG_CONFIG_HOME) {
+        const wrapperBin = req.commandPrefix?.[0]?.trim();
+        const wrapperKey = wrapperBin ? path.basename(wrapperBin).replace(/\.exe$/i, '') : '';
+        if (wrapperKey) {
+          invocation = {
+            ...invocation,
+            env: await buildCompanionVaultEnv(
+              this.stateRoot,
+              [wrapperKey],
+              invocation.env,
+            ),
+          };
+          if (wrapperKey.toLowerCase() === 'aip') {
+            const homeDir = invocation.env.HOME || os.homedir();
+            await tightenSensitiveDirPermissions(path.join(homeDir, '.config')).catch(
+              () => undefined,
+            );
+          }
+        }
       }
     } catch (err) {
       await mcpConfig?.cleanup().catch(() => undefined);

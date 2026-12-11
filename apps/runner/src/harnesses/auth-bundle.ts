@@ -232,7 +232,18 @@ export async function applyAuthVaultBundle(
     }
 
     expectedRelPaths.add(normalizedRel);
-    await fs.mkdir(path.dirname(targetPath), { recursive: true, mode: 0o700 });
+    const parentDir = path.dirname(targetPath);
+    await fs.mkdir(parentDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+      let cur = parentDir;
+      while (cur.startsWith(resolvedScopeRoot)) {
+        await fs.chmod(cur, 0o700).catch(() => undefined);
+        if (cur === resolvedScopeRoot) break;
+        const next = path.dirname(cur);
+        if (next === cur) break;
+        cur = next;
+      }
+    }
     const tmpPath = `${targetPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
     await fs.writeFile(tmpPath, buf, { mode: file.mode ?? 0o600 });
     await fs.rename(tmpPath, targetPath);
@@ -555,10 +566,23 @@ export async function extractHarnessAuthBundle(
         const configParsed = configBuf ? parseJsonSafe(configBuf) : null;
         if (configParsed) {
           const filtered: Record<string, unknown> = {};
-          for (const key of ['lastLoggedInUser', 'logged_in_users', 'copilot_tokens']) {
+          for (const key of [
+            'lastLoggedInUser',
+            'loggedInUsers',
+            'logged_in_users',
+            'authTokens',
+            'copilot_tokens',
+          ]) {
             if (configParsed[key] !== undefined) filtered[key] = configParsed[key];
           }
-          if (configParsed.copilot_tokens !== undefined) {
+          const authTokens = configParsed.authTokens;
+          const hasCamelAuthTokens =
+            (Array.isArray(authTokens) && authTokens.length > 0) ||
+            (authTokens !== null &&
+              typeof authTokens === 'object' &&
+              !Array.isArray(authTokens) &&
+              Object.keys(authTokens as Record<string, unknown>).length > 0);
+          if (configParsed.copilot_tokens !== undefined || hasCamelAuthTokens) {
             hasPortableToken = true;
           }
           if (Object.keys(filtered).length > 0) {
@@ -750,14 +774,65 @@ export async function extractCompanionAuthBundle(
 
   const files: AuthVaultBundleFile[] = [];
   const budget = { remainingBytes: MAX_VAULT_BUNDLE_BYTES };
+  const dirs = new Set<string>();
 
   for (const rawDir of options.stateDirs) {
     const trimmed = rawDir.trim();
-    if (!SAFE_STATE_DIR_RE.test(trimmed)) continue;
-    await walkCompanionStateDir(path.join(baseDir, trimmed), trimmed, files, budget);
+    if (SAFE_STATE_DIR_RE.test(trimmed)) {
+      dirs.add(trimmed);
+    }
+  }
+  if (dirs.has('.aip') || options.scopeKey.toLowerCase() === 'aip') {
+    dirs.add('.config/aip');
   }
 
-  return buildBundlePayload('companion', options.scopeKey, '', files, null);
+  for (const dirRel of dirs) {
+    await walkCompanionStateDir(path.join(baseDir, dirRel), dirRel, files, budget);
+  }
+
+  // Filter out ephemeral lock/update-check files
+  const filtered = files.filter(
+    (f) =>
+      !f.relativePath.endsWith('/update-check') &&
+      !f.relativePath.endsWith('/session.lock') &&
+      !f.relativePath.endsWith('.lock'),
+  );
+
+  return buildBundlePayload('companion', options.scopeKey, '', filtered, null);
+}
+
+/**
+ * Builds an environment overlay pointing `XDG_CONFIG_HOME` to a synced
+ * companion vault directory (e.g. `$STATE_ROOT/auth-vault/companion/<id>/default/.config`)
+ * when a `.config` directory is present in that vault bundle.
+ */
+export async function buildCompanionVaultEnv(
+  stateRoot: string,
+  companionKeys: readonly (string | undefined | null)[],
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): Promise<NodeJS.ProcessEnv> {
+  if ((baseEnv.AGENTMESH_AUTH_SYNC ?? process.env.AGENTMESH_AUTH_SYNC) === 'false') {
+    return baseEnv;
+  }
+  for (const rawKey of companionKeys) {
+    const key = rawKey?.trim();
+    if (!key) continue;
+    const vaultDir = await resolveVaultAuthDir(stateRoot, 'companion', key, '');
+    if (!vaultDir) continue;
+    const xdgDir = path.join(vaultDir, '.config');
+    try {
+      const stat = await fs.stat(xdgDir);
+      if (stat.isDirectory()) {
+        return {
+          ...baseEnv,
+          XDG_CONFIG_HOME: xdgDir,
+        };
+      }
+    } catch {
+      // no .config in this vault dir
+    }
+  }
+  return baseEnv;
 }
 
 /**

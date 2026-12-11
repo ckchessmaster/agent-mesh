@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   applyAuthVaultBundle,
+  buildCompanionVaultEnv,
   computeAuthBundleHash,
   extractCompanionAuthBundle,
   extractHarnessAuthBundle,
@@ -194,5 +195,61 @@ describe('auth-bundle extraction, isolation, and rehash', () => {
     expect(res.ok).toBe(true);
     if (!res.ok) return;
     expect(res.bundle.files.map((f) => f.relativePath)).toEqual(['.aip/credentials.json']);
+  });
+
+  it('extracts copilot v1 camelCase authTokens and aip .config/aip with 0700 dir permissions', async () => {
+    const root = await makeTempDir('am-auth-v1-');
+    const homeDir = path.join(root, 'home');
+    const stateRoot = path.join(root, 'state');
+
+    await fs.mkdir(path.join(homeDir, '.copilot'), { recursive: true });
+    await fs.writeFile(
+      path.join(homeDir, '.copilot', 'config.json'),
+      JSON.stringify({
+        firstLaunchAt: '2026-01-01T00:00:00Z',
+        lastLoggedInUser: { host: 'https://github.com', login: 'CKingdon_bee' },
+        loggedInUsers: [{ host: 'https://github.com', login: 'CKingdon_bee' }],
+        authTokens: { 'https://github.com:CKingdon_bee': 'gho_test_token' },
+      }),
+    );
+
+    const copilotRes = await extractHarnessAuthBundle({
+      harness: 'copilot',
+      stateRoot,
+      homeDir,
+      platform: 'linux',
+    });
+    expect(copilotRes.ok).toBe(true);
+    if (!copilotRes.ok) return;
+    expect(copilotRes.bundle.accountHint).toBe('CKingdon_bee');
+    const cfgFile = copilotRes.bundle.files.find((f) => f.relativePath === 'config.json')!;
+    const cfgJson = JSON.parse(Buffer.from(cfgFile.contentBase64, 'base64').toString('utf8'));
+    expect(cfgJson.authTokens).toEqual({ 'https://github.com:CKingdon_bee': 'gho_test_token' });
+    expect(cfgJson.firstLaunchAt).toBeUndefined();
+
+    // aip companion includes .config/aip/session.json, skips locks, and applies with 0700
+    await fs.mkdir(path.join(homeDir, '.config', 'aip'), { recursive: true });
+    await fs.writeFile(path.join(homeDir, '.config', 'aip', 'session.json'), '{"access":"tok"}');
+    await fs.writeFile(path.join(homeDir, '.config', 'aip', 'session.lock'), '');
+    await fs.writeFile(path.join(homeDir, '.config', 'aip', 'update-check'), '123');
+
+    const aipRes = await extractCompanionAuthBundle({
+      scopeKey: 'aip',
+      stateDirs: ['.aip'],
+      stateRoot,
+      homeDir,
+    });
+    expect(aipRes.ok).toBe(true);
+    if (!aipRes.ok) return;
+    expect(aipRes.bundle.files.map((f) => f.relativePath)).toEqual(['.config/aip/session.json']);
+
+    const applied = await applyAuthVaultBundle(stateRoot, aipRes.bundle);
+    if (process.platform !== 'win32') {
+      const st = await fs.stat(path.join(applied.dir, '.config', 'aip'));
+      expect(st.mode & 0o777).toBe(0o700);
+    }
+
+    const vaultEnv = await buildCompanionVaultEnv(stateRoot, ['aip'], {});
+    expect(vaultEnv.XDG_CONFIG_HOME).toBe(path.join(applied.dir, '.config'));
   });
 });
