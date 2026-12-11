@@ -9,18 +9,22 @@ import {
   Clock,
   FolderGit2,
   GitBranch,
+  Loader2,
   Menu,
   Moon,
   MoreHorizontal,
   PanelRight,
+  Rocket,
   Server,
   SlidersHorizontal,
   Sun,
+  XCircle,
 } from 'lucide-react';
-import type { ProjectDto, RepoDto, SessionDto, WorkHoursOverride } from '../api/types';
+import type { ProjectDto, RepoDto, SessionDto, ShipRunDto, WorkHoursOverride } from '../api/types';
 import type { PushState } from '../hooks/usePushNotifications';
 import type { StreamConnectionState } from '../hooks/useSessionStream';
 import type { ThemeMode } from '../hooks/useTheme';
+import { isActiveShipRunStatus, summarizeShipStage } from '../utils/ship';
 import { ProjectIcon } from './ProjectIcon';
 
 export type WorkspaceView =
@@ -54,6 +58,8 @@ export interface TopBarProps {
   onToggleSidebar: () => void;
   rightDrawerOpen: boolean;
   onToggleRightDrawer: () => void;
+  shipRun?: ShipRunDto | null;
+  onOpenShipDrawer?: () => void;
 }
 
 const WORK_HOURS_OPTIONS: Array<{ value: WorkHoursOverride; label: string; title: string }> = [
@@ -83,6 +89,8 @@ export function TopBar({
   onToggleSidebar,
   rightDrawerOpen,
   onToggleRightDrawer,
+  shipRun = null,
+  onOpenShipDrawer,
 }: TopBarProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const mobileMenuRef = useRef<HTMLDivElement | null>(null);
@@ -545,6 +553,46 @@ export function TopBar({
               </div>
             )}
           </div>
+
+          {/* Live Ship Stage Pill */}
+          {activeView === 'chat' &&
+            session &&
+            shipRun &&
+            (isActiveShipRunStatus(shipRun.status) || shipRun.status === 'failed') &&
+            (() => {
+              const stage = summarizeShipStage(shipRun);
+              const toneClasses =
+                stage.tone === 'rose'
+                  ? 'border-rose-500/45 bg-rose-500/15 text-rose-400 hover:bg-rose-500/25'
+                  : stage.tone === 'amber'
+                    ? 'border-amber-500/45 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                    : stage.tone === 'emerald'
+                      ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25'
+                      : 'border-indigo-500/45 bg-indigo-500/15 text-indigo-300 hover:bg-indigo-500/25';
+              return (
+                <button
+                  type="button"
+                  onClick={() => onOpenShipDrawer?.()}
+                  data-testid="topbar-ship-pill"
+                  title={stage.detail ? `${stage.summary} — ${stage.detail}` : stage.summary}
+                  className={`inline-flex h-9 max-w-[180px] items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition sm:max-w-[260px] ${toneClasses}`}
+                >
+                  {stage.spinning ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : stage.tone === 'rose' ? (
+                    <XCircle className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <Rocket className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span className="truncate">{stage.summary}</span>
+                  {stage.detail && (
+                    <span className="hidden truncate text-[10px] opacity-80 md:inline">
+                      · {stage.detail}
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
 
           {/* Right Drawer Toggle (Spec / Changes / Ship) */}
           {activeView === 'chat' && session && (

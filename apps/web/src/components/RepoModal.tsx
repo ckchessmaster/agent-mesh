@@ -63,6 +63,9 @@ export function RepoModal({
   const [namespacesInput, setNamespacesInput] = useState(
     (repo?.homelabNamespaces ?? []).join(', '),
   );
+  const [createGithubRelease, setCreateGithubRelease] = useState(
+    Boolean(repo?.releaseConfig?.createGithubRelease),
+  );
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -82,6 +85,10 @@ export function RepoModal({
       .map((s) => s.trim())
       .filter(Boolean);
     const { githubPatMode, githubPatId } = parsePatSelection(patSelection);
+    const releaseConfig = {
+      ...(repo?.releaseConfig ?? {}),
+      createGithubRelease,
+    };
 
     try {
       const saved = isEdit && repo
@@ -93,6 +100,7 @@ export function RepoModal({
             githubPatId,
             defaultRoutingPreset: defaultRoutingPreset.trim() || null,
             homelabNamespaces,
+            releaseConfig,
           })
         : await apiClient.createRepo({
             name: name.trim(),
@@ -102,6 +110,7 @@ export function RepoModal({
             githubPatId,
             defaultRoutingPreset: defaultRoutingPreset.trim() || null,
             homelabNamespaces,
+            releaseConfig,
           });
       onSaved(saved);
     } catch (err) {
@@ -263,6 +272,28 @@ export function RepoModal({
               className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
             />
           </label>
+
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3">
+            <div className="mb-1.5 font-medium text-[var(--text-secondary)]">
+              Release Settings
+            </div>
+            <label className="flex cursor-pointer items-start gap-2.5">
+              <input
+                type="checkbox"
+                checked={createGithubRelease}
+                onChange={(e) => setCreateGithubRelease(e.target.checked)}
+                className="mt-0.5 accent-indigo-600"
+              />
+              <span>
+                <span className="block font-medium text-[var(--text-primary)]">
+                  Create GitHub Release from AgentMesh
+                </span>
+                <span className="mt-0.5 block text-[11px] text-[var(--text-muted)]">
+                  Leave unchecked when your CI release workflow creates and publishes the GitHub Release (recommended). If enabled, AgentMesh creates the GitHub Release only after tag-triggered workflows finish.
+                </span>
+              </span>
+            </label>
+          </div>
 
           <div className="flex items-center justify-between pt-3">
             {isEdit ? (

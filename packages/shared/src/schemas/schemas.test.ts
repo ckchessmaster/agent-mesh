@@ -78,6 +78,7 @@ import {
   SessionSchema,
   SetRunnerAcceptingInputSchema,
   SetRunnerAcceptingResponseSchema,
+  ShipPipelineDetailsSchema,
   ShipPolicySchema,
   shouldCheckOpenRouterBalance,
   SkillInfoSchema,
@@ -1748,5 +1749,80 @@ describe('Visual benchmark presets, artifact extractor, and capture RPC schemas'
     });
     expect(res.screenshots).toHaveLength(1);
     expect(res.runtimeErrorCount).toBe(1);
+  });
+
+  it('validates ShipPipelineDetailsSchema and ShipUpdatedEventSchema with pipelineDetails', () => {
+    const details = ShipPipelineDetailsSchema.parse({
+      prHeadSha: 'abc1234',
+      prChecks: [
+        {
+          id: 101,
+          name: 'Typecheck, Build & Test',
+          workflowName: 'CI',
+          status: 'in_progress',
+          conclusion: null,
+          detailsUrl: 'https://github.com/org/repo/actions/runs/1/job/101',
+          startedAt: '2026-12-11T03:00:00.000Z',
+          steps: [
+            {
+              number: 1,
+              name: 'Checkout',
+              status: 'completed',
+              conclusion: 'success',
+              startedAt: '2026-12-11T03:00:01.000Z',
+              completedAt: '2026-12-11T03:00:05.000Z',
+            },
+            {
+              number: 2,
+              name: 'Run tests',
+              status: 'in_progress',
+              startedAt: '2026-12-11T03:00:05.000Z',
+            },
+          ],
+        },
+      ],
+      releaseTargetSha: 'def5678',
+      releaseTaggedAt: '2026-12-11T03:05:00.000Z',
+      releaseWorkflowStatus: 'running',
+      releaseWorkflowRuns: [
+        {
+          id: 9001,
+          name: 'Release',
+          status: 'in_progress',
+          htmlUrl: 'https://github.com/org/repo/actions/runs/9001',
+          jobs: [
+            {
+              id: 201,
+              name: 'publish-containers-and-helm',
+              status: 'in_progress',
+              steps: [
+                { number: 1, name: 'Build & Push', status: 'in_progress' },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(details.releaseWorkflowStatus).toBe('running');
+    expect(details.releasePublished).toBe(false);
+    expect(details.prChecks[0]?.steps[1]?.conclusion).toBeNull();
+
+    const event = RunnerTurnEventSchema.parse({
+      type: 'ship_updated',
+      sessionId: 'sess-1',
+      turnId: 'ship-1',
+      timestamp: '2026-12-11T03:05:10.000Z',
+      shipRunId: 'run-1',
+      status: 'releasing',
+      releaseTag: 'v3.19.0',
+      pipelineDetails: details,
+      message: 'Watching release pipeline...',
+    });
+
+    expect(event.type).toBe('ship_updated');
+    if (event.type === 'ship_updated') {
+      expect(event.pipelineDetails?.releaseWorkflowRuns[0]?.id).toBe(9001);
+    }
   });
 });

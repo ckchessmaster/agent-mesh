@@ -1,3 +1,5 @@
+import type { ShipPipelineJob, ShipWorkflowStep } from '@agentmesh/shared';
+
 export interface GitHubOwnerRepo {
   owner: string;
   repo: string;
@@ -21,6 +23,10 @@ export interface CheckRunSummary {
   conclusion: string | null;
   detailsUrl: string | null;
   jobId?: number;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  workflowName?: string | null;
+  steps?: ShipWorkflowStep[];
 }
 
 export type CheckRunsRollupState = 'pending' | 'success' | 'failure';
@@ -67,6 +73,19 @@ export interface ReleaseWorkflowRunSummary {
   status: string;
   conclusion: string | null;
   htmlUrl: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  jobs?: ShipPipelineJob[];
+}
+
+export interface ReleaseWorkflowStatusOptions {
+  headSha?: string;
+  includeJobs?: boolean;
+}
+
+export interface CommitWorkflowJobsLookup {
+  byJobId: Map<number, ShipPipelineJob>;
+  byName: Map<string, ShipPipelineJob>;
 }
 
 export interface ReleaseWorkflowStatus {
@@ -330,6 +349,8 @@ export class GitHubClient {
         conclusion?: string | null;
         details_url?: string | null;
         html_url?: string | null;
+        started_at?: string | null;
+        completed_at?: string | null;
       }>;
     }>(
       'GET',
@@ -346,6 +367,8 @@ export class GitHubClient {
         conclusion: run.conclusion ?? null,
         detailsUrl,
         ...(jobId !== undefined ? { jobId } : {}),
+        startedAt: run.started_at ?? null,
+        completedAt: run.completed_at ?? null,
       };
     });
 
@@ -534,32 +557,195 @@ export class GitHubClient {
     };
   }
 
+  async getWorkflowRunJobs(
+    owner: string,
+    repo: string,
+    runId: number,
+    workflowName?: string,
+  ): Promise<ShipPipelineJob[]> {
+    const { data } = await this.requestJson<{
+      jobs?: Array<{
+        id?: number;
+        name?: string;
+        workflow_name?: string | null;
+        status?: string;
+        conclusion?: string | null;
+        html_url?: string | null;
+        started_at?: string | null;
+        completed_at?: string | null;
+        steps?: Array<{
+          number?: number;
+          name?: string;
+          status?: string;
+          conclusion?: string | null;
+          started_at?: string | null;
+          completed_at?: string | null;
+        }>;
+      }>;
+    }>(
+      'GET',
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${runId}/jobs?per_page=100`,
+    );
+
+    return (data.jobs ?? []).map((job) => {
+      const steps: ShipWorkflowStep[] = (job.steps ?? [])
+        .filter((s) => typeof s.number === 'number' && Number.isInteger(s.number) && s.number > 0)
+        .map((s) => ({
+          number: s.number!,
+          name: s.name ?? `Step ${s.number}`,
+          status: s.status ?? 'queued',
+          conclusion: s.conclusion ?? null,
+          startedAt: s.started_at ?? null,
+          completedAt: s.completed_at ?? null,
+        }));
+
+      return {
+        ...(typeof job.id === 'number' && Number.isInteger(job.id) && job.id > 0
+          ? { id: job.id }
+          : {}),
+        name: job.name ?? 'job',
+        workflowName: job.workflow_name ?? workflowName ?? null,
+        status: job.status ?? 'queued',
+        conclusion: job.conclusion ?? null,
+        detailsUrl: job.html_url ?? null,
+        startedAt: job.started_at ?? null,
+        completedAt: job.completed_at ?? null,
+        steps,
+      };
+    });
+  }
+
+  async getCommitWorkflowJobs(
+    owner: string,
+    repo: string,
+    headSha: string,
+  ): Promise<CommitWorkflowJobsLookup> {
+    const byJobId = new Map<number, ShipPipelineJob>();
+    const byName = new Map<string, ShipPipelineJob>();
+
+    const { data } = await this.requestJson<{
+      workflow_runs?: Array<{
+        id: number;
+        name?: string | null;
+      }>;
+    }>(
+      'GET',
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=20`,
+    );
+
+    const runs = (data.workflow_runs ?? []).slice(0, 5);
+    for (const run of runs) {
+      try {
+        const jobs = await this.getWorkflowRunJobs(
+          owner,
+          repo,
+          run.id,
+          run.name ?? undefined,
+        );
+        for (const job of jobs) {
+          if (job.id !== undefined) {
+            byJobId.set(job.id, job);
+          }
+          if (!byName.has(job.name)) {
+            byName.set(job.name, job);
+          }
+        }
+      } catch {
+        // Best-effort enrichment per workflow run
+      }
+    }
+
+    return { byJobId, byName };
+  }
+
+  async getReleaseByTag(
+    owner: string,
+    repo: string,
+    tagName: string,
+  ): Promise<GitHubReleaseResult | null> {
+    try {
+      const { data } = await this.requestJson<{
+        id: number;
+        tag_name: string;
+        html_url: string;
+        name?: string;
+        draft?: boolean;
+        prerelease?: boolean;
+      }>(
+        'GET',
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/tags/${encodeURIComponent(tagName)}`,
+      );
+      return {
+        id: data.id,
+        tagName: data.tag_name,
+        htmlUrl: data.html_url,
+        name: data.name ?? data.tag_name,
+        draft: Boolean(data.draft),
+        prerelease: Boolean(data.prerelease),
+      };
+    } catch (err) {
+      if (err instanceof GitHubApiError && err.status === 404) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
   async getReleaseWorkflowStatus(
     owner: string,
     repo: string,
     tagName: string,
+    options: ReleaseWorkflowStatusOptions = {},
   ): Promise<ReleaseWorkflowStatus> {
+    type RawWorkflowRun = {
+      id: number;
+      name?: string;
+      status?: string;
+      conclusion?: string | null;
+      html_url?: string | null;
+      head_branch?: string | null;
+      created_at?: string | null;
+      updated_at?: string | null;
+    };
+
     const { data } = await this.requestJson<{
-      workflow_runs?: Array<{
-        id: number;
-        name?: string;
-        status?: string;
-        conclusion?: string | null;
-        html_url?: string | null;
-        head_branch?: string | null;
-      }>;
+      workflow_runs?: RawWorkflowRun[];
     }>(
       'GET',
       `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs?branch=${encodeURIComponent(tagName)}&per_page=20`,
     );
 
-    const runs: ReleaseWorkflowRunSummary[] = (data.workflow_runs ?? []).map((r) => ({
+    let rawRuns = data.workflow_runs ?? [];
+    if (rawRuns.length === 0 && options.headSha) {
+      const fallback = await this.requestJson<{
+        workflow_runs?: RawWorkflowRun[];
+      }>(
+        'GET',
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs?head_sha=${encodeURIComponent(options.headSha)}&event=push&per_page=20`,
+      );
+      rawRuns = (fallback.data.workflow_runs ?? []).filter((r) => r.head_branch === tagName);
+    }
+
+    const runs: ReleaseWorkflowRunSummary[] = rawRuns.map((r) => ({
       id: r.id,
       name: r.name ?? 'release-workflow',
       status: r.status ?? 'queued',
       conclusion: r.conclusion ?? null,
       htmlUrl: r.html_url ?? null,
+      createdAt: r.created_at ?? null,
+      updatedAt: r.updated_at ?? null,
+      jobs: [],
     }));
+
+    if (options.includeJobs && runs.length > 0) {
+      for (const run of runs.slice(0, 5)) {
+        try {
+          run.jobs = await this.getWorkflowRunJobs(owner, repo, run.id, run.name);
+        } catch {
+          run.jobs = [];
+        }
+      }
+    }
 
     if (runs.length === 0) {
       return { status: 'none', runs };

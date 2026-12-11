@@ -239,7 +239,7 @@ describe('createRunnerShipHandler', () => {
     expect(calls[1]!.env?.COPILOT_GITHUB_TOKEN).toBeUndefined();
   });
 
-  it('cuts a release by bumping the latest semver tag, pushing the annotated tag, and running gh release create', async () => {
+  it('cuts a release by bumping the latest semver tag and pushing the annotated tag without creating a GitHub Release early', async () => {
     const calls: Array<{ cmd: string; args: readonly string[]; env?: NodeJS.ProcessEnv }> = [];
     const execCommand: ShipCommandRunner = async (cmd, args, opts) => {
       calls.push({ cmd, args, env: opts?.env });
@@ -283,16 +283,6 @@ describe('createRunnerShipHandler', () => {
       if (cmd === 'git' && args.includes('push')) {
         return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
       }
-      if (cmd === 'gh' && args[0] === 'release' && args[1] === 'create') {
-        return {
-          exitCode: 0,
-          signal: null,
-          stdout: 'https://github.com/ckingdon/agent-mesh/releases/tag/v0.11.0\n',
-          stderr: '',
-          timedOut: false,
-          aborted: false,
-        };
-      }
       throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`);
     };
 
@@ -318,10 +308,10 @@ describe('createRunnerShipHandler', () => {
     expect(outcome.exitCode).toBe(0);
     expect(JSON.parse(outcome.stdout)).toEqual({
       releaseTag: 'v0.11.0',
-      releaseUrl: 'https://github.com/ckingdon/agent-mesh/releases/tag/v0.11.0',
+      releaseUrl: null,
       targetCommitish: 'deadbeef1234567890',
       previousTag: 'v0.10.2',
-      ghReleaseCreated: true,
+      ghReleaseCreated: false,
     });
 
     // Verify annotated tag creation & push used v0.11.0 and isolated env
@@ -335,20 +325,11 @@ describe('createRunnerShipHandler', () => {
     expect(pushTagCall?.env?.GIT_CONFIG_KEY_0).toBe('http.https://github.com/.extraHeader');
     expect(pushTagCall?.env?.COPILOT_GITHUB_TOKEN).toBeUndefined();
 
-    const ghReleaseCall = calls.find((c) => c.cmd === 'gh');
-    expect(ghReleaseCall?.args).toEqual([
-      'release',
-      'create',
-      'v0.11.0',
-      '--title',
-      'v0.11.0',
-      '--generate-notes',
-    ]);
-    expect(ghReleaseCall?.env?.GH_TOKEN).toBe('ghp_release_pat');
-    expect(ghReleaseCall?.env?.COPILOT_GITHUB_TOKEN).toBeUndefined();
+    // Never invokes `gh` during tag push even when createGithubRelease is true
+    expect(calls.some((c) => c.cmd === 'gh')).toBe(false);
   });
 
-  it('returns tag and targetCommitish for server API fallback when gh binary is unavailable (ENOENT)', async () => {
+  it('pushes tag and returns targetCommitish without invoking gh when merge_and_release is used', async () => {
     const execCommand: ShipCommandRunner = async (cmd, args) => {
       if (cmd === 'git' && args.includes('get-url')) {
         return { exitCode: 0, signal: null, stdout: 'https://github.com/o/r.git\n', stderr: '', timedOut: false, aborted: false };
@@ -364,11 +345,6 @@ describe('createRunnerShipHandler', () => {
       }
       if (cmd === 'git') {
         return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
-      }
-      if (cmd === 'gh') {
-        const err = new Error('spawn gh ENOENT') as NodeJS.ErrnoException;
-        err.code = 'ENOENT';
-        throw err;
       }
       throw new Error(`Unexpected command: ${cmd}`);
     };
@@ -413,9 +389,6 @@ describe('createRunnerShipHandler', () => {
       if (cmd === 'git') {
         return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
       }
-      if (cmd === 'gh' && args[0] === 'release') {
-        return { exitCode: 0, signal: null, stdout: 'https://github.com/o/r/releases/tag/v0.0.1\n', stderr: '', timedOut: false, aborted: false };
-      }
       throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`);
     };
 
@@ -447,7 +420,7 @@ describe('createRunnerShipHandler', () => {
     expect(prCreateCall?.env?.GH_TOKEN).toBe('ghp_from_rpc_pr');
     expect(prCreateCall?.env?.COPILOT_GITHUB_TOKEN).toBeUndefined();
 
-    // 3. create_release uses req.githubPat in git extraHeader and gh release create
+    // 3. create_release uses req.githubPat in git extraHeader and never creates a GitHub Release directly
     const relOutcome = await handler(
       makeShipRequest({
         action: 'create_release',
@@ -463,62 +436,7 @@ describe('createRunnerShipHandler', () => {
     expect(pushTagCall?.env?.GIT_CONFIG_VALUE_0).toContain(
       Buffer.from('x-access-token:ghp_from_rpc_rel', 'utf8').toString('base64'),
     );
-    const ghRelCall = calls.find((c) => c.cmd === 'gh' && c.args[0] === 'release');
-    expect(ghRelCall?.env?.GH_TOKEN).toBe('ghp_from_rpc_rel');
-    expect(ghRelCall?.env?.COPILOT_GITHUB_TOKEN).toBeUndefined();
-  });
-
-  it('creates a draft GitHub Release when repository immutable-releases is enabled', async () => {
-    const ghCalls: string[][] = [];
-    const execCommand: ShipCommandRunner = async (cmd, args) => {
-      if (cmd === 'git' && args.includes('get-url')) {
-        return {
-          exitCode: 0,
-          signal: null,
-          stdout: 'https://github.com/ckingdon/agent-mesh.git\n',
-          stderr: '',
-          timedOut: false,
-          aborted: false,
-        };
-      }
-      if (cmd === 'git' && args.includes('--list')) {
-        return { exitCode: 0, signal: null, stdout: 'v0.1.0\n', stderr: '', timedOut: false, aborted: false };
-      }
-      if (cmd === 'git' && args.includes('rev-parse')) {
-        return { exitCode: 0, signal: null, stdout: 'deadbeef\n', stderr: '', timedOut: false, aborted: false };
-      }
-      if (cmd === 'gh' && args[0] === 'api' && args[1]?.includes('/immutable-releases')) {
-        ghCalls.push([...args]);
-        return { exitCode: 0, signal: null, stdout: 'true\n', stderr: '', timedOut: false, aborted: false };
-      }
-      if (cmd === 'gh' && args[0] === 'release' && args[1] === 'create') {
-        ghCalls.push([...args]);
-        return {
-          exitCode: 0,
-          signal: null,
-          stdout: 'https://github.com/ckingdon/agent-mesh/releases/tag/v0.1.1\n',
-          stderr: '',
-          timedOut: false,
-          aborted: false,
-        };
-      }
-      return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
-    };
-
-    const handler = createRunnerShipHandler({ execCommand, getRepoPat: () => 'ghp_test' });
-    const outcome = await handler(
-      makeShipRequest({
-        action: 'create_release',
-        repoRemoteUrl: 'https://github.com/ckingdon/agent-mesh.git',
-        policy: ShipPolicySchema.parse({ mode: 'merge_and_release', createGithubRelease: true }),
-      }),
-      makeMockWorktreeManager(),
-      new AbortController().signal,
-    );
-
-    expect(outcome.exitCode).toBe(0);
-    const createCall = ghCalls.find((args) => args[0] === 'release' && args[1] === 'create');
-    expect(createCall).toContain('--draft');
+    expect(calls.some((c) => c.cmd === 'gh' && c.args[0] === 'release')).toBe(false);
   });
 
   it('recovers existing PR URL and number when gh pr create fails with "already exists" containing the PR URL', async () => {

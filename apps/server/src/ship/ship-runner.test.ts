@@ -29,6 +29,7 @@ import {
 } from './github-client.js';
 import type {
   CheckRunsRollup,
+  CommitWorkflowJobsLookup,
   GitHubClient,
   GitHubReleaseResult,
   MergePullRequestResult,
@@ -60,6 +61,8 @@ interface HarnessContext {
     mergePullRequest: ReturnType<typeof vi.fn<() => Promise<MergePullRequestResult>>>;
     deleteBranch: ReturnType<typeof vi.fn<() => Promise<boolean>>>;
     createGitHubRelease: ReturnType<typeof vi.fn<() => Promise<GitHubReleaseResult>>>;
+    getReleaseByTag: ReturnType<typeof vi.fn<() => Promise<GitHubReleaseResult | null>>>;
+    getCommitWorkflowJobs: ReturnType<typeof vi.fn<() => Promise<CommitWorkflowJobsLookup>>>;
     getReleaseWorkflowStatus: ReturnType<typeof vi.fn>;
   };
   repoId: string;
@@ -70,6 +73,9 @@ interface HarnessContext {
 
 async function createTestHarness(options?: {
   turnStatus?: 'completed' | 'failed';
+  now?: () => Date;
+  releaseWorkflowDiscoveryGraceMs?: number;
+  releaseLookupRetryDelayMs?: number;
 }): Promise<HarnessContext> {
   const encryptionKey = randomBytes(32);
   const repoStore = new InMemoryRepoStore(encryptionKey);
@@ -179,10 +185,10 @@ async function createTestHarness(options?: {
           exitCode: 0,
           stdout: JSON.stringify({
             releaseTag: 'v1.2.4',
-            releaseUrl: 'https://github.com/ckingdon/agent-mesh/releases/tag/v1.2.4',
+            releaseUrl: null,
             targetCommitish: 'bbb2222',
             previousTag: 'v1.2.3',
-            ghReleaseCreated: true,
+            ghReleaseCreated: false,
           }),
           stderr: '',
           durationMs: 40,
@@ -293,6 +299,22 @@ async function createTestHarness(options?: {
         prerelease: false,
       }),
     ),
+    getReleaseByTag: vi.fn(
+      async (): Promise<GitHubReleaseResult | null> => ({
+        id: 500,
+        tagName: 'v1.2.4',
+        htmlUrl: 'https://github.com/ckingdon/agent-mesh/releases/tag/v1.2.4',
+        name: 'v1.2.4',
+        draft: false,
+        prerelease: false,
+      }),
+    ),
+    getCommitWorkflowJobs: vi.fn(
+      async (): Promise<CommitWorkflowJobsLookup> => ({
+        byJobId: new Map(),
+        byName: new Map(),
+      }),
+    ),
     getReleaseWorkflowStatus: vi.fn(async () => ({ status: 'success', runs: [] })),
   };
 
@@ -306,6 +328,11 @@ async function createTestHarness(options?: {
     eventBus,
     webPushService,
     pollIntervalMs: 60_000,
+    ...(options?.now ? { now: options.now } : {}),
+    ...(options?.releaseWorkflowDiscoveryGraceMs !== undefined
+      ? { releaseWorkflowDiscoveryGraceMs: options.releaseWorkflowDiscoveryGraceMs }
+      : {}),
+    releaseLookupRetryDelayMs: options?.releaseLookupRetryDelayMs ?? 0,
     githubClientFactory: () => githubMock as unknown as GitHubClient,
   });
 
@@ -418,6 +445,130 @@ describe('GitHubClient & URL parsing', () => {
     expect(logs).toContain('truncated');
   });
 
+  it('fetches workflow run jobs/steps, enriches commit jobs, falls back to headSha for release runs, and handles 404 on getReleaseByTag', async () => {
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/actions/runs?branch=v3.19.0')) {
+        return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+      }
+      if (url.includes('/actions/runs?head_sha=rel-sha-1&event=push')) {
+        return new Response(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 901,
+                name: 'Release',
+                status: 'in_progress',
+                conclusion: null,
+                html_url: 'https://github.com/o/r/actions/runs/901',
+                head_branch: 'v3.19.0',
+                created_at: '2026-12-11T03:00:00.000Z',
+                updated_at: '2026-12-11T03:01:00.000Z',
+              },
+              {
+                id: 902,
+                name: 'CI',
+                status: 'completed',
+                conclusion: 'success',
+                html_url: 'https://github.com/o/r/actions/runs/902',
+                head_branch: 'main',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/actions/runs?head_sha=pr-sha-1')) {
+        return new Response(
+          JSON.stringify({
+            workflow_runs: [{ id: 801, name: 'CI' }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/actions/runs/901/jobs')) {
+        return new Response(
+          JSON.stringify({
+            jobs: [
+              {
+                id: 7001,
+                name: 'publish-containers-and-helm',
+                status: 'in_progress',
+                conclusion: null,
+                html_url: 'https://github.com/o/r/actions/runs/901/job/7001',
+                started_at: '2026-12-11T03:00:05.000Z',
+                steps: [
+                  { number: 1, name: 'Checkout', status: 'completed', conclusion: 'success' },
+                  { number: 2, name: 'Build & Push Server Image', status: 'in_progress', conclusion: null },
+                ],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/actions/runs/801/jobs')) {
+        return new Response(
+          JSON.stringify({
+            jobs: [
+              {
+                id: 6001,
+                name: 'Typecheck, Build & Test',
+                status: 'completed',
+                conclusion: 'success',
+                html_url: 'https://github.com/o/r/actions/runs/801/job/6001',
+                steps: [{ number: 1, name: 'Run tests', status: 'completed', conclusion: 'success' }],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/releases/tags/v3.19.0')) {
+        return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+      }
+      if (url.endsWith('/releases/tags/v3.19.1')) {
+        return new Response(
+          JSON.stringify({
+            id: 44,
+            tag_name: 'v3.19.1',
+            html_url: 'https://github.com/o/r/releases/tag/v3.19.1',
+            name: 'v3.19.1',
+            draft: false,
+            prerelease: false,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ message: 'Unexpected URL' }), { status: 404 });
+    });
+
+    const client = createGitHubClient({
+      pat: 'ghp_unit_test_pat',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    const commitJobs = await client.getCommitWorkflowJobs('o', 'r', 'pr-sha-1');
+    expect(commitJobs.byJobId.get(6001)?.workflowName).toBe('CI');
+    expect(commitJobs.byJobId.get(6001)?.steps[0]?.name).toBe('Run tests');
+
+    const wfStatus = await client.getReleaseWorkflowStatus('o', 'r', 'v3.19.0', {
+      headSha: 'rel-sha-1',
+      includeJobs: true,
+    });
+    expect(wfStatus.status).toBe('pending');
+    expect(wfStatus.runs).toHaveLength(1);
+    expect(wfStatus.runs[0]?.id).toBe(901);
+    expect(wfStatus.runs[0]?.jobs?.[0]?.steps[1]?.name).toBe('Build & Push Server Image');
+
+    expect(await client.getReleaseByTag('o', 'r', 'v3.19.0')).toBeNull();
+    expect(await client.getReleaseByTag('o', 'r', 'v3.19.1')).toMatchObject({
+      tagName: 'v3.19.1',
+      htmlUrl: 'https://github.com/o/r/releases/tag/v3.19.1',
+      draft: false,
+    });
+  });
+
   it('parses /ship slash command args cleanly', () => {
     expect(parseShipSlashArgs('')).toEqual({});
     expect(parseShipSlashArgs('pr')).toEqual({ mode: 'pr_only' });
@@ -476,18 +627,32 @@ describe('ShipRunner durable state machine', () => {
     expect(h.githubMock.mergePullRequest).toHaveBeenCalledTimes(1);
     expect(h.githubMock.deleteBranch).toHaveBeenCalledTimes(1);
 
-    // Tick 4: Cut release -> completed
+    // Tick 4: Phase A — Push tag only (remains in 'releasing', posts intermediate chat, no push yet)
     const t4 = await h.shipRunner.tickRun(t3);
-    expect(t4.status).toBe('completed');
+    expect(t4.status).toBe('releasing');
     expect(t4.releaseTag).toBe('v1.2.4');
-    expect(t4.releaseUrl).toBe('https://github.com/ckingdon/agent-mesh/releases/tag/v1.2.4');
+    expect(t4.releaseUrl).toBeNull();
+    expect(t4.pipelineDetails?.releaseWorkflowStatus).toBe('discovering');
     expect(h.shipActions.at(-1)?.action).toBe('create_release');
     expect(h.shipActions.at(-1)?.githubPat).toBe('ghp_test_repo_pat');
     expect(h.shipActions.at(-1)?.repoRemoteUrl).toBe(
       'https://github.com/ckingdon/agent-mesh.git',
     );
+    expect(h.pushSendFn).not.toHaveBeenCalled();
 
-    // Chat thread gets release + Helm/deploy follow-up message and Web Push is fired
+    const midMessages = await h.sessionStore.listMessages(h.sessionId);
+    expect(midMessages.at(-1)?.content).toContain('Watching the release pipeline');
+
+    // Tick 5: Phase B — Release workflow passes & published GH Release is resolved -> completed
+    const t5 = await h.shipRunner.tickRun(t4);
+    expect(t5.status).toBe('completed');
+    expect(t5.releaseTag).toBe('v1.2.4');
+    expect(t5.releaseUrl).toBe('https://github.com/ckingdon/agent-mesh/releases/tag/v1.2.4');
+    expect(t5.pipelineDetails?.releaseWorkflowStatus).toBe('passing');
+    expect(t5.pipelineDetails?.releasePublished).toBe(true);
+    expect(h.githubMock.createGitHubRelease).not.toHaveBeenCalled();
+
+    // Chat thread gets release + Helm/deploy follow-up message and Web Push is fired once
     const messages = await h.sessionStore.listMessages(h.sessionId);
     const lastMsg = messages[messages.length - 1];
     expect(lastMsg?.content).toContain('v1.2.4');
@@ -501,7 +666,9 @@ describe('ShipRunner durable state machine', () => {
     expect(shipStatuses).toEqual([
       'pushing',
       'ci_running',
+      'ci_running',
       'merging',
+      'releasing',
       'releasing',
       'completed',
     ]);
@@ -825,66 +992,27 @@ describe('ShipRunner durable state machine', () => {
     expect(h.pushSendFn).toHaveBeenCalledTimes(1);
   });
 
-  it('falls back to GitHub REST API createGitHubRelease when runner returns releaseUrl: null', async () => {
+  it('creates GitHub Release after release pipeline finishes only when createGithubRelease is explicitly true', async () => {
     const h = await createTestHarness();
-    h.shipActionMock.mockImplementation(async (input) => {
-      h.shipActions.push(input);
-      if (input.action === 'push') {
-        return {
-          type: 'command_result',
-          requestId: 'cmd-push',
-          sessionId: input.sessionId,
-          command: 'ship:push',
-          exitCode: 0,
-          stdout: JSON.stringify({ committed: true, pushed: true, headCommit: 'aaa', branchName: input.branchName }),
-          stderr: '',
-          durationMs: 10,
-        };
-      }
-      if (input.action === 'create_pr') {
-        return {
-          type: 'command_result',
-          requestId: 'cmd-pr',
-          sessionId: input.sessionId,
-          command: 'ship:create_pr',
-          exitCode: 0,
-          stdout: JSON.stringify({
-            prNumber: 42,
-            prUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
-            branchName: input.branchName,
-            existing: false,
-          }),
-          stderr: '',
-          durationMs: 10,
-        };
-      }
-      return {
-        type: 'command_result',
-        requestId: 'cmd-rel',
-        sessionId: input.sessionId,
-        command: 'ship:create_release',
-        exitCode: 0,
-        stdout: JSON.stringify({
-          releaseTag: 'v1.2.4',
-          releaseUrl: null,
-          targetCommitish: 'bbb2222',
-          previousTag: 'v1.2.3',
-          ghReleaseCreated: false,
-        }),
-        stderr: '',
-        durationMs: 10,
-      };
-    });
+    h.githubMock.getReleaseByTag.mockResolvedValue(null);
 
     const started = await h.shipRunner.startShip(h.sessionId, {
       mode: 'merge_and_release',
       releaseBump: 'patch',
+      createGithubRelease: true,
     });
     const merging = await h.shipRunner.tickRun(started);
     const releasing = await h.shipRunner.tickRun(merging);
     expect(releasing.status).toBe('releasing');
 
-    const completed = await h.shipRunner.tickRun(releasing);
+    // Phase A: pushes tag, stays releasing, does not call createGitHubRelease early
+    const watching = await h.shipRunner.tickRun(releasing);
+    expect(watching.status).toBe('releasing');
+    expect(watching.releaseTag).toBe('v1.2.4');
+    expect(h.githubMock.createGitHubRelease).not.toHaveBeenCalled();
+
+    // Phase B: workflow succeeds -> now server creates the GitHub Release
+    const completed = await h.shipRunner.tickRun(watching);
     expect(completed.status).toBe('completed');
     expect(completed.releaseTag).toBe('v1.2.4');
     expect(completed.releaseUrl).toBe('https://github.com/ckingdon/agent-mesh/releases/tag/v1.2.4');
@@ -1027,65 +1155,21 @@ describe('ShipRunner durable state machine', () => {
     }
   });
 
-  it('creates a draft GitHub Release via REST fallback when immutable releases are enabled', async () => {
+  it('creates a draft GitHub Release after pipeline completion when createGithubRelease and draftGithubRelease are enabled', async () => {
     const h = await createTestHarness();
-    (h.githubMock as Record<string, unknown>).areImmutableReleasesEnabled = vi.fn(async () => true);
-    h.shipActionMock.mockImplementation(async (input) => {
-      h.shipActions.push(input);
-      if (input.action === 'push') {
-        return {
-          type: 'command_result',
-          requestId: 'cmd-push',
-          sessionId: input.sessionId,
-          command: 'ship:push',
-          exitCode: 0,
-          stdout: JSON.stringify({ committed: true, pushed: true, headCommit: 'aaa', branchName: input.branchName }),
-          stderr: '',
-          durationMs: 10,
-        };
-      }
-      if (input.action === 'create_pr') {
-        return {
-          type: 'command_result',
-          requestId: 'cmd-pr',
-          sessionId: input.sessionId,
-          command: 'ship:create_pr',
-          exitCode: 0,
-          stdout: JSON.stringify({
-            prNumber: 42,
-            prUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
-            branchName: input.branchName,
-            existing: false,
-          }),
-          stderr: '',
-          durationMs: 10,
-        };
-      }
-      return {
-        type: 'command_result',
-        requestId: 'cmd-rel',
-        sessionId: input.sessionId,
-        command: 'ship:create_release',
-        exitCode: 0,
-        stdout: JSON.stringify({
-          releaseTag: 'v1.2.4',
-          releaseUrl: null,
-          targetCommitish: 'bbb2222',
-          previousTag: 'v1.2.3',
-          ghReleaseCreated: false,
-        }),
-        stderr: '',
-        durationMs: 10,
-      };
-    });
+    h.githubMock.getReleaseByTag.mockResolvedValue(null);
 
     const started = await h.shipRunner.startShip(h.sessionId, {
       mode: 'merge_and_release',
       releaseBump: 'patch',
+      createGithubRelease: true,
+      draftGithubRelease: true,
     });
     const merging = await h.shipRunner.tickRun(started);
     const releasing = await h.shipRunner.tickRun(merging);
-    const completed = await h.shipRunner.tickRun(releasing);
+    const watching = await h.shipRunner.tickRun(releasing);
+    expect(watching.status).toBe('releasing');
+    const completed = await h.shipRunner.tickRun(watching);
 
     expect(completed.status).toBe('completed');
     expect(h.githubMock.createGitHubRelease).toHaveBeenCalledWith(
@@ -1096,6 +1180,290 @@ describe('ShipRunner durable state machine', () => {
       undefined,
       { draft: true },
     );
+  });
+
+  it('watches release pipeline stages (discovering -> running -> passing) and defers Web Push until completion', async () => {
+    let nowMs = Date.parse('2026-12-11T03:00:00.000Z');
+    const h = await createTestHarness({
+      now: () => new Date(nowMs),
+      releaseWorkflowDiscoveryGraceMs: 60_000,
+    });
+
+    h.githubMock.getReleaseWorkflowStatus
+      .mockResolvedValueOnce({ status: 'none', runs: [] })
+      .mockResolvedValueOnce({
+        status: 'pending',
+        runs: [
+          {
+            id: 9001,
+            name: 'Release',
+            status: 'in_progress',
+            conclusion: null,
+            htmlUrl: 'https://github.com/ckingdon/agent-mesh/actions/runs/9001',
+            jobs: [
+              {
+                id: 301,
+                name: 'publish-containers-and-helm',
+                status: 'in_progress',
+                conclusion: null,
+                steps: [
+                  { number: 1, name: 'Checkout', status: 'completed', conclusion: 'success' },
+                  { number: 2, name: 'Build & Push Server Image', status: 'in_progress', conclusion: null },
+                ],
+              },
+            ],
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        status: 'success',
+        runs: [
+          {
+            id: 9001,
+            name: 'Release',
+            status: 'completed',
+            conclusion: 'success',
+            htmlUrl: 'https://github.com/ckingdon/agent-mesh/actions/runs/9001',
+            jobs: [
+              {
+                id: 301,
+                name: 'publish-containers-and-helm',
+                status: 'completed',
+                conclusion: 'success',
+                steps: [
+                  { number: 1, name: 'Checkout', status: 'completed', conclusion: 'success' },
+                  { number: 2, name: 'Build & Push Server Image', status: 'completed', conclusion: 'success' },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+
+    const started = await h.shipRunner.startShip(h.sessionId, {
+      mode: 'merge_and_release',
+      releaseBump: 'patch',
+    });
+    const merging = await h.shipRunner.tickRun(started);
+    const releasing = await h.shipRunner.tickRun(merging);
+
+    // Phase A: pushes tag, stays in releasing
+    const tagged = await h.shipRunner.tickRun(releasing);
+    expect(tagged.status).toBe('releasing');
+    expect(tagged.releaseTag).toBe('v1.2.4');
+    expect(tagged.pipelineDetails?.releaseWorkflowStatus).toBe('discovering');
+    expect(h.pushSendFn).not.toHaveBeenCalled();
+
+    // 10s later, workflow still not visible -> stays discovering
+    nowMs += 10_000;
+    const stillDiscovering = await h.shipRunner.tickRun(tagged);
+    expect(stillDiscovering.status).toBe('releasing');
+    expect(stillDiscovering.pipelineDetails?.releaseWorkflowStatus).toBe('discovering');
+    expect(h.pushSendFn).not.toHaveBeenCalled();
+
+    // Workflow starts running with jobs/steps -> stays releasing, updates pipelineDetails
+    nowMs += 10_000;
+    const running = await h.shipRunner.tickRun(stillDiscovering);
+    expect(running.status).toBe('releasing');
+    expect(running.pipelineDetails?.releaseWorkflowStatus).toBe('running');
+    expect(running.pipelineDetails?.releaseWorkflowRuns[0]?.jobs[0]?.steps[1]?.name).toBe(
+      'Build & Push Server Image',
+    );
+    expect(h.pushSendFn).not.toHaveBeenCalled();
+
+    // Workflow completes -> resolves published GH Release, marks completed, sends Web Push
+    nowMs += 30_000;
+    const completed = await h.shipRunner.tickRun(running);
+    expect(completed.status).toBe('completed');
+    expect(completed.releaseUrl).toBe('https://github.com/ckingdon/agent-mesh/releases/tag/v1.2.4');
+    expect(completed.pipelineDetails?.releaseWorkflowStatus).toBe('passing');
+    expect(completed.pipelineDetails?.releasePublished).toBe(true);
+    expect(h.pushSendFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks ship run failed and notifies when release workflow fails', async () => {
+    const h = await createTestHarness();
+    h.githubMock.getReleaseWorkflowStatus.mockResolvedValueOnce({
+      status: 'failure',
+      runs: [
+        {
+          id: 9002,
+          name: 'Release',
+          status: 'completed',
+          conclusion: 'failure',
+          htmlUrl: 'https://github.com/ckingdon/agent-mesh/actions/runs/9002',
+          jobs: [
+            {
+              id: 302,
+              name: 'build-windows-runner',
+              status: 'completed',
+              conclusion: 'failure',
+              steps: [{ number: 1, name: 'Build EXE', status: 'completed', conclusion: 'failure' }],
+            },
+          ],
+        },
+      ],
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, {
+      mode: 'merge_and_release',
+      releaseBump: 'patch',
+    });
+    const merging = await h.shipRunner.tickRun(started);
+    const releasing = await h.shipRunner.tickRun(merging);
+    const tagged = await h.shipRunner.tickRun(releasing);
+    expect(tagged.status).toBe('releasing');
+
+    const failed = await h.shipRunner.tickRun(tagged);
+    expect(failed.status).toBe('failed');
+    expect(failed.lastError).toContain('Release pipeline failed for v1.2.4');
+    expect(failed.lastError).toContain('build-windows-runner');
+    expect(failed.pipelineDetails?.releaseWorkflowStatus).toBe('failing');
+    expect(h.pushSendFn).toHaveBeenCalledTimes(1);
+    const session = await h.sessionStore.getById(h.sessionId);
+    expect(session?.status).toBe('error');
+  });
+
+  it('completes tag-only repos after discovery grace window without creating a GitHub Release when createGithubRelease is false', async () => {
+    let nowMs = Date.parse('2026-12-11T03:00:00.000Z');
+    const h = await createTestHarness({
+      now: () => new Date(nowMs),
+      releaseWorkflowDiscoveryGraceMs: 60_000,
+    });
+    h.githubMock.getReleaseWorkflowStatus.mockResolvedValue({ status: 'none', runs: [] });
+    h.githubMock.getReleaseByTag.mockResolvedValue(null);
+
+    const started = await h.shipRunner.startShip(h.sessionId, {
+      mode: 'merge_and_release',
+      releaseBump: 'patch',
+      createGithubRelease: false,
+    });
+    const merging = await h.shipRunner.tickRun(started);
+    const releasing = await h.shipRunner.tickRun(merging);
+    const tagged = await h.shipRunner.tickRun(releasing);
+    expect(tagged.status).toBe('releasing');
+
+    // Before 60s -> stays discovering
+    nowMs += 30_000;
+    const stillWaiting = await h.shipRunner.tickRun(tagged);
+    expect(stillWaiting.status).toBe('releasing');
+
+    // After 60s -> completes cleanly as tag-only without calling createGitHubRelease
+    nowMs += 31_000;
+    const completed = await h.shipRunner.tickRun(stillWaiting);
+    expect(completed.status).toBe('completed');
+    expect(completed.releaseTag).toBe('v1.2.4');
+    expect(completed.releaseUrl).toBeNull();
+    expect(completed.pipelineDetails?.releaseWorkflowStatus).toBe('none');
+    expect(h.githubMock.createGitHubRelease).not.toHaveBeenCalled();
+  });
+
+  it('resumes Phase B release watching idempotently across restart without re-running create_release', async () => {
+    const h = await createTestHarness();
+    const started = await h.shipRunner.startShip(h.sessionId, {
+      mode: 'merge_and_release',
+      releaseBump: 'patch',
+    });
+    const merging = await h.shipRunner.tickRun(started);
+    const releasing = await h.shipRunner.tickRun(merging);
+    const tagged = await h.shipRunner.tickRun(releasing);
+    expect(tagged.status).toBe('releasing');
+    expect(tagged.releaseTag).toBe('v1.2.4');
+
+    const releaseActionsBefore = h.shipActions.filter((a) => a.action === 'create_release').length;
+    expect(releaseActionsBefore).toBe(1);
+
+    // Simulate restart by creating a new ShipRunner sharing the durable store
+    const restartedRunner = createShipRunner({
+      shipStore: h.shipStore,
+      sessionStore: h.sessionStore,
+      repoStore: h.repoStore,
+      projectStore: h.projectStore,
+      runnerDispatcher: {
+        listRunners: () => [],
+        hasOnlineRunner: () => true,
+        dispatchTurn: vi.fn(),
+        cancelTurn: vi.fn(),
+        requestDiff: vi.fn(),
+        requestShipAction: h.shipActionMock,
+        requestWorktreeCleanup: vi.fn(),
+      },
+      sessionOrchestrator: h.orchestrator,
+      eventBus: h.eventBus,
+      webPushService: h.webPushService,
+      releaseLookupRetryDelayMs: 0,
+      githubClientFactory: () => h.githubMock as unknown as GitHubClient,
+    });
+
+    const completed = await restartedRunner.tickRun(tagged);
+    expect(completed.status).toBe('completed');
+    const releaseActionsAfter = h.shipActions.filter((a) => a.action === 'create_release').length;
+    expect(releaseActionsAfter).toBe(1);
+  });
+
+  it('streams PR CI job and step updates in pipelineDetails even while checks are pending', async () => {
+    const h = await createTestHarness();
+    h.githubMock.getCheckRunsRollup.mockResolvedValue({
+      rollup: 'pending',
+      checks: [
+        {
+          name: 'Typecheck, Build & Test',
+          status: 'in_progress',
+          conclusion: null,
+          detailsUrl: 'https://github.com/ckingdon/agent-mesh/actions/runs/1/job/101',
+          jobId: 101,
+        },
+      ],
+    });
+    h.githubMock.getCommitWorkflowJobs
+      .mockResolvedValueOnce({
+        byJobId: new Map([
+          [
+            101,
+            {
+              id: 101,
+              name: 'Typecheck, Build & Test',
+              workflowName: 'CI',
+              status: 'in_progress',
+              conclusion: null,
+              steps: [{ number: 1, name: 'Checkout', status: 'in_progress', conclusion: null }],
+            },
+          ],
+        ]),
+        byName: new Map(),
+      })
+      .mockResolvedValueOnce({
+        byJobId: new Map([
+          [
+            101,
+            {
+              id: 101,
+              name: 'Typecheck, Build & Test',
+              workflowName: 'CI',
+              status: 'in_progress',
+              conclusion: null,
+              steps: [
+                { number: 1, name: 'Checkout', status: 'completed', conclusion: 'success' },
+                { number: 2, name: 'Run tests', status: 'in_progress', conclusion: null },
+              ],
+            },
+          ],
+        ]),
+        byName: new Map(),
+      });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'pr_only' });
+    const t1 = await h.shipRunner.tickRun(started);
+    expect(t1.pipelineDetails?.prChecks[0]?.steps).toHaveLength(1);
+
+    const t2 = await h.shipRunner.tickRun(t1);
+    expect(t2.pipelineDetails?.prChecks[0]?.steps).toHaveLength(2);
+    expect(t2.pipelineDetails?.prChecks[0]?.steps[1]?.name).toBe('Run tests');
+
+    const ciEvents = h.events.filter(
+      (e) => e.type === 'ship_updated' && e.status === 'ci_running',
+    );
+    expect(ciEvents.length).toBeGreaterThanOrEqual(3);
   });
 
   it('ignores tickAll() while startShip() is awaiting push/create_pr RPCs', async () => {

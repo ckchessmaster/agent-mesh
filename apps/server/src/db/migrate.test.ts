@@ -80,6 +80,7 @@ describe('Postgres SQL migration runner', () => {
       '0020_strata_first_class.sql',
       '0021_benchmarks.sql',
       '0022_benchmark_visual_artifacts.sql',
+      '0023_ship_pipeline_details.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('pg_advisory_lock'))).toBe(true);
@@ -201,6 +202,11 @@ describe('Postgres SQL migration runner', () => {
         q.includes(`ALTER TABLE "benchmark_cells" ADD COLUMN IF NOT EXISTS "artifact_json"`),
       ),
     ).toBe(true);
+    expect(
+      fake.executedSql.some((q) =>
+        q.includes(`ALTER TABLE "ship_runs" ADD COLUMN IF NOT EXISTS "pipeline_details"`),
+      ),
+    ).toBe(true);
 
     const second = await runMigrations(fake.pool);
     expect(second.applied).toEqual([]);
@@ -228,6 +234,7 @@ describe('Postgres SQL migration runner', () => {
       '0020_strata_first_class.sql',
       '0021_benchmarks.sql',
       '0022_benchmark_visual_artifacts.sql',
+      '0023_ship_pipeline_details.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
   });
