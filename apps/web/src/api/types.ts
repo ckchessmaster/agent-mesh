@@ -630,6 +630,8 @@ export interface DiscoverModelsInput {
   cliProfile?: string;
   accountId?: string;
   companionId?: string | null;
+  strataRunnerId?: string | null;
+  strataInstanceId?: string | null;
 }
 
 export interface DiscoverModelsResponse {

@@ -631,6 +631,86 @@ describe('Config & Fastify App Factory', () => {
       cliProfile: 'work-profile',
     });
 
+    // 4. Strata provider model discovery uses runner strataInstances[].availableModels without CLI fallthrough
+    const strataProvider = await app.ctx.providerStore.create({
+      id: 'strata-chris',
+      name: 'CHRIS-DESKTOP',
+      kind: 'strata',
+      harnessType: 'codex',
+      modelId: 'qwen4-35b-a3b-gsq-rco-iq2_s',
+      strataRunnerId: 'runner-strata-1',
+      strataInstanceId: 'default',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+
+    const strataSocket = new MockRunnerSocket();
+    app.ctx.runnerHub.attachSocket(strataSocket as unknown as WebSocket);
+    strataSocket.emitFromRunner({
+      type: 'runner_hello',
+      runnerId: 'runner-strata-1',
+      hostname: 'CHRIS-DESKTOP',
+      platform: 'win32',
+      version: '3.18.0',
+      capabilities: [{ harness: 'codex', available: true }],
+      activeTurnIds: [],
+      strataInstances: [
+        {
+          instanceId: 'default',
+          installed: true,
+          state: 'running',
+          preset: '256k',
+          availablePresets: ['128k', '256k'],
+          expectedAccess: 'local',
+          configuredAccess: 'local',
+          port: 8080,
+          lanAddresses: [],
+          endpoints: [],
+          bindStatus: 'loopback_only',
+          bindOk: true,
+          listenAddresses: ['127.0.0.1:8080'],
+          healthOk: true,
+          modelsOk: true,
+          modelId: 'qwen4-35b-a3b-gsq-rco-iq2_s',
+          availableModels: ['qwen4-35b-a3b-gsq-rco-iq2_s', 'qwen4-14b-iq4'],
+          configuredModel: null,
+          contextTokens: 262144,
+          expectedContextTokens: 262144,
+          configuredContextTokens: null,
+          freeMemoryMb: 32000,
+          firewallRuleOk: true,
+          autoStartEnabled: true,
+          idleStopMinutes: 15,
+          warnings: [],
+          lastError: null,
+          checkedAt: new Date().toISOString(),
+        },
+      ],
+      timestamp: new Date().toISOString(),
+    });
+
+    const strataDiscoverRes = await app.inject({
+      method: 'POST',
+      url: '/api/providers/discover-models',
+      headers,
+      payload: {
+        harnessType: 'codex',
+        accountId: strataProvider.id,
+      },
+    });
+    expect(strataDiscoverRes.statusCode).toBe(200);
+    expect(strataDiscoverRes.json()).toMatchObject({
+      runnerOnline: true,
+      harness: 'codex',
+      requiresAuth: false,
+      models: [
+        { id: 'qwen4-35b-a3b-gsq-rco-iq2_s', source: 'api', contextWindowTokens: 262144 },
+        { id: 'qwen4-14b-iq4', source: 'api' },
+      ],
+    });
+    expect([...mockRunner.sent, ...strataSocket.sent].filter((m) => m.type === 'discover_models_request')).toHaveLength(1);
+
     await app.close();
   });
 

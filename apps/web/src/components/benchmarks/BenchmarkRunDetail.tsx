@@ -18,6 +18,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiClient } from '../../api/client';
+import { ModelSelectorDropdown } from '../ModelSelectorDropdown';
 import type {
   BenchmarkCellDto,
   BenchmarkConsoleEntry,
@@ -102,6 +103,9 @@ export function BenchmarkRunDetail({
   const [judgeProviderId, setJudgeProviderId] = useState<string>(
     initialRun.configSnapshot.judgeConfig?.providerId ?? '',
   );
+  const [judgeModelId, setJudgeModelId] = useState<string>(
+    initialRun.configSnapshot.judgeConfig?.modelId ?? '',
+  );
   const [judgeBusy, setJudgeBusy] = useState(false);
   const [captureBusy, setCaptureBusy] = useState(false);
   const [blindMode, setBlindMode] = useState(initialBlindMode);
@@ -114,6 +118,8 @@ export function BenchmarkRunDetail({
     setRun(initialRun);
     setCells(initialCells);
     setSelectedCellIds(initialCells.slice(0, 2).map((c) => c.id));
+    setJudgeProviderId(initialRun.configSnapshot.judgeConfig?.providerId ?? '');
+    setJudgeModelId(initialRun.configSnapshot.judgeConfig?.modelId ?? '');
     setCellTabs({});
     setLiveIframeErrors({});
   }, [initialRun.id]);
@@ -231,11 +237,13 @@ export function BenchmarkRunDetail({
     setJudgeBusy(true);
     try {
       const existingJudge = run.configSnapshot.judgeConfig;
+      const selectedProvider = providers.find((p) => p.id === pid);
+      const effectiveModelId = judgeModelId.trim() || selectedProvider?.modelId || undefined;
       const res = await apiClient.judgeBenchmarkRun(run.id, {
         judgeConfig: {
           enabled: true,
           providerId: pid,
-          ...(existingJudge?.modelId ? { modelId: existingJudge.modelId } : {}),
+          ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
           rubric:
             existingJudge?.rubric ?? 'Evaluate correctness, completeness, and clarity.',
           scaleMax: existingJudge?.scaleMax ?? 10,
@@ -662,18 +670,36 @@ export function BenchmarkRunDetail({
 
           <select
             value={judgeProviderId}
-            onChange={(e) => setJudgeProviderId(e.target.value)}
+            onChange={(e) => {
+              setJudgeProviderId(e.target.value);
+              setJudgeModelId('');
+            }}
             className="rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200"
           >
             <option value="">Select judge provider...</option>
-            {providers
-              .filter((p) => p.kind !== 'cli')
-              .map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.modelId})
-                </option>
-              ))}
+            {providers.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name} ({p.kind} · {p.harnessType}
+                {p.modelId ? ` · ${p.modelId}` : ''})
+              </option>
+            ))}
           </select>
+          <div className="min-w-[180px] flex-1 sm:flex-initial">
+            <ModelSelectorDropdown
+              ariaLabel="Judge Model"
+              value={judgeModelId}
+              onChange={setJudgeModelId}
+              provider={providers.find((p) => p.id === judgeProviderId) ?? null}
+              disabled={judgeBusy || !judgeProviderId}
+              allowEmpty={true}
+              emptyLabel={
+                providers.find((p) => p.id === judgeProviderId)?.modelId
+                  ? `Default (${providers.find((p) => p.id === judgeProviderId)!.modelId})`
+                  : 'Provider default'
+              }
+              placeholder={judgeProviderId ? 'Select judge model…' : 'Select provider first'}
+            />
+          </div>
           <button
             type="button"
             disabled={judgeBusy || !judgeProviderId}
