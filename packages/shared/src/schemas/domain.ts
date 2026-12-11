@@ -1172,3 +1172,59 @@ export const MemorySearchQuerySchema = z.object({
   offset: z.coerce.number().int().min(0).default(0),
 });
 export type MemorySearchQuery = z.infer<typeof MemorySearchQuerySchema>;
+
+// ---------------------------------------------------------------------------
+// Centralized CLI Auth Vault
+// ---------------------------------------------------------------------------
+
+export const AuthVaultScopeTypeSchema = z.enum(['harness', 'companion']);
+export type AuthVaultScopeType = z.infer<typeof AuthVaultScopeTypeSchema>;
+
+export const AuthVaultBundleFileSchema = z.object({
+  relativePath: z
+    .string()
+    .min(1)
+    .max(512)
+    .refine(
+      (p) => !p.startsWith('/') && !p.startsWith('\\') && !/^[a-zA-Z]:/.test(p) && !p.split(/[\\/]/).includes('..'),
+      'relativePath must be a safe relative path without traversal segments',
+    ),
+  contentBase64: z.string(),
+  mode: z.number().int().min(0).max(0o777).optional(),
+});
+export type AuthVaultBundleFile = z.infer<typeof AuthVaultBundleFileSchema>;
+
+export const AuthVaultBundleMetadataSchema = z.object({
+  id: z.string().min(1),
+  scopeType: AuthVaultScopeTypeSchema,
+  scopeKey: z.string().min(1),
+  cliProfile: z.string().default(''),
+  contentHash: z.string().min(1),
+  version: z.number().int().positive(),
+  sourceRunnerId: z.string().nullable().optional(),
+  sourcePlatform: z.string().nullable().optional(),
+  accountHint: z.string().nullable().optional(),
+  fileCount: z.number().int().nonnegative().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type AuthVaultBundleMetadata = z.infer<typeof AuthVaultBundleMetadataSchema>;
+
+export const AuthVaultBundlePayloadSchema = z.object({
+  scopeType: AuthVaultScopeTypeSchema,
+  scopeKey: z.string().min(1),
+  cliProfile: z.string().default(''),
+  contentHash: z.string().min(1),
+  version: z.number().int().positive().default(1),
+  accountHint: z.string().nullable().optional(),
+  files: z.array(AuthVaultBundleFileSchema).default([]),
+});
+export type AuthVaultBundlePayload = z.infer<typeof AuthVaultBundlePayloadSchema>;
+
+export function formatAuthVaultBundleKey(
+  scopeType: AuthVaultScopeType,
+  scopeKey: string,
+  cliProfile?: string | null,
+): string {
+  return `${scopeType}:${scopeKey}:${cliProfile?.trim() ?? ''}`;
+}

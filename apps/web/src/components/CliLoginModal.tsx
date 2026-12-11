@@ -680,6 +680,10 @@ export function CliLoginModal({
           </button>
         </div>
 
+        <div className="border-b border-[var(--border-subtle)] bg-indigo-500/8 px-4 py-1.5 text-[11px] text-indigo-700 dark:text-indigo-300 sm:px-5">
+          Portable CLI credentials captured on login sync automatically via the encrypted Auth Vault to all connected runners (Linux/K8s runners produce portable tokens for every device).
+        </div>
+
         {/* Body */}
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 sm:p-5">
           {errorMessage && (

@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
 import { isImageFilePath } from './attachments.js';
+import { resolveVaultAuthDir } from './auth-bundle.js';
 import {
   sanitizeProfileSegment,
   type CliHarnessAdapter,
@@ -152,14 +153,23 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
       env.OPENAI_TIMEOUT = String(httpTimeoutMs);
     }
 
-    if (request.cliProfile?.trim() && !request.env?.CODEX_HOME) {
-      const profileDir = path.join(
-        stateRoot,
-        'codex',
-        sanitizeProfileSegment(request.cliProfile),
-      );
-      await fs.mkdir(profileDir, { recursive: true });
-      env.CODEX_HOME = profileDir;
+    if (!request.env?.CODEX_HOME) {
+      const authSyncEnabled =
+        (baseEnv.AGENTMESH_AUTH_SYNC ?? process.env.AGENTMESH_AUTH_SYNC) !== 'false';
+      const vaultDir = authSyncEnabled
+        ? await resolveVaultAuthDir(stateRoot, 'harness', 'codex', request.cliProfile)
+        : null;
+      if (vaultDir) {
+        env.CODEX_HOME = vaultDir;
+      } else if (request.cliProfile?.trim()) {
+        const profileDir = path.join(
+          stateRoot,
+          'codex',
+          sanitizeProfileSegment(request.cliProfile),
+        );
+        await fs.mkdir(profileDir, { recursive: true });
+        env.CODEX_HOME = profileDir;
+      }
     }
 
     return {

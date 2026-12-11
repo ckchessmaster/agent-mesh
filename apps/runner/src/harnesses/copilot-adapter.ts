@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
+import { resolveVaultAuthDir } from './auth-bundle.js';
 import {
   sanitizeProfileSegment,
   type CliHarnessAdapter,
@@ -122,11 +123,20 @@ export async function isolateCopilotEnvironment(
   const profileSlug = options.cliProfile?.trim()
     ? sanitizeProfileSegment(options.cliProfile)
     : null;
+  const authSyncEnabled =
+    (options.baseEnv.AGENTMESH_AUTH_SYNC ?? process.env.AGENTMESH_AUTH_SYNC) !== 'false';
+  const vaultDir = authSyncEnabled
+    ? await resolveVaultAuthDir(options.stateRoot, 'harness', 'copilot', options.cliProfile)
+    : null;
 
-  if (profileSlug && !options.requestEnv?.COPILOT_HOME) {
-    const profileHome = path.join(options.stateRoot, 'copilot', profileSlug);
-    await fs.mkdir(profileHome, { recursive: true });
-    env.COPILOT_HOME = profileHome;
+  if (!options.requestEnv?.COPILOT_HOME) {
+    if (vaultDir) {
+      env.COPILOT_HOME = vaultDir;
+    } else if (profileSlug) {
+      const profileHome = path.join(options.stateRoot, 'copilot', profileSlug);
+      await fs.mkdir(profileHome, { recursive: true });
+      env.COPILOT_HOME = profileHome;
+    }
   }
 
   // Isolate GH_CONFIG_DIR so Copilot CLI never silently falls back to `gh` CLI's
@@ -162,15 +172,24 @@ export async function isolateCopilotEnvironment(
     );
   }
 
-  if (!resolvedOAuthToken && profileSlug) {
-    const tokenFile = path.join(options.stateRoot, 'copilot', profileSlug, 'oauth.token');
-    try {
-      const fileTok = (await fs.readFile(tokenFile, 'utf8')).trim();
-      if (isSupportedCopilotToken(fileTok)) {
-        resolvedOAuthToken = fileTok;
+  if (!resolvedOAuthToken) {
+    const tokenFileCandidates: string[] = [];
+    if (vaultDir) {
+      tokenFileCandidates.push(path.join(vaultDir, 'oauth.token'));
+    }
+    if (profileSlug) {
+      tokenFileCandidates.push(path.join(options.stateRoot, 'copilot', profileSlug, 'oauth.token'));
+    }
+    for (const tokenFile of tokenFileCandidates) {
+      try {
+        const fileTok = (await fs.readFile(tokenFile, 'utf8')).trim();
+        if (isSupportedCopilotToken(fileTok)) {
+          resolvedOAuthToken = fileTok;
+          break;
+        }
+      } catch {
+        // No token file present at this candidate
       }
-    } catch {
-      // No profile token file present
     }
   }
 

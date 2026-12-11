@@ -14,6 +14,7 @@ import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import type {
   ArtifactKind,
   Attachment,
+  AuthVaultScopeType,
   BenchmarkCellArtifact,
   BenchmarkCellStatus,
   BenchmarkConfigSnapshot,
@@ -579,9 +580,36 @@ export const benchmarkCells = pgTable(
   ],
 );
 
+export const cliAuthBundles = pgTable(
+  'cli_auth_bundles',
+  {
+    id: text('id').primaryKey(),
+    scopeType: text('scope_type').$type<AuthVaultScopeType>().notNull(),
+    scopeKey: text('scope_key').notNull(),
+    cliProfile: text('cli_profile').notNull().default(''),
+    encryptedBundle: text('encrypted_bundle').notNull(),
+    contentHash: text('content_hash').notNull(),
+    version: integer('version').notNull().default(1),
+    sourceRunnerId: text('source_runner_id'),
+    sourcePlatform: text('source_platform'),
+    accountHint: text('account_hint'),
+    fileCount: integer('file_count').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_cli_auth_bundles_scope').on(
+      table.scopeType,
+      table.scopeKey,
+      table.cliProfile,
+    ),
+  ],
+);
+
 export const schema = {
   githubPats,
   runnerTokens,
+  cliAuthBundles,
   customSkills,
   memories,
   repos,
@@ -648,3 +676,5 @@ export type BenchmarkRunRow = typeof benchmarkRuns.$inferSelect;
 export type NewBenchmarkRunRow = typeof benchmarkRuns.$inferInsert;
 export type BenchmarkCellRow = typeof benchmarkCells.$inferSelect;
 export type NewBenchmarkCellRow = typeof benchmarkCells.$inferInsert;
+export type CliAuthBundleRow = typeof cliAuthBundles.$inferSelect;
+export type NewCliAuthBundleRow = typeof cliAuthBundles.$inferInsert;

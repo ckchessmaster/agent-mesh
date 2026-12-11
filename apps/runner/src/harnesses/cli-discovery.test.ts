@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { applyAuthVaultBundle, computeAuthBundleHash, getAuthVaultScopeDir } from './auth-bundle.js';
 import {
   CLAUDE_CLI_ALIASES,
   buildCliLoginLaunchSpec,
@@ -1105,5 +1106,64 @@ Configuration options:
     await expect(fs.stat(path.join(stateDir, '.codex', 'tmp'))).rejects.toThrow();
     await expect(fs.stat(path.join(stateDir, '.codex', '.tmp'))).rejects.toThrow();
     await expect(fs.stat(path.join(stateDir, '.copilot', 'logs'))).rejects.toThrow();
+  });
+
+  it('points buildHarnessAuthEnv to synced auth-vault directories unless AGENTMESH_AUTH_SYNC=false', async () => {
+    const claudeFiles = [
+      {
+        relativePath: '.credentials.json',
+        contentBase64: Buffer.from('{"claudeAiOauth":{"accessToken":"t"}}').toString('base64'),
+      },
+    ];
+    await applyAuthVaultBundle(stateDir, {
+      scopeType: 'harness',
+      scopeKey: 'claude',
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(claudeFiles),
+      version: 1,
+      files: claudeFiles,
+    });
+
+    const copilotFiles = [
+      {
+        relativePath: 'oauth.token',
+        contentBase64: Buffer.from('gho_vault_oauth_token_123').toString('base64'),
+      },
+    ];
+    await applyAuthVaultBundle(stateDir, {
+      scopeType: 'harness',
+      scopeKey: 'copilot',
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(copilotFiles),
+      version: 1,
+      files: copilotFiles,
+    });
+
+    const claudeVaultEnv = await buildHarnessAuthEnv({
+      harness: 'claude',
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir },
+    });
+    expect(claudeVaultEnv.CLAUDE_CONFIG_DIR).toBe(
+      getAuthVaultScopeDir(stateDir, 'harness', 'claude', ''),
+    );
+
+    const copilotVaultEnv = await buildHarnessAuthEnv({
+      harness: 'copilot',
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir },
+    });
+    expect(copilotVaultEnv.COPILOT_HOME).toBe(
+      getAuthVaultScopeDir(stateDir, 'harness', 'copilot', ''),
+    );
+    expect(copilotVaultEnv.COPILOT_GITHUB_TOKEN).toBe('gho_vault_oauth_token_123');
+
+    // AGENTMESH_AUTH_SYNC=false opts out of vault injection
+    const optedOutClaude = await buildHarnessAuthEnv({
+      harness: 'claude',
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir, AGENTMESH_AUTH_SYNC: 'false' },
+    });
+    expect(optedOutClaude.CLAUDE_CONFIG_DIR).toBeUndefined();
   });
 });

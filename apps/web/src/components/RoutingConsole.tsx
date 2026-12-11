@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_OPENROUTER_ANTHROPIC_BASE_URL,
   DEFAULT_OPENROUTER_OPENAI_BASE_URL,
+  formatAuthVaultBundleKey,
   getDefaultOpenRouterBaseUrl,
   HarnessTypeSchema,
   MAX_PROVIDER_HTTP_TIMEOUT_MS,
@@ -25,6 +26,7 @@ import {
   BarChart3,
   Check,
   Clock,
+  Cloud,
   Coins,
   Download,
   Edit3,
@@ -45,6 +47,7 @@ import {
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type {
+  AuthVaultListResponse,
   CliAuthStatusResponse,
   CliCompanionDto,
   CreateCliCompanionInput,
@@ -249,9 +252,19 @@ export function RoutingConsole({
     initialCliAuthStatus,
   );
   const [cliAuthLoading, setCliAuthLoading] = useState(initialCliAuthStatus === null);
-  const [selectedAuthRunnerId, setSelectedAuthRunnerId] = useState<string | undefined>(
-    initialCliAuthStatus?.runnerId ?? undefined,
-  );
+  const [selectedAuthRunnerId, setSelectedAuthRunnerId] = useState<string | undefined>(() => {
+    if (initialCliAuthStatus?.runnerId) return initialCliAuthStatus.runnerId;
+    const preferredLinux =
+      runners.find((r) => r.platform === 'linux' && r.role === 'pooled') ??
+      runners.find((r) => r.platform === 'linux');
+    return preferredLinux?.runnerId ?? runners[0]?.runnerId;
+  });
+  const [authVault, setAuthVault] = useState<AuthVaultListResponse | null>(null);
+  const [authVaultBusy, setAuthVaultBusy] = useState<'capture' | 'sync' | string | null>(null);
+  const [authVaultNotice, setAuthVaultNotice] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const [cliLoginTarget, setCliLoginTarget] = useState<{
     target?: 'harness' | 'companion';
     harness?: HarnessType;
@@ -328,6 +341,15 @@ export function RoutingConsole({
     }
   }, []);
 
+  const loadAuthVault = useCallback(async () => {
+    try {
+      const res = await apiClient.listAuthVault();
+      setAuthVault(res);
+    } catch {
+      // Non-fatal; older servers may not expose /api/auth-vault
+    }
+  }, []);
+
   const loadCliAuthStatus = useCallback(
     async (runnerIdOverride?: string) => {
       const targetRunnerId =
@@ -357,9 +379,10 @@ export function RoutingConsole({
     const initCliAuth = async () => {
       setCliAuthLoading(true);
       try {
-        const [authRes, compList] = await Promise.all([
+        const [authRes, compList, vaultRes] = await Promise.all([
           apiClient.getCliAuthStatus(undefined, selectedAuthRunnerId),
           apiClient.listCompanions().catch(() => null),
+          apiClient.listAuthVault().catch(() => null),
         ]);
         if (active) {
           setCliAuthStatus(authRes);
@@ -367,6 +390,7 @@ export function RoutingConsole({
             setSelectedAuthRunnerId(authRes.runnerId);
           }
           if (compList) setCompanions(compList);
+          if (vaultRes) setAuthVault(vaultRes);
         }
       } catch (err) {
         if (active) {
@@ -425,6 +449,7 @@ export function RoutingConsole({
         apiClient.getRoutingUsage(usageDays).then(setUsage),
         loadCliAuthStatus(),
         loadCompanions(),
+        loadAuthVault(),
         onRefreshGitHubPats?.(),
       ]);
     } catch (err) {
@@ -473,13 +498,82 @@ export function RoutingConsole({
 
   const handleCliLoginCompleted = async () => {
     setCliLoginTarget(null);
-    await loadCliAuthStatus();
+    await Promise.all([loadCliAuthStatus(), loadAuthVault()]);
     setCliAuthRevision((n) => n + 1);
   };
 
   const handleCliLoginClosed = () => {
     setCliLoginTarget(null);
     void loadCliAuthStatus();
+    void loadAuthVault();
+  };
+
+  const handleCaptureAuthVault = async () => {
+    setAuthVaultBusy('capture');
+    setAuthVaultNotice(null);
+    try {
+      const targetRunnerId =
+        selectedAuthRunnerId ?? cliAuthStatus?.runnerId ?? undefined;
+      const res = await apiClient.captureAuthVault(
+        targetRunnerId ? { runnerId: targetRunnerId } : undefined,
+      );
+      await Promise.all([loadAuthVault(), loadCliAuthStatus()]);
+      const nonPortableHint =
+        res.nonPortable.length > 0
+          ? ` (${res.nonPortable.length} OS-keyring only: ${res.nonPortable.map((n) => n.scopeKey).join(', ')})`
+          : '';
+      setAuthVaultNotice({
+        ok: true,
+        message: `Captured ${res.capturedCount} credential bundle(s) from ${res.runnerId}${nonPortableHint}.`,
+      });
+    } catch (err) {
+      setAuthVaultNotice({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Failed to capture credentials from runner',
+      });
+    } finally {
+      setAuthVaultBusy(null);
+    }
+  };
+
+  const handleSyncAuthVault = async () => {
+    setAuthVaultBusy('sync');
+    setAuthVaultNotice(null);
+    try {
+      const res = await apiClient.syncAuthVault();
+      await loadAuthVault();
+      setAuthVaultNotice({
+        ok: true,
+        message: `Pushed ${res.bundleCount} vault bundle(s) to ${res.runnerIds.length} online runner(s).`,
+      });
+    } catch (err) {
+      setAuthVaultNotice({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Failed to sync vault to runners',
+      });
+    } finally {
+      setAuthVaultBusy(null);
+    }
+  };
+
+  const handleDeleteAuthVaultBundle = async (bundleId: string, label: string) => {
+    setAuthVaultBusy(bundleId);
+    setAuthVaultNotice(null);
+    try {
+      await apiClient.deleteAuthVaultBundle(bundleId);
+      await Promise.all([loadAuthVault(), loadCliAuthStatus()]);
+      setAuthVaultNotice({
+        ok: true,
+        message: `Cleared synced auth for ${label} from vault and online runners.`,
+      });
+    } catch (err) {
+      setAuthVaultNotice({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Failed to clear synced auth',
+      });
+    } finally {
+      setAuthVaultBusy(null);
+    }
   };
 
   const handleResetHealth = async (providerId: string) => {
@@ -790,6 +884,34 @@ export function RoutingConsole({
               )}
               <button
                 type="button"
+                disabled={authVaultBusy !== null || !cliAuthStatus?.runnerOnline}
+                onClick={() => void handleCaptureAuthVault()}
+                className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-45"
+                title="Capture existing CLI logins from the selected runner into the encrypted Auth Vault"
+              >
+                {authVaultBusy === 'capture' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                Capture from Runner
+              </button>
+              <button
+                type="button"
+                disabled={authVaultBusy !== null || (authVault?.bundles.length ?? 0) === 0}
+                onClick={() => void handleSyncAuthVault()}
+                className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-45"
+                title="Push all Auth Vault bundles to connected runners"
+              >
+                {authVaultBusy === 'sync' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Cloud className="h-3.5 w-3.5" />
+                )}
+                Sync All Runners
+              </button>
+              <button
+                type="button"
                 onClick={() => {
                   setEditingCompanion(null);
                   setCompanionModalOpen(true);
@@ -801,6 +923,25 @@ export function RoutingConsole({
               </button>
             </div>
           </div>
+
+          {authVaultNotice && (
+            <div
+              className={`mb-3 flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                authVaultNotice.ok
+                  ? 'border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+                  : 'border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-400'
+              }`}
+            >
+              <span className="min-w-0 break-words text-[11px]">{authVaultNotice.message}</span>
+              <button
+                type="button"
+                onClick={() => setAuthVaultNotice(null)}
+                className="shrink-0 rounded p-0.5 opacity-75 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           {runners.length > 1 && (
             <div
@@ -863,6 +1004,15 @@ export function RoutingConsole({
           <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
             {HarnessTypeSchema.options.map((harness) => {
               const info = resolveCliAuthBadge(cliAuthStatus, harness, cliAuthLoading);
+              const vaultBundle = authVault?.bundles.find(
+                (b) => b.scopeType === 'harness' && b.scopeKey === harness && b.cliProfile === '',
+              );
+              const bundleKey = formatAuthVaultBundleKey('harness', harness, '');
+              const syncCapableRunners =
+                authVault?.runners.filter((r) => r.authSyncEnabled) ?? [];
+              const syncedCount = syncCapableRunners.filter((r) =>
+                r.syncedKeys.includes(bundleKey),
+              ).length;
               return (
                 <div
                   key={harness}
@@ -883,6 +1033,27 @@ export function RoutingConsole({
                           {info.detail}
                         </div>
                       )}
+                      {vaultBundle && (
+                        <div
+                          className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-indigo-700 dark:text-indigo-300"
+                          title={`Source: ${vaultBundle.sourceRunnerId ?? 'unknown'} (${vaultBundle.sourcePlatform ?? '?'})`}
+                        >
+                          <span className="inline-flex items-center gap-0.5 rounded bg-indigo-500/15 px-1.5 py-0.5 font-medium">
+                            <Cloud className="h-2.5 w-2.5" />
+                            Vault v{vaultBundle.version}
+                          </span>
+                          {vaultBundle.accountHint && (
+                            <span className="truncate font-mono text-[9px] text-[var(--text-secondary)]">
+                              {vaultBundle.accountHint}
+                            </span>
+                          )}
+                          {syncCapableRunners.length > 0 && (
+                            <span className="text-[9px] text-[var(--text-muted)]">
+                              {syncedCount}/{syncCapableRunners.length} runners
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                     <span
                       className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${info.badgeClass}`}
@@ -891,26 +1062,45 @@ export function RoutingConsole({
                     </span>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={!info.canSignIn}
-                    onClick={() =>
-                      setCliLoginTarget({
-                        target: 'harness',
-                        harness,
-                        runnerId: selectedAuthRunnerId ?? cliAuthStatus?.runnerId ?? undefined,
-                        reauthenticate: info.isAuthenticated,
-                      })
-                    }
-                    className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
-                      info.isAuthenticated
-                        ? 'border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                        : 'bg-indigo-600 text-white hover:bg-indigo-500'
-                    }`}
-                  >
-                    <LogIn className="h-3 w-3" />
-                    {info.isAuthenticated ? 'Re-authenticate' : 'Sign In'}
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!info.canSignIn}
+                      onClick={() =>
+                        setCliLoginTarget({
+                          target: 'harness',
+                          harness,
+                          runnerId: selectedAuthRunnerId ?? cliAuthStatus?.runnerId ?? undefined,
+                          reauthenticate: info.isAuthenticated,
+                        })
+                      }
+                      className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                        info.isAuthenticated
+                          ? 'border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          : 'bg-indigo-600 text-white hover:bg-indigo-500'
+                      }`}
+                    >
+                      <LogIn className="h-3 w-3" />
+                      {info.isAuthenticated ? 'Re-authenticate' : 'Sign In'}
+                    </button>
+                    {vaultBundle && (
+                      <button
+                        type="button"
+                        disabled={authVaultBusy !== null}
+                        onClick={() =>
+                          void handleDeleteAuthVaultBundle(
+                            vaultBundle.id,
+                            HARNESS_LABELS[harness],
+                          )
+                        }
+                        title="Clear Synced Auth from Vault"
+                        aria-label={`Clear Synced Auth for ${HARNESS_LABELS[harness]}`}
+                        className="inline-flex items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[var(--text-muted)] transition hover:border-rose-500/40 hover:text-rose-600 dark:hover:text-rose-400 disabled:opacity-45"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
               );
             })}

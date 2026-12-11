@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   appendActivityThought,
   ArtifactKindSchema,
+  AuthVaultBundleMetadataSchema,
+  AuthVaultBundlePayloadSchema,
   BenchmarkPresetSchema,
+  formatAuthVaultBundleKey,
   BUILTIN_BENCHMARK_PRESETS,
   extractRenderableArtifact,
   MAX_BENCHMARK_ARTIFACT_BYTES,
@@ -1824,5 +1827,101 @@ describe('Visual benchmark presets, artifact extractor, and capture RPC schemas'
     if (event.type === 'ship_updated') {
       expect(event.pipelineDetails?.releaseWorkflowRuns[0]?.id).toBe(9001);
     }
+  });
+
+  it('validates AuthVault schemas, path traversal protection, and runner auth sync RPCs', () => {
+    const now = new Date().toISOString();
+
+    expect(formatAuthVaultBundleKey('harness', 'claude')).toBe('harness:claude:');
+    expect(formatAuthVaultBundleKey('harness', 'claude', 'work')).toBe('harness:claude:work');
+
+    const bundle = AuthVaultBundlePayloadSchema.parse({
+      scopeType: 'harness',
+      scopeKey: 'claude',
+      cliProfile: 'work',
+      contentHash: 'abc123',
+      version: 2,
+      accountHint: 'user@example.com',
+      files: [{ relativePath: '.credentials.json', contentBase64: 'e30=', mode: 0o600 }],
+    });
+    expect(bundle.files).toHaveLength(1);
+
+    expect(() =>
+      AuthVaultBundlePayloadSchema.parse({
+        scopeType: 'harness',
+        scopeKey: 'claude',
+        contentHash: 'abc',
+        files: [{ relativePath: '../escape', contentBase64: 'e30=' }],
+      }),
+    ).toThrow();
+
+    expect(() =>
+      AuthVaultBundlePayloadSchema.parse({
+        scopeType: 'harness',
+        scopeKey: 'claude',
+        contentHash: 'abc',
+        files: [{ relativePath: '/etc/passwd', contentBase64: 'e30=' }],
+      }),
+    ).toThrow();
+
+    const meta = AuthVaultBundleMetadataSchema.parse({
+      id: 'av_1',
+      scopeType: 'companion',
+      scopeKey: 'aip',
+      contentHash: 'hash1',
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(meta.cliProfile).toBe('');
+
+    const hello = RunnerHelloMessageSchema.parse({
+      type: 'runner_hello',
+      runnerId: 'win-1',
+      hostname: 'DESKTOP',
+      platform: 'win32',
+      version: '3.20.0',
+      capabilities: [],
+      authSyncEnabled: true,
+      authBundleHashes: { 'harness:claude:': 'hash1' },
+      timestamp: now,
+    });
+    expect(hello.authSyncEnabled).toBe(true);
+    expect(hello.authBundleHashes?.['harness:claude:']).toBe('hash1');
+
+    const syncMsg = ServerToRunnerMessageSchema.parse({
+      type: 'auth_vault_sync',
+      requestId: 'sync-1',
+      upserts: [bundle],
+      deletes: [{ scopeType: 'harness', scopeKey: 'codex', cliProfile: '' }],
+    });
+    expect(syncMsg.type).toBe('auth_vault_sync');
+
+    const captureReq = ServerToRunnerMessageSchema.parse({
+      type: 'auth_vault_capture_request',
+      requestId: 'cap-1',
+      targets: [{ scopeType: 'harness', scopeKey: 'claude', cliProfile: '' }],
+    });
+    expect(captureReq.type).toBe('auth_vault_capture_request');
+
+    const updateMsg = RunnerToServerMessageSchema.parse({
+      type: 'auth_vault_update',
+      runnerId: 'k8s-1',
+      reason: 'login',
+      bundles: [bundle],
+      nonPortable: [{ scopeType: 'harness', scopeKey: 'copilot', cliProfile: '', detail: 'OS keyring' }],
+      timestamp: now,
+    });
+    expect(updateMsg.type).toBe('auth_vault_update');
+
+    const ackMsg = RunnerToServerMessageSchema.parse({
+      type: 'auth_vault_sync_ack',
+      runnerId: 'win-1',
+      requestId: 'sync-1',
+      appliedHashes: { 'harness:claude:work': 'abc123' },
+      results: [{ key: 'harness:claude:work', status: 'applied' }],
+      timestamp: now,
+    });
+    expect(ackMsg.type).toBe('auth_vault_sync_ack');
   });
 });

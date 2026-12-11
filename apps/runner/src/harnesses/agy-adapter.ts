@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
+import { resolveVaultAuthDir } from './auth-bundle.js';
 import {
   sanitizeProfileSegment,
   type CliHarnessAdapter,
@@ -72,7 +73,24 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
         : {}),
     };
 
-    if (request.cliProfile?.trim()) {
+    const authSyncEnabled =
+      (baseEnv.AGENTMESH_AUTH_SYNC ?? process.env.AGENTMESH_AUTH_SYNC) !== 'false';
+    const vaultDir = authSyncEnabled
+      ? await resolveVaultAuthDir(stateRoot, 'harness', 'agy', request.cliProfile)
+      : null;
+
+    if (vaultDir) {
+      if (!request.env?.XDG_CONFIG_HOME) {
+        const xdgConfigHome = path.join(vaultDir, 'config');
+        await fs.mkdir(xdgConfigHome, { recursive: true });
+        env.XDG_CONFIG_HOME = xdgConfigHome;
+      }
+      if (!request.env?.HOME) {
+        const isolatedHome = path.join(vaultDir, 'home');
+        await fs.mkdir(isolatedHome, { recursive: true });
+        env.HOME = isolatedHome;
+      }
+    } else if (request.cliProfile?.trim()) {
       const profileSlug = sanitizeProfileSegment(request.cliProfile);
       const agyStateDir = path.join(stateRoot, 'agy', profileSlug);
 
@@ -89,9 +107,22 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
       }
     }
 
-    const oauthToken =
+    let oauthToken =
       request.env?.ANTIGRAVITY_OAUTH_TOKEN?.trim() ||
       baseEnv.ANTIGRAVITY_OAUTH_TOKEN?.trim();
+    if (!oauthToken && vaultDir) {
+      try {
+        const tok = (
+          await fs.readFile(
+            path.join(vaultDir, 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+            'utf8',
+          )
+        ).trim();
+        if (tok) oauthToken = tok;
+      } catch {
+        // ignore missing token file
+      }
+    }
     if (oauthToken) {
       env.ANTIGRAVITY_OAUTH_TOKEN = oauthToken;
     }

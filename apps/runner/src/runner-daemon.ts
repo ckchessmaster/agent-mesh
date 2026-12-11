@@ -4,7 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  formatAuthVaultBundleKey,
   HarnessTypeSchema,
+  type AuthVaultBundlePayload,
   type CompanionProbeSpec,
   type HarnessType,
   type ProviderHealthProbeTarget,
@@ -27,6 +29,14 @@ import {
   deriveRepoSlug,
   sanitizeRepoSlug,
 } from './git/worktree-manager.js';
+import {
+  applyAuthVaultBundle,
+  extractCompanionAuthBundle,
+  extractHarnessAuthBundle,
+  readAuthVaultHashes,
+  rehashAppliedVaultBundle,
+  removeAuthVaultBundle,
+} from './harnesses/auth-bundle.js';
 import {
   HarnessTurnExecutor,
   buildCliLoginLaunchSpec,
@@ -900,6 +910,9 @@ export class RunnerDaemon {
       this.strataFleetManager.getStatuses({ maxAgeMs: 0 }).catch(() => []),
     ]);
     const strata = strataInstances.find((entry) => entry.instanceId === 'default') ?? null;
+    const authBundleHashes = this.config.authSyncEnabled
+      ? await readAuthVaultHashes(this.config.stateRoot).catch(() => ({}))
+      : {};
     return {
       type: 'runner_hello',
       agentExecution: this.config.agentExecution,
@@ -919,6 +932,8 @@ export class RunnerDaemon {
       ...(desktopLocked !== undefined ? { desktopLocked } : {}),
       ...(strata !== null ? { strata } : {}),
       visualCaptureAvailable: detectVisualCaptureAvailable(),
+      authSyncEnabled: this.config.authSyncEnabled,
+      authBundleHashes,
       timestamp: new Date().toISOString(),
     };
   }
@@ -1050,6 +1065,12 @@ export class RunnerDaemon {
         break;
       case 'benchmark_capture':
         void this.handleBenchmarkCapture(message);
+        break;
+      case 'auth_vault_sync':
+        void this.handleAuthVaultSync(message);
+        break;
+      case 'auth_vault_capture_request':
+        void this.handleAuthVaultCaptureRequest(message);
         break;
     }
   }
@@ -1573,6 +1594,26 @@ export class RunnerDaemon {
         undefined,
         this.getExtraStateDirs(),
       ).catch(() => undefined);
+
+      // Detect OAuth token refreshes in active vault dir and write back to control plane
+      if (this.config.authSyncEnabled) {
+        const refreshed = await rehashAppliedVaultBundle(
+          this.config.stateRoot,
+          'harness',
+          message.harness,
+          message.cliProfile,
+        ).catch(() => null);
+        if (refreshed) {
+          this.wsClient.send({
+            type: 'auth_vault_update',
+            runnerId: this.config.runnerId,
+            reason: 'refresh',
+            bundles: [refreshed],
+            nonPortable: [],
+            timestamp: new Date().toISOString(),
+          });
+        }
+      }
 
       if (finalStatus === 'cancelled' && !emittedCancelledEvent) {
         onEvent({
@@ -2323,6 +2364,14 @@ export class RunnerDaemon {
                 await launchSpec.cleanup?.();
               } finally {
                 await this.syncCliAuthStateImpl(this.config.stateRoot);
+                if (this.config.authSyncEnabled && message.cliLoginHarness) {
+                  await this.captureAndEmitLoginBundle(
+                    'harness',
+                    message.cliLoginHarness,
+                    message.cliProfile,
+                    launchSpec.env,
+                  );
+                }
               }
             },
           },
@@ -2369,6 +2418,19 @@ export class RunnerDaemon {
                   undefined,
                   extraStateDirs,
                 );
+                if (
+                  this.config.authSyncEnabled &&
+                  message.cliLoginCompanionId &&
+                  extraStateDirs.length > 0
+                ) {
+                  await this.captureAndEmitLoginBundle(
+                    'companion',
+                    message.cliLoginCompanionId,
+                    '',
+                    launchSpec.env,
+                    extraStateDirs,
+                  );
+                }
               }
             },
           },
@@ -2420,5 +2482,235 @@ export class RunnerDaemon {
       message.terminalId,
       message.signal as NodeJS.Signals | undefined,
     );
+  }
+
+  private async handleAuthVaultSync(
+    message: Extract<ServerToRunnerMessage, { type: 'auth_vault_sync' }>,
+  ): Promise<void> {
+    const results: Array<{
+      key: string;
+      status: 'applied' | 'deleted' | 'skipped' | 'error';
+      error?: string | null;
+    }> = [];
+
+    if (!this.config.authSyncEnabled) {
+      for (const bundle of message.upserts) {
+        results.push({
+          key: formatAuthVaultBundleKey(bundle.scopeType, bundle.scopeKey, bundle.cliProfile),
+          status: 'skipped',
+          error: 'AGENTMESH_AUTH_SYNC=false on this runner',
+        });
+      }
+      for (const del of message.deletes) {
+        results.push({
+          key: formatAuthVaultBundleKey(del.scopeType, del.scopeKey, del.cliProfile),
+          status: 'skipped',
+          error: 'AGENTMESH_AUTH_SYNC=false on this runner',
+        });
+      }
+      this.wsClient.send({
+        type: 'auth_vault_sync_ack',
+        runnerId: this.config.runnerId,
+        ...(message.requestId ? { requestId: message.requestId } : {}),
+        appliedHashes: {},
+        results,
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    for (const bundle of message.upserts) {
+      const key = formatAuthVaultBundleKey(bundle.scopeType, bundle.scopeKey, bundle.cliProfile);
+      try {
+        await applyAuthVaultBundle(this.config.stateRoot, bundle);
+        results.push({ key, status: 'applied' });
+      } catch (err) {
+        results.push({
+          key,
+          status: 'error',
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    for (const del of message.deletes) {
+      const key = formatAuthVaultBundleKey(del.scopeType, del.scopeKey, del.cliProfile);
+      try {
+        await removeAuthVaultBundle(
+          this.config.stateRoot,
+          del.scopeType,
+          del.scopeKey,
+          del.cliProfile,
+        );
+        results.push({ key, status: 'deleted' });
+      } catch (err) {
+        results.push({
+          key,
+          status: 'error',
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    const appliedHashes = await readAuthVaultHashes(this.config.stateRoot).catch(() => ({}));
+    this.wsClient.send({
+      type: 'auth_vault_sync_ack',
+      runnerId: this.config.runnerId,
+      ...(message.requestId ? { requestId: message.requestId } : {}),
+      appliedHashes,
+      results,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  private async handleAuthVaultCaptureRequest(
+    message: Extract<ServerToRunnerMessage, { type: 'auth_vault_capture_request' }>,
+  ): Promise<void> {
+    if (!this.config.authSyncEnabled) {
+      this.wsClient.send({
+        type: 'auth_vault_update',
+        runnerId: this.config.runnerId,
+        requestId: message.requestId,
+        reason: 'capture',
+        bundles: [],
+        nonPortable: [],
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const bundles: AuthVaultBundlePayload[] = [];
+    const nonPortable: Array<{
+      scopeType: 'harness' | 'companion';
+      scopeKey: string;
+      cliProfile: string;
+      detail: string;
+    }> = [];
+
+    const targets =
+      message.targets && message.targets.length > 0
+        ? message.targets
+        : [
+            ...HarnessTypeSchema.options.map((harness) => ({
+              scopeType: 'harness' as const,
+              scopeKey: harness,
+              cliProfile: '',
+              stateDirs: undefined,
+            })),
+            ...this.syncedCompanions
+              .filter((c) => c.stateDirs && c.stateDirs.length > 0)
+              .map((c) => ({
+                scopeType: 'companion' as const,
+                scopeKey: c.id,
+                cliProfile: '',
+                stateDirs: c.stateDirs,
+              })),
+          ];
+
+    for (const target of targets) {
+      try {
+        if (target.scopeType === 'harness') {
+          const parsedHarness = HarnessTypeSchema.safeParse(target.scopeKey);
+          if (!parsedHarness.success) continue;
+          const res = await extractHarnessAuthBundle({
+            harness: parsedHarness.data,
+            cliProfile: target.cliProfile,
+            stateRoot: this.config.stateRoot,
+          });
+          if (res.ok) {
+            await applyAuthVaultBundle(this.config.stateRoot, res.bundle).catch(() => undefined);
+            bundles.push(res.bundle);
+          } else if (!res.portable) {
+            nonPortable.push({
+              scopeType: 'harness',
+              scopeKey: parsedHarness.data,
+              cliProfile: target.cliProfile ?? '',
+              detail: res.detail,
+            });
+          }
+        } else {
+          const companion = this.syncedCompanions.find(
+            (c) => c.id === target.scopeKey || c.name === target.scopeKey,
+          );
+          const stateDirs = target.stateDirs ?? companion?.stateDirs ?? [];
+          if (stateDirs.length === 0) continue;
+          const res = await extractCompanionAuthBundle({
+            scopeKey: target.scopeKey,
+            stateDirs,
+            stateRoot: this.config.stateRoot,
+          });
+          if (res.ok) {
+            await applyAuthVaultBundle(this.config.stateRoot, res.bundle).catch(() => undefined);
+            bundles.push(res.bundle);
+          }
+        }
+      } catch {
+        // ignore individual target extraction failures during bulk capture
+      }
+    }
+
+    this.wsClient.send({
+      type: 'auth_vault_update',
+      runnerId: this.config.runnerId,
+      requestId: message.requestId,
+      reason: 'capture',
+      bundles,
+      nonPortable,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  private async captureAndEmitLoginBundle(
+    scopeType: 'harness' | 'companion',
+    scopeKey: string,
+    cliProfile: string | null | undefined,
+    loginEnv: NodeJS.ProcessEnv,
+    companionStateDirs?: readonly string[],
+  ): Promise<void> {
+    try {
+      const res =
+        scopeType === 'harness'
+          ? await extractHarnessAuthBundle({
+              harness: scopeKey as HarnessType,
+              cliProfile,
+              stateRoot: this.config.stateRoot,
+              baseEnv: loginEnv,
+            })
+          : await extractCompanionAuthBundle({
+              scopeKey,
+              stateDirs: companionStateDirs ?? [],
+              stateRoot: this.config.stateRoot,
+            });
+
+      if (res.ok) {
+        await applyAuthVaultBundle(this.config.stateRoot, res.bundle).catch(() => undefined);
+        this.wsClient.send({
+          type: 'auth_vault_update',
+          runnerId: this.config.runnerId,
+          reason: 'login',
+          bundles: [res.bundle],
+          nonPortable: [],
+          timestamp: new Date().toISOString(),
+        });
+      } else if (!res.portable) {
+        this.wsClient.send({
+          type: 'auth_vault_update',
+          runnerId: this.config.runnerId,
+          reason: 'login',
+          bundles: [],
+          nonPortable: [
+            {
+              scopeType,
+              scopeKey,
+              cliProfile: cliProfile?.trim() ?? '',
+              detail: res.detail,
+            },
+          ],
+          timestamp: new Date().toISOString(),
+        });
+      }
+    } catch {
+      // non-fatal login capture error
+    }
   }
 }

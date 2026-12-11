@@ -5,6 +5,7 @@ import {
   isOpenRouterBaseUrl,
   type TurnUsageSummary,
 } from '@agentmesh/shared';
+import { resolveVaultAuthDir } from './auth-bundle.js';
 import {
   sanitizeProfileSegment,
   type CliHarnessAdapter,
@@ -185,14 +186,23 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       env.API_TIMEOUT_MS = String(Math.floor(request.httpTimeoutMs));
     }
 
-    if (request.cliProfile?.trim() && !request.env?.CLAUDE_CONFIG_DIR) {
-      const profileDir = path.join(
-        stateRoot,
-        'claude',
-        sanitizeProfileSegment(request.cliProfile),
-      );
-      await fs.mkdir(profileDir, { recursive: true });
-      env.CLAUDE_CONFIG_DIR = profileDir;
+    if (!request.env?.CLAUDE_CONFIG_DIR) {
+      const authSyncEnabled =
+        (baseEnv.AGENTMESH_AUTH_SYNC ?? process.env.AGENTMESH_AUTH_SYNC) !== 'false';
+      const vaultDir = authSyncEnabled
+        ? await resolveVaultAuthDir(stateRoot, 'harness', 'claude', request.cliProfile)
+        : null;
+      if (vaultDir) {
+        env.CLAUDE_CONFIG_DIR = vaultDir;
+      } else if (request.cliProfile?.trim()) {
+        const profileDir = path.join(
+          stateRoot,
+          'claude',
+          sanitizeProfileSegment(request.cliProfile),
+        );
+        await fs.mkdir(profileDir, { recursive: true });
+        env.CLAUDE_CONFIG_DIR = profileDir;
+      }
     }
 
     return {

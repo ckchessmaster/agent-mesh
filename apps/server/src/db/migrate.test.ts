@@ -81,6 +81,7 @@ describe('Postgres SQL migration runner', () => {
       '0021_benchmarks.sql',
       '0022_benchmark_visual_artifacts.sql',
       '0023_ship_pipeline_details.sql',
+      '0024_cli_auth_vault.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('pg_advisory_lock'))).toBe(true);
@@ -235,6 +236,7 @@ describe('Postgres SQL migration runner', () => {
       '0021_benchmarks.sql',
       '0022_benchmark_visual_artifacts.sql',
       '0023_ship_pipeline_details.sql',
+      '0024_cli_auth_vault.sql',
     ]);
     expect(fake.isReleased()).toBe(true);
   });

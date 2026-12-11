@@ -29,6 +29,7 @@ import { DrizzleRepoStore, InMemoryRepoStore } from './repos/repo-service.js';
 import type { RepoStore } from './repos/repo-service.js';
 import { registerAttachmentRoutes } from './routes/attachments.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerAuthVaultRoutes } from './routes/auth-vault.js';
 import { registerBenchmarkRoutes } from './routes/benchmarks.js';
 import { registerCompanionRoutes } from './routes/companions.js';
 import { registerGitHubPatRoutes } from './routes/github-pats.js';
@@ -114,6 +115,11 @@ import {
   InMemoryCustomSkillStore,
 } from './skills/custom-skill-store.js';
 import type { CustomSkillStore } from './skills/custom-skill-store.js';
+import {
+  DrizzleCliAuthVaultStore,
+  InMemoryCliAuthVaultStore,
+  type CliAuthVaultStore,
+} from './auth-vault/cli-auth-vault-store.js';
 import { BenchmarkEventBus } from './benchmarks/benchmark-event-bus.js';
 import { BenchmarkRunner } from './benchmarks/benchmark-runner.js';
 import {
@@ -144,6 +150,7 @@ export interface AppContext {
   openRouterPoller: OpenRouterBalancePoller;
   providerQuotaService: ProviderQuotaService;
   runnerTokenStore: RunnerTokenStore;
+  cliAuthVaultStore: CliAuthVaultStore;
   runnerHub: RunnerHub;
   sessionStore: SessionStore;
   sessionEventBus: SessionEventBus;
@@ -309,6 +316,12 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       ? new DrizzleRunnerTokenStore(deps.db)
       : new InMemoryRunnerTokenStore());
 
+  const cliAuthVaultStore =
+    (deps as { cliAuthVaultStore?: CliAuthVaultStore }).cliAuthVaultStore ??
+    (deps.db
+      ? new DrizzleCliAuthVaultStore(deps.db, config.masterEncryptionKey)
+      : new InMemoryCliAuthVaultStore(config.masterEncryptionKey));
+
   const runnerReleaseResolver =
     deps.runnerReleaseResolver ??
     new RunnerReleaseResolver({
@@ -326,6 +339,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       runnerSharedSecret: config.runnerSharedSecret,
       runnerTokens: config.runnerTokens,
       runnerTokenStore,
+      cliAuthVaultStore,
       minFreeDiskMb: config.runnerMinFreeDiskMb,
       eventBus: sessionEventBus,
       quotaHealth,
@@ -500,6 +514,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     openRouterPoller,
     providerQuotaService,
     runnerTokenStore,
+    cliAuthVaultStore,
     runnerHub,
     sessionStore,
     sessionEventBus,
@@ -608,6 +623,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   });
   registerRunnerTokenRoutes(app, {
     runnerTokenStore,
+    runnerHub,
+  });
+  registerAuthVaultRoutes(app, {
+    cliAuthVaultStore,
     runnerHub,
   });
   registerCompanionRoutes(app, {

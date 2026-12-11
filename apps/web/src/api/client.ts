@@ -1,5 +1,6 @@
 import type {
   Attachment,
+  AuthVaultBundleMetadata,
   HarnessType,
   ProjectContextSelection,
   RoutingTier,
@@ -9,12 +10,14 @@ import type {
 } from '@agentmesh/shared';
 import type {
   AuthenticatedUser,
+  AuthVaultListResponse,
   BenchmarkCellDto,
   BenchmarkMode,
   BenchmarkPreset,
   BenchmarkRunDto,
   BenchmarkRunStatus,
   BenchmarkSuiteDto,
+  CaptureAuthVaultResponse,
   CliAuthStatusResponse,
   CliCompanionDto,
   CliLoginWsParams,
@@ -33,6 +36,7 @@ import type {
   DiffResultDto,
   DiscoverModelsInput,
   DiscoverModelsResponse,
+  SyncAuthVaultResponse,
   ForkSessionInput,
   ForkSessionResponse,
   GitHubPatDto,
@@ -531,6 +535,31 @@ export class ApiClient {
       method: 'POST',
       body: JSON.stringify(input),
     });
+  }
+
+  listAuthVault(): Promise<AuthVaultListResponse> {
+    return this.request<AuthVaultListResponse>('/api/auth-vault');
+  }
+
+  captureAuthVault(input?: { runnerId?: string }): Promise<CaptureAuthVaultResponse> {
+    return this.request<CaptureAuthVaultResponse>('/api/auth-vault/capture', {
+      method: 'POST',
+      body: JSON.stringify(input ?? {}),
+    });
+  }
+
+  syncAuthVault(input?: { runnerId?: string }): Promise<SyncAuthVaultResponse> {
+    return this.request<SyncAuthVaultResponse>('/api/auth-vault/sync', {
+      method: 'POST',
+      body: JSON.stringify(input ?? {}),
+    });
+  }
+
+  deleteAuthVaultBundle(id: string): Promise<{ deleted: AuthVaultBundleMetadata }> {
+    return this.request<{ deleted: AuthVaultBundleMetadata }>(
+      `/api/auth-vault/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    );
   }
 
   getCliLoginWsUrl(params: CliLoginWsParams): string {

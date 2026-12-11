@@ -110,6 +110,7 @@ export const RunnerEnvSchema = z.object({
   HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(15_000),
   ALLOWED_WRAPPER_BINARIES: optionalNonEmptyString,
   ALLOW_DB_COMPANIONS: optionalBooleanTrueDefault,
+  AGENTMESH_AUTH_SYNC: optionalBooleanTrueDefault,
   RUNNER_PLAYWRIGHT_HEADLESS: optionalBooleanFalseDefault,
   RUNNER_PLAYWRIGHT_MCP_COMMAND: optionalNonEmptyString,
   RUNNER_DESKTOP_ALLOW_VISION_FALLBACK: optionalBooleanTrueDefault,
@@ -162,6 +163,7 @@ export interface RunnerConfig {
   heartbeatIntervalMs: number;
   allowedWrapperBinaries: string[];
   allowDbCompanions: boolean;
+  authSyncEnabled: boolean;
   hasExplicitWrapperAllowlist: boolean;
   playwrightHeadless?: boolean;
   playwrightMcpCommand?: string;
@@ -308,6 +310,7 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
     heartbeatIntervalMs: parsed.HEARTBEAT_INTERVAL_MS,
     allowedWrapperBinaries: Array.from(allowSet),
     allowDbCompanions: parsed.ALLOW_DB_COMPANIONS,
+    authSyncEnabled: parsed.AGENTMESH_AUTH_SYNC,
     hasExplicitWrapperAllowlist,
     playwrightHeadless: parsed.RUNNER_PLAYWRIGHT_HEADLESS,
     ...(parsed.RUNNER_PLAYWRIGHT_MCP_COMMAND
