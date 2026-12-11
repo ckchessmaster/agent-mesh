@@ -10,13 +10,16 @@ import {
   checkCompanionAuthStatus,
   checkCompanionsAuthStatus,
   clearAipContextWindowCache,
+  clearDiscoveredModelContextWindowCache,
   discoverCliModels,
   extractContextWindowTokens,
+  getDiscoveredModelContextWindow,
   parseAgyModelsOutput,
   parseApiModelsPayload,
   parseCodexModelsOutput,
   parseCompanionModelsOutput,
   parseCopilotConfigModels,
+  recordDiscoveredModelContextWindows,
   resolveAipModelContextWindows,
   restoreExtraStateDirs,
   syncCliAuthState,
@@ -30,6 +33,7 @@ describe('CLI auth status, model discovery & interactive login specs', () => {
 
   beforeEach(async () => {
     clearAipContextWindowCache();
+    clearDiscoveredModelContextWindowCache();
     rootDir = path.resolve(
       process.cwd(),
       `.test-tmp-cli-discovery-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -1003,5 +1007,36 @@ Configuration options:
       fetchImpl: fetchMock,
     });
     expect(disallowedWindows.size).toBe(0);
+  });
+
+  it('caches discovered model contextWindowTokens per harness with 15m TTL', async () => {
+    const t0 = 1_700_000_000_000;
+    recordDiscoveredModelContextWindows(
+      'agy',
+      [
+        { id: 'future-gemini-5', displayName: null, description: null, source: 'cli', contextWindowTokens: 2_000_000 },
+        { id: 'no-window-model', displayName: null, description: null, source: 'cli' },
+      ],
+      t0,
+    );
+
+    expect(getDiscoveredModelContextWindow('agy', 'future-gemini-5', t0 + 1_000)).toBe(2_000_000);
+    expect(getDiscoveredModelContextWindow('agy', 'FUTURE-GEMINI-5', t0 + 1_000)).toBe(2_000_000);
+    expect(getDiscoveredModelContextWindow('codex', 'future-gemini-5', t0 + 1_000)).toBeNull();
+    expect(getDiscoveredModelContextWindow('agy', 'no-window-model', t0 + 1_000)).toBeNull();
+    // Expired after 15 minutes
+    expect(getDiscoveredModelContextWindow('agy', 'future-gemini-5', t0 + 15 * 60 * 1_000)).toBeNull();
+
+    // discoverCliModels automatically populates the cache
+    await discoverCliModels({
+      harness: 'agy',
+      stateRoot: stateDir,
+      execFileImpl: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify([{ id: 'gemini-next-ultra', context_length: 1_500_000 }]),
+        stderr: '',
+      }),
+    });
+    expect(getDiscoveredModelContextWindow('agy', 'gemini-next-ultra')).toBe(1_500_000);
   });
 });

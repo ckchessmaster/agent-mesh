@@ -47,7 +47,10 @@ import {
   type StagedMcpConfig,
 } from './mcp-config.js';
 import { ClaudeHarnessAdapter } from './claude-adapter.js';
-import { resolveAipModelContextWindows } from './cli-discovery.js';
+import {
+  getDiscoveredModelContextWindow,
+  resolveAipModelContextWindows,
+} from './cli-discovery.js';
 import { CodexHarnessAdapter } from './codex-adapter.js';
 import {
   estimateContextBreakdown,
@@ -325,6 +328,10 @@ export class HarnessTurnExecutor implements TurnExecutor {
     let toolErrorCount = 0;
     let firstToolError: string | null = null;
     let resolvedAipContextWindowTokens: number | null = null;
+    const discoveredContextWindowTokens = getDiscoveredModelContextWindow(
+      req.harness,
+      req.model,
+    );
     let turnToolIoChars = 0;
 
     const emit = (event: RunnerTurnEvent) => {
@@ -334,11 +341,21 @@ export class HarnessTurnExecutor implements TurnExecutor {
         return;
       }
       let outEvent = event;
-      if (event.type === 'usage_recorded' && resolvedAipContextWindowTokens !== null) {
-        outEvent = {
-          ...event,
-          contextWindowTokens: resolvedAipContextWindowTokens,
-        };
+      if (event.type === 'usage_recorded') {
+        if (resolvedAipContextWindowTokens !== null) {
+          outEvent = {
+            ...event,
+            contextWindowTokens: resolvedAipContextWindowTokens,
+          };
+        } else if (
+          event.contextWindowTokens == null &&
+          discoveredContextWindowTokens !== null
+        ) {
+          outEvent = {
+            ...event,
+            contextWindowTokens: discoveredContextWindowTokens,
+          };
+        }
       }
       if (outEvent.type === 'tool_call') {
         try {
@@ -950,11 +967,21 @@ export class HarnessTurnExecutor implements TurnExecutor {
     }
 
     const summary = parser.finalize(exitCode, exitSignal);
-    if (summary.usage && resolvedAipContextWindowTokens !== null) {
-      summary.usage = {
-        ...summary.usage,
-        contextWindowTokens: resolvedAipContextWindowTokens,
-      };
+    if (summary.usage) {
+      if (resolvedAipContextWindowTokens !== null) {
+        summary.usage = {
+          ...summary.usage,
+          contextWindowTokens: resolvedAipContextWindowTokens,
+        };
+      } else if (
+        summary.usage.contextWindowTokens == null &&
+        discoveredContextWindowTokens !== null
+      ) {
+        summary.usage = {
+          ...summary.usage,
+          contextWindowTokens: discoveredContextWindowTokens,
+        };
+      }
     }
     const durationMs = Math.max(0, Date.now() - startedAt);
 
@@ -1190,6 +1217,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
               }
             : {}),
           messagesChars: req.prompt.length + (summary.finalText?.length ?? 0),
+          reasoningChars: summary.thought?.length ?? 0,
           toolIoChars: turnToolIoChars,
         });
       }

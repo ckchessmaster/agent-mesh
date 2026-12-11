@@ -299,6 +299,9 @@ export function estimateDiscoveredSkillsChars(skills: readonly SkillInfo[]): num
   return chars;
 }
 
+export const HARNESS_UNATTRIBUTED_DETAIL =
+  'CLI system prompt, built-in tool schemas, internal/truncated tool & subagent context, and tokenizer variance';
+
 export interface EstimateContextBreakdownInput {
   currentContextTokens: number;
   repoInstructionFiles?: readonly RepoInstructionFileStat[];
@@ -310,14 +313,15 @@ export interface EstimateContextBreakdownInput {
   mcpChars?: number;
   mcpDetail?: string;
   messagesChars?: number;
+  reasoningChars?: number;
   toolIoChars?: number;
 }
 
 /**
  * Estimates per-category context usage (`Math.ceil(chars / 4)`) from AgentMesh's
  * injected prompt segments, repo instruction files, skills, and conversation
- * messages/tool I/O, attributing the remaining `currentContextTokens` to
- * `System Prompt & Tools`.
+ * messages/reasoning/tool I/O, attributing any remaining `currentContextTokens`
+ * to `Harness & Unattributed`.
  */
 export function estimateContextBreakdown(
   input: EstimateContextBreakdownInput,
@@ -384,6 +388,15 @@ export function estimateContextBreakdown(
     });
   }
 
+  const reasoningTokens = charsToEstimatedTokens(input.reasoningChars ?? 0);
+  if (reasoningTokens > 0) {
+    rawItems.push({
+      key: 'reasoning',
+      label: 'Reasoning / Thinking',
+      tokens: reasoningTokens,
+    });
+  }
+
   const toolIoTokens = charsToEstimatedTokens(input.toolIoChars ?? 0);
   if (toolIoTokens > 0) {
     rawItems.push({
@@ -403,12 +416,13 @@ export function estimateContextBreakdown(
       finalItems =
         residual > 0
           ? [
-              {
-                key: 'system_prompt',
-                label: 'System Prompt & Tools',
-                tokens: residual,
-              },
               ...rawItems,
+              {
+                key: 'unattributed',
+                label: 'Harness & Unattributed',
+                tokens: residual,
+                detail: HARNESS_UNATTRIBUTED_DETAIL,
+              },
             ]
           : rawItems;
     } else {
@@ -424,12 +438,13 @@ export function estimateContextBreakdown(
       const remainder = totalContext - scaledSum;
       if (remainder > 0) {
         finalItems = [
-          {
-            key: 'system_prompt',
-            label: 'System Prompt & Tools',
-            tokens: remainder,
-          },
           ...finalItems,
+          {
+            key: 'unattributed',
+            label: 'Harness & Unattributed',
+            tokens: remainder,
+            detail: HARNESS_UNATTRIBUTED_DETAIL,
+          },
         ];
       }
     }

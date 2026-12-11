@@ -756,7 +756,9 @@ export const ContextBreakdownCategoryKeySchema = z.enum([
   'skills',
   'project_context',
   'messages',
+  'reasoning',
   'tool_io',
+  'unattributed',
   'buffer',
 ]);
 export type ContextBreakdownCategoryKey = z.infer<typeof ContextBreakdownCategoryKeySchema>;
