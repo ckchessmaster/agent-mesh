@@ -777,6 +777,130 @@ describe('UI component render checks', () => {
     expect(specHtml).toContain('Start Plan Execution');
   });
 
+  it('renders PR CI jobs, Release Pipeline steps, TopBar live ship pill, and waits for pipeline before marking Released done', () => {
+    const releasingShipStatus: ShipStatusResponse = {
+      shipRun: {
+        id: 'ship-rel-1',
+        sessionId: 'sess-1',
+        branchName: 'agentmesh/v3-pwa',
+        prNumber: 77,
+        prUrl: 'https://github.com/ckingdon/agent-mesh/pull/77',
+        ciStatus: 'passing',
+        ciFixAttempts: 0,
+        mergedAt: '2026-12-11T03:02:00.000Z',
+        releaseTag: 'v3.19.0',
+        releaseUrl: null,
+        status: 'releasing',
+        pipelineDetails: {
+          prHeadSha: 'sha-pr-77',
+          prChecks: [
+            {
+              id: 101,
+              name: 'Typecheck, Build & Test',
+              workflowName: 'CI',
+              status: 'completed',
+              conclusion: 'success',
+              detailsUrl: 'https://github.com/ckingdon/agent-mesh/actions/runs/1/job/101',
+              steps: [
+                { number: 1, name: 'Run Vitest', status: 'completed', conclusion: 'success' },
+              ],
+            },
+          ],
+          releaseTargetSha: 'sha-rel-77',
+          releaseTaggedAt: '2026-12-11T03:02:30.000Z',
+          releaseWorkflowStatus: 'running',
+          releaseWorkflowRuns: [
+            {
+              id: 9001,
+              name: 'Release',
+              status: 'in_progress',
+              conclusion: null,
+              htmlUrl: 'https://github.com/ckingdon/agent-mesh/actions/runs/9001',
+              jobs: [
+                {
+                  id: 301,
+                  name: 'publish-containers-and-helm',
+                  status: 'in_progress',
+                  conclusion: null,
+                  detailsUrl: 'https://github.com/ckingdon/agent-mesh/actions/runs/9001/job/301',
+                  steps: [
+                    { number: 1, name: 'Checkout', status: 'completed', conclusion: 'success' },
+                    { number: 2, name: 'Build & Push Server Image', status: 'in_progress', conclusion: null },
+                  ],
+                },
+              ],
+            },
+          ],
+          releasePublished: false,
+          releaseDraft: false,
+        },
+        updatedAt: '2026-12-11T03:03:00.000Z',
+      },
+      history: [],
+    };
+
+    const releasingHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="ship"
+        onChangeTab={vi.fn()}
+        session={sampleSession}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={releasingShipStatus}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+      />,
+    );
+
+    expect(releasingHtml).toContain('Typecheck, Build &amp; Test');
+    expect(releasingHtml).toContain('Release Pipeline');
+    expect(releasingHtml).toContain('publish-containers-and-helm');
+    // Auto-expanded because job is in_progress
+    expect(releasingHtml).toContain('Build &amp; Push Server Image');
+    expect(releasingHtml).toContain('Waiting for release pipeline');
+    // Must not render the releaseTag as a completed release link while releasing
+    expect(releasingHtml).not.toContain('Tag v3.19.0');
+
+    const topBarHtml = renderToStaticMarkup(
+      <TopBar
+        activeView="chat"
+        onChangeView={vi.fn()}
+        session={sampleSession}
+        repo={sampleRepo}
+        serverHealthy={true}
+        streamConnection="connected"
+        workHoursOverride="auto"
+        workHoursBusy={false}
+        onChangeWorkHours={vi.fn()}
+        degradedProviderCount={0}
+        pushState="unsubscribed"
+        pushBusy={false}
+        onTogglePush={vi.fn()}
+        theme="dark"
+        onToggleTheme={vi.fn()}
+        onToggleSidebar={vi.fn()}
+        rightDrawerOpen={false}
+        onToggleRightDrawer={vi.fn()}
+        shipRun={releasingShipStatus.shipRun}
+        onOpenShipDrawer={vi.fn()}
+      />,
+    );
+
+    expect(topBarHtml).toContain('topbar-ship-pill');
+    expect(topBarHtml).toContain('Release 0/1 · publish-containers-and-helm');
+    expect(topBarHtml).toContain('Build &amp; Push Server Image');
+  });
+
   it('renders RoutingConsole with provider schedule window, CLI auth badges, and Reset Health', () => {
     const cliAuthStatus: CliAuthStatusResponse = {
       runnerOnline: true,
@@ -1232,6 +1356,7 @@ describe('UI component render checks', () => {
     expect(repoModalHtml).toContain('Work Org');
     expect(repoModalHtml).toContain('None (no GitHub PAT)');
     expect(repoModalHtml).toContain('Manage global PATs');
+    expect(repoModalHtml).toContain('Create GitHub Release from AgentMesh');
     expect(repoModalHtml).not.toContain('type="password"');
   });
 

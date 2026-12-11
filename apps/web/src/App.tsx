@@ -753,6 +753,10 @@ function WorkspaceShell() {
           ciFixAttempts: ev.ciFixAttempts ?? baseRun?.ciFixAttempts ?? 0,
           releaseTag: ev.releaseTag ?? baseRun?.releaseTag ?? null,
           releaseUrl: ev.releaseUrl ?? baseRun?.releaseUrl ?? null,
+          pipelineDetails:
+            ev.pipelineDetails !== undefined
+              ? ev.pipelineDetails
+              : (baseRun?.pipelineDetails ?? null),
           lastError: ev.error ?? null,
           mergedAt: baseRun?.mergedAt ?? null,
           updatedAt: ev.timestamp,
@@ -764,6 +768,13 @@ function WorkspaceShell() {
       });
       if (activeSessionId && ev.sessionId === activeSessionId) {
         void refreshShip(activeSessionId);
+        if (
+          ev.status === 'releasing' ||
+          ev.status === 'completed' ||
+          ev.status === 'failed'
+        ) {
+          void loadSessionDetail(activeSessionId);
+        }
       }
     },
     onModelSwitched: () => {
@@ -1287,6 +1298,11 @@ function WorkspaceShell() {
           onToggleSidebar={() => setSidebarOpen((p) => !p)}
           rightDrawerOpen={rightDrawerOpen}
           onToggleRightDrawer={() => setRightDrawerOpen((p) => !p)}
+          shipRun={shipStatus?.shipRun ?? null}
+          onOpenShipDrawer={() => {
+            setRightDrawerTab('ship');
+            setRightDrawerOpen(true);
+          }}
         />
 
         {bannerError && (

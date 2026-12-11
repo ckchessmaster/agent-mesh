@@ -203,6 +203,63 @@ export type ShipRunStatus = z.infer<typeof ShipRunStatusSchema>;
 export const CiStatusSchema = z.enum(['unknown', 'pending', 'passing', 'failing']);
 export type CiStatus = z.infer<typeof CiStatusSchema>;
 
+export const ShipWorkflowStepSchema = z.object({
+  number: z.number().int().positive(),
+  name: z.string(),
+  status: z.string(),
+  conclusion: z.string().nullable().default(null),
+  startedAt: z.string().nullable().optional(),
+  completedAt: z.string().nullable().optional(),
+});
+export type ShipWorkflowStep = z.infer<typeof ShipWorkflowStepSchema>;
+
+export const ShipPipelineJobSchema = z.object({
+  id: z.number().int().positive().optional(),
+  name: z.string(),
+  workflowName: z.string().nullable().optional(),
+  status: z.string(),
+  conclusion: z.string().nullable().default(null),
+  detailsUrl: z.string().nullable().optional(),
+  startedAt: z.string().nullable().optional(),
+  completedAt: z.string().nullable().optional(),
+  steps: z.array(ShipWorkflowStepSchema).default([]),
+});
+export type ShipPipelineJob = z.infer<typeof ShipPipelineJobSchema>;
+
+export const ShipWorkflowRunSchema = z.object({
+  id: z.number().int().positive(),
+  name: z.string(),
+  status: z.string(),
+  conclusion: z.string().nullable().default(null),
+  htmlUrl: z.string().nullable().optional(),
+  createdAt: z.string().nullable().optional(),
+  updatedAt: z.string().nullable().optional(),
+  jobs: z.array(ShipPipelineJobSchema).default([]),
+});
+export type ShipWorkflowRun = z.infer<typeof ShipWorkflowRunSchema>;
+
+export const ShipReleaseWorkflowStateSchema = z.enum([
+  'none',
+  'discovering',
+  'running',
+  'passing',
+  'failing',
+]);
+export type ShipReleaseWorkflowState = z.infer<typeof ShipReleaseWorkflowStateSchema>;
+
+export const ShipPipelineDetailsSchema = z.object({
+  prHeadSha: z.string().nullable().optional(),
+  prChecks: z.array(ShipPipelineJobSchema).default([]),
+  releaseTargetSha: z.string().nullable().optional(),
+  releaseTaggedAt: z.string().nullable().optional(),
+  releaseWorkflowStatus: ShipReleaseWorkflowStateSchema.default('none'),
+  releaseWorkflowRuns: z.array(ShipWorkflowRunSchema).default([]),
+  releasePublished: z.boolean().default(false),
+  releaseDraft: z.boolean().default(false),
+  updatedAt: z.string().nullable().optional(),
+});
+export type ShipPipelineDetails = z.infer<typeof ShipPipelineDetailsSchema>;
+
 // ---------------------------------------------------------------------------
 // Scheduling, Quotas, & Ship Policy
 // ---------------------------------------------------------------------------

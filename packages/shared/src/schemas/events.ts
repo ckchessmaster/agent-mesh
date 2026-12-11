@@ -7,6 +7,7 @@ import {
   MessageActivityItemSchema,
   RoutingTierSchema,
   SessionPhaseSchema,
+  ShipPipelineDetailsSchema,
   ShipRunStatusSchema,
   ToolEventSchema,
 } from './domain.js';
@@ -155,6 +156,7 @@ export const ShipUpdatedEventSchema = BaseTurnEventSchema.extend({
   ciFixAttempts: z.number().int().nonnegative().optional(),
   releaseTag: z.string().nullable().optional(),
   releaseUrl: z.string().url().nullable().optional(),
+  pipelineDetails: ShipPipelineDetailsSchema.nullable().optional(),
   message: z.string().optional(),
   error: z.string().nullable().optional(),
 });

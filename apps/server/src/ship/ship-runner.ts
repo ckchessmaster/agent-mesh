@@ -2,8 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { ShipPolicySchema } from '@agentmesh/shared';
 import type {
   CiStatus,
+  ShipPipelineDetails,
+  ShipPipelineJob,
   ShipPolicy,
+  ShipReleaseWorkflowState,
   ShipRunStatus,
+  ShipWorkflowRun,
 } from '@agentmesh/shared';
 import type { WebPushService } from '../notifications/webpush.js';
 import type { ProjectStore } from '../projects/project-store.js';
@@ -25,7 +29,13 @@ import {
   createGitHubClient,
   parseGitHubOwnerRepo,
 } from './github-client.js';
-import type { CheckRunSummary, GitHubClient } from './github-client.js';
+import type {
+  CheckRunSummary,
+  CommitWorkflowJobsLookup,
+  GitHubClient,
+  GitHubReleaseResult,
+  ReleaseWorkflowRunSummary,
+} from './github-client.js';
 import { isActiveShipRunStatus } from './ship-store.js';
 import type { ShipRunDto, ShipRunStore } from './ship-store.js';
 
@@ -52,6 +62,10 @@ export interface ShipRunnerOptions {
   webPushService?: WebPushService;
   /** Durable poll interval in milliseconds (default 15_000). */
   pollIntervalMs?: number;
+  /** Grace window in ms to wait for tag-triggered release workflows to appear (default 60_000). */
+  releaseWorkflowDiscoveryGraceMs?: number;
+  /** Brief retry delay in ms when looking up a newly published GitHub Release (default 1_500). */
+  releaseLookupRetryDelayMs?: number;
   /** Factory for creating GitHub API clients (injectable in unit tests). */
   githubClientFactory?: (pat: string) => GitHubClient;
   /** Clock provider (injectable in unit tests). */
@@ -98,6 +112,8 @@ interface ParsedCutReleaseStdout {
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 15_000;
+const DEFAULT_RELEASE_DISCOVERY_GRACE_MS = 60_000;
+const DEFAULT_RELEASE_LOOKUP_RETRY_DELAY_MS = 1_500;
 const MAX_COMBINED_CI_LOG_BYTES = 8 * 1024;
 const FAILING_CONCLUSIONS = new Set([
   'failure',
@@ -284,10 +300,135 @@ function formatReleaseMessage(run: ShipRunDto, repo: RepoDto): string {
       ? ` (namespaces: ${repo.homelabNamespaces.join(', ')})`
       : '';
 
+  const headline = run.releaseUrl
+    ? `Ship complete (merged & released): ${prLink} was merged, the release pipeline succeeded, and ${releaseLink} is published.`
+    : `Ship complete (merged & released): ${prLink} was merged and tagged ${releaseLink} (release pipeline completed).`;
+
   return [
-    `Ship complete (merged & released): ${prLink} was merged and released as ${releaseLink}.`,
+    headline,
     `Next steps: ask me to check the release workflow, watch the Helm/Flux deployment${namespacesHint}, or inspect pod logs right in this thread.`,
   ].join('\n');
+}
+
+function normalizePipelineDetails(
+  existing?: ShipPipelineDetails | null,
+): ShipPipelineDetails {
+  return {
+    prHeadSha: existing?.prHeadSha ?? null,
+    prChecks: existing?.prChecks ?? [],
+    releaseTargetSha: existing?.releaseTargetSha ?? null,
+    releaseTaggedAt: existing?.releaseTaggedAt ?? null,
+    releaseWorkflowStatus: existing?.releaseWorkflowStatus ?? 'none',
+    releaseWorkflowRuns: existing?.releaseWorkflowRuns ?? [],
+    releasePublished: existing?.releasePublished ?? false,
+    releaseDraft: existing?.releaseDraft ?? false,
+    updatedAt: existing?.updatedAt ?? null,
+  };
+}
+
+function serializePipelineSnapshot(details: ShipPipelineDetails | null | undefined): string {
+  if (!details) return '';
+  const { updatedAt: _ignored, ...rest } = normalizePipelineDetails(details);
+  return JSON.stringify(rest);
+}
+
+function arePipelineDetailsEqual(
+  a: ShipPipelineDetails | null | undefined,
+  b: ShipPipelineDetails | null | undefined,
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return serializePipelineSnapshot(a) === serializePipelineSnapshot(b);
+}
+
+function buildPrPipelineJobs(
+  checks: CheckRunSummary[],
+  jobsLookup?: CommitWorkflowJobsLookup,
+): ShipPipelineJob[] {
+  return checks.map((check) => {
+    const matched =
+      (check.jobId !== undefined ? jobsLookup?.byJobId.get(check.jobId) : undefined) ??
+      jobsLookup?.byName.get(check.name);
+    const id = check.jobId ?? matched?.id;
+    return {
+      ...(id !== undefined ? { id } : {}),
+      name: check.name,
+      workflowName: check.workflowName ?? matched?.workflowName ?? null,
+      status: check.status,
+      conclusion: check.conclusion,
+      detailsUrl: check.detailsUrl ?? matched?.detailsUrl ?? null,
+      startedAt: check.startedAt ?? matched?.startedAt ?? null,
+      completedAt: check.completedAt ?? matched?.completedAt ?? null,
+      steps: check.steps ?? matched?.steps ?? [],
+    };
+  });
+}
+
+function mapWorkflowRuns(runs: ReleaseWorkflowRunSummary[]): ShipWorkflowRun[] {
+  return runs.map((run) => ({
+    id: run.id,
+    name: run.name,
+    status: run.status,
+    conclusion: run.conclusion,
+    htmlUrl: run.htmlUrl ?? null,
+    createdAt: run.createdAt ?? null,
+    updatedAt: run.updatedAt ?? null,
+    jobs: run.jobs ?? [],
+  }));
+}
+
+function summarizeActiveJobAndStep(jobs: ShipPipelineJob[]): string | null {
+  const activeJob =
+    jobs.find((j) => j.status === 'in_progress') ?? jobs.find((j) => j.status !== 'completed');
+  if (!activeJob) return null;
+  const activeStep = activeJob.steps.find((s) => s.status === 'in_progress');
+  return activeStep ? `${activeJob.name} (${activeStep.name})` : activeJob.name;
+}
+
+function summarizePrCiProgress(jobs: ShipPipelineJob[]): string {
+  if (jobs.length === 0) {
+    return 'Waiting for CI checks to start...';
+  }
+  const completed = jobs.filter((j) => j.status === 'completed').length;
+  const activeHint = summarizeActiveJobAndStep(jobs);
+  return activeHint
+    ? `CI ${completed}/${jobs.length} · ${activeHint}`
+    : `CI checks running (${completed}/${jobs.length} completed)...`;
+}
+
+function summarizeReleaseProgress(runs: ShipWorkflowRun[], releaseTag: string): string {
+  const allJobs = runs.flatMap((r) => r.jobs ?? []);
+  if (allJobs.length > 0) {
+    const completed = allJobs.filter((j) => j.status === 'completed').length;
+    const activeHint = summarizeActiveJobAndStep(allJobs);
+    return activeHint
+      ? `Release ${releaseTag} (${completed}/${allJobs.length} jobs) · ${activeHint}`
+      : `Release ${releaseTag} (${completed}/${allJobs.length} jobs completed)...`;
+  }
+  const activeRun = runs.find((r) => r.status !== 'completed') ?? runs[0];
+  return activeRun
+    ? `Watching release workflow ${activeRun.name} for ${releaseTag}...`
+    : `Watching release pipeline for ${releaseTag}...`;
+}
+
+function formatReleaseFailureReason(releaseTag: string, runs: ShipWorkflowRun[]): string {
+  const failingRuns = runs.filter(
+    (r) => r.conclusion !== null && FAILING_CONCLUSIONS.has(r.conclusion),
+  );
+  const targetRuns = failingRuns.length > 0 ? failingRuns : runs;
+  const parts = targetRuns.map((run) => {
+    const failingJobs = (run.jobs ?? []).filter(
+      (j) => j.conclusion !== null && FAILING_CONCLUSIONS.has(j.conclusion),
+    );
+    const jobText =
+      failingJobs.length > 0
+        ? ` [${failingJobs.map((j) => `${j.name}: ${j.conclusion ?? j.status}`).join(', ')}]`
+        : '';
+    const urlText = run.htmlUrl ? ` (${run.htmlUrl})` : '';
+    return `${run.name} (${run.conclusion ?? run.status})${jobText}${urlText}`;
+  });
+
+  return `Release pipeline failed for ${releaseTag}: ${parts.join('; ') || 'workflow failed'}`;
 }
 
 function formatFailureMessage(run: ShipRunDto, reason: string): string {
@@ -312,6 +453,8 @@ function sanitizeOptionalUrl(url: string | null | undefined): string | null {
  */
 export class ShipRunner {
   private readonly pollIntervalMs: number;
+  private readonly releaseWorkflowDiscoveryGraceMs: number;
+  private readonly releaseLookupRetryDelayMs: number;
   private readonly githubClientFactory: (pat: string) => GitHubClient;
   private readonly getNow: () => Date;
   private readonly tickingRunIds = new Set<string>();
@@ -321,6 +464,10 @@ export class ShipRunner {
 
   constructor(private readonly deps: ShipRunnerOptions) {
     this.pollIntervalMs = deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.releaseWorkflowDiscoveryGraceMs =
+      deps.releaseWorkflowDiscoveryGraceMs ?? DEFAULT_RELEASE_DISCOVERY_GRACE_MS;
+    this.releaseLookupRetryDelayMs =
+      deps.releaseLookupRetryDelayMs ?? DEFAULT_RELEASE_LOOKUP_RETRY_DELAY_MS;
     this.githubClientFactory =
       deps.githubClientFactory ?? ((pat: string) => createGitHubClient({ pat }));
     this.getNow = deps.now ?? (() => new Date());
@@ -795,11 +942,32 @@ export class ShipRunner {
 
     const rollupRes = await github.getCheckRunsRollup(owner, repoName, pr.headSha);
 
+    let jobsLookup: CommitWorkflowJobsLookup | undefined;
+    if (typeof github.getCommitWorkflowJobs === 'function' && pr.headSha) {
+      try {
+        jobsLookup = await github.getCommitWorkflowJobs(owner, repoName, pr.headSha);
+      } catch {
+        // Best-effort enrichment; missing actions:read permissions must never break Ship
+      }
+    }
+
+    const prChecks = buildPrPipelineJobs(rollupRes.checks, jobsLookup);
+    const nextPipelineDetails: ShipPipelineDetails = {
+      ...normalizePipelineDetails(run.pipelineDetails),
+      prHeadSha: pr.headSha || null,
+      prChecks,
+      updatedAt: this.getNow().toISOString(),
+    };
+    const detailsChanged = !arePipelineDetailsEqual(run.pipelineDetails, nextPipelineDetails);
+
     if (rollupRes.rollup === 'pending') {
-      if (run.ciStatus !== 'pending') {
+      if (run.ciStatus !== 'pending' || detailsChanged) {
         const updated =
-          (await this.deps.shipStore.update(run.id, { ciStatus: 'pending' })) ?? run;
-        this.emitShipUpdated(updated, 'CI checks are still running...');
+          (await this.deps.shipStore.update(run.id, {
+            ciStatus: 'pending',
+            pipelineDetails: nextPipelineDetails,
+          })) ?? run;
+        this.emitShipUpdated(updated, summarizePrCiProgress(prChecks));
         return updated;
       }
       return run;
@@ -810,6 +978,7 @@ export class ShipRunner {
         const completed =
           (await this.deps.shipStore.update(run.id, {
             ciStatus: 'passing',
+            pipelineDetails: nextPipelineDetails,
             status: 'completed',
             lastError: null,
           })) ?? run;
@@ -826,6 +995,7 @@ export class ShipRunner {
       const merging =
         (await this.deps.shipStore.update(run.id, {
           ciStatus: 'passing',
+          pipelineDetails: nextPipelineDetails,
           status: 'merging',
           lastError: null,
         })) ?? run;
@@ -843,7 +1013,7 @@ export class ShipRunner {
       const reason = !policy.autoFixCi
         ? `CI failed (${failedNames}) and autoFixCi is disabled`
         : `CI failed (${failedNames}) after exhausting ${policy.maxCiFixAttempts} automated fix attempt(s)`;
-      return this.failRun(run, session, reason, 'failing');
+      return this.failRun(run, session, reason, 'failing', nextPipelineDetails);
     }
 
     // Fetch bounded failing job logs (~8 KB max across failing jobs)
@@ -870,6 +1040,7 @@ export class ShipRunner {
         status: 'ci_fixing',
         ciStatus: 'failing',
         ciFixAttempts: nextAttempts,
+        pipelineDetails: nextPipelineDetails,
         lastError: `CI failed (${failedNames}); running fix attempt ${nextAttempts}/${policy.maxCiFixAttempts}`,
       })) ?? run;
 
@@ -1135,61 +1306,234 @@ export class ShipRunner {
     policy: ShipPolicy,
     worktreePath: string,
   ): Promise<ShipRunDto> {
-    const baseBranch = policy.releaseBranch || policy.defaultBaseBranch || repo.defaultBranch || 'main';
-    const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
-    const runnerOpts = await this.resolveProjectRunnerOptions(session);
+    // Phase A: Tag has not been pushed yet -> dispatch tag-only create_release on runner
+    if (!run.releaseTag) {
+      const baseBranch = policy.releaseBranch || policy.defaultBaseBranch || repo.defaultBranch || 'main';
+      const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
+      const runnerOpts = await this.resolveProjectRunnerOptions(session);
 
-    const releaseRes = await this.deps.runnerDispatcher.requestShipAction({
-      shipRunId: run.id,
-      sessionId: session.id,
-      worktreePath,
-      repoRemoteUrl: repo.cloneUrl,
-      branchName: run.branchName,
-      baseBranch,
-      action: 'create_release',
-      policy,
-      ...(pat ? { githubPat: pat } : {}),
-      ...runnerOpts,
-      ...(run.prNumber ? { prNumber: run.prNumber } : {}),
-    });
+      const releaseRes = await this.deps.runnerDispatcher.requestShipAction({
+        shipRunId: run.id,
+        sessionId: session.id,
+        worktreePath,
+        repoRemoteUrl: repo.cloneUrl,
+        branchName: run.branchName,
+        baseBranch,
+        action: 'create_release',
+        policy,
+        ...(pat ? { githubPat: pat } : {}),
+        ...runnerOpts,
+        ...(run.prNumber ? { prNumber: run.prNumber } : {}),
+      });
 
-    if (releaseRes.exitCode !== 0) {
-      const errText =
-        releaseRes.error ||
-        releaseRes.stderr.trim() ||
-        `cut_release exited with code ${releaseRes.exitCode}`;
-      return this.failRun(run, session, `Failed to cut release: ${errText}`);
+      if (releaseRes.exitCode !== 0) {
+        const errText =
+          releaseRes.error ||
+          releaseRes.stderr.trim() ||
+          `cut_release exited with code ${releaseRes.exitCode}`;
+        return this.failRun(run, session, `Failed to cut release: ${errText}`);
+      }
+
+      const parsed = safeJsonParse<ParsedCutReleaseStdout>(releaseRes.stdout);
+      const releaseTag = parsed?.releaseTag?.trim() || null;
+
+      if (!releaseTag) {
+        return this.failRun(
+          run,
+          session,
+          `cut_release succeeded but did not return a releaseTag: ${releaseRes.stdout.slice(0, 200)}`,
+        );
+      }
+
+      const releaseTaggedAt = this.getNow().toISOString();
+      const releaseTargetSha = parsed?.targetCommitish?.trim() || null;
+      const nextDetails: ShipPipelineDetails = {
+        ...normalizePipelineDetails(run.pipelineDetails),
+        releaseTargetSha,
+        releaseTaggedAt,
+        releaseWorkflowStatus: 'discovering',
+        releaseWorkflowRuns: [],
+        releasePublished: false,
+        releaseDraft: false,
+        updatedAt: releaseTaggedAt,
+      };
+
+      const watching =
+        (await this.deps.shipStore.update(run.id, {
+          releaseTag,
+          releaseUrl: null,
+          pipelineDetails: nextDetails,
+          status: 'releasing',
+          lastError: null,
+        })) ?? run;
+
+      this.emitShipUpdated(watching, `Tag ${releaseTag} pushed; watching release pipeline...`);
+      const prPrefix = run.prNumber ? `PR #${run.prNumber} merged and tagged` : 'Tagged';
+      await this.postChatSummary(
+        session.id,
+        `${prPrefix} \`${releaseTag}\`. Watching the release pipeline — I'll notify you once it finishes.`,
+      );
+      return watching;
     }
 
-    const parsed = safeJsonParse<ParsedCutReleaseStdout>(releaseRes.stdout);
-    const releaseTag = parsed?.releaseTag?.trim() || null;
-    let releaseUrl = sanitizeOptionalUrl(parsed?.releaseUrl);
+    // Phase B: Tag is already pushed -> watch tag-triggered GitHub Actions workflows
+    const details = normalizePipelineDetails(run.pipelineDetails);
+    const github = await this.getGitHubClient(repo);
+    const { owner, repo: repoName } = parseGitHubOwnerRepo(repo.cloneUrl);
+    const wf = await github.getReleaseWorkflowStatus(owner, repoName, run.releaseTag, {
+      ...(details.releaseTargetSha ? { headSha: details.releaseTargetSha } : {}),
+      includeJobs: true,
+    });
+    const mappedRuns = mapWorkflowRuns(wf.runs);
 
-    if (!releaseTag) {
-      return this.failRun(
+    if (wf.status === 'pending') {
+      const nextDetails: ShipPipelineDetails = {
+        ...details,
+        releaseWorkflowStatus: 'running',
+        releaseWorkflowRuns: mappedRuns,
+        updatedAt: this.getNow().toISOString(),
+      };
+      if (!arePipelineDetailsEqual(run.pipelineDetails, nextDetails)) {
+        const updated =
+          (await this.deps.shipStore.update(run.id, {
+            pipelineDetails: nextDetails,
+          })) ?? run;
+        this.emitShipUpdated(updated, summarizeReleaseProgress(mappedRuns, run.releaseTag));
+        return updated;
+      }
+      return run;
+    }
+
+    if (wf.status === 'failure') {
+      const nextDetails: ShipPipelineDetails = {
+        ...details,
+        releaseWorkflowStatus: 'failing',
+        releaseWorkflowRuns: mappedRuns,
+        updatedAt: this.getNow().toISOString(),
+      };
+      const reason = formatReleaseFailureReason(run.releaseTag, mappedRuns);
+      return this.failRun(run, session, reason, undefined, nextDetails);
+    }
+
+    if (wf.status === 'none') {
+      const taggedAtStr = details.releaseTaggedAt ?? run.updatedAt;
+      const taggedAtMs = Date.parse(taggedAtStr);
+      const elapsedMs = Number.isFinite(taggedAtMs)
+        ? Math.max(0, this.getNow().getTime() - taggedAtMs)
+        : this.releaseWorkflowDiscoveryGraceMs;
+
+      if (elapsedMs < this.releaseWorkflowDiscoveryGraceMs) {
+        if (details.releaseWorkflowStatus !== 'discovering' || !run.pipelineDetails) {
+          const nextDetails: ShipPipelineDetails = {
+            ...details,
+            releaseWorkflowStatus: 'discovering',
+            releaseWorkflowRuns: [],
+            updatedAt: this.getNow().toISOString(),
+          };
+          const updated =
+            (await this.deps.shipStore.update(run.id, {
+              pipelineDetails: nextDetails,
+            })) ?? run;
+          this.emitShipUpdated(updated, `Waiting for release workflow for ${run.releaseTag}...`);
+          return updated;
+        }
+        return run;
+      }
+
+      return this.finalizeRelease(
         run,
         session,
-        `cut_release succeeded but did not return a releaseTag: ${releaseRes.stdout.slice(0, 200)}`,
+        repo,
+        policy,
+        github,
+        owner,
+        repoName,
+        'none',
+        [],
       );
     }
 
-    // If runner pushed the annotated tag without creating the GitHub Release (e.g. gh unavailable),
-    // create the GitHub Release cleanly via the server GitHub REST API.
-    if (!releaseUrl) {
+    // wf.status === 'success'
+    return this.finalizeRelease(
+      run,
+      session,
+      repo,
+      policy,
+      github,
+      owner,
+      repoName,
+      'passing',
+      mappedRuns,
+    );
+  }
+
+  private async lookupPublishedRelease(
+    github: GitHubClient,
+    owner: string,
+    repoName: string,
+    releaseTag: string,
+    retryIfMissing: boolean,
+  ): Promise<GitHubReleaseResult | null> {
+    if (typeof github.getReleaseByTag !== 'function') {
+      return null;
+    }
+    try {
+      const first = await github.getReleaseByTag(owner, repoName, releaseTag);
+      if (first && !first.draft) {
+        return first;
+      }
+      if (retryIfMissing && this.releaseLookupRetryDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.releaseLookupRetryDelayMs));
+        const second = await github.getReleaseByTag(owner, repoName, releaseTag);
+        if (second && !second.draft) {
+          return second;
+        }
+      }
+      return first;
+    } catch {
+      return null;
+    }
+  }
+
+  private async finalizeRelease(
+    run: ShipRunDto,
+    session: SessionDto,
+    repo: RepoDto,
+    policy: ShipPolicy,
+    github: GitHubClient,
+    owner: string,
+    repoName: string,
+    workflowState: ShipReleaseWorkflowState,
+    workflowRuns: ShipWorkflowRun[],
+  ): Promise<ShipRunDto> {
+    const releaseTag = run.releaseTag!;
+    const details = normalizePipelineDetails(run.pipelineDetails);
+
+    let releaseUrl: string | null = null;
+    let releasePublished = false;
+    let releaseDraft = false;
+
+    const existingRelease = await this.lookupPublishedRelease(
+      github,
+      owner,
+      repoName,
+      releaseTag,
+      workflowState === 'passing',
+    );
+
+    if (existingRelease && !existingRelease.draft) {
+      releaseUrl = sanitizeOptionalUrl(existingRelease.htmlUrl);
+      releasePublished = true;
+      releaseDraft = false;
+    } else if (policy.createGithubRelease === true) {
       try {
-        const github = await this.getGitHubClient(repo);
-        const { owner, repo: repoName } = parseGitHubOwnerRepo(repo.cloneUrl);
-        const shouldDraft =
-          policy.draftGithubRelease ??
-          (typeof github.areImmutableReleasesEnabled === 'function'
-            ? await github.areImmutableReleasesEnabled(owner, repoName)
-            : false);
+        const shouldDraft = policy.draftGithubRelease ?? false;
         const createdRelease = shouldDraft
           ? await github.createGitHubRelease(
               owner,
               repoName,
               releaseTag,
-              parsed?.targetCommitish,
+              details.releaseTargetSha ?? undefined,
               undefined,
               { draft: true },
             )
@@ -1197,22 +1541,49 @@ export class ShipRunner {
               owner,
               repoName,
               releaseTag,
-              parsed?.targetCommitish,
+              details.releaseTargetSha ?? undefined,
             );
         releaseUrl = sanitizeOptionalUrl(createdRelease.htmlUrl);
+        releasePublished = !createdRelease.draft;
+        releaseDraft = createdRelease.draft;
       } catch (err) {
+        const errDetails: ShipPipelineDetails = {
+          ...details,
+          releaseWorkflowStatus: workflowState,
+          releaseWorkflowRuns: workflowRuns,
+          releasePublished: false,
+          releaseDraft: false,
+          updatedAt: this.getNow().toISOString(),
+        };
         return this.failRun(
           run,
           session,
           `Tag ${releaseTag} pushed, but GitHub Release creation failed: ${err instanceof Error ? err.message : String(err)}`,
+          undefined,
+          errDetails,
         );
       }
+    } else {
+      // Tag-only repo or CI workflow did not create a GitHub Release
+      releaseUrl = null;
+      releasePublished = true;
+      releaseDraft = false;
     }
+
+    const finalDetails: ShipPipelineDetails = {
+      ...details,
+      releaseWorkflowStatus: workflowState,
+      releaseWorkflowRuns: workflowRuns,
+      releasePublished,
+      releaseDraft,
+      updatedAt: this.getNow().toISOString(),
+    };
 
     const completed =
       (await this.deps.shipStore.update(run.id, {
         releaseTag,
         releaseUrl,
+        pipelineDetails: finalDetails,
         status: 'completed',
         lastError: null,
       })) ?? run;
@@ -1222,7 +1593,7 @@ export class ShipRunner {
     await this.postChatSummary(session.id, formatReleaseMessage(completed, repo));
     await this.notifyPush(session, {
       title: `Released ${releaseTag}: ${repo.name}`,
-      body: releaseUrl ?? `Release ${releaseTag} created for ${repo.name}.`,
+      body: releaseUrl ?? `Release ${releaseTag} completed for ${repo.name}.`,
     });
     return completed;
   }
@@ -1242,11 +1613,13 @@ export class ShipRunner {
     session: SessionDto | null,
     reason: string,
     ciStatus?: CiStatus,
+    pipelineDetails?: ShipPipelineDetails | null,
   ): Promise<ShipRunDto> {
     const failed =
       (await this.deps.shipStore.update(run.id, {
         status: 'failed',
         ...(ciStatus ? { ciStatus } : {}),
+        ...(pipelineDetails !== undefined ? { pipelineDetails } : {}),
         lastError: reason,
       })) ?? run;
 
@@ -1277,6 +1650,7 @@ export class ShipRunner {
       ciFixAttempts: run.ciFixAttempts,
       releaseTag: run.releaseTag,
       releaseUrl: sanitizeOptionalUrl(run.releaseUrl),
+      pipelineDetails: run.pipelineDetails ?? null,
       ...(message ? { message } : {}),
       error: run.lastError,
     });

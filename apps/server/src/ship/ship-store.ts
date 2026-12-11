@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { CiStatus, ShipRunStatus } from '@agentmesh/shared';
+import type { CiStatus, ShipPipelineDetails, ShipRunStatus } from '@agentmesh/shared';
 import { asc, desc, eq, inArray } from 'drizzle-orm';
 import type { Database } from '../db/index.js';
 import { shipRuns } from '../db/schema.js';
@@ -36,6 +36,7 @@ export interface ShipRunDto {
   mergedAt: string | null;
   releaseTag: string | null;
   releaseUrl: string | null;
+  pipelineDetails: ShipPipelineDetails | null;
   status: ShipRunStatus;
   lastError: string | null;
   createdAt: string;
@@ -50,6 +51,7 @@ export interface CreateShipRunInput {
   prUrl?: string | null;
   ciStatus?: CiStatus;
   ciFixAttempts?: number;
+  pipelineDetails?: ShipPipelineDetails | null;
   status?: ShipRunStatus;
   lastError?: string | null;
 }
@@ -63,6 +65,7 @@ export interface UpdateShipRunInput {
   mergedAt?: Date | string | null;
   releaseTag?: string | null;
   releaseUrl?: string | null;
+  pipelineDetails?: ShipPipelineDetails | null;
   status?: ShipRunStatus;
   lastError?: string | null;
 }
@@ -89,6 +92,7 @@ function rowToDto(row: ShipRunRow): ShipRunDto {
     mergedAt: row.mergedAt ? row.mergedAt.toISOString() : null,
     releaseTag: row.releaseTag ?? null,
     releaseUrl: row.releaseUrl ?? null,
+    pipelineDetails: row.pipelineDetails ?? null,
     status: row.status,
     lastError: row.lastError ?? null,
     createdAt: row.createdAt.toISOString(),
@@ -121,6 +125,7 @@ export class DrizzleShipRunStore implements ShipRunStore {
         mergedAt: null,
         releaseTag: null,
         releaseUrl: null,
+        pipelineDetails: input.pipelineDetails ?? null,
         status: input.status ?? 'pending',
         lastError: input.lastError ?? null,
         createdAt: now,
@@ -191,6 +196,7 @@ export class DrizzleShipRunStore implements ShipRunStore {
     if (input.mergedAt !== undefined) values.mergedAt = toDateOrNull(input.mergedAt);
     if (input.releaseTag !== undefined) values.releaseTag = input.releaseTag;
     if (input.releaseUrl !== undefined) values.releaseUrl = input.releaseUrl;
+    if (input.pipelineDetails !== undefined) values.pipelineDetails = input.pipelineDetails;
     if (input.status !== undefined) values.status = input.status;
     if (input.lastError !== undefined) values.lastError = input.lastError;
 
@@ -227,6 +233,7 @@ export class InMemoryShipRunStore implements ShipRunStore {
       mergedAt: null,
       releaseTag: null,
       releaseUrl: null,
+      pipelineDetails: input.pipelineDetails ?? null,
       status: input.status ?? 'pending',
       lastError: input.lastError ?? null,
       createdAt: now,
@@ -295,6 +302,8 @@ export class InMemoryShipRunStore implements ShipRunStore {
         input.mergedAt !== undefined ? (toDateOrNull(input.mergedAt) ?? null) : existing.mergedAt,
       releaseTag: input.releaseTag !== undefined ? input.releaseTag : existing.releaseTag,
       releaseUrl: input.releaseUrl !== undefined ? input.releaseUrl : existing.releaseUrl,
+      pipelineDetails:
+        input.pipelineDetails !== undefined ? input.pipelineDetails : existing.pipelineDetails,
       status: input.status !== undefined ? input.status : existing.status,
       lastError: input.lastError !== undefined ? input.lastError : existing.lastError,
       updatedAt: new Date(),

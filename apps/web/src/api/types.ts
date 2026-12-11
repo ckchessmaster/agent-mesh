@@ -82,9 +82,14 @@ import type {
   SessionMode,
   SessionPhase,
   SessionStatus,
+  ShipPipelineDetails,
+  ShipPipelineJob,
   ShipPolicy,
   ShipPolicyMode,
+  ShipReleaseWorkflowState,
   ShipRunStatus,
+  ShipWorkflowRun,
+  ShipWorkflowStep,
   SkillInfo,
   SkillScope,
   SkillSource,
@@ -176,6 +181,11 @@ export type {
   RunnerUpdateState,
   RunnerUpdateStatus,
   SessionContextUsage,
+  ShipPipelineDetails,
+  ShipPipelineJob,
+  ShipReleaseWorkflowState,
+  ShipWorkflowRun,
+  ShipWorkflowStep,
   SkillInfo,
   SkillScope,
   SkillSource,
@@ -814,6 +824,7 @@ export interface ShipRunDto {
   mergedAt?: string | null;
   releaseTag?: string | null;
   releaseUrl?: string | null;
+  pipelineDetails?: ShipPipelineDetails | null;
   status: ShipRunStatus;
   lastError?: string | null;
   error?: string | null;

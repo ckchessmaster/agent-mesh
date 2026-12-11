@@ -22,6 +22,7 @@ import {
   Loader2,
   Lock,
   Monitor,
+  PlayCircle,
   RefreshCw,
   Rocket,
   Save,
@@ -49,6 +50,7 @@ import {
 } from '../utils/context-usage';
 import { parseUnifiedDiff } from '../utils/diff';
 import { formatRelativeTime, formatUsd } from '../utils/format';
+import { computeShipStepState, isActiveShipRunStatus, type ShipStepKey } from '../utils/ship';
 import { ImageLightbox } from './AttachmentImage';
 import {
   ContextBreakdownBar,
@@ -56,6 +58,7 @@ import {
   getContextBreakdownDisplay,
 } from './ContextBreakdown';
 import { MarkdownContent } from './MarkdownContent';
+import { ShipPipelineJobs } from './ShipPipelineJobs';
 
 export function isScreenshotArtifact(artifact: Pick<SessionArtifactDto, 'kind' | 'content'>): boolean {
   return artifact.kind === 'screenshot' || artifact.content.startsWith('data:image/');
@@ -102,8 +105,6 @@ const AUTOPILOT_TIERS: Array<{ value: string; label: string }> = [
   { value: 'low', label: 'Low' },
 ];
 
-const SHIP_STEP_ORDER = ['pr', 'ci', 'merged', 'released'] as const;
-
 function contextUsageToneClasses(tone: 'ok' | 'warn' | 'danger' | null): {
   text: string;
   track: string;
@@ -123,37 +124,6 @@ function contextUsageToneClasses(tone: 'ok' | 'warn' | 'danger' | null): {
         fill: 'bg-indigo-400',
       };
   }
-}
-
-function computeShipStepState(run: ShipRunDto | null, step: (typeof SHIP_STEP_ORDER)[number]) {
-  if (!run) return 'idle' as const;
-  const s = run.status;
-  if (step === 'pr') {
-    if (run.prNumber || ['pr_open', 'ci_running', 'ci_fixing', 'merging', 'releasing', 'completed'].includes(s)) {
-      return 'done' as const;
-    }
-    if (['pending', 'pushing'].includes(s)) return 'active' as const;
-    return s === 'failed' ? ('failed' as const) : ('idle' as const);
-  }
-  if (step === 'ci') {
-    if (run.ciStatus === 'passing' || ['merging', 'releasing', 'completed'].includes(s)) {
-      return 'done' as const;
-    }
-    if (['pr_open', 'ci_running', 'ci_fixing'].includes(s)) return 'active' as const;
-    if (run.ciStatus === 'failing' || s === 'failed') return 'failed' as const;
-    return 'idle' as const;
-  }
-  if (step === 'merged') {
-    if (run.mergedAt || ['releasing', 'completed'].includes(s)) return 'done' as const;
-    if (s === 'merging') return 'active' as const;
-    return 'idle' as const;
-  }
-  if (step === 'released') {
-    if (run.releaseTag) return 'done' as const;
-    if (s === 'releasing') return 'active' as const;
-    return 'idle' as const;
-  }
-  return 'idle' as const;
 }
 
 export function SideDrawer({
@@ -244,9 +214,7 @@ export function SideDrawer({
     : parsedDiffFiles;
 
   const activeRun = shipStatus?.shipRun ?? null;
-  const isShipActive =
-    activeRun !== null &&
-    !['completed', 'failed', 'cancelled'].includes(activeRun.status);
+  const isShipActive = activeRun !== null && isActiveShipRunStatus(activeRun.status);
   const isMergedOnCurrentBranch =
     Boolean(activeRun?.mergedAt) &&
     Boolean(session.branchName) &&
@@ -784,52 +752,43 @@ export function SideDrawer({
                 </div>
 
                 <ol className="space-y-2.5">
-                  {[
-                    {
-                      key: 'pr' as const,
-                      label: 'PR Opened',
-                      icon: GitPullRequest,
-                      detail: activeRun.prNumber ? (
-                        activeRun.prUrl ? (
-                          <a
-                            href={activeRun.prUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-indigo-400 hover:underline"
-                          >
-                            PR #{activeRun.prNumber}
-                            <ExternalLink className="h-3 w-3" />
-                          </a>
-                        ) : (
-                          `PR #${activeRun.prNumber}`
-                        )
-                      ) : (
-                        activeRun.branchName
-                      ),
-                    },
-                    {
-                      key: 'ci' as const,
-                      label: 'CI Checks',
-                      icon: Clock,
-                      detail: `Status: ${activeRun.ciStatus}${
-                        activeRun.ciFixAttempts > 0
-                          ? ` · Auto-fix attempts: ${activeRun.ciFixAttempts}`
-                          : ''
-                      }`,
-                    },
-                    {
-                      key: 'merged' as const,
-                      label: 'Merged',
-                      icon: GitMerge,
-                      detail: activeRun.mergedAt
-                        ? `Merged ${formatRelativeTime(activeRun.mergedAt)}`
-                        : 'Pending green CI',
-                    },
-                    {
-                      key: 'released' as const,
-                      label: 'Released',
-                      icon: Tag,
-                      detail: activeRun.releaseTag ? (
+                  {(() => {
+                    const prChecks = activeRun.pipelineDetails?.prChecks ?? [];
+                    const releaseWorkflowStatus =
+                      activeRun.pipelineDetails?.releaseWorkflowStatus ?? 'none';
+                    const releaseWorkflowRuns =
+                      activeRun.pipelineDetails?.releaseWorkflowRuns ?? [];
+                    const showReleasePipelineStep = Boolean(
+                      activeRun.status === 'releasing' ||
+                        activeRun.releaseTag ||
+                        shipMode === 'merge_and_release' ||
+                        releaseWorkflowRuns.length > 0,
+                    );
+
+                    const releasePipelineSummary =
+                      releaseWorkflowStatus === 'discovering'
+                        ? 'Discovering tag-triggered workflows…'
+                        : releaseWorkflowStatus === 'running'
+                          ? `Running ${releaseWorkflowRuns.length || 1} release workflow${releaseWorkflowRuns.length === 1 ? '' : 's'}…`
+                          : releaseWorkflowStatus === 'passing'
+                            ? 'Release pipeline passed'
+                            : releaseWorkflowStatus === 'failing'
+                              ? 'Release pipeline failed'
+                              : activeRun.status === 'completed' && activeRun.releaseTag
+                                ? 'No CI release workflow (tag-only)'
+                                : 'Pending merge & tag';
+
+                    const releasedDetail =
+                      activeRun.status === 'releasing' ? (
+                        <span className="inline-flex flex-wrap items-center gap-1.5">
+                          <span>Waiting for release pipeline…</span>
+                          {activeRun.releaseTag && (
+                            <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                              {activeRun.releaseTag}
+                            </span>
+                          )}
+                        </span>
+                      ) : activeRun.status === 'completed' && activeRun.releaseTag ? (
                         activeRun.releaseUrl ? (
                           <a
                             href={activeRun.releaseUrl}
@@ -841,39 +800,156 @@ export function SideDrawer({
                             <ExternalLink className="h-3 w-3" />
                           </a>
                         ) : (
-                          activeRun.releaseTag
+                          <span className="font-mono text-emerald-400">
+                            Tag {activeRun.releaseTag}
+                          </span>
                         )
+                      ) : activeRun.status === 'failed' && activeRun.releaseTag ? (
+                        <span className="text-rose-400">
+                          Release failed ({activeRun.releaseTag})
+                        </span>
                       ) : (
                         'Optional tag/release'
-                      ),
-                    },
-                  ].map((step) => {
-                    const state = computeShipStepState(activeRun, step.key);
-                    const StepIcon = step.icon;
-                    return (
-                      <li key={step.key} className="flex items-start gap-2.5">
-                        <div className="mt-0.5">
-                          {state === 'done' ? (
-                            <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                          ) : state === 'active' ? (
-                            <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
-                          ) : state === 'failed' ? (
-                            <XCircle className="h-4 w-4 text-rose-400" />
+                      );
+
+                    const steps: Array<{
+                      key: ShipStepKey;
+                      label: string;
+                      icon: typeof GitPullRequest;
+                      detail: React.ReactNode;
+                      extra?: React.ReactNode;
+                    }> = [
+                      {
+                        key: 'pr',
+                        label: 'PR Opened',
+                        icon: GitPullRequest,
+                        detail: activeRun.prNumber ? (
+                          activeRun.prUrl ? (
+                            <a
+                              href={activeRun.prUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-indigo-400 hover:underline"
+                            >
+                              PR #{activeRun.prNumber}
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
                           ) : (
-                            <StepIcon className="h-4 w-4 text-[var(--text-muted)]" />
-                          )}
-                        </div>
-                        <div className="min-w-0 flex-1 text-xs">
-                          <div className="font-medium text-[var(--text-primary)]">
-                            {step.label}
+                            `PR #${activeRun.prNumber}`
+                          )
+                        ) : (
+                          activeRun.branchName
+                        ),
+                      },
+                      {
+                        key: 'ci',
+                        label: 'PR CI Checks',
+                        icon: Clock,
+                        detail: `Status: ${activeRun.ciStatus}${
+                          activeRun.ciFixAttempts > 0
+                            ? ` · Auto-fix attempts: ${activeRun.ciFixAttempts}`
+                            : ''
+                        }`,
+                        extra:
+                          prChecks.length > 0 ? (
+                            <ShipPipelineJobs jobs={prChecks} />
+                          ) : null,
+                      },
+                      {
+                        key: 'merged',
+                        label: 'Merged',
+                        icon: GitMerge,
+                        detail: activeRun.mergedAt
+                          ? `Merged ${formatRelativeTime(activeRun.mergedAt)}`
+                          : 'Pending green CI',
+                      },
+                      ...(showReleasePipelineStep
+                        ? [
+                            {
+                              key: 'release_pipeline' as const,
+                              label: 'Release Pipeline',
+                              icon: PlayCircle,
+                              detail: (
+                                <span className="inline-flex flex-wrap items-center gap-1.5">
+                                  {activeRun.releaseTag && (
+                                    <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                                      {activeRun.releaseTag}
+                                    </span>
+                                  )}
+                                  <span>{releasePipelineSummary}</span>
+                                </span>
+                              ),
+                              extra:
+                                releaseWorkflowRuns.length > 0 ? (
+                                  <div className="mt-2 space-y-2">
+                                    {releaseWorkflowRuns.map((wfRun) => (
+                                      <div key={wfRun.id} className="space-y-1">
+                                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                                          <span className="truncate font-medium text-[var(--text-secondary)]">
+                                            {wfRun.name}
+                                          </span>
+                                          <div className="flex items-center gap-1.5">
+                                            <span className="capitalize text-[var(--text-muted)]">
+                                              {wfRun.conclusion ?? wfRun.status.replace(/_/g, ' ')}
+                                            </span>
+                                            {wfRun.htmlUrl && (
+                                              <a
+                                                href={wfRun.htmlUrl}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                aria-label={`View ${wfRun.name} workflow on GitHub`}
+                                                className="text-indigo-400 hover:underline"
+                                              >
+                                                <ExternalLink className="h-3 w-3" />
+                                              </a>
+                                            )}
+                                          </div>
+                                        </div>
+                                        <ShipPipelineJobs jobs={wfRun.jobs ?? []} />
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : null,
+                            },
+                          ]
+                        : []),
+                      {
+                        key: 'released',
+                        label: 'Released',
+                        icon: Tag,
+                        detail: releasedDetail,
+                      },
+                    ];
+
+                    return steps.map((step) => {
+                      const state = computeShipStepState(activeRun, step.key);
+                      const StepIcon = step.icon;
+                      return (
+                        <li key={step.key} className="flex items-start gap-2.5">
+                          <div className="mt-0.5">
+                            {state === 'done' ? (
+                              <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                            ) : state === 'active' ? (
+                              <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
+                            ) : state === 'failed' ? (
+                              <XCircle className="h-4 w-4 text-rose-400" />
+                            ) : (
+                              <StepIcon className="h-4 w-4 text-[var(--text-muted)]" />
+                            )}
                           </div>
-                          <div className="text-[11px] text-[var(--text-secondary)]">
-                            {step.detail}
+                          <div className="min-w-0 flex-1 text-xs">
+                            <div className="font-medium text-[var(--text-primary)]">
+                              {step.label}
+                            </div>
+                            <div className="text-[11px] text-[var(--text-secondary)]">
+                              {step.detail}
+                            </div>
+                            {step.extra}
                           </div>
-                        </div>
-                      </li>
-                    );
-                  })}
+                        </li>
+                      );
+                    });
+                  })()}
                 </ol>
 
                 {(activeRun.lastError || activeRun.error) && (

@@ -224,28 +224,11 @@ function extractFirstUrl(text: string): string | null {
   return match?.[0] ?? null;
 }
 
-function parseGitHubOwnerRepoFromRemote(remoteUrl?: string): { owner: string; repo: string } | null {
-  if (!remoteUrl) return null;
-  const trimmed = remoteUrl.trim().replace(/\.git$/i, '');
-  const match = /github\.com[:/]([^/]+)\/([^/]+)$/i.exec(trimmed);
-  if (!match?.[1] || !match[2]) return null;
-  return { owner: match[1], repo: match[2] };
-}
-
-function isEnoentError(err: unknown): boolean {
-  return Boolean(
-    err &&
-      typeof err === 'object' &&
-      'code' in err &&
-      (err as { code?: unknown }).code === 'ENOENT',
-  );
-}
-
 /**
  * Creates a `ShipActionHandler` for `RunnerDaemon` supporting:
  * - `push` (`commit_and_push`): commits dirty worktree changes and pushes with isolated PAT auth
  * - `create_pr` (`open_pr`): detects existing open PR or creates one via `gh pr create` with `GH_TOKEN` isolation
- * - `create_release` (`cut_release`): fetches base branch + tags, bumps semver tag, pushes annotated tag, and optionally creates a GitHub Release via `gh release create`
+ * - `create_release` (`cut_release`): fetches base branch + tags, bumps semver tag, and pushes the annotated tag (GitHub Release resolution/creation is handled server-side after release pipelines finish)
  */
 export function createRunnerShipHandler(
   options: RunnerShipHandlerOptions = {},
@@ -673,86 +656,14 @@ async function handleCutRelease(ctx: ActionContext): Promise<ShipActionOutcome> 
     };
   }
 
-  // 5. Create GitHub Release via `gh release create` when enabled (or let server create via GitHub REST API)
-  let releaseUrl: string | null = null;
-  let ghReleaseCreated = false;
-  const shouldCreateGhRelease =
-    req.policy.createGithubRelease || req.policy.mode === 'merge_and_release';
-
-  if (shouldCreateGhRelease) {
-    const ghEnv = buildShipGhEnv(pat, baseEnv);
-    let isDraft = req.policy.draftGithubRelease ?? false;
-    if (req.policy.draftGithubRelease === undefined) {
-      const ghSlug = parseGitHubOwnerRepoFromRemote(req.repoRemoteUrl);
-      if (ghSlug) {
-        try {
-          const immRes = await execCommand(
-            'gh',
-            [
-              'api',
-              `repos/${ghSlug.owner}/${ghSlug.repo}/immutable-releases`,
-              '--jq',
-              '.enabled',
-            ],
-            {
-              cwd: worktreePath,
-              env: ghEnv,
-              timeoutMs: Math.min(timeoutMs, 15_000),
-              signal,
-            },
-          );
-          if (immRes.exitCode === 0 && immRes.stdout.trim() === 'true') {
-            isDraft = true;
-          }
-        } catch {
-          // Ignore probe errors (e.g. older gh / ENOENT / restricted permissions)
-        }
-      }
-    }
-
-    const ghArgs = ['release', 'create', nextTag, '--title', nextTag];
-    if (isDraft) {
-      ghArgs.push('--draft');
-    }
-    if (req.releaseNotes?.trim()) {
-      ghArgs.push('--notes', req.releaseNotes.trim());
-    } else {
-      ghArgs.push('--generate-notes');
-    }
-
-    try {
-      const ghRes = await execCommand('gh', ghArgs, {
-        cwd: worktreePath,
-        env: ghEnv,
-        timeoutMs,
-        signal,
-      });
-      if (ghRes.exitCode === 0) {
-        releaseUrl = extractFirstUrl(ghRes.stdout) ?? extractFirstUrl(ghRes.stderr);
-        ghReleaseCreated = true;
-      } else {
-        // Return tag + commit so server can fallback to GitHub REST API release creation if needed,
-        // unless gh returned a hard non-ENOENT error while createGithubRelease was explicitly true.
-        // Keeping non-fatal fallback makes release creation resilient when gh is unconfigured on runner.
-        releaseUrl = null;
-        ghReleaseCreated = false;
-      }
-    } catch (err) {
-      if (!isEnoentError(err)) {
-        throw err;
-      }
-      // `gh` not installed on runner: return tag+commit for server GitHub REST API release creation
-      releaseUrl = null;
-      ghReleaseCreated = false;
-    }
-  }
-
+  // Server-side ShipRunner handles waiting for tag-triggered release workflows and
+  // either resolving the CI-published GitHub Release or creating one if opted in.
   const payload: CutReleaseActionResult = {
     releaseTag: nextTag,
-    releaseUrl,
+    releaseUrl: null,
     targetCommitish,
     previousTag,
-    ghReleaseCreated,
+    ghReleaseCreated: false,
   };
 
   return {

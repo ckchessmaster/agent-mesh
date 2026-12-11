@@ -1,0 +1,174 @@
+import { describe, expect, it } from 'vitest';
+import type { ShipRunDto } from '../api/types';
+import {
+  computeShipStepState,
+  formatPipelineDuration,
+  isActiveShipRunStatus,
+  summarizeShipStage,
+} from './ship';
+
+function makeRun(overrides: Partial<ShipRunDto> = {}): ShipRunDto {
+  return {
+    id: 'ship-1',
+    sessionId: 'sess-1',
+    branchName: 'agentmesh/test',
+    ciStatus: 'passing',
+    ciFixAttempts: 0,
+    status: 'ci_running',
+    updatedAt: '2026-12-11T03:00:00.000Z',
+    ...overrides,
+  };
+}
+
+describe('ship UI helpers', () => {
+  it('keeps Released active (never done) while status is releasing even when releaseTag is populated', () => {
+    const releasingRun = makeRun({
+      status: 'releasing',
+      prNumber: 42,
+      mergedAt: '2026-12-11T03:01:00.000Z',
+      releaseTag: 'v3.19.0',
+      pipelineDetails: {
+        prChecks: [],
+        releaseWorkflowStatus: 'running',
+        releaseWorkflowRuns: [],
+        releasePublished: false,
+        releaseDraft: false,
+      },
+    });
+
+    expect(computeShipStepState(releasingRun, 'pr')).toBe('done');
+    expect(computeShipStepState(releasingRun, 'ci')).toBe('done');
+    expect(computeShipStepState(releasingRun, 'merged')).toBe('done');
+    expect(computeShipStepState(releasingRun, 'release_pipeline')).toBe('active');
+    expect(computeShipStepState(releasingRun, 'released')).toBe('active');
+
+    const completedRun = makeRun({
+      status: 'completed',
+      prNumber: 42,
+      mergedAt: '2026-12-11T03:01:00.000Z',
+      releaseTag: 'v3.19.0',
+      releaseUrl: 'https://github.com/org/repo/releases/tag/v3.19.0',
+      pipelineDetails: {
+        prChecks: [],
+        releaseWorkflowStatus: 'passing',
+        releaseWorkflowRuns: [],
+        releasePublished: true,
+        releaseDraft: false,
+      },
+    });
+    expect(computeShipStepState(completedRun, 'release_pipeline')).toBe('done');
+    expect(computeShipStepState(completedRun, 'released')).toBe('done');
+
+    const failedReleaseRun = makeRun({
+      status: 'failed',
+      prNumber: 42,
+      mergedAt: '2026-12-11T03:01:00.000Z',
+      releaseTag: 'v3.19.0',
+      pipelineDetails: {
+        prChecks: [],
+        releaseWorkflowStatus: 'failing',
+        releaseWorkflowRuns: [],
+        releasePublished: false,
+        releaseDraft: false,
+      },
+    });
+    expect(computeShipStepState(failedReleaseRun, 'release_pipeline')).toBe('failed');
+    expect(computeShipStepState(failedReleaseRun, 'released')).toBe('failed');
+  });
+
+  it('summarizes active CI and Release stages with job and step detail', () => {
+    const ciRun = makeRun({
+      status: 'ci_running',
+      ciStatus: 'pending',
+      pipelineDetails: {
+        prChecks: [
+          {
+            id: 1,
+            name: 'Lint',
+            status: 'completed',
+            conclusion: 'success',
+            steps: [],
+          },
+          {
+            id: 2,
+            name: 'Typecheck, Build & Test',
+            status: 'in_progress',
+            conclusion: null,
+            steps: [
+              { number: 1, name: 'Checkout', status: 'completed', conclusion: 'success' },
+              { number: 2, name: 'Run Vitest', status: 'in_progress', conclusion: null },
+            ],
+          },
+        ],
+        releaseWorkflowStatus: 'none',
+        releaseWorkflowRuns: [],
+        releasePublished: false,
+        releaseDraft: false,
+      },
+    });
+
+    const ciSummary = summarizeShipStage(ciRun);
+    expect(ciSummary.badge).toBe('CI 1/2');
+    expect(ciSummary.summary).toBe('CI 1/2 · Typecheck, Build & Test');
+    expect(ciSummary.detail).toBe('Run Vitest');
+    expect(ciSummary.spinning).toBe(true);
+
+    const releaseRun = makeRun({
+      status: 'releasing',
+      releaseTag: 'v3.19.0',
+      pipelineDetails: {
+        prChecks: [],
+        releaseWorkflowStatus: 'running',
+        releaseWorkflowRuns: [
+          {
+            id: 9001,
+            name: 'Release',
+            status: 'in_progress',
+            conclusion: null,
+            jobs: [
+              {
+                id: 301,
+                name: 'publish-containers-and-helm',
+                status: 'in_progress',
+                conclusion: null,
+                steps: [
+                  {
+                    number: 1,
+                    name: 'Build & Push Server Image',
+                    status: 'in_progress',
+                    conclusion: null,
+                  },
+                ],
+              },
+              {
+                id: 302,
+                name: 'build-windows-runner',
+                status: 'queued',
+                conclusion: null,
+                steps: [],
+              },
+            ],
+          },
+        ],
+        releasePublished: false,
+        releaseDraft: false,
+      },
+    });
+
+    const relSummary = summarizeShipStage(releaseRun);
+    expect(relSummary.badge).toBe('Release 0/2');
+    expect(relSummary.summary).toBe('Release 0/2 · publish-containers-and-helm');
+    expect(relSummary.detail).toBe('Build & Push Server Image');
+
+    expect(isActiveShipRunStatus('releasing')).toBe(true);
+    expect(isActiveShipRunStatus('completed')).toBe(false);
+    expect(isActiveShipRunStatus('failed')).toBe(false);
+
+    expect(
+      formatPipelineDuration('2026-12-11T03:00:00.000Z', '2026-12-11T03:03:45.000Z'),
+    ).toBe('3m 45s');
+    expect(
+      formatPipelineDuration('2026-12-11T03:00:00.000Z', '2026-12-11T03:00:12.000Z'),
+    ).toBe('12s');
+  });
+});
