@@ -11,6 +11,7 @@ import type {
   AuthenticatedUser,
   BenchmarkCellDto,
   BenchmarkMode,
+  BenchmarkPreset,
   BenchmarkRunDto,
   BenchmarkRunStatus,
   BenchmarkSuiteDto,
@@ -68,6 +69,7 @@ import type {
   StrataControlResponse,
   StrataInstanceDto,
   StrataTelemetrySnapshot,
+  TriggerBenchmarkCaptureInput,
   TriggerBenchmarkJudgeInput,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
@@ -1190,6 +1192,11 @@ export class ApiClient {
 
   // ---- Benchmarks ----
 
+  async listBenchmarkPresets(): Promise<BenchmarkPreset[]> {
+    const res = await this.request<{ presets: BenchmarkPreset[] }>('/api/benchmarks/presets');
+    return res.presets;
+  }
+
   async listBenchmarkSuites(): Promise<BenchmarkSuiteDto[]> {
     const res = await this.request<{ suites: BenchmarkSuiteDto[] }>('/api/benchmarks/suites');
     return res.suites;
@@ -1284,6 +1291,19 @@ export class ApiClient {
       `/api/benchmarks/runs/${encodeURIComponent(runId)}/cells/${encodeURIComponent(cellId)}/review`,
       {
         method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  async captureBenchmarkRun(
+    runId: string,
+    input: TriggerBenchmarkCaptureInput = {},
+  ): Promise<{ run: BenchmarkRunDto; cells: BenchmarkCellDto[] }> {
+    return this.request<{ run: BenchmarkRunDto; cells: BenchmarkCellDto[] }>(
+      `/api/benchmarks/runs/${encodeURIComponent(runId)}/capture`,
+      {
+        method: 'POST',
         body: JSON.stringify(input),
       },
     );

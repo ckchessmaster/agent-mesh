@@ -55,6 +55,10 @@ export type RunnerBenchmarkVerifyResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'benchmark_verify_result' }
 >;
+export type RunnerBenchmarkCaptureResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'benchmark_capture_result' }
+>;
 export type RunnerTerminalOutputMessage = Extract<
   RunnerToServerMessage,
   { type: 'terminal_output' }
@@ -186,6 +190,17 @@ export interface RunnerDispatcher {
     },
     timeoutMs?: number,
   ): Promise<RunnerBenchmarkVerifyResultMessage>;
+  requestBenchmarkCapture?(
+    input: {
+      runnerId?: string;
+      htmlContent?: string;
+      worktreePath?: string;
+      artifactFilePath?: string;
+      probe?: import('@agentmesh/shared').BenchmarkCaptureConfig;
+      timeoutMs?: number;
+    },
+    timeoutMs?: number,
+  ): Promise<RunnerBenchmarkCaptureResultMessage>;
   strataHttpRequest?(params: {
     runnerId: string;
     instanceId: string;
@@ -544,6 +559,10 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly pendingBenchmarkVerifyResults = new Map<
     string,
     PendingRpc<RunnerBenchmarkVerifyResultMessage>
+  >();
+  private readonly pendingBenchmarkCaptureResults = new Map<
+    string,
+    PendingRpc<RunnerBenchmarkCaptureResultMessage>
   >();
   private readonly pendingCliAuthStatus = new Map<
     string,
@@ -1234,6 +1253,9 @@ export class RunnerHub implements RunnerDispatcher {
               ? { desktopLocked: message.desktopLocked }
               : {}),
             ...(message.strata !== undefined ? { strata: message.strata } : {}),
+            ...(message.visualCaptureAvailable !== undefined
+              ? { visualCaptureAvailable: message.visualCaptureAvailable }
+              : {}),
           },
         };
         this.runners.set(message.runnerId, connectedRunner);
@@ -1302,6 +1324,9 @@ export class RunnerHub implements RunnerDispatcher {
         }
         if (message.desktopLocked !== undefined) {
           runner.info.desktopLocked = message.desktopLocked;
+        }
+        if (message.visualCaptureAvailable !== undefined) {
+          runner.info.visualCaptureAvailable = message.visualCaptureAvailable;
         }
         if (message.agentExecution !== undefined) {
           runner.reportedAgentExecution = Boolean(message.agentExecution);
@@ -1470,6 +1495,16 @@ export class RunnerHub implements RunnerDispatcher {
         if (pending) {
           clearTimeout(pending.timer);
           this.pendingBenchmarkVerifyResults.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
+
+      case 'benchmark_capture_result': {
+        const pending = this.pendingBenchmarkCaptureResults.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingBenchmarkCaptureResults.delete(message.requestId);
           pending.resolve(message);
         }
         break;
@@ -1744,6 +1779,7 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingCommandResults);
     rejectMap(this.pendingWorktreeGcResults);
     rejectMap(this.pendingBenchmarkVerifyResults);
+    rejectMap(this.pendingBenchmarkCaptureResults);
     rejectMap(this.pendingCliAuthStatus);
     rejectMap(this.pendingDiscoverModels);
     rejectMap(this.pendingProviderQuotas);
@@ -2464,6 +2500,76 @@ export class RunnerHub implements RunnerDispatcher {
       } catch (err) {
         clearTimeout(timer);
         this.pendingBenchmarkVerifyResults.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async requestBenchmarkCapture(
+    input: {
+      runnerId?: string;
+      htmlContent?: string;
+      worktreePath?: string;
+      artifactFilePath?: string;
+      probe?: import('@agentmesh/shared').BenchmarkCaptureConfig;
+      timeoutMs?: number;
+    },
+    timeoutMs?: number,
+  ): Promise<RunnerBenchmarkCaptureResultMessage> {
+    let runner: ConnectedRunner | null = null;
+    if (input.runnerId) {
+      runner = this.resolveRunner(input.runnerId);
+    } else {
+      const visualRunners = Array.from(this.runners.values())
+        .filter((r) => r.socket.readyState === WS_OPEN && r.info.visualCaptureAvailable)
+        .sort((a, b) => {
+          const acceptDiff = Number(b.info.acceptingWork) - Number(a.info.acceptingWork);
+          if (acceptDiff !== 0) return acceptDiff;
+          return a.activeTurns.size - b.activeTurns.size;
+        });
+      runner = visualRunners[0] ?? (input.worktreePath ? this.selectLeastLoadedRunner() : null);
+    }
+
+    if (!runner) {
+      throw new RunnerUnavailableError(
+        'No online runner with Playwright visual capture available',
+      );
+    }
+
+    const effectiveTimeout = timeoutMs ?? input.timeoutMs ?? 30_000;
+    const requestId = randomUUID();
+    return new Promise<RunnerBenchmarkCaptureResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingBenchmarkCaptureResults.delete(requestId);
+        reject(
+          new RunnerRpcTimeoutError(
+            `Benchmark visual capture timed out after ${effectiveTimeout}ms`,
+          ),
+        );
+      }, effectiveTimeout + 5_000);
+
+      this.pendingBenchmarkCaptureResults.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner, {
+          type: 'benchmark_capture',
+          requestId,
+          ...(input.htmlContent !== undefined ? { htmlContent: input.htmlContent } : {}),
+          ...(input.worktreePath !== undefined ? { worktreePath: input.worktreePath } : {}),
+          ...(input.artifactFilePath !== undefined
+            ? { artifactFilePath: input.artifactFilePath }
+            : {}),
+          ...(input.probe !== undefined ? { probe: input.probe } : {}),
+          timeoutMs: effectiveTimeout,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingBenchmarkCaptureResults.delete(requestId);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -3464,6 +3570,7 @@ export class RunnerHub implements RunnerDispatcher {
     clearPending(this.pendingCommandResults);
     clearPending(this.pendingWorktreeGcResults);
     clearPending(this.pendingBenchmarkVerifyResults);
+    clearPending(this.pendingBenchmarkCaptureResults);
     clearPending(this.pendingCliAuthStatus);
     clearPending(this.pendingDiscoverModels);
     clearPending(this.pendingProviderQuotas);

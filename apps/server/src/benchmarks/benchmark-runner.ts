@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type {
   AgenticConfig,
+  AgenticPrompt,
   BenchmarkCellDto,
+  BenchmarkComparativeRanking,
   BenchmarkConfigSnapshot,
   BenchmarkMode,
   BenchmarkRunDto,
@@ -10,6 +12,7 @@ import type {
   BenchmarkTargetAggregate,
   CreateBenchmarkRunInput,
   InferenceConfig,
+  InferencePrompt,
   JudgeConfig,
 } from '@agentmesh/shared';
 import type { ProviderConcurrencyLimiter } from '../routing/provider-concurrency.js';
@@ -18,12 +21,14 @@ import type { UsageLedgerStore } from '../routing/usage-store.js';
 import type { RunnerDispatcher } from '../runner/runner-hub.js';
 import type { SessionOrchestrator } from '../sessions/session-orchestrator.js';
 import type { SessionStore } from '../sessions/session-store.js';
+import type { AttachmentStorage } from '../storage/s3.js';
 import type { StrataTelemetryStore } from '../strata/strata-telemetry-store.js';
 import { executeAgenticCell } from './agentic-executor.js';
+import { captureAndStoreCellArtifact } from './artifact-capture.js';
 import type { BenchmarkEventBus } from './benchmark-event-bus.js';
 import type { BenchmarkStore, CreateBenchmarkCellRecordInput } from './benchmark-store.js';
 import { executeInferenceCell } from './inference-executor.js';
-import { evaluateCellWithJudge } from './judge-evaluator.js';
+import { evaluateCellWithJudge, evaluateComparativeRanking } from './judge-evaluator.js';
 
 export interface BenchmarkRunnerDeps {
   benchmarkStore: BenchmarkStore;
@@ -33,6 +38,7 @@ export interface BenchmarkRunnerDeps {
   sessionOrchestrator: SessionOrchestrator;
   sessionStore: SessionStore;
   usageStore?: UsageLedgerStore;
+  attachmentStorage?: AttachmentStorage;
   strataTelemetryStore?: StrataTelemetryStore;
   concurrencyLimiter?: ProviderConcurrencyLimiter;
   maxParallelWorkers?: number;
@@ -61,7 +67,10 @@ function p95(values: number[]): number | null {
   return percentile(sorted, 95);
 }
 
-export function computeBenchmarkRunSummary(cells: BenchmarkCellDto[]): BenchmarkRunSummary {
+export function computeBenchmarkRunSummary(
+  cells: BenchmarkCellDto[],
+  comparativeRankings: BenchmarkComparativeRanking[] = [],
+): BenchmarkRunSummary {
   let completedCells = 0;
   let failedCells = 0;
   let cancelledCells = 0;
@@ -160,6 +169,7 @@ export function computeBenchmarkRunSummary(cells: BenchmarkCellDto[]): Benchmark
     cancelledCells,
     totalCostUsd: Number(totalCostUsd.toFixed(6)),
     aggregates,
+    comparativeRankings,
   };
 }
 
@@ -343,7 +353,10 @@ export class BenchmarkRunner {
       }
 
       const refreshedCells = await this.deps.benchmarkStore.listCells(runId);
-      const summary = computeBenchmarkRunSummary(refreshedCells);
+      const summary = computeBenchmarkRunSummary(
+        refreshedCells,
+        run.summary?.comparativeRankings ?? [],
+      );
       const updatedRun = await this.deps.benchmarkStore.updateRun(runId, {
         status: 'cancelled',
         summary,
@@ -359,6 +372,69 @@ export class BenchmarkRunner {
     }
 
     return run;
+  }
+
+  async captureRunArtifacts(
+    runId: string,
+    cellIds?: string[],
+  ): Promise<{ run: BenchmarkRunDto; cells: BenchmarkCellDto[] }> {
+    const run = await this.deps.benchmarkStore.getRunById(runId);
+    if (!run) {
+      throw new Error(`Benchmark run "${runId}" not found`);
+    }
+    const allCells = await this.deps.benchmarkStore.listCells(runId);
+    const targetSet = cellIds ? new Set(cellIds) : null;
+    const promptMap = new Map<string, InferencePrompt | AgenticPrompt>();
+    for (const p of run.configSnapshot.inferenceConfig?.prompts ?? []) {
+      promptMap.set(p.id, p);
+    }
+    for (const p of run.configSnapshot.agenticConfig?.prompts ?? []) {
+      promptMap.set(p.id, p);
+    }
+
+    for (const cell of allCells) {
+      if (cell.status !== 'completed') continue;
+      if (targetSet && !targetSet.has(cell.id)) continue;
+
+      const prompt = promptMap.get(cell.promptId);
+      const artifact = await captureAndStoreCellArtifact({
+        runId,
+        cellId: cell.id,
+        outputText: cell.outputText ?? '',
+        existingHtmlContent: cell.artifact?.htmlContent ?? null,
+        existingKind: cell.artifact?.kind,
+        existingFilePath: cell.artifact?.filePath ?? null,
+        artifactKind: prompt?.artifactKind,
+        captureProbe: prompt?.captureProbe,
+        runnerHub: this.deps.runnerHub,
+        attachmentStorage: this.deps.attachmentStorage,
+        onCapturing: async () => {
+          const capturingCell = await this.deps.benchmarkStore.updateCell(cell.id, {
+            status: 'capturing',
+          });
+          if (capturingCell) {
+            this.deps.benchmarkEventBus.publish(runId, { type: 'cell_updated', cell: capturingCell });
+          }
+        },
+      });
+
+      const updatedCell = await this.deps.benchmarkStore.updateCell(cell.id, {
+        status: 'completed',
+        ...(artifact ? { artifact } : {}),
+      });
+      if (updatedCell) {
+        this.deps.benchmarkEventBus.publish(runId, { type: 'cell_updated', cell: updatedCell });
+      }
+    }
+
+    const refreshedCells = await this.deps.benchmarkStore.listCells(runId);
+    const summary = computeBenchmarkRunSummary(
+      refreshedCells,
+      run.summary?.comparativeRankings ?? [],
+    );
+    const updatedRun = (await this.deps.benchmarkStore.updateRun(runId, { summary })) ?? run;
+    this.deps.benchmarkEventBus.publish(runId, { type: 'run_updated', run: updatedRun });
+    return { run: updatedRun, cells: refreshedCells };
   }
 
   async judgeRun(
@@ -381,12 +457,12 @@ export class BenchmarkRunner {
 
     const allCells = await this.deps.benchmarkStore.listCells(runId);
     const targetSet = options.cellIds ? new Set(options.cellIds) : null;
-    const promptMap = new Map<string, string>();
+    const promptMap = new Map<string, InferencePrompt | AgenticPrompt>();
     for (const p of run.configSnapshot.inferenceConfig?.prompts ?? []) {
-      promptMap.set(p.id, p.content);
+      promptMap.set(p.id, p);
     }
     for (const p of run.configSnapshot.agenticConfig?.prompts ?? []) {
-      promptMap.set(p.id, p.content);
+      promptMap.set(p.id, p);
     }
 
     for (const cell of allCells) {
@@ -400,13 +476,16 @@ export class BenchmarkRunner {
         this.deps.benchmarkEventBus.publish(runId, { type: 'cell_updated', cell: judgingCell });
       }
 
+      const prompt = promptMap.get(cell.promptId);
       const result = await evaluateCellWithJudge({
         cell,
-        promptContent: promptMap.get(cell.promptId) ?? cell.promptLabel,
+        promptContent: prompt?.content ?? cell.promptLabel,
+        criteria: prompt?.rubricCriteria,
         judgeConfig,
         judgeProvider,
         providerStore: this.deps.providerStore,
         runnerHub: this.deps.runnerHub,
+        attachmentStorage: this.deps.attachmentStorage,
       });
 
       const doneCell = await this.deps.benchmarkStore.updateCell(cell.id, {
@@ -419,7 +498,38 @@ export class BenchmarkRunner {
     }
 
     const refreshedCells = await this.deps.benchmarkStore.listCells(runId);
-    const summary = computeBenchmarkRunSummary(refreshedCells);
+    const existingRankings = new Map(
+      (run.summary?.comparativeRankings ?? []).map((r) => [r.promptId, r]),
+    );
+
+    if (judgeConfig.runComparativeRanking !== false) {
+      const completedByPrompt = new Map<string, BenchmarkCellDto[]>();
+      for (const c of refreshedCells) {
+        if (c.status !== 'completed') continue;
+        const list = completedByPrompt.get(c.promptId) ?? [];
+        list.push(c);
+        completedByPrompt.set(c.promptId, list);
+      }
+
+      for (const [promptId, groupCells] of completedByPrompt) {
+        if (groupCells.length < 2) continue;
+        const prompt = promptMap.get(promptId);
+        const ranking = await evaluateComparativeRanking({
+          promptId,
+          promptLabel: groupCells[0]!.promptLabel,
+          promptContent: prompt?.content ?? groupCells[0]!.promptLabel,
+          cells: groupCells,
+          judgeConfig,
+          judgeProvider,
+          providerStore: this.deps.providerStore,
+          runnerHub: this.deps.runnerHub,
+          attachmentStorage: this.deps.attachmentStorage,
+        });
+        existingRankings.set(promptId, ranking);
+      }
+    }
+
+    const summary = computeBenchmarkRunSummary(refreshedCells, Array.from(existingRankings.values()));
     const updatedRun = (await this.deps.benchmarkStore.updateRun(runId, { summary })) ?? run;
     this.deps.benchmarkEventBus.publish(runId, { type: 'run_updated', run: updatedRun });
     return { run: updatedRun, cells: refreshedCells };
@@ -491,8 +601,12 @@ export class BenchmarkRunner {
       }
     }
 
+    const latestRun = await this.deps.benchmarkStore.getRunById(runId);
     const finalCells = await this.deps.benchmarkStore.listCells(runId);
-    const summary = computeBenchmarkRunSummary(finalCells);
+    const summary = computeBenchmarkRunSummary(
+      finalCells,
+      latestRun?.summary?.comparativeRankings ?? [],
+    );
     const allFailedOrCancelled =
       finalCells.length > 0 && finalCells.every((c) => c.status === 'failed' || c.status === 'cancelled');
     const finalStatus = signal.aborted
@@ -727,10 +841,32 @@ export class BenchmarkRunner {
           },
         });
 
+        const artifact = await captureAndStoreCellArtifact({
+          runId: run.id,
+          cellId: cell.id,
+          outputText: res.outputText,
+          artifactKind: prompt.artifactKind,
+          captureProbe: prompt.captureProbe,
+          runnerHub: this.deps.runnerHub,
+          attachmentStorage: this.deps.attachmentStorage,
+          onCapturing: async () => {
+            const capturing = await this.deps.benchmarkStore.updateCell(cell.id, {
+              status: 'capturing',
+            });
+            if (capturing) {
+              this.deps.benchmarkEventBus.publish(run.id, {
+                type: 'cell_updated',
+                cell: capturing,
+              });
+            }
+          },
+        });
+
         const done = await this.deps.benchmarkStore.updateCell(cell.id, {
           status: 'completed',
           outputText: res.outputText,
           metrics: res.metrics,
+          ...(artifact ? { artifact } : {}),
           finishedAt: new Date().toISOString(),
         });
         if (done) {
@@ -751,6 +887,7 @@ export class BenchmarkRunner {
           sessionStore: this.deps.sessionStore,
           usageStore: this.deps.usageStore,
           runnerHub: this.deps.runnerHub,
+          attachmentStorage: this.deps.attachmentStorage,
           signal,
           onSessionCreated: async (sessionId) => {
             const updated = await this.deps.benchmarkStore.updateCell(cell.id, { sessionId });
@@ -769,6 +906,17 @@ export class BenchmarkRunner {
               });
             }
           },
+          onCapturing: async () => {
+            const capturing = await this.deps.benchmarkStore.updateCell(cell.id, {
+              status: 'capturing',
+            });
+            if (capturing) {
+              this.deps.benchmarkEventBus.publish(run.id, {
+                type: 'cell_updated',
+                cell: capturing,
+              });
+            }
+          },
         });
 
         const done = await this.deps.benchmarkStore.updateCell(cell.id, {
@@ -777,6 +925,7 @@ export class BenchmarkRunner {
           outputText: res.outputText,
           diffSummary: res.diffSummary,
           verifyOutput: res.verifyOutput,
+          ...(res.artifact ? { artifact: res.artifact } : {}),
           metrics: res.metrics,
           finishedAt: new Date().toISOString(),
         });

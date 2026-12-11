@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type {
   AgenticConfig,
+  BenchmarkCellArtifact,
   BenchmarkCellDto,
   BenchmarkCellStatus,
   BenchmarkConfigSnapshot,
@@ -72,6 +73,7 @@ export interface UpdateBenchmarkCellRecordInput {
   diffSummary?: BenchmarkDiffSummary | null;
   verifyOutput?: BenchmarkVerifyOutput | null;
   metrics?: BenchmarkMetrics | null;
+  artifact?: BenchmarkCellArtifact | null;
   judgeResult?: BenchmarkJudgeResult | null;
   humanReview?: BenchmarkHumanReview | null;
   error?: string | null;
@@ -157,6 +159,7 @@ function cellRowToDto(row: BenchmarkCellRow): BenchmarkCellDto {
     diffSummary: row.diffSummaryJson ?? null,
     verifyOutput: row.verifyOutputJson ?? null,
     metrics: row.metricsJson ?? null,
+    artifact: row.artifactJson ?? null,
     judgeResult: row.judgeResultJson ?? null,
     humanReview: row.humanReviewJson ?? null,
     error: row.error ?? null,
@@ -368,6 +371,7 @@ export class DrizzleBenchmarkStore implements BenchmarkStore {
       diffSummaryJson: null,
       verifyOutputJson: null,
       metricsJson: null,
+      artifactJson: null,
       judgeResultJson: null,
       humanReviewJson: null,
       error: null,
@@ -398,6 +402,9 @@ export class DrizzleBenchmarkStore implements BenchmarkStore {
     }
     if (input.metrics !== undefined) {
       patch.metricsJson = input.metrics ? stripNullBytes(input.metrics) : null;
+    }
+    if (input.artifact !== undefined) {
+      patch.artifactJson = input.artifact ? stripNullBytes(input.artifact) : null;
     }
     if (input.judgeResult !== undefined) {
       patch.judgeResultJson = input.judgeResult ? stripNullBytes(input.judgeResult) : null;
@@ -618,6 +625,7 @@ export class InMemoryBenchmarkStore implements BenchmarkStore {
         diffSummary: null,
         verifyOutput: null,
         metrics: null,
+        artifact: null,
         judgeResult: null,
         humanReview: null,
         error: null,
@@ -660,6 +668,12 @@ export class InMemoryBenchmarkStore implements BenchmarkStore {
             ? structuredClone(input.metrics)
             : null
           : existing.metrics,
+      artifact:
+        input.artifact !== undefined
+          ? input.artifact
+            ? structuredClone(input.artifact)
+            : null
+          : existing.artifact,
       judgeResult:
         input.judgeResult !== undefined
           ? input.judgeResult

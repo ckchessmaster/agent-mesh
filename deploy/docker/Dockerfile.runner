@@ -128,6 +128,14 @@ RUN echo "==> apt: build tools + Python tooling" \
     && rm -f /tmp/dotnet-install.sh \
     && ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet
 
+# 2b. Install playwright-core + headless Chromium (with SwiftShader WebGL) for benchmark visual capture
+ENV AGENTMESH_PLAYWRIGHT_DIR="/opt/playwright" \
+    PLAYWRIGHT_BROWSERS_PATH="/opt/playwright/browsers"
+RUN mkdir -p /opt/playwright \
+    && npm --prefix /opt/playwright install --no-save playwright-core \
+    && /opt/playwright/node_modules/.bin/playwright-core install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
+
 # 3. Copy compiled runner daemon and production dependencies
 WORKDIR /app
 COPY --from=builder /app/package.json ./package.json

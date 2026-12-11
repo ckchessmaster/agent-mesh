@@ -42,6 +42,10 @@ import {
   syncCliAuthState,
 } from './harnesses/index.js';
 import { execInProcessGroup } from './process/kill-tree.js';
+import {
+  detectVisualCaptureAvailable,
+  runVisualCapture,
+} from './benchmark/visual-capture.js';
 import { TerminalManager } from './process/terminal-manager.js';
 import {
   StrataFleetManager,
@@ -836,6 +840,7 @@ export class RunnerDaemon {
       selfUpdateSupported: this.selfUpdateSupported,
       ...(desktopLocked !== undefined ? { desktopLocked } : {}),
       ...(strata !== null ? { strata } : {}),
+      visualCaptureAvailable: detectVisualCaptureAvailable(),
       timestamp: new Date().toISOString(),
     };
   }
@@ -876,6 +881,7 @@ export class RunnerDaemon {
       ...(desktopLocked !== undefined ? { desktopLocked } : {}),
       ...(strata !== null ? { strata } : {}),
       ...(strataInstances.length > 0 ? { strataInstances } : {}),
+      visualCaptureAvailable: detectVisualCaptureAvailable(),
       timestamp: new Date().toISOString(),
     };
   }
@@ -964,6 +970,9 @@ export class RunnerDaemon {
       case 'benchmark_verify':
         void this.handleBenchmarkVerify(message);
         break;
+      case 'benchmark_capture':
+        void this.handleBenchmarkCapture(message);
+        break;
     }
   }
 
@@ -1006,6 +1015,50 @@ export class RunnerDaemon {
         stderr: '',
         durationMs: Date.now() - startedAt,
         timedOut: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleBenchmarkCapture(
+    message: Extract<ServerToRunnerMessage, { type: 'benchmark_capture' }>,
+  ): Promise<void> {
+    const startedAt = Date.now();
+    try {
+      const result = await runVisualCapture({
+        htmlContent: message.htmlContent,
+        worktreePath: message.worktreePath,
+        artifactFilePath: message.artifactFilePath,
+        probe: message.probe,
+        timeoutMs: message.timeoutMs ?? 30_000,
+      });
+      this.wsClient.send({
+        type: 'benchmark_capture_result',
+        requestId: message.requestId,
+        ok: result.ok,
+        ...(result.extractedHtml !== undefined ? { extractedHtml: result.extractedHtml } : {}),
+        ...(result.extractedFilePath !== undefined
+          ? { extractedFilePath: result.extractedFilePath }
+          : {}),
+        screenshots: result.screenshots,
+        consoleLogs: result.consoleLogs,
+        runtimeErrorCount: result.runtimeErrorCount,
+        nonEmptyRender: result.nonEmptyRender,
+        animationDeltaPct: result.animationDeltaPct,
+        durationMs: result.durationMs,
+        ...(result.error !== undefined ? { error: result.error } : {}),
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'benchmark_capture_result',
+        requestId: message.requestId,
+        ok: false,
+        screenshots: [],
+        consoleLogs: [],
+        runtimeErrorCount: 0,
+        nonEmptyRender: null,
+        animationDeltaPct: null,
+        durationMs: Math.max(1, Date.now() - startedAt),
         error: err instanceof Error ? err.message : String(err),
       });
     }

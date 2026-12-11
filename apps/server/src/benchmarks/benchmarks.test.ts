@@ -1,13 +1,21 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'vitest';
+import { BUILTIN_BENCHMARK_PRESETS } from '@agentmesh/shared';
 import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
 import { InMemoryProviderAccountStore } from '../routing/provider-store.js';
 import { InMemorySessionStore } from '../sessions/session-store.js';
+import { InMemoryAttachmentStorage } from '../storage/s3.js';
+import { executeAgenticCell } from './agentic-executor.js';
 import { BenchmarkEventBus } from './benchmark-event-bus.js';
 import { BenchmarkRunner, computeBenchmarkRunSummary } from './benchmark-runner.js';
 import { InMemoryBenchmarkStore } from './benchmark-store.js';
 import { buildContextPaddedPrompt } from './inference-executor.js';
-import { parseJudgeResponseJson } from './judge-evaluator.js';
+import {
+  evaluateCellWithJudge,
+  evaluateComparativeRanking,
+  parseJudgeResponseJson,
+} from './judge-evaluator.js';
 
 describe('Benchmarks subsystem', () => {
   it('pads context deterministically while keeping the prompt at the end', () => {
@@ -212,6 +220,10 @@ describe('Benchmarks subsystem', () => {
 
   it('serves /api/benchmarks suites, review, and CSV/JSON export routes', async () => {
     const app = await buildApp({
+      config: loadConfig({
+        NODE_ENV: 'test',
+        MASTER_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      }),
       startShipPoller: false,
       authOptions: { mode: 'dev_bypass' },
     });
@@ -266,8 +278,515 @@ describe('Benchmarks subsystem', () => {
       });
       assert.equal(csvRes.statusCode, 200);
       assert.ok(csvRes.body.includes('cellId,targetLabel'));
+
+      const presetsRes = await app.inject({
+        method: 'GET',
+        url: '/api/benchmarks/presets',
+      });
+      assert.equal(presetsRes.statusCode, 200);
+      const presetsPayload = presetsRes.json() as { presets: Array<{ id: string }> };
+      assert.equal(presetsPayload.presets.length, BUILTIN_BENCHMARK_PRESETS.length);
+      assert.ok(presetsPayload.presets.some((p) => p.id === 'rubiks-cube-3d'));
+
+      const captureRes = await app.inject({
+        method: 'POST',
+        url: `/api/benchmarks/runs/${run.id}/capture`,
+        payload: {},
+      });
+      assert.equal(captureRes.statusCode, 200);
     } finally {
       await app.close();
     }
+  });
+
+  it('extracts visual artifacts, uploads PNGs to AttachmentStorage, and runs VLM judge + comparative ranking with 400 fallback', async () => {
+    const benchmarkStore = new InMemoryBenchmarkStore();
+    const benchmarkEventBus = new BenchmarkEventBus();
+    const providerStore = new InMemoryProviderAccountStore('0123456789abcdef0123456789abcdef');
+    const sessionStore = new InMemorySessionStore();
+    const attachmentStorage = new InMemoryAttachmentStorage();
+
+    const targetProvider = await providerStore.create({
+      name: 'Strata Target',
+      kind: 'strata',
+      harnessType: 'codex',
+      modelId: 'qwen4-35b',
+      strataRunnerId: 'runner-1',
+      strataInstanceId: 'default',
+    });
+
+    const judgeProvider = await providerStore.create({
+      name: 'Strata Judge',
+      kind: 'strata',
+      harnessType: 'codex',
+      modelId: 'judge-model',
+      strataRunnerId: 'runner-1',
+      strataInstanceId: 'default',
+    });
+
+    const png1x1 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+    let judgeHttpCalls = 0;
+    let sawImagePart = false;
+    const mockRunnerHub = {
+      listRunners: () => [],
+      hasOnlineRunner: () => true,
+      dispatchTurn: async () => {
+        throw new Error('not used');
+      },
+      cancelTurn: async () => false,
+      requestDiff: async () => {
+        throw new Error('not used');
+      },
+      requestShipAction: async () => {
+        throw new Error('not used');
+      },
+      requestWorktreeCleanup: async () => {
+        throw new Error('not used');
+      },
+      requestBenchmarkCapture: async (input: { htmlContent?: string }) => ({
+        type: 'benchmark_capture_result' as const,
+        requestId: 'cap-1',
+        ok: true,
+        extractedHtml: input.htmlContent,
+        screenshots: [
+          { label: 'initial', pngBase64: png1x1, width: 1280, height: 800 },
+          { label: 'after', pngBase64: png1x1, width: 1280, height: 800, diffFromPrevPct: 14.2 },
+        ],
+        consoleLogs: [],
+        runtimeErrorCount: 0,
+        nonEmptyRender: true,
+        animationDeltaPct: 14.2,
+        durationMs: 320,
+      }),
+      strataHttpRequest: (params: {
+        path: string;
+        bodyBase64?: string;
+        onHead: (s: number, h: Record<string, string>) => void;
+        onChunk: (b: Buffer) => void;
+        onEnd: (r: { durationMs: number }) => void;
+      }) => {
+        const body = JSON.parse(Buffer.from(params.bodyBase64 ?? '', 'base64').toString('utf8')) as {
+          stream?: boolean;
+          messages?: Array<{ content?: unknown }>;
+        };
+        queueMicrotask(() => {
+          if (body.stream) {
+            params.onHead(200, { 'content-type': 'text/event-stream' });
+            params.onChunk(
+              Buffer.from(
+                'data: {"choices":[{"delta":{"content":"```html\\n<!DOCTYPE html><html><body><canvas id=\\"c\\"></canvas></body></html>\\n```"}}],"usage":{"prompt_tokens":20,"completion_tokens":30}}\n\n' +
+                  'data: [DONE]\n\n',
+              ),
+            );
+            params.onEnd({ durationMs: 40 });
+            return;
+          }
+
+          judgeHttpCalls += 1;
+          const content = body.messages?.[0]?.content;
+          if (Array.isArray(content)) {
+            sawImagePart = true;
+            // Simulate non-vision judge rejecting multimodal array with HTTP 400
+            params.onHead(400, { 'content-type': 'application/json' });
+            params.onChunk(Buffer.from('{"error":"image_url not supported"}'));
+            params.onEnd({ durationMs: 10 });
+            return;
+          }
+
+          const promptStr = String(content ?? '');
+          const isComparative = promptStr.includes('Candidate A');
+          const responseJson = isComparative
+            ? JSON.stringify({
+                verdict: 'Candidate A rendered cleanly with zero errors.',
+                rankings: [
+                  { candidateLabel: 'Candidate A', rank: 1, summary: 'Best motion' },
+                  { candidateLabel: 'Candidate B', rank: 2, summary: 'Close second' },
+                ],
+              })
+            : JSON.stringify({
+                score: 8.5,
+                visualSummary: 'Cube rendered clearly.',
+                rationale: 'Clean implementation.',
+                criteriaScores: [
+                  { criterionId: 'visual-clarity', name: '3D Visual Clarity', score: 22, maxScore: 25, notes: 'Crisp' },
+                ],
+              });
+          params.onHead(200, { 'content-type': 'application/json' });
+          params.onChunk(
+            Buffer.from(JSON.stringify({ choices: [{ message: { content: responseJson } }] })),
+          );
+          params.onEnd({ durationMs: 25 });
+        });
+        return { abort: () => {} };
+      },
+    };
+
+    const runner = new BenchmarkRunner({
+      benchmarkStore,
+      benchmarkEventBus,
+      providerStore,
+      runnerHub: mockRunnerHub,
+      sessionOrchestrator: {} as never,
+      sessionStore,
+      attachmentStorage,
+    });
+
+    const preset = BUILTIN_BENCHMARK_PRESETS[0]!;
+    const { run } = await runner.startRun({
+      name: 'Visual Cube Compare',
+      mode: 'inference',
+      targets: [
+        { id: 't1', label: 'Model One', providerId: targetProvider.id },
+        { id: 't2', label: 'Model Two', providerId: targetProvider.id },
+      ],
+      inferenceConfig: {
+        prompts: [
+          {
+            id: preset.id,
+            label: preset.name,
+            content: preset.prompt,
+            presetId: preset.id,
+            artifactKind: preset.artifactKind,
+            captureProbe: preset.captureProbe,
+            rubricCriteria: preset.rubricCriteria,
+          },
+        ],
+        contextLengths: [0],
+        maxOutputTokens: 16384,
+        repeats: 1,
+        warmup: false,
+      },
+      judgeConfig: {
+        enabled: true,
+        providerId: judgeProvider.id,
+        rubric: 'Evaluate visual fidelity.',
+        scaleMax: 10,
+        includeScreenshots: true,
+        runComparativeRanking: true,
+      },
+    });
+
+    await runner.waitForRun(run.id);
+
+    const finished = await benchmarkStore.getRunById(run.id);
+    const cells = await benchmarkStore.listCells(run.id);
+    assert.equal(finished?.status, 'completed');
+    assert.equal(cells.length, 2);
+    assert.equal(cells[0]?.artifact?.kind, 'html');
+    assert.equal(cells[0]?.artifact?.captureStatus, 'captured');
+    assert.equal(cells[0]?.artifact?.screenshots.length, 2);
+    assert.equal(cells[0]?.artifact?.animationDeltaPct, 14.2);
+
+    // Screenshot should be stored in AttachmentStorage
+    const stream = await attachmentStorage.getAttachmentStream(
+      cells[0]!.artifact!.screenshots[0]!.storageKey,
+    );
+    assert.ok(stream !== null);
+
+    // Judge attempted vision, fell back to text on 400, and populated structured criteriaScores + comparativeRankings
+    assert.equal(sawImagePart, true);
+    assert.ok(judgeHttpCalls >= 4);
+    assert.equal(cells[0]?.judgeResult?.usedVision, false);
+    assert.equal(cells[0]?.judgeResult?.score, 8.5);
+    assert.equal(cells[0]?.judgeResult?.criteriaScores?.[0]?.criterionId, 'visual-clarity');
+
+    assert.equal(finished?.summary?.comparativeRankings.length, 1);
+    const ranking = finished!.summary!.comparativeRankings[0]!;
+    assert.equal(ranking.rankings.length, 2);
+    assert.ok(ranking.rankings.some((r) => r.cellId === cells[0]!.id));
+    assert.ok(ranking.rankings.some((r) => r.cellId === cells[1]!.id));
+
+    // Preserving comparativeRankings when computeBenchmarkRunSummary is called with existing rankings
+    const preservedSummary = computeBenchmarkRunSummary(cells, finished!.summary!.comparativeRankings);
+    assert.equal(preservedSummary.comparativeRankings.length, 1);
+  });
+
+  it('keeps comparativeRankings and evaluates direct multimodal judge calls cleanly', async () => {
+    const providerStore = new InMemoryProviderAccountStore('0123456789abcdef0123456789abcdef');
+    const attachmentStorage = new InMemoryAttachmentStorage();
+    const judgeProvider = await providerStore.create({
+      name: 'Vision Judge',
+      kind: 'strata',
+      harnessType: 'codex',
+      modelId: 'vlm-judge',
+      strataRunnerId: 'r1',
+      strataInstanceId: 'default',
+    });
+
+    const stored = await attachmentStorage.uploadAttachment({
+      sessionId: 'bench-r1',
+      filename: 'frame.png',
+      contentType: 'image/png',
+      body: Buffer.from('fake-png-bytes'),
+    });
+
+    const mockHub = {
+      listRunners: () => [],
+      hasOnlineRunner: () => true,
+      dispatchTurn: async () => {
+        throw new Error('not used');
+      },
+      cancelTurn: async () => false,
+      requestDiff: async () => {
+        throw new Error('not used');
+      },
+      requestShipAction: async () => {
+        throw new Error('not used');
+      },
+      requestWorktreeCleanup: async () => {
+        throw new Error('not used');
+      },
+      strataHttpRequest: (params: {
+        bodyBase64?: string;
+        onHead: (s: number, h: Record<string, string>) => void;
+        onChunk: (b: Buffer) => void;
+        onEnd: (r: { durationMs: number }) => void;
+      }) => {
+        const body = JSON.parse(Buffer.from(params.bodyBase64 ?? '', 'base64').toString('utf8')) as {
+          messages?: Array<{ content?: unknown }>;
+        };
+        const hasImage = Array.isArray(body.messages?.[0]?.content);
+        queueMicrotask(() => {
+          params.onHead(200, { 'content-type': 'application/json' });
+          params.onChunk(
+            Buffer.from(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: JSON.stringify({
+                        score: hasImage ? 9 : 4,
+                        visualSummary: 'Saw screenshot cleanly',
+                        rationale: 'Great visuals',
+                        verdict: 'Candidate A wins',
+                        rankings: [{ candidateLabel: 'Candidate A', rank: 1, summary: 'Sharp' }],
+                      }),
+                    },
+                  },
+                ],
+              }),
+            ),
+          );
+          params.onEnd({ durationMs: 10 });
+        });
+        return { abort: () => {} };
+      },
+    };
+
+    const cell = {
+      id: 'cell-v1',
+      runId: 'r1',
+      targetId: 't1',
+      targetLabel: 'Model Alpha',
+      providerId: 'p1',
+      modelId: 'm1',
+      promptId: 'pr1',
+      promptLabel: 'Cube',
+      contextLength: 0,
+      repeatIndex: 0,
+      status: 'completed' as const,
+      artifact: {
+        kind: 'html' as const,
+        source: 'output_text' as const,
+        htmlContent: '<html></html>',
+        truncatedOutputWarning: false,
+        captureStatus: 'captured' as const,
+        screenshots: [
+          {
+            label: 'initial',
+            storageKey: stored.storageKey,
+            url: '/api/attachments/' + stored.storageKey,
+            width: 1280,
+            height: 800,
+            capturedAt: new Date().toISOString(),
+          },
+        ],
+        consoleLogs: [],
+        runtimeErrorCount: 0,
+      },
+      createdAt: new Date().toISOString(),
+    };
+
+    const res = await evaluateCellWithJudge({
+      cell,
+      promptContent: 'Build a cube',
+      judgeConfig: {
+        enabled: true,
+        providerId: judgeProvider.id,
+        rubric: 'Score visuals',
+        scaleMax: 10,
+        includeScreenshots: true,
+        runComparativeRanking: true,
+      },
+      judgeProvider,
+      providerStore,
+      runnerHub: mockHub,
+      attachmentStorage,
+    });
+
+    assert.equal(res.usedVision, true);
+    assert.equal(res.score, 9);
+    assert.equal(res.visualSummary, 'Saw screenshot cleanly');
+
+    const comp = await evaluateComparativeRanking({
+      promptId: 'pr1',
+      promptLabel: 'Cube',
+      promptContent: 'Build a cube',
+      cells: [cell],
+      judgeConfig: {
+        enabled: true,
+        providerId: judgeProvider.id,
+        rubric: 'Score visuals',
+        scaleMax: 10,
+        includeScreenshots: true,
+        runComparativeRanking: true,
+      },
+      judgeProvider,
+      providerStore,
+      runnerHub: mockHub,
+      attachmentStorage,
+    });
+    assert.equal(comp.usedVision, true);
+    assert.equal(comp.rankings[0]?.cellId, 'cell-v1');
+  });
+
+  it('captures worktree HTML artifact in Agentic mode before cleaning up the worktree', async () => {
+    const sessionStore = new InMemorySessionStore();
+    const attachmentStorage = new InMemoryAttachmentStorage();
+    const eventsOrder: string[] = [];
+
+    const createdSession = await sessionStore.create({
+      title: 'Agentic Bench',
+      repoId: 'repo-1',
+      branchName: 'bench/r1/c1',
+      benchmarkCellId: 'cell-ag-1',
+    });
+    const sessionWithWorktree = { ...createdSession, worktreePath: '/tmp/wt-bench-1' };
+    await sessionStore.appendMessage({
+      sessionId: createdSession.id,
+      role: 'assistant',
+      content: 'Implemented index.html',
+      turnDurationMs: 500,
+    });
+
+    const mockOrchestrator = {
+      createSession: async () => ({ session: sessionWithWorktree }),
+      sendMessage: async () => {},
+      waitForSessionIdle: async () => {},
+      cancelActiveTurn: async () => {},
+      getDiff: async () => ({
+        branchName: 'bench/r1/c1',
+        baseBranch: 'main',
+        files: [],
+        patch: '',
+        truncated: false,
+      }),
+    };
+
+    const mockHub = {
+      listRunners: () => [],
+      hasOnlineRunner: () => true,
+      dispatchTurn: async () => {
+        throw new Error('not used');
+      },
+      cancelTurn: async () => false,
+      requestDiff: async () => {
+        throw new Error('not used');
+      },
+      requestShipAction: async () => {
+        throw new Error('not used');
+      },
+      requestBenchmarkCapture: async (input: { worktreePath?: string }) => {
+        eventsOrder.push(`capture:${input.worktreePath ?? ''}`);
+        return {
+          type: 'benchmark_capture_result' as const,
+          requestId: 'cap-ag',
+          ok: true,
+          extractedHtml: '<!DOCTYPE html><html><body><canvas></canvas></body></html>',
+          extractedFilePath: 'index.html',
+          screenshots: [],
+          consoleLogs: [],
+          runtimeErrorCount: 0,
+          nonEmptyRender: true,
+          animationDeltaPct: 5,
+          durationMs: 200,
+        };
+      },
+      requestWorktreeCleanup: async (input: { repoLocalPath: string }) => {
+        eventsOrder.push(`cleanup:${input.repoLocalPath}`);
+        return {
+          type: 'worktree_gc_result' as const,
+          requestId: 'gc-1',
+          removedPaths: [input.repoLocalPath],
+          keptPaths: [],
+          errors: [],
+        };
+      },
+    };
+
+    const res = await executeAgenticCell({
+      cell: {
+        id: 'cell-ag-1',
+        runId: 'run-ag-1',
+        targetId: 't1',
+        targetLabel: 'Claude',
+        providerId: 'p1',
+        modelId: 'claude',
+        promptId: 'rubiks-cube-3d',
+        promptLabel: 'Cube',
+        contextLength: 0,
+        repeatIndex: 0,
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      provider: {
+        id: 'p1',
+        name: 'Claude',
+        kind: 'cli',
+        harnessType: 'claude',
+        baseUrl: null,
+        modelId: 'claude',
+        commandPrefix: [],
+        hasCredentials: false,
+        scheduleJson: [],
+        quotaConfigJson: {},
+        healthState: 'healthy',
+        cooldownUntil: null,
+        lastError: null,
+        enabled: true,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      prompt: {
+        id: 'rubiks-cube-3d',
+        label: 'Cube',
+        content: 'Build cube',
+        artifactKind: 'html',
+      },
+      config: {
+        prompts: [{ id: 'rubiks-cube-3d', label: 'Cube', content: 'Build cube', artifactKind: 'html' }],
+        repoId: 'repo-1',
+        cleanupWorktree: true,
+        verifyTimeoutMs: 60000,
+        mode: 'autopilot',
+        requiredLabels: [],
+        repeats: 1,
+      },
+      sessionOrchestrator: mockOrchestrator as never,
+      sessionStore,
+      runnerHub: mockHub,
+      attachmentStorage,
+      signal: new AbortController().signal,
+    });
+
+    assert.deepEqual(eventsOrder, [
+      'capture:/tmp/wt-bench-1',
+      'cleanup:/tmp/wt-bench-1',
+    ]);
+    assert.equal(res.artifact?.source, 'worktree_file');
+    assert.equal(res.artifact?.filePath, 'index.html');
+    assert.equal(res.artifact?.captureStatus, 'captured');
   });
 });

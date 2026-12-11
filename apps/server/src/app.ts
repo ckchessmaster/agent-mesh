@@ -472,6 +472,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       sessionOrchestrator,
       sessionStore,
       usageStore,
+      attachmentStorage,
       strataTelemetryStore,
       concurrencyLimiter: providerConcurrency,
     });

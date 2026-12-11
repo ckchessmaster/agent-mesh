@@ -2,6 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   appendActivityThought,
   ArtifactKindSchema,
+  BenchmarkPresetSchema,
+  BUILTIN_BENCHMARK_PRESETS,
+  extractRenderableArtifact,
+  MAX_BENCHMARK_ARTIFACT_BYTES,
+  RunnerBenchmarkCaptureResultMessageSchema,
+  ServerBenchmarkCaptureMessageSchema,
   DEFAULT_LOCAL_RUNNER_PRIORITY,
   DEFAULT_POOLED_RUNNER_PRIORITY,
   BUILTIN_AGENTMESH_SKILLS,
@@ -1665,5 +1671,82 @@ describe('RunnerHeartbeatMessageSchema capabilities refresh', () => {
         timestamp: new Date().toISOString(),
       }),
     ).toThrow();
+  });
+});
+
+describe('Visual benchmark presets, artifact extractor, and capture RPC schemas', () => {
+  it('validates all 5 built-in visual benchmark presets', () => {
+    expect(BUILTIN_BENCHMARK_PRESETS).toHaveLength(5);
+    for (const preset of BUILTIN_BENCHMARK_PRESETS) {
+      const parsed = BenchmarkPresetSchema.parse(preset);
+      expect(parsed.recommendedMaxOutputTokens).toBeGreaterThanOrEqual(8192);
+      expect(parsed.captureProbe.steps.length).toBeGreaterThanOrEqual(2);
+      expect(parsed.rubricCriteria.length).toBeGreaterThanOrEqual(4);
+    }
+  });
+
+  it('extracts fenced HTML, raw HTML, wrapped SVG, and detects truncation & size caps', () => {
+    const fenced = extractRenderableArtifact(
+      "Here you go:\n```html\n<html><body>small</body></html>\n```\n```html\n<!DOCTYPE html><html><body><div>largest</div></body></html>\n```"
+    );
+    expect(fenced.kind).toBe('html');
+    expect(fenced.htmlContent).toContain('largest');
+    expect(fenced.truncatedOutputWarning).toBe(false);
+
+    const raw = extractRenderableArtifact("Intro text\n<!DOCTYPE html><html><body>Hi</body></html>\nOutro");
+    expect(raw.kind).toBe('html');
+    expect(raw.htmlContent).toBe('<!DOCTYPE html><html><body>Hi</body></html>');
+
+    const svg = extractRenderableArtifact("```svg\n<svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"40\"/></svg>\n```");
+    expect(svg.kind).toBe('svg');
+    expect(svg.htmlContent).toContain('<!DOCTYPE html>');
+    expect(svg.htmlContent).toContain('<circle');
+    expect(svg.truncatedOutputWarning).toBe(false);
+
+    const truncated = extractRenderableArtifact("```html\n<!DOCTYPE html><html><body><canvas></canvas>");
+    expect(truncated.kind).toBe('html');
+    expect(truncated.truncatedOutputWarning).toBe(true);
+
+    const huge = extractRenderableArtifact("```html\n<html><body>" + "a".repeat(MAX_BENCHMARK_ARTIFACT_BYTES + 2000) + "</body></html>\n```");
+    expect(huge.kind).toBe('html');
+    expect(huge.truncatedOutputWarning).toBe(true);
+    expect(Buffer.byteLength(huge.htmlContent!, 'utf8')).toBeLessThanOrEqual(MAX_BENCHMARK_ARTIFACT_BYTES);
+  });
+
+  it('validates benchmark_capture RPC messages and visualCaptureAvailable', () => {
+    const hello = RunnerHelloMessageSchema.parse({
+      type: 'runner_hello',
+      runnerId: 'runner-vis',
+      hostname: 'vis-host',
+      platform: 'linux',
+      version: '3.0.0',
+      capabilities: [],
+      visualCaptureAvailable: true,
+      timestamp: new Date().toISOString(),
+    });
+    expect(hello.visualCaptureAvailable).toBe(true);
+
+    const req = ServerBenchmarkCaptureMessageSchema.parse({
+      type: 'benchmark_capture',
+      requestId: 'cap-1',
+      htmlContent: '<html></html>',
+    });
+    expect(req.timeoutMs).toBe(30000);
+
+    const res = RunnerBenchmarkCaptureResultMessageSchema.parse({
+      type: 'benchmark_capture_result',
+      requestId: 'cap-1',
+      ok: true,
+      screenshots: [
+        { label: 'initial', pngBase64: 'AAAA', width: 1280, height: 800, diffFromPrevPct: 12.5 },
+      ],
+      consoleLogs: [{ level: 'error', text: 'boom', timestampMs: 120 }],
+      runtimeErrorCount: 1,
+      nonEmptyRender: true,
+      animationDeltaPct: 12.5,
+      durationMs: 900,
+    });
+    expect(res.screenshots).toHaveLength(1);
+    expect(res.runtimeErrorCount).toBe(1);
   });
 });
