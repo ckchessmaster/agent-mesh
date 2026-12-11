@@ -14,6 +14,7 @@ import {
 } from '@agentmesh/shared';
 import { isValidCommandToken } from '../config.js';
 import { execInProcessGroup } from '../process/kill-tree.js';
+import { resolveVaultAuthDir } from './auth-bundle.js';
 import {
   isSupportedCopilotToken,
   isolateCopilotEnvironment,
@@ -266,6 +267,8 @@ export async function buildHarnessAuthEnv(
 ): Promise<NodeJS.ProcessEnv> {
   const baseEnv = options.baseEnv ?? process.env;
   const profileTrimmed = options.cliProfile?.trim() || undefined;
+  const authSyncEnabled =
+    (baseEnv.AGENTMESH_AUTH_SYNC ?? process.env.AGENTMESH_AUTH_SYNC) !== 'false';
 
   switch (options.harness) {
     case 'copilot': {
@@ -289,7 +292,12 @@ export async function buildHarnessAuthEnv(
 
     case 'claude': {
       const env: NodeJS.ProcessEnv = { ...baseEnv };
-      if (profileTrimmed) {
+      const vaultDir = authSyncEnabled
+        ? await resolveVaultAuthDir(options.stateRoot, 'harness', 'claude', profileTrimmed)
+        : null;
+      if (vaultDir) {
+        env.CLAUDE_CONFIG_DIR = vaultDir;
+      } else if (profileTrimmed) {
         const profileDir = path.join(
           options.stateRoot,
           'claude',
@@ -303,7 +311,12 @@ export async function buildHarnessAuthEnv(
 
     case 'codex': {
       const env: NodeJS.ProcessEnv = { ...baseEnv };
-      if (profileTrimmed) {
+      const vaultDir = authSyncEnabled
+        ? await resolveVaultAuthDir(options.stateRoot, 'harness', 'codex', profileTrimmed)
+        : null;
+      if (vaultDir) {
+        env.CODEX_HOME = vaultDir;
+      } else if (profileTrimmed) {
         const profileDir = path.join(
           options.stateRoot,
           'codex',
@@ -317,7 +330,30 @@ export async function buildHarnessAuthEnv(
 
     case 'agy': {
       const env: NodeJS.ProcessEnv = { ...baseEnv };
-      if (profileTrimmed) {
+      const vaultDir = authSyncEnabled
+        ? await resolveVaultAuthDir(options.stateRoot, 'harness', 'agy', profileTrimmed)
+        : null;
+      if (vaultDir) {
+        const xdgConfigHome = path.join(vaultDir, 'config');
+        const isolatedHome = path.join(vaultDir, 'home');
+        await fs.mkdir(xdgConfigHome, { recursive: true });
+        await fs.mkdir(isolatedHome, { recursive: true });
+        env.XDG_CONFIG_HOME = xdgConfigHome;
+        env.HOME = isolatedHome;
+        if (!env.ANTIGRAVITY_OAUTH_TOKEN) {
+          try {
+            const tok = (
+              await fs.readFile(
+                path.join(isolatedHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+                'utf8',
+              )
+            ).trim();
+            if (tok) env.ANTIGRAVITY_OAUTH_TOKEN = tok;
+          } catch {
+            // ignore
+          }
+        }
+      } else if (profileTrimmed) {
         const agyStateDir = path.join(
           options.stateRoot,
           'agy',

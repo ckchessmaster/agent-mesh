@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type {
+  AuthVaultBundlePayload,
+  AuthVaultBundleScopeRef,
+  AuthVaultCaptureTarget,
   CliHarnessAuthStatus,
   CompanionAuthStatus,
   CompanionProbeSpec,
@@ -28,6 +31,7 @@ import {
   compareSemver,
   DEFAULT_LOCAL_RUNNER_PRIORITY,
   DEFAULT_POOLED_RUNNER_PRIORITY,
+  formatAuthVaultBundleKey,
   matchProviderToStrataRunner,
   RunnerStartupStatusInputSchema,
   RunnerToServerMessageSchema,
@@ -39,6 +43,7 @@ import {
 } from '@agentmesh/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { RawData, WebSocket } from 'ws';
+import type { CliAuthVaultStore } from '../auth-vault/cli-auth-vault-store.js';
 import type { WebPushService } from '../notifications/webpush.js';
 import type { QuotaHealthTracker } from '../routing/quota-health.js';
 import { verifyRunnerAuth, type RunnerTokenConfig } from '../security/auth.js';
@@ -60,6 +65,14 @@ export type RunnerBenchmarkVerifyResultMessage = Extract<
 export type RunnerBenchmarkCaptureResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'benchmark_capture_result' }
+>;
+export type RunnerAuthVaultUpdateMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'auth_vault_update' }
+>;
+export type RunnerAuthVaultSyncAckMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'auth_vault_sync_ack' }
 >;
 export type RunnerTerminalOutputMessage = Extract<
   RunnerToServerMessage,
@@ -490,6 +503,7 @@ export interface RunnerHubOptions {
   runnerSharedSecret?: string;
   runnerTokens?: RunnerTokenConfig[];
   runnerTokenStore?: RunnerTokenStore;
+  cliAuthVaultStore?: CliAuthVaultStore;
   minFreeDiskMb?: number;
   directMinFreeDiskMb?: number;
   eventBus?: SessionEventBus;
@@ -580,6 +594,14 @@ export class RunnerHub implements RunnerDispatcher {
     string,
     PendingRpc<RunnerBenchmarkCaptureResultMessage>
   >();
+  private readonly pendingAuthVaultCaptures = new Map<
+    string,
+    PendingRpc<RunnerAuthVaultUpdateMessage>
+  >();
+  private readonly pendingAuthVaultSyncs = new Map<
+    string,
+    PendingRpc<RunnerAuthVaultSyncAckMessage>
+  >();
   private readonly pendingCliAuthStatus = new Map<
     string,
     PendingRpc<RunnerCliAuthStatusResultMessage>
@@ -657,6 +679,7 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly runnerSharedSecret?: string;
   private readonly runnerTokens: RunnerTokenConfig[];
   private readonly runnerTokenStore?: RunnerTokenStore;
+  private cliAuthVaultStore?: CliAuthVaultStore;
   private readonly minFreeDiskMb: number;
   private readonly directMinFreeDiskMb: number;
   private readonly eventBus?: SessionEventBus;
@@ -684,6 +707,7 @@ export class RunnerHub implements RunnerDispatcher {
     this.runnerSharedSecret = options.runnerSharedSecret;
     this.runnerTokens = options.runnerTokens ?? [];
     this.runnerTokenStore = options.runnerTokenStore;
+    this.cliAuthVaultStore = options.cliAuthVaultStore;
     this.minFreeDiskMb = options.minFreeDiskMb ?? 2048;
     this.directMinFreeDiskMb = options.directMinFreeDiskMb ?? 512;
     this.eventBus = options.eventBus;
@@ -725,6 +749,10 @@ export class RunnerHub implements RunnerDispatcher {
 
   setOnStrataStateChange(handler: RunnerHubOptions['onStrataStateChange']): void {
     this.onStrataStateChange = handler;
+  }
+
+  setCliAuthVaultStore(store: CliAuthVaultStore): void {
+    this.cliAuthVaultStore = store;
   }
 
   /**
@@ -1317,6 +1345,8 @@ export class RunnerHub implements RunnerDispatcher {
             ...(message.visualCaptureAvailable !== undefined
               ? { visualCaptureAvailable: message.visualCaptureAvailable }
               : {}),
+            authSyncEnabled: message.authSyncEnabled ?? true,
+            authBundleHashes: message.authBundleHashes ?? {},
           },
         };
         this.runners.set(message.runnerId, connectedRunner);
@@ -1332,6 +1362,21 @@ export class RunnerHub implements RunnerDispatcher {
           });
         } catch {
           // ignore send errors on closing socket
+        }
+
+        if (this.cliAuthVaultStore && message.authSyncEnabled !== false) {
+          void this.syncRunnerAuthVaultOnHello(
+            connectedRunner,
+            message.authBundleHashes ?? {},
+          ).catch((err) => {
+            this.logger?.warn(
+              {
+                runnerId: message.runnerId,
+                error: err instanceof Error ? err.message : String(err),
+              },
+              'auth_vault_hello_sync_failed',
+            );
+          });
         }
 
         if (authTokenDbId && this.runnerTokenStore) {
@@ -1568,6 +1613,27 @@ export class RunnerHub implements RunnerDispatcher {
           clearTimeout(pending.timer);
           this.pendingBenchmarkCaptureResults.delete(message.requestId);
           pending.resolve(message);
+        }
+        break;
+      }
+
+      case 'auth_vault_update': {
+        void this.handleAuthVaultUpdateMessage(message, boundRunnerId);
+        break;
+      }
+
+      case 'auth_vault_sync_ack': {
+        const runner = this.runners.get(message.runnerId || boundRunnerId || '');
+        if (runner) {
+          runner.info.authBundleHashes = message.appliedHashes;
+        }
+        if (message.requestId) {
+          const pending = this.pendingAuthVaultSyncs.get(message.requestId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.pendingAuthVaultSyncs.delete(message.requestId);
+            pending.resolve(message);
+          }
         }
         break;
       }
@@ -1838,6 +1904,8 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingWorktreeGcResults);
     rejectMap(this.pendingBenchmarkVerifyResults);
     rejectMap(this.pendingBenchmarkCaptureResults);
+    rejectMap(this.pendingAuthVaultCaptures);
+    rejectMap(this.pendingAuthVaultSyncs);
     rejectMap(this.pendingCliAuthStatus);
     rejectMap(this.pendingDiscoverModels);
     rejectMap(this.pendingProviderQuotas);
@@ -2809,6 +2877,216 @@ export class RunnerHub implements RunnerDispatcher {
     });
   }
 
+  async captureAuthFromRunner(options: {
+    runnerId?: string;
+    targets?: AuthVaultCaptureTarget[];
+    timeoutMs?: number;
+  } = {}): Promise<{ runnerId: string; update: RunnerAuthVaultUpdateMessage }> {
+    let runner: ConnectedRunner | null = null;
+    if (options.runnerId) {
+      runner = this.resolveRunner(options.runnerId);
+    } else {
+      const online = Array.from(this.runners.values()).filter(
+        (r) => r.socket.readyState === WS_OPEN && r.info.authSyncEnabled !== false,
+      );
+      online.sort((a, b) => {
+        const aLinux = a.info.platform === 'linux' ? 0 : 1;
+        const bLinux = b.info.platform === 'linux' ? 0 : 1;
+        if (aLinux !== bLinux) return aLinux - bLinux;
+        const aPooled = a.info.role === 'pooled' ? 0 : 1;
+        const bPooled = b.info.role === 'pooled' ? 0 : 1;
+        return aPooled - bPooled;
+      });
+      runner = online[0] ?? null;
+    }
+
+    if (!runner) {
+      throw new RunnerUnavailableError('No online runner available to capture CLI auth');
+    }
+
+    const requestId = randomUUID();
+    const timeoutMs = options.timeoutMs ?? this.defaultRpcTimeoutMs;
+    const update = await new Promise<RunnerAuthVaultUpdateMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingAuthVaultCaptures.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`Auth vault capture timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingAuthVaultCaptures.set(requestId, {
+        runnerId: runner!.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner!, {
+          type: 'auth_vault_capture_request',
+          requestId,
+          ...(options.targets ? { targets: options.targets } : {}),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingAuthVaultCaptures.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    return { runnerId: runner.info.runnerId, update };
+  }
+
+  async pushAuthVaultToRunners(runnerId?: string): Promise<{
+    runnerIds: string[];
+    bundleCount: number;
+  }> {
+    if (!this.cliAuthVaultStore) {
+      return { runnerIds: [], bundleCount: 0 };
+    }
+    const bundles = await this.cliAuthVaultStore.listDecryptedBundles();
+    const targets = runnerId
+      ? ([this.resolveRunner(runnerId)].filter(Boolean) as ConnectedRunner[])
+      : Array.from(this.runners.values()).filter(
+          (r) => r.socket.readyState === WS_OPEN && r.info.authSyncEnabled !== false,
+        );
+
+    const syncedIds: string[] = [];
+    for (const runner of targets) {
+      if (runner.info.authSyncEnabled === false) continue;
+      try {
+        this.sendToRunner(runner, {
+          type: 'auth_vault_sync',
+          upserts: bundles,
+          deletes: [],
+        });
+        syncedIds.push(runner.info.runnerId);
+      } catch {
+        // ignore send errors on closing socket
+      }
+    }
+    return { runnerIds: syncedIds, bundleCount: bundles.length };
+  }
+
+  broadcastAuthVaultDelete(ref: AuthVaultBundleScopeRef): void {
+    const key = formatAuthVaultBundleKey(ref.scopeType, ref.scopeKey, ref.cliProfile);
+    for (const runner of this.runners.values()) {
+      if (runner.socket.readyState !== WS_OPEN || runner.info.authSyncEnabled === false) {
+        continue;
+      }
+      if (runner.info.authBundleHashes && key in runner.info.authBundleHashes) {
+        delete runner.info.authBundleHashes[key];
+      }
+      try {
+        this.sendToRunner(runner, {
+          type: 'auth_vault_sync',
+          upserts: [],
+          deletes: [ref],
+        });
+      } catch {
+        // ignore send errors on closing socket
+      }
+    }
+  }
+
+  private async syncRunnerAuthVaultOnHello(
+    runner: ConnectedRunner,
+    runnerHashes: Record<string, string>,
+  ): Promise<void> {
+    if (!this.cliAuthVaultStore || runner.info.authSyncEnabled === false) return;
+    const bundles = await this.cliAuthVaultStore.listDecryptedBundles();
+    const upserts = bundles.filter((bundle) => {
+      const key = formatAuthVaultBundleKey(bundle.scopeType, bundle.scopeKey, bundle.cliProfile);
+      return runnerHashes[key] !== bundle.contentHash;
+    });
+    if (upserts.length === 0) return;
+    this.sendToRunner(runner, {
+      type: 'auth_vault_sync',
+      upserts,
+      deletes: [],
+    });
+  }
+
+  private async handleAuthVaultUpdateMessage(
+    message: RunnerAuthVaultUpdateMessage,
+    boundRunnerId?: string | null,
+  ): Promise<void> {
+    const runnerId = message.runnerId || boundRunnerId || 'unknown';
+    const runner = this.runners.get(runnerId);
+
+    const changedPayloads: AuthVaultBundlePayload[] = [];
+    if (this.cliAuthVaultStore && message.bundles.length > 0) {
+      for (const bundle of message.bundles) {
+        try {
+          const result = await this.cliAuthVaultStore.upsertBundle({
+            scopeType: bundle.scopeType,
+            scopeKey: bundle.scopeKey,
+            cliProfile: bundle.cliProfile,
+            contentHash: bundle.contentHash,
+            files: bundle.files,
+            sourceRunnerId: runnerId,
+            sourcePlatform: runner?.info.platform ?? null,
+            accountHint: bundle.accountHint ?? null,
+          });
+          if (runner) {
+            runner.info.authBundleHashes = {
+              ...(runner.info.authBundleHashes ?? {}),
+              [formatAuthVaultBundleKey(
+                bundle.scopeType,
+                bundle.scopeKey,
+                bundle.cliProfile,
+              )]: bundle.contentHash,
+            };
+          }
+          if (result.changed) {
+            changedPayloads.push({
+              ...bundle,
+              version: result.metadata.version,
+            });
+          }
+        } catch (err) {
+          this.logger?.warn(
+            {
+              runnerId,
+              scopeType: bundle.scopeType,
+              scopeKey: bundle.scopeKey,
+              error: err instanceof Error ? err.message : String(err),
+            },
+            'auth_vault_upsert_failed',
+          );
+        }
+      }
+    }
+
+    if (changedPayloads.length > 0) {
+      for (const peer of this.runners.values()) {
+        if (
+          peer.info.runnerId === runnerId ||
+          peer.socket.readyState !== WS_OPEN ||
+          peer.info.authSyncEnabled === false
+        ) {
+          continue;
+        }
+        try {
+          this.sendToRunner(peer, {
+            type: 'auth_vault_sync',
+            upserts: changedPayloads,
+            deletes: [],
+          });
+        } catch {
+          // ignore send errors on closing socket
+        }
+      }
+    }
+
+    if (message.requestId) {
+      const pending = this.pendingAuthVaultCaptures.get(message.requestId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pendingAuthVaultCaptures.delete(message.requestId);
+        pending.resolve(message);
+      }
+    }
+  }
+
   private resolveRunner(runnerId?: string, harness?: HarnessType): ConnectedRunner | null {
     if (runnerId) {
       const specific = this.runners.get(runnerId);
@@ -3773,6 +4051,8 @@ export class RunnerHub implements RunnerDispatcher {
     clearPending(this.pendingWorktreeGcResults);
     clearPending(this.pendingBenchmarkVerifyResults);
     clearPending(this.pendingBenchmarkCaptureResults);
+    clearPending(this.pendingAuthVaultCaptures);
+    clearPending(this.pendingAuthVaultSyncs);
     clearPending(this.pendingCliAuthStatus);
     clearPending(this.pendingDiscoverModels);
     clearPending(this.pendingProviderQuotas);

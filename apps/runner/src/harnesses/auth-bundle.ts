@@ -1,0 +1,813 @@
+import crypto from 'node:crypto';
+import fsSync from 'node:fs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  formatAuthVaultBundleKey,
+  type AuthVaultBundleFile,
+  type AuthVaultBundlePayload,
+  type AuthVaultScopeType,
+  type HarnessType,
+} from '@agentmesh/shared';
+import { isSupportedCopilotToken, readCopilotActiveAccount } from './copilot-adapter.js';
+import { sanitizeProfileSegment } from './types.js';
+
+export const MAX_VAULT_FILE_BYTES = 256 * 1024;
+export const MAX_VAULT_BUNDLE_BYTES = 512 * 1024;
+
+const SAFE_STATE_DIR_RE = /^\.[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const SKIP_DIR_NAMES = new Set([
+  'tmp',
+  '.tmp',
+  'logs',
+  'log',
+  'crashes',
+  'cache',
+  'corrupt-backups',
+  'shell-snapshots',
+  'shell_snapshots',
+  'backups',
+  'node_modules',
+  '.git',
+]);
+const SKIP_FILE_EXTS = new Set([
+  '.db',
+  '.sqlite',
+  '.sqlite3',
+  '.log',
+  '.lock',
+  '.exe',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.wasm',
+]);
+
+export interface StoredAuthVaultHashEntry {
+  contentHash: string;
+  version: number;
+  accountHint?: string | null;
+  updatedAt: string;
+}
+
+export type ExtractAuthBundleResult =
+  | {
+      ok: true;
+      bundle: AuthVaultBundlePayload;
+    }
+  | {
+      ok: false;
+      portable: boolean;
+      detail: string;
+    };
+
+function normalizeProfile(cliProfile?: string | null): string {
+  return cliProfile?.trim() ?? '';
+}
+
+export function getAuthVaultRoot(stateRoot: string): string {
+  return path.join(stateRoot, 'auth-vault');
+}
+
+export function getAuthVaultScopeDir(
+  stateRoot: string,
+  scopeType: AuthVaultScopeType,
+  scopeKey: string,
+  cliProfile?: string | null,
+): string {
+  const profileSegment = sanitizeProfileSegment(normalizeProfile(cliProfile) || 'default');
+  return path.join(
+    getAuthVaultRoot(stateRoot),
+    scopeType,
+    sanitizeProfileSegment(scopeKey),
+    profileSegment,
+  );
+}
+
+function getHashesFilePath(stateRoot: string): string {
+  return path.join(getAuthVaultRoot(stateRoot), '.hashes.json');
+}
+
+export function isSafeRelativeVaultPath(relativePath: string): boolean {
+  if (!relativePath || relativePath.includes('\0')) return false;
+  if (relativePath.startsWith('/') || relativePath.startsWith('\\')) return false;
+  if (/^[a-zA-Z]:/.test(relativePath)) return false;
+  const parts = relativePath.split(/[\\/]/);
+  return parts.every((part) => part.length > 0 && part !== '.' && part !== '..');
+}
+
+export function computeAuthBundleHash(files: readonly AuthVaultBundleFile[]): string {
+  const sorted = [...files].sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+  const hash = crypto.createHash('sha256');
+  for (const file of sorted) {
+    hash.update(file.relativePath, 'utf8');
+    hash.update('\0');
+    hash.update(Buffer.from(file.contentBase64, 'base64'));
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
+
+async function readHashesRecord(stateRoot: string): Promise<Record<string, StoredAuthVaultHashEntry>> {
+  const hashesPath = getHashesFilePath(stateRoot);
+  try {
+    const raw = await fs.readFile(hashesPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, StoredAuthVaultHashEntry>;
+    }
+  } catch {
+    // Missing or unreadable hashes file
+  }
+  return {};
+}
+
+async function writeHashesRecord(
+  stateRoot: string,
+  record: Record<string, StoredAuthVaultHashEntry>,
+): Promise<void> {
+  const vaultRoot = getAuthVaultRoot(stateRoot);
+  await fs.mkdir(vaultRoot, { recursive: true, mode: 0o700 });
+  const hashesPath = getHashesFilePath(stateRoot);
+  const tmpPath = `${hashesPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  await fs.writeFile(tmpPath, JSON.stringify(record, null, 2), { encoding: 'utf8', mode: 0o600 });
+  await fs.rename(tmpPath, hashesPath);
+}
+
+export async function readAuthVaultHashes(stateRoot: string): Promise<Record<string, string>> {
+  const record = await readHashesRecord(stateRoot);
+  const out: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    if (entry && typeof entry.contentHash === 'string' && entry.contentHash.length > 0) {
+      out[key] = entry.contentHash;
+    }
+  }
+  return out;
+}
+
+export function resolveVaultAuthDirSync(
+  stateRoot: string,
+  scopeType: AuthVaultScopeType,
+  scopeKey: string,
+  cliProfile?: string | null,
+): string | null {
+  const dir = getAuthVaultScopeDir(stateRoot, scopeType, scopeKey, cliProfile);
+  try {
+    const entries = fsSync.readdirSync(dir);
+    return entries.length > 0 ? dir : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveVaultAuthDir(
+  stateRoot: string,
+  scopeType: AuthVaultScopeType,
+  scopeKey: string,
+  cliProfile?: string | null,
+): Promise<string | null> {
+  const dir = getAuthVaultScopeDir(stateRoot, scopeType, scopeKey, cliProfile);
+  try {
+    const entries = await fs.readdir(dir);
+    return entries.length > 0 ? dir : null;
+  } catch {
+    return null;
+  }
+}
+
+async function collectFilesInDir(dir: string, prefix = ''): Promise<string[]> {
+  const results: string[] = [];
+  let entries: fsSync.Dirent[];
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return results;
+  }
+  for (const entry of entries) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...(await collectFilesInDir(full, rel)));
+    } else if (entry.isFile()) {
+      results.push(rel);
+    }
+  }
+  return results;
+}
+
+export async function applyAuthVaultBundle(
+  stateRoot: string,
+  bundle: AuthVaultBundlePayload,
+): Promise<{ applied: boolean; dir: string }> {
+  const scopeDir = getAuthVaultScopeDir(
+    stateRoot,
+    bundle.scopeType,
+    bundle.scopeKey,
+    bundle.cliProfile,
+  );
+  await fs.mkdir(scopeDir, { recursive: true, mode: 0o700 });
+
+  const resolvedScopeRoot = path.resolve(scopeDir);
+  const expectedRelPaths = new Set<string>();
+  let totalBytes = 0;
+
+  for (const file of bundle.files) {
+    const normalizedRel = file.relativePath.replace(/\\/g, '/');
+    if (!isSafeRelativeVaultPath(normalizedRel)) {
+      throw new Error(`Unsafe relativePath in auth bundle: ${file.relativePath}`);
+    }
+    const buf = Buffer.from(file.contentBase64, 'base64');
+    if (buf.byteLength > MAX_VAULT_FILE_BYTES) {
+      throw new Error(`Auth bundle file exceeds 256 KB limit: ${normalizedRel}`);
+    }
+    totalBytes += buf.byteLength;
+    if (totalBytes > MAX_VAULT_BUNDLE_BYTES) {
+      throw new Error('Auth bundle exceeds 512 KB total limit');
+    }
+
+    const targetPath = path.resolve(scopeDir, normalizedRel);
+    if (!targetPath.startsWith(resolvedScopeRoot + path.sep)) {
+      throw new Error(`Path escapes vault scope directory: ${normalizedRel}`);
+    }
+
+    expectedRelPaths.add(normalizedRel);
+    await fs.mkdir(path.dirname(targetPath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${targetPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+    await fs.writeFile(tmpPath, buf, { mode: file.mode ?? 0o600 });
+    await fs.rename(tmpPath, targetPath);
+    if (process.platform !== 'win32') {
+      await fs.chmod(targetPath, file.mode ?? 0o600).catch(() => undefined);
+    }
+  }
+
+  // Remove stale files that are no longer in the bundle
+  const existingFiles = await collectFilesInDir(scopeDir);
+  for (const rel of existingFiles) {
+    if (!expectedRelPaths.has(rel)) {
+      await fs.rm(path.join(scopeDir, rel), { force: true }).catch(() => undefined);
+    }
+  }
+
+  const hashes = await readHashesRecord(stateRoot);
+  const key = formatAuthVaultBundleKey(bundle.scopeType, bundle.scopeKey, bundle.cliProfile);
+  hashes[key] = {
+    contentHash: bundle.contentHash,
+    version: bundle.version,
+    accountHint: bundle.accountHint ?? null,
+    updatedAt: new Date().toISOString(),
+  };
+  await writeHashesRecord(stateRoot, hashes);
+
+  return { applied: true, dir: scopeDir };
+}
+
+export async function removeAuthVaultBundle(
+  stateRoot: string,
+  scopeType: AuthVaultScopeType,
+  scopeKey: string,
+  cliProfile?: string | null,
+): Promise<boolean> {
+  const scopeDir = getAuthVaultScopeDir(stateRoot, scopeType, scopeKey, cliProfile);
+  await fs.rm(scopeDir, { recursive: true, force: true }).catch(() => undefined);
+
+  const hashes = await readHashesRecord(stateRoot);
+  const key = formatAuthVaultBundleKey(scopeType, scopeKey, cliProfile);
+  const existed = key in hashes;
+  if (existed) {
+    delete hashes[key];
+    await writeHashesRecord(stateRoot, hashes);
+  }
+  return existed;
+}
+
+async function readFileWithinLimit(filePath: string): Promise<Buffer | null> {
+  try {
+    const stat = await fs.lstat(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink()) return null;
+    if (stat.size > MAX_VAULT_FILE_BYTES) return null;
+    return await fs.readFile(filePath);
+  } catch {
+    return null;
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function parseJsonSafe(buf: Buffer): Record<string, unknown> | null {
+  try {
+    const stripped = buf.toString('utf8').replace(/^\s*\/\/.*$/gm, '');
+    return asRecord(JSON.parse(stripped));
+  } catch {
+    return null;
+  }
+}
+
+function extractJwtEmailHint(token: string | undefined): string | null {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length < 2 || !parts[1]) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+    if (typeof payload.email === 'string' && payload.email.trim()) {
+      return payload.email.trim();
+    }
+  } catch {
+    // ignore malformed JWT
+  }
+  return null;
+}
+
+function buildBundlePayload(
+  scopeType: AuthVaultScopeType,
+  scopeKey: string,
+  cliProfile: string | null | undefined,
+  files: AuthVaultBundleFile[],
+  accountHint?: string | null,
+): ExtractAuthBundleResult {
+  if (files.length === 0) {
+    return {
+      ok: false,
+      portable: true,
+      detail: `No credential files found for ${scopeType}:${scopeKey}`,
+    };
+  }
+  let totalBytes = 0;
+  for (const file of files) {
+    totalBytes += Buffer.from(file.contentBase64, 'base64').byteLength;
+  }
+  if (totalBytes > MAX_VAULT_BUNDLE_BYTES) {
+    return {
+      ok: false,
+      portable: true,
+      detail: `Credential bundle for ${scopeType}:${scopeKey} exceeds 512 KB limit`,
+    };
+  }
+  return {
+    ok: true,
+    bundle: {
+      scopeType,
+      scopeKey,
+      cliProfile: normalizeProfile(cliProfile),
+      contentHash: computeAuthBundleHash(files),
+      version: 1,
+      accountHint: accountHint ?? null,
+      files,
+    },
+  };
+}
+
+export interface ExtractHarnessAuthBundleOptions {
+  harness: HarnessType;
+  cliProfile?: string | null;
+  stateRoot: string;
+  baseEnv?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  sourceDir?: string;
+  platform?: NodeJS.Platform;
+}
+
+async function firstExistingDir(candidates: readonly (string | undefined)[]): Promise<string | null> {
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const stat = await fs.stat(candidate);
+      if (stat.isDirectory()) return candidate;
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}
+
+export async function extractHarnessAuthBundle(
+  options: ExtractHarnessAuthBundleOptions,
+): Promise<ExtractAuthBundleResult> {
+  const homeDir = options.homeDir ?? os.homedir();
+  const baseEnv = options.baseEnv ?? process.env;
+  const profile = normalizeProfile(options.cliProfile);
+  const platform = options.platform ?? process.platform;
+  const vaultDir = getAuthVaultScopeDir(options.stateRoot, 'harness', options.harness, profile);
+
+  switch (options.harness) {
+    case 'claude': {
+      const candidateDirs = options.sourceDir
+        ? [options.sourceDir]
+        : [
+            await resolveVaultAuthDir(options.stateRoot, 'harness', 'claude', profile).then(
+              (d) => d ?? undefined,
+            ),
+            profile ? path.join(options.stateRoot, 'claude', sanitizeProfileSegment(profile)) : undefined,
+            baseEnv.CLAUDE_CONFIG_DIR,
+            path.join(homeDir, '.claude'),
+          ];
+      const dir = await firstExistingDir(candidateDirs);
+      const files: AuthVaultBundleFile[] = [];
+      let accountHint: string | null = null;
+
+      if (dir) {
+        const credBuf = await readFileWithinLimit(path.join(dir, '.credentials.json'));
+        if (credBuf) {
+          files.push({
+            relativePath: '.credentials.json',
+            contentBase64: credBuf.toString('base64'),
+            mode: 0o600,
+          });
+        }
+
+        // Only sync minimal auth/account fields from .claude.json if present
+        const claudeJsonCandidates = [path.join(dir, '.claude.json')];
+        if (dir === path.join(homeDir, '.claude')) {
+          claudeJsonCandidates.push(path.join(homeDir, '.claude.json'));
+        }
+        for (const cjPath of claudeJsonCandidates) {
+          const cjBuf = await readFileWithinLimit(cjPath);
+          const parsed = cjBuf ? parseJsonSafe(cjBuf) : null;
+          if (parsed) {
+            const oauthAccount = asRecord(parsed.oauthAccount);
+            if (typeof oauthAccount?.emailAddress === 'string') {
+              accountHint = oauthAccount.emailAddress.trim() || null;
+            } else if (typeof oauthAccount?.displayName === 'string') {
+              accountHint = oauthAccount.displayName.trim() || null;
+            }
+            const minimal: Record<string, unknown> = {};
+            for (const key of ['oauthAccount', 'userID', 'hasCompletedOnboarding']) {
+              if (parsed[key] !== undefined) minimal[key] = parsed[key];
+            }
+            if (Object.keys(minimal).length > 0) {
+              files.push({
+                relativePath: '.claude.json',
+                contentBase64: Buffer.from(JSON.stringify(minimal, null, 2), 'utf8').toString(
+                  'base64',
+                ),
+                mode: 0o600,
+              });
+            }
+            break;
+          }
+        }
+      }
+
+      if (files.length === 0 || !files.some((f) => f.relativePath === '.credentials.json')) {
+        if (platform === 'darwin' || platform === 'win32') {
+          return {
+            ok: false,
+            portable: false,
+            detail:
+              'Claude credentials are stored in the OS keyring (or not present on disk) and cannot be exported from this device. Log in on a Linux/K8s runner to sync to all devices.',
+          };
+        }
+      }
+
+      return buildBundlePayload('harness', 'claude', profile, files, accountHint);
+    }
+
+    case 'codex': {
+      const candidateDirs = options.sourceDir
+        ? [options.sourceDir]
+        : [
+            await resolveVaultAuthDir(options.stateRoot, 'harness', 'codex', profile).then(
+              (d) => d ?? undefined,
+            ),
+            profile ? path.join(options.stateRoot, 'codex', sanitizeProfileSegment(profile)) : undefined,
+            baseEnv.CODEX_HOME,
+            path.join(homeDir, '.codex'),
+          ];
+      const dir = await firstExistingDir(candidateDirs);
+      const files: AuthVaultBundleFile[] = [];
+      let accountHint: string | null = null;
+
+      if (dir) {
+        const authBuf = await readFileWithinLimit(path.join(dir, 'auth.json'));
+        if (authBuf) {
+          files.push({
+            relativePath: 'auth.json',
+            contentBase64: authBuf.toString('base64'),
+            mode: 0o600,
+          });
+          const parsed = parseJsonSafe(authBuf);
+          const tokens = asRecord(parsed?.tokens);
+          const idToken = typeof tokens?.id_token === 'string' ? tokens.id_token : undefined;
+          accountHint =
+            extractJwtEmailHint(idToken) ??
+            (typeof parsed?.email === 'string' ? parsed.email.trim() : null);
+        }
+
+        const configTomlBuf = await readFileWithinLimit(path.join(dir, 'config.toml'));
+        if (configTomlBuf && configTomlBuf.byteLength <= 64 * 1024) {
+          files.push({
+            relativePath: 'config.toml',
+            contentBase64: configTomlBuf.toString('base64'),
+            mode: 0o600,
+          });
+        }
+      }
+
+      if (!files.some((f) => f.relativePath === 'auth.json') && (platform === 'darwin' || platform === 'win32')) {
+        return {
+          ok: false,
+          portable: false,
+          detail:
+            'Codex credentials are stored in the OS keyring or missing on disk. Log in on a Linux/K8s runner to sync to all devices.',
+        };
+      }
+
+      return buildBundlePayload('harness', 'codex', profile, files, accountHint);
+    }
+
+    case 'copilot': {
+      const candidateDirs = options.sourceDir
+        ? [options.sourceDir]
+        : [
+            await resolveVaultAuthDir(options.stateRoot, 'harness', 'copilot', profile).then(
+              (d) => d ?? undefined,
+            ),
+            profile ? path.join(options.stateRoot, 'copilot', sanitizeProfileSegment(profile)) : undefined,
+            baseEnv.COPILOT_HOME,
+            path.join(homeDir, '.copilot'),
+          ];
+      const dir = await firstExistingDir(candidateDirs);
+      const files: AuthVaultBundleFile[] = [];
+      let accountHint: string | null = null;
+      let hasPortableToken = false;
+
+      if (dir) {
+        accountHint = await readCopilotActiveAccount(dir);
+
+        const oauthBuf = await readFileWithinLimit(path.join(dir, 'oauth.token'));
+        if (oauthBuf && isSupportedCopilotToken(oauthBuf.toString('utf8'))) {
+          files.push({
+            relativePath: 'oauth.token',
+            contentBase64: oauthBuf.toString('base64'),
+            mode: 0o600,
+          });
+          hasPortableToken = true;
+        }
+
+        const configBuf = await readFileWithinLimit(path.join(dir, 'config.json'));
+        const configParsed = configBuf ? parseJsonSafe(configBuf) : null;
+        if (configParsed) {
+          const filtered: Record<string, unknown> = {};
+          for (const key of ['lastLoggedInUser', 'logged_in_users', 'copilot_tokens']) {
+            if (configParsed[key] !== undefined) filtered[key] = configParsed[key];
+          }
+          if (configParsed.copilot_tokens !== undefined) {
+            hasPortableToken = true;
+          }
+          if (Object.keys(filtered).length > 0) {
+            files.push({
+              relativePath: 'config.json',
+              contentBase64: Buffer.from(JSON.stringify(filtered, null, 2), 'utf8').toString(
+                'base64',
+              ),
+              mode: 0o600,
+            });
+          }
+        }
+
+        for (const extraName of ['apps.json', 'hosts.json']) {
+          const extraBuf = await readFileWithinLimit(path.join(dir, extraName));
+          if (extraBuf) {
+            files.push({
+              relativePath: extraName,
+              contentBase64: extraBuf.toString('base64'),
+              mode: 0o600,
+            });
+            hasPortableToken = true;
+          }
+        }
+      }
+
+      if (!hasPortableToken) {
+        const envTok =
+          baseEnv.COPILOT_OAUTH_TOKEN?.trim() ||
+          baseEnv.AGENTMESH_COPILOT_OAUTH_TOKEN?.trim() ||
+          baseEnv.COPILOT_GITHUB_TOKEN?.trim();
+        if (isSupportedCopilotToken(envTok)) {
+          files.push({
+            relativePath: 'oauth.token',
+            contentBase64: Buffer.from(envTok!, 'utf8').toString('base64'),
+            mode: 0o600,
+          });
+          hasPortableToken = true;
+        }
+      }
+
+      if (!hasPortableToken && accountHint) {
+        return {
+          ok: false,
+          portable: false,
+          detail:
+            'Copilot CLI token is stored in the OS keyring and cannot be exported from this device. Log in on a Linux/K8s runner to sync to all devices.',
+        };
+      }
+
+      return buildBundlePayload('harness', 'copilot', profile, files, accountHint);
+    }
+
+    case 'agy': {
+      const files: AuthVaultBundleFile[] = [];
+      const hasVault = await resolveVaultAuthDir(options.stateRoot, 'harness', 'agy', profile);
+      const tokenCandidates: string[] = [];
+      const credCandidates: string[] = [];
+
+      if (options.sourceDir) {
+        tokenCandidates.push(
+          path.join(options.sourceDir, 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+          path.join(options.sourceDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+        );
+        credCandidates.push(
+          path.join(options.sourceDir, 'config', 'antigravity', 'credential-user-scope'),
+          path.join(options.sourceDir, '.config', 'antigravity', 'credential-user-scope'),
+        );
+      } else {
+        if (hasVault) {
+          tokenCandidates.push(
+            path.join(vaultDir, 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+          );
+          credCandidates.push(
+            path.join(vaultDir, 'config', 'antigravity', 'credential-user-scope'),
+          );
+        }
+        if (profile) {
+          const agyStateDir = path.join(options.stateRoot, 'agy', sanitizeProfileSegment(profile));
+          tokenCandidates.push(
+            path.join(agyStateDir, 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+          );
+          credCandidates.push(
+            path.join(agyStateDir, 'config', 'antigravity', 'credential-user-scope'),
+          );
+        }
+        tokenCandidates.push(
+          path.join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+        );
+        const xdg = baseEnv.XDG_CONFIG_HOME || path.join(homeDir, '.config');
+        credCandidates.push(path.join(xdg, 'antigravity', 'credential-user-scope'));
+      }
+
+      for (const candidate of tokenCandidates) {
+        const buf = await readFileWithinLimit(candidate);
+        if (buf && buf.byteLength > 0) {
+          files.push({
+            relativePath: 'home/.gemini/antigravity-cli/antigravity-oauth-token',
+            contentBase64: buf.toString('base64'),
+            mode: 0o600,
+          });
+          break;
+        }
+      }
+
+      if (
+        !files.some(
+          (f) => f.relativePath === 'home/.gemini/antigravity-cli/antigravity-oauth-token',
+        ) &&
+        baseEnv.ANTIGRAVITY_OAUTH_TOKEN?.trim()
+      ) {
+        files.push({
+          relativePath: 'home/.gemini/antigravity-cli/antigravity-oauth-token',
+          contentBase64: Buffer.from(baseEnv.ANTIGRAVITY_OAUTH_TOKEN.trim(), 'utf8').toString(
+            'base64',
+          ),
+          mode: 0o600,
+        });
+      }
+
+      for (const candidate of credCandidates) {
+        const buf = await readFileWithinLimit(candidate);
+        if (buf && buf.byteLength > 0) {
+          files.push({
+            relativePath: 'config/antigravity/credential-user-scope',
+            contentBase64: buf.toString('base64'),
+            mode: 0o600,
+          });
+          break;
+        }
+      }
+
+      return buildBundlePayload('harness', 'agy', profile, files, null);
+    }
+  }
+}
+
+export interface ExtractCompanionAuthBundleOptions {
+  scopeKey: string;
+  stateDirs: readonly string[];
+  stateRoot: string;
+  homeDir?: string;
+  sourceDir?: string;
+}
+
+async function walkCompanionStateDir(
+  dir: string,
+  relPrefix: string,
+  out: AuthVaultBundleFile[],
+  budget: { remainingBytes: number },
+): Promise<void> {
+  let entries: fsSync.Dirent[];
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const rel = `${relPrefix}/${entry.name}`;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (SKIP_DIR_NAMES.has(entry.name.toLowerCase())) continue;
+      await walkCompanionStateDir(full, rel, out, budget);
+    } else if (entry.isFile()) {
+      const ext = path.extname(entry.name).toLowerCase();
+      if (SKIP_FILE_EXTS.has(ext)) continue;
+      const buf = await readFileWithinLimit(full);
+      if (!buf) continue;
+      if (buf.byteLength > budget.remainingBytes) continue;
+      budget.remainingBytes -= buf.byteLength;
+      out.push({
+        relativePath: rel,
+        contentBase64: buf.toString('base64'),
+        mode: 0o600,
+      });
+    }
+  }
+}
+
+export async function extractCompanionAuthBundle(
+  options: ExtractCompanionAuthBundleOptions,
+): Promise<ExtractAuthBundleResult> {
+  const homeDir = options.homeDir ?? os.homedir();
+  const baseDir =
+    options.sourceDir ??
+    (await resolveVaultAuthDir(options.stateRoot, 'companion', options.scopeKey, '')) ??
+    homeDir;
+
+  const files: AuthVaultBundleFile[] = [];
+  const budget = { remainingBytes: MAX_VAULT_BUNDLE_BYTES };
+
+  for (const rawDir of options.stateDirs) {
+    const trimmed = rawDir.trim();
+    if (!SAFE_STATE_DIR_RE.test(trimmed)) continue;
+    await walkCompanionStateDir(path.join(baseDir, trimmed), trimmed, files, budget);
+  }
+
+  return buildBundlePayload('companion', options.scopeKey, '', files, null);
+}
+
+/**
+ * Re-hashes an already-applied vault directory after a turn completes to detect
+ * OAuth token refreshes performed by the CLI subprocess.
+ */
+export async function rehashAppliedVaultBundle(
+  stateRoot: string,
+  scopeType: AuthVaultScopeType,
+  scopeKey: string,
+  cliProfile?: string | null,
+  companionStateDirs?: readonly string[],
+): Promise<AuthVaultBundlePayload | null> {
+  const profile = normalizeProfile(cliProfile);
+  const vaultDir = await resolveVaultAuthDir(stateRoot, scopeType, scopeKey, profile);
+  if (!vaultDir) return null;
+
+  const hashes = await readHashesRecord(stateRoot);
+  const key = formatAuthVaultBundleKey(scopeType, scopeKey, profile);
+  const previousHash = hashes[key]?.contentHash;
+  if (!previousHash) return null;
+
+  const extracted =
+    scopeType === 'harness'
+      ? await extractHarnessAuthBundle({
+          harness: scopeKey as HarnessType,
+          cliProfile: profile,
+          stateRoot,
+          sourceDir: vaultDir,
+        })
+      : await extractCompanionAuthBundle({
+          scopeKey,
+          stateDirs: companionStateDirs ?? [],
+          stateRoot,
+          sourceDir: vaultDir,
+        });
+
+  if (!extracted.ok) return null;
+  if (extracted.bundle.contentHash === previousHash) return null;
+
+  hashes[key] = {
+    contentHash: extracted.bundle.contentHash,
+    version: (hashes[key]?.version ?? 0) + 1,
+    accountHint: extracted.bundle.accountHint ?? hashes[key]?.accountHint ?? null,
+    updatedAt: new Date().toISOString(),
+  };
+  await writeHashesRecord(stateRoot, hashes);
+
+  return {
+    ...extracted.bundle,
+    version: hashes[key]!.version,
+  };
+}

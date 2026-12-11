@@ -660,6 +660,38 @@ export interface CliLoginWsParams {
   rows?: number;
 }
 
+export interface RunnerAuthSyncSummary {
+  runnerId: string;
+  hostname: string;
+  platform: string;
+  role: string;
+  authSyncEnabled: boolean;
+  syncedKeys: string[];
+  staleKeys: string[];
+}
+
+export interface AuthVaultListResponse {
+  bundles: import('@agentmesh/shared').AuthVaultBundleMetadata[];
+  runners: RunnerAuthSyncSummary[];
+}
+
+export interface CaptureAuthVaultResponse {
+  runnerId: string;
+  capturedCount: number;
+  nonPortable: Array<{
+    scopeType: 'harness' | 'companion';
+    scopeKey: string;
+    cliProfile: string;
+    detail: string;
+  }>;
+  bundles: import('@agentmesh/shared').AuthVaultBundleMetadata[];
+}
+
+export interface SyncAuthVaultResponse {
+  runnerIds: string[];
+  bundleCount: number;
+}
+
 export interface RoutingTierTarget {
   providerId: string;
   modelId?: string;

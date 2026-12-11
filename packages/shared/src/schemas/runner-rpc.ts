@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import {
+  AuthVaultBundlePayloadSchema,
+  AuthVaultScopeTypeSchema,
   ContextBreakdownSchema,
   DEFAULT_POOLED_RUNNER_PRIORITY,
   HarnessTypeSchema,
@@ -397,6 +399,10 @@ export const RunnerHelloMessageSchema = z.object({
   strataInstances: z.array(RunnerStrataInstanceStatusSchema).optional(),
   /** True when the runner has headless Chromium + Playwright available for visual benchmark capture. */
   visualCaptureAvailable: z.boolean().optional(),
+  /** True when bidirectional CLI auth vault sync is enabled on this runner (default true). */
+  authSyncEnabled: z.boolean().optional(),
+  /** Map of `${scopeType}:${scopeKey}:${cliProfile}` -> SHA-256 contentHash currently applied locally. */
+  authBundleHashes: z.record(z.string(), z.string()).optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -437,6 +443,8 @@ export const RunnerInfoSchema = z.object({
   agentExecutionSource: z.enum(['runner', 'token']).optional(),
   strataInstances: z.array(RunnerStrataInstanceStatusSchema).default([]),
   visualCaptureAvailable: z.boolean().optional(),
+  authSyncEnabled: z.boolean().optional(),
+  authBundleHashes: z.record(z.string(), z.string()).optional(),
 });
 export type RunnerInfo = z.infer<typeof RunnerInfoSchema>;
 
@@ -833,6 +841,42 @@ export type RunnerBenchmarkCaptureResultMessage = z.infer<
   typeof RunnerBenchmarkCaptureResultMessageSchema
 >;
 
+export const RunnerAuthVaultNonPortableItemSchema = z.object({
+  scopeType: AuthVaultScopeTypeSchema,
+  scopeKey: z.string().min(1),
+  cliProfile: z.string().default(''),
+  detail: z.string(),
+});
+export type RunnerAuthVaultNonPortableItem = z.infer<typeof RunnerAuthVaultNonPortableItemSchema>;
+
+export const RunnerAuthVaultUpdateMessageSchema = z.object({
+  type: z.literal('auth_vault_update'),
+  runnerId: z.string().min(1),
+  requestId: z.string().min(1).optional(),
+  reason: z.enum(['login', 'refresh', 'capture']),
+  bundles: z.array(AuthVaultBundlePayloadSchema).default([]),
+  nonPortable: z.array(RunnerAuthVaultNonPortableItemSchema).default([]),
+  timestamp: z.string().datetime(),
+});
+export type RunnerAuthVaultUpdateMessage = z.infer<typeof RunnerAuthVaultUpdateMessageSchema>;
+
+export const RunnerAuthVaultSyncAckItemSchema = z.object({
+  key: z.string().min(1),
+  status: z.enum(['applied', 'deleted', 'skipped', 'error']),
+  error: z.string().nullable().optional(),
+});
+export type RunnerAuthVaultSyncAckItem = z.infer<typeof RunnerAuthVaultSyncAckItemSchema>;
+
+export const RunnerAuthVaultSyncAckMessageSchema = z.object({
+  type: z.literal('auth_vault_sync_ack'),
+  runnerId: z.string().min(1),
+  requestId: z.string().min(1).optional(),
+  appliedHashes: z.record(z.string(), z.string()).default({}),
+  results: z.array(RunnerAuthVaultSyncAckItemSchema).default([]),
+  timestamp: z.string().datetime(),
+});
+export type RunnerAuthVaultSyncAckMessage = z.infer<typeof RunnerAuthVaultSyncAckMessageSchema>;
+
 export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHelloMessageSchema,
   RunnerHeartbeatMessageSchema,
@@ -860,6 +904,8 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerStrataTelemetrySampleMessageSchema,
   RunnerBenchmarkVerifyResultMessageSchema,
   RunnerBenchmarkCaptureResultMessageSchema,
+  RunnerAuthVaultUpdateMessageSchema,
+  RunnerAuthVaultSyncAckMessageSchema,
 ]);
 
 export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
@@ -1227,6 +1273,38 @@ export const ServerBenchmarkCaptureMessageSchema = z.object({
 });
 export type ServerBenchmarkCaptureMessage = z.infer<typeof ServerBenchmarkCaptureMessageSchema>;
 
+export const AuthVaultBundleScopeRefSchema = z.object({
+  scopeType: AuthVaultScopeTypeSchema,
+  scopeKey: z.string().min(1),
+  cliProfile: z.string().default(''),
+});
+export type AuthVaultBundleScopeRef = z.infer<typeof AuthVaultBundleScopeRefSchema>;
+
+export const ServerAuthVaultSyncMessageSchema = z.object({
+  type: z.literal('auth_vault_sync'),
+  requestId: z.string().min(1).optional(),
+  upserts: z.array(AuthVaultBundlePayloadSchema).default([]),
+  deletes: z.array(AuthVaultBundleScopeRefSchema).default([]),
+});
+export type ServerAuthVaultSyncMessage = z.infer<typeof ServerAuthVaultSyncMessageSchema>;
+
+export const AuthVaultCaptureTargetSchema = z.object({
+  scopeType: AuthVaultScopeTypeSchema,
+  scopeKey: z.string().min(1),
+  cliProfile: z.string().default(''),
+  stateDirs: z.array(z.string().min(1)).optional(),
+});
+export type AuthVaultCaptureTarget = z.infer<typeof AuthVaultCaptureTargetSchema>;
+
+export const ServerAuthVaultCaptureRequestMessageSchema = z.object({
+  type: z.literal('auth_vault_capture_request'),
+  requestId: z.string().min(1),
+  targets: z.array(AuthVaultCaptureTargetSchema).optional(),
+});
+export type ServerAuthVaultCaptureRequestMessage = z.infer<
+  typeof ServerAuthVaultCaptureRequestMessageSchema
+>;
+
 export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerDispatchTurnMessageSchema,
   ServerCancelTurnMessageSchema,
@@ -1253,6 +1331,8 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerStrataTelemetrySubscribeMessageSchema,
   ServerBenchmarkVerifyMessageSchema,
   ServerBenchmarkCaptureMessageSchema,
+  ServerAuthVaultSyncMessageSchema,
+  ServerAuthVaultCaptureRequestMessageSchema,
 ]);
 
 export type ServerToRunnerMessage = z.infer<typeof ServerToRunnerMessageSchema>;

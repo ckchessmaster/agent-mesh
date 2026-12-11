@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import webpush from 'web-push';
 import WebSocket from 'ws';
 import { buildApp } from '../app.js';
+import { InMemoryCliAuthVaultStore } from '../auth-vault/cli-auth-vault-store.js';
 import { loadConfig } from '../config.js';
 import { InMemoryPushSubscriptionStore, WebPushService } from '../notifications/webpush.js';
 import { OpenRouterBalancePoller } from '../routing/quota-health.js';
@@ -1519,6 +1520,64 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
     unsub();
     expect(result.status).toBe('cancelled');
     expect(busEvents.filter((e) => e.type === 'turn_cancelled')).toHaveLength(0);
+  });
+
+  it('syncs missing/stale auth vault bundles on runner_hello and fans out auth_vault_update to peer runners', async () => {
+    const vaultStore = new InMemoryCliAuthVaultStore();
+    await vaultStore.upsertBundle({
+      scopeType: 'harness',
+      scopeKey: 'claude',
+      cliProfile: '',
+      contentHash: 'hash-claude-v1',
+      files: [{ relativePath: '.credentials.json', contentBase64: 'e30=' }],
+    });
+
+    const { app, wsUrl } = await startHubApp();
+    app.ctx.runnerHub.setCliAuthVaultStore(vaultStore);
+
+    const k8sRunner = await connectRawRunner(wsUrl, 'k8s-runner-1');
+    await waitForRunnerRegistered(app, 'k8s-runner-1');
+    await waitForReceived(
+      k8sRunner,
+      (m) => m.type === 'auth_vault_sync' && m.upserts.length === 1,
+    );
+
+    const winRunner = await connectRawRunner(wsUrl, 'win-runner-1');
+    await waitForRunnerRegistered(app, 'win-runner-1');
+    await waitForReceived(
+      winRunner,
+      (m) => m.type === 'auth_vault_sync' && m.upserts.length === 1,
+    );
+
+    // k8s-runner uploads a new codex bundle; win-runner should receive it, k8s-runner should not
+    const prevK8sSyncCount = k8sRunner.received.filter((m) => m.type === 'auth_vault_sync').length;
+    k8sRunner.send({
+      type: 'auth_vault_update',
+      runnerId: 'k8s-runner-1',
+      reason: 'login',
+      bundles: [
+        {
+          scopeType: 'harness',
+          scopeKey: 'codex',
+          cliProfile: '',
+          contentHash: 'hash-codex-v1',
+          version: 1,
+          files: [{ relativePath: 'auth.json', contentBase64: 'e30=' }],
+        },
+      ],
+      nonPortable: [],
+      timestamp: new Date().toISOString(),
+    });
+
+    await waitForReceived(
+      winRunner,
+      (m) =>
+        m.type === 'auth_vault_sync' &&
+        m.upserts.some((u) => u.scopeKey === 'codex' && u.contentHash === 'hash-codex-v1'),
+    );
+    expect(k8sRunner.received.filter((m) => m.type === 'auth_vault_sync').length).toBe(
+      prevK8sSyncCount,
+    );
   });
 });
 
