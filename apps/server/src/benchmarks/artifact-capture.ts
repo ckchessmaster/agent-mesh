@@ -111,10 +111,28 @@ export async function captureAndStoreCellArtifact(
       });
 
       if (captureRes.extractedHtml) {
+        // 2-hop rendering: the pinned (workspace) runner extracted the HTML but
+        // could not render it (e.g. no Playwright/Chromium installed). Re-dispatch
+        // the extraction HTML — local JS/CSS assets are already inlined by the
+        // runner — to any online Playwright-capable runner for screenshots.
+        let renderRes = captureRes;
+        if (!captureRes.ok && captureRes.screenshots.length === 0) {
+          try {
+            const hop2 = await runnerHub.requestBenchmarkCapture({
+              htmlContent: captureRes.extractedHtml,
+              probe: captureProbe,
+              timeoutMs: 35_000,
+            });
+            if (hop2.ok) renderRes = hop2;
+          } catch {
+            // Keep the first-hop result when the render hop fails
+          }
+        }
+
         const screenshots = await uploadScreenshots({
           runId,
           cellId,
-          screenshots: captureRes.screenshots,
+          screenshots: renderRes.screenshots,
           attachmentStorage,
         });
         const kind: 'html' | 'svg' = captureRes.extractedFilePath?.toLowerCase().endsWith('.svg')
@@ -126,14 +144,14 @@ export async function captureAndStoreCellArtifact(
           filePath: captureRes.extractedFilePath ?? null,
           htmlContent: captureRes.extractedHtml,
           truncatedOutputWarning: false,
-          captureStatus: captureRes.ok ? 'captured' : 'skipped',
-          captureError: captureRes.ok ? null : captureRes.error ?? null,
+          captureStatus: renderRes.ok ? 'captured' : 'skipped',
+          captureError: renderRes.ok ? null : renderRes.error ?? null,
           screenshots,
-          consoleLogs: captureRes.consoleLogs ?? [],
-          runtimeErrorCount: captureRes.runtimeErrorCount ?? 0,
-          nonEmptyRender: captureRes.nonEmptyRender ?? null,
-          animationDeltaPct: captureRes.animationDeltaPct ?? null,
-          capturedAt: captureRes.ok ? new Date().toISOString() : null,
+          consoleLogs: renderRes.consoleLogs ?? [],
+          runtimeErrorCount: renderRes.runtimeErrorCount ?? 0,
+          nonEmptyRender: renderRes.nonEmptyRender ?? null,
+          animationDeltaPct: renderRes.animationDeltaPct ?? null,
+          capturedAt: renderRes.ok ? new Date().toISOString() : null,
         };
       }
     } catch {
@@ -191,12 +209,26 @@ export async function captureAndStoreCellArtifact(
   }
 
   try {
-    const captureRes = await runnerHub.requestBenchmarkCapture({
+    let captureRes = await runnerHub.requestBenchmarkCapture({
       runnerId,
       htmlContent: effectiveHtml,
       probe: captureProbe,
       timeoutMs: 35_000,
     });
+    if (!captureRes.ok && runnerId) {
+      // Rendering self-contained HTML needs no workspace affinity: retry on any
+      // Playwright-capable runner when the pinned one could not render.
+      try {
+        const hop2 = await runnerHub.requestBenchmarkCapture({
+          htmlContent: effectiveHtml,
+          probe: captureProbe,
+          timeoutMs: 35_000,
+        });
+        if (hop2.ok) captureRes = hop2;
+      } catch {
+        // Keep the first result when the render hop fails
+      }
+    }
     const screenshots = await uploadScreenshots({
       runId,
       cellId,

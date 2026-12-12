@@ -109,6 +109,132 @@ function clampUtf8(content: string): string {
   return buf.subarray(0, MAX_BENCHMARK_ARTIFACT_BYTES).toString('utf8');
 }
 
+/**
+ * Resolves a `<link href>` / `<script src>` reference against the directory of
+ * the HTML file being read. Returns `null` for external URLs (`http:`,
+ * `https:`, protocol-relative `//`, `data:`, other schemes), empty refs, or
+ * paths that would escape `worktreeRoot` (e.g. `../secret.js`).
+ */
+function resolveLocalAssetPath(
+  worktreeRoot: string,
+  htmlDir: string,
+  ref: string,
+): string | null {
+  const trimmed = ref.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('//')) return null;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return null;
+  const clean = (trimmed.split(/[?#]/, 1)[0] ?? '').trim();
+  if (!clean) return null;
+  const candidate = clean.startsWith('/')
+    ? path.resolve(worktreeRoot, `.${clean}`)
+    : path.resolve(htmlDir, clean);
+  if (candidate !== worktreeRoot && !candidate.startsWith(`${worktreeRoot}${path.sep}`)) {
+    return null;
+  }
+  return candidate;
+}
+
+async function readInlineAsset(assetPath: string): Promise<string | null> {
+  try {
+    const stat = await fs.stat(assetPath);
+    if (!stat.isFile() || stat.size > MAX_BENCHMARK_ARTIFACT_BYTES) return null;
+    return await fs.readFile(assetPath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function escapeInlineCloseTag(content: string, tag: 'script' | 'style'): string {
+  // Prevent an inlined `</script>` / `</style>` sequence from terminating the
+  // host tag early once the asset content is embedded.
+  return content.replace(new RegExp(`</(${tag})`, 'gi'), `<\\/$1`);
+}
+
+type AssetSplice =
+  | { kind: 'stylesheet'; start: number; end: number; assetPath: string }
+  | { kind: 'script'; start: number; end: number; assetPath: string; isModule: boolean };
+
+function renderInlinedSplice(splice: AssetSplice, content: string): string {
+  if (splice.kind === 'script') {
+    const safe = escapeInlineCloseTag(content, 'script');
+    return splice.isModule
+      ? `<script type="module">${safe}</script>`
+      : `<script>${safe}</script>`;
+  }
+  return `<style>${escapeInlineCloseTag(content, 'style')}</style>`;
+}
+
+/**
+ * Inlines relative local `<link rel="stylesheet" href="...">` assets as
+ * `<style>` blocks and relative local `<script src="...">` assets as inline
+ * `<script>` blocks (preserving `type="module"`), so a multi-file workspace
+ * (index.html + app.js/styles.css) renders as a single self-contained HTML
+ * string. External URLs are left untouched and traversal outside
+ * `worktreeRoot` is rejected.
+ */
+async function inlineLocalAssets(
+  worktreeRoot: string,
+  absFilePath: string,
+  html: string,
+): Promise<string> {
+  const htmlDir = path.dirname(absFilePath);
+  const splices: AssetSplice[] = [];
+
+  for (const match of html.matchAll(/<link\b[^>]*>/gi)) {
+    const tag = match[0];
+    const relMatch = /\brel\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+    const rel = (relMatch?.[1] ?? relMatch?.[2] ?? '').toLowerCase();
+    if (!rel.split(/\s+/).includes('stylesheet')) continue;
+    const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+    const assetPath = resolveLocalAssetPath(
+      worktreeRoot,
+      htmlDir,
+      hrefMatch?.[1] ?? hrefMatch?.[2] ?? '',
+    );
+    if (!assetPath) continue;
+    splices.push({
+      kind: 'stylesheet',
+      start: match.index,
+      end: match.index + tag.length,
+      assetPath,
+    });
+  }
+
+  for (const match of html.matchAll(
+    /<script\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>\s*<\/script>/gi,
+  )) {
+    const tag = match[0];
+    const assetPath = resolveLocalAssetPath(worktreeRoot, htmlDir, match[1] ?? match[2] ?? '');
+    if (!assetPath) continue;
+    const typeMatch = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+    const isModule = (typeMatch?.[1] ?? typeMatch?.[2] ?? '').trim().toLowerCase() === 'module';
+    splices.push({
+      kind: 'script',
+      start: match.index,
+      end: match.index + tag.length,
+      assetPath,
+      isModule,
+    });
+  }
+
+  if (splices.length === 0) return html;
+
+  const assetContents = await Promise.all(splices.map((s) => readInlineAsset(s.assetPath)));
+  let out = html;
+  const applied = splices
+    .map((splice, i) => ({ splice, content: assetContents[i] }))
+    .filter(
+      (entry): entry is { splice: AssetSplice; content: string } => entry.content !== null,
+    )
+    .sort((a, b) => b.splice.start - a.splice.start);
+
+  for (const { splice, content } of applied) {
+    out = out.slice(0, splice.start) + renderInlinedSplice(splice, content) + out.slice(splice.end);
+  }
+  return out;
+}
+
 async function readRenderableFile(
   worktreeRoot: string,
   absFilePath: string,
@@ -120,7 +246,9 @@ async function readRenderableFile(
     if (!raw.trim()) return null;
     const relPath = path.relative(worktreeRoot, absFilePath).replace(/\\/g, '/');
     const htmlContent =
-      path.extname(absFilePath).toLowerCase() === '.svg' ? wrapSvgInHtmlShell(raw) : raw;
+      path.extname(absFilePath).toLowerCase() === '.svg'
+        ? wrapSvgInHtmlShell(raw)
+        : await inlineLocalAssets(worktreeRoot, absFilePath, raw);
     return {
       filePath: relPath,
       htmlContent: clampUtf8(htmlContent),

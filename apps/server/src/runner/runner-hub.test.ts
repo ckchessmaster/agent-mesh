@@ -958,6 +958,51 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
     expect(tagged.finalText).toBe('ok from only-dedicated');
   });
 
+  it('remembers the last runner per session for benchmark capture affinity', async () => {
+    const { app, wsUrl } = await startHubApp();
+
+    const first = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'affinity-runner-1',
+      labels: ['bench-affinity'],
+      diskFreeMb: 50_000,
+    });
+    const second = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'affinity-runner-2',
+      labels: ['godot', 'windows'],
+      diskFreeMb: 50_000,
+    });
+    cleanups.push(() => first.close(), () => second.close());
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(app.ctx.runnerHub.getLastRunnerForSession?.('sess-affinity-1')).toBeUndefined();
+
+    await app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({
+        sessionId: 'sess-affinity-1',
+        requiredLabels: ['bench-affinity'],
+        useWorktrees: false,
+      }),
+    );
+    expect(app.ctx.runnerHub.getLastRunnerForSession?.('sess-affinity-1')).toBe(
+      'affinity-runner-1',
+    );
+
+    // A later turn for the same session updates the affinity to the runner
+    // that executed it most recently.
+    await app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({
+        sessionId: 'sess-affinity-1',
+        requiredLabels: ['godot', 'windows'],
+        useWorktrees: false,
+      }),
+    );
+    expect(app.ctx.runnerHub.getLastRunnerForSession?.('sess-affinity-1')).toBe(
+      'affinity-runner-2',
+    );
+  });
+
   it('applies token priority/dedicated overrides live and reverts to runner-reported values when cleared', async () => {
     const { app, wsUrl, headers } = await startHubApp();
 

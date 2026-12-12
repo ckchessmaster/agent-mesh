@@ -903,6 +903,289 @@ describe('Benchmarks subsystem', () => {
     assert.equal(res.artifact?.captureStatus, 'captured');
   });
 
+  it('passes the session runner affinity to capture and performs a 2-hop render when the workspace runner lacks Playwright', async () => {
+    const sessionStore = new InMemorySessionStore();
+    const attachmentStorage = new InMemoryAttachmentStorage();
+    const png1x1 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+    const createdSession = await sessionStore.create({ title: 'Agentic Bench 2-hop' });
+    const sessionWithWorktree = { ...createdSession, worktreePath: `/scratch/${createdSession.id}` };
+
+    const captureCalls: Array<{
+      runnerId?: string;
+      worktreePath?: string;
+      htmlContent?: string;
+    }> = [];
+
+    const mockOrchestrator = {
+      createSession: async () => ({ session: sessionWithWorktree }),
+      sendMessage: async () => {},
+      waitForSessionIdle: async () => {},
+      cancelActiveTurn: async () => {},
+    };
+
+    const mockHub = {
+      listRunners: () => [],
+      hasOnlineRunner: () => true,
+      dispatchTurn: async () => {
+        throw new Error('not used');
+      },
+      cancelTurn: async () => false,
+      requestDiff: async () => {
+        throw new Error('not used');
+      },
+      requestShipAction: async () => {
+        throw new Error('not used');
+      },
+      requestWorktreeCleanup: async () => {
+        throw new Error('not used');
+      },
+      getLastRunnerForSession: (sessionId: string) =>
+        sessionId === createdSession.id ? 'runner-workspace-1' : undefined,
+      requestBenchmarkCapture: async (input: {
+        runnerId?: string;
+        worktreePath?: string;
+        htmlContent?: string;
+      }) => {
+        captureCalls.push({
+          runnerId: input.runnerId,
+          worktreePath: input.worktreePath,
+          htmlContent: input.htmlContent,
+        });
+        if (input.worktreePath) {
+          // Hop 1: the workspace runner extracted index.html but has no
+          // Playwright/Chromium, so it reports ok:false with the HTML only.
+          return {
+            type: 'benchmark_capture_result' as const,
+            requestId: 'hop-workspace',
+            ok: false,
+            extractedHtml: '<!DOCTYPE html><html><body>inlined-artifact</body></html>',
+            extractedFilePath: 'index.html',
+            screenshots: [],
+            consoleLogs: [],
+            runtimeErrorCount: 0,
+            nonEmptyRender: null,
+            animationDeltaPct: null,
+            durationMs: 40,
+            error: 'Playwright/Chromium visual capture is not available on this runner',
+          };
+        }
+        // Hop 2: rendering re-dispatched to a Playwright-capable runner.
+        return {
+          type: 'benchmark_capture_result' as const,
+          requestId: 'hop-render',
+          ok: true,
+          extractedHtml: input.htmlContent,
+          screenshots: [{ label: 'initial', pngBase64: png1x1, width: 1280, height: 800 }],
+          consoleLogs: [],
+          runtimeErrorCount: 0,
+          nonEmptyRender: true,
+          animationDeltaPct: null,
+          durationMs: 300,
+        };
+      },
+    };
+
+    const res = await executeAgenticCell({
+      cell: {
+        id: 'cell-ag-2hop',
+        runId: 'run-ag-2hop',
+        targetId: 't1',
+        targetLabel: 'Claude',
+        providerId: 'p1',
+        modelId: 'claude',
+        promptId: 'pr-2hop',
+        promptLabel: 'Pelican',
+        contextLength: 0,
+        repeatIndex: 0,
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      provider: {
+        id: 'p1',
+        name: 'Claude',
+        kind: 'cli',
+        harnessType: 'claude',
+        baseUrl: null,
+        modelId: 'claude',
+        commandPrefix: [],
+        hasCredentials: false,
+        scheduleJson: [],
+        quotaConfigJson: {},
+        healthState: 'healthy',
+        cooldownUntil: null,
+        lastError: null,
+        enabled: true,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      prompt: {
+        id: 'pr-2hop',
+        label: 'Pelican',
+        content: 'Draw a pelican',
+        artifactKind: 'html',
+      },
+      config: {
+        prompts: [
+          { id: 'pr-2hop', label: 'Pelican', content: 'Draw a pelican', artifactKind: 'html' },
+        ],
+        verifyTimeoutMs: 60_000,
+        cleanupWorktree: false,
+        mode: 'autopilot',
+        requiredLabels: [],
+        repeats: 1,
+      },
+      sessionOrchestrator: mockOrchestrator as never,
+      sessionStore,
+      runnerHub: mockHub as never,
+      attachmentStorage,
+      signal: new AbortController().signal,
+    });
+
+    // Capture is pinned to the runner that executed the session's turn
+    assert.equal(captureCalls.length, 2);
+    assert.equal(captureCalls[0]?.runnerId, 'runner-workspace-1');
+    assert.equal(captureCalls[0]?.worktreePath, `/scratch/${createdSession.id}`);
+    // The render hop drops the pin so RunnerHub can pick any Playwright runner
+    assert.equal(captureCalls[1]?.runnerId, undefined);
+    assert.ok(captureCalls[1]?.htmlContent?.includes('inlined-artifact'));
+
+    assert.equal(res.artifact?.source, 'worktree_file');
+    assert.equal(res.artifact?.filePath, 'index.html');
+    assert.equal(res.artifact?.captureStatus, 'captured');
+    assert.equal(res.artifact?.captureError, null);
+    assert.equal(res.artifact?.screenshots.length, 1);
+    assert.equal(res.artifact?.nonEmptyRender, true);
+  });
+
+  it('recovers worktree artifacts for completed repo-less agentic cells via Capture Visuals', async () => {
+    const benchmarkStore = new InMemoryBenchmarkStore();
+    const benchmarkEventBus = new BenchmarkEventBus();
+    const providerStore = new InMemoryProviderAccountStore('0123456789abcdef0123456789abcdef');
+    const sessionStore = new InMemorySessionStore();
+
+    // Simulates a scratch-session cell that finished with "Artifact Kind: none"
+    // because the capture ran against the unresolved virtual /scratch path.
+    const session = await sessionStore.create({
+      title: '[Bench] Recovery',
+      worktreePath: null,
+    });
+    const run = await benchmarkStore.createRun({
+      name: 'Recovery run',
+      mode: 'agentic',
+      status: 'completed',
+      configSnapshot: {
+        targets: [{ id: 't1', providerId: 'p1', label: 'Model X' }],
+        agenticConfig: {
+          prompts: [
+            { id: 'pr-rec', label: 'Pelican', content: 'Draw a pelican', artifactKind: 'html' },
+          ],
+          verifyTimeoutMs: 60_000,
+          cleanupWorktree: true,
+          mode: 'autopilot',
+          requiredLabels: [],
+          repeats: 1,
+        },
+      },
+    });
+    const [createdCell] = await benchmarkStore.createCells([
+      {
+        runId: run.id,
+        targetId: 't1',
+        targetLabel: 'Model X',
+        providerId: 'p1',
+        modelId: 'm1',
+        promptId: 'pr-rec',
+        promptLabel: 'Pelican',
+        status: 'completed',
+      },
+    ]);
+    assert.ok(createdCell);
+    // createCells only seeds identity fields; the finished-run state is applied
+    // via updateCell, mirroring what executeSingleCell persists on completion.
+    const cell = await benchmarkStore.updateCell(createdCell.id, {
+      status: 'completed',
+      sessionId: session.id,
+      outputText: 'I wrote index.html into the workspace and summarized it.',
+      artifact: {
+        kind: 'none',
+        source: 'output_text',
+        filePath: null,
+        htmlContent: null,
+        truncatedOutputWarning: false,
+        captureStatus: 'skipped',
+        captureError: 'No renderable HTML or SVG artifact found in output',
+        screenshots: [],
+        consoleLogs: [],
+        runtimeErrorCount: 0,
+        nonEmptyRender: null,
+        animationDeltaPct: null,
+        capturedAt: null,
+      },
+    });
+    assert.equal(cell?.status, 'completed');
+
+    // The session row has no worktreePath: recovery must derive the scratch
+    // fallback `/scratch/<sessionId>` and pin to the remembered runner.
+    const captureCalls: Array<{ runnerId?: string; worktreePath?: string }> = [];
+    const runnerHub = {
+      listRunners: () => [],
+      hasOnlineRunner: () => true,
+      dispatchTurn: async () => {
+        throw new Error('not used');
+      },
+      cancelTurn: async () => false,
+      requestDiff: async () => {
+        throw new Error('not used');
+      },
+      requestShipAction: async () => {
+        throw new Error('not used');
+      },
+      requestWorktreeCleanup: async () => {
+        throw new Error('not used');
+      },
+      getLastRunnerForSession: (sessionId: string) =>
+        sessionId === session.id ? 'runner-affinity-1' : undefined,
+      requestBenchmarkCapture: async (input: { runnerId?: string; worktreePath?: string }) => {
+        captureCalls.push({ runnerId: input.runnerId, worktreePath: input.worktreePath });
+        return {
+          type: 'benchmark_capture_result' as const,
+          requestId: 'cap-recover',
+          ok: true,
+          extractedHtml: '<!DOCTYPE html><html><body>recovered-pelican</body></html>',
+          extractedFilePath: 'index.html',
+          screenshots: [],
+          consoleLogs: [],
+          runtimeErrorCount: 0,
+          nonEmptyRender: true,
+          animationDeltaPct: null,
+          durationMs: 120,
+        };
+      },
+    };
+
+    const runner = new BenchmarkRunner({
+      benchmarkStore,
+      benchmarkEventBus,
+      providerStore,
+      runnerHub: runnerHub as never,
+      sessionOrchestrator: {} as never,
+      sessionStore,
+    });
+
+    const { cells } = await runner.captureRunArtifacts(run.id);
+
+    assert.equal(captureCalls.length, 1);
+    assert.equal(captureCalls[0]?.worktreePath, `/scratch/${session.id}`);
+    assert.equal(captureCalls[0]?.runnerId, 'runner-affinity-1');
+    assert.equal(cells[0]?.artifact?.kind, 'html');
+    assert.equal(cells[0]?.artifact?.source, 'worktree_file');
+    assert.equal(cells[0]?.artifact?.filePath, 'index.html');
+    assert.equal(cells[0]?.artifact?.captureStatus, 'captured');
+    assert.equal(cells[0]?.artifact?.htmlContent, '<!DOCTYPE html><html><body>recovered-pelican</body></html>');
+  });
+
   it('supports CLI harness providers (agy/claude/codex/copilot) for LLM-as-a-Judge with attachment fallback', async () => {
     const providerStore = new InMemoryProviderAccountStore('0123456789abcdef0123456789abcdef');
     const attachmentStorage = new InMemoryAttachmentStorage();

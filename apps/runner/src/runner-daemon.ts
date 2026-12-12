@@ -400,6 +400,20 @@ async function getDiskFreeMb(targetPath: string): Promise<number | undefined> {
   return undefined;
 }
 
+async function pathExists(targetPath: string): Promise<boolean> {
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Directory-name sanitization matching the repo-less scratch dir layout. */
+function sanitizeScratchSessionId(sessionId: string): string {
+  return sessionId.replace(/[^a-zA-Z0-9._-]+/g, '_');
+}
+
 /**
  * Main warm pooled runner daemon coordinating WebSocket RPCs, concurrency limits,
  * active-turn cancellation, git worktrees, and scoped terminal sessions.
@@ -951,6 +965,55 @@ export class RunnerDaemon {
     });
   }
 
+  /**
+   * Resolves virtual workspace paths reported by the control plane (e.g.
+   * `/scratch/<sessionId>` for repo-less sessions or
+   * `/workspaces/sessions/<sessionId>` for repo sessions) to the real
+   * directory on this runner's disk under `config.workspacesRoot`.
+   *
+   * Paths that already exist on disk are returned as-is. Mapped paths that do
+   * not exist fall back to the requested path so callers surface the usual
+   * ENOENT/"not found" error instead of a misleading success.
+   */
+  private async resolveBenchmarkWorkspacePath(
+    requestedPath?: string | null,
+    sessionId?: string | null,
+  ): Promise<string | undefined> {
+    const trimmed = requestedPath?.trim();
+    if (!trimmed) {
+      if (!sessionId) return undefined;
+      const scratchDir = path.join(
+        this.config.workspacesRoot,
+        'scratch',
+        sanitizeScratchSessionId(sessionId),
+      );
+      return (await pathExists(scratchDir)) ? scratchDir : undefined;
+    }
+
+    if (await pathExists(trimmed)) {
+      return trimmed;
+    }
+
+    const scratchMatch = /^\/scratch\/([^/]+)$/.exec(trimmed);
+    if (scratchMatch) {
+      const scratchDir = path.join(this.config.workspacesRoot, 'scratch', scratchMatch[1]!);
+      return (await pathExists(scratchDir)) ? scratchDir : trimmed;
+    }
+
+    const sessionsMatch = /^\/workspaces\/sessions\/([^/]+)$/.exec(trimmed);
+    if (sessionsMatch) {
+      try {
+        const mapped = this.worktreeManager.getSessionWorktreePath(sessionsMatch[1]!);
+        if (await pathExists(mapped)) return mapped;
+      } catch {
+        // Invalid session-id segment; fall through to the requested path
+      }
+      return trimmed;
+    }
+
+    return trimmed;
+  }
+
   private async handleBenchmarkVerify(
     message: Extract<ServerToRunnerMessage, { type: 'benchmark_verify' }>,
   ): Promise<void> {
@@ -958,8 +1021,12 @@ export class RunnerDaemon {
     const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
     const args = process.platform === 'win32' ? ['/c', message.command] : ['-c', message.command];
     try {
+      const cwd = await this.resolveBenchmarkWorkspacePath(
+        message.worktreePath,
+        message.sessionId,
+      );
       const res = await execInProcessGroup(shell, args, {
-        cwd: message.worktreePath,
+        cwd,
         timeoutMs: message.timeoutMs ?? 120_000,
         maxOutputBytes: 64 * 1024,
       });
@@ -993,7 +1060,7 @@ export class RunnerDaemon {
     try {
       const result = await runVisualCapture({
         htmlContent: message.htmlContent,
-        worktreePath: message.worktreePath,
+        worktreePath: await this.resolveBenchmarkWorkspacePath(message.worktreePath),
         artifactFilePath: message.artifactFilePath,
         probe: message.probe,
         timeoutMs: message.timeoutMs ?? 30_000,
@@ -1405,8 +1472,11 @@ export class RunnerDaemon {
             resolvedBranchName = wt.branchName;
           } else {
             // Repo-less session: prepare isolated scratch directory under workspacesRoot/scratch/<sessionId>
-            const safeSessionId = message.sessionId.replace(/[^a-zA-Z0-9._-]+/g, '_');
-            const scratchDir = path.join(this.config.workspacesRoot, 'scratch', safeSessionId);
+            const scratchDir = path.join(
+              this.config.workspacesRoot,
+              'scratch',
+              sanitizeScratchSessionId(message.sessionId),
+            );
             await fs.mkdir(scratchDir, { recursive: true });
             resolvedWorktreePath = scratchDir;
             resolvedBranchName = '';
