@@ -142,6 +142,10 @@ export async function executeAgenticCell(
     session.worktreePath ??
     (config.repoId ? `/workspaces/sessions/${session.id}` : null);
 
+  // Pin capture/verify RPCs to the runner that executed the session's turn:
+  // it owns the workspace directory (scratch dirs are runner-local).
+  const sessionRunnerId = runnerHub.getLastRunnerForSession?.(session.id);
+
   if (config.repoId) {
     try {
       const diff = await sessionOrchestrator.getDiff(session.id, {
@@ -175,6 +179,7 @@ export async function executeAgenticCell(
       }
       try {
         const res = await runnerHub.requestBenchmarkVerify({
+          runnerId: sessionRunnerId,
           sessionId: session.id,
           worktreePath: worktreePath!,
           command: config.verifyCommand,
@@ -211,6 +216,7 @@ export async function executeAgenticCell(
     artifactKind: prompt.artifactKind,
     captureProbe: prompt.captureProbe,
     worktreePath,
+    runnerId: sessionRunnerId,
     runnerHub,
     attachmentStorage,
     onCapturing,

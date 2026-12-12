@@ -186,6 +186,12 @@ export interface RunnerDispatcher {
     input: ServerDispatchTurnInput,
     options?: DispatchTurnOptions,
   ): Promise<RunnerTurnResultMessage>;
+  /**
+   * Runner that most recently executed a dispatched turn for this session
+   * (in-memory; resets on server restart). Used to pin benchmark artifact
+   * capture/verify RPCs at the runner that owns the session's workspace.
+   */
+  getLastRunnerForSession?(sessionId: string): string | undefined;
   cancelTurn(params: { sessionId: string; turnId: string; reason?: string }): Promise<boolean>;
   requestDiff(input: ServerRequestDiffInput, timeoutMs?: number): Promise<RunnerDiffResultMessage>;
   requestShipAction(
@@ -542,6 +548,9 @@ export interface RunnerHubOptions {
 
 const WS_OPEN = 1;
 
+/** Max sessions remembered in {@link RunnerHub.sessionRunnerMap} (oldest evicted first). */
+const SESSION_RUNNER_MAP_MAX = 2_000;
+
 function extractRunnerSecret(request: FastifyRequest): string | undefined {
   const headerSecret = request.headers['x-runner-secret'];
   if (typeof headerSecret === 'string' && headerSecret.trim().length > 0) {
@@ -661,6 +670,13 @@ export class RunnerHub implements RunnerDispatcher {
     (event: RunnerTurnEvent) => void | Promise<void>
   >();
   private readonly turnRunnerMap = new Map<string, string>();
+  /**
+   * Bounded in-memory map of `sessionId` -> runner that most recently executed
+   * one of its dispatched turns. Benchmark capture/verify RPCs use it to pin
+   * to the runner owning the session's workspace directory. Resets on server
+   * restart; oldest entries are evicted past {@link SESSION_RUNNER_MAP_MAX}.
+   */
+  private readonly sessionRunnerMap = new Map<string, string>();
   /**
    * Turn ids cancelled via `cancelTurn()`. Late `turn_event` frames for these
    * turns are dropped, late `failed` `turn_result` frames are normalized to
@@ -2556,6 +2572,7 @@ export class RunnerHub implements RunnerDispatcher {
       this.turnEventListeners.set(input.turnId, options.onEvent);
     }
     this.turnRunnerMap.set(input.turnId, runner.info.runnerId);
+    this.rememberSessionRunner(input.sessionId, runner.info.runnerId);
     runner.activeTurns.add(input.turnId);
     runner.info.activeTurnIds = Array.from(runner.activeTurns);
 
@@ -2594,6 +2611,21 @@ export class RunnerHub implements RunnerDispatcher {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  private rememberSessionRunner(sessionId: string, runnerId: string): void {
+    // Delete-then-set so Map insertion order doubles as recency (oldest first).
+    this.sessionRunnerMap.delete(sessionId);
+    this.sessionRunnerMap.set(sessionId, runnerId);
+    while (this.sessionRunnerMap.size > SESSION_RUNNER_MAP_MAX) {
+      const oldest = this.sessionRunnerMap.keys().next();
+      if (oldest.done) break;
+      this.sessionRunnerMap.delete(oldest.value);
+    }
+  }
+
+  getLastRunnerForSession(sessionId: string): string | undefined {
+    return this.sessionRunnerMap.get(sessionId);
   }
 
   async cancelTurn(params: {
@@ -2784,7 +2816,12 @@ export class RunnerHub implements RunnerDispatcher {
     let runner: ConnectedRunner | null = null;
     if (input.runnerId) {
       runner = this.resolveRunner(input.runnerId);
-    } else {
+    }
+    if (!runner) {
+      // No pin (or the pinned runner is offline/gone): prefer any runner with
+      // Playwright so rendering survives workspace-runner restarts and shared
+      // workspace pools; fall back to the least-loaded runner for worktree-only
+      // extraction hops.
       const visualRunners = Array.from(this.runners.values())
         .filter((r) => r.socket.readyState === WS_OPEN && r.info.visualCaptureAvailable)
         .sort((a, b) => {

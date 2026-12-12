@@ -438,6 +438,22 @@ export class BenchmarkRunner {
       if (targetSet && !targetSet.has(cell.id)) continue;
 
       const prompt = promptMap.get(cell.promptId);
+
+      // Recovery path: agentic cells that finished without a stored HTML
+      // artifact (e.g. captured before scratch-workspace path resolution was
+      // fixed) can still be re-extracted from the session's workspace on disk.
+      let worktreePath: string | null | undefined;
+      let runnerId: string | undefined;
+      if (run.mode === 'agentic' && cell.sessionId && !cell.artifact?.htmlContent) {
+        const session = await this.deps.sessionStore.getById(cell.sessionId);
+        worktreePath =
+          session?.worktreePath ??
+          (run.configSnapshot.agenticConfig?.repoId
+            ? `/workspaces/sessions/${cell.sessionId}`
+            : `/scratch/${cell.sessionId}`);
+        runnerId = this.deps.runnerHub.getLastRunnerForSession?.(cell.sessionId);
+      }
+
       const artifact = await captureAndStoreCellArtifact({
         runId,
         cellId: cell.id,
@@ -447,6 +463,8 @@ export class BenchmarkRunner {
         existingFilePath: cell.artifact?.filePath ?? null,
         artifactKind: prompt?.artifactKind,
         captureProbe: prompt?.captureProbe,
+        worktreePath,
+        runnerId,
         runnerHub: this.deps.runnerHub,
         attachmentStorage: this.deps.attachmentStorage,
         onCapturing: async () => {
