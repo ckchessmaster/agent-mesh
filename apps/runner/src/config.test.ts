@@ -195,4 +195,34 @@ describe('loadRunnerConfig', () => {
       publicHosts: ['192.168.20.159', 'chris-pc.ts.net'],
     });
   });
+
+  it('parses RUNNER_AUTO_START defaults and overrides', () => {
+    expect(
+      loadRunnerConfig({ RUNNER_ROLE: 'local' }, { platform: 'win32', isStandalone: true })
+        .autoStart,
+    ).toBe(true);
+    expect(
+      loadRunnerConfig({ RUNNER_ROLE: 'local' }, { platform: 'win32', isStandalone: false })
+        .autoStart,
+    ).toBe(false);
+    expect(
+      loadRunnerConfig({ RUNNER_ROLE: 'pooled' }, { platform: 'win32', isStandalone: true })
+        .autoStart,
+    ).toBe(false);
+    expect(
+      loadRunnerConfig(
+        { RUNNER_ROLE: 'local', RUNNER_AUTO_START: 'false' },
+        { platform: 'win32', isStandalone: true },
+      ).autoStart,
+    ).toBe(false);
+
+    const custom = loadRunnerConfig({
+      RUNNER_AUTO_START: 'true',
+      RUNNER_AUTO_START_TASK_NAME: 'CustomRunnerTask',
+      RUNNER_LOG_FILE: 'C:\\AgentMesh\\runner\\custom.log',
+    });
+    expect(custom.autoStart).toBe(true);
+    expect(custom.autoStartTaskName).toBe('CustomRunnerTask');
+    expect(custom.logFile).toBe('C:\\AgentMesh\\runner\\custom.log');
+  });
 });

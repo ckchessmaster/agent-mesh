@@ -128,9 +128,11 @@ describe('runner self-updater', () => {
       backupPath,
       '--health-ms',
       '50',
+      '--background',
     ]);
     expect(parsed.parentPid).toBe(4242);
     expect(parsed.healthMs).toBe(50);
+    expect(parsed.background).toBe(true);
 
     let pollCount = 0;
     const spawnSpy = vi.fn(() => {
@@ -150,6 +152,7 @@ describe('runner self-updater', () => {
         backupPath,
         '--health-ms',
         '30',
+        '--background',
       ],
       {
         selfExecPath: stagedPath,
@@ -166,6 +169,11 @@ describe('runner self-updater', () => {
     expect(await fs.readFile(targetPath, 'utf8')).toBe('new-v3.6.4');
     expect(await fs.readFile(backupPath, 'utf8')).toBe('old-v3.6.3');
     expect(spawnSpy).toHaveBeenCalledTimes(1);
+    expect(spawnSpy).toHaveBeenCalledWith(
+      targetPath,
+      ['--background'],
+      expect.objectContaining({ detached: true }),
+    );
   });
 
   it('rolls back to .bak and relaunches old runner if new binary crashes during health window', async () => {

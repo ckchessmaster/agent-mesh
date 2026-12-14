@@ -8,6 +8,17 @@ import {
 } from './desktop/index.js';
 import { parseMemoryMcpCliArgs, runMemoryMcpServerStdio } from './memory/index.js';
 import { parseSkillsMcpCliArgs, runSkillsMcpServerStdio } from './skills/index.js';
+import {
+  acquireInstanceLock,
+  ensureWindowsAutostart,
+  getWindowsAutostartStatus,
+  installRotatingFileLogger,
+  installWindowsAutostart,
+  resolveShouldEnableFileLogger,
+  RUNNER_LOCK_FILENAME,
+  RUNNER_LOG_FILENAME,
+  uninstallWindowsAutostart,
+} from './autostart/index.js';
 import { loadEnvFileIfPresent, loadRunnerConfig, type RunnerConfig } from './config.js';
 import { HarnessTurnExecutor } from './harnesses/index.js';
 import { CompanionMonitor } from './health/companion-monitor.js';
@@ -20,6 +31,7 @@ import {
   runApplyUpdateHelper,
 } from './updater/self-updater.js';
 
+export * from './autostart/index.js';
 export * from './config.js';
 export * from './process/kill-tree.js';
 export * from './process/path-resolver.js';
@@ -220,15 +232,61 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
     return;
   }
 
-  if (isStandaloneRunnerBinary()) {
-    void cleanupStaleUpdateArtifacts(path.dirname(process.execPath));
-  }
+  const isStandalone = isStandaloneRunnerBinary();
+  const runnerDir = isStandalone ? path.dirname(process.execPath) : path.resolve('.');
 
   const envCandidates = [
     path.join(path.dirname(process.execPath), '.env'),
     path.resolve('.env'),
   ];
   const loadedEnvPath = loadEnvFileIfPresent(envCandidates);
+  const config = loadRunnerConfig();
+
+  if (argv.includes('--install-autostart')) {
+    const result = await installWindowsAutostart({
+      taskName: config.autoStartTaskName,
+      exePath: process.execPath,
+    });
+    console.log(
+      `[runner] Installed Windows logon autostart task "${result.taskName}" (${result.spec.command} ${result.spec.arguments})`,
+    );
+    process.exit(0);
+    return;
+  }
+
+  if (argv.includes('--uninstall-autostart')) {
+    const result = await uninstallWindowsAutostart({
+      taskName: config.autoStartTaskName,
+    });
+    console.log(
+      result.removed
+        ? `[runner] Removed Windows logon autostart task "${result.taskName}"`
+        : `[runner] Windows logon autostart task "${result.taskName}" was not installed`,
+    );
+    process.exit(0);
+    return;
+  }
+
+  if (argv.includes('--autostart-status')) {
+    const status = await getWindowsAutostartStatus({
+      taskName: config.autoStartTaskName,
+    });
+    console.log(JSON.stringify(status, null, 2));
+    process.exit(0);
+    return;
+  }
+
+  if (
+    resolveShouldEnableFileLogger({
+      argv,
+      logFile: config.logFile,
+      isStandalone,
+    })
+  ) {
+    const logPath = config.logFile ?? path.join(runnerDir, RUNNER_LOG_FILENAME);
+    installRotatingFileLogger({ logPath });
+  }
+
   if (loadedEnvPath) {
     console.log(`[runner] Loaded environment from ${loadedEnvPath}`);
   } else {
@@ -237,9 +295,47 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
     );
   }
 
+  let releaseLock: (() => void) | undefined;
+  if (isStandalone || argv.includes('--background')) {
+    const lockResult = acquireInstanceLock({
+      lockPath: path.join(runnerDir, RUNNER_LOCK_FILENAME),
+      runnerId: config.runnerId,
+    });
+    if (!lockResult.acquired) {
+      console.log(
+        `[runner] Another runner instance is already running (pid=${lockResult.existing.pid}, runnerId=${lockResult.existing.runnerId}, lock=${lockResult.lockPath}); exiting.`,
+      );
+      process.exit(0);
+      return;
+    }
+    releaseLock = lockResult.release;
+    process.on('exit', () => {
+      releaseLock?.();
+    });
+  }
+
+  if (isStandalone) {
+    void cleanupStaleUpdateArtifacts(path.dirname(process.execPath));
+  }
+
   await hydrateProcessPathFromWindowsRegistry(process.env);
 
-  const config = loadRunnerConfig();
+  if (config.autoStart && process.platform === 'win32') {
+    const autostartResult = await ensureWindowsAutostart({
+      taskName: config.autoStartTaskName,
+      exePath: process.execPath,
+    });
+    if (autostartResult.action === 'installed' || autostartResult.action === 'updated') {
+      console.log(
+        `[runner] Windows logon autostart task "${autostartResult.taskName}" ${autostartResult.action}.`,
+      );
+    } else if (autostartResult.action === 'failed') {
+      console.warn(
+        `[runner] Failed to reconcile Windows logon autostart task "${autostartResult.taskName}": ${autostartResult.error}`,
+      );
+    }
+  }
+
   const runtime = createRunnerRuntime(config);
 
   let shuttingDown = false;
@@ -250,6 +346,7 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
     shuttingDown = true;
     console.log(`[runner] Received ${signal}, shutting down runner "${config.runnerId}"...`);
     void runtime.stop().finally(() => {
+      releaseLock?.();
       process.exit(0);
     });
   };
