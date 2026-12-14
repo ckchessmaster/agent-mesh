@@ -21,6 +21,27 @@ export interface StagedMcpConfig {
   cleanup: () => Promise<void>;
 }
 
+export const PLAN_MODE_ALLOWED_MCP_SERVERS = [
+  'agentmesh-memory',
+  'agentmesh-skills',
+] as const;
+
+/**
+ * Returns the subset of staged MCP server names that are safe and expected
+ * to run without interactive approval in read-only Plan Mode (`grill_me` / `interactive`).
+ * Intentionally excludes computer-use servers (`playwright`, `agentmesh-desktop`).
+ */
+export function getPlanModeAllowedMcpServers(
+  mcpConfig?: Pick<StagedMcpConfig, 'servers'> | null,
+): string[] {
+  if (!mcpConfig?.servers) {
+    return [];
+  }
+  return PLAN_MODE_ALLOWED_MCP_SERVERS.filter((name) =>
+    Object.prototype.hasOwnProperty.call(mcpConfig.servers, name),
+  );
+}
+
 export interface ResolveDesktopMcpCommandOptions {
   allowVisionFallback?: boolean;
   execPath?: string;
