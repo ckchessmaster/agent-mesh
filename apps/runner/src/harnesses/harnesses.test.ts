@@ -1168,7 +1168,7 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       });
       expect(copilotPlan.args).toContain('--mode');
       expect(copilotPlan.args).toContain('plan');
-      expect(copilotPlan.args).not.toContain('--allow-all-tools');
+      expect(copilotPlan.args).toContain('--allow-all-tools');
       expect(copilotPlan.args).not.toContain('--autopilot');
 
       const claudePlan = await executor.getAdapter('claude').buildInvocation({
@@ -3155,5 +3155,128 @@ process.exit(1);
     expect(res.error).toContain('Chris Desktop');
     expect(res.error).toContain('chris-personal');
     expect(res.error).toContain('copilot update');
+  });
+
+  it('classifies "API Error: 503" with colon as 503 service_unavailable and caps Claude SDK retries', async () => {
+    const classified = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: 'API Error: 503 The model server (titanium) is offline',
+      stdout: '',
+    });
+    expect(classified).toMatchObject({
+      errorCode: 'service_unavailable',
+      httpStatus: 503,
+      retryable: true,
+    });
+
+    const executor = new HarnessTurnExecutor({ stateRoot: stateDir });
+    const claudeInv = await executor.getAdapter('claude').buildInvocation({
+      request: makeTurnRequest(worktreeDir, { harness: 'claude', mode: 'autopilot' }),
+      prompt: 'hi',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+    expect(claudeInv.env.ANTHROPIC_MAX_RETRIES).toBe('1');
+    expect(claudeInv.env.CLAUDE_CODE_MAX_RETRIES).toBe('1');
+  });
+
+  it('strips inherited NODE_ENV=production from subprocess env while honoring explicit request.env.NODE_ENV', async () => {
+    const captureEnvPath = path.join(rootDir, 'captured-node-env.json');
+    const stub = await writeStubCli(
+      binDir,
+      'capture-node-env',
+      `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(captureEnvPath)}, JSON.stringify({ nodeEnv: process.env.NODE_ENV ?? null }));
+      process.stdout.write(JSON.stringify({ type: 'result', result: 'ok' }) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stub },
+      baseEnv: { ...process.env, NODE_ENV: 'production' },
+    });
+
+    await executor.executeTurn(
+      makeTurnRequest(worktreeDir, { harness: 'claude' }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(JSON.parse(await fs.readFile(captureEnvPath, 'utf8')).nodeEnv).toBeNull();
+
+    await executor.executeTurn(
+      makeTurnRequest(worktreeDir, { harness: 'claude', env: { NODE_ENV: 'development' } }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(JSON.parse(await fs.readFile(captureEnvPath, 'utf8')).nodeEnv).toBe('development');
+  });
+
+  it('parses Copilot CLI assistant.message outputTokens and session.usage_checkpoint prompt_tokens', async () => {
+    const stubCopilot = await writeStubCli(
+      binDir,
+      'copilot-usage-checkpoint',
+      `
+      const events = [
+        { type: 'session.start', data: { sessionId: 'cop-usage-1' } },
+        { type: 'assistant.message_delta', data: { deltaContent: 'ok' } },
+        { type: 'assistant.message', data: { messageId: 'msg-1', content: 'ok', outputTokens: 41 } },
+        {
+          type: 'session.usage_checkpoint',
+          data: {
+            totalPremiumRequests: 0.33,
+            promptCacheBreakState: [
+              {
+                conversation: 'main',
+                lastActiveModel: 'claude-haiku-4.5',
+                models: {
+                  'claude-haiku-4.5': {
+                    model_call_id: 'call-1',
+                    prompt_tokens: 21176,
+                    cache_read: 5000,
+                    cache_write: 16176,
+                  },
+                },
+              },
+            ],
+          },
+        },
+        { type: 'result', sessionId: 'cop-usage-1', exitCode: 0, usage: { premiumRequests: 0.33 } },
+      ];
+      for (const ev of events) {
+        process.stdout.write(JSON.stringify(ev) + '\\n');
+      }
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { copilot: stubCopilot },
+    });
+    const events: RunnerTurnEvent[] = [];
+    const res = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, { harness: 'copilot', model: 'claude-haiku-4.5' }),
+      (ev) => events.push(ev),
+      new AbortController().signal,
+    );
+
+    expect(res.status).toBe('completed');
+    expect(res.usage).toMatchObject({
+      inputTokens: 21176,
+      outputTokens: 41,
+      cacheReadTokens: 5000,
+      cacheWriteTokens: 16176,
+      contextTokens: 21176,
+    });
+    const usageEv = events.find((e) => e.type === 'usage_recorded');
+    expect(usageEv).toMatchObject({
+      type: 'usage_recorded',
+      inputTokens: 21176,
+      outputTokens: 41,
+    });
   });
 });

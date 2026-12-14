@@ -19,10 +19,10 @@ export function registerHealthRoutes(app: FastifyInstance, deps: HealthRouteDeps
     uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
   });
 
-  app.get('/healthz', livenessHandler);
-  app.get('/health', livenessHandler);
+  app.get('/healthz', { logLevel: 'silent' }, livenessHandler);
+  app.get('/health', { logLevel: 'silent' }, livenessHandler);
 
-  app.get('/readyz', async (_request, reply) => {
+  app.get('/readyz', { logLevel: 'silent' }, async (_request, reply) => {
     const dbOk = deps.pool ? await checkDbHealth(deps.pool) : true;
     const storageHealth = await deps.attachmentStorage.healthCheck();
 

@@ -306,7 +306,7 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
         args.push('--max-autopilot-continues', String(request.maxAutopilotContinues));
       }
     } else {
-      args.push('--mode', 'plan');
+      args.push('--mode', 'plan', '--allow-all-tools');
     }
 
     if (mcpConfig?.copilotConfigPath) {
@@ -348,6 +348,12 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
     let lastStepContextTokens: number | null = null;
     let reportedContextWindowTokens: number | null = null;
     let emittedUsage = false;
+    let accumulatedInputTokens = 0;
+    let accumulatedOutputTokens = 0;
+    let accumulatedCacheReadTokens = 0;
+    let accumulatedCacheWriteTokens = 0;
+    const seenOutputMessageIds = new Set<string>();
+    const seenCheckpointCallIds = new Set<string>();
     let errorMessage: string | null = null;
     let sawStepDeltas = false;
     let sawAnyTool = false;
@@ -498,6 +504,28 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
       latestUsage = usage;
     };
 
+    const syncAccumulatedUsage = () => {
+      if (
+        accumulatedInputTokens === 0 &&
+        accumulatedOutputTokens === 0 &&
+        accumulatedCacheReadTokens === 0 &&
+        accumulatedCacheWriteTokens === 0
+      ) {
+        return;
+      }
+      latestUsage = {
+        inputTokens: accumulatedInputTokens,
+        outputTokens: accumulatedOutputTokens,
+        cacheReadTokens: accumulatedCacheReadTokens,
+        cacheWriteTokens: accumulatedCacheWriteTokens,
+        estimatedCostUsd: latestUsage?.estimatedCostUsd ?? 0,
+        ...(lastStepContextTokens !== null ? { contextTokens: lastStepContextTokens } : {}),
+        ...(reportedContextWindowTokens !== null
+          ? { contextWindowTokens: reportedContextWindowTokens }
+          : {}),
+      };
+    };
+
     return {
       feedStdoutLine(rawLine: string) {
         const trimmed = rawLine.trim();
@@ -588,6 +616,60 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
           commitCurrentStep();
           if (data.usage ?? root.usage) {
             recordUsage(data.usage ?? root.usage, { isStep: true });
+          } else {
+            const stepOutTokens = Math.floor(
+              asNumber(data.outputTokens ?? data.output_tokens ?? root.outputTokens ?? root.output_tokens),
+            );
+            if (stepOutTokens > 0) {
+              const dedupeKey =
+                asString(data.messageId) ?? asString(data.apiCallId) ?? asString(root.id);
+              if (!dedupeKey || !seenOutputMessageIds.has(dedupeKey)) {
+                if (dedupeKey) seenOutputMessageIds.add(dedupeKey);
+                accumulatedOutputTokens += stepOutTokens;
+                syncAccumulatedUsage();
+              }
+            }
+          }
+          return;
+        }
+
+        if (type === 'session.usage_checkpoint') {
+          const breakStates = data.promptCacheBreakState;
+          if (Array.isArray(breakStates)) {
+            for (const entry of breakStates) {
+              const entryRec = asRecord(entry);
+              const modelsRec = asRecord(entryRec?.models);
+              if (!modelsRec) continue;
+              for (const [modelKey, rawModel] of Object.entries(modelsRec)) {
+                const modelRec = asRecord(rawModel);
+                if (!modelRec) continue;
+                const callKey =
+                  asString(modelRec.model_call_id) ??
+                  asString(modelRec.request_id) ??
+                  `${modelKey}:${asString(modelRec.completed_at) ?? ''}`;
+                if (seenCheckpointCallIds.has(callKey)) continue;
+                seenCheckpointCallIds.add(callKey);
+
+                const promptTokens = Math.floor(
+                  asNumber(modelRec.prompt_tokens ?? modelRec.input_tokens ?? modelRec.inputTokens),
+                );
+                const cacheRead = Math.floor(
+                  asNumber(modelRec.cache_read ?? modelRec.cache_read_tokens ?? modelRec.cacheReadTokens),
+                );
+                const cacheWrite = Math.floor(
+                  asNumber(modelRec.cache_write ?? modelRec.cache_write_tokens ?? modelRec.cacheWriteTokens),
+                );
+                if (promptTokens > 0 || cacheRead > 0 || cacheWrite > 0) {
+                  accumulatedInputTokens += promptTokens;
+                  accumulatedCacheReadTokens += cacheRead;
+                  accumulatedCacheWriteTokens += cacheWrite;
+                  if (promptTokens > 0) {
+                    lastStepContextTokens = promptTokens;
+                  }
+                  syncAccumulatedUsage();
+                }
+              }
+            }
           }
           return;
         }
@@ -698,6 +780,8 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
         if (type === 'result' || type === 'session.usage' || type === 'usage') {
           if (data.usage ?? root.usage ?? root.inputTokens ?? root.input_tokens ?? data.inputTokens ?? data.input_tokens) {
             recordUsage(data.usage ?? root.usage ?? data, { isStep: false });
+          }
+          if (latestUsage) {
             emitUsageOnce();
           }
           const content =

@@ -45,8 +45,10 @@ describe('buildHandoffBriefMarkdown', () => {
     expect(utf8ByteLength(md)).toBeLessThanOrEqual(MAX_HANDOFF_BYTES);
   });
 
-  it('stays strictly under 4KB even with huge spec, git status, and many multi-byte turns', () => {
-    const hugeBlock = '🚀 Detailed technical specification line. '.repeat(300);
+  it('stays strictly under MAX_HANDOFF_BYTES (32KB), preserves Markdown newlines, and trims older turns first', () => {
+    const hugeBlock = '🚀 Detailed technical specification line. '.repeat(400);
+    const latestAssistantContent =
+      '## Audit Findings\n\n1. Finding A\n2. Finding B\n\n' + 'detail '.repeat(600);
     const md = buildHandoffBriefMarkdown({
       sessionId: 'sess_big',
       sessionTitle: 'Large refactor with unicode — 日本語',
@@ -60,20 +62,33 @@ describe('buildHandoffBriefMarkdown', () => {
       gitBranch: 'refactor/routing-v3',
       gitBaseBranch: 'main',
       gitStatusShort: Array.from({ length: 120 }, (_, i) => ` M src/file_${i}.ts`).join('\n'),
-      recentTurns: Array.from({ length: 12 }, (_, i) => ({
-        role: i % 2 === 0 ? ('user' as const) : ('assistant' as const),
-        harness: i % 2 === 0 ? null : ('agy' as const),
-        content: `Turn ${i}: ${'explanation '.repeat(80)}`,
-      })),
+      recentTurns: [
+        ...Array.from({ length: 8 }, (_, i) => ({
+          role: i % 2 === 0 ? ('user' as const) : ('assistant' as const),
+          harness: i % 2 === 0 ? null : ('agy' as const),
+          content: `Older turn ${i}: ${'explanation '.repeat(250)}`,
+        })),
+        {
+          role: 'assistant' as const,
+          harness: 'agy' as const,
+          content: latestAssistantContent,
+        },
+        {
+          role: 'user' as const,
+          content: '1. do high and medium\n2. recommended',
+        },
+      ],
       phaseInstructions: 'Fix failing Vitest suite and re-run typecheck.',
     });
 
     expect(utf8ByteLength(md)).toBeLessThanOrEqual(MAX_HANDOFF_BYTES);
     expect(md).toContain('## Goal');
+    expect(md).toContain('## Audit Findings\n\n1. Finding A\n2. Finding B');
+    expect(md).toContain('1. do high and medium\n2. recommended');
     expect(md).toContain('Fix failing Vitest suite');
   });
 
-  it('respects a custom tighter maxBytes budget and clamps maxBytes above 4096', () => {
+  it('respects a custom tighter maxBytes budget and clamps maxBytes above 32768', () => {
     const tight = buildHandoffBriefMarkdown({
       sessionId: 'sess_tight',
       sessionTitle: 'Tight budget check',

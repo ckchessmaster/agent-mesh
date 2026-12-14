@@ -140,6 +140,8 @@ runner:
       - "temporal"
       - "monitoring"
     lokiUrl: "http://loki-gateway.monitoring.svc.cluster.local"
+    # Optional Loki multi-tenant org ID sent via `X-Scope-OrgID` (leave empty for single-tenant Loki)
+    lokiTenantId: ""
     prometheusUrl: "http://prometheus-operated.monitoring.svc.cluster.local:9090"
   # Extra plain environment variables injected into the runner container
   env: {}

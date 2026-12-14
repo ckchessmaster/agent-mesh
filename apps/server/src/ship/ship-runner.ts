@@ -43,6 +43,8 @@ export interface StartShipOptions extends Partial<ShipPolicy> {
   prTitle?: string;
   prBody?: string;
   commitMessage?: string;
+  /** When true, return the newly persisted `pushing` ShipRun immediately and execute push/PR creation asynchronously. */
+  asyncDispatch?: boolean;
 }
 
 export interface ShipRunnerLogger {
@@ -578,6 +580,7 @@ export class ShipRunner {
 
       const shipRunId = randomUUID();
       this.tickingRunIds.add(shipRunId);
+      let handedOffAsync = false;
       try {
         const created = await this.deps.shipStore.create({
           id: shipRunId,
@@ -591,6 +594,38 @@ export class ShipRunner {
         this.emitShipUpdated(created, 'Committing, pushing branch, and opening pull request...');
 
         const worktreePath = session.worktreePath?.trim() || `/workspaces/sessions/${session.id}`;
+        if (opts.asyncDispatch) {
+          handedOffAsync = true;
+          void this.executePushAndOpenPr(
+            created,
+            session,
+            repo,
+            effectivePolicy,
+            worktreePath,
+            opts,
+          )
+            .catch(async (err) => {
+              const message = err instanceof Error ? err.message : String(err);
+              this.deps.logger?.error?.('Async ship push/PR execution failed', {
+                shipRunId: created.id,
+                sessionId: session.id,
+                error: message,
+              });
+              try {
+                const latest = (await this.deps.shipStore.getById(created.id)) ?? created;
+                if (isActiveShipRunStatus(latest.status)) {
+                  await this.failRun(latest, session, message);
+                }
+              } catch {
+                // Best-effort failure transition
+              }
+            })
+            .finally(() => {
+              this.tickingRunIds.delete(shipRunId);
+            });
+          return created;
+        }
+
         return await this.executePushAndOpenPr(
           created,
           session,
@@ -600,7 +635,9 @@ export class ShipRunner {
           opts,
         );
       } finally {
-        this.tickingRunIds.delete(shipRunId);
+        if (!handedOffAsync) {
+          this.tickingRunIds.delete(shipRunId);
+        }
       }
     } finally {
       this.startingSessionIds.delete(sessionId);

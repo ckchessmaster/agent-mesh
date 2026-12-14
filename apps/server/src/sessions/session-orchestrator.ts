@@ -3565,10 +3565,12 @@ export class SessionOrchestrator {
       .filter((s): s is string => Boolean(s && s.trim().length > 0))
       .join('\n\n');
 
+    const firstUserMessage = messages.find((m) => m.role === 'user' && m.content.trim().length > 0);
+
     return buildHandoffBriefMarkdown({
       sessionId: session.id,
       sessionTitle: session.title,
-      goal: session.title,
+      goal: firstUserMessage?.content.trim() || session.title,
       phase: session.phase,
       mode: session.mode,
       fromHarness,
@@ -3577,7 +3579,7 @@ export class SessionOrchestrator {
       specExcerpt: specExcerpt || undefined,
       gitBranch: session.branchName ?? undefined,
       gitBaseBranch: baseBranch,
-      recentTurns: messages.slice(-6).map((m) => ({
+      recentTurns: messages.slice(-8).map((m) => ({
         role: m.role,
         content: m.content,
         timestamp: m.createdAt,

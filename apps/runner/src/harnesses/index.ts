@@ -779,8 +779,8 @@ export class HarnessTurnExecutor implements TurnExecutor {
       ? buildHomelabContextPrompt({
           homelabContextEnabled: true,
           allowedNamespaces: req.homelabNamespaces ?? [],
-          lokiUrl: this.baseEnv.LOKI_URL,
-          prometheusUrl: this.baseEnv.PROMETHEUS_URL,
+          lokiUrl: this.baseEnv.HOMELAB_LOKI_URL ?? this.baseEnv.LOKI_URL,
+          prometheusUrl: this.baseEnv.HOMELAB_PROMETHEUS_URL ?? this.baseEnv.PROMETHEUS_URL,
         })
       : '';
     const promptPrefixNotes = [computerUseNote, memoryNote, skillsNote, homelabNote]
@@ -813,6 +813,12 @@ export class HarnessTurnExecutor implements TurnExecutor {
     const binaryDir =
       hasCommandPrefix && discoveredBinary ? getBinaryDir(discoveredBinary) : undefined;
 
+    // Strip inherited NODE_ENV (e.g. NODE_ENV=production from Dockerfile.runner) so agent
+    // subprocesses running `npm install` / `npm ci` include devDependencies by default.
+    // Explicit `request.env.NODE_ENV` is still honored by each adapter.
+    const adapterBaseEnv: NodeJS.ProcessEnv = { ...this.baseEnv };
+    delete adapterBaseEnv.NODE_ENV;
+
     let rawInvocation: HarnessInvocation;
     let invocation: HarnessInvocation;
     try {
@@ -821,7 +827,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
         prompt: composedPrompt,
         stagedAttachments,
         stateRoot: this.stateRoot,
-        baseEnv: this.baseEnv,
+        baseEnv: adapterBaseEnv,
         binaryOverride: hasCommandPrefix ? undefined : discoveredBinary,
         mcpConfig,
       });

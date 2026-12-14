@@ -3,9 +3,21 @@ import { EventEmitter } from 'node:events';
 import type { RunnerToServerMessage, ServerToRunnerMessage } from '@agentmesh/shared';
 import { describe, expect, it, vi } from 'vitest';
 import type { WebSocket } from 'ws';
-import { buildApp } from './app.js';
+import { buildApp, redactSensitiveUrl } from './app.js';
 import { loadConfig } from './config.js';
 import { InMemoryPushSubscriptionStore, WebPushService } from './notifications/webpush.js';
+
+describe('redactSensitiveUrl', () => {
+  it('redacts OIDC JWT query tokens while preserving path and non-sensitive query params', () => {
+    expect(
+      redactSensitiveUrl('/api/sessions/abc-123/stream?token=eyJhbGciOiJSUzI1NiJ9.payload.sig&lastEventId=42'),
+    ).toBe('/api/sessions/abc-123/stream?token=[REDACTED]&lastEventId=42');
+    expect(
+      redactSensitiveUrl('/api/providers/status?refreshBalance=true&api_key=secret123'),
+    ).toBe('/api/providers/status?refreshBalance=true&api_key=[REDACTED]');
+    expect(redactSensitiveUrl('/api/sessions/abc-123')).toBe('/api/sessions/abc-123');
+  });
+});
 
 class MockRunnerSocket extends EventEmitter {
   readyState = 1;

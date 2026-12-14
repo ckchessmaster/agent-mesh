@@ -215,10 +215,38 @@ declare module 'fastify' {
   }
 }
 
+const SENSITIVE_QUERY_PARAM_RE =
+  /([?&](?:token|access_token|auth_token|api_key)=)[^&]*/gi;
+
+export function redactSensitiveUrl(url: string): string {
+  return url.replace(SENSITIVE_QUERY_PARAM_RE, '$1[REDACTED]');
+}
+
+export function createDefaultServerLoggerOptions(): FastifyServerOptions['logger'] {
+  return {
+    redact: {
+      paths: ['req.headers.authorization', 'req.headers.cookie'],
+      censor: '[REDACTED]',
+    },
+    serializers: {
+      req(request) {
+        return {
+          method: request.method,
+          url: typeof request.url === 'string' ? redactSensitiveUrl(request.url) : request.url,
+          hostname: request.hostname,
+          remoteAddress: request.ip,
+        };
+      },
+    },
+  };
+}
+
 export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInstance> {
   const config = deps.config ?? loadConfig();
   const app = Fastify({
-    logger: deps.logger ?? (config.nodeEnv !== 'test'),
+    logger:
+      deps.logger ??
+      (config.nodeEnv !== 'test' ? createDefaultServerLoggerOptions() : false),
   });
 
   const attachmentStorage = deps.attachmentStorage ?? createAttachmentStorage(config);

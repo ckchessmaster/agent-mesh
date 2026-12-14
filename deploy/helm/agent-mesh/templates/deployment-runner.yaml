@@ -94,6 +94,10 @@ spec:
             - name: HOMELAB_LOKI_URL
               value: {{ .Values.runner.homelab.lokiUrl | quote }}
             {{- end }}
+            {{- if .Values.runner.homelab.lokiTenantId }}
+            - name: HOMELAB_LOKI_TENANT_ID
+              value: {{ .Values.runner.homelab.lokiTenantId | quote }}
+            {{- end }}
             {{- if .Values.runner.homelab.prometheusUrl }}
             - name: HOMELAB_PROMETHEUS_URL
               value: {{ .Values.runner.homelab.prometheusUrl | quote }}
