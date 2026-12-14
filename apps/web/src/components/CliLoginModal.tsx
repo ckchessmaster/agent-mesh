@@ -288,6 +288,7 @@ export function CliLoginModal({
   const [fallbackOutput, setFallbackOutput] = useState<string>(
     initialState?.output ? stripAnsi(initialState.output) : '',
   );
+  const [hasOutput, setHasOutput] = useState<boolean>(Boolean(initialState?.output));
   const [xtermReady, setXtermReady] = useState(false);
   const [exitCode, setExitCode] = useState<number | null>(initialState?.exitCode ?? null);
   const [exitSignal, setExitSignal] = useState<string | null>(initialState?.exitSignal ?? null);
@@ -360,6 +361,7 @@ export function CliLoginModal({
     if (typeof window === 'undefined' || !xtermHostRef.current) return;
     let disposed = false;
     let resizeObserver: ResizeObserver | null = null;
+    let rafId: number | null = null;
 
     void (async () => {
       try {
@@ -394,7 +396,7 @@ export function CliLoginModal({
         try {
           fitAddon.fit();
         } catch {
-          // ignore initial fit if container is hidden
+          // ignore initial fit if container is not yet laid out
         }
 
         term.onData((data) => {
@@ -415,6 +417,18 @@ export function CliLoginModal({
         sendResize(term.cols, term.rows);
         term.focus();
 
+        if (typeof requestAnimationFrame !== 'undefined') {
+          rafId = requestAnimationFrame(() => {
+            if (disposed) return;
+            try {
+              fitAddon.fit();
+              sendResize(term.cols, term.rows);
+            } catch {
+              // ignore resize errors during modal transition
+            }
+          });
+        }
+
         if (typeof ResizeObserver !== 'undefined') {
           resizeObserver = new ResizeObserver(() => {
             try {
@@ -433,6 +447,9 @@ export function CliLoginModal({
 
     return () => {
       disposed = true;
+      if (rafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+        cancelAnimationFrame(rafId);
+      }
       resizeObserver?.disconnect();
       if (xtermInstanceRef.current) {
         xtermInstanceRef.current.dispose();
@@ -445,11 +462,13 @@ export function CliLoginModal({
 
   useEffect(() => {
     let active = true;
+    let openRafId: number | null = null;
     rawBufferRef.current = '';
     pendingWritesRef.current = [];
     xtermInstanceRef.current?.reset();
     setStatus('connecting');
     setFallbackOutput('');
+    setHasOutput(false);
     setExitCode(null);
     setExitSignal(null);
     setErrorMessage(null);
@@ -481,7 +500,8 @@ export function CliLoginModal({
     ws.onopen = () => {
       if (!active) return;
       setStatus('running');
-      if (xtermInstanceRef.current) {
+      const syncTerminalSize = () => {
+        if (!active || !xtermInstanceRef.current) return;
         try {
           fitAddonRef.current?.fit();
         } catch {
@@ -489,6 +509,10 @@ export function CliLoginModal({
         }
         sendResize(xtermInstanceRef.current.cols, xtermInstanceRef.current.rows);
         xtermInstanceRef.current.focus();
+      };
+      syncTerminalSize();
+      if (typeof requestAnimationFrame !== 'undefined') {
+        openRafId = requestAnimationFrame(syncTerminalSize);
       }
     };
 
@@ -499,6 +523,9 @@ export function CliLoginModal({
       if (!frame) return;
 
       if (frame.type === 'output') {
+        if (frame.data.length > 0) {
+          setHasOutput(true);
+        }
         if (xtermInstanceRef.current) {
           xtermInstanceRef.current.write(frame.data);
         } else {
@@ -551,6 +578,9 @@ export function CliLoginModal({
 
     return () => {
       active = false;
+      if (openRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+        cancelAnimationFrame(openRafId);
+      }
       if (wsRef.current === ws) {
         wsRef.current = null;
       }
@@ -789,14 +819,19 @@ export function CliLoginModal({
             onClick={() => xtermInstanceRef.current?.focus()}
             className="relative h-[34dvh] min-h-[200px] w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-zinc-950 p-2 sm:h-[44vh] sm:min-h-[280px]"
           >
-            <div
-              ref={xtermHostRef}
-              className={`h-full w-full ${xtermReady ? 'block' : 'hidden'}`}
-            />
+            <div ref={xtermHostRef} data-testid="cli-login-xterm-host" className="h-full w-full" />
+            {xtermReady && status === 'running' && !hasOutput && (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                <span className="inline-flex items-center gap-2 rounded-lg bg-zinc-900/80 px-3 py-1.5 font-mono text-xs text-zinc-400">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Waiting for CLI output...
+                </span>
+              </div>
+            )}
             {!xtermReady && (
               <pre
                 ref={fallbackPreRef}
-                className="h-full w-full overflow-auto whitespace-pre-wrap break-words p-1 font-mono text-[12px] leading-relaxed text-zinc-100"
+                className="absolute inset-0 z-10 h-full w-full overflow-auto whitespace-pre-wrap break-words bg-zinc-950 p-3 font-mono text-[12px] leading-relaxed text-zinc-100"
               >
                 {fallbackOutput ||
                   (status === 'connecting'

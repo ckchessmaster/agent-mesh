@@ -166,6 +166,32 @@ describe('CLI auth status, model discovery & interactive login specs', () => {
     expect(statAfter).toBeNull();
   });
 
+  it('buildCliLoginLaunchSpec strips ANTIGRAVITY_OAUTH_TOKEN from Auth Vault and baseEnv for agy login and reauthenticate', async () => {
+    // Seed an Auth Vault bundle containing an existing agy token
+    const vaultScopeDir = getAuthVaultScopeDir(stateDir, 'harness', 'agy');
+    const vaultHome = path.join(vaultScopeDir, 'home');
+    const vaultTokenPath = path.join(vaultHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    await fs.mkdir(path.dirname(vaultTokenPath), { recursive: true });
+    await fs.writeFile(vaultTokenPath, 'stale-vault-token');
+
+    const freshLoginSpec = await buildCliLoginLaunchSpec({
+      harness: 'agy',
+      stateRoot: stateDir,
+      baseEnv: { ANTIGRAVITY_OAUTH_TOKEN: 'stale-env-token' },
+    });
+    expect(freshLoginSpec.env.ANTIGRAVITY_OAUTH_TOKEN).toBeUndefined();
+
+    const reauthSpec = await buildCliLoginLaunchSpec({
+      harness: 'agy',
+      reauthenticate: true,
+      stateRoot: stateDir,
+      baseEnv: { ANTIGRAVITY_OAUTH_TOKEN: 'stale-env-token' },
+    });
+    expect(reauthSpec.env.ANTIGRAVITY_OAUTH_TOKEN).toBeUndefined();
+    const tokenExistsAfterReauth = await fs.stat(vaultTokenPath).catch(() => null);
+    expect(tokenExistsAfterReauth).toBeNull();
+  });
+
   it('syncCliAuthState copies auth dirs while skipping antigravity-cli/{log,crashes,cache} and safely no-ops on missing source', async () => {
     await fs.mkdir(path.join(fakeHomeDir, '.gemini', 'antigravity-cli', 'log'), { recursive: true });
     await fs.mkdir(path.join(fakeHomeDir, '.gemini', 'antigravity-cli', 'crashes'), { recursive: true });

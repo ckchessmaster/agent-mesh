@@ -1141,6 +1141,9 @@ describe('UI component render checks', () => {
     expect(html).toContain('Ctrl+C');
     expect(html).toContain('Restart');
     expect(html).toContain('Done');
+    // xterm host must never be hidden (display: none breaks xterm.js cell measurement & fit)
+    expect(html).toMatch(/data-testid="cli-login-xterm-host"[^>]*class="h-full w-full"/);
+    expect(html).not.toMatch(/data-testid="cli-login-xterm-host"[^>]*\bhidden\b/);
   });
 
   it('renders ProviderFormModal with discovered model picker and requiresAuth sign-in prompt', () => {

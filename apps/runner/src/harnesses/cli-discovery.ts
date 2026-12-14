@@ -398,6 +398,7 @@ export async function buildCliLoginLaunchSpec(
 
   switch (options.harness) {
     case 'agy': {
+      delete env.ANTIGRAVITY_OAUTH_TOKEN;
       if (options.reauthenticate) {
         const home = env.HOME || env.USERPROFILE || os.homedir();
         const xdg = env.XDG_CONFIG_HOME || path.join(home, '.config');

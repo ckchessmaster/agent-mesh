@@ -136,4 +136,35 @@ describe('TerminalManager PTY & fallback support', () => {
     expect(output).toContain('INIT=80x24');
     expect(output).toContain('RESIZED=132x42');
   });
+
+  it('normalizes empty or dumb TERM to xterm-256color', async () => {
+    const runWithTerm = (termValue: string) =>
+      new Promise<string>((resolve) => {
+        let output = '';
+        void manager.open(
+          {
+            terminalId: `term-${termValue || 'empty'}`,
+            sessionId: 'sess-term',
+            cwd: rootDir,
+            command: process.execPath,
+            args: ['-e', 'console.log("TERM=" + process.env.TERM);'],
+            env: {
+              PATH: process.env.PATH,
+              HOME: process.env.HOME ?? rootDir,
+              TERM: termValue,
+            },
+          },
+          {
+            onOutput: (_tid, _sid, data) => {
+              output += data;
+            },
+            onExit: () => resolve(output),
+          },
+        );
+      });
+
+    expect(await runWithTerm('')).toContain('TERM=xterm-256color');
+    expect(await runWithTerm('dumb')).toContain('TERM=xterm-256color');
+    expect(await runWithTerm('xterm-kitty')).toContain('TERM=xterm-kitty');
+  });
 });

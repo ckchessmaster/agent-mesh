@@ -285,9 +285,10 @@ export class TerminalManager {
     const targetCommand = options.command ?? options.shell ?? this.defaultShell;
     const targetArgs = options.args ?? [];
     const baseEnv = options.env ? { ...options.env } : { ...process.env };
+    const rawTerm = baseEnv.TERM?.trim();
     const env: NodeJS.ProcessEnv = {
       ...baseEnv,
-      TERM: baseEnv.TERM ?? 'xterm-256color',
+      TERM: !rawTerm || rawTerm === 'dumb' ? 'xterm-256color' : rawTerm,
       COLUMNS: String(options.cols ?? 120),
       LINES: String(options.rows ?? 32),
     };
