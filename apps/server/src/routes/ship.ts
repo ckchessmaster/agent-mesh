@@ -49,7 +49,10 @@ export function registerShipRoutes(app: FastifyInstance, deps: ShipRoutesDeps): 
       prBody: raw.prBody ?? raw.body,
     };
     try {
-      const shipRun = await deps.shipRunner.startShip(request.params.id, parsed);
+      const shipRun = await deps.shipRunner.startShip(request.params.id, {
+        ...parsed,
+        asyncDispatch: true,
+      });
       return reply.code(201).send({ shipRun });
     } catch (err) {
       if (err instanceof SessionNotFoundError || err instanceof RepoNotFoundError) {

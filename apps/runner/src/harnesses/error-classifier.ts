@@ -59,7 +59,7 @@ function extractHttpStatus(text: string): number | null {
   const patterns = [
     /\bhttp(?:\s+status)?\s*[:/]?\s*(401|402|403|408|429|500|502|503|504|529)\b/i,
     /\bstatus(?:\s+code)?\s*[:=]?\s*(401|402|403|408|429|500|502|503|504|529)\b/i,
-    /\berror\s+(401|402|403|429|500|502|503|504|529)\b/i,
+    /\berror\s*[:=]?\s*(401|402|403|429|500|502|503|504|529)\b/i,
     /"status"\s*:\s*(401|402|403|429|500|502|503|504|529)\b/,
     /\b(429)\s+too\s+many\s+requests\b/i,
     /\b(503)\s+service\s+unavailable\b/i,

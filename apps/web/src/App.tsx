@@ -460,30 +460,41 @@ function WorkspaceShell() {
     return Array.from(set).sort();
   }, [runners]);
 
-  const refreshRoutingAndProviders = useCallback(async (refreshBalance = false) => {
+  const activeViewRef = useRef<WorkspaceView>(activeView);
+  activeViewRef.current = activeView;
+
+  const refreshRoutingAndProviders = useCallback(
+    async (
+      refreshBalance = false,
+      opts?: { full?: boolean },
+    ) => {
+      const view = activeViewRef.current;
+      const includePolicy = opts?.full || refreshBalance || view === 'routing';
+      const includeFleetMeta = opts?.full || refreshBalance || view === 'fleet' || view === 'routing';
+
       const [statusResult, policyResult, runnersResult, tokensResult, releaseResult] =
         await Promise.allSettled([
           apiClient.getProvidersStatus({ refreshBalance }),
-          apiClient.getRoutingPolicy(),
+          includePolicy ? apiClient.getRoutingPolicy() : Promise.resolve(null),
           apiClient.listRunnersWithStatus(),
-          apiClient.listRunnerTokens(),
-          apiClient.getLatestRunnerRelease(false),
+          includeFleetMeta ? apiClient.listRunnerTokens() : Promise.resolve(null),
+          includeFleetMeta ? apiClient.getLatestRunnerRelease(false) : Promise.resolve(null),
         ]);
 
       if (runnersResult.status === 'fulfilled') {
         setRunners(runnersResult.value.runners);
         setBootingRunners(runnersResult.value.bootingRunners);
       }
-    if (tokensResult.status === 'fulfilled') {
-      setRunnerTokens(tokensResult.value);
-    }
-    if (releaseResult.status === 'fulfilled') {
-      setLatestRunnerRelease(releaseResult.value.release);
-    }
+      if (tokensResult.status === 'fulfilled' && tokensResult.value !== null) {
+        setRunnerTokens(tokensResult.value);
+      }
+      if (releaseResult.status === 'fulfilled' && releaseResult.value !== null) {
+        setLatestRunnerRelease(releaseResult.value.release);
+      }
 
-    if (policyResult.status === 'fulfilled') {
-      setRoutingPolicy(policyResult.value);
-    }
+      if (policyResult.status === 'fulfilled' && policyResult.value !== null) {
+        setRoutingPolicy(policyResult.value);
+      }
 
     if (statusResult.status === 'fulfilled') {
       setProviderStatuses(statusResult.value.providers);
@@ -515,6 +526,13 @@ function WorkspaceShell() {
 
     setBannerError(`Failed to load provider status: ${statusMsg}`);
   }, []);
+
+  useEffect(() => {
+    if (!authenticated) return;
+    if (activeView === 'fleet' || activeView === 'routing') {
+      void refreshRoutingAndProviders(false, { full: true }).catch(() => {});
+    }
+  }, [authenticated, activeView, refreshRoutingAndProviders]);
 
   const handleControlRunnerStrata = useCallback(
     async (runnerId: string, input: StrataControlInput) => {
@@ -615,7 +633,7 @@ function WorkspaceShell() {
         });
 
         await Promise.all([
-          refreshRoutingAndProviders(false).catch(() => {}),
+          refreshRoutingAndProviders(false, { full: true }).catch(() => {}),
           refreshSkillsList(),
         ]);
       } catch (err) {
@@ -628,6 +646,9 @@ function WorkspaceShell() {
 
     void loadAll();
     const interval = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
       void apiClient
         .getHealth()
         .then(() => setServerHealthy(true))
@@ -817,12 +838,15 @@ function WorkspaceShell() {
         };
       });
       if (activeSessionId && ev.sessionId === activeSessionId) {
-        void refreshShip(activeSessionId);
+        // Apply SSE payload directly for in-progress transitions; only refetch full ship
+        // history & session detail on terminal / release transitions.
         if (
           ev.status === 'releasing' ||
           ev.status === 'completed' ||
-          ev.status === 'failed'
+          ev.status === 'failed' ||
+          ev.status === 'cancelled'
         ) {
+          void refreshShip(activeSessionId);
           void loadSessionDetail(activeSessionId);
         }
       }
@@ -833,9 +857,6 @@ function WorkspaceShell() {
       }
     },
     onSessionNotice: () => {
-      if (activeSessionId) {
-        void loadSessionDetail(activeSessionId);
-      }
       void refreshSessionsList();
     },
     onTurnFinished: () => {

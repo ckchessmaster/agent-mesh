@@ -517,9 +517,13 @@ describe('Plan Mode MCP allowlist for agentmesh-memory & agentmesh-skills', () =
       expect(inv.args).toContain('--mode');
       expect(inv.args).toContain('plan');
       expect(inv.args).not.toContain('--allow-all-tools');
-      expect(inv.args).toContain('--allow-tool');
-      expect(inv.args[inv.args.indexOf('--allow-tool') + 1]).toBe('agentmesh-memory');
-      expect(inv.args[inv.args.lastIndexOf('--allow-tool') + 1]).toBe('agentmesh-skills');
+      const allowedTools: string[] = [];
+      for (let i = 0; i < inv.args.length - 1; i++) {
+        if (inv.args[i] === '--allow-tool') {
+          allowedTools.push(inv.args[i + 1]);
+        }
+      }
+      expect(allowedTools).toEqual(['shell', 'agentmesh-memory', 'agentmesh-skills']);
       expect(inv.args).not.toContain('playwright');
       expect(inv.args).not.toContain('agentmesh-desktop');
     }

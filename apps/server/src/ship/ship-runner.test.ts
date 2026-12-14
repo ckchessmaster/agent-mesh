@@ -1035,8 +1035,21 @@ describe('ShipRunner durable state machine', () => {
       payload: { mode: 'auto_merge', maxCiFixAttempts: 2 },
     });
     expect(startRes.statusCode).toBe(201);
-    expect(startRes.json().shipRun.status).toBe('ci_running');
-    expect(startRes.json().shipRun.prNumber).toBe(42);
+    expect(startRes.json().shipRun.status).toBe('pushing');
+
+    // Wait briefly for async push/PR creation to transition to ci_running
+    for (let i = 0; i < 20; i++) {
+      const latest = await h.shipStore.getById(startRes.json().shipRun.id);
+      if (latest && latest.status !== 'pushing') break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const afterStartRes = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${h.sessionId}/ship`,
+    });
+    expect(afterStartRes.statusCode).toBe(200);
+    expect(afterStartRes.json().shipRun.status).toBe('ci_running');
+    expect(afterStartRes.json().shipRun.prNumber).toBe(42);
 
     // Duplicate start while active -> 409
     const dupRes = await app.inject({
@@ -1547,5 +1560,54 @@ describe('ShipRunner durable state machine', () => {
     const first = await firstPromise;
     expect(first.status).toBe('ci_running');
     expect(await h.shipStore.listBySession(h.sessionId)).toHaveLength(1);
+  });
+
+  it('returns immediately with status=pushing when asyncDispatch is true and completes PR asynchronously', async () => {
+    const h = await createTestHarness();
+    let resolvePush!: () => void;
+    const pushStarted = new Promise<void>((resolve) => {
+      h.shipActionMock.mockImplementationOnce(async (input) => {
+        h.shipActions.push(input);
+        resolve();
+        await new Promise<void>((r) => {
+          resolvePush = r;
+        });
+        return {
+          type: 'command_result',
+          requestId: 'cmd-push-async',
+          sessionId: input.sessionId,
+          command: 'ship:push',
+          exitCode: 0,
+          stdout: JSON.stringify({
+            committed: true,
+            pushed: true,
+            headCommit: 'bbb2222',
+            branchName: input.branchName,
+          }),
+          stderr: '',
+          durationMs: 15,
+        };
+      });
+    });
+
+    const created = await h.shipRunner.startShip(h.sessionId, {
+      mode: 'pr_only',
+      asyncDispatch: true,
+    });
+    expect(created.status).toBe('pushing');
+
+    await pushStarted;
+    resolvePush();
+
+    // Wait briefly for the background push+PR promise to settle
+    for (let i = 0; i < 20; i++) {
+      const latest = await h.shipStore.getById(created.id);
+      if (latest && latest.status !== 'pushing') break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    const finalRun = await h.shipStore.getById(created.id);
+    expect(finalRun?.status).toBe('ci_running');
+    expect(finalRun?.prNumber).toBe(42);
   });
 });

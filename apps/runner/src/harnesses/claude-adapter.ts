@@ -194,6 +194,15 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       env.API_TIMEOUT_MS = String(Math.floor(request.httpTimeoutMs));
     }
 
+    // Cap Claude CLI / Anthropic SDK retries so upstream 503s fail fast into AgentMesh
+    // failover instead of burning ~200s per turn retrying an offline backend.
+    if (env.ANTHROPIC_MAX_RETRIES === undefined) {
+      env.ANTHROPIC_MAX_RETRIES = '1';
+    }
+    if (env.CLAUDE_CODE_MAX_RETRIES === undefined) {
+      env.CLAUDE_CODE_MAX_RETRIES = '1';
+    }
+
     if (!request.env?.CLAUDE_CONFIG_DIR) {
       const authSyncEnabled =
         (baseEnv.AGENTMESH_AUTH_SYNC ?? process.env.AGENTMESH_AUTH_SYNC) !== 'false';

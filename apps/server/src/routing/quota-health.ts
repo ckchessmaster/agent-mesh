@@ -468,22 +468,20 @@ export class QuotaHealthTracker {
           continue;
         }
 
-        // Scoped probe reports (by accountId or baseUrl) recover 503/connectivity outages,
-        // while preserving active 429 rate-limit cooldowns.
-        if (
-          isProviderInCooldown(provider, now) &&
-          classifyProviderFailure({ errorMessage: provider.lastError }) === 'rate_limit'
-        ) {
+        // Scoped probe reports (by accountId or baseUrl) must NOT wipe active cooldowns
+        // (neither 429 rate-limit nor 503/outage cooldowns, since companion probes like
+        // `aip status` only verify gateway auth and not backend model serving).
+        // Backoff counters (`consecutive503Counts`) are only cleared on a real successful
+        // turn (`recordSuccess`) or explicit `resetHealth`.
+        if (isProviderInCooldown(provider, now)) {
           continue;
         }
 
         if (
           provider.healthState !== 'healthy' ||
           provider.cooldownUntil !== null ||
-          provider.lastError !== null ||
-          this.consecutive503Counts.has(provider.id)
+          provider.lastError !== null
         ) {
-          this.consecutive503Counts.delete(provider.id);
           const res = await this.providerStore.updateHealth(provider.id, {
             healthState: 'healthy',
             cooldownUntil: null,

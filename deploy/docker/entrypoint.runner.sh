@@ -588,13 +588,16 @@ ensure_tailscale_dns() {
     if [[ "${SIDECAR_ENABLED:-false}" = "true" ]] && \
        ( [[ -d /sys/class/net/tailscale0 ]] || grep -q "tailscale0:" /proc/net/dev 2>/dev/null || (command -v ip >/dev/null 2>&1 && ip addr show tailscale0 >/dev/null 2>&1) ); then
         if ! grep -q "100.100.100.100" /etc/resolv.conf 2>/dev/null; then
+            # Append MagicDNS *after* cluster CoreDNS so normal K8s & public lookups
+            # hit CoreDNS first instead of triggering SERVFAIL storms on Tailscale
+            # when no Tailscale upstream resolvers are configured.
             local current_resolv
             current_resolv="$(cat /etc/resolv.conf 2>/dev/null || true)"
             {
-                echo "nameserver 100.100.100.100"
                 echo "$current_resolv"
+                echo "nameserver 100.100.100.100"
             } > /etc/resolv.conf 2>/dev/null || true
-            echo "[entrypoint] Configured Tailscale MagicDNS (100.100.100.100) in /etc/resolv.conf"
+            echo "[entrypoint] Appended Tailscale MagicDNS (100.100.100.100) after cluster DNS in /etc/resolv.conf"
         fi
     fi
 }

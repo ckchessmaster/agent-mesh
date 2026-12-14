@@ -101,6 +101,7 @@ export function manualQuotaToSnapshot(
 
 export class ProviderQuotaService {
   private readonly cache = new Map<string, CacheEntry>();
+  private readonly inFlightRefreshes = new Set<string>();
   private readonly cacheTtlMs: number;
   private readonly runnerTimeoutMs: number;
 
@@ -112,8 +113,10 @@ export class ProviderQuotaService {
   clearCache(providerId?: string): void {
     if (providerId) {
       this.cache.delete(providerId);
+      this.inFlightRefreshes.delete(providerId);
     } else {
       this.cache.clear();
+      this.inFlightRefreshes.clear();
     }
   }
 
@@ -131,6 +134,7 @@ export class ProviderQuotaService {
     const forceRefresh = params.forceRefresh ?? false;
     const results = new Map<string, ProviderQuotaSnapshot | null>();
     const runnerTargets: ProviderQuotaProbeTarget[] = [];
+    const backgroundTargets: ProviderQuotaProbeTarget[] = [];
 
     const companionById = new Map<string, CliCompanionDto>();
     const companionByBinary = new Map<string, CliCompanionDto>();
@@ -200,19 +204,17 @@ export class ProviderQuotaService {
         continue;
       }
 
-      // 3. Check fresh cache entry
-      if (!forceRefresh) {
-        const cached = this.cache.get(provider.id);
-        if (cached && nowMs - cached.fetchedAtMs < this.cacheTtlMs) {
-          results.set(
-            provider.id,
-            cached.snapshot ?? manualQuotaToSnapshot(provider, now),
-          );
-          continue;
-        }
+      // 3. Check cache entry (fresh or stale-while-revalidate)
+      const cached = !forceRefresh ? this.cache.get(provider.id) : undefined;
+      if (cached && nowMs - cached.fetchedAtMs < this.cacheTtlMs) {
+        results.set(
+          provider.id,
+          cached.snapshot ?? manualQuotaToSnapshot(provider, now),
+        );
+        continue;
       }
 
-      // 4. Queue for batched runner quota probe
+      // 4. Build target for batched runner quota probe
       let cliProfile: string | undefined;
       try {
         const creds = await params.providerStore.getDecryptedCredentials(provider.id);
@@ -223,7 +225,7 @@ export class ProviderQuotaService {
         // Ignore decryption failures; probe default profile
       }
 
-      runnerTargets.push({
+      const target: ProviderQuotaProbeTarget = {
         providerId: provider.id,
         harness: provider.harnessType,
         ...(cliProfile ? { cliProfile } : {}),
@@ -234,7 +236,62 @@ export class ProviderQuotaService {
         ...(effectiveQuotaRegex ? { quotaRegex: effectiveQuotaRegex } : {}),
         ...(effectiveQuotaLabel ? { quotaLabel: effectiveQuotaLabel } : {}),
         ...(effectiveQuotaUnit ? { quotaUnit: effectiveQuotaUnit } : {}),
-      });
+      };
+
+      if (cached && !forceRefresh) {
+        // Stale-while-revalidate: serve stale snapshot immediately without blocking HTTP,
+        // and refresh asynchronously in the background (deduplicated per provider).
+        results.set(
+          provider.id,
+          cached.snapshot ?? manualQuotaToSnapshot(provider, now),
+        );
+        if (!this.inFlightRefreshes.has(provider.id)) {
+          backgroundTargets.push(target);
+        }
+        continue;
+      }
+
+      runnerTargets.push(target);
+    }
+
+    const requestBackgroundQuotas = params.runnerHub?.requestProviderQuotas?.bind(params.runnerHub);
+    if (
+      backgroundTargets.length > 0 &&
+      requestBackgroundQuotas &&
+      params.runnerHub?.hasOnlineRunner()
+    ) {
+      for (const target of backgroundTargets) {
+        this.inFlightRefreshes.add(target.providerId);
+      }
+      const bgNowMs = nowMs;
+      void requestBackgroundQuotas({
+        targets: backgroundTargets,
+        timeoutMs: this.runnerTimeoutMs,
+      })
+        .then((response) => {
+          const byProviderId = new Map<string, ProviderQuotaSnapshot>();
+          for (const snapshot of response.snapshots) {
+            if (snapshot.providerId) {
+              byProviderId.set(snapshot.providerId, snapshot);
+            }
+          }
+          for (const target of backgroundTargets) {
+            const snap = byProviderId.get(target.providerId);
+            const normalized = snap && snap.supported ? snap : null;
+            this.cache.set(target.providerId, {
+              snapshot: normalized,
+              fetchedAtMs: bgNowMs,
+            });
+          }
+        })
+        .catch(() => {
+          // Keep existing stale cache entry on background refresh failure
+        })
+        .finally(() => {
+          for (const target of backgroundTargets) {
+            this.inFlightRefreshes.delete(target.providerId);
+          }
+        });
     }
 
     if (

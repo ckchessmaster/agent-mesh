@@ -5,8 +5,8 @@ import type {
   SessionPhase,
 } from '../schemas/domain.js';
 
-export const MAX_HANDOFF_BYTES = 4096;
-export const DEFAULT_HANDOFF_MAX_BYTES = 3800;
+export const MAX_HANDOFF_BYTES = 32768;
+export const DEFAULT_HANDOFF_MAX_BYTES = 24576;
 
 export interface HandoffRecentTurn {
   role: MessageRole;
@@ -88,15 +88,21 @@ function truncateUtf8(text: string, maxBytes: number, suffix = '…'): string {
   return text.slice(0, low).trimEnd() + suffix;
 }
 
-function formatRecentTurns(turns: HandoffRecentTurn[], maxTurnBytes: number): string {
-  const lines: string[] = [];
-  for (const turn of turns) {
+function formatRecentTurns(turns: HandoffRecentTurn[], caps: number[]): string {
+  const blocks: string[] = [];
+  for (let i = 0; i < turns.length; i++) {
+    const turn = turns[i]!;
+    const cap = caps[i] ?? caps[caps.length - 1] ?? 1024;
     const label = turn.harness ? `${turn.role} (${turn.harness})` : turn.role;
-    const cleaned = normalizeWhitespace(turn.content).replace(/\n+/g, ' ');
-    const clipped = truncateUtf8(cleaned, maxTurnBytes);
-    lines.push(`- **${label}**: ${clipped}`);
+    const cleaned = normalizeWhitespace(turn.content);
+    const clipped = truncateUtf8(cleaned, cap);
+    if (clipped.includes('\n')) {
+      blocks.push(`### ${label}\n${clipped}`);
+    } else {
+      blocks.push(`- **${label}**: ${clipped}`);
+    }
   }
-  return lines.join('\n');
+  return blocks.join('\n\n');
 }
 
 function assembleBrief(parts: {
@@ -119,9 +125,9 @@ function assembleBrief(parts: {
 }
 
 /**
- * Builds a compact (<4KB) cross-harness handoff brief in Markdown so a new
- * harness can resume seamlessly with goal, spec, git state, recent turns,
- * and phase-specific instructions.
+ * Builds a cross-harness handoff brief in Markdown (default 24KB, max 32KB) so a new
+ * harness can resume seamlessly with full goal, spec, git state, Markdown-preserving
+ * recent turns (recency-weighted), and phase-specific instructions.
  */
 export function buildHandoffBriefMarkdown(input: HandoffBriefInput): string {
   const budget = Math.max(
@@ -144,7 +150,7 @@ export function buildHandoffBriefMarkdown(input: HandoffBriefInput): string {
   }
   const header = headerLines.join('\n');
 
-  let goal = truncateUtf8(normalizeWhitespace(input.goal || input.sessionTitle), 500);
+  let goal = truncateUtf8(normalizeWhitespace(input.goal || input.sessionTitle), 2048);
 
   const gitLines: string[] = [];
   if (input.gitBranch) {
@@ -152,22 +158,27 @@ export function buildHandoffBriefMarkdown(input: HandoffBriefInput): string {
     gitLines.push(`- **Branch**: \`${input.gitBranch}\`${basePart}`);
   }
   if (input.gitStatusShort && normalizeWhitespace(input.gitStatusShort)) {
-    gitLines.push('```text\n' + truncateUtf8(normalizeWhitespace(input.gitStatusShort), 600) + '\n```');
+    gitLines.push('```text\n' + truncateUtf8(normalizeWhitespace(input.gitStatusShort), 1500) + '\n```');
   }
   let git = gitLines.join('\n');
 
-  let spec = input.specExcerpt ? truncateUtf8(normalizeWhitespace(input.specExcerpt), 1100) : '';
+  let spec = input.specExcerpt ? truncateUtf8(normalizeWhitespace(input.specExcerpt), 6144) : '';
 
-  const allTurns = (input.recentTurns ?? []).slice(-6);
-  let turnSlice = allTurns;
-  let perTurnCap = 360;
-  let turns = turnSlice.length > 0 ? formatRecentTurns(turnSlice, perTurnCap) : '';
+  const allTurns = (input.recentTurns ?? []).slice(-8);
+  let turnSlice = [...allTurns];
+  // Recency-weighted initial caps: preserve latest 1-2 turns up to ~10KB each,
+  // older turns up to 2KB.
+  let turnCaps: number[] = turnSlice.map((_, idx) => {
+    const fromEnd = turnSlice.length - 1 - idx;
+    return fromEnd <= 1 ? 10240 : 2048;
+  });
+  let turns = turnSlice.length > 0 ? formatRecentTurns(turnSlice, turnCaps) : '';
 
   let questions =
     input.openQuestions && input.openQuestions.length > 0
       ? input.openQuestions
-          .slice(0, 5)
-          .map((q) => `- ${truncateUtf8(normalizeWhitespace(q), 180)}`)
+          .slice(0, 8)
+          .map((q) => `- ${truncateUtf8(normalizeWhitespace(q), 320)}`)
           .join('\n')
       : '';
 
@@ -175,7 +186,7 @@ export function buildHandoffBriefMarkdown(input: HandoffBriefInput): string {
     input.phaseInstructions && normalizeWhitespace(input.phaseInstructions)
       ? normalizeWhitespace(input.phaseInstructions)
       : DEFAULT_PHASE_INSTRUCTIONS[input.phase];
-  let instructions = truncateUtf8(rawInstructions, 500);
+  let instructions = truncateUtf8(rawInstructions, 1024);
 
   let output = assembleBrief({ header, goal, git, spec, turns, questions, instructions });
   if (utf8ByteLength(output) <= budget) {
@@ -183,14 +194,29 @@ export function buildHandoffBriefMarkdown(input: HandoffBriefInput): string {
   }
 
   // Progressively trim lower-priority sections until strictly within byte budget:
-  // 1. Shrink per-turn excerpts and drop older turns first
+  // 1. Recency-weighted turn trimming: shrink/drop older turns first, keeping the
+  //    latest 1-2 turns intact as long as possible before trimming them.
   while (utf8ByteLength(output) > budget && turnSlice.length > 0) {
-    if (perTurnCap > 140) {
-      perTurnCap = Math.floor(perTurnCap * 0.7);
+    if (turnSlice.length > 2) {
+      const oldestCap = turnCaps[0]!;
+      if (oldestCap > 320) {
+        turnCaps[0] = Math.floor(oldestCap * 0.6);
+      } else {
+        turnSlice = turnSlice.slice(1);
+        turnCaps = turnCaps.slice(1);
+      }
     } else {
-      turnSlice = turnSlice.slice(1);
+      // Only the latest 1-2 turns remain: trim the earlier of the pair first, then both.
+      const maxCap = Math.max(...turnCaps);
+      if (maxCap > 256) {
+        const targetIdx = turnCaps.length === 2 && turnCaps[0]! >= turnCaps[1]! ? 0 : turnCaps.length - 1;
+        turnCaps[targetIdx] = Math.max(256, Math.floor(turnCaps[targetIdx]! * 0.7));
+      } else {
+        turnSlice = turnSlice.slice(1);
+        turnCaps = turnCaps.slice(1);
+      }
     }
-    turns = turnSlice.length > 0 ? formatRecentTurns(turnSlice, perTurnCap) : '';
+    turns = turnSlice.length > 0 ? formatRecentTurns(turnSlice, turnCaps) : '';
     output = assembleBrief({ header, goal, git, spec, turns, questions, instructions });
   }
 

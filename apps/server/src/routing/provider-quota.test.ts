@@ -154,16 +154,28 @@ describe('ProviderQuotaService', () => {
     });
     expect(requestProviderQuotas).toHaveBeenCalledTimes(1);
 
-    // forceRefresh bypasses cache
+    // Past TTL -> stale-while-revalidate returns cached snapshot immediately and triggers async refresh
+    const staleResult = await service.resolveQuotas({
+      providers,
+      openRouterBalances: new Map(),
+      providerStore: store,
+      runnerHub: mockRunnerHub,
+      now: new Date(t0.getTime() + 65_000),
+    });
+    expect(staleResult.get('agy-1')?.plan).toBe('Google AI Pro');
+    await Promise.resolve();
+    expect(requestProviderQuotas).toHaveBeenCalledTimes(2);
+
+    // forceRefresh bypasses cache synchronously
     await service.resolveQuotas({
       providers,
       openRouterBalances: new Map(),
       providerStore: store,
       runnerHub: mockRunnerHub,
-      now: new Date(t0.getTime() + 15_000),
+      now: new Date(t0.getTime() + 70_000),
       forceRefresh: true,
     });
-    expect(requestProviderQuotas).toHaveBeenCalledTimes(2);
+    expect(requestProviderQuotas).toHaveBeenCalledTimes(3);
   });
 
   it('exposes providerQuota in GET /api/providers/status for OpenRouter and runner-probed providers', async () => {

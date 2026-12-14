@@ -715,8 +715,10 @@ describe('3-Tier (Provider + Model) ModelRouter & QuotaHealthTracker', () => {
     expect(afterWide?.lastError).toContain('Connection failed');
     expect(tracker.getConsecutive503Count(spenceCodex.id)).toBe(1);
 
-    // 3. Scoped healthy report (accountId) recovers 503-cooled-down custom provider
-    const scopedRecovery = await tracker.applyRunnerHealthReport(
+    // 3. Scoped healthy report (accountId) while 503 cooldown is active must preserve
+    //    both the cooldown and consecutive503Count (companion auth probes like `aip status`
+    //    do not prove backend model availability).
+    const scopedDuringCooldown = await tracker.applyRunnerHealthReport(
       {
         accountId: spenceCodex.id,
         harness: 'codex',
@@ -724,12 +726,34 @@ describe('3-Tier (Provider + Model) ModelRouter & QuotaHealthTracker', () => {
         healthState: 'healthy',
         httpStatus: 200,
         detail: 'Endpoint reachable',
-        checkedAt: t0.toISOString(),
+        checkedAt: new Date(t0.getTime() + 8_000).toISOString(),
       },
-      t0,
+      new Date(t0.getTime() + 8_000),
     );
-    expect(scopedRecovery.map((p) => p.id)).toEqual([spenceCodex.id]);
+    expect(scopedDuringCooldown).toEqual([]);
+    expect((await store.getById(spenceCodex.id))?.healthState).toBe('cooldown');
+    expect(tracker.getConsecutive503Count(spenceCodex.id)).toBe(1);
+
+    // Once cooldown expires, scoped healthy report transitions healthState back to healthy
+    // while retaining consecutive503Count until a real turn succeeds (`recordSuccess`).
+    const afterCooldownExpiry = new Date(t0.getTime() + 60_000);
+    const scopedAfterExpiry = await tracker.applyRunnerHealthReport(
+      {
+        accountId: spenceCodex.id,
+        harness: 'codex',
+        baseUrl: spenceCodex.baseUrl!,
+        healthState: 'healthy',
+        httpStatus: 200,
+        detail: 'Endpoint reachable',
+        checkedAt: afterCooldownExpiry.toISOString(),
+      },
+      afterCooldownExpiry,
+    );
+    expect(scopedAfterExpiry.map((p) => p.id)).toEqual([spenceCodex.id]);
     expect((await store.getById(spenceCodex.id))?.healthState).toBe('healthy');
+    expect(tracker.getConsecutive503Count(spenceCodex.id)).toBe(1);
+
+    await tracker.recordSuccess(spenceCodex.id);
     expect(tracker.getConsecutive503Count(spenceCodex.id)).toBe(0);
 
     // 4. Scoped healthy report must preserve active 429 rate-limit cooldown
