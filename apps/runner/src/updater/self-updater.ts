@@ -174,12 +174,14 @@ export interface SpawnApplyHelperOptions {
   backupPath?: string;
   parentPid?: number;
   healthMs?: number;
+  background?: boolean;
   spawnImpl?: typeof spawn;
 }
 
 export function spawnDetachedApplyHelper(opts: SpawnApplyHelperOptions): ChildProcess {
   const backupPath = opts.backupPath ?? `${opts.targetPath}.bak`;
   const parentPid = opts.parentPid ?? process.pid;
+  const background = opts.background ?? process.argv.includes('--background');
   const args = [
     '--apply-update',
     '--parent-pid',
@@ -189,6 +191,7 @@ export function spawnDetachedApplyHelper(opts: SpawnApplyHelperOptions): ChildPr
     '--backup',
     backupPath,
     ...(opts.healthMs !== undefined ? ['--health-ms', String(opts.healthMs)] : []),
+    ...(background ? ['--background'] : []),
   ];
 
   const spawnFn = opts.spawnImpl ?? spawn;
@@ -207,6 +210,7 @@ export interface ApplyUpdateArgs {
   targetPath: string;
   backupPath: string;
   healthMs: number;
+  background: boolean;
 }
 
 export function parseApplyUpdateArgs(argv: readonly string[]): ApplyUpdateArgs {
@@ -214,6 +218,7 @@ export function parseApplyUpdateArgs(argv: readonly string[]): ApplyUpdateArgs {
   let targetPath = '';
   let backupPath = '';
   let healthMs = 5_000;
+  let background = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -233,6 +238,8 @@ export function parseApplyUpdateArgs(argv: readonly string[]): ApplyUpdateArgs {
       healthMs = Number(argv[++i]);
     } else if (arg.startsWith('--health-ms=')) {
       healthMs = Number(arg.slice('--health-ms='.length));
+    } else if (arg === '--background') {
+      background = true;
     }
   }
 
@@ -253,6 +260,7 @@ export function parseApplyUpdateArgs(argv: readonly string[]): ApplyUpdateArgs {
     targetPath: resolvedTarget,
     backupPath: resolvedBackup,
     healthMs: normalizedHealthMs,
+    background,
   };
 }
 
@@ -323,8 +331,10 @@ function launchTargetRunner(
   targetPath: string,
   stagedPath: string,
   spawnImpl: typeof spawn,
+  background = false,
 ): ChildProcess {
-  return spawnImpl(targetPath, [], {
+  const launchArgs = background ? ['--background'] : [];
+  return spawnImpl(targetPath, launchArgs, {
     cwd: path.dirname(targetPath),
     detached: true,
     stdio: 'ignore',
@@ -438,7 +448,7 @@ export async function runApplyUpdateHelper(
     throw err;
   }
 
-  const newChild = launchTargetRunner(args.targetPath, selfExecPath, spawnImpl);
+  const newChild = launchTargetRunner(args.targetPath, selfExecPath, spawnImpl, args.background);
   const healthy = await monitorChildHealth(newChild, args.healthMs);
   if (healthy) {
     return 0;
@@ -459,7 +469,12 @@ export async function runApplyUpdateHelper(
     ).catch(() => {});
   }
 
-  const rollbackChild = launchTargetRunner(args.targetPath, selfExecPath, spawnImpl);
+  const rollbackChild = launchTargetRunner(
+    args.targetPath,
+    selfExecPath,
+    spawnImpl,
+    args.background,
+  );
   rollbackChild.unref();
   return 1;
 }

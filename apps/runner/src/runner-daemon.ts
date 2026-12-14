@@ -1217,6 +1217,7 @@ export class RunnerDaemon {
         targetPath: this.execPath,
         backupPath: `${this.execPath}.bak`,
         parentPid: process.pid,
+        background: process.argv.includes('--background'),
       });
 
       emitStatus('restarting');

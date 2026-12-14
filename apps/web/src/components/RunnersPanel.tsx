@@ -833,6 +833,13 @@ export function RunnersPanel({
                     token: revealedToken.token,
                   })}
                 </pre>
+                <p className="text-[11px] text-emerald-800/90 dark:text-emerald-200/80">
+                  On Windows, <code className="font-mono">agentmesh-runner-win32-x64.exe</code>{' '}
+                  automatically registers a logon auto-start task on first run (set{' '}
+                  <code className="font-mono">RUNNER_AUTO_START=false</code> or run{' '}
+                  <code className="font-mono">--uninstall-autostart</code> to disable) and
+                  connects Paused until you toggle Accepting work ON.
+                </p>
               </div>
             </div>
           )}

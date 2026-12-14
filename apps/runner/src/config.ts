@@ -9,6 +9,8 @@ import {
   type RunnerRole,
 } from '@agentmesh/shared';
 import { z } from 'zod';
+import { DEFAULT_WINDOWS_AUTOSTART_TASK_NAME } from './autostart/windows-autostart.js';
+import { isStandaloneRunnerBinary } from './updater/self-updater.js';
 
 const optionalNonEmptyString = z.preprocess(
   (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
@@ -61,6 +63,17 @@ const optionalBooleanFalseDefault = z.preprocess((value) => {
   }
   return value;
 }, z.boolean().default(false));
+
+const optionalBooleanUnsetDefault = z.preprocess((value) => {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true;
+    if (normalized === 'false' || normalized === '0' || normalized === 'no') return false;
+  }
+  return value;
+}, z.boolean().optional());
 
 export const RunnerKeepAwakePolicySchema = z.enum([
   'accepting_work',
@@ -119,6 +132,9 @@ export const RunnerEnvSchema = z.object({
     RunnerKeepAwakePolicySchema.optional(),
   ),
   RUNNER_UPDATE_ALLOWED_HOSTS: optionalNonEmptyString,
+  RUNNER_AUTO_START: optionalBooleanUnsetDefault,
+  RUNNER_AUTO_START_TASK_NAME: optionalNonEmptyString,
+  RUNNER_LOG_FILE: optionalNonEmptyString,
   RUNNER_STRATA_BINARY: optionalNonEmptyString,
   RUNNER_STRATA_HOME: optionalNonEmptyString,
   RUNNER_STRATA_PRESET: optionalNonEmptyString,
@@ -170,6 +186,9 @@ export interface RunnerConfig {
   allowVisionFallback?: boolean;
   keepAwakePolicy: RunnerKeepAwakePolicy;
   updateAllowedHosts?: string[];
+  autoStart: boolean;
+  autoStartTaskName: string;
+  logFile?: string;
   strata: {
     binaryPath?: string;
     homeDir?: string;
@@ -250,8 +269,18 @@ export function loadEnvFileIfPresent(
   return null;
 }
 
-export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
+export interface LoadRunnerConfigOptions {
+  platform?: NodeJS.Platform;
+  isStandalone?: boolean;
+}
+
+export function loadRunnerConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  options: LoadRunnerConfigOptions = {},
+): RunnerConfig {
   const parsed = RunnerEnvSchema.parse(env);
+  const platform = options.platform ?? process.platform;
+  const isStandalone = options.isStandalone ?? isStandaloneRunnerBinary();
   const serverWsUrl =
     parsed.SERVER_WS_URL ?? parsed.RUNNER_SERVER_URL ?? 'ws://127.0.0.1:3001/ws/runner';
   const workspacesRoot =
@@ -277,7 +306,12 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
 
   const keepAwakePolicy: RunnerKeepAwakePolicy =
     parsed.RUNNER_KEEP_AWAKE ??
-    (process.platform === 'win32' && parsed.RUNNER_ROLE === 'local' ? 'accepting_work' : 'off');
+    (platform === 'win32' && parsed.RUNNER_ROLE === 'local' ? 'accepting_work' : 'off');
+  const autoStart =
+    parsed.RUNNER_AUTO_START ??
+    (platform === 'win32' && isStandalone && parsed.RUNNER_ROLE === 'local');
+  const autoStartTaskName =
+    parsed.RUNNER_AUTO_START_TASK_NAME ?? DEFAULT_WINDOWS_AUTOSTART_TASK_NAME;
   const updateAllowedHosts = parsed.RUNNER_UPDATE_ALLOWED_HOSTS
     ? parsed.RUNNER_UPDATE_ALLOWED_HOSTS.split(',')
         .map((h) => h.trim())
@@ -319,6 +353,9 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env): RunnerCo
     allowVisionFallback: parsed.RUNNER_DESKTOP_ALLOW_VISION_FALLBACK,
     keepAwakePolicy,
     ...(updateAllowedHosts && updateAllowedHosts.length > 0 ? { updateAllowedHosts } : {}),
+    autoStart,
+    autoStartTaskName,
+    ...(parsed.RUNNER_LOG_FILE ? { logFile: parsed.RUNNER_LOG_FILE } : {}),
     strata: {
       ...(parsed.RUNNER_STRATA_BINARY ? { binaryPath: parsed.RUNNER_STRATA_BINARY } : {}),
       ...(parsed.RUNNER_STRATA_HOME ? { homeDir: parsed.RUNNER_STRATA_HOME } : {}),

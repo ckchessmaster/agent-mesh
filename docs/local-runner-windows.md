@@ -70,19 +70,40 @@ When a project has **Use git worktrees** turned **Off**:
 
 ---
 
-## 5. Auto-Start at Windows Login (Task Scheduler)
+## 5. Auto-Start at Windows Login (Automatic + Task Scheduler)
 
-Register a scheduled task that starts the runner silently in your user session at login (replace paths as needed):
+When `agentmesh-runner-win32-x64.exe` runs with `RUNNER_ROLE=local`, it **automatically registers a Windows Task Scheduler logon task (`AgentMeshLocalRunner`)** on startup (`RUNNER_AUTO_START` defaults to `true` for standalone Windows `local` runners).
+
+- **No admin required**: Uses `InteractiveToken` + `LeastPrivilege` for your current Windows user, so user CLI logins, `computer-use` UIA, and keep-awake all work.
+- **Silent background launch**: Launches via `conhost.exe --headless "<exePath>" --background` (falling back to direct `<exePath> --background` if needed) with `WorkingDirectory` set to the runner folder so `.env` is loaded.
+- **Single-instance lock & rotating logs**:
+  - `<runner-dir>\runner.lock` prevents duplicate runner processes from starting.
+  - `<runner-dir>\runner.log` captures timestamped output in background/headless mode (rotates at 5 MB, keeping up to 3 backups `runner.log.1`..`.3`; override path with `RUNNER_LOG_FILE`).
+- **Still starts Paused**: Auto-started runners connect with `acceptingWork: false` until you enable **Accepting work** in **Runners**.
+
+### Managing Auto-Start via CLI
 
 ```powershell
-$action = New-ScheduledTaskAction -Execute "C:\AgentMesh\runner\agentmesh-runner-win32-x64.exe" -WorkingDirectory "C:\AgentMesh\runner"
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-Register-ScheduledTask -TaskName "AgentMeshLocalRunner" -Action $action -Trigger $trigger -Settings $settings -Description "AgentMesh local workstation runner" -Force
-Start-ScheduledTask -TaskName "AgentMeshLocalRunner"
+# Check current Task Scheduler registration
+.\agentmesh-runner-win32-x64.exe --autostart-status
+
+# Manually install or repair the logon task
+.\agentmesh-runner-win32-x64.exe --install-autostart
+
+# Remove the logon task
+.\agentmesh-runner-win32-x64.exe --uninstall-autostart
 ```
 
-Alternative: place a shortcut to `agentmesh-runner-win32-x64.exe` (with **Start in** set to `C:\AgentMesh\runner`) inside `shell:startup`.
+To opt out of automatic registration, add `RUNNER_AUTO_START=false` to `.env` (and run `--uninstall-autostart` if already registered). You can also customize the task name via `RUNNER_AUTO_START_TASK_NAME`.
+
+### Manual Task Scheduler / Troubleshooting
+
+If you need to start or inspect the task manually from PowerShell:
+
+```powershell
+Start-ScheduledTask -TaskName "AgentMeshLocalRunner"
+Get-ScheduledTask -TaskName "AgentMeshLocalRunner"
+```
 
 ---
 
