@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { TerminalManager } from './terminal-manager.js';
@@ -166,5 +167,50 @@ describe('TerminalManager PTY & fallback support', () => {
     expect(await runWithTerm('')).toContain('TERM=xterm-256color');
     expect(await runWithTerm('dumb')).toContain('TERM=xterm-256color');
     expect(await runWithTerm('xterm-kitty')).toContain('TERM=xterm-kitty');
+  });
+
+  it('defaults COLORTERM to truecolor and allows bypassAllowedRoot for isolated login cwds', async () => {
+    const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'am-outside-'));
+    try {
+      await expect(
+        manager.open(
+          {
+            terminalId: 'outside-blocked',
+            sessionId: 'sess-outside',
+            cwd: outsideDir,
+            command: process.execPath,
+            args: ['-e', 'process.exit(0)'],
+          },
+          { onOutput: () => undefined, onExit: () => undefined },
+        ),
+      ).rejects.toThrow(/outside allowed workspace root/);
+
+      const output = await new Promise<string>((resolve) => {
+        let buf = '';
+        void manager.open(
+          {
+            terminalId: 'outside-allowed',
+            sessionId: 'sess-outside',
+            cwd: outsideDir,
+            bypassAllowedRoot: true,
+            command: process.execPath,
+            args: ['-e', 'console.log("COLORTERM=" + process.env.COLORTERM);'],
+            env: {
+              PATH: process.env.PATH,
+              HOME: process.env.HOME ?? rootDir,
+            },
+          },
+          {
+            onOutput: (_tid, _sid, data) => {
+              buf += data;
+            },
+            onExit: () => resolve(buf),
+          },
+        );
+      });
+      expect(output).toContain('COLORTERM=truecolor');
+    } finally {
+      await fs.rm(outsideDir, { recursive: true, force: true });
+    }
   });
 });

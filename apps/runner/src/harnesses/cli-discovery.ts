@@ -51,6 +51,7 @@ export interface CliLoginLaunchSpec {
   command: string;
   args: string[];
   env: NodeJS.ProcessEnv;
+  cwd?: string;
   cleanup?: () => Promise<void>;
 }
 
@@ -399,6 +400,7 @@ export async function buildCliLoginLaunchSpec(
   switch (options.harness) {
     case 'agy': {
       delete env.ANTIGRAVITY_OAUTH_TOKEN;
+      env.BROWSER = 'false';
       if (options.reauthenticate) {
         const home = env.HOME || env.USERPROFILE || os.homedir();
         const xdg = env.XDG_CONFIG_HOME || path.join(home, '.config');
@@ -416,10 +418,19 @@ export async function buildCliLoginLaunchSpec(
           pathsToClear.map((p) => fs.rm(p, { force: true }).catch(() => undefined)),
         );
       }
+      const loginCwd = path.join(
+        os.tmpdir(),
+        `agentmesh-agy-login-${crypto.randomUUID().slice(0, 8)}`,
+      );
+      await fs.mkdir(loginCwd, { recursive: true });
       return {
         command: binOverride ?? 'agy',
-        args: [],
+        args: ['login', '--no-browser'],
         env,
+        cwd: loginCwd,
+        cleanup: async () => {
+          await fs.rm(loginCwd, { recursive: true, force: true }).catch(() => undefined);
+        },
       };
     }
 

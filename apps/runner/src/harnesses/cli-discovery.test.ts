@@ -123,7 +123,14 @@ describe('CLI auth status, model discovery & interactive login specs', () => {
       baseEnv: {},
     });
     expect(agySpec.command).toBe('agy');
-    expect(agySpec.args).toEqual([]);
+    expect(agySpec.args).toEqual(['login', '--no-browser']);
+    expect(agySpec.env.BROWSER).toBe('false');
+    expect(agySpec.cwd).toBeTruthy();
+    const agyCwdBefore = await fs.stat(agySpec.cwd!);
+    expect(agyCwdBefore.isDirectory()).toBe(true);
+    await agySpec.cleanup?.();
+    const agyCwdAfter = await fs.stat(agySpec.cwd!).catch(() => null);
+    expect(agyCwdAfter).toBeNull();
 
     const claudeSpec = await buildCliLoginLaunchSpec({
       harness: 'claude',

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { HarnessType } from '@agentmesh/shared';
 import '@xterm/xterm/css/xterm.css';
 import {
+  AlignLeft,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -79,6 +80,10 @@ export function stripAnsi(input: string): string {
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .replace(CONTROL_CHARS_PATTERN, '');
+}
+
+export function hasVisibleTerminalOutput(input: string): boolean {
+  return stripAnsi(input).trim().length > 0;
 }
 
 export function appendTerminalOutput(
@@ -288,8 +293,15 @@ export function CliLoginModal({
   const [fallbackOutput, setFallbackOutput] = useState<string>(
     initialState?.output ? stripAnsi(initialState.output) : '',
   );
-  const [hasOutput, setHasOutput] = useState<boolean>(Boolean(initialState?.output));
-  const [xtermReady, setXtermReady] = useState(false);
+  const [hasOutput, setHasOutput] = useState<boolean>(
+    initialState?.output ? hasVisibleTerminalOutput(initialState.output) : false,
+  );
+  const [receivedBytes, setReceivedBytes] = useState<number>(initialState?.output?.length ?? 0);
+  const [xtermMountPhase, setXtermMountPhase] = useState<'loading' | 'ready' | 'fallback'>(
+    'loading',
+  );
+  const [viewMode, setViewMode] = useState<'terminal' | 'plain'>('terminal');
+  const xtermReady = xtermMountPhase === 'ready';
   const [exitCode, setExitCode] = useState<number | null>(initialState?.exitCode ?? null);
   const [exitSignal, setExitSignal] = useState<string | null>(initialState?.exitSignal ?? null);
   const [errorMessage, setErrorMessage] = useState<string | null>(
@@ -312,6 +324,7 @@ export function CliLoginModal({
     clear: () => void;
     reset: () => void;
     focus: () => void;
+    refresh: (start: number, end: number) => void;
     dispose: () => void;
     cols: number;
     rows: number;
@@ -358,7 +371,10 @@ export function CliLoginModal({
   // Mount real xterm.js terminal in the browser so full-screen Bubbletea/Ink TUIs
   // (agy, claude, copilot, codex) render colors, alt-screen, cursor moves, and native keys.
   useEffect(() => {
-    if (typeof window === 'undefined' || !xtermHostRef.current) return;
+    if (typeof window === 'undefined' || !xtermHostRef.current) {
+      setXtermMountPhase('fallback');
+      return;
+    }
     let disposed = false;
     let resizeObserver: ResizeObserver | null = null;
     let rafId: number | null = null;
@@ -393,11 +409,21 @@ export function CliLoginModal({
         term.loadAddon(webLinksAddon);
         term.open(xtermHostRef.current);
 
-        try {
-          fitAddon.fit();
-        } catch {
-          // ignore initial fit if container is not yet laid out
-        }
+        const safeFit = () => {
+          const host = xtermHostRef.current;
+          if (!host || host.clientWidth === 0 || host.clientHeight === 0) return false;
+          try {
+            fitAddon.fit();
+            if (term.rows > 0) {
+              term.refresh(0, term.rows - 1);
+            }
+            return true;
+          } catch {
+            return false;
+          }
+        };
+
+        safeFit();
 
         term.onData((data) => {
           sendInput(data);
@@ -405,7 +431,7 @@ export function CliLoginModal({
 
         xtermInstanceRef.current = term;
         fitAddonRef.current = fitAddon;
-        setXtermReady(true);
+        setXtermMountPhase('ready');
 
         if (pendingWritesRef.current.length > 0) {
           for (const chunk of pendingWritesRef.current) {
@@ -420,28 +446,25 @@ export function CliLoginModal({
         if (typeof requestAnimationFrame !== 'undefined') {
           rafId = requestAnimationFrame(() => {
             if (disposed) return;
-            try {
-              fitAddon.fit();
+            if (safeFit()) {
               sendResize(term.cols, term.rows);
-            } catch {
-              // ignore resize errors during modal transition
             }
           });
         }
 
         if (typeof ResizeObserver !== 'undefined') {
           resizeObserver = new ResizeObserver(() => {
-            try {
-              fitAddon.fit();
+            if (safeFit()) {
               sendResize(term.cols, term.rows);
-            } catch {
-              // ignore resize errors during modal transition
             }
           });
           resizeObserver.observe(xtermHostRef.current);
         }
       } catch {
         // Fallback to plain <pre> in non-canvas environments
+        if (!disposed) {
+          setXtermMountPhase('fallback');
+        }
       }
     })();
 
@@ -456,11 +479,15 @@ export function CliLoginModal({
         xtermInstanceRef.current = null;
       }
       fitAddonRef.current = null;
-      setXtermReady(false);
+      setXtermMountPhase('loading');
     };
   }, [sendInput, sendResize]);
 
   useEffect(() => {
+    // Wait until xterm.js has mounted (or fallen back) before opening the WebSocket so
+    // initial PTY output and terminal capability queries aren't dropped or stalled.
+    if (xtermMountPhase === 'loading') return;
+
     let active = true;
     let openRafId: number | null = null;
     rawBufferRef.current = '';
@@ -469,6 +496,7 @@ export function CliLoginModal({
     setStatus('connecting');
     setFallbackOutput('');
     setHasOutput(false);
+    setReceivedBytes(0);
     setExitCode(null);
     setExitSignal(null);
     setErrorMessage(null);
@@ -523,7 +551,8 @@ export function CliLoginModal({
       if (!frame) return;
 
       if (frame.type === 'output') {
-        if (frame.data.length > 0) {
+        setReceivedBytes((prev) => prev + frame.data.length);
+        if (hasVisibleTerminalOutput(frame.data)) {
           setHasOutput(true);
         }
         if (xtermInstanceRef.current) {
@@ -597,7 +626,17 @@ export function CliLoginModal({
         // ignore
       }
     };
-  }, [target, companionId, harness, cliProfile, runnerId, reauthenticate, sessionNonce, sendResize]);
+  }, [
+    xtermMountPhase,
+    target,
+    companionId,
+    harness,
+    cliProfile,
+    runnerId,
+    reauthenticate,
+    sessionNonce,
+    sendResize,
+  ]);
 
   useEffect(() => {
     const el = fallbackPreRef.current;
@@ -814,13 +853,53 @@ export function CliLoginModal({
             </div>
           )}
 
-          {/* Live Interactive Terminal (xterm.js in browser; plain <pre> fallback for SSR/tests) */}
+          {/* Terminal / Plain Text Toolbar */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode('terminal');
+                  xtermInstanceRef.current?.focus();
+                }}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+                  viewMode === 'terminal'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Terminal className="h-3 w-3" />
+                Terminal
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('plain')}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+                  viewMode === 'plain'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <AlignLeft className="h-3 w-3" />
+                Plain Text
+              </button>
+            </div>
+            <span className="font-mono text-[10px] text-[var(--text-muted)]">
+              {receivedBytes > 0 ? `${receivedBytes} B received` : 'No output yet'}
+            </span>
+          </div>
+
+          {/* Live Interactive Terminal (xterm.js in browser; plain <pre> fallback for SSR/tests or Plain Text mode) */}
           <div
-            onClick={() => xtermInstanceRef.current?.focus()}
-            className="relative h-[34dvh] min-h-[200px] w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-zinc-950 p-2 sm:h-[44vh] sm:min-h-[280px]"
+            onClick={() => {
+              if (viewMode === 'terminal') {
+                xtermInstanceRef.current?.focus();
+              }
+            }}
+            className="relative h-[34dvh] min-h-[200px] w-full shrink-0 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-zinc-950 p-2 sm:h-[44vh] sm:min-h-[280px]"
           >
             <div ref={xtermHostRef} data-testid="cli-login-xterm-host" className="h-full w-full" />
-            {xtermReady && status === 'running' && !hasOutput && (
+            {xtermReady && viewMode === 'terminal' && status === 'running' && !hasOutput && (
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                 <span className="inline-flex items-center gap-2 rounded-lg bg-zinc-900/80 px-3 py-1.5 font-mono text-xs text-zinc-400">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -828,9 +907,10 @@ export function CliLoginModal({
                 </span>
               </div>
             )}
-            {!xtermReady && (
+            {(!xtermReady || viewMode === 'plain') && (
               <pre
                 ref={fallbackPreRef}
+                data-testid="cli-login-plain-output"
                 className="absolute inset-0 z-10 h-full w-full overflow-auto whitespace-pre-wrap break-words bg-zinc-950 p-3 font-mono text-[12px] leading-relaxed text-zinc-100"
               >
                 {fallbackOutput ||
