@@ -1168,7 +1168,9 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       });
       expect(copilotPlan.args).toContain('--mode');
       expect(copilotPlan.args).toContain('plan');
-      expect(copilotPlan.args).toContain('--allow-all-tools');
+      expect(copilotPlan.args).toContain('--allow-tool');
+      expect(copilotPlan.args[copilotPlan.args.indexOf('--allow-tool') + 1]).toBe('shell');
+      expect(copilotPlan.args).not.toContain('--allow-all-tools');
       expect(copilotPlan.args).not.toContain('--autopilot');
 
       const claudePlan = await executor.getAdapter('claude').buildInvocation({

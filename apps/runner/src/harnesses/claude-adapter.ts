@@ -6,6 +6,7 @@ import {
   type TurnUsageSummary,
 } from '@agentmesh/shared';
 import { resolveVaultAuthDir } from './auth-bundle.js';
+import { getPlanModeAllowedMcpServers } from './mcp-config.js';
 import {
   sanitizeProfileSegment,
   type CliHarnessAdapter,
@@ -106,10 +107,17 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
     }
 
     const autopilot = isAutopilotMode(request.mode);
+    let allowedPlanTools: string[] = [];
     if (autopilot) {
       args.push('--dangerously-skip-permissions');
     } else {
       args.push('--permission-mode', 'plan');
+      allowedPlanTools = getPlanModeAllowedMcpServers(mcpConfig).map(
+        (name) => `mcp__${name}__*`,
+      );
+      if (allowedPlanTools.length > 0) {
+        args.push('--allowedTools', ...allowedPlanTools);
+      }
     }
 
     const strictMcpConfig =
@@ -121,9 +129,9 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       }
     }
 
-    // `--mcp-config <configs...>` is variadic in Claude CLI; terminate options with `--`
-    // so the positional prompt is never parsed as a second MCP config path.
-    if (mcpConfig?.claudeConfigPath || prompt.startsWith('-')) {
+    // `--mcp-config <configs...>` and `--allowedTools <tools...>` are variadic in Claude CLI;
+    // terminate options with `--` so the positional prompt is never parsed as an option value.
+    if (mcpConfig?.claudeConfigPath || allowedPlanTools.length > 0 || prompt.startsWith('-')) {
       args.push('--', prompt);
     } else {
       args.push(prompt);

@@ -11,6 +11,7 @@ import {
   CodexHarnessAdapter,
   CopilotHarnessAdapter,
   formatCodexMcpConfigOverrides,
+  getPlanModeAllowedMcpServers,
   memoryApiBaseUrlFromServerUrl,
   resolveDesktopMcpCommand,
   resolveMemoryMcpCommand,
@@ -438,5 +439,175 @@ describe('agentmesh-memory MCP staging', () => {
     const withoutBlock = buildMemorySystemPrompt({ promptBlock: null, hasProject: false });
     expect(withoutBlock).toContain('No pinned or recent memories are loaded yet');
     expect(withoutBlock).not.toContain('Project-scoped memories');
+  });
+});
+
+describe('Plan Mode MCP allowlist for agentmesh-memory & agentmesh-skills', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  async function makeTempDir(): Promise<string> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-plan-mcp-'));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  it('filters only staged agentmesh-memory and agentmesh-skills servers', () => {
+    expect(getPlanModeAllowedMcpServers(undefined)).toEqual([]);
+    expect(getPlanModeAllowedMcpServers(null)).toEqual([]);
+    expect(
+      getPlanModeAllowedMcpServers({
+        servers: {
+          playwright: { command: 'npx', args: [] },
+          'agentmesh-desktop': { command: 'node', args: [] },
+        },
+      }),
+    ).toEqual([]);
+    expect(
+      getPlanModeAllowedMcpServers({
+        servers: {
+          'agentmesh-desktop': { command: 'node', args: [] },
+          playwright: { command: 'npx', args: [] },
+          'agentmesh-memory': { command: 'node', args: ['--memory-mcp-server'] },
+          'agentmesh-skills': { command: 'node', args: ['--skills-mcp-server'] },
+        },
+      }),
+    ).toEqual(['agentmesh-memory', 'agentmesh-skills']);
+  });
+
+  it('allows agentmesh-memory & agentmesh-skills in Copilot Plan Mode without computer-use tools', async () => {
+    const stateRoot = await makeTempDir();
+    const worktree = await makeTempDir();
+    const staged = await stageMcpConfigForTurn({
+      computerUse: true,
+      harness: 'copilot',
+      sessionId: 'sess-plan-cop',
+      turnId: 'turn-1',
+      stateRoot,
+      worktreePath: worktree,
+      platform: 'win32',
+      memoryServer: { command: 'node', args: ['--memory-mcp-server'] },
+      skillCatalog: [
+        {
+          id: 'skill-1',
+          name: 'Memory Manager',
+          slashCommand: '/memory',
+          description: 'Manage memories',
+        },
+      ],
+    });
+
+    for (const mode of ['grill_me', 'interactive'] as const) {
+      const inv = await new CopilotHarnessAdapter().buildInvocation({
+        request: makeBaseRequest(worktree, { harness: 'copilot', mode }),
+        prompt: 'Plan the change',
+        stagedAttachments: [],
+        stateRoot,
+        baseEnv: {},
+        mcpConfig: staged,
+      });
+      expect(inv.args).toContain('--mode');
+      expect(inv.args).toContain('plan');
+      expect(inv.args).not.toContain('--allow-all-tools');
+      const allowedTools: string[] = [];
+      for (let i = 0; i < inv.args.length - 1; i++) {
+        if (inv.args[i] === '--allow-tool') {
+          allowedTools.push(inv.args[i + 1]);
+        }
+      }
+      expect(allowedTools).toEqual(['shell', 'agentmesh-memory', 'agentmesh-skills']);
+      expect(inv.args).not.toContain('playwright');
+      expect(inv.args).not.toContain('agentmesh-desktop');
+    }
+
+    const autopilotInv = await new CopilotHarnessAdapter().buildInvocation({
+      request: makeBaseRequest(worktree, { harness: 'copilot', mode: 'autopilot' }),
+      prompt: 'Implement',
+      stagedAttachments: [],
+      stateRoot,
+      baseEnv: {},
+      mcpConfig: staged,
+    });
+    expect(autopilotInv.args).toContain('--allow-all-tools');
+    expect(autopilotInv.args).not.toContain('--allow-tool');
+
+    await staged.cleanup();
+  });
+
+  it('allows agentmesh-memory & agentmesh-skills in Claude Plan Mode with -- option terminator', async () => {
+    const stateRoot = await makeTempDir();
+    const worktree = await makeTempDir();
+    const staged = await stageMcpConfigForTurn({
+      computerUse: true,
+      harness: 'claude',
+      sessionId: 'sess-plan-claude',
+      turnId: 'turn-1',
+      stateRoot,
+      worktreePath: worktree,
+      platform: 'linux',
+      memoryServer: { command: 'node', args: ['--memory-mcp-server'] },
+      skillCatalog: [
+        {
+          id: 'skill-1',
+          name: 'Memory Manager',
+          slashCommand: '/memory',
+          description: 'Manage memories',
+        },
+      ],
+    });
+
+    for (const mode of ['grill_me', 'interactive'] as const) {
+      const inv = await new ClaudeHarnessAdapter().buildInvocation({
+        request: makeBaseRequest(worktree, { harness: 'claude', mode }),
+        prompt: 'Plan the change',
+        stagedAttachments: [],
+        stateRoot,
+        baseEnv: {},
+        mcpConfig: staged,
+      });
+      expect(inv.args).toContain('--permission-mode');
+      expect(inv.args).toContain('plan');
+      expect(inv.args).not.toContain('--dangerously-skip-permissions');
+      const allowedIdx = inv.args.indexOf('--allowedTools');
+      expect(allowedIdx).toBeGreaterThan(-1);
+      expect(inv.args.slice(allowedIdx + 1, allowedIdx + 3)).toEqual([
+        'mcp__agentmesh-memory__*',
+        'mcp__agentmesh-skills__*',
+      ]);
+      expect(inv.args).not.toContain('mcp__playwright__*');
+      expect(inv.args).not.toContain('mcp__agentmesh-desktop__*');
+      expect(inv.args.slice(-2)).toEqual(['--', 'Plan the change']);
+    }
+
+    const noMcpPlanInv = await new ClaudeHarnessAdapter().buildInvocation({
+      request: makeBaseRequest(worktree, { harness: 'claude', mode: 'grill_me', computerUse: false }),
+      prompt: 'Plan without MCP',
+      stagedAttachments: [],
+      stateRoot,
+      baseEnv: {},
+    });
+    expect(noMcpPlanInv.args).not.toContain('--allowedTools');
+    expect(noMcpPlanInv.args).not.toContain('--');
+
+    const autopilotInv = await new ClaudeHarnessAdapter().buildInvocation({
+      request: makeBaseRequest(worktree, { harness: 'claude', mode: 'autopilot' }),
+      prompt: 'Implement',
+      stagedAttachments: [],
+      stateRoot,
+      baseEnv: {},
+      mcpConfig: staged,
+    });
+    expect(autopilotInv.args).toContain('--dangerously-skip-permissions');
+    expect(autopilotInv.args).not.toContain('--allowedTools');
+
+    await staged.cleanup();
   });
 });
