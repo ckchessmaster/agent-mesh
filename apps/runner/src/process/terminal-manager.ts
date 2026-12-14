@@ -7,6 +7,7 @@ export interface TerminalOpenOptions {
   terminalId: string;
   sessionId: string;
   cwd: string;
+  bypassAllowedRoot?: boolean;
   cols?: number;
   rows?: number;
   shell?: string;
@@ -271,7 +272,11 @@ export class TerminalManager {
     }
 
     const resolvedCwd = path.resolve(options.cwd);
-    if (this.allowedRoot && !isPathInsideRoot(resolvedCwd, this.allowedRoot)) {
+    if (
+      this.allowedRoot &&
+      !options.bypassAllowedRoot &&
+      !isPathInsideRoot(resolvedCwd, this.allowedRoot)
+    ) {
       throw new Error(
         `Terminal cwd "${resolvedCwd}" is outside allowed workspace root "${this.allowedRoot}"`,
       );
@@ -289,6 +294,7 @@ export class TerminalManager {
     const env: NodeJS.ProcessEnv = {
       ...baseEnv,
       TERM: !rawTerm || rawTerm === 'dumb' ? 'xterm-256color' : rawTerm,
+      COLORTERM: baseEnv.COLORTERM?.trim() || 'truecolor',
       COLUMNS: String(options.cols ?? 120),
       LINES: String(options.rows ?? 32),
     };

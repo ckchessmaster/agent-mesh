@@ -2291,7 +2291,8 @@ export class RunnerDaemon {
           {
             terminalId: message.terminalId,
             sessionId: message.sessionId,
-            cwd,
+            cwd: launchSpec.cwd ?? cwd,
+            bypassAllowedRoot: Boolean(launchSpec.cwd),
             cols: message.cols,
             rows: message.rows,
             command: launchSpec.command,

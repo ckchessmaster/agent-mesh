@@ -28,6 +28,7 @@ import {
   appendTerminalOutput,
   CliLoginModal,
   extractLoginHints,
+  hasVisibleTerminalOutput,
   stripAnsi,
 } from './CliLoginModal';
 import { buildSlashMenuOptions, Composer, shouldSendNowOnKeyDown } from './Composer';
@@ -1111,6 +1112,10 @@ describe('UI component render checks', () => {
 
     expect(appendTerminalOutput('abcdef', 'ghij', 6)).toBe('efghij');
 
+    // Pure ANSI control/alt-screen sequences should not count as visible output
+    expect(hasVisibleTerminalOutput('\u001b[?1049h\u001b[?25l\u001b[2J\r\n   ')).toBe(false);
+    expect(hasVisibleTerminalOutput('\u001b[?1049hOpen https://example.com\r\n')).toBe(true);
+
     const html = renderToStaticMarkup(
       <CliLoginModal
         harness="copilot"
@@ -1132,6 +1137,8 @@ describe('UI component render checks', () => {
     expect(html).toContain('rel="noopener noreferrer"');
     expect(html).toContain('ABCD-1234');
     expect(html).toContain('Copy URL');
+    expect(html).toContain('Plain Text');
+    expect(html).toContain('B received');
     expect(html).toContain('Arrow Up');
     expect(html).toContain('Tab');
     expect(html).toContain('Space');
