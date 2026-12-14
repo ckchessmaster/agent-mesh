@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
 import { resolveVaultAuthDir } from './auth-bundle.js';
+import { getPlanModeAllowedMcpServers } from './mcp-config.js';
 import {
   sanitizeProfileSegment,
   type CliHarnessAdapter,
@@ -307,6 +308,9 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
       }
     } else {
       args.push('--mode', 'plan');
+      for (const serverName of getPlanModeAllowedMcpServers(mcpConfig)) {
+        args.push('--allow-tool', serverName);
+      }
     }
 
     if (mcpConfig?.copilotConfigPath) {
