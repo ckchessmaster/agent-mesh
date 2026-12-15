@@ -170,7 +170,7 @@ export const RunnerEnvSchema = z.object({
 export type RunnerEnv = z.infer<typeof RunnerEnvSchema>;
 
 export const DEFAULT_POLYSTRATA_REPO = 'https://github.com/simplexai-labs/PolyStrata.git';
-export const DEFAULT_POLYSTRATA_REF = 'main';
+export const DEFAULT_POLYSTRATA_REF = 'latest';
 
 export interface RunnerConfig {
   serverWsUrl: string;

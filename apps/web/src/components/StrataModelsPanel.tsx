@@ -232,6 +232,22 @@ export function StrataModelsPanel({
         </div>
       )}
 
+      {job?.state === 'failed' && (
+        <div className="space-y-1 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300">
+          <div className="flex items-center gap-1.5 font-semibold">
+            <XCircle className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              {job.stepTitle ?? (job.kind === 'install_model' ? 'Model install failed' : 'Job failed')}
+              {job.model ? ` (${job.model})` : ''}
+            </span>
+          </div>
+          <div className="break-words text-[11px]">{job.error ?? job.message ?? 'Unknown error'}</div>
+          {job.hint && (
+            <div className="text-[11px] text-[var(--text-secondary)]">{job.hint}</div>
+          )}
+        </div>
+      )}
+
       {instance.installedModels.length === 0 ? (
         <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3 py-4 text-center text-xs text-[var(--text-muted)]">
           No models installed yet. Use the installer below to download and configure a PolyStrata model.

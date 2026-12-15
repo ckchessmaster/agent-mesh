@@ -377,7 +377,10 @@ export function StrataFleetOverview({
                     <span className="inline-flex items-center gap-1 truncate">
                       <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
                       {activeJob.stepTitle ?? activeJob.kind}
-                      {activeJob.model ? ` (${activeJob.model})` : ''}
+                      {activeJob.model &&
+                      !(activeJob.stepTitle ?? '').includes(activeJob.model)
+                        ? ` (${activeJob.model})`
+                        : ''}
                     </span>
                     {activeJob.doneBytes != null && activeJob.totalBytes ? (
                       <span className="shrink-0 font-mono">
@@ -385,11 +388,30 @@ export function StrataFleetOverview({
                       </span>
                     ) : null}
                   </div>
+                  {(activeJob.progressLabel || activeJob.message) && (
+                    <div className="truncate text-[10px] text-[var(--text-secondary)]">
+                      {activeJob.progressLabel ?? activeJob.message}
+                    </div>
+                  )}
                   <div className="h-1 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
                     <div
-                      className="h-full rounded-full bg-indigo-500 transition-all"
+                      className={`h-full rounded-full bg-indigo-500 transition-all${
+                        jobPct === null ? ' animate-pulse' : ''
+                      }`}
                       style={{ width: `${jobPct ?? 20}%` }}
                     />
+                  </div>
+                </div>
+              )}
+
+              {!activeJob && instance.activeJob?.state === 'failed' && (
+                <div className="mt-2 rounded-lg border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[10px] text-rose-700 dark:text-rose-300">
+                  <div className="font-semibold truncate">
+                    {instance.activeJob.stepTitle ?? 'Job failed'}
+                    {instance.activeJob.model ? ` (${instance.activeJob.model})` : ''}
+                  </div>
+                  <div className="line-clamp-2 break-words">
+                    {instance.activeJob.error ?? instance.activeJob.message ?? 'Unknown error'}
                   </div>
                 </div>
               )}

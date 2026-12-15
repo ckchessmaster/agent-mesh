@@ -266,6 +266,68 @@ export class PolyStrataBootstrap {
     return env;
   }
 
+  /**
+   * Resolves the git ref to clone/fetch. When `repoRef` is `'latest'`, queries
+   * GitHub Releases for the latest release tag (falling back to `'main'` if
+   * unreachable) so new installs and updates get a tag with prebuilt binaries
+   * rather than an unreleased `main` commit that requires local CUDA compilation.
+   */
+  async resolveCheckoutRef(): Promise<string> {
+    if (this.repoRef !== 'latest') {
+      return this.repoRef;
+    }
+
+    const ghMatch = /^https?:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(
+      this.repoUrl.trim(),
+    );
+    if (!ghMatch) {
+      return 'main';
+    }
+    const owner = ghMatch[1]!;
+    const repo = ghMatch[2]!;
+    const headers = {
+      'User-Agent': 'agentmesh-runner',
+      Accept: 'application/vnd.github+json',
+    };
+
+    try {
+      const latestRes = await this.fetchImpl(
+        `https://api.github.com/repos/${owner}/${repo}/releases/latest`,
+        { headers, signal: AbortSignal.timeout(5_000) },
+      );
+      if (latestRes.ok) {
+        const data = (await latestRes.json()) as { tag_name?: unknown };
+        if (typeof data.tag_name === 'string' && data.tag_name.trim()) {
+          return data.tag_name.trim();
+        }
+      }
+    } catch {
+      // fall through to recent releases list
+    }
+
+    try {
+      const listRes = await this.fetchImpl(
+        `https://api.github.com/repos/${owner}/${repo}/releases?per_page=3`,
+        { headers, signal: AbortSignal.timeout(5_000) },
+      );
+      if (listRes.ok) {
+        const releases = (await listRes.json()) as Array<{ tag_name?: unknown; draft?: unknown }>;
+        if (Array.isArray(releases)) {
+          for (const rel of releases) {
+            if (rel.draft === true) continue;
+            if (typeof rel.tag_name === 'string' && rel.tag_name.trim()) {
+              return rel.tag_name.trim();
+            }
+          }
+        }
+      }
+    } catch {
+      // fall back to main
+    }
+
+    return 'main';
+  }
+
   async resolveVenvPython(): Promise<string | null> {
     const candidates =
       this.platform === 'win32'
@@ -507,10 +569,18 @@ export class PolyStrataBootstrap {
     try {
       const hasSetup = await this.fileExistsImpl(this.setupPyPath);
       if (!hasSetup) {
+        const targetRef = await this.resolveCheckoutRef();
+        if (targetRef !== this.repoRef) {
+          job = this.emitJobUpdate(
+            job,
+            { message: `Cloning ${this.repoUrl} (${targetRef})…` },
+            onProgress,
+          );
+        }
         await this.mkdirImpl(this.pathApi.dirname(this.polystrataDir));
         const cloneRes = await this.execImpl(
           'git',
-          ['clone', '--depth', '1', '--branch', this.repoRef, this.repoUrl, this.polystrataDir],
+          ['clone', '--depth', '1', '--branch', targetRef, this.repoUrl, this.polystrataDir],
           { timeoutMs: 180_000 },
         );
         if (cloneRes.exitCode !== 0 || cloneRes.timedOut) {
@@ -618,9 +688,18 @@ export class PolyStrataBootstrap {
         return { runtimeVersion: res.runtimeVersion };
       }
 
+      const targetRef = await this.resolveCheckoutRef();
+      if (targetRef !== this.repoRef) {
+        job = this.emitJobUpdate(
+          job,
+          { message: `Fetching ${targetRef} from ${this.repoUrl}…` },
+          onProgress,
+        );
+      }
+
       const fetchRes = await this.execImpl(
         'git',
-        ['-C', this.polystrataDir, 'fetch', '--depth', '1', 'origin', this.repoRef],
+        ['-C', this.polystrataDir, 'fetch', '--depth', '1', 'origin', targetRef],
         { timeoutMs: 120_000 },
       );
       if (fetchRes.exitCode !== 0 || fetchRes.timedOut) {

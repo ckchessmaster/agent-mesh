@@ -177,4 +177,70 @@ describe('PolyStrataBootstrap', () => {
       'https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.15-rc.1/strata-poly-windows-x64-4c9df3ee50f7b7fb.zip',
     ]);
   });
+
+  it('resolves latest release tag when repoRef is latest and falls back to main on API error', async () => {
+    const execCalls: Array<{ command: string; args: readonly string[] }> = [];
+    const files = new Set<string>();
+
+    const bootstrapLatest = new PolyStrataBootstrap({
+      polystrataDir: '/state/polystrata',
+      repoUrl: 'https://github.com/simplexai-labs/PolyStrata.git',
+      repoRef: 'latest',
+      stateRoot: '/state',
+      platform: 'linux',
+      fileExistsImpl: async (p) => files.has(p),
+      mkdirImpl: async () => undefined,
+      fetchImpl: (async (url: string | URL | Request) => {
+        if (String(url).endsWith('/releases/latest')) {
+          return new Response(JSON.stringify({ tag_name: 'v0.2.20-poly.15' }), { status: 200 });
+        }
+        return new Response(null, { status: 404 });
+      }) as typeof fetch,
+      execImpl: async (command, args) => {
+        execCalls.push({ command, args });
+        if (command === 'git' && args[0] === 'clone') {
+          files.add('/state/polystrata/terminal/setup.py');
+          files.add('/state/polystrata/terminal/serve/server.py');
+          return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+        }
+        if (command === 'python3' && args.includes('--version')) {
+          return { exitCode: 0, signal: null, stdout: 'Python 3.12.4\n', stderr: '', timedOut: false, aborted: false };
+        }
+        if (command === 'python3' && args.includes('venv')) {
+          files.add('/state/polystrata/terminal/.venv/bin/python');
+          return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+        }
+        if (command.endsWith('/bin/python') && args.includes('pip')) {
+          return { exitCode: 0, signal: null, stdout: 'pip 24.0', stderr: '', timedOut: false, aborted: false };
+        }
+        if (command === 'git' && args.includes('describe')) {
+          return { exitCode: 0, signal: null, stdout: 'v0.2.20-poly.15\n', stderr: '', timedOut: false, aborted: false };
+        }
+        if (command === 'git' && (args.includes('fetch') || args.includes('reset'))) {
+          return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+        }
+        return { exitCode: 1, signal: null, stdout: '', stderr: 'unexpected', timedOut: false, aborted: false };
+      },
+    });
+
+    await bootstrapLatest.bootstrap();
+    const cloneCall = execCalls.find((c) => c.command === 'git' && c.args[0] === 'clone');
+    expect(cloneCall?.args).toContain('v0.2.20-poly.15');
+
+    await bootstrapLatest.update();
+    const fetchCall = execCalls.find((c) => c.command === 'git' && c.args.includes('fetch'));
+    expect(fetchCall?.args).toContain('v0.2.20-poly.15');
+
+    const bootstrapFallback = new PolyStrataBootstrap({
+      polystrataDir: '/state/polystrata',
+      repoUrl: 'https://github.com/simplexai-labs/PolyStrata.git',
+      repoRef: 'latest',
+      stateRoot: '/state',
+      platform: 'linux',
+      fetchImpl: (async () => {
+        throw new Error('network down');
+      }) as typeof fetch,
+    });
+    expect(await bootstrapFallback.resolveCheckoutRef()).toBe('main');
+  });
 });
