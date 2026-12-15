@@ -663,14 +663,17 @@ export class PolyStrataInstaller {
       }
     };
 
+    const resolvedEnv = await this.bootstrap.resolveSetupEnv(venvPython);
+    const setupEnv = {
+      ...this.env,
+      ...resolvedEnv,
+      PYTHONUTF8: '1',
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUNBUFFERED: '1',
+    };
     const child = this.spawnImpl(venvPython, args, {
       cwd: this.terminalDir,
-      env: {
-        ...this.env,
-        PYTHONUTF8: '1',
-        PYTHONIOENCODING: 'utf-8',
-        PYTHONUNBUFFERED: '1',
-      },
+      env: setupEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });

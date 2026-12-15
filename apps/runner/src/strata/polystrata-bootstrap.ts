@@ -146,6 +146,126 @@ export class PolyStrataBootstrap {
     };
   }
 
+  /**
+   * Builds the environment for running PolyStrata `setup.py` (`--setup` / `--update`).
+   * - Sets `CUDAFLAGS=-allow-unsupported-compiler` on Windows if unset so CUDA 12.x
+   *   local fallback builds do not fail on newer VS 2022 toolsets.
+   * - Resolves `STRATA_POLY_PREBUILT_URL` to the checkout's GitHub release tag (including
+   *   prereleases such as `v0.2.20-poly.15-rc.1`) when `poly_asset()` exists there, avoiding
+   *   `/releases/latest/download/` 404s and unnecessary local CUDA builds.
+   */
+  async resolveSetupEnv(venvPython?: string): Promise<NodeJS.ProcessEnv> {
+    const env: NodeJS.ProcessEnv = { ...this.pythonEnv };
+    if (this.platform === 'win32' && !env.CUDAFLAGS) {
+      env.CUDAFLAGS = '-allow-unsupported-compiler';
+    }
+    if (env.STRATA_POLY_PREBUILT_URL) {
+      return env;
+    }
+
+    const ghMatch = /^https?:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(
+      this.repoUrl.trim(),
+    );
+    if (!ghMatch) {
+      return env;
+    }
+    const owner = ghMatch[1]!;
+    const repo = ghMatch[2]!;
+
+    try {
+      const hasGitDir = await this.fileExistsImpl(this.pathApi.join(this.polystrataDir, '.git'));
+      if (!hasGitDir) {
+        return env;
+      }
+
+      const py = venvPython ?? (await this.resolveVenvPython());
+      if (!py) {
+        return env;
+      }
+
+      const assetRes = await this.execImpl(
+        py,
+        [
+          '-c',
+          'import sys; sys.path.insert(0, sys.argv[1]); import setup; print(setup.poly_asset())',
+          this.terminalDir,
+        ],
+        { timeoutMs: 10_000, cwd: this.terminalDir, env: this.pythonEnv },
+      );
+      const asset =
+        assetRes.exitCode === 0 && !assetRes.timedOut
+          ? assetRes.stdout.trim().split(/\r?\n/)[0]?.trim() ?? ''
+          : '';
+      if (!asset) {
+        return env;
+      }
+
+      const tagRes = await this.execImpl(
+        'git',
+        ['-C', this.polystrataDir, 'describe', '--tags', '--abbrev=0', 'HEAD'],
+        { timeoutMs: 5_000 },
+      );
+      const localTag =
+        tagRes.exitCode === 0 && !tagRes.timedOut
+          ? tagRes.stdout.trim().split(/\r?\n/)[0]?.trim() ?? ''
+          : '';
+
+      if (localTag) {
+        const base = `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(localTag)}/`;
+        try {
+          const headRes = await this.fetchImpl(`${base}${asset}`, {
+            method: 'HEAD',
+            redirect: 'follow',
+            signal: AbortSignal.timeout(5_000),
+          });
+          if (headRes.ok) {
+            env.STRATA_POLY_PREBUILT_URL = base;
+            return env;
+          }
+        } catch {
+          // continue to API fallback
+        }
+      }
+
+      try {
+        const relRes = await this.fetchImpl(
+          `https://api.github.com/repos/${owner}/${repo}/releases?per_page=5`,
+          {
+            headers: {
+              'User-Agent': 'agentmesh-runner',
+              Accept: 'application/vnd.github+json',
+            },
+            signal: AbortSignal.timeout(5_000),
+          },
+        );
+        if (relRes.ok) {
+          const releases = (await relRes.json()) as Array<{
+            tag_name?: unknown;
+            assets?: Array<{ name?: unknown }>;
+          }>;
+          if (Array.isArray(releases)) {
+            for (const rel of releases) {
+              const tagName = typeof rel.tag_name === 'string' ? rel.tag_name.trim() : '';
+              if (!tagName) continue;
+              const hasAsset =
+                Array.isArray(rel.assets) && rel.assets.some((a) => a?.name === asset);
+              if (hasAsset) {
+                env.STRATA_POLY_PREBUILT_URL = `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tagName)}/`;
+                return env;
+              }
+            }
+          }
+        }
+      } catch {
+        // leave STRATA_POLY_PREBUILT_URL unset so setup.py uses its default
+      }
+    } catch {
+      // non-fatal
+    }
+
+    return env;
+  }
+
   async resolveVenvPython(): Promise<string | null> {
     const candidates =
       this.platform === 'win32'
@@ -545,10 +665,11 @@ export class PolyStrataBootstrap {
             },
             onProgress,
           );
+          const setupEnv = await this.resolveSetupEnv(venvPython);
           const updateRes = await this.execImpl(
             venvPython,
             [this.setupPyPath, '--update', '--yes', '--no-start', '--output', 'jsonl'],
-            { timeoutMs: 300_000, cwd: this.terminalDir, env: this.pythonEnv },
+            { timeoutMs: 300_000, cwd: this.terminalDir, env: setupEnv },
           );
           if (updateRes.exitCode !== 0 || updateRes.timedOut) {
             throw new Error(summarizeFailure(updateRes, 'PolyStrata engine update failed'));
