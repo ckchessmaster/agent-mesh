@@ -342,6 +342,78 @@ function projectAgySnapshot(
   };
 }
 
+function parseAgyCliUsageJson(rawStdout: string): AgyRawQuotaGroup[] | null {
+  const trimmed = rawStdout.trim();
+  if (!trimmed) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+
+  const root = asRecord(parsed);
+  if (!root) return null;
+  const status = asNonEmptyString(root.status)?.toUpperCase();
+  if (status && status !== 'SUCCESS') {
+    return null;
+  }
+
+  const commandRec = asRecord(root.command);
+  const dataRec = asRecord(commandRec?.data) ?? asRecord(root.data);
+  const rawGroups = Array.isArray(dataRec?.groups) ? dataRec.groups : null;
+  if (!rawGroups || rawGroups.length === 0) {
+    return null;
+  }
+
+  const groups: AgyRawQuotaGroup[] = [];
+  for (const entry of rawGroups) {
+    const grp = asRecord(entry);
+    if (!grp) continue;
+    const displayName = asNonEmptyString(grp.name) ?? asNonEmptyString(grp.displayName) ?? 'Models';
+    const buckets = Array.isArray(grp.buckets) ? grp.buckets : [];
+    const bucketIds: string[] = [];
+    const windows: ProviderQuotaWindow[] = [];
+
+    for (let i = 0; i < buckets.length; i += 1) {
+      const bucket = asRecord(buckets[i]);
+      if (!bucket) continue;
+      if (bucket.disabled === true) continue;
+
+      const bucketId =
+        asNonEmptyString(bucket.id) ??
+        asNonEmptyString(bucket.bucketId) ??
+        `${displayName.toLowerCase()}-${i}`;
+      bucketIds.push(bucketId);
+
+      const frac = asFiniteNumber(bucket.remaining_fraction ?? bucket.remainingFraction);
+      if (frac === null || frac < 0 || frac > 1) continue;
+
+      const windowKey = asNonEmptyString(bucket.window);
+      const windowLabel = formatAgyWindowLabel(
+        windowKey,
+        asNonEmptyString(bucket.name) ?? asNonEmptyString(bucket.displayName),
+      );
+      windows.push({
+        id: bucketId,
+        label: `${displayName} · ${windowLabel}`,
+        remainingPct: clampPct(frac * 100),
+        unit: 'percent',
+        unlimited: false,
+        resetsAt: normalizeIsoTimestamp(bucket.reset_time ?? bucket.resetTime),
+      });
+    }
+
+    groups.push({
+      family: detectAgyGroupFamily(displayName, bucketIds),
+      displayName,
+      windows,
+    });
+  }
+
+  return groups.some((g) => g.windows.length > 0) ? groups : null;
+}
+
 async function probeAgyRaw(
   env: NodeJS.ProcessEnv,
   homeDir: string,
@@ -351,6 +423,28 @@ async function probeAgyRaw(
   now: Date,
 ): Promise<AgyRawProbeResult> {
   const checkedAt = now.toISOString();
+
+  // Prefer native `agy usage --output-format json` (available in agy v1.5.31+)
+  try {
+    const cliRes = await execFileImpl('agy', ['usage', '--output-format', 'json'], {
+      env,
+      timeoutMs,
+    });
+    if (cliRes.exitCode === 0) {
+      const cliGroups = parseAgyCliUsageJson(cliRes.stdout);
+      if (cliGroups) {
+        return {
+          supported: true,
+          plan: null,
+          groups: cliGroups,
+          checkedAt,
+        };
+      }
+    }
+  } catch {
+    // Fall back to direct Cloud Code RPC probing for older agy binaries
+  }
+
   let { token, fromFile } = await readAgyOAuthToken(env, homeDir);
   if (!token) {
     return { supported: false, plan: null, groups: [], checkedAt };

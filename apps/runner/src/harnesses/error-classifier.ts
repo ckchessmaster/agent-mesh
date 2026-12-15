@@ -19,6 +19,7 @@ const MISSING_SESSION_PATTERNS: readonly RegExp[] = [
   /\b(?:session|thread|conversation)\s+(?:"[^"]+"\s+|'[^']+'\s+|id\s+[^\s]+\s+)?(?:not\s+found|does\s+not\s+exist|missing)\b/i,
   /\bcould\s+not\s+find\s+(?:session|conversation|thread)\b/i,
   /\bno\s+rollout\s+found\s+for\s+thread\b/i,
+  /\bfailed\s+to\s+read\s+session\b/i,
 ];
 
 export function isMissingNativeSessionText(text: string | null | undefined): boolean {

@@ -1,16 +1,30 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
+import { killProcessTree, spawnInProcessGroup } from '../process/kill-tree.js';
+import { AcpNotSupportedError, executeAgyAcpTurn } from './agy-acp-client.js';
 import { resolveVaultAuthDir } from './auth-bundle.js';
 import {
   sanitizeProfileSegment,
   type CliHarnessAdapter,
+  type HarnessCustomExecuteContext,
+  type HarnessCustomExecuteResult,
   type HarnessInvocation,
   type HarnessInvocationContext,
   type HarnessOutputParser,
   type HarnessParseSummary,
   type HarnessParserContext,
 } from './types.js';
+
+const MAX_CAPTURED_STREAM_CHARS = 128 * 1024;
+
+function appendBounded(current: string, chunk: string): string {
+  const combined = current + chunk;
+  if (combined.length <= MAX_CAPTURED_STREAM_CHARS) {
+    return combined;
+  }
+  return combined.slice(combined.length - MAX_CAPTURED_STREAM_CHARS);
+}
 
 interface JsonRecord {
   [key: string]: unknown;
@@ -675,6 +689,167 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
           emittedUsage,
         };
       },
+    };
+  }
+
+  async executeTurn(ctx: HarnessCustomExecuteContext): Promise<HarnessCustomExecuteResult> {
+    const transport = (
+      ctx.request.env?.AGENTMESH_AGY_TRANSPORT ??
+      ctx.baseEnv.AGENTMESH_AGY_TRANSPORT ??
+      process.env.AGENTMESH_AGY_TRANSPORT
+    )
+      ?.trim()
+      .toLowerCase();
+
+    if (transport !== 'stream-json') {
+      const prefixLen = Math.max(0, ctx.invocation.args.length - ctx.rawInvocation.args.length);
+      const acpArgs = [...ctx.invocation.args.slice(0, prefixLen), 'acp'];
+      try {
+        return await executeAgyAcpTurn({
+          command: ctx.invocation.command,
+          args: acpArgs,
+          cwd: ctx.invocation.cwd,
+          env: ctx.invocation.env,
+          prompt: ctx.prompt,
+          request: ctx.request,
+          emit: ctx.emit,
+          messageId: ctx.messageId,
+          signal: ctx.signal,
+          killGraceMs: ctx.killGraceMs,
+        });
+      } catch (err) {
+        if (!(err instanceof AcpNotSupportedError) || ctx.signal.aborted) {
+          throw err;
+        }
+        // Fall through to legacy `agy -p --output-format stream-json` for older binaries
+      }
+    }
+
+    return this.executeStreamJsonTurn(ctx);
+  }
+
+  private async executeStreamJsonTurn(
+    ctx: HarnessCustomExecuteContext,
+  ): Promise<HarnessCustomExecuteResult> {
+    const parser = this.createOutputParser({
+      request: ctx.request,
+      emit: ctx.emit,
+      messageId: ctx.messageId,
+    });
+
+    let stdoutBuffer = '';
+    let stderrBuffer = '';
+    let capturedStdout = '';
+    let capturedStderr = '';
+    let exitCode: number | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
+    let spawnError: Error | null = null;
+    let killPromise: Promise<unknown> | null = null;
+
+    const child = spawnInProcessGroup(ctx.invocation.command, ctx.invocation.args, {
+      cwd: ctx.invocation.cwd,
+      env: ctx.invocation.env,
+      stdio: [ctx.invocation.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
+
+    if (ctx.invocation.stdin !== undefined && child.stdin) {
+      child.stdin.write(ctx.invocation.stdin);
+      child.stdin.end();
+    }
+
+    const onAbort = () => {
+      if (!killPromise) {
+        killPromise = killProcessTree(child, { graceMs: ctx.killGraceMs }).catch(
+          () => undefined,
+        );
+      }
+    };
+
+    if (ctx.signal.aborted) {
+      onAbort();
+    } else {
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const flushStdoutLines = (isFinal: boolean) => {
+      const lines = stdoutBuffer.split(/\r?\n/);
+      if (!isFinal) {
+        stdoutBuffer = lines.pop() ?? '';
+      } else {
+        stdoutBuffer = '';
+      }
+      for (const line of lines) {
+        if (line.length > 0) {
+          parser.feedStdoutLine(line);
+        }
+      }
+    };
+
+    const flushStderrLines = (isFinal: boolean) => {
+      const lines = stderrBuffer.split(/\r?\n/);
+      if (!isFinal) {
+        stderrBuffer = lines.pop() ?? '';
+      } else {
+        stderrBuffer = '';
+      }
+      if (parser.feedStderrLine) {
+        for (const line of lines) {
+          if (line.length > 0) {
+            parser.feedStderrLine(line);
+          }
+        }
+      }
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      capturedStdout = appendBounded(capturedStdout, text);
+      stdoutBuffer += text;
+      flushStdoutLines(false);
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      capturedStderr = appendBounded(capturedStderr, text);
+      stderrBuffer += text;
+      flushStderrLines(false);
+    });
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+
+      child.once('error', (err) => {
+        spawnError = err;
+        done();
+      });
+
+      child.once('close', (code, sig) => {
+        exitCode = code;
+        exitSignal = sig;
+        done();
+      });
+    });
+
+    ctx.signal.removeEventListener('abort', onAbort);
+    if (killPromise) {
+      await killPromise;
+    }
+
+    flushStdoutLines(true);
+    flushStderrLines(true);
+
+    return {
+      summary: parser.finalize(exitCode, exitSignal),
+      exitCode,
+      exitSignal,
+      spawnError,
+      stdout: capturedStdout,
+      stderr: capturedStderr,
     };
   }
 }

@@ -935,20 +935,11 @@ export class HarnessTurnExecutor implements TurnExecutor {
       }
     }
 
-    const parser = adapter.createOutputParser({
-      request: req,
-      emit,
-      messageId,
-    });
-
-    let stdoutBuffer = '';
-    let stderrBuffer = '';
     let capturedStdout = '';
     let capturedStderr = '';
     let exitCode: number | null = null;
     let exitSignal: NodeJS.Signals | null = null;
     let spawnError: Error | null = null;
-    let killPromise: Promise<unknown> | null = null;
 
     if (signal.aborted) {
       // Cancelled during attachment/file/MCP staging: return `cancelled`
@@ -973,109 +964,144 @@ export class HarnessTurnExecutor implements TurnExecutor {
       };
     }
 
+    let summary: ReturnType<ReturnType<CliHarnessAdapter['createOutputParser']>['finalize']>;
     try {
-      const child = spawnInProcessGroup(invocation.command, invocation.args, {
-        cwd: invocation.cwd,
-        env: invocation.env,
-        stdio: [invocation.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-      });
-
-      if (invocation.stdin !== undefined && child.stdin) {
-        child.stdin.write(invocation.stdin);
-        child.stdin.end();
-      }
-
-      const onAbort = () => {
-        if (!killPromise) {
-          killPromise = killProcessTree(child, { graceMs: this.killGraceMs }).catch(
-            () => undefined,
-          );
-        }
-      };
-
-      if (signal.aborted) {
-        onAbort();
+      if (adapter.executeTurn) {
+        const customResult = await adapter.executeTurn({
+          request: req,
+          prompt: composedPrompt,
+          stagedAttachments,
+          stateRoot: this.stateRoot,
+          baseEnv: adapterBaseEnv,
+          binaryOverride: hasCommandPrefix ? undefined : discoveredBinary,
+          mcpConfig,
+          invocation,
+          rawInvocation,
+          emit,
+          messageId,
+          signal,
+          killGraceMs: this.killGraceMs,
+        });
+        summary = customResult.summary;
+        exitCode = customResult.exitCode;
+        exitSignal = customResult.exitSignal;
+        spawnError = customResult.spawnError;
+        capturedStdout = customResult.stdout;
+        capturedStderr = customResult.stderr;
       } else {
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
+        const parser = adapter.createOutputParser({
+          request: req,
+          emit,
+          messageId,
+        });
 
-      const flushStdoutLines = (isFinal: boolean) => {
-        const lines = stdoutBuffer.split(/\r?\n/);
-        if (!isFinal) {
-          stdoutBuffer = lines.pop() ?? '';
-        } else {
-          stdoutBuffer = '';
+        let stdoutBuffer = '';
+        let stderrBuffer = '';
+        let killPromise: Promise<unknown> | null = null;
+
+        const child = spawnInProcessGroup(invocation.command, invocation.args, {
+          cwd: invocation.cwd,
+          env: invocation.env,
+          stdio: [invocation.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+        });
+
+        if (invocation.stdin !== undefined && child.stdin) {
+          child.stdin.write(invocation.stdin);
+          child.stdin.end();
         }
-        for (const line of lines) {
-          if (line.length > 0) {
-            parser.feedStdoutLine(line);
+
+        const onAbort = () => {
+          if (!killPromise) {
+            killPromise = killProcessTree(child, { graceMs: this.killGraceMs }).catch(
+              () => undefined,
+            );
           }
-        }
-      };
-
-      const flushStderrLines = (isFinal: boolean) => {
-        const lines = stderrBuffer.split(/\r?\n/);
-        if (!isFinal) {
-          stderrBuffer = lines.pop() ?? '';
-        } else {
-          stderrBuffer = '';
-        }
-        if (parser.feedStderrLine) {
-          for (const line of lines) {
-            if (line.length > 0) {
-              parser.feedStderrLine(line);
-            }
-          }
-        }
-      };
-
-      child.stdout?.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8');
-        capturedStdout = appendBounded(capturedStdout, text);
-        stdoutBuffer += text;
-        flushStdoutLines(false);
-      });
-
-      child.stderr?.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8');
-        capturedStderr = appendBounded(capturedStderr, text);
-        stderrBuffer += text;
-        flushStderrLines(false);
-      });
-
-      await new Promise<void>((resolve) => {
-        let settled = false;
-        const done = () => {
-          if (settled) return;
-          settled = true;
-          resolve();
         };
 
-        child.once('error', (err) => {
-          spawnError = err;
-          done();
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        const flushStdoutLines = (isFinal: boolean) => {
+          const lines = stdoutBuffer.split(/\r?\n/);
+          if (!isFinal) {
+            stdoutBuffer = lines.pop() ?? '';
+          } else {
+            stdoutBuffer = '';
+          }
+          for (const line of lines) {
+            if (line.length > 0) {
+              parser.feedStdoutLine(line);
+            }
+          }
+        };
+
+        const flushStderrLines = (isFinal: boolean) => {
+          const lines = stderrBuffer.split(/\r?\n/);
+          if (!isFinal) {
+            stderrBuffer = lines.pop() ?? '';
+          } else {
+            stderrBuffer = '';
+          }
+          if (parser.feedStderrLine) {
+            for (const line of lines) {
+              if (line.length > 0) {
+                parser.feedStderrLine(line);
+              }
+            }
+          }
+        };
+
+        child.stdout?.on('data', (chunk: Buffer) => {
+          const text = chunk.toString('utf8');
+          capturedStdout = appendBounded(capturedStdout, text);
+          stdoutBuffer += text;
+          flushStdoutLines(false);
         });
 
-        child.once('close', (code, sig) => {
-          exitCode = code;
-          exitSignal = sig;
-          done();
+        child.stderr?.on('data', (chunk: Buffer) => {
+          const text = chunk.toString('utf8');
+          capturedStderr = appendBounded(capturedStderr, text);
+          stderrBuffer += text;
+          flushStderrLines(false);
         });
-      });
 
-      signal.removeEventListener('abort', onAbort);
-      if (killPromise) {
-        await killPromise;
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+
+          child.once('error', (err) => {
+            spawnError = err;
+            done();
+          });
+
+          child.once('close', (code, sig) => {
+            exitCode = code;
+            exitSignal = sig;
+            done();
+          });
+        });
+
+        signal.removeEventListener('abort', onAbort);
+        if (killPromise) {
+          await killPromise;
+        }
+
+        // Flush any remaining buffered output without trailing newline
+        flushStdoutLines(true);
+        flushStderrLines(true);
+        summary = parser.finalize(exitCode, exitSignal);
       }
-
-      // Flush any remaining buffered output without trailing newline
-      flushStdoutLines(true);
-      flushStderrLines(true);
     } finally {
       await mcpConfig?.cleanup().catch(() => undefined);
     }
 
-    const summary = parser.finalize(exitCode, exitSignal);
     if (summary.usage) {
       if (resolvedAipContextWindowTokens !== null) {
         summary.usage = {

@@ -73,6 +73,31 @@ export interface HarnessParserContext {
   messageId: string;
 }
 
+export interface HarnessCustomExecuteContext {
+  request: HarnessTurnRequest;
+  prompt: string;
+  stagedAttachments: string[];
+  stateRoot: string;
+  baseEnv: NodeJS.ProcessEnv;
+  binaryOverride?: string;
+  mcpConfig?: StagedMcpConfig;
+  invocation: HarnessInvocation;
+  rawInvocation: HarnessInvocation;
+  emit: TurnEventCallback;
+  messageId: string;
+  signal: AbortSignal;
+  killGraceMs: number;
+}
+
+export interface HarnessCustomExecuteResult {
+  summary: HarnessParseSummary;
+  exitCode: number | null;
+  exitSignal: NodeJS.Signals | null;
+  spawnError: Error | null;
+  stdout: string;
+  stderr: string;
+}
+
 export interface HarnessParseSummary {
   finalText?: string;
   thought?: string | null;
@@ -94,6 +119,7 @@ export interface CliHarnessAdapter {
   readonly defaultBinary: string;
   buildInvocation(ctx: HarnessInvocationContext): Promise<HarnessInvocation> | HarnessInvocation;
   createOutputParser(ctx: HarnessParserContext): HarnessOutputParser;
+  executeTurn?(ctx: HarnessCustomExecuteContext): Promise<HarnessCustomExecuteResult>;
 }
 
 export interface ArtifactWatchEntry {
