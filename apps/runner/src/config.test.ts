@@ -165,7 +165,7 @@ describe('loadRunnerConfig', () => {
     expect(defaults.strata).toEqual({
       polystrataDir: '/workspaces/.state/polystrata',
       polystrataRepo: 'https://github.com/simplexai-labs/PolyStrata.git',
-      polystrataRef: 'main',
+      polystrataRef: 'latest',
       dataDir: '/workspaces/.state/polystrata-data',
       expectedAccess: 'local',
       autoStartDefault: false,

@@ -3296,6 +3296,77 @@ describe('UI component render checks', () => {
     expect(uninstalledHtml).toContain('Install PolyStrata');
     expect(uninstalledHtml).toContain('Creating PolyStrata virtual environment');
 
+    // Installed card with running model install shows message, pulses indeterminate bar, and avoids duplicate "(model)"
+    const installingHtml = renderToStaticMarkup(
+      <StrataFleetOverview
+        instances={[
+          {
+            ...fleetInstance,
+            installed: true,
+            state: 'installing_model',
+            installedModels: [],
+            modelId: null,
+            activeJob: {
+              jobId: 'job-install-1',
+              kind: 'install_model',
+              state: 'running',
+              model: 'IQ2_S',
+              stepTitle: 'Installing IQ2_S',
+              message: 'Preparing installation in E:\\AI\\LLM\\PolyStrata-data…',
+              startedAt: '2026-12-15T00:00:00.000Z',
+              updatedAt: '2026-12-15T00:00:01.000Z',
+            },
+          },
+        ]}
+        loading={false}
+        error={null}
+        latestSampleFor={() => undefined}
+        latestRequestFor={() => undefined}
+        onControl={vi.fn(async () => {})}
+        onUpdateConfig={vi.fn(async () => {})}
+        onSelect={vi.fn()}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+    expect(installingHtml).toContain('Installing IQ2_S');
+    expect(installingHtml).not.toContain('Installing IQ2_S (IQ2_S)');
+    expect(installingHtml).toContain('Preparing installation in E:\\AI\\LLM\\PolyStrata-data…');
+    expect(installingHtml).toContain('animate-pulse');
+
+    // Failed install job error is surfaced on the fleet card instead of silently disappearing
+    const failedJobHtml = renderToStaticMarkup(
+      <StrataFleetOverview
+        instances={[
+          {
+            ...fleetInstance,
+            installed: true,
+            state: 'stopped',
+            installedModels: [],
+            modelId: null,
+            activeJob: {
+              jobId: 'job-install-fail',
+              kind: 'install_model',
+              state: 'failed',
+              model: 'IQ2_S',
+              stepTitle: 'Installing IQ2_S',
+              error: 'ENOENT: no such file or directory, mkdir E:\\AI\\LLM\\PolyStrata-data',
+              startedAt: '2026-12-15T00:00:00.000Z',
+              updatedAt: '2026-12-15T00:00:01.000Z',
+            },
+          },
+        ]}
+        loading={false}
+        error={null}
+        latestSampleFor={() => undefined}
+        latestRequestFor={() => undefined}
+        onControl={vi.fn(async () => {})}
+        onUpdateConfig={vi.fn(async () => {})}
+        onSelect={vi.fn()}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+    expect(failedJobHtml).toContain('ENOENT: no such file or directory');
+
     // RunnersPanel workload selector, GPU badges, and .env snippet
     const gpuRunnerHtml = renderToStaticMarkup(
       <RunnersPanel
