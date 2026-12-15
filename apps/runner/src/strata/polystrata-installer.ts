@@ -92,71 +92,96 @@ export function isSubpathStrictlyInside(
   return Boolean(rel && rel !== '.' && !rel.startsWith('..') && !pathImpl.isAbsolute(rel));
 }
 
-function formatContextFlag(tokens: number): string {
-  if (tokens % 1024 === 0) {
-    return `${tokens / 1024}k`;
-  }
-  return String(tokens);
-}
-
-const CATALOG_PROBE_SCRIPT = `
+export const CATALOG_PROBE_SCRIPT = `
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import setup
-families_raw = getattr(setup, "FAMILIES", {})
+
 models_raw = getattr(setup, "MODELS", {})
 contexts_raw = getattr(setup, "CONTEXTS", {})
+poly_contexts = getattr(setup, "POLY_CONTEXTS", None)
+
+def fmt_ctx(c):
+    if isinstance(c, int) and c % 1024 == 0:
+        return f"{c // 1024}k"
+    return str(c)
+
+def build_model_entry(mid, m_info, fmeta):
+    m_info = m_info if isinstance(m_info, dict) else {}
+    return {
+        "id": str(mid),
+        "label": m_info.get("label") or m_info.get("name") or str(mid),
+        "quant": m_info.get("quant"),
+        "downloadGb": m_info.get("download_gb") or m_info.get("size_gb"),
+        "ramGb": m_info.get("ram_gb") or m_info.get("min_ram_gb"),
+        "vision": bool(m_info.get("vision", fmeta.get("vision", False))),
+    }
+
+all_entries = []
+seen_fids = set()
+for tbl_name in ("FAMILIES", "QWEN4_FAMILIES", "OWN_PATH_FAMILIES", "HY4_FAMILIES"):
+    tbl = getattr(setup, tbl_name, None)
+    if not isinstance(tbl, dict):
+        continue
+    for fid, fmeta in tbl.items():
+        if not isinstance(fmeta, dict) or str(fid) in seen_fids:
+            continue
+        seen_fids.add(str(fid))
+        all_entries.append((str(fid), fmeta))
+
+title_counts = {}
+for _, fmeta in all_entries:
+    t = str(fmeta.get("title") or fmeta.get("name") or "")
+    if t:
+        title_counts[t] = title_counts.get(t, 0) + 1
 
 out = []
-if isinstance(families_raw, dict):
-    for fid, fmeta in families_raw.items():
-        if not isinstance(fmeta, dict):
-            continue
-        f_models = []
-        raw_m = fmeta.get("models")
-        if isinstance(raw_m, list):
-            for entry in raw_m:
-                if isinstance(entry, str):
-                    m_info = models_raw.get(entry, {}) if isinstance(models_raw, dict) else {}
-                    f_models.append({
-                        "id": entry,
-                        "label": m_info.get("label") or m_info.get("name") or entry,
-                        "quant": m_info.get("quant"),
-                        "downloadGb": m_info.get("download_gb") or m_info.get("size_gb"),
-                        "ramGb": m_info.get("ram_gb") or m_info.get("min_ram_gb"),
-                        "vision": bool(m_info.get("vision", fmeta.get("vision", False))),
-                    })
-                elif isinstance(entry, dict) and entry.get("id"):
-                    f_models.append({
-                        "id": str(entry["id"]),
-                        "label": entry.get("label") or entry.get("name") or str(entry["id"]),
-                        "quant": entry.get("quant"),
-                        "downloadGb": entry.get("download_gb") or entry.get("size_gb"),
-                        "ramGb": entry.get("ram_gb") or entry.get("min_ram_gb"),
-                        "vision": bool(entry.get("vision", fmeta.get("vision", False))),
-                    })
-        elif isinstance(models_raw, dict):
-            for mid, m_info in models_raw.items():
-                if isinstance(m_info, dict) and m_info.get("family") == fid:
-                    f_models.append({
-                        "id": str(mid),
-                        "label": m_info.get("label") or m_info.get("name") or str(mid),
-                        "quant": m_info.get("quant"),
-                        "downloadGb": m_info.get("download_gb") or m_info.get("size_gb"),
-                        "ramGb": m_info.get("ram_gb") or m_info.get("min_ram_gb"),
-                        "vision": bool(m_info.get("vision", fmeta.get("vision", False))),
-                    })
-        ctxs = fmeta.get("contexts") or contexts_raw.get(fid) if isinstance(contexts_raw, dict) else fmeta.get("contexts")
-        ctx_list = [str(c) for c in ctxs] if isinstance(ctxs, (list, tuple)) else ["32k", "128k", "256k"]
-        out.append({
-            "id": str(fid),
-            "name": str(fmeta.get("name") or fmeta.get("title") or fid),
-            "description": fmeta.get("description") or fmeta.get("summary"),
-            "contexts": ctx_list,
-            "defaultContext": fmeta.get("default_context"),
-            "vision": bool(fmeta.get("vision", False)),
-            "models": f_models,
-        })
+for fid, fmeta in all_entries:
+    f_models = []
+    raw_m = fmeta.get("models")
+    if isinstance(raw_m, dict):
+        for mid, m_info in raw_m.items():
+            f_models.append(build_model_entry(mid, m_info, fmeta))
+    elif isinstance(raw_m, list):
+        for entry in raw_m:
+            if isinstance(entry, str):
+                m_info = models_raw.get(entry, {}) if isinstance(models_raw, dict) else {}
+                f_models.append(build_model_entry(entry, m_info, fmeta))
+            elif isinstance(entry, dict) and entry.get("id"):
+                f_models.append(build_model_entry(entry["id"], entry, fmeta))
+    elif isinstance(models_raw, dict):
+        for mid, m_info in models_raw.items():
+            if not isinstance(m_info, dict):
+                continue
+            fams = m_info.get("families")
+            in_tuple = isinstance(fams, (list, tuple, set)) and fid in fams
+            in_default = fams is None and m_info.get("family") is None and fid in ("qwen", "swift")
+            if in_tuple or in_default or m_info.get("family") == fid:
+                f_models.append(build_model_entry(mid, m_info, fmeta))
+
+    ctxs = fmeta.get("contexts")
+    if ctxs is None and isinstance(contexts_raw, dict):
+        ctxs = contexts_raw.get(fid)
+    if ctxs is None:
+        if fmeta.get("engine") == "poly" and isinstance(poly_contexts, (list, tuple)) and not fid.startswith("qwen4"):
+            ctxs = poly_contexts
+        elif isinstance(contexts_raw, (list, tuple)):
+            ctxs = contexts_raw
+    ctx_list = [fmt_ctx(c) for c in ctxs] if isinstance(ctxs, (list, tuple)) else ["32k", "128k", "256k"]
+
+    base_title = str(fmeta.get("title") or fmeta.get("name") or fid)
+    display_name = f"{base_title} ({fid})" if title_counts.get(base_title, 0) > 1 else base_title
+    out.append({
+        "id": fid,
+        "name": display_name,
+        "description": fmeta.get("description") or fmeta.get("summary") or fmeta.get("about"),
+        "contexts": ctx_list,
+        "defaultContext": fmeta.get("default_context"),
+        "vision": bool(fmeta.get("vision", False)),
+        "configTag": fmeta.get("tag") if isinstance(fmeta.get("tag"), str) else "",
+        "models": f_models,
+    })
+
 print(json.dumps({"families": out}))
 `.trim();
 
@@ -462,18 +487,21 @@ export class PolyStrataInstaller {
       }
 
       const parsed = JSON.parse(res.stdout.trim()) as { families?: unknown[] };
+      const installedLower = new Set(Array.from(installedSet, (s) => s.toLowerCase()));
       const families: StrataCatalogFamily[] = [];
       for (const rawFam of parsed.families ?? []) {
         if (!rawFam || typeof rawFam !== 'object') continue;
         const f = rawFam as Record<string, unknown>;
         const fid = typeof f.id === 'string' ? f.id : '';
         if (!fid) continue;
+        const configTag = typeof f.configTag === 'string' ? f.configTag : '';
         const models: StrataCatalogModel[] = [];
         for (const rawModel of Array.isArray(f.models) ? f.models : []) {
           if (!rawModel || typeof rawModel !== 'object') continue;
           const m = rawModel as Record<string, unknown>;
           const mid = typeof m.id === 'string' ? m.id : '';
           if (!mid) continue;
+          const taggedLower = `${configTag}${mid}`.toLowerCase();
           models.push({
             id: mid,
             ...(typeof m.label === 'string' ? { label: m.label } : {}),
@@ -481,7 +509,10 @@ export class PolyStrataInstaller {
             ...(typeof m.downloadGb === 'number' ? { downloadGb: m.downloadGb } : {}),
             ...(typeof m.ramGb === 'number' ? { ramGb: m.ramGb } : {}),
             vision: Boolean(m.vision),
-            installed: installedSet.has(mid),
+            installed:
+              installedSet.has(mid) ||
+              installedLower.has(taggedLower) ||
+              (!configTag && installedLower.has(mid.toLowerCase())),
           });
         }
         families.push({
@@ -583,7 +614,7 @@ export class PolyStrataInstaller {
       dataDir,
     ];
     if (params.contextTokens !== undefined) {
-      args.push('--context', formatContextFlag(params.contextTokens));
+      args.push('--context', String(params.contextTokens));
     }
     if (params.vision !== undefined) {
       args.push('--vision', params.vision);

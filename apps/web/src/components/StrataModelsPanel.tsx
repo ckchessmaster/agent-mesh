@@ -389,13 +389,20 @@ export function StrataModelsPanel({
                 onChange={(e) => setSelectedModelId(e.target.value)}
                 className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
               >
-                {familyModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label ?? m.id}
-                    {m.downloadGb != null ? ` (${m.downloadGb} GB` : ''}
-                    {m.ramGb != null ? ` · ${m.ramGb} GB RAM)` : m.downloadGb != null ? ')' : ''}
-                  </option>
-                ))}
+                {familyModels.map((m) => {
+                  const stats = [
+                    m.downloadGb != null ? `${m.downloadGb} GB` : null,
+                    m.ramGb != null ? `${m.ramGb} GB RAM` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+                  return (
+                    <option key={m.id} value={m.id}>
+                      {m.label ?? m.id}
+                      {stats ? ` (${stats})` : ''}
+                    </option>
+                  );
+                })}
               </select>
             </label>
 

@@ -1,9 +1,14 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import type { StrataInstallJobStatus } from '@agentmesh/shared';
+import { execInProcessGroup } from '../process/kill-tree.js';
 import { PolyStrataBootstrap } from './polystrata-bootstrap.js';
 import {
+  CATALOG_PROBE_SCRIPT,
   PolyStrataInstaller,
   applySetupJsonlLine,
   isSubpathStrictlyInside,
@@ -98,6 +103,7 @@ describe('PolyStrataInstaller', () => {
       return { killed: true, escalatedToSigkill: false, alreadyExited: false };
     });
 
+    const spawnMock = vi.fn(() => child as never);
     const installer = new PolyStrataInstaller({
       bootstrap,
       polystrataDir: '/state/polystrata',
@@ -108,15 +114,23 @@ describe('PolyStrataInstaller', () => {
       mkdirImpl: async () => undefined,
       appendFileImpl: async () => undefined,
       killTreeImpl,
-      spawnImpl: (() => child as never) as never,
+      spawnImpl: spawnMock as never,
       progressThrottleMs: 0,
     });
 
     const progressUpdates: StrataInstallJobStatus[] = [];
     const installPromise = installer.installModel(
-      { family: 'qwen36', model: 'qwen3.6-35b', contextTokens: 131072, vision: 'gpu' },
+      { family: 'qwen4', model: 'UD-Q4_K_XL', contextTokens: 131072, vision: 'gpu' },
       (job) => progressUpdates.push(job),
     );
+
+    await new Promise((r) => setTimeout(r, 10));
+    const spawnedArgs = (spawnMock.mock.calls[0] as unknown[] | undefined)?.[1] as string[] | undefined;
+    expect(spawnedArgs).toContain('--family');
+    expect(spawnedArgs).toContain('qwen4');
+    expect(spawnedArgs).toContain('--context');
+    const ctxIdx = spawnedArgs?.indexOf('--context') ?? -1;
+    expect(spawnedArgs?.[ctxIdx + 1]).toBe('131072');
 
     stdout.write(`${JSON.stringify({ type: 'step', step: 'download', title: 'Downloading' })}\n`);
     stdout.write(`${JSON.stringify({ type: 'progress', label: 'weights.gguf', done_bytes: 100, total_bytes: 200 })}\n`);
@@ -209,5 +223,100 @@ describe('PolyStrataInstaller', () => {
     expect(rmRes.ok).toBe(true);
     expect(removed).toContain('/state/polystrata/terminal/strata-qwen36.json');
     expect(removed).toContain('/data/models/qwen36');
+  });
+
+  it('CATALOG_PROBE_SCRIPT discovers FAMILIES, QWEN4_FAMILIES, OWN_PATH_FAMILIES, HY4_FAMILIES and dict/tuple MODELS', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'polystrata-catalog-test-'));
+    try {
+      const terminalDir = path.join(tmpDir, 'terminal');
+      await fs.mkdir(terminalDir, { recursive: true });
+      await fs.writeFile(
+        path.join(terminalDir, 'setup.py'),
+        [
+          'CONTEXTS = [8192, 131072, 262144]',
+          'POLY_CONTEXTS = [8192, 131072]',
+          'MODELS = {',
+          '    "IQ3_S": {"about": "default qwen+swift", "download_gb": 83.6, "ram_gb": 62},',
+          '    "UD-Q4_K_XL": {"about": "unsloth", "download_gb": 111.3, "ram_gb": 48, "families": ("unsloth",), "vision": True},',
+          '}',
+          'FAMILIES = {',
+          '    "qwen": {"title": "Qwen3.8-Flash-Next", "name": "qwen3.8-flash-next", "tag": "", "about": "base"},',
+          '    "swift": {"title": "Swift 1.5", "name": "swift-1.5", "tag": "swift-", "about": "swift"},',
+          '    "unsloth": {"title": "Qwen3.8-Flash-Next (Unsloth)", "name": "qwen3.8-flash-next-unsloth", "tag": "unsloth-", "vision": True},',
+          '    "qwen36": {"title": "Qwen3.6-35B-A3B", "name": "qwen3.6-35b-a3b", "tag": "qwen36-", "engine": "poly", "vision": True, "models": {"UD-Q3_K_M": {"download_gb": 17.5, "ram_gb": 24}}},',
+          '}',
+          'OWN_PATH_FAMILIES = {',
+          '    "qwen36-strata": {"title": "Qwen3.6-35B-A3B", "name": "qwen3.6-35b-a3b", "tag": "qwen36s-", "vision": True, "models": {"UD-Q4_K_XL": {"ram_gb": 32}}},',
+          '}',
+          'HY4_FAMILIES = {',
+          '    "hy4-flash": {"title": "Tencent Hy4-Flash", "name": "hy4-flash", "tag": "hy4-flash-", "vision": True, "models": {"SQ-64": {"ram_gb": 64}}},',
+          '}',
+          'QWEN4_FAMILIES = {',
+          '    "qwen4": {"title": "Qwen4-35B-A3B", "name": "qwen4-35b-a3b", "tag": "qwen4-", "engine": "poly", "vision": True, "models": {"UD-IQ2_XS": {"download_gb": 24.5, "ram_gb": 16}, "UD-Q4_K_XL": {"download_gb": 36.2, "ram_gb": 32}}},',
+          '    "qwen4-gsq": {"title": "Qwen4-35B-A3B GSQ-RCO", "name": "qwen4-35b-a3b-gsq-rco", "tag": "qwen4-gsq-", "engine": "poly", "vision": True, "models": {"IQ2_S": {"download_gb": 35.1, "ram_gb": 16}}},',
+          '}',
+        ].join('\n'),
+        'utf8',
+      );
+      await fs.writeFile(path.join(terminalDir, 'serve', 'server.py'), '# server', 'utf8').catch(async () => {
+        await fs.mkdir(path.join(terminalDir, 'serve'), { recursive: true });
+        await fs.writeFile(path.join(terminalDir, 'serve', 'server.py'), '# server', 'utf8');
+      });
+      await fs.writeFile(path.join(terminalDir, 'strata-iq3_s.json'), '{}', 'utf8');
+      await fs.writeFile(path.join(terminalDir, 'strata-qwen4-ud-q4_k_xl.json'), '{}', 'utf8');
+
+      // Find a working python interpreter for the probe test
+      let pyCmd: string | null = null;
+      for (const cand of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
+        const ver = await execInProcessGroup(cand, ['--version'], { timeoutMs: 5_000 }).catch(() => null);
+        if (ver && ver.exitCode === 0) {
+          pyCmd = cand;
+          break;
+        }
+      }
+      if (!pyCmd) return;
+
+      const bootstrap = new PolyStrataBootstrap({
+        polystrataDir: tmpDir,
+        repoUrl: 'https://github.com/simplexai-labs/PolyStrata.git',
+        repoRef: 'main',
+      });
+      // Point resolveVenvPython to the discovered system python for the test
+      vi.spyOn(bootstrap, 'resolveVenvPython').mockResolvedValue(pyCmd);
+
+      const installer = new PolyStrataInstaller({
+        bootstrap,
+        polystrataDir: tmpDir,
+        stateRoot: tmpDir,
+        defaultDataDir: path.join(tmpDir, 'data'),
+        detectGpusImpl: async () => [],
+      });
+
+      const catalog = await installer.getCatalog();
+      expect(catalog.ok).toBe(true);
+
+      const byId = new Map(catalog.families.map((f) => [f.id, f]));
+      expect(byId.get('qwen')?.name).toBe('Qwen3.8-Flash-Next');
+      expect(byId.get('qwen')?.models.find((m) => m.id === 'IQ3_S')?.installed).toBe(true);
+      expect(byId.get('swift')?.models.find((m) => m.id === 'IQ3_S')?.installed).toBe(false);
+      expect(byId.get('unsloth')?.models.map((m) => m.id)).toEqual(['UD-Q4_K_XL']);
+      expect(byId.get('qwen36')?.name).toBe('Qwen3.6-35B-A3B (qwen36)');
+      expect(byId.get('qwen36-strata')?.name).toBe('Qwen3.6-35B-A3B (qwen36-strata)');
+      expect(byId.get('hy4-flash')?.models.map((m) => m.id)).toEqual(['SQ-64']);
+
+      const qwen4 = byId.get('qwen4');
+      expect(qwen4?.name).toBe('Qwen4-35B-A3B');
+      expect(qwen4?.models.map((m) => m.id)).toEqual(['UD-IQ2_XS', 'UD-Q4_K_XL']);
+      expect(qwen4?.models.find((m) => m.id === 'UD-Q4_K_XL')?.installed).toBe(true);
+      expect(qwen4?.models.find((m) => m.id === 'UD-IQ2_XS')?.installed).toBe(false);
+      expect(qwen4?.contexts).toContain('256k');
+
+      const qwen4Gsq = byId.get('qwen4-gsq');
+      expect(qwen4Gsq?.name).toBe('Qwen4-35B-A3B GSQ-RCO');
+      expect(qwen4Gsq?.models.map((m) => m.id)).toEqual(['IQ2_S']);
+      expect(CATALOG_PROBE_SCRIPT).toContain('QWEN4_FAMILIES');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
