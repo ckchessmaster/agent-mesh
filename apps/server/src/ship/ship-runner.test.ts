@@ -1610,4 +1610,62 @@ describe('ShipRunner durable state machine', () => {
     expect(finalRun?.status).toBe('ci_running');
     expect(finalRun?.prNumber).toBe(42);
   });
+
+  it('retries a failed ship run after exhausting 3 CI fix attempts, resetting ciFixAttempts and resuming CI watch', async () => {
+    const h = await createTestHarness();
+    h.githubMock.getCheckRunsRollup.mockResolvedValue({
+      rollup: 'failure',
+      checks: [
+        {
+          name: 'test',
+          status: 'completed',
+          conclusion: 'failure',
+          detailsUrl: 'https://github.com/o/r/runs/1',
+          jobId: 101,
+        },
+      ],
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, {
+      mode: 'auto_merge',
+      maxCiFixAttempts: 3,
+    });
+    expect(started.status).toBe('ci_running');
+
+    // Exhaust 3 CI fix attempts
+    for (let i = 1; i <= 3; i += 1) {
+      const fixing = await h.shipRunner.tickRun(started);
+      expect(fixing.status).toBe('ci_fixing');
+      expect(fixing.ciFixAttempts).toBe(i);
+      // Simulate agent turn finishing
+      await h.sessionStore.update(h.sessionId, { status: 'idle' });
+      const backToCi = await h.shipRunner.tickRun(fixing);
+      expect(backToCi.status).toBe('ci_running');
+    }
+
+    const failed = await h.shipRunner.tickRun(started);
+    expect(failed.status).toBe('failed');
+    expect(failed.ciFixAttempts).toBe(3);
+    expect(failed.lastError).toContain('exhausting 3 automated fix attempt(s)');
+
+    // Now CI passes and user clicks Continue / Retry Ship
+    h.githubMock.getCheckRunsRollup.mockResolvedValue({
+      rollup: 'success',
+      checks: [
+        {
+          name: 'test',
+          status: 'completed',
+          conclusion: 'success',
+          detailsUrl: 'https://github.com/o/r/runs/2',
+          jobId: 102,
+        },
+      ],
+    });
+
+    const retried = await h.shipRunner.retryShip(h.sessionId);
+    expect(retried.id).toBe(failed.id);
+    expect(retried.ciFixAttempts).toBe(0);
+    expect(retried.lastError).toBeNull();
+    expect(retried.status).toBe('merging');
+  });
 });

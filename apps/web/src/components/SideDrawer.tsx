@@ -94,6 +94,7 @@ export interface SideDrawerProps {
   onRefreshShip: () => Promise<void>;
   onStartShip: (input: StartShipInput) => Promise<void>;
   onCancelShip: () => Promise<void>;
+  onRetryShip?: () => Promise<void>;
   onStartFollowUpPatch?: () => Promise<void>;
   onForkSession?: () => Promise<void>;
 }
@@ -150,6 +151,7 @@ export function SideDrawer({
   onRefreshShip,
   onStartShip,
   onCancelShip,
+  onRetryShip,
   onStartFollowUpPatch,
   onForkSession,
 }: SideDrawerProps) {
@@ -179,6 +181,7 @@ export function SideDrawer({
   const [prTitle, setPrTitle] = useState('');
   const [startingShip, setStartingShip] = useState(false);
   const [cancellingShip, setCancellingShip] = useState(false);
+  const [retryingShip, setRetryingShip] = useState(false);
   const [startingPatch, setStartingPatch] = useState(false);
   const [forkingSession, setForkingSession] = useState(false);
 
@@ -957,6 +960,34 @@ export function SideDrawer({
                     {activeRun.lastError ?? activeRun.error}
                   </div>
                 )}
+
+                {(activeRun.status === 'failed' || activeRun.status === 'cancelled') &&
+                  onRetryShip && (
+                    <button
+                      type="button"
+                      disabled={retryingShip}
+                      onClick={async () => {
+                        setRetryingShip(true);
+                        try {
+                          await onRetryShip();
+                        } finally {
+                          setRetryingShip(false);
+                        }
+                      }}
+                      className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      {retryingShip ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {activeRun.ciFixAttempts > 0
+                          ? 'Continue / Retry Ship (+3 CI retries)'
+                          : 'Continue / Retry Ship'}
+                      </span>
+                    </button>
+                  )}
               </div>
             )}
 

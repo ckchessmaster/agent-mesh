@@ -1728,6 +1728,49 @@ describe('UI component render checks', () => {
     );
     expect(drawerPromoteHtml).toContain('Promote to Project');
 
+    const drawerFailedShipHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="ship"
+        onChangeTab={vi.fn()}
+        session={sampleSession}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={{
+          shipRun: {
+            id: 'ship-failed-1',
+            sessionId: projectSession.id,
+            branchName: 'agentmesh/test',
+            prNumber: 99,
+            prUrl: 'https://github.com/o/r/pull/99',
+            ciStatus: 'failing',
+            ciFixAttempts: 3,
+            status: 'failed',
+            lastError: 'CI failed (test) after exhausting 3 automated fix attempt(s)',
+            mergedAt: null,
+            releaseTag: null,
+            releaseUrl: null,
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-01T00:05:00.000Z',
+          },
+          history: [],
+        }}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+        onRetryShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(drawerFailedShipHtml).toContain('Continue / Retry Ship (+3 CI retries)');
+
     const skillsHtml = renderToStaticMarkup(
       <SkillsView
         initialData={{
