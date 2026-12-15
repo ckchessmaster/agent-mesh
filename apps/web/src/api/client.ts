@@ -1060,6 +1060,17 @@ export class ApiClient {
     );
   }
 
+  async retryShip(id: string): Promise<ShipRunDto> {
+    const res = await this.request<{ shipRun: ShipRunDto }>(
+      `/api/sessions/${encodeURIComponent(id)}/ship/retry`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
+    return res.shipRun;
+  }
+
   startFollowUpPatch(
     id: string,
     input: StartFollowUpPatchInput = {},

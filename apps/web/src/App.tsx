@@ -1278,6 +1278,20 @@ function WorkspaceShell() {
     }
   };
 
+  const handleRetryShip = async () => {
+    if (!activeSession) return;
+    setShipError(null);
+    try {
+      const run = await apiClient.retryShip(activeSession.id);
+      setShipStatus((prev) => ({
+        shipRun: run,
+        history: [run, ...(prev?.history.filter((h) => h.id !== run.id) ?? [])],
+      }));
+    } catch (err) {
+      setShipError(err instanceof Error ? err.message : 'Failed to retry ship');
+    }
+  };
+
   const handleStartFollowUpPatch = async () => {
     if (!activeSession) return;
     setBannerError(null);
@@ -1647,6 +1661,7 @@ function WorkspaceShell() {
               }}
               onStartShip={handleStartShip}
               onCancelShip={handleCancelShip}
+              onRetryShip={handleRetryShip}
               onStartFollowUpPatch={handleStartFollowUpPatch}
               onForkSession={handleForkSession}
             />

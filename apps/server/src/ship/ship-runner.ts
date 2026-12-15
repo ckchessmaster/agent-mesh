@@ -758,6 +758,92 @@ export class ShipRunner {
     return cancelled;
   }
 
+  /**
+   * Resumes a failed or cancelled ship run from the furthest completed stage,
+   * resetting `ciFixAttempts` to 0 so the user can continue after exhausting retries.
+   */
+  async retryShip(
+    sessionId: string,
+    opts: { asyncDispatch?: boolean } = {},
+  ): Promise<ShipRunDto> {
+    const latest = await this.deps.shipStore.getLatestBySession(sessionId);
+    if (!latest) {
+      throw new ShipRunNotFoundError(sessionId);
+    }
+
+    if (isActiveShipRunStatus(latest.status)) {
+      throw new ShipRunAlreadyActiveError(sessionId, latest.id);
+    }
+
+    if (latest.status === 'completed') {
+      throw new ShipValidationError('Cannot retry a ship run that is already completed');
+    }
+
+    const session = await this.deps.sessionStore.getById(sessionId);
+    if (!session) {
+      throw new SessionNotFoundError(sessionId);
+    }
+    if (!session.repoId) {
+      throw new ShipValidationError('Cannot retry ship without an associated repository');
+    }
+    const repo = await this.deps.repoStore.getById(session.repoId);
+    if (!repo) {
+      throw new RepoNotFoundError(session.repoId);
+    }
+
+    const policy = resolveEffectiveShipPolicy(repo, session);
+
+    let resumeStatus: ShipRunStatus;
+    let resumeCiStatus: CiStatus = latest.ciStatus;
+    if (latest.releaseTag || latest.mergedAt !== null) {
+      resumeStatus = policy.mode === 'merge_and_release' ? 'releasing' : 'completed';
+    } else if (latest.prNumber) {
+      resumeStatus = policy.requireCiPass ? 'ci_running' : 'merging';
+      resumeCiStatus = policy.requireCiPass ? 'pending' : latest.ciStatus;
+    } else {
+      resumeStatus = 'pushing';
+      resumeCiStatus = 'unknown';
+    }
+
+    if (resumeStatus === 'completed') {
+      const completed =
+        (await this.deps.shipStore.update(latest.id, {
+          status: 'completed',
+          lastError: null,
+        })) ?? latest;
+      this.emitShipUpdated(completed, 'Ship run completed.');
+      return completed;
+    }
+
+    await this.deps.sessionStore.update(session.id, {
+      phase: 'ship',
+      status: 'shipping',
+    });
+
+    const resumed =
+      (await this.deps.shipStore.update(latest.id, {
+        status: resumeStatus,
+        ciStatus: resumeCiStatus,
+        ciFixAttempts: 0,
+        lastError: null,
+      })) ?? latest;
+
+    this.emitShipUpdated(resumed, 'Continuing ship run...');
+
+    if (opts.asyncDispatch) {
+      void this.tickRun(resumed).catch((err) => {
+        this.deps.logger?.error?.('Async ship retry tick failed', {
+          shipRunId: resumed.id,
+          sessionId: session.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+      return resumed;
+    }
+
+    return this.tickRun(resumed);
+  }
+
   private async resolveProjectRunnerOptions(session: SessionDto): Promise<{
     requiredLabels?: string[];
     useWorktrees: boolean;

@@ -241,6 +241,124 @@ describe('probeProviderQuotas', () => {
     ]);
   });
 
+  it('prefers native `agy usage --output-format json` over direct Cloud Code RPCs', async () => {
+    const cliPayload = {
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                {
+                  id: 'gemini-weekly',
+                  name: 'Weekly Limit Remaining',
+                  window: 'weekly',
+                  remaining_fraction: 0.7617,
+                  reset_time: '2026-12-21T04:59:14Z',
+                },
+                {
+                  id: 'gemini-5h',
+                  name: 'Five Hour Limit Remaining',
+                  window: '5h',
+                  remaining_fraction: 0.9235,
+                  reset_time: '2026-12-15T17:46:03Z',
+                },
+              ],
+            },
+            {
+              name: 'Claude and GPT models',
+              buckets: [
+                {
+                  id: '3p-weekly',
+                  name: 'Weekly Limit Remaining',
+                  window: 'weekly',
+                  remaining_fraction: 1,
+                },
+                {
+                  id: '3p-5h',
+                  name: 'Five Hour Limit Remaining',
+                  window: '5h',
+                  remaining_fraction: 0.85,
+                  reset_time: '2026-12-15T19:00:00Z',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+
+    const execFileMock: ExecFileFn = vi.fn(async (cmd, args) => {
+      if (cmd === 'agy' && args[0] === 'usage' && args.includes('--output-format')) {
+        return { exitCode: 0, stdout: JSON.stringify(cliPayload), stderr: '' };
+      }
+      return { exitCode: 1, stdout: '', stderr: '' };
+    });
+
+    const fetchMock = vi.fn(async () => {
+      throw new Error('fetch should not be called when agy usage CLI succeeds');
+    });
+
+    const snapshots = await probeProviderQuotas({
+      targets: [
+        { providerId: 'agy-gemini', harness: 'agy', modelId: 'gemini-4-neon-high' },
+        { providerId: 'agy-claude', harness: 'agy', modelId: 'claude-opus-5-5' },
+      ],
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHome },
+      homeDir: fakeHome,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      execFileImpl: execFileMock,
+      now: () => fixedNow,
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    const geminiSnap = snapshots.find((s) => s.providerId === 'agy-gemini')!;
+    const claudeSnap = snapshots.find((s) => s.providerId === 'agy-claude')!;
+
+    expect(geminiSnap.supported).toBe(true);
+    expect(geminiSnap.windows).toEqual([
+      {
+        id: 'gemini-weekly',
+        label: 'Gemini Models · Weekly',
+        remainingPct: 76.2,
+        unit: 'percent',
+        unlimited: false,
+        resetsAt: '2026-12-21T04:59:14.000Z',
+      },
+      {
+        id: 'gemini-5h',
+        label: 'Gemini Models · 5h',
+        remainingPct: 92.4,
+        unit: 'percent',
+        unlimited: false,
+        resetsAt: '2026-12-15T17:46:03.000Z',
+      },
+    ]);
+
+    expect(claudeSnap.supported).toBe(true);
+    expect(claudeSnap.windows).toEqual([
+      {
+        id: '3p-weekly',
+        label: 'Claude and GPT models · Weekly',
+        remainingPct: 100,
+        unit: 'percent',
+        unlimited: false,
+        resetsAt: null,
+      },
+      {
+        id: '3p-5h',
+        label: 'Claude and GPT models · 5h',
+        remainingPct: 85,
+        unit: 'percent',
+        unlimited: false,
+        resetsAt: '2026-12-15T19:00:00.000Z',
+      },
+    ]);
+  });
+
   it('probes GitHub Copilot quota from stored OAuth token', async () => {
     const copilotDir = path.join(fakeHome, '.copilot');
     await fs.mkdir(copilotDir, { recursive: true });

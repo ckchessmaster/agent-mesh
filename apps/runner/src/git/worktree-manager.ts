@@ -880,10 +880,66 @@ export class GitWorktreeManager {
     });
     const remoteUrl = remoteUrlRes.exitCode === 0 ? remoteUrlRes.stdout.trim() : undefined;
 
-    await this.runGit(
-      ['-C', resolvedPath, 'push', '-u', 'origin', `HEAD:refs/heads/${branchName}`],
-      { remoteUrl, pat },
-    );
+    const pushArgs = ['-C', resolvedPath, 'push', '-u', 'origin', `HEAD:refs/heads/${branchName}`];
+    const pushRes = await this.runGit(pushArgs, {
+      remoteUrl,
+      pat,
+      allowNonZero: true,
+    });
+
+    if (pushRes.exitCode !== 0) {
+      const pushErrText = `${pushRes.stderr}\n${pushRes.stdout}`;
+      const isNonFastForward =
+        /fetch first|non-fast-forward|updates were rejected/i.test(pushErrText);
+
+      if (!isNonFastForward) {
+        throw new Error(
+          `git ${pushArgs.join(' ')} failed (exit ${pushRes.exitCode}): ${pushRes.stderr.trim() || pushRes.stdout.trim()}`,
+        );
+      }
+
+      // Remote branch is ahead (e.g. pushed from another runner or manually).
+      // Fetch remote branch and either fast-forward if local is behind or rebase local commits.
+      const remoteRef = `refs/remotes/origin/${branchName}`;
+      await this.runGit(
+        ['-C', resolvedPath, 'fetch', 'origin', `refs/heads/${branchName}:${remoteRef}`],
+        { remoteUrl, pat },
+      );
+
+      const ancestorRes = await this.runGit(
+        ['-C', resolvedPath, 'merge-base', '--is-ancestor', 'HEAD', remoteRef],
+        { allowNonZero: true },
+      );
+
+      if (ancestorRes.exitCode === 0) {
+        await this.runGit(['-C', resolvedPath, 'merge', '--ff-only', remoteRef]);
+      } else {
+        const rebaseArgs = ['-C', resolvedPath];
+        const nameRes = await this.runGit(['-C', resolvedPath, 'config', '--get', 'user.name'], {
+          allowNonZero: true,
+        });
+        const emailRes = await this.runGit(['-C', resolvedPath, 'config', '--get', 'user.email'], {
+          allowNonZero: true,
+        });
+        if (nameRes.exitCode !== 0 || !nameRes.stdout.trim()) {
+          rebaseArgs.push('-c', `user.name=${this.defaultAuthorName}`);
+        }
+        if (emailRes.exitCode !== 0 || !emailRes.stdout.trim()) {
+          rebaseArgs.push('-c', `user.email=${this.defaultAuthorEmail}`);
+        }
+        rebaseArgs.push('rebase', remoteRef);
+        const rebaseRes = await this.runGit(rebaseArgs, {
+          allowNonZero: true,
+        });
+        if (rebaseRes.exitCode !== 0) {
+          await this.runGit(['-C', resolvedPath, 'rebase', '--abort'], { allowNonZero: true });
+          throw new Error(
+            `git rebase ${remoteRef} failed after non-fast-forward push: ${rebaseRes.stderr.trim() || rebaseRes.stdout.trim()}`,
+          );
+        }
+        await this.runGit(pushArgs, { remoteUrl, pat });
+      }
+    }
 
     const headCommit = (
       await this.runGit(['-C', resolvedPath, 'rev-parse', 'HEAD'])

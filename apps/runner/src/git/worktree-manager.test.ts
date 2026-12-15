@@ -242,6 +242,72 @@ describe('GitWorktreeManager', () => {
     expect(originSha).toBe(pushRes.headCommit);
   });
 
+  it('fast-forwards when origin branch is already ahead of a clean worktree (cross-runner push)', async () => {
+    const manager2 = new GitWorktreeManager({
+      workspacesRoot: path.join(path.dirname(manager.workspacesRoot), 'workspaces-runner-2'),
+    });
+    const wt1 = await manager.ensureWorktree({
+      sessionId: 'sess-cross-1',
+      repoSlug: 'acme/demo-repo',
+      cloneUrl: bareOriginPath,
+      baseBranch: 'main',
+      branchName: 'mesh/cross-1',
+    });
+    const wt2 = await manager2.ensureWorktree({
+      sessionId: 'sess-cross-1',
+      repoSlug: 'acme/demo-repo',
+      cloneUrl: bareOriginPath,
+      baseBranch: 'main',
+      branchName: 'mesh/cross-1',
+    });
+
+    // Runner 1 commits & pushes
+    await fs.writeFile(path.join(wt1.worktreePath, 'runner1.txt'), 'from runner 1\n');
+    const push1 = await manager.commitAndPush(wt1.worktreePath, 'mesh/cross-1', 'Commit on runner 1');
+
+    // Runner 2 has a clean worktree still at main and runs commitAndPush
+    const push2 = await manager2.commitAndPush(wt2.worktreePath, 'mesh/cross-1', 'Ship from runner 2');
+    expect(push2.committed).toBe(false);
+    expect(push2.pushed).toBe(true);
+    expect(push2.headCommit).toBe(push1.headCommit);
+  }, 15_000);
+
+  it('rebases and pushes when local worktree and origin branch have diverged cleanly', async () => {
+    const manager2 = new GitWorktreeManager({
+      workspacesRoot: path.join(path.dirname(manager.workspacesRoot), 'workspaces-runner-2b'),
+    });
+    const wt1 = await manager.ensureWorktree({
+      sessionId: 'sess-div-1',
+      repoSlug: 'acme/demo-repo',
+      cloneUrl: bareOriginPath,
+      baseBranch: 'main',
+      branchName: 'mesh/div-1',
+    });
+    const wt2 = await manager2.ensureWorktree({
+      sessionId: 'sess-div-1',
+      repoSlug: 'acme/demo-repo',
+      cloneUrl: bareOriginPath,
+      baseBranch: 'main',
+      branchName: 'mesh/div-1',
+    });
+
+    await fs.writeFile(path.join(wt1.worktreePath, 'file-a.txt'), 'a\n');
+    await manager.commitAndPush(wt1.worktreePath, 'mesh/div-1', 'Commit A');
+
+    await fs.writeFile(path.join(wt2.worktreePath, 'file-b.txt'), 'b\n');
+    const push2 = await manager2.commitAndPush(wt2.worktreePath, 'mesh/div-1', 'Commit B');
+    expect(push2.committed).toBe(true);
+    expect(push2.pushed).toBe(true);
+
+    const originSha = await runGit([
+      '--git-dir',
+      bareOriginPath,
+      'rev-parse',
+      'refs/heads/mesh/div-1',
+    ]);
+    expect(originSha).toBe(push2.headCommit);
+  }, 15_000);
+
   it('removes worktrees cleanly and garbage-collects stale non-active worktrees by TTL', async () => {
     const wtActive = await manager.ensureWorktree({
       sessionId: 'sess-active',

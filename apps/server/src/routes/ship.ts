@@ -101,4 +101,35 @@ export function registerShipRoutes(app: FastifyInstance, deps: ShipRoutesDeps): 
       }
     },
   );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/sessions/:id/ship/retry',
+    async (request, reply) => {
+      try {
+        const shipRun = await deps.shipRunner.retryShip(request.params.id, {
+          asyncDispatch: true,
+        });
+        return { shipRun };
+      } catch (err) {
+        if (
+          err instanceof ShipRunNotFoundError ||
+          err instanceof SessionNotFoundError ||
+          err instanceof RepoNotFoundError
+        ) {
+          return reply.code(404).send({ error: 'not_found', message: err.message });
+        }
+        if (err instanceof ShipValidationError) {
+          return reply.code(400).send({ error: 'ship_validation_error', message: err.message });
+        }
+        if (err instanceof ShipRunAlreadyActiveError) {
+          return reply.code(409).send({
+            error: 'ship_already_active',
+            message: err.message,
+            shipRunId: err.shipRunId,
+          });
+        }
+        throw err;
+      }
+    },
+  );
 }
