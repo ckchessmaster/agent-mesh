@@ -12,12 +12,12 @@ async function writeCrossPlatformNodeStub(
   jsBody: string,
 ): Promise<string> {
   if (process.platform === 'win32') {
-    const scriptPath = path.join(dir, `${name}.mjs`);
+    const scriptPath = path.join(dir, `${name}.cjs`);
     const cmdPath = path.join(dir, `${name}.cmd`);
     await fs.writeFile(scriptPath, jsBody, 'utf8');
     await fs.writeFile(
       cmdPath,
-      `@echo off\r\n"${process.execPath}" "%~dp0\\${name}.mjs" %*\r\n`,
+      `@echo off\r\n"${process.execPath}" "%~dp0\\${name}.cjs" %*\r\n`,
       'utf8',
     );
     return cmdPath;
@@ -77,8 +77,8 @@ describe('AgyHarnessAdapter ACP execution', () => {
       binDir,
       'fake-agy-acp',
       `
-      import fs from 'node:fs';
-      import readline from 'node:readline';
+      const fs = require('node:fs');
+      const readline = require('node:readline');
 
       const capturePath = ${JSON.stringify(capturePath)};
       const recorded = { argv: process.argv.slice(2), requests: [], notifications: [] };
@@ -319,7 +319,7 @@ describe('AgyHarnessAdapter ACP execution', () => {
       binDir,
       'fake-agy-acp-missing',
       `
-      import readline from 'node:readline';
+      const readline = require('node:readline');
       const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
       const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
       rl.on('line', (line) => {
@@ -360,8 +360,8 @@ describe('AgyHarnessAdapter ACP execution', () => {
       binDir,
       'fake-agy-acp-plan',
       `
-      import fs from 'node:fs';
-      import readline from 'node:readline';
+      const fs = require('node:fs');
+      const readline = require('node:readline');
       const capturePath = ${JSON.stringify(capturePath)};
       const recorded = { permissionResponse: null, cancelled: false, modeId: null };
       const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
