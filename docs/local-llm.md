@@ -107,39 +107,43 @@ In **Routing Console -> Providers -> Add Provider**:
 
 ---
 
-## 4. Runner-Managed Strata Lifecycle & Binding Verification
+## 4. AgentMesh-Managed PolyStrata Lifecycle & Runner Workloads
 
-When a connected runner (for example, a Windows workstation runner) has **Strata Terminal** installed, it automatically discovers `strata.cmd` / `strata` and available presets under `<strataRoot>/launch/` and reports live status in `runner_hello`, `runner_heartbeat`, and `strata_status` events.
+AgentMesh manages **`simplexai-labs/PolyStrata`** directly on GPU-capable workstation runners — no manual Strata Terminal pre-installation or `strata.cmd` / `launch/*.json` setup is required.
+
+### Runner Workloads (`GPU` / `Projects` / `Both` / `Auto`)
+- Runners auto-detect discrete NVIDIA (`nvidia-smi`) and AMD ROCm GPUs and report `gpus` + `gpuInference` in `runner_hello` / `runner_heartbeat`.
+- In **Fleet -> Runners -> Local Runner Tokens**, you can select the runner's **Workload** when creating or editing a token:
+  - **Auto**: Auto-detect GPUs for PolyStrata while accepting project agent turns.
+  - **Projects only**: Executes coding agent turns only (`gpuInference: false`).
+  - **GPU inference only**: Hosts PolyStrata local inference without accepting project agent turns (`agentExecution: false, gpuInference: true`).
+  - **Both (GPU + Projects)**: Hosts PolyStrata local inference and executes project agent turns (`agentExecution: true, gpuInference: true`).
 
 ### Capabilities & Behavior
-- **Manual & On-Demand Control**: Start, stop, restart, and configure Strata from the unified **Fleet** view (Strata instances appear above Runners whenever at least one connected runner has Strata Terminal installed; runners without Strata are excluded from the Strata section), or start/stop directly from a matching Custom Provider card (`Routing Console -> Providers`).
-- **One-Click Auto-Start Toggle & Idle Auto-Stop**:
-  - **Auto-start on demand** defaults to `OFF` so you stay in control while actively using your workstation. When toggled `ON`, turns targeting a matching custom provider automatically start Strata (emitting a live `Starting Strata…` session notice), clear provider cooldown, and dispatch the turn. If Strata fails to start or is misconfigured, the turn seamlessly fails over to `fallbackProviderId`.
-  - **Idle auto-stop** (`Off`, `5m`, `10m`, `15m`, `30m`, `60m`, `120m`) stops Strata centrally from the control plane once active turns across all runners reach `0` and the idle timeout elapses.
-  - **Per-instance settings**: Each Strata card (via the **Settings** button) and the **Strata Monitor** detail view let you override the `preset`, default `model` (discovered from `<strataHome>/install/*.json` or custom), and default `contextTokens` (e.g. `64k`, `128k`, `256k`, `512k`). Overrides are applied via `strata launch --model ... --max-context ...` without mutating Strata's own preset files.
-  - Preferences (`autoStartEnabled`, `idleStopMinutes`, `preset`, `model`, `contextTokens`) are persisted on the runner in `<stateRoot>/strata-control.json` (or `strata-control-<instanceId>.json` for extra fleet instances).
-- **Read-Only Binding & Sanity Verification**:
-  - Inspects `launch/<preset>.choices.json`, `launch/<preset>.json`, and `install/*.json` **read-only** (never mutating Strata's files).
-  - Verifies OS listening sockets (`netstat` on Windows, `ss` on Linux) plus dual loopback and LAN `/health` and `/v1/models` probes.
-  - Refuses to report healthy (`state: "misconfigured"`, `bindOk: false`) if Strata is bound to `127.0.0.1` only when LAN access is expected.
-  - Surfaces warnings for context-window auto-tuner downgrades, low free RAM, and missing Windows Firewall inbound allow rules for the Strata port.
-- **Detached Lifecycle**: Stopping, restarting, or self-updating the runner does **not** stop Strata; an already-loaded model and KV cache stay warm and are re-detected on reconnect.
-- **Immediate Health Refresh**: Starting or stopping Strata resets matching provider cooldowns and broadcasts `forceProbe: true` to all connected runners (including pooled cluster runners) so routing recovers immediately.
+- **Zero-Preinstall Bootstrap & Updates**: GPU-eligible runners appear in **Fleet -> PolyStrata Local LLM** as **Not Installed** with a one-click **Install PolyStrata** action that clones `simplexai-labs/PolyStrata` into `<stateRoot>/polystrata` and creates a private `terminal/.venv` (auto-installing Python 3.12 on Windows if absent). Use **Update PolyStrata** to pull upstream updates and refresh engine binaries.
+- **Remote Model Catalog, Install & Removal**: Browse PolyStrata's live model catalog (`GET /api/strata/:runnerId/:instanceId/catalog`), choose model family, quantization, context window, vision mode, and **Model Data Directory** (e.g. `E:\AI\LLM\PolyStrata-data` on Windows with live free-disk indicators), and monitor real-time `setup.py --output jsonl` download progress over SSE.
+- **Multi-Model Hot-Switching & Native Unload**:
+  - Switch loaded models live from the Fleet card, **PolyStrata Monitor**, or automatically when an AgentMesh session routes a turn to a `kind: "strata"` provider targeting another installed model on the same runner (`POST /api/models/load`).
+  - **Unload** (`POST /unload`) frees GPU VRAM and pinned RAM immediately while keeping `server.py` warm for fast reload on the next turn. **Idle auto-unload** triggers `unload` automatically after inactivity.
+- **Runner-Managed Overlay Configs**: Context window overrides (including automatic YaRN `--rope-scaling` above `262144` on Qwen families), bind host (`127.0.0.1` for `local`, `0.0.0.0` for `lan`), port, and `switch_on_request` are written into `<stateRoot>/polystrata-overlay-<instanceId>.json` and passed via `server.py --config`, never mutating PolyStrata's own `terminal/strata-<model>.json` files.
+- **Detached Lifecycle**: `terminal/serve/server.py` runs detached with PID tracking in `<stateRoot>/polystrata-server-<instanceId>.json`, surviving runner restarts and self-updates.
 
 ### Optional Runner `.env` Overrides
 
-All settings are optional; zero configuration is needed when Strata is installed in the standard location (`%LOCALAPPDATA%\Strata\terminal\current\bin\strata.cmd` on Windows or on `PATH`).
-
 | Env Var | Default | Purpose |
 | --- | --- | --- |
-| `RUNNER_STRATA_BINARY` | Auto-detected | Explicit path to `strata.cmd` / `strata`. |
-| `RUNNER_STRATA_HOME` | Auto-detected | Override Strata state directory containing `launch/` and `install/`. |
-| `RUNNER_STRATA_PRESET` | Auto-selected (`qwen4-lan` / `*-lan`) | Default Strata preset name. |
-| `RUNNER_STRATA_ACCESS` | `lan` | Expected access mode (`lan` or `local`). |
-| `RUNNER_STRATA_PORT` | From preset (`8080`) | Expected listening TCP port (`1`–`65535`). |
+| `RUNNER_WORKLOAD_MODE` | `auto` | Workload assignment (`auto`, `gpu`, `projects`, `both`). |
+| `RUNNER_AGENT_EXECUTION` | From workload mode (`true` unless `gpu`) | Explicit override for whether the runner accepts project agent turns. |
+| `RUNNER_GPU_INFERENCE` | Auto-detected from host GPUs | Explicit override for whether the runner hosts PolyStrata inference. |
+| `RUNNER_POLYSTRATA_DIR` | `<stateRoot>/polystrata` | Checkout directory for managed PolyStrata. |
+| `RUNNER_POLYSTRATA_REPO` | `https://github.com/simplexai-labs/PolyStrata.git` | Git repository URL for PolyStrata bootstrap/update. |
+| `RUNNER_POLYSTRATA_REF` | `main` | Git branch, tag, or commit ref to track. |
+| `RUNNER_STRATA_DATA_DIR` | `<stateRoot>/polystrata-data` | Default directory for downloaded model weights (`models/`, `packs/`). |
+| `RUNNER_STRATA_ACCESS` | `local` | Expected access mode (`local` for WS proxy tunnel, or `lan`). |
+| `RUNNER_STRATA_PORT` | `8080` | Listening TCP port (`1`–`65535`). |
 | `RUNNER_STRATA_AUTO_START` | `false` | Initial `autoStartEnabled` seed when `strata-control.json` does not exist yet. |
-| `RUNNER_STRATA_IDLE_STOP_MINUTES` | `0` (Off) | Initial idle auto-stop timeout (`0`–`1440` minutes). |
-| `RUNNER_STRATA_START_TIMEOUT_MS` | `120000` | Timeout for `strata launch --no-tui --yes` (`15000`–`300000`). |
+| `RUNNER_STRATA_IDLE_STOP_MINUTES` | `0` (Off) | Initial idle auto-unload timeout (`0`–`1440` minutes). |
+| `RUNNER_STRATA_START_TIMEOUT_MS` | `180000` | Timeout for `server.py` startup and model loading (`15000`–`600000`). |
 | `RUNNER_STRATA_MIN_FREE_RAM_MB` | `12288` | Free RAM warning threshold in MiB. |
-| `RUNNER_STRATA_EXPECTED_CONTEXT` | From `.choices.json` | Expected context tokens for detecting auto-tuner downgrades. |
+| `RUNNER_STRATA_EXPECTED_CONTEXT` | Model default | Expected context tokens for detecting context mismatches. |
 | `RUNNER_STRATA_PUBLIC_HOSTS` | Empty | Comma-separated extra hostnames/IPs (e.g. Tailscale MagicDNS) matched against provider `baseUrl`s. |

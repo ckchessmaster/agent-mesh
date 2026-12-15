@@ -4,12 +4,13 @@ import {
   DEFAULT_POOLED_RUNNER_PRIORITY,
   isNewerVersion,
 } from '@agentmesh/shared';
-import type { HarnessType, RunnerCapability } from '@agentmesh/shared';
+import type { HarnessType, RunnerCapability, RunnerWorkloadMode } from '@agentmesh/shared';
 import {
   AlertTriangle,
   ArrowUpCircle,
   Check,
   Copy,
+  Cpu,
   HardDrive,
   KeyRound,
   Laptop,
@@ -40,6 +41,36 @@ export interface RunnerTokenOverridesPatch {
   priority?: number | null;
   dedicated?: boolean | null;
   agentExecution?: boolean | null;
+  gpuInference?: boolean | null;
+}
+
+export function deriveWorkloadMode(
+  agentExecution?: boolean | null,
+  gpuInference?: boolean | null,
+): RunnerWorkloadMode {
+  if (agentExecution === false) return 'gpu';
+  if (agentExecution === true && gpuInference === true) return 'both';
+  if (agentExecution === true && gpuInference === false) return 'projects';
+  if (gpuInference === true) return 'both';
+  if (gpuInference === false) return 'projects';
+  return 'auto';
+}
+
+export function workloadModeToFlags(mode: RunnerWorkloadMode): {
+  agentExecution: boolean | null;
+  gpuInference: boolean | null;
+} {
+  switch (mode) {
+    case 'gpu':
+      return { agentExecution: false, gpuInference: true };
+    case 'projects':
+      return { agentExecution: true, gpuInference: false };
+    case 'both':
+      return { agentExecution: true, gpuInference: true };
+    case 'auto':
+    default:
+      return { agentExecution: null, gpuInference: null };
+  }
 }
 
 export interface RunnersPanelProps {
@@ -50,13 +81,16 @@ export interface RunnersPanelProps {
   latestRelease?: RunnerReleaseInfo | null;
   onTriggerRunnerUpdate?: (runnerId: string, opts?: TriggerRunnerUpdateInput) => Promise<void>;
   runnerTokens?: RunnerTokenDto[];
-  onCreateRunnerToken?: (name: string) => Promise<CreateRunnerTokenResponse>;
+  onCreateRunnerToken?: (
+    name: string,
+    options?: { agentExecution?: boolean | null; gpuInference?: boolean | null },
+  ) => Promise<CreateRunnerTokenResponse>;
   onUpdateRunnerToken?: (
     id: string,
     input: RunnerTokenOverridesPatch,
   ) => Promise<RunnerTokenDto>;
   onDeleteRunnerToken?: (id: string) => Promise<void>;
-  initialRevealedToken?: { name: string; token: string } | null;
+  initialRevealedToken?: { name: string; token: string; workloadMode?: RunnerWorkloadMode } | null;
 }
 
 const HARNESS_BADGE_ORDER: readonly HarnessType[] = ['claude', 'codex', 'copilot', 'agy'];
@@ -195,20 +229,28 @@ export function buildRunnerEnvSnippet(params: {
   name: string;
   token: string;
   wsUrl?: string;
+  workloadMode?: RunnerWorkloadMode;
 }): string {
   const defaultWsUrl =
     typeof window !== 'undefined' && window.location
       ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/runner`
       : 'wss://agents.example.com/ws/runner';
   const wsUrl = params.wsUrl ?? defaultWsUrl;
-  return [
+  const lines = [
     `RUNNER_SERVER_URL=${wsUrl}`,
     `RUNNER_TOKEN=${params.token}`,
     `RUNNER_ID=${params.name}`,
     'RUNNER_ROLE=local',
     'RUNNER_LABELS=godot,windows',
     'RUNNER_WORKSPACES_ROOT=C:\\AgentMesh\\workspaces',
-  ].join('\n');
+  ];
+  if (params.workloadMode && params.workloadMode !== 'auto') {
+    lines.push(`RUNNER_WORKLOAD_MODE=${params.workloadMode}`);
+  }
+  if (params.workloadMode === 'gpu' || params.workloadMode === 'both') {
+    lines.push('RUNNER_STRATA_DATA_DIR=E:\\AI\\LLM\\PolyStrata-data');
+  }
+  return lines.join('\n');
 }
 
 export function RunnersPanel({
@@ -230,18 +272,21 @@ export function RunnersPanel({
   const [error, setError] = useState<string | null>(null);
 
   const [newTokenName, setNewTokenName] = useState('');
+  const [newTokenWorkload, setNewTokenWorkload] = useState<RunnerWorkloadMode>('auto');
   const [creatingToken, setCreatingToken] = useState(false);
   const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
   const [editingTokenId, setEditingTokenId] = useState<string | null>(null);
   const [draftLabels, setDraftLabels] = useState<string[]>([]);
   const [draftPriority, setDraftPriority] = useState<string>('');
   const [draftDedicated, setDraftDedicated] = useState(false);
-  const [draftAgentExecution, setDraftAgentExecution] = useState<boolean | null>(null);
+  const [draftWorkloadMode, setDraftWorkloadMode] = useState<RunnerWorkloadMode>('auto');
   const [labelInput, setLabelInput] = useState('');
   const [savingLabelsId, setSavingLabelsId] = useState<string | null>(null);
-  const [revealedToken, setRevealedToken] = useState<{ name: string; token: string } | null>(
-    initialRevealedToken,
-  );
+  const [revealedToken, setRevealedToken] = useState<{
+    name: string;
+    token: string;
+    workloadMode?: RunnerWorkloadMode;
+  } | null>(initialRevealedToken);
   const [copiedField, setCopiedField] = useState<'token' | 'env' | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -256,7 +301,7 @@ export function RunnersPanel({
     setDraftLabels(tok.labels ? [...tok.labels] : []);
     setDraftPriority(tok.priority !== null && tok.priority !== undefined ? String(tok.priority) : '');
     setDraftDedicated(Boolean(tok.dedicated));
-    setDraftAgentExecution(tok.agentExecution ?? null);
+    setDraftWorkloadMode(deriveWorkloadMode(tok.agentExecution, tok.gpuInference));
     setLabelInput('');
     setError(null);
   };
@@ -307,11 +352,13 @@ export function RunnersPanel({
       .filter(Boolean);
     const merged = Array.from(new Set([...draftLabels, ...pending]));
     const priority = parseDraftPriority();
+    const { agentExecution, gpuInference } = workloadModeToFlags(draftWorkloadMode);
     void handleSaveTokenLabels(tok.id, {
       labels: merged,
       priority: priority === undefined ? tok.priority ?? null : priority,
       dedicated: draftDedicated,
-      agentExecution: draftAgentExecution,
+      agentExecution,
+      gpuInference,
     });
   };
 
@@ -321,6 +368,7 @@ export function RunnersPanel({
       priority: null,
       dedicated: null,
       agentExecution: null,
+      gpuInference: null,
     });
   };
 
@@ -379,9 +427,18 @@ export function RunnersPanel({
     setCreatingToken(true);
     setError(null);
     try {
-      const res = await onCreateRunnerToken(trimmed);
-      setRevealedToken({ name: res.runnerToken.name, token: res.token });
+      const flags = workloadModeToFlags(newTokenWorkload);
+      const res = await onCreateRunnerToken(
+        trimmed,
+        newTokenWorkload === 'auto' ? undefined : flags,
+      );
+      setRevealedToken({
+        name: res.runnerToken.name,
+        token: res.token,
+        workloadMode: newTokenWorkload,
+      });
       setNewTokenName('');
+      setNewTokenWorkload('auto');
       setCopiedField(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create runner token');
@@ -619,12 +676,36 @@ export function RunnersPanel({
                       {runner.agentExecution === false && (
                         <span
                           className="rounded-md border border-cyan-600/40 dark:border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-700 dark:text-cyan-300"
-                          title="Strata-only runner: hosts private Strata inference but never receives agent turns"
+                          title="GPU inference only: hosts PolyStrata inference and never receives project agent turns"
                         >
-                          Strata-only
+                          GPU-only
                           {runner.agentExecutionSource === 'token' && ' · token'}
                         </span>
                       )}
+                      {runner.agentExecution !== false && runner.gpuInference && (
+                        <span
+                          className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-700 dark:text-cyan-300"
+                          title="Handles both GPU PolyStrata inference and project agent turns"
+                        >
+                          GPU + Projects
+                          {runner.gpuInferenceSource === 'token' && ' · token'}
+                        </span>
+                      )}
+                      {runner.agentExecution !== false && runner.gpuInference === false && runner.gpuInferenceSource === 'token' && (
+                        <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                          Projects-only · token
+                        </span>
+                      )}
+                      {(runner.gpus ?? []).map((gpu, idx) => (
+                        <span
+                          key={`${gpu.name}-${idx}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-violet-600/35 dark:border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 font-mono text-[10px] text-violet-700 dark:text-violet-300"
+                        >
+                          <Cpu className="h-2.5 w-2.5" />
+                          {gpu.name}
+                          {gpu.vramMb != null && ` · ${Math.round(gpu.vramMb / 1024)} GB`}
+                        </span>
+                      ))}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)]">
@@ -694,7 +775,7 @@ export function RunnersPanel({
                     )}
                     {runner.agentExecution === false ? (
                       <span className="rounded-xl border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-700 dark:text-cyan-300">
-                        Strata-only
+                        GPU-only
                       </span>
                     ) : isLocal ? (
                       <button
@@ -753,6 +834,20 @@ export function RunnersPanel({
                 placeholder="Machine name (e.g. win-godot-pc)"
                 className="min-w-[200px] flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
               />
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                <span>Workload</span>
+                <select
+                  aria-label="New runner workload mode"
+                  value={newTokenWorkload}
+                  onChange={(e) => setNewTokenWorkload(e.target.value as RunnerWorkloadMode)}
+                  className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+                >
+                  <option value="auto">Auto (detect GPU)</option>
+                  <option value="projects">Projects only</option>
+                  <option value="gpu">GPU inference only</option>
+                  <option value="both">Both (GPU + Projects)</option>
+                </select>
+              </label>
               <button
                 type="submit"
                 disabled={creatingToken || !newTokenName.trim()}
@@ -808,15 +903,16 @@ export function RunnersPanel({
                   </span>
                   <button
                     type="button"
-                    onClick={() =>
-                      void copyText(
-                        'env',
-                        buildRunnerEnvSnippet({
-                          name: revealedToken.name,
-                          token: revealedToken.token,
-                        }),
-                      )
-                    }
+                      onClick={() =>
+                        void copyText(
+                          'env',
+                          buildRunnerEnvSnippet({
+                            name: revealedToken.name,
+                            token: revealedToken.token,
+                            workloadMode: revealedToken.workloadMode,
+                          }),
+                        )
+                      }
                     className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/35 dark:border-emerald-500/35 bg-[var(--bg-surface)] px-2 py-1 text-[10px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
                   >
                     {copiedField === 'env' ? (
@@ -831,6 +927,7 @@ export function RunnersPanel({
                   {buildRunnerEnvSnippet({
                     name: revealedToken.name,
                     token: revealedToken.token,
+                    workloadMode: revealedToken.workloadMode,
                   })}
                 </pre>
                 <p className="text-[11px] text-emerald-800/90 dark:text-emerald-200/80">
@@ -902,12 +999,22 @@ export function RunnersPanel({
                         {tok.agentExecution === false && (
                           <span
                             className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-700 dark:text-cyan-300"
-                            title="Runners using this token are Strata-only: they never receive agent turns"
+                            title="Runners using this token are GPU-only: they host PolyStrata inference and never receive project agent turns"
                           >
-                            Strata-only
+                            GPU-only
                           </span>
                         )}
-                        {tok.agentExecution === true && (
+                        {tok.agentExecution === true && tok.gpuInference === true && (
+                          <span className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-700 dark:text-cyan-300">
+                            GPU + Projects
+                          </span>
+                        )}
+                        {tok.agentExecution === true && tok.gpuInference === false && (
+                          <span className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-700 dark:text-cyan-300">
+                            Projects-only
+                          </span>
+                        )}
+                        {tok.agentExecution === true && (tok.gpuInference === null || tok.gpuInference === undefined) && (
                           <span className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-700 dark:text-cyan-300">
                             Agent execution
                           </span>
@@ -1035,28 +1142,20 @@ export function RunnersPanel({
                             Dedicated (label-only)
                           </label>
                           <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
-                            Agent execution
+                            Workload
                             <select
-                              value={
-                                draftAgentExecution === null
-                                  ? 'inherit'
-                                  : draftAgentExecution
-                                    ? 'on'
-                                    : 'off'
-                              }
+                              aria-label="Edit token workload mode"
+                              value={draftWorkloadMode}
                               onChange={(e) =>
-                                setDraftAgentExecution(
-                                  e.target.value === 'inherit'
-                                    ? null
-                                    : e.target.value === 'on',
-                                )
+                                setDraftWorkloadMode(e.target.value as RunnerWorkloadMode)
                               }
                               className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
-                              title="Override whether runners authenticated with this token may execute agent turns. Strata-only runners never receive dispatches."
+                              title="Control whether runners using this token handle Projects, GPU inference, Both, or Auto-detect"
                             >
-                              <option value="inherit">Inherit</option>
-                              <option value="on">Agent execution</option>
-                              <option value="off">Strata-only</option>
+                              <option value="auto">Auto (inherit)</option>
+                              <option value="projects">Projects only</option>
+                              <option value="gpu">GPU inference only</option>
+                              <option value="both">Both (GPU + Projects)</option>
                             </select>
                           </label>
                         </div>

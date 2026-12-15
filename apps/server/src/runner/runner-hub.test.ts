@@ -805,17 +805,21 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       priority: 100,
       dedicated: false,
       agentExecution: true,
+      gpuInference: false,
       prioritySource: 'runner',
       dedicatedSource: 'runner',
       agentExecutionSource: 'runner',
+      gpuInferenceSource: 'runner',
     });
     expect(resolveEffectiveRunnerScheduling('local', {}, {})).toEqual({
       priority: 10,
       dedicated: false,
       agentExecution: true,
+      gpuInference: false,
       prioritySource: 'runner',
       dedicatedSource: 'runner',
       agentExecutionSource: 'runner',
+      gpuInferenceSource: 'runner',
     });
     expect(
       resolveEffectiveRunnerScheduling('pooled', { priority: 500, dedicated: true }, {}),
@@ -823,9 +827,11 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       priority: 500,
       dedicated: true,
       agentExecution: true,
+      gpuInference: false,
       prioritySource: 'runner',
       dedicatedSource: 'runner',
       agentExecutionSource: 'runner',
+      gpuInferenceSource: 'runner',
     });
     expect(
       resolveEffectiveRunnerScheduling('pooled', { priority: 500 }, { priority: 900, dedicated: null }),
@@ -833,20 +839,31 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       priority: 900,
       dedicated: false,
       agentExecution: true,
+      gpuInference: false,
       prioritySource: 'token',
       dedicatedSource: 'runner',
       agentExecutionSource: 'runner',
+      gpuInferenceSource: 'runner',
     });
     expect(
-      resolveEffectiveRunnerScheduling('local', { dedicated: true }, { dedicated: false }),
+      resolveEffectiveRunnerScheduling('local', { dedicated: true }, { dedicated: false, gpuInference: true }),
     ).toEqual({
       priority: 10,
       dedicated: false,
       agentExecution: true,
+      gpuInference: true,
       prioritySource: 'runner',
       dedicatedSource: 'token',
       agentExecutionSource: 'runner',
+      gpuInferenceSource: 'token',
     });
+    expect(
+      resolveEffectiveRunnerScheduling(
+        'local',
+        { gpus: [{ vendor: 'nvidia', name: 'RTX 3060 Ti', vramMb: 8192 }] },
+        {},
+      ).gpuInference,
+    ).toBe(true);
     // Out-of-range reported values clamp; null token overrides fall back to reported.
     expect(resolveEffectiveRunnerScheduling('pooled', { priority: 5000 }, {}).priority).toBe(1000);
     expect(resolveEffectiveRunnerScheduling('pooled', {}, { priority: -5 }).priority).toBe(0);
@@ -1173,6 +1190,15 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
             modelsOk: false,
             listenAddresses: [],
           };
+        } else if (msg.action === 'unload') {
+          currentStrata = {
+            ...currentStrata,
+            state: 'unloaded',
+            bindStatus: 'lan',
+            bindOk: true,
+            healthOk: false,
+            modelsOk: false,
+          };
         }
         local.ws.send(
           JSON.stringify({
@@ -1283,11 +1309,11 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
     expect(activeCheck).toEqual([]);
     expect(app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'chris-desktop')?.strata?.state).toBe('running');
 
-    // Once active turn finishes and idleStopMinutes elapses, idle auto-stop stops Strata
+    // Once active turn finishes and idleStopMinutes elapses, idle auto-unload frees VRAM without stopping server.py
     app.ctx.runnerHub.markStrataActivity('chris-desktop', -1);
     const idleCheck = await app.ctx.runnerHub.checkIdleStrataStops(Date.now() + 16 * 60_000);
     expect(idleCheck).toEqual(['chris-desktop']);
-    expect(app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'chris-desktop')?.strata?.state).toBe('stopped');
+    expect(app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'chris-desktop')?.strata?.state).toBe('unloaded');
   });
 });
 

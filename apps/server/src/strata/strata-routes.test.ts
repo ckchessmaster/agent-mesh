@@ -161,4 +161,147 @@ describe('registerStrataRoutes proxy HTTP lifecycle', () => {
 
     await tunnelAborted;
   });
+
+  it('serves PolyStrata catalog, install, remove, switch, cancel REST routes and job_progress SSE events', async () => {
+    const app = Fastify();
+    servers.push(app);
+    const telemetryStore = new StrataTelemetryStore();
+
+    const mockRunnerHub = {
+      listStrataInstances: () => [],
+      setStrataTelemetryViewers: vi.fn(),
+      strataHttpRequest: vi.fn(),
+      requestStrataCatalog: vi.fn(async () => ({
+        type: 'strata_catalog_result' as const,
+        requestId: 'cat-1',
+        ok: true,
+        families: [
+          {
+            id: 'qwen36',
+            name: 'Qwen 3.6',
+            contexts: ['32k', '128k'],
+            vision: true,
+            models: [{ id: 'qwen3.6-35b', quant: 'IQ4_XS', downloadGb: 20, ramGb: 24, vision: true, installed: false }],
+          },
+        ],
+        defaultDataDir: 'E:\\AI\\LLM\\PolyStrata-data',
+        diskFreeByPath: [{ path: 'E:\\', freeMb: 400_000 }],
+        gpus: [{ vendor: 'nvidia' as const, name: 'RTX 3060 Ti', vramMb: 8192 }],
+      })),
+      installStrataModel: vi.fn(async () => ({
+        type: 'strata_job_action_result' as const,
+        requestId: 'inst-1',
+        runnerId: 'chris-desktop',
+        instanceId: 'default',
+        ok: true,
+        job: {
+          jobId: 'job-1',
+          kind: 'install_model' as const,
+          state: 'running' as const,
+          family: 'qwen36',
+          model: 'qwen3.6-35b',
+          startedAt: '2026-12-15T00:00:00.000Z',
+          updatedAt: '2026-12-15T00:00:00.000Z',
+        },
+      })),
+      removeStrataModel: vi.fn(async () => ({
+        type: 'strata_job_action_result' as const,
+        requestId: 'rm-1',
+        runnerId: 'chris-desktop',
+        instanceId: 'default',
+        ok: true,
+      })),
+      controlStrata: vi.fn(async () => ({
+        ok: true,
+        runner: { runnerId: 'chris-desktop', hostname: 'CHRIS-DESKTOP' },
+        strata: { state: 'running', modelId: 'qwen3.6-35b', bindOk: true },
+        durationMs: 20,
+      })),
+      cancelStrataJob: vi.fn(async () => ({
+        type: 'strata_job_action_result' as const,
+        requestId: 'can-1',
+        runnerId: 'chris-desktop',
+        instanceId: 'default',
+        ok: true,
+        job: {
+          jobId: 'job-1',
+          kind: 'install_model' as const,
+          state: 'cancelled' as const,
+          startedAt: '2026-12-15T00:00:00.000Z',
+          updatedAt: '2026-12-15T00:00:01.000Z',
+        },
+      })),
+    };
+
+    registerStrataRoutes(app, {
+      runnerHub: mockRunnerHub as never,
+      telemetryStore,
+      proxyTokenSecret: 'test-strata-proxy-secret-32-bytes!',
+    });
+
+    const catRes = await app.inject({
+      method: 'GET',
+      url: '/api/strata/chris-desktop/default/catalog',
+    });
+    expect(catRes.statusCode).toBe(200);
+    expect(catRes.json().families[0].id).toBe('qwen36');
+
+    const instRes = await app.inject({
+      method: 'POST',
+      url: '/api/strata/chris-desktop/default/models/install',
+      payload: { family: 'qwen36', model: 'qwen3.6-35b', dataDir: 'E:\\AI\\LLM\\PolyStrata-data' },
+    });
+    expect(instRes.statusCode).toBe(200);
+    expect(instRes.json().job.jobId).toBe('job-1');
+
+    const swRes = await app.inject({
+      method: 'POST',
+      url: '/api/strata/chris-desktop/default/models/switch',
+      payload: { model: 'qwen3.6-35b' },
+    });
+    expect(swRes.statusCode).toBe(200);
+    expect(mockRunnerHub.controlStrata).toHaveBeenCalledWith({
+      runnerId: 'chris-desktop',
+      instanceId: 'default',
+      action: 'switch_model',
+      model: 'qwen3.6-35b',
+      reason: 'manual',
+    });
+
+    const rmRes = await app.inject({
+      method: 'DELETE',
+      url: '/api/strata/chris-desktop/default/models/qwen3.6-35b?deleteFiles=true',
+    });
+    expect(rmRes.statusCode).toBe(200);
+    expect(mockRunnerHub.removeStrataModel).toHaveBeenCalledWith({
+      runnerId: 'chris-desktop',
+      instanceId: 'default',
+      model: 'qwen3.6-35b',
+      deleteFiles: true,
+    });
+
+    const cancelRes = await app.inject({
+      method: 'POST',
+      url: '/api/strata/chris-desktop/default/jobs/cancel',
+      payload: { jobId: 'job-1' },
+    });
+    expect(cancelRes.statusCode).toBe(200);
+    expect(cancelRes.json().job.state).toBe('cancelled');
+
+    // Verify telemetryStore broadcasts job_progress events
+    const received: unknown[] = [];
+    const unsub = telemetryStore.subscribe((ev) => received.push(ev));
+    telemetryStore.recordJobProgress('chris-desktop', 'default', {
+      jobId: 'job-1',
+      kind: 'install_model',
+      state: 'running',
+      doneBytes: 1024,
+      totalBytes: 2048,
+      startedAt: '2026-12-15T00:00:00.000Z',
+      updatedAt: '2026-12-15T00:00:01.000Z',
+    });
+    unsub();
+    expect(received).toHaveLength(1);
+    expect((received[0] as { type: string }).type).toBe('job_progress');
+  });
 });

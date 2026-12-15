@@ -443,6 +443,8 @@ export const runnerTokens = pgTable(
     dedicated: boolean('dedicated'),
     /** Server-side agent-execution override: false marks runners Strata-only. */
     agentExecution: boolean('agent_execution'),
+    /** Server-side GPU inference override: true enables PolyStrata, false marks Projects-only. */
+    gpuInference: boolean('gpu_inference'),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
     lastRunnerId: text('last_runner_id'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),

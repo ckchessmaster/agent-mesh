@@ -1,4 +1,8 @@
-import type { StrataRequestRecord, StrataTelemetrySample } from '@agentmesh/shared';
+import type {
+  StrataInstallJobStatus,
+  StrataRequestRecord,
+  StrataTelemetrySample,
+} from '@agentmesh/shared';
 
 const MAX_SAMPLES_PER_INSTANCE = 450; // ~15 minutes at one sample / 2s
 const MAX_REQUESTS_PER_INSTANCE = 100;
@@ -13,7 +17,8 @@ export interface StrataTelemetrySnapshot {
 
 export type StrataTelemetryEvent =
   | { type: 'sample'; runnerId: string; instanceId: string; sample: StrataTelemetrySample }
-  | { type: 'request'; runnerId: string; instanceId: string; record: StrataRequestRecord };
+  | { type: 'request'; runnerId: string; instanceId: string; record: StrataRequestRecord }
+  | { type: 'job_progress'; runnerId: string; instanceId: string; job: StrataInstallJobStatus };
 
 export type StrataTelemetryListener = (event: StrataTelemetryEvent) => void;
 
@@ -51,6 +56,10 @@ export class StrataTelemetryStore {
     }
     this.requests.set(key, list);
     this.broadcast({ type: 'request', runnerId, instanceId, record });
+  }
+
+  recordJobProgress(runnerId: string, instanceId: string, job: StrataInstallJobStatus): void {
+    this.broadcast({ type: 'job_progress', runnerId, instanceId, job });
   }
 
   getSnapshot(runnerId: string, instanceId: string): StrataTelemetrySnapshot {

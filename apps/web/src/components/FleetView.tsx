@@ -9,6 +9,7 @@ import type {
   RunnerTokenDto,
   StrataControlAction,
   StrataControlInput,
+  StrataInstallJobStatus,
   StrataInstanceDto,
   StrataRequestRecord,
   StrataTelemetrySample,
@@ -32,7 +33,10 @@ export interface FleetViewProps {
   ) => Promise<void>;
   onRefreshRunners?: () => Promise<void>;
   runnerTokens?: RunnerTokenDto[];
-  onCreateRunnerToken?: (name: string) => Promise<CreateRunnerTokenResponse>;
+  onCreateRunnerToken?: (
+    name: string,
+    options?: { agentExecution?: boolean | null; gpuInference?: boolean | null },
+  ) => Promise<CreateRunnerTokenResponse>;
   onUpdateRunnerToken?: (id: string, input: RunnersPatch) => Promise<RunnerTokenDto>;
   onDeleteRunnerToken?: (id: string) => Promise<void>;
 }
@@ -56,6 +60,7 @@ export function useStrataFleet(enabled: boolean) {
   const [samplesByKey, setSamplesByKey] = useState<Map<string, StrataTelemetrySample[]>>(
     () => new Map(),
   );
+  const [jobsByKey, setJobsByKey] = useState<Map<string, StrataInstallJobStatus>>(() => new Map());
   const [latestRequests, setLatestRequests] = useState<StrataRequestRecord[]>([]);
   const streamRef = useRef<EventSource | null>(null);
 
@@ -140,6 +145,25 @@ export function useStrataFleet(enabled: boolean) {
           // ignore malformed frames
         }
       });
+      source.addEventListener('job_progress', (event) => {
+        try {
+          const parsed = JSON.parse((event as MessageEvent).data) as {
+            runnerId: string;
+            instanceId: string;
+            job: StrataInstallJobStatus;
+          };
+          setJobsByKey((prev) => {
+            const next = new Map(prev);
+            next.set(instanceKey(parsed.runnerId, parsed.instanceId), parsed.job);
+            return next;
+          });
+          if (parsed.job.state !== 'running') {
+            void refresh();
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      });
     } catch {
       // SSE unavailable; polling still keeps the overview fresh
     }
@@ -182,13 +206,24 @@ export function useStrataFleet(enabled: boolean) {
     await refresh();
   }, [refresh]);
 
+  const mergedInstances = useMemo(
+    () =>
+      instances.map((instance) => {
+        const liveJob = jobsByKey.get(instanceKey(instance.runnerId, instance.instanceId));
+        return liveJob ? { ...instance, activeJob: liveJob } : instance;
+      }),
+    [instances, jobsByKey],
+  );
+
   return {
-    instances,
+    instances: mergedInstances,
     loading,
     error,
     samplesFor,
     latestSampleFor,
     latestRequestFor,
+    jobFor: (runnerId: string, instanceId: string) =>
+      jobsByKey.get(instanceKey(runnerId, instanceId)) ?? null,
     requests: latestRequests,
     refresh: refreshInstances,
   };
@@ -211,25 +246,37 @@ export function FleetView({
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const fleet = useStrataFleet(true);
 
-  const installedInstances = useMemo(
-    () => fleet.instances.filter((instance) => instance.installed),
+  const visibleInstances = useMemo(
+    () =>
+      fleet.instances.filter(
+        (instance) => instance.installed || instance.gpuEligible,
+      ),
     [fleet.instances],
   );
 
   const selected = useMemo(
     () =>
       selectedKey
-        ? installedInstances.find(
+        ? visibleInstances.find(
             (instance) => instanceKey(instance.runnerId, instance.instanceId) === selectedKey,
           ) ?? null
         : null,
-    [selectedKey, installedInstances],
+    [selectedKey, visibleInstances],
   );
 
   const handleControlInstance = useCallback(
-    async (runnerId: string, instanceId: string, action: StrataControlAction) => {
+    async (
+      runnerId: string,
+      instanceId: string,
+      action: StrataControlAction,
+      opts?: { model?: string },
+    ) => {
       if (!onControlRunnerStrata) return;
-      await onControlRunnerStrata(runnerId, { action, instanceId });
+      await onControlRunnerStrata(runnerId, {
+        action,
+        instanceId,
+        ...(opts?.model ? { model: opts.model } : {}),
+      });
     },
     [onControlRunnerStrata],
   );
@@ -254,6 +301,7 @@ export function FleetView({
                 record.runnerId === selected.runnerId &&
                 record.instanceId === selected.instanceId,
             )}
+            activeJob={fleet.jobFor(selected.runnerId, selected.instanceId)}
             onControl={handleControlInstance}
             onUpdateConfig={handleUpdateInstanceConfig}
             onBack={() => setSelectedKey(null)}
@@ -267,16 +315,16 @@ export function FleetView({
   return (
     <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
       <div className="mx-auto w-full max-w-6xl space-y-6 p-3 sm:p-4">
-      {(installedInstances.length > 0 || fleet.error) && (
-        <section aria-label="Strata Local LLM Fleet" className="space-y-3">
+      {(visibleInstances.length > 0 || fleet.error) && (
+        <section aria-label="PolyStrata Local LLM Fleet" className="space-y-3">
           <div className="flex items-center gap-2">
             <Cpu className="h-4 w-4 text-cyan-700 dark:text-cyan-400" />
             <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-              Strata Local LLM
+              PolyStrata Local LLM
             </h2>
           </div>
           <StrataFleetOverview
-            instances={installedInstances}
+            instances={visibleInstances}
             loading={fleet.loading}
             error={fleet.error}
             latestSampleFor={fleet.latestSampleFor}

@@ -1,15 +1,32 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  RunnerGpuInfo,
   RunnerStrataBindStatus,
   RunnerStrataState,
   RunnerStrataStatus,
   StrataControlAction,
+  StrataInstallJobStatus,
+  StrataInstalledModel,
 } from '@agentmesh/shared';
 import type { RunnerConfig, StrataAccessMode } from '../config.js';
-import { execInProcessGroup, type ExecInProcessGroupResult } from '../process/kill-tree.js';
+import {
+  execInProcessGroup,
+  isProcessAlive,
+  killProcessTree,
+  type ExecInProcessGroupResult,
+} from '../process/kill-tree.js';
+import { detectHostGpus } from './gpu-detect.js';
+import { PolyStrataBootstrap } from './polystrata-bootstrap.js';
+import {
+  PolyStrataInstaller,
+  type InstallModelParams,
+  type RemoveModelParams,
+} from './polystrata-installer.js';
+import { buildAndWriteOverlayConfig } from './polystrata-overlay.js';
 
 const PRESET_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const DEFAULT_STRATA_PORT = 8080;
@@ -24,6 +41,17 @@ export interface StrataPersistedConfig {
   preset: string | null;
   model: string | null;
   contextTokens: number | null;
+  dataDir: string | null;
+  switchOnRequest: boolean;
+}
+
+export interface PolyStrataPidState {
+  pid: number;
+  startedAt: string;
+  port: number;
+  model: string;
+  configPath: string;
+  overlayPath: string;
 }
 
 export interface StrataManagerLogger {
@@ -35,30 +63,43 @@ export interface StrataManagerLogger {
 export type StrataExecFn = (
   command: string,
   args: readonly string[],
-  options?: { timeoutMs?: number; cwd?: string },
+  options?: { timeoutMs?: number; cwd?: string; env?: NodeJS.ProcessEnv },
 ) => Promise<ExecInProcessGroupResult>;
 
 export interface StrataManagerOptions {
   config: RunnerConfig;
   /**
    * Fleet instance key. The legacy single-instance manager uses `default`;
-   * additional Strata presets/ports on the same machine get their own
+   * additional instances on the same machine get their own
    * manager + persisted config file (`strata-control-<instanceId>.json`).
    */
   instanceId?: string;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
+  bootstrap?: PolyStrataBootstrap;
+  installer?: PolyStrataInstaller;
   execImpl?: StrataExecFn;
+  spawnDetachedImpl?: (
+    command: string,
+    args: readonly string[],
+    options: { cwd: string; env: NodeJS.ProcessEnv; logPath: string },
+  ) => Promise<{ pid: number; child?: ChildProcess }>;
+  isProcessAliveImpl?: (pid: number) => boolean;
+  killProcessTreeImpl?: typeof killProcessTree;
+  detectGpusImpl?: () => Promise<RunnerGpuInfo[]>;
   fetchImpl?: typeof fetch;
   fileExistsImpl?: (filePath: string) => Promise<boolean>;
   readFileImpl?: (filePath: string) => Promise<string>;
   writeFileImpl?: (filePath: string, content: string) => Promise<void>;
+  rmFileImpl?: (filePath: string) => Promise<void>;
   readDirImpl?: (dirPath: string) => Promise<string[]>;
   getNetworkInterfacesImpl?: () => ReturnType<typeof os.networkInterfaces>;
   getFreeMemBytesImpl?: () => number;
   onStatusChange?: (status: RunnerStrataStatus) => void;
+  onJobProgress?: (instanceId: string, job: StrataInstallJobStatus) => void;
   logger?: StrataManagerLogger;
   /** Override poll timings in tests. */
+  startPollIntervalMs?: number;
   stopPollIntervalMs?: number;
   stopPollTimeoutMs?: number;
   restartSettleMs?: number;
@@ -70,15 +111,6 @@ export interface StrataControlOutcome {
   status: RunnerStrataStatus;
   error: string | null;
   durationMs: number;
-}
-
-interface ParsedPresetConfig {
-  configuredAccess: StrataAccessMode | null;
-  port: number | null;
-  modelId: string | null;
-  contextTokens: number | null;
-  expectedContextTokens: number | null;
-  warnings: string[];
 }
 
 const defaultLogger: StrataManagerLogger = {
@@ -111,6 +143,10 @@ async function defaultWriteFile(filePath: string, content: string): Promise<void
   await fs.writeFile(filePath, content, 'utf8');
 }
 
+async function defaultRmFile(filePath: string): Promise<void> {
+  await fs.rm(filePath, { force: true });
+}
+
 async function defaultReadDir(dirPath: string): Promise<string[]> {
   return fs.readdir(dirPath);
 }
@@ -118,13 +154,39 @@ async function defaultReadDir(dirPath: string): Promise<string[]> {
 function defaultExec(
   command: string,
   args: readonly string[],
-  options: { timeoutMs?: number; cwd?: string } = {},
+  options: { timeoutMs?: number; cwd?: string; env?: NodeJS.ProcessEnv } = {},
 ): Promise<ExecInProcessGroupResult> {
   return execInProcessGroup(command, args, {
     timeoutMs: options.timeoutMs ?? 15_000,
     cwd: options.cwd,
+    env: options.env,
     graceMs: 1_500,
   });
+}
+
+async function defaultSpawnDetached(
+  command: string,
+  args: readonly string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv; logPath: string },
+): Promise<{ pid: number; child?: ChildProcess }> {
+  await fs.mkdir(path.dirname(options.logPath), { recursive: true });
+  const logHandle = await fs.open(options.logPath, 'a');
+  try {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: options.env,
+      detached: true,
+      stdio: ['ignore', logHandle.fd, logHandle.fd],
+      windowsHide: true,
+    });
+    if (!child.pid) {
+      throw new Error(`Failed to spawn ${command}: missing PID`);
+    }
+    child.unref();
+    return { pid: child.pid, child };
+  } finally {
+    await logHandle.close().catch(() => undefined);
+  }
 }
 
 export function isValidStrataPresetName(name: string | null | undefined): name is string {
@@ -136,7 +198,7 @@ export function isValidStrataModelName(name: string | null | undefined): name is
   if (typeof name !== 'string') return false;
   const trimmed = name.trim();
   if (trimmed.length === 0 || trimmed.length > 256) return false;
-  // Reject ASCII control characters (newlines, NUL, etc.)
+  if (trimmed.includes('..') || trimmed.includes('/') || trimmed.includes('\\')) return false;
   for (let i = 0; i < trimmed.length; i += 1) {
     const code = trimmed.charCodeAt(i);
     if (code < 0x20 || code === 0x7f) return false;
@@ -331,7 +393,6 @@ export function parseListeningSockets(
     const cols = line.split(/\s+/);
 
     if (platform === 'win32') {
-      // TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       12345
       if (cols.length < 4) continue;
       const proto = cols[0]!.toUpperCase();
       const state = cols[3]!.toUpperCase();
@@ -343,7 +404,6 @@ export function parseListeningSockets(
         listenAddresses.push(localAddr);
       }
     } else {
-      // ss -tln: LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*
       if (!/^LISTEN\b/i.test(cols[0] ?? '') && !cols.includes('LISTEN')) continue;
       const localAddr = cols.find((col) => extractPortFromListenAddress(col) === port);
       if (!localAddr) continue;
@@ -369,47 +429,53 @@ export function parseListeningSockets(
   };
 }
 
-function summarizeCommandFailure(res: ExecInProcessGroupResult, fallback: string): string {
-  const combined = `${res.stderr}\n${res.stdout}`.trim();
-  const lastLines = combined
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .slice(-3)
-    .join(' | ');
-  if (lastLines) return lastLines.slice(0, 300);
-  if (res.timedOut) return `${fallback} (timed out)`;
-  return `${fallback} (exit code ${res.exitCode})`;
-}
-
+/**
+ * Manages AgentMesh-managed `simplexai-labs/PolyStrata` (`terminal/serve/server.py`,
+ * `terminal/strata-*.json`, runner-owned overlay configs, and live HTTP model switching).
+ */
 export class StrataManager {
   private readonly config: RunnerConfig;
   private readonly platform: NodeJS.Platform;
   private readonly env: NodeJS.ProcessEnv;
   private readonly execImpl: StrataExecFn;
+  private readonly spawnDetachedImpl: NonNullable<StrataManagerOptions['spawnDetachedImpl']>;
+  private readonly isProcessAliveImpl: (pid: number) => boolean;
+  private readonly killProcessTreeImpl: typeof killProcessTree;
+  private readonly detectGpusImpl: () => Promise<RunnerGpuInfo[]>;
   private readonly fetchImpl: typeof fetch;
   private readonly fileExistsImpl: (filePath: string) => Promise<boolean>;
   private readonly readFileImpl: (filePath: string) => Promise<string>;
   private readonly writeFileImpl: (filePath: string, content: string) => Promise<void>;
+  private readonly rmFileImpl: (filePath: string) => Promise<void>;
   private readonly readDirImpl: (dirPath: string) => Promise<string[]>;
   private readonly getNetworkInterfacesImpl: () => ReturnType<typeof os.networkInterfaces>;
   private readonly getFreeMemBytesImpl: () => number;
   private readonly onStatusChange?: (status: RunnerStrataStatus) => void;
+  private readonly onJobProgress?: (instanceId: string, job: StrataInstallJobStatus) => void;
   private readonly logger: StrataManagerLogger;
+  private readonly startPollIntervalMs: number;
   private readonly stopPollIntervalMs: number;
   private readonly stopPollTimeoutMs: number;
   private readonly restartSettleMs: number;
+
+  readonly bootstrap: PolyStrataBootstrap;
+  readonly installer: PolyStrataInstaller;
+  readonly instanceId: string;
 
   private persistedConfig: StrataPersistedConfig;
   private configLoaded = false;
   private lastStatus: RunnerStrataStatus | null = null;
   private lastStatusAt = 0;
-  private transitionalState: 'starting' | 'stopping' | null = null;
+  private transitionalState:
+    | 'starting'
+    | 'stopping'
+    | 'bootstrapping'
+    | 'installing_model'
+    | 'switching_model'
+    | null = null;
+  private activeJob: StrataInstallJobStatus | null = null;
   private inFlightOp: { action: StrataControlAction; promise: Promise<StrataControlOutcome> } | null = null;
-  private apiKeyCache = new Map<string, string>();
   private firewallCache = new Map<number, { ok: boolean | null; checkedAt: number }>();
-
-  readonly instanceId: string;
 
   constructor(options: StrataManagerOptions) {
     this.config = options.config;
@@ -417,30 +483,78 @@ export class StrataManager {
     this.platform = options.platform ?? process.platform;
     this.env = options.env ?? process.env;
     this.execImpl = options.execImpl ?? defaultExec;
+    this.spawnDetachedImpl = options.spawnDetachedImpl ?? defaultSpawnDetached;
+    this.isProcessAliveImpl = options.isProcessAliveImpl ?? isProcessAlive;
+    this.killProcessTreeImpl = options.killProcessTreeImpl ?? killProcessTree;
+    this.detectGpusImpl =
+      options.detectGpusImpl ?? (() => detectHostGpus({ platform: this.platform }));
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.fileExistsImpl = options.fileExistsImpl ?? defaultFileExists;
     this.readFileImpl = options.readFileImpl ?? defaultReadFile;
     this.writeFileImpl = options.writeFileImpl ?? defaultWriteFile;
+    this.rmFileImpl = options.rmFileImpl ?? defaultRmFile;
     this.readDirImpl = options.readDirImpl ?? defaultReadDir;
     this.getNetworkInterfacesImpl = options.getNetworkInterfacesImpl ?? os.networkInterfaces;
     this.getFreeMemBytesImpl = options.getFreeMemBytesImpl ?? os.freemem;
     this.onStatusChange = options.onStatusChange;
+    this.onJobProgress = options.onJobProgress;
     this.logger = options.logger ?? defaultLogger;
+    this.startPollIntervalMs = options.startPollIntervalMs ?? 500;
     this.stopPollIntervalMs = options.stopPollIntervalMs ?? 500;
-    this.stopPollTimeoutMs = options.stopPollTimeoutMs ?? 10_000;
+    this.stopPollTimeoutMs = options.stopPollTimeoutMs ?? 15_000;
     this.restartSettleMs = options.restartSettleMs ?? 500;
+
+    this.bootstrap =
+      options.bootstrap ??
+      new PolyStrataBootstrap({
+        polystrataDir: this.config.strata.polystrataDir,
+        repoUrl: this.config.strata.polystrataRepo,
+        repoRef: this.config.strata.polystrataRef,
+        stateRoot: this.config.stateRoot,
+        platform: this.platform,
+        env: this.env,
+        execImpl: this.execImpl,
+        fileExistsImpl: this.fileExistsImpl,
+        readDirImpl: this.readDirImpl,
+      });
+
+    this.installer =
+      options.installer ??
+      new PolyStrataInstaller({
+        bootstrap: this.bootstrap,
+        polystrataDir: this.config.strata.polystrataDir,
+        stateRoot: this.config.stateRoot,
+        defaultDataDir: this.config.strata.dataDir,
+        platform: this.platform,
+        env: this.env,
+        execImpl: this.execImpl,
+        fileExistsImpl: this.fileExistsImpl,
+        readFileImpl: this.readFileImpl,
+        readDirImpl: this.readDirImpl,
+        detectGpusImpl: this.detectGpusImpl,
+      });
 
     this.persistedConfig = {
       autoStartEnabled: this.config.strata.autoStartDefault,
       idleStopMinutes: this.config.strata.idleStopMinutesDefault,
-      preset: this.config.strata.preset ?? null,
+      preset: null,
       model: null,
       contextTokens: null,
+      dataDir: null,
+      switchOnRequest: true,
     };
   }
 
   private get pathApi(): typeof path.posix {
     return this.platform === 'win32' ? path.win32 : path.posix;
+  }
+
+  private get polystrataDir(): string {
+    return this.config.strata.polystrataDir;
+  }
+
+  private get terminalDir(): string {
+    return this.pathApi.join(this.polystrataDir, 'terminal');
   }
 
   private get controlConfigPath(): string {
@@ -449,6 +563,22 @@ export class StrataManager {
         ? 'strata-control.json'
         : `strata-control-${this.instanceId}.json`;
     return this.pathApi.join(this.config.stateRoot, fileName);
+  }
+
+  private get pidStatePath(): string {
+    return this.pathApi.join(this.config.stateRoot, `polystrata-server-${this.instanceId}.json`);
+  }
+
+  private get overlayConfigPath(): string {
+    return this.pathApi.join(this.config.stateRoot, `polystrata-overlay-${this.instanceId}.json`);
+  }
+
+  private get serverLogPath(): string {
+    return this.pathApi.join(this.config.stateRoot, `polystrata-server-${this.instanceId}.log`);
+  }
+
+  private getEffectiveDataDir(): string {
+    return this.persistedConfig.dataDir ?? this.config.strata.dataDir;
   }
 
   private async ensurePersistedConfigLoaded(): Promise<void> {
@@ -468,18 +598,25 @@ export class StrataManager {
       ) {
         this.persistedConfig.idleStopMinutes = parsed.idleStopMinutes;
       }
-      if (parsed.preset === null || isValidStrataPresetName(parsed.preset)) {
-        this.persistedConfig.preset = parsed.preset;
-      }
       if (parsed.model === null) {
         this.persistedConfig.model = null;
       } else if (isValidStrataModelName(parsed.model)) {
         this.persistedConfig.model = parsed.model.trim();
+      } else if (typeof parsed.preset === 'string' && isValidStrataModelName(parsed.preset)) {
+        this.persistedConfig.model = parsed.preset.trim();
       }
       if (parsed.contextTokens === null) {
         this.persistedConfig.contextTokens = null;
       } else if (isValidStrataContextTokens(parsed.contextTokens)) {
         this.persistedConfig.contextTokens = parsed.contextTokens;
+      }
+      if (parsed.dataDir === null) {
+        this.persistedConfig.dataDir = null;
+      } else if (typeof parsed.dataDir === 'string' && parsed.dataDir.trim()) {
+        this.persistedConfig.dataDir = parsed.dataDir.trim();
+      }
+      if (typeof parsed.switchOnRequest === 'boolean') {
+        this.persistedConfig.switchOnRequest = parsed.switchOnRequest;
       }
     } catch {
       // Missing or malformed file -> keep config defaults
@@ -491,162 +628,6 @@ export class StrataManager {
       this.controlConfigPath,
       `${JSON.stringify(this.persistedConfig, null, 2)}\n`,
     );
-  }
-
-  private async resolveStrataBinary(): Promise<string | null> {
-    if (this.config.strata.binaryPath) {
-      return (await this.fileExistsImpl(this.config.strata.binaryPath))
-        ? this.config.strata.binaryPath
-        : null;
-    }
-
-    const candidates: string[] = [];
-    const pathEnv = this.env.PATH ?? '';
-    const delimiter = this.platform === 'win32' ? ';' : ':';
-    const dirs = pathEnv.split(delimiter).filter(Boolean);
-    const names =
-      this.platform === 'win32'
-        ? ['strata.cmd', 'strata.exe', 'strata.bat', 'strata']
-        : ['strata'];
-
-    for (const dir of dirs) {
-      for (const name of names) {
-        candidates.push(this.pathApi.join(dir, name));
-      }
-    }
-
-    if (this.platform === 'win32') {
-      const localAppData =
-        this.env.LOCALAPPDATA ??
-        (this.env.USERPROFILE ? this.pathApi.join(this.env.USERPROFILE, 'AppData', 'Local') : undefined);
-      if (localAppData) {
-        candidates.push(
-          this.pathApi.join(localAppData, 'Strata', 'terminal', 'current', 'bin', 'strata.cmd'),
-          this.pathApi.join(localAppData, 'Strata', 'terminal', 'current', 'strata.cmd'),
-          this.pathApi.join(localAppData, 'Strata', 'terminal', 'current', 'bin', 'strata.exe'),
-          this.pathApi.join(localAppData, 'Strata', 'terminal', 'current', 'strata.exe'),
-        );
-      }
-    }
-
-    for (const candidate of candidates) {
-      if (await this.fileExistsImpl(candidate)) {
-        return candidate;
-      }
-    }
-
-    return null;
-  }
-
-  private async resolveStrataHome(binaryPath: string | null): Promise<string | null> {
-    if (this.config.strata.homeDir) {
-      return this.config.strata.homeDir;
-    }
-
-    const candidates: string[] = [];
-    if (binaryPath) {
-      const binDir = this.pathApi.dirname(binaryPath);
-      candidates.push(
-        this.pathApi.resolve(binDir, '..'),
-        this.pathApi.resolve(binDir, '..', '..'),
-        this.pathApi.resolve(binDir, '..', '..', '..'),
-      );
-    }
-
-    const localAppData = this.env.LOCALAPPDATA;
-    const appData = this.env.APPDATA;
-    const homeDir = this.env.USERPROFILE ?? this.env.HOME;
-
-    if (localAppData) {
-      candidates.push(
-        this.pathApi.join(localAppData, 'Strata'),
-        this.pathApi.join(localAppData, 'Strata', 'terminal'),
-      );
-    }
-    if (appData) {
-      candidates.push(this.pathApi.join(appData, 'Strata'));
-    }
-    if (homeDir) {
-      candidates.push(this.pathApi.join(homeDir, '.strata'));
-    }
-
-    for (const root of candidates) {
-      if (await this.fileExistsImpl(this.pathApi.join(root, 'launch'))) {
-        return root;
-      }
-    }
-
-    return candidates[0] ?? null;
-  }
-
-  private async discoverPresets(strataHome: string | null): Promise<string[]> {
-    if (!strataHome) return [];
-    const launchDir = this.pathApi.join(strataHome, 'launch');
-    let entries: string[];
-    try {
-      entries = await this.readDirImpl(launchDir);
-    } catch {
-      return [];
-    }
-
-    const presets = new Set<string>();
-    for (const entry of entries) {
-      let name: string | null = null;
-      if (entry.endsWith('.choices.json')) {
-        name = entry.slice(0, -'.choices.json'.length);
-      } else if (entry.endsWith('.json')) {
-        name = entry.slice(0, -'.json'.length);
-      }
-      if (name && isValidStrataPresetName(name)) {
-        presets.add(name);
-      }
-    }
-    return Array.from(presets).sort((a, b) => a.localeCompare(b));
-  }
-
-  private async discoverModels(
-    strataHome: string | null,
-    presetModelId: string | null,
-  ): Promise<string[]> {
-    const models = new Set<string>();
-    if (presetModelId && isValidStrataModelName(presetModelId)) {
-      models.add(presetModelId.trim());
-    }
-    if (strataHome) {
-      const installDir = this.pathApi.join(strataHome, 'install');
-      try {
-        const entries = await this.readDirImpl(installDir);
-        for (const entry of entries) {
-          if (!entry.endsWith('.json')) continue;
-          const obj = await this.readJsonObject(this.pathApi.join(installDir, entry));
-          if (!obj) continue;
-          const parsedModel = parseModelFromJson(obj);
-          if (parsedModel && isValidStrataModelName(parsedModel)) {
-            models.add(parsedModel.trim());
-          }
-        }
-      } catch {
-        // install dir optional
-      }
-    }
-    return Array.from(models).sort((a, b) => a.localeCompare(b));
-  }
-
-  private selectActivePreset(availablePresets: readonly string[]): string | null {
-    const preferred = this.persistedConfig.preset ?? this.config.strata.preset ?? null;
-    if (preferred && isValidStrataPresetName(preferred)) {
-      if (availablePresets.length === 0 || availablePresets.includes(preferred)) {
-        return preferred;
-      }
-    }
-    if (availablePresets.includes('qwen4-lan') && this.config.strata.expectedAccess === 'lan') {
-      return 'qwen4-lan';
-    }
-    if (this.config.strata.expectedAccess === 'lan') {
-      const lanPreset = availablePresets.find((p) => p.toLowerCase().includes('lan'));
-      if (lanPreset) return lanPreset;
-    }
-    return availablePresets[0] ?? preferred;
   }
 
   private async readJsonObject(filePath: string): Promise<Record<string, unknown> | null> {
@@ -661,83 +642,111 @@ export class StrataManager {
     }
   }
 
-  private async inspectPresetFiles(
-    strataHome: string | null,
-    preset: string | null,
-  ): Promise<ParsedPresetConfig> {
-    const warnings: string[] = [];
-    if (!strataHome || !preset || !isValidStrataPresetName(preset)) {
-      return {
-        configuredAccess: null,
-        port: null,
-        modelId: null,
-        contextTokens: null,
-        expectedContextTokens: this.config.strata.expectedContextTokens ?? null,
-        warnings,
-      };
+  private async readPidState(): Promise<PolyStrataPidState | null> {
+    const obj = await this.readJsonObject(this.pidStatePath);
+    if (!obj) return null;
+    const pid = typeof obj.pid === 'number' && Number.isInteger(obj.pid) ? obj.pid : null;
+    const port = typeof obj.port === 'number' && Number.isInteger(obj.port) ? obj.port : null;
+    if (!pid || pid <= 0 || !port) return null;
+    if (!this.isProcessAliveImpl(pid)) {
+      await this.rmFileImpl(this.pidStatePath).catch(() => undefined);
+      return null;
     }
-
-    const launchDir = this.pathApi.join(strataHome, 'launch');
-    const choicesObj = await this.readJsonObject(this.pathApi.join(launchDir, `${preset}.choices.json`));
-    const launchObj = await this.readJsonObject(this.pathApi.join(launchDir, `${preset}.json`));
-
-    const choicesContext = choicesObj ? parseContextFromJson(choicesObj) : null;
-    const launchContext = launchObj ? parseContextFromJson(launchObj) : null;
-    const choicesAccess = choicesObj ? parseAccessFromJson(choicesObj) : null;
-    const launchAccess = launchObj ? parseAccessFromJson(launchObj) : null;
-    const choicesPort = choicesObj ? parsePortFromJson(choicesObj) : null;
-    const launchPort = launchObj ? parsePortFromJson(launchObj) : null;
-    const choicesModel = choicesObj ? parseModelFromJson(choicesObj) : null;
-    const launchModel = launchObj ? parseModelFromJson(launchObj) : null;
-
-    let installContext: number | null = null;
-    let installModel: string | null = null;
-    const installDir = this.pathApi.join(strataHome, 'install');
-    try {
-      const installFiles = (await this.readDirImpl(installDir))
-        .filter((f) => f.endsWith('.json'))
-        .sort((a, b) => a.localeCompare(b));
-      const hintModel = (launchModel ?? choicesModel)?.toLowerCase() ?? null;
-      const matchingFiles = hintModel
-        ? installFiles.filter((f) => f.toLowerCase().includes(hintModel))
-        : installFiles;
-      const targetFiles = matchingFiles.length > 0 ? matchingFiles : installFiles;
-      if (targetFiles.length === 1 || matchingFiles.length > 0) {
-        const installObj = await this.readJsonObject(this.pathApi.join(installDir, targetFiles[0]!));
-        if (installObj) {
-          installContext = parseContextFromJson(installObj);
-          installModel = parseModelFromJson(installObj);
-        }
-      }
-    } catch {
-      // install dir optional
-    }
-
-    const configuredAccess = launchAccess ?? choicesAccess ?? null;
-    const port = launchPort ?? choicesPort ?? null;
-    const modelId = launchModel ?? installModel ?? choicesModel ?? null;
-    const expectedContextTokens =
-      this.config.strata.expectedContextTokens ?? choicesContext ?? null;
-    const contextTokens = installContext ?? launchContext ?? choicesContext ?? null;
-
-    if (
-      expectedContextTokens !== null &&
-      contextTokens !== null &&
-      contextTokens < expectedContextTokens
-    ) {
-      warnings.push(
-        `Strata run-config context (${contextTokens}) is lower than expected (${expectedContextTokens}); auto-tuner may have downgraded context.`,
-      );
-    }
-
     return {
-      configuredAccess,
+      pid,
+      startedAt: typeof obj.startedAt === 'string' ? obj.startedAt : new Date().toISOString(),
       port,
-      modelId,
-      contextTokens,
-      expectedContextTokens,
-      warnings,
+      model: typeof obj.model === 'string' ? obj.model : '',
+      configPath: typeof obj.configPath === 'string' ? obj.configPath : '',
+      overlayPath: typeof obj.overlayPath === 'string' ? obj.overlayPath : '',
     };
+  }
+
+  private async writePidState(state: PolyStrataPidState): Promise<void> {
+    await this.writeFileImpl(this.pidStatePath, `${JSON.stringify(state, null, 2)}\n`);
+  }
+
+  private async discoverInstalledConfigs(): Promise<
+    Array<{
+      modelKey: string;
+      modelId: string;
+      configName: string;
+      configPath: string;
+      obj: Record<string, unknown>;
+      family: string | null;
+      size: string | null;
+      contextTokens: number | null;
+      port: number | null;
+      configuredAccess: StrataAccessMode | null;
+      vision: boolean;
+      apiKey: string | null;
+    }>
+  > {
+    let entries: string[];
+    try {
+      entries = await this.readDirImpl(this.terminalDir);
+    } catch {
+      return [];
+    }
+
+    const configs = [];
+    for (const entry of entries.sort((a, b) => a.localeCompare(b))) {
+      if (
+        !entry.startsWith('strata-') ||
+        !entry.endsWith('.json') ||
+        entry.endsWith('.shared-settings.json') ||
+        entry.endsWith('.bak')
+      ) {
+        continue;
+      }
+      const modelKey = entry.slice('strata-'.length, -'.json'.length);
+      if (!isValidStrataModelName(modelKey)) continue;
+      const configPath = this.pathApi.join(this.terminalDir, entry);
+      const obj = await this.readJsonObject(configPath);
+      if (!obj) continue;
+
+      const modelId = parseModelFromJson(obj) ?? modelKey;
+      const rawKey = typeof obj.api_key === 'string' ? obj.api_key.trim() : '';
+      const apiKey = rawKey && rawKey.toLowerCase() !== 'none' ? rawKey : null;
+
+      configs.push({
+        modelKey,
+        modelId,
+        configName: entry,
+        configPath,
+        obj,
+        family: typeof obj.family === 'string' ? obj.family : null,
+        size: typeof obj.size === 'string' ? obj.size : typeof obj.quant === 'string' ? obj.quant : null,
+        contextTokens: parseContextFromJson(obj),
+        port: parsePortFromJson(obj),
+        configuredAccess: parseAccessFromJson(obj),
+        vision: Boolean(obj.vision || obj.mmproj),
+        apiKey,
+      });
+    }
+    return configs;
+  }
+
+  private selectActiveConfig<T extends { modelKey: string; modelId: string }>(
+    configs: readonly T[],
+  ): T | null {
+    if (configs.length === 0) return null;
+    const preferred = this.persistedConfig.model;
+    if (preferred) {
+      const exact = configs.find(
+        (c) => c.modelKey === preferred || c.modelId === preferred,
+      );
+      if (exact) return exact;
+    }
+    return configs[0] ?? null;
+  }
+
+  private async isGpuEligible(): Promise<boolean> {
+    if (this.config.gpuInference !== undefined) {
+      return this.config.gpuInference;
+    }
+    const gpus = await this.detectGpusImpl().catch(() => []);
+    return gpus.length > 0;
   }
 
   private collectLanAddresses(): string[] {
@@ -765,88 +774,29 @@ export class StrataManager {
     return result;
   }
 
-  private async runStrataCli(
-    binaryPath: string,
-    args: readonly string[],
-    timeoutMs: number,
-  ): Promise<ExecInProcessGroupResult> {
-    if (this.platform === 'win32' && /\.(cmd|bat)$/i.test(binaryPath)) {
-      return this.execImpl('cmd.exe', ['/d', '/s', '/c', binaryPath, ...args], { timeoutMs });
-    }
-    return this.execImpl(binaryPath, args, { timeoutMs });
-  }
-
   /**
-   * Resolves the local Strata API key for the active preset via
-   * `strata launch --show-key --preset <preset>` (used by the loopback
-   * inference proxy; never leaves the machine).
+   * Resolves the local PolyStrata API key from the active `strata-<model>.json`
+   * config (used by the loopback inference proxy; never leaves the machine).
    */
   async getApiKey(): Promise<string | null> {
     await this.ensurePersistedConfigLoaded();
-    const binaryPath = await this.resolveStrataBinary();
-    if (!binaryPath) return null;
-    let preset = this.persistedConfig.preset;
-    if (!preset || !isValidStrataPresetName(preset)) {
-      const strataHome = await this.resolveStrataHome(binaryPath);
-      const availablePresets = await this.discoverPresets(strataHome);
-      preset = this.selectActivePreset(availablePresets);
-    }
-    return this.fetchStrataApiKey(binaryPath, preset);
+    const configs = await this.discoverInstalledConfigs();
+    const active = this.selectActiveConfig(configs);
+    return active?.apiKey ?? null;
   }
 
   /** Resolves the local endpoint (loopback port) this instance serves. */
   async getLocalEndpoint(): Promise<{ port: number } | null> {
     await this.ensurePersistedConfigLoaded();
-    const binaryPath = await this.resolveStrataBinary();
-    if (!binaryPath) {
+    if (!(await this.bootstrap.isBootstrapped())) {
       const port = this.config.strata.port;
       return port ? { port } : null;
     }
-    const strataHome = await this.resolveStrataHome(binaryPath);
-    const availablePresets = await this.discoverPresets(strataHome);
-    const preset = this.selectActivePreset(availablePresets);
-    const presetInfo = await this.inspectPresetFiles(strataHome, preset);
-    const port = this.config.strata.port ?? presetInfo.port ?? DEFAULT_STRATA_PORT;
+    const configs = await this.discoverInstalledConfigs();
+    const active = this.selectActiveConfig(configs);
+    const pidState = await this.readPidState();
+    const port = this.config.strata.port ?? pidState?.port ?? active?.port ?? DEFAULT_STRATA_PORT;
     return { port };
-  }
-
-  private async fetchStrataApiKey(
-    binaryPath: string | null,
-    preset: string | null,
-  ): Promise<string | null> {
-    if (!binaryPath || !preset || !isValidStrataPresetName(preset)) {
-      return null;
-    }
-    const cached = this.apiKeyCache.get(preset);
-    if (cached) {
-      return cached;
-    }
-    try {
-      const res = await this.runStrataCli(
-        binaryPath,
-        ['launch', '--show-key', '--preset', preset],
-        10_000,
-      );
-      if (res.exitCode !== 0 || res.timedOut) {
-        return null;
-      }
-      const line = res.stdout
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .find((l) => l.length > 0);
-      if (!line) {
-        return null;
-      }
-      // Handle either raw key or "KEY=..." / "API Key: ..."
-      const token = line.includes(':') ? line.split(':').slice(1).join(':').trim() : line;
-      if (token) {
-        this.apiKeyCache.set(preset, token);
-        return token;
-      }
-    } catch {
-      // Optional key lookup
-    }
-    return null;
   }
 
   private async probeListeningSockets(
@@ -876,7 +826,7 @@ export class StrataManager {
 
   private async probeHttpHealth(
     url: string,
-  ): Promise<{ ok: boolean; status: number | null; maxContext: number | null }> {
+  ): Promise<{ ok: boolean; status: number | null; maxContext: number | null; unloaded: boolean }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort('Timeout'), HTTP_PROBE_TIMEOUT_MS);
     try {
@@ -885,17 +835,61 @@ export class StrataManager {
         signal: controller.signal,
       });
       let maxContext: number | null = null;
-      if (response.ok) {
-        try {
-          const payload = (await response.json()) as Record<string, unknown>;
-          maxContext = parseStrataContextValue(payload.max_context ?? payload.maxContext);
-        } catch {
-          // Non-JSON or empty health body is still valid
+      let unloaded = false;
+      try {
+        const payload = (await response.json()) as Record<string, unknown>;
+        maxContext = parseStrataContextValue(payload.max_context ?? payload.maxContext);
+        if (payload.loaded === false || payload.state === 'unloaded' || payload.status === 'unloaded') {
+          unloaded = true;
         }
+      } catch {
+        // Non-JSON or empty body
       }
-      return { ok: response.ok, status: response.status, maxContext };
+      return { ok: response.ok && !unloaded, status: response.status, maxContext, unloaded };
     } catch {
-      return { ok: false, status: null, maxContext: null };
+      return { ok: false, status: null, maxContext: null, unloaded: false };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async probeHttpStatus(
+    port: number,
+    apiKey: string | null,
+  ): Promise<{ reachable: boolean; unloaded: boolean; modelId: string | null }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort('Timeout'), HTTP_PROBE_TIMEOUT_MS);
+    try {
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      const res = await this.fetchImpl(`http://127.0.0.1:${port}/status`, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        return { reachable: res.status > 0 && res.status < 500, unloaded: false, modelId: null };
+      }
+      const payload = (await res.json()) as Record<string, unknown>;
+      const engine =
+        payload.engine && typeof payload.engine === 'object'
+          ? (payload.engine as Record<string, unknown>)
+          : null;
+      const unloaded =
+        payload.loaded === false ||
+        payload.running === false ||
+        payload.state === 'unloaded' ||
+        payload.status === 'unloaded' ||
+        engine?.state === 'unloaded';
+      const modelId =
+        typeof engine?.model === 'string' && engine.model.trim()
+          ? engine.model.trim()
+          : typeof payload.model === 'string' && payload.model.trim()
+            ? payload.model.trim()
+            : null;
+      return { reachable: true, unloaded, modelId };
+    } catch {
+      return { reachable: false, unloaded: false, modelId: null };
     } finally {
       clearTimeout(timer);
     }
@@ -935,6 +929,63 @@ export class StrataManager {
       return { ok: response.ok, status: response.status, modelId };
     } catch {
       return { ok: false, status: null, modelId: null };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async probePolyStrataApiModels(
+    port: number,
+    apiKey: string | null,
+  ): Promise<{
+    reachable: boolean;
+    activeModel: string | null;
+    items: Array<{ id: string; ready?: boolean; active?: boolean; missingFiles?: string[] }>;
+  } | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort('Timeout'), HTTP_PROBE_TIMEOUT_MS);
+    try {
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      const res = await this.fetchImpl(`http://127.0.0.1:${port}/api/models`, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const payload = (await res.json()) as {
+        active?: unknown;
+        model?: unknown;
+        models?: Array<Record<string, unknown>>;
+      };
+      const activeModel =
+        typeof payload.active === 'string' && payload.active.trim()
+          ? payload.active.trim()
+          : typeof payload.model === 'string' && payload.model.trim()
+            ? payload.model.trim()
+            : null;
+      const items: Array<{ id: string; ready?: boolean; active?: boolean; missingFiles?: string[] }> = [];
+      for (const entry of payload.models ?? []) {
+        if (!entry || typeof entry !== 'object') continue;
+        const id =
+          typeof entry.id === 'string'
+            ? entry.id
+            : typeof entry.name === 'string'
+              ? entry.name
+              : '';
+        if (!id) continue;
+        items.push({
+          id,
+          ...(typeof entry.ready === 'boolean' ? { ready: entry.ready } : {}),
+          ...(typeof entry.active === 'boolean' ? { active: entry.active } : {}),
+          ...(Array.isArray(entry.missing_files)
+            ? { missingFiles: entry.missing_files.filter((v): v is string => typeof v === 'string') }
+            : {}),
+        });
+      }
+      return { reachable: true, activeModel, items };
+    } catch {
+      return null;
     } finally {
       clearTimeout(timer);
     }
@@ -990,12 +1041,13 @@ export class StrataManager {
       prev.state !== status.state ||
       prev.bindOk !== status.bindOk ||
       prev.bindStatus !== status.bindStatus ||
-      prev.preset !== status.preset ||
+      prev.modelId !== status.modelId ||
       prev.configuredModel !== status.configuredModel ||
       prev.configuredContextTokens !== status.configuredContextTokens ||
       prev.autoStartEnabled !== status.autoStartEnabled ||
       prev.idleStopMinutes !== status.idleStopMinutes ||
-      prev.lastError !== status.lastError;
+      prev.lastError !== status.lastError ||
+      prev.installedModels.length !== status.installedModels.length;
     if (changed) {
       this.onStatusChange?.(status);
     }
@@ -1012,20 +1064,30 @@ export class StrataManager {
   async probeStatus(options: { forceFirewall?: boolean } = {}): Promise<RunnerStrataStatus> {
     await this.ensurePersistedConfigLoaded();
 
-    const binaryPath = await this.resolveStrataBinary();
+    const [bootstrapped, gpuEligible] = await Promise.all([
+      this.bootstrap.isBootstrapped(),
+      this.isGpuEligible(),
+    ]);
     const expectedAccess = this.config.strata.expectedAccess;
     const freeMemoryMb = Math.max(0, Math.floor(this.getFreeMemBytesImpl() / (1024 * 1024)));
     const lanAddresses = this.collectLanAddresses();
     const checkedAt = new Date().toISOString();
+    const dataDir = this.getEffectiveDataDir();
 
-    if (!binaryPath) {
+    if (!bootstrapped) {
       const port = this.config.strata.port ?? DEFAULT_STRATA_PORT;
       const configuredModel = this.persistedConfig.model;
       const configuredContextTokens = this.persistedConfig.contextTokens;
+      const state: RunnerStrataState =
+        this.transitionalState === 'bootstrapping' ? 'bootstrapping' : 'uninstalled';
       const status: RunnerStrataStatus = {
         installed: false,
-        state: 'stopped',
-        preset: this.persistedConfig.preset,
+        managed: true,
+        gpuEligible,
+        runtimeVersion: null,
+        dataDir,
+        state,
+        preset: null,
         availablePresets: [],
         expectedAccess,
         configuredAccess: null,
@@ -1039,11 +1101,14 @@ export class StrataManager {
         modelsOk: false,
         modelId: configuredModel,
         availableModels: [],
+        installedModels: [],
         configuredModel,
         contextTokens: configuredContextTokens,
         expectedContextTokens:
           configuredContextTokens ?? this.config.strata.expectedContextTokens ?? null,
         configuredContextTokens,
+        switchOnRequest: this.persistedConfig.switchOnRequest,
+        activeJob: this.activeJob ?? this.installer.getActiveJob(),
         freeMemoryMb,
         firewallRuleOk: null,
         autoStartEnabled: this.persistedConfig.autoStartEnabled,
@@ -1056,22 +1121,24 @@ export class StrataManager {
       return status;
     }
 
-    const strataHome = await this.resolveStrataHome(binaryPath);
-    const availablePresets = await this.discoverPresets(strataHome);
-    const preset = this.selectActivePreset(availablePresets);
-    const presetInfo = await this.inspectPresetFiles(strataHome, preset);
-    const availableModels = await this.discoverModels(strataHome, presetInfo.modelId);
-    const port = this.config.strata.port ?? presetInfo.port ?? DEFAULT_STRATA_PORT;
+    const [runtimeVersion, configs, pidState] = await Promise.all([
+      this.bootstrap.getRuntimeVersion(),
+      this.discoverInstalledConfigs(),
+      this.readPidState(),
+    ]);
 
+    const activeConfig = this.selectActiveConfig(configs);
+    const port =
+      this.config.strata.port ?? pidState?.port ?? activeConfig?.port ?? DEFAULT_STRATA_PORT;
     const endpoints =
       expectedAccess === 'lan'
         ? lanAddresses.map((addr) => `http://${addr}:${port}`)
         : [`http://127.0.0.1:${port}`];
 
-    const warnings = [...presetInfo.warnings];
+    const warnings: string[] = [];
     if (this.config.strata.minFreeRamMb > 0 && freeMemoryMb < this.config.strata.minFreeRamMb) {
       warnings.push(
-        `Low free RAM (${freeMemoryMb} MiB < ${this.config.strata.minFreeRamMb} MiB recommended); Strata may fall back to slower SSD expert reads.`,
+        `Low free RAM (${freeMemoryMb} MiB < ${this.config.strata.minFreeRamMb} MiB recommended); PolyStrata may fall back to slower SSD expert reads.`,
       );
     }
 
@@ -1086,118 +1153,166 @@ export class StrataManager {
       );
     }
 
-    // Determine primary LAN IP for HTTP probe (prefer non-alias IPv4 if present)
     const primaryLanHost =
       lanAddresses.find((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a)) ?? lanAddresses[0] ?? null;
+    const shouldProbeHttp =
+      bindStatus !== 'not_listening' || pidState !== null;
 
-    const loopbackHealth =
-      bindStatus === 'not_listening'
-        ? { ok: false, status: null, maxContext: null }
-        : await this.probeHttpHealth(`http://127.0.0.1:${port}/health`);
+    const loopbackHealth = shouldProbeHttp
+      ? await this.probeHttpHealth(`http://127.0.0.1:${port}/health`)
+      : { ok: false, status: null, maxContext: null, unloaded: false };
 
     const lanHealth =
-      expectedAccess === 'lan' && primaryLanHost && bindStatus !== 'not_listening'
+      expectedAccess === 'lan' && primaryLanHost && shouldProbeHttp
         ? await this.probeHttpHealth(`http://${primaryLanHost}:${port}/health`)
-        : { ok: false, status: null, maxContext: null };
+        : { ok: false, status: null, maxContext: null, unloaded: false };
 
+    const activeApiKey = activeConfig?.apiKey ?? null;
     const modelsHost =
       expectedAccess === 'lan' && primaryLanHost ? primaryLanHost : '127.0.0.1';
-    const shouldProbeModels =
-      bindStatus !== 'not_listening' || loopbackHealth.ok || lanHealth.ok;
 
     let modelsOk = false;
     let liveModelId: string | null = null;
-    if (shouldProbeModels) {
-      let modelsProbe = await this.probeHttpModels(`http://${modelsHost}:${port}/v1/models`, null);
-      if (!modelsProbe.ok && (modelsProbe.status === 401 || modelsProbe.status === 403)) {
-        const key = await this.fetchStrataApiKey(binaryPath, preset);
-        if (key) {
-          modelsProbe = await this.probeHttpModels(`http://${modelsHost}:${port}/v1/models`, key);
-        }
-      }
-      modelsOk = modelsProbe.ok;
-      liveModelId = modelsProbe.modelId;
+    let statusProbe: { reachable: boolean; unloaded: boolean; modelId: string | null } = {
+      reachable: false,
+      unloaded: false,
+      modelId: null,
+    };
+    let apiModelsProbe: Awaited<ReturnType<StrataManager['probePolyStrataApiModels']>> = null;
+
+    if (shouldProbeHttp) {
+      const [modelsRes, statusRes, polyModelsRes] = await Promise.all([
+        this.probeHttpModels(`http://${modelsHost}:${port}/v1/models`, activeApiKey),
+        this.probeHttpStatus(port, activeApiKey),
+        this.probePolyStrataApiModels(port, activeApiKey),
+      ]);
+      modelsOk = modelsRes.ok;
+      liveModelId = modelsRes.modelId ?? polyModelsRes?.activeModel ?? statusRes.modelId;
+      statusProbe = statusRes;
+      apiModelsProbe = polyModelsRes;
     }
 
     const healthOk = expectedAccess === 'lan' ? lanHealth.ok : loopbackHealth.ok;
+    const hasRunningSocket =
+      bindStatus !== 'not_listening' ||
+      loopbackHealth.status !== null ||
+      lanHealth.status !== null ||
+      statusProbe.reachable ||
+      Boolean(apiModelsProbe?.reachable);
 
     let bindOk = false;
     let state: RunnerStrataState = 'stopped';
     let lastError: string | null = null;
 
-    const hasRunningSocket = bindStatus !== 'not_listening' || loopbackHealth.ok || lanHealth.ok;
+    const isServerUnloaded =
+      !healthOk &&
+      !modelsOk &&
+      (loopbackHealth.unloaded ||
+        statusProbe.unloaded ||
+        (Boolean(apiModelsProbe?.reachable) && !apiModelsProbe?.activeModel) ||
+        (pidState !== null && hasRunningSocket));
 
     if (expectedAccess === 'lan') {
       if (bindStatus === 'loopback_only') {
         bindOk = false;
         state = 'misconfigured';
-        lastError = `Strata is bound to loopback only (${listenAddresses.join(', ')}) on port ${port}; expected LAN access.`;
+        lastError = `PolyStrata is bound to loopback only (${listenAddresses.join(', ')}) on port ${port}; expected LAN access.`;
         warnings.push(lastError);
       } else if (loopbackHealth.ok && primaryLanHost && !lanHealth.ok) {
         bindOk = false;
         state = 'misconfigured';
-        lastError = `Strata responded on 127.0.0.1:${port}/health but failed on LAN ${primaryLanHost}:${port}/health (check bind host or Windows Firewall).`;
+        lastError = `PolyStrata responded on 127.0.0.1:${port}/health but failed on LAN ${primaryLanHost}:${port}/health (check bind host or Windows Firewall).`;
         warnings.push(lastError);
       } else if (!hasRunningSocket) {
-        if (presetInfo.configuredAccess === 'local') {
-          bindOk = false;
-          state = 'misconfigured';
-          lastError = `Preset "${preset ?? 'default'}" is configured for local-only access; expected LAN access.`;
-          warnings.push(lastError);
-        } else {
-          bindOk = false;
-          state = 'stopped';
-        }
+        bindOk = false;
+        state = 'stopped';
+      } else if (isServerUnloaded) {
+        bindOk = bindStatus === 'lan' || bindStatus === 'unknown';
+        state = 'unloaded';
       } else if (lanHealth.ok || (bindStatus === 'lan' && modelsOk)) {
         bindOk = true;
         state = 'running';
-      } else if (presetInfo.configuredAccess === 'local') {
-        bindOk = false;
-        state = 'misconfigured';
-        lastError = `Preset "${preset ?? 'default'}" is configured for local-only access; expected LAN access.`;
-        warnings.push(lastError);
       } else {
         bindOk = bindStatus === 'lan';
         state = 'error';
-        lastError = `Strata is listening on port ${port} (${listenAddresses.join(', ') || bindStatus}) but /health probe failed.`;
+        lastError = `PolyStrata is listening on port ${port} (${listenAddresses.join(', ') || bindStatus}) but /health probe failed.`;
       }
     } else {
-      // expectedAccess === 'local'
       if (!hasRunningSocket) {
         bindOk = false;
         state = 'stopped';
+      } else if (isServerUnloaded) {
+        bindOk = true;
+        state = 'unloaded';
       } else if (loopbackHealth.ok || modelsOk) {
         bindOk = true;
         state = 'running';
       } else {
         bindOk = bindStatus === 'loopback_only' || bindStatus === 'lan';
         state = 'error';
-        lastError = `Strata is listening on port ${port} but loopback /health probe failed.`;
+        lastError = `PolyStrata is listening on port ${port} but loopback /health probe failed.`;
       }
     }
 
-    if (this.transitionalState && state !== 'running' && state !== 'misconfigured') {
+    if (
+      this.transitionalState &&
+      (this.transitionalState !== 'starting' || state !== 'running') &&
+      state !== 'misconfigured'
+    ) {
       state = this.transitionalState;
     }
 
     const configuredModel = this.persistedConfig.model;
     const configuredContextTokens = this.persistedConfig.contextTokens;
-
     const liveContextTokens =
       (expectedAccess === 'lan' ? lanHealth.maxContext : loopbackHealth.maxContext) ??
       loopbackHealth.maxContext ??
       lanHealth.maxContext;
-    const contextTokens = liveContextTokens ?? presetInfo.contextTokens ?? configuredContextTokens;
+    const effectiveModelId = liveModelId ?? configuredModel ?? activeConfig?.modelId ?? null;
+    const contextTokens = liveContextTokens ?? configuredContextTokens ?? activeConfig?.contextTokens ?? null;
     const expectedContextTokens =
-      configuredContextTokens ?? presetInfo.expectedContextTokens ?? liveContextTokens;
+      configuredContextTokens ?? this.config.strata.expectedContextTokens ?? activeConfig?.contextTokens ?? liveContextTokens;
+
+    const installedModels: StrataInstalledModel[] = configs.map((cfg) => {
+      const apiMatch = apiModelsProbe?.items.find(
+        (item) => item.id === cfg.modelKey || item.id === cfg.modelId,
+      );
+      const isActive =
+        state === 'running' &&
+        (apiMatch?.active === true ||
+          cfg.modelKey === effectiveModelId ||
+          cfg.modelId === effectiveModelId);
+      return {
+        id: cfg.modelKey,
+        configName: cfg.configName,
+        family: cfg.family,
+        size: cfg.size,
+        contextTokens: cfg.contextTokens,
+        vision: cfg.vision,
+        ready: apiMatch?.ready ?? true,
+        active: isActive,
+        missingFiles: apiMatch?.missingFiles ?? [],
+      };
+    });
+
+    const availableModels = Array.from(
+      new Set([
+        ...configs.map((c) => c.modelKey),
+        ...(liveModelId ? [liveModelId] : []),
+      ]),
+    );
 
     const status: RunnerStrataStatus = {
       installed: true,
+      managed: true,
+      gpuEligible,
+      runtimeVersion,
+      dataDir,
       state,
-      preset,
-      availablePresets,
+      preset: activeConfig?.modelKey ?? null,
+      availablePresets: configs.map((c) => c.modelKey),
       expectedAccess,
-      configuredAccess: presetInfo.configuredAccess,
+      configuredAccess: activeConfig?.configuredAccess ?? expectedAccess,
       port,
       lanAddresses,
       endpoints,
@@ -1206,12 +1321,15 @@ export class StrataManager {
       listenAddresses,
       healthOk,
       modelsOk,
-      modelId: liveModelId ?? configuredModel ?? presetInfo.modelId,
+      modelId: effectiveModelId,
       availableModels,
+      installedModels,
       configuredModel,
       contextTokens,
       expectedContextTokens,
       configuredContextTokens,
+      switchOnRequest: this.persistedConfig.switchOnRequest,
+      activeJob: this.activeJob ?? this.installer.getActiveJob(),
       freeMemoryMb,
       firewallRuleOk,
       autoStartEnabled: this.persistedConfig.autoStartEnabled,
@@ -1231,28 +1349,24 @@ export class StrataManager {
     preset?: string;
     model?: string | null;
     contextTokens?: number | null;
+    dataDir?: string | null;
+    switchOnRequest?: boolean;
   }): Promise<StrataControlOutcome> {
     const startedAt = Date.now();
     await this.ensurePersistedConfigLoaded();
 
-    if (input.preset !== undefined && !isValidStrataPresetName(input.preset)) {
+    const candidateModel = input.model !== undefined ? input.model : input.preset;
+    if (
+      candidateModel !== undefined &&
+      candidateModel !== null &&
+      !isValidStrataModelName(candidateModel)
+    ) {
       const status = await this.probeStatus();
       return {
         ok: false,
         action: 'config_update',
         status,
-        error: `Invalid Strata preset name "${input.preset}"`,
-        durationMs: Date.now() - startedAt,
-      };
-    }
-
-    if (input.model !== undefined && input.model !== null && !isValidStrataModelName(input.model)) {
-      const status = await this.probeStatus();
-      return {
-        ok: false,
-        action: 'config_update',
-        status,
-        error: `Invalid Strata model name "${input.model}"`,
+        error: `Invalid PolyStrata model name "${candidateModel}"`,
         durationMs: Date.now() - startedAt,
       };
     }
@@ -1267,7 +1381,22 @@ export class StrataManager {
         ok: false,
         action: 'config_update',
         status,
-        error: `Invalid Strata contextTokens "${String(input.contextTokens)}" (must be an integer between ${MIN_CONTEXT_TOKENS} and ${MAX_CONTEXT_TOKENS})`,
+        error: `Invalid contextTokens "${String(input.contextTokens)}" (must be an integer between ${MIN_CONTEXT_TOKENS} and ${MAX_CONTEXT_TOKENS})`,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    if (
+      input.dataDir !== undefined &&
+      input.dataDir !== null &&
+      (input.dataDir.trim().length === 0 || input.dataDir.includes('\0'))
+    ) {
+      const status = await this.probeStatus();
+      return {
+        ok: false,
+        action: 'config_update',
+        status,
+        error: 'Invalid dataDir path',
         durationMs: Date.now() - startedAt,
       };
     }
@@ -1283,18 +1412,23 @@ export class StrataManager {
     ) {
       this.persistedConfig.idleStopMinutes = input.idleStopMinutes;
     }
-    if (input.preset !== undefined) {
-      this.persistedConfig.preset = input.preset;
-    }
-    if (input.model === null) {
+    if (candidateModel === null) {
       this.persistedConfig.model = null;
-    } else if (input.model !== undefined) {
-      this.persistedConfig.model = input.model.trim();
+    } else if (candidateModel !== undefined) {
+      this.persistedConfig.model = candidateModel.trim();
     }
     if (input.contextTokens === null) {
       this.persistedConfig.contextTokens = null;
     } else if (input.contextTokens !== undefined) {
       this.persistedConfig.contextTokens = input.contextTokens;
+    }
+    if (input.dataDir === null) {
+      this.persistedConfig.dataDir = null;
+    } else if (input.dataDir !== undefined) {
+      this.persistedConfig.dataDir = input.dataDir.trim();
+    }
+    if (typeof input.switchOnRequest === 'boolean') {
+      this.persistedConfig.switchOnRequest = input.switchOnRequest;
     }
 
     await this.savePersistedConfig();
@@ -1308,9 +1442,74 @@ export class StrataManager {
     };
   }
 
+  async getCatalog() {
+    await this.ensurePersistedConfigLoaded();
+    return this.installer.getCatalog({ dataDir: this.getEffectiveDataDir() });
+  }
+
+  async installModel(params: InstallModelParams): Promise<StrataInstallJobStatus> {
+    await this.ensurePersistedConfigLoaded();
+    const dataDir = params.dataDir?.trim() || this.getEffectiveDataDir();
+    if (params.dataDir?.trim() && params.dataDir.trim() !== this.persistedConfig.dataDir) {
+      this.persistedConfig.dataDir = params.dataDir.trim();
+      await this.savePersistedConfig().catch(() => undefined);
+    }
+
+    this.transitionalState = 'installing_model';
+    try {
+      const result = await this.installer.installModel(
+        {
+          ...params,
+          dataDir,
+          port: params.port ?? this.config.strata.port ?? DEFAULT_STRATA_PORT,
+          host:
+            params.host ??
+            (this.config.strata.expectedAccess === 'lan' ? '0.0.0.0' : '127.0.0.1'),
+        },
+        (job) => {
+          this.activeJob = job;
+          this.onJobProgress?.(this.instanceId, job);
+        },
+      );
+      this.activeJob = result;
+      if (result.state === 'completed' && !this.persistedConfig.model) {
+        this.persistedConfig.model = params.model;
+        await this.savePersistedConfig().catch(() => undefined);
+      }
+      return result;
+    } finally {
+      this.transitionalState = null;
+      await this.probeStatus().catch(() => undefined);
+    }
+  }
+
+  async removeModel(params: RemoveModelParams) {
+    await this.ensurePersistedConfigLoaded();
+    const res = await this.installer.removeModel({
+      ...params,
+      dataDir: params.dataDir ?? this.getEffectiveDataDir(),
+    });
+    if (res.ok && this.persistedConfig.model === params.model) {
+      this.persistedConfig.model = null;
+      await this.savePersistedConfig().catch(() => undefined);
+    }
+    await this.probeStatus().catch(() => undefined);
+    return res;
+  }
+
+  async cancelJob(jobId?: string) {
+    const res = await this.installer.cancelActiveJob(jobId);
+    if (res.job) {
+      this.activeJob = res.job;
+      this.onJobProgress?.(this.instanceId, res.job);
+    }
+    await this.probeStatus().catch(() => undefined);
+    return res;
+  }
+
   async control(
     action: StrataControlAction,
-    options: { preset?: string; reason?: 'manual' | 'auto_start' | 'idle_timeout' } = {},
+    options: { preset?: string; model?: string; reason?: 'manual' | 'auto_start' | 'idle_timeout' } = {},
   ): Promise<StrataControlOutcome> {
     if (action === 'status') {
       const startedAt = Date.now();
@@ -1324,7 +1523,6 @@ export class StrataManager {
       };
     }
 
-    // Coalesce concurrent identical start/stop operations onto the in-flight promise.
     if (this.inFlightOp) {
       if (this.inFlightOp.action === action) {
         return this.inFlightOp.promise;
@@ -1334,7 +1532,7 @@ export class StrataManager {
         ok: false,
         action,
         status,
-        error: `Strata "${this.inFlightOp.action}" operation is already in progress`,
+        error: `PolyStrata "${this.inFlightOp.action}" operation is already in progress`,
         durationMs: 0,
       };
     }
@@ -1352,94 +1550,115 @@ export class StrataManager {
 
   private async executeControl(
     action: Exclude<StrataControlAction, 'status'>,
-    options: { preset?: string; reason?: 'manual' | 'auto_start' | 'idle_timeout' },
+    options: { preset?: string; model?: string; reason?: 'manual' | 'auto_start' | 'idle_timeout' },
   ): Promise<StrataControlOutcome> {
     const startedAt = Date.now();
     await this.ensurePersistedConfigLoaded();
 
-    if (options.preset !== undefined && !isValidStrataPresetName(options.preset)) {
+    if (action === 'bootstrap') {
+      return this.performBootstrapOrUpdate('bootstrap', startedAt);
+    }
+    if (action === 'update') {
+      return this.performBootstrapOrUpdate('update', startedAt);
+    }
+
+    if (!(await this.bootstrap.isBootstrapped())) {
       const status = await this.probeStatus();
       return {
         ok: false,
         action,
         status,
-        error: `Invalid Strata preset name "${options.preset}"`,
+        error: 'PolyStrata is not installed on this runner yet. Run Bootstrap first.',
         durationMs: Date.now() - startedAt,
       };
     }
 
-    const binaryPath = await this.resolveStrataBinary();
-    if (!binaryPath) {
+    const requestedModel = options.model ?? options.preset;
+    if (requestedModel !== undefined && !isValidStrataModelName(requestedModel)) {
       const status = await this.probeStatus();
       return {
         ok: false,
         action,
         status,
-        error: 'Strata Terminal binary is not installed on this runner',
+        error: `Invalid PolyStrata model name "${requestedModel}"`,
         durationMs: Date.now() - startedAt,
       };
     }
 
-    const initialStatus = await this.probeStatus();
-    const targetPreset = options.preset ?? initialStatus.preset;
-    if (!targetPreset || !isValidStrataPresetName(targetPreset)) {
-      return {
-        ok: false,
-        action,
-        status: initialStatus,
-        error: 'No valid Strata preset found on this runner',
-        durationMs: Date.now() - startedAt,
-      };
+    if (action === 'switch_model') {
+      return this.performSwitchModel(requestedModel, startedAt);
     }
 
-    if (options.preset && options.preset !== this.persistedConfig.preset) {
-      this.persistedConfig.preset = options.preset;
+    if (requestedModel && requestedModel !== this.persistedConfig.model) {
+      this.persistedConfig.model = requestedModel;
       await this.savePersistedConfig().catch(() => undefined);
     }
 
     if (action === 'start') {
-      return this.performStart(binaryPath, targetPreset, startedAt);
+      return this.performStart(startedAt, 'start');
     }
-    if (action === 'stop' || action === 'unload') {
-      const outcome = await this.performStop(binaryPath, targetPreset, startedAt);
-      return action === 'unload' ? { ...outcome, action: 'unload' } : outcome;
+    if (action === 'unload') {
+      return this.performUnload(startedAt);
+    }
+    if (action === 'stop') {
+      return this.performStop(startedAt, 'stop');
     }
 
     // restart: stop -> settle -> start
-    const stopOutcome = await this.performStop(binaryPath, targetPreset, startedAt, 'restart');
+    const stopOutcome = await this.performStop(startedAt, 'restart');
     if (!stopOutcome.ok) {
-      return {
-        ...stopOutcome,
-        action: 'restart',
-      };
+      return { ...stopOutcome, action: 'restart' };
     }
     if (this.restartSettleMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, this.restartSettleMs));
     }
-    const startOutcome = await this.performStart(binaryPath, targetPreset, startedAt, 'restart');
-    return {
-      ...startOutcome,
-      action: 'restart',
-    };
+    const startOutcome = await this.performStart(startedAt, 'restart');
+    return { ...startOutcome, action: 'restart' };
+  }
+
+  private async performBootstrapOrUpdate(
+    action: 'bootstrap' | 'update',
+    startedAt: number,
+  ): Promise<StrataControlOutcome> {
+    this.transitionalState = 'bootstrapping';
+    try {
+      const emit = (job: StrataInstallJobStatus) => {
+        this.activeJob = job;
+        this.onJobProgress?.(this.instanceId, job);
+      };
+      if (action === 'bootstrap') {
+        await this.bootstrap.bootstrap(emit);
+      } else {
+        await this.bootstrap.update(emit);
+      }
+      this.transitionalState = null;
+      const finalStatus = await this.probeStatus({ forceFirewall: true });
+      return {
+        ok: true,
+        action,
+        status: finalStatus,
+        error: null,
+        durationMs: Date.now() - startedAt,
+      };
+    } catch (err) {
+      this.transitionalState = null;
+      const msg = err instanceof Error ? err.message : String(err);
+      const finalStatus = await this.probeStatus();
+      return {
+        ok: false,
+        action,
+        status: finalStatus,
+        error: msg,
+        durationMs: Date.now() - startedAt,
+      };
+    }
   }
 
   private async performStart(
-    binaryPath: string,
-    preset: string,
     startedAt: number,
     reportedAction: 'start' | 'restart' = 'start',
   ): Promise<StrataControlOutcome> {
     const preStatus = await this.probeStatus();
-    if (preStatus.state === 'misconfigured' && preStatus.configuredAccess === 'local' && preStatus.expectedAccess === 'lan') {
-      return {
-        ok: false,
-        action: reportedAction,
-        status: preStatus,
-        error: preStatus.lastError ?? `Preset "${preset}" is configured for local-only access; expected LAN access.`,
-        durationMs: Date.now() - startedAt,
-      };
-    }
-
     if (preStatus.state === 'running' && preStatus.bindOk) {
       return {
         ok: true,
@@ -1450,6 +1669,38 @@ export class StrataManager {
       };
     }
 
+    const configs = await this.discoverInstalledConfigs();
+    const activeConfig = this.selectActiveConfig(configs);
+    if (!activeConfig) {
+      return {
+        ok: false,
+        action: reportedAction,
+        status: preStatus,
+        error: 'No PolyStrata model is installed yet. Install a model first.',
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    // If server.py is already alive in unloaded state, load the model via HTTP instead of respawning
+    if (preStatus.state === 'unloaded') {
+      const loadOutcome = await this.performSwitchModel(activeConfig.modelKey, startedAt);
+      return { ...loadOutcome, action: reportedAction };
+    }
+
+    const venvPython = await this.bootstrap.resolveVenvPython();
+    if (!venvPython) {
+      return {
+        ok: false,
+        action: reportedAction,
+        status: preStatus,
+        error: 'PolyStrata virtual environment Python binary was not found',
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    const port = this.config.strata.port ?? activeConfig.port ?? DEFAULT_STRATA_PORT;
+    const host = this.config.strata.expectedAccess === 'lan' ? '0.0.0.0' : '127.0.0.1';
+
     this.transitionalState = 'starting';
     this.emitStatusIfChanged({
       ...preStatus,
@@ -1458,51 +1709,89 @@ export class StrataManager {
       checkedAt: new Date().toISOString(),
     });
 
-    let cliError: string | null = null;
+    let startError: string | null = null;
     try {
-      const launchArgs = ['launch', '--preset', preset, '--no-tui', '--yes'];
-      if (this.persistedConfig.model) {
-        launchArgs.push('--model', this.persistedConfig.model);
-      }
-      if (this.persistedConfig.contextTokens !== null) {
-        launchArgs.push('--max-context', String(this.persistedConfig.contextTokens));
-      }
-      this.logger.info('Starting Strata', { preset, binaryPath, launchArgs });
-      const res = await this.runStrataCli(
-        binaryPath,
-        launchArgs,
-        this.config.strata.startTimeoutMs,
-      );
-      if (res.exitCode !== 0 || res.timedOut) {
-        const failure = summarizeCommandFailure(res, `Strata start failed for preset "${preset}"`);
-        const combined = `${res.stderr}\n${res.stdout}`.toLowerCase();
-        if (
-          (this.persistedConfig.model || this.persistedConfig.contextTokens !== null) &&
-          (combined.includes('unknown') || combined.includes('unrecognized') || combined.includes('unexpected argument')) &&
-          (combined.includes('--model') || combined.includes('--max-context'))
-        ) {
-          cliError = `Strata CLI rejected --model/--max-context override: ${failure}`;
-        } else {
-          cliError = failure;
+      const { overlayPath } = await buildAndWriteOverlayConfig({
+        baseConfigPath: activeConfig.configPath,
+        overlayPath: this.overlayConfigPath,
+        model: activeConfig.modelKey,
+        expectedAccess: this.config.strata.expectedAccess,
+        port,
+        configuredContextTokens: this.persistedConfig.contextTokens,
+        switchOnRequest: this.persistedConfig.switchOnRequest,
+        platform: this.platform,
+        readFileImpl: this.readFileImpl,
+        writeFileImpl: this.writeFileImpl,
+      });
+
+      const serverArgs = [
+        this.bootstrap.serverPyPath,
+        '--engine',
+        'strata',
+        '--config',
+        overlayPath,
+        '--port',
+        String(port),
+        '--host',
+        host,
+      ];
+
+      this.logger.info('Starting PolyStrata server.py', {
+        instanceId: this.instanceId,
+        model: activeConfig.modelKey,
+        port,
+        host,
+        overlayPath,
+      });
+
+      const { pid } = await this.spawnDetachedImpl(venvPython, serverArgs, {
+        cwd: this.terminalDir,
+        env: this.bootstrap.pythonEnv,
+        logPath: this.serverLogPath,
+      });
+
+      await this.writePidState({
+        pid,
+        startedAt: new Date().toISOString(),
+        port,
+        model: activeConfig.modelKey,
+        configPath: activeConfig.configPath,
+        overlayPath,
+      });
+
+      const deadline = Date.now() + this.config.strata.startTimeoutMs;
+      while (Date.now() < deadline) {
+        if (!this.isProcessAliveImpl(pid)) {
+          startError = `PolyStrata server.py (PID ${pid}) exited prematurely; check ${this.serverLogPath}`;
+          break;
         }
+        const status = await this.probeStatus({ forceFirewall: true });
+        if (status.state === 'running' && status.bindOk) {
+          this.transitionalState = null;
+          return {
+            ok: true,
+            action: reportedAction,
+            status,
+            error: null,
+            durationMs: Date.now() - startedAt,
+          };
+        }
+        if (status.state === 'misconfigured') {
+          startError = status.lastError ?? 'PolyStrata started with invalid network binding';
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, this.startPollIntervalMs));
+      }
+      if (!startError) {
+        startError = `PolyStrata did not become ready within ${this.config.strata.startTimeoutMs}ms`;
       }
     } catch (err) {
-      cliError = err instanceof Error ? err.message : String(err);
+      startError = err instanceof Error ? err.message : String(err);
     } finally {
       this.transitionalState = null;
     }
 
     const finalStatus = await this.probeStatus({ forceFirewall: true });
-    if (finalStatus.state === 'misconfigured' || !finalStatus.bindOk) {
-      return {
-        ok: false,
-        action: reportedAction,
-        status: finalStatus,
-        error: finalStatus.lastError ?? cliError ?? 'Strata started with invalid network binding',
-        durationMs: Date.now() - startedAt,
-      };
-    }
-
     if (finalStatus.state === 'running' && finalStatus.bindOk) {
       return {
         ok: true,
@@ -1512,24 +1801,93 @@ export class StrataManager {
         durationMs: Date.now() - startedAt,
       };
     }
-
     return {
       ok: false,
       action: reportedAction,
       status: finalStatus,
-      error: cliError ?? finalStatus.lastError ?? `Strata did not become ready (state: ${finalStatus.state})`,
+      error: startError ?? finalStatus.lastError ?? `PolyStrata failed to start (state: ${finalStatus.state})`,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  private async callUnloadEndpoint(port: number, apiKey: string | null): Promise<{ ok: boolean; status: number | null; error?: string }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort('Timeout'), 15_000);
+    try {
+      const headers: Record<string, string> = {};
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      const res = await this.fetchImpl(`http://127.0.0.1:${port}/unload`, {
+        method: 'POST',
+        headers,
+        signal: controller.signal,
+      });
+      if (res.status === 409) {
+        return {
+          ok: false,
+          status: 409,
+          error: 'PolyStrata is busy with an active inference request; cannot unload right now.',
+        };
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          error: `POST /unload failed with HTTP ${res.status}`,
+        };
+      }
+      return { ok: true, status: res.status };
+    } catch (err) {
+      return {
+        ok: false,
+        status: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async performUnload(startedAt: number): Promise<StrataControlOutcome> {
+    const preStatus = await this.probeStatus();
+    if (preStatus.state === 'stopped' || preStatus.state === 'unloaded') {
+      return {
+        ok: true,
+        action: 'unload',
+        status: preStatus,
+        error: null,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    const apiKey = await this.getApiKey();
+    const unloadRes = await this.callUnloadEndpoint(preStatus.port, apiKey);
+    const finalStatus = await this.probeStatus();
+    if (!unloadRes.ok) {
+      return {
+        ok: false,
+        action: 'unload',
+        status: finalStatus,
+        error: unloadRes.error ?? 'Failed to unload PolyStrata model',
+        durationMs: Date.now() - startedAt,
+      };
+    }
+    return {
+      ok: true,
+      action: 'unload',
+      status: finalStatus,
+      error: null,
       durationMs: Date.now() - startedAt,
     };
   }
 
   private async performStop(
-    binaryPath: string,
-    preset: string,
     startedAt: number,
     reportedAction: 'stop' | 'restart' = 'stop',
   ): Promise<StrataControlOutcome> {
     const preStatus = await this.probeStatus();
-    if (preStatus.state === 'stopped') {
+    const pidState = await this.readPidState();
+
+    if (preStatus.state === 'stopped' && !pidState) {
       return {
         ok: true,
         action: reportedAction,
@@ -1547,34 +1905,64 @@ export class StrataManager {
       checkedAt: new Date().toISOString(),
     });
 
-    let cliError: string | null = null;
+    let stopError: string | null = null;
     try {
-      this.logger.info('Stopping Strata', { preset, binaryPath });
-      const res = await this.runStrataCli(
-        binaryPath,
-        ['launch', '--stop', '--preset', preset],
-        30_000,
-      );
-      if (res.exitCode !== 0 || res.timedOut) {
-        cliError = summarizeCommandFailure(res, `Strata stop failed for preset "${preset}"`);
+      if (preStatus.state === 'running') {
+        const apiKey = await this.getApiKey();
+        const unloadRes = await this.callUnloadEndpoint(preStatus.port, apiKey);
+        if (!unloadRes.ok && unloadRes.status === 409) {
+          stopError = unloadRes.error ?? 'PolyStrata is busy; cannot stop while request is active';
+        }
       }
 
-      const deadline = Date.now() + this.stopPollTimeoutMs;
-      while (Date.now() < deadline) {
-        const sockets = await this.probeListeningSockets(preStatus.port);
-        if (sockets.bindStatus === 'not_listening') {
-          break;
+      if (!stopError && pidState) {
+        this.logger.info('Stopping PolyStrata server.py', {
+          instanceId: this.instanceId,
+          pid: pidState.pid,
+          port: pidState.port,
+        });
+        await this.killProcessTreeImpl(pidState.pid, {
+          graceMs: Math.min(this.stopPollTimeoutMs, 10_000),
+          pollIntervalMs: Math.min(this.stopPollIntervalMs, 250),
+        }).catch(() => undefined);
+
+        const deadline = Date.now() + this.stopPollTimeoutMs;
+        while (Date.now() < deadline) {
+          if (!this.isProcessAliveImpl(pidState.pid)) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, this.stopPollIntervalMs));
         }
-        await new Promise((resolve) => setTimeout(resolve, this.stopPollIntervalMs));
+        await this.rmFileImpl(this.pidStatePath).catch(() => undefined);
+      } else if (!stopError && !pidState && preStatus.bindStatus !== 'not_listening') {
+        const apiKey = await this.getApiKey();
+        await this.callUnloadEndpoint(preStatus.port, apiKey);
+        this.transitionalState = null;
+        const externalStatus = await this.probeStatus();
+        const warning = `Port ${preStatus.port} is held by an external PolyStrata process not tracked by AgentMesh; model was unloaded but the external server process is still listening.`;
+        return {
+          ok: true,
+          action: reportedAction,
+          status: {
+            ...externalStatus,
+            warnings: [...externalStatus.warnings, warning],
+          },
+          error: null,
+          durationMs: Date.now() - startedAt,
+        };
       }
     } catch (err) {
-      cliError = err instanceof Error ? err.message : String(err);
+      stopError = err instanceof Error ? err.message : String(err);
     } finally {
       this.transitionalState = null;
     }
 
     const finalStatus = await this.probeStatus();
-    if (finalStatus.state === 'stopped' || (finalStatus.bindStatus === 'not_listening' && !finalStatus.healthOk)) {
+    if (
+      !stopError &&
+      (finalStatus.state === 'stopped' ||
+        (finalStatus.bindStatus === 'not_listening' && !finalStatus.healthOk))
+    ) {
       return {
         ok: true,
         action: reportedAction,
@@ -1588,7 +1976,104 @@ export class StrataManager {
       ok: false,
       action: reportedAction,
       status: finalStatus,
-      error: cliError ?? finalStatus.lastError ?? 'Strata did not stop cleanly',
+      error: stopError ?? finalStatus.lastError ?? 'PolyStrata did not stop cleanly',
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  private async performSwitchModel(
+    targetModel: string | undefined,
+    startedAt: number,
+  ): Promise<StrataControlOutcome> {
+    const preStatus = await this.probeStatus();
+    if (!targetModel) {
+      return {
+        ok: false,
+        action: 'switch_model',
+        status: preStatus,
+        error: 'Target model is required for switch_model',
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    const configs = await this.discoverInstalledConfigs();
+    const matched = configs.find(
+      (c) => c.modelKey === targetModel || c.modelId === targetModel,
+    );
+    if (!matched) {
+      return {
+        ok: false,
+        action: 'switch_model',
+        status: preStatus,
+        error: `Model "${targetModel}" is not installed on this runner`,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    this.persistedConfig.model = matched.modelKey;
+    await this.savePersistedConfig().catch(() => undefined);
+
+    if (preStatus.state === 'stopped') {
+      const startOutcome = await this.performStart(startedAt, 'start');
+      return { ...startOutcome, action: 'switch_model' };
+    }
+
+    this.transitionalState = 'switching_model';
+    this.emitStatusIfChanged({
+      ...preStatus,
+      state: 'switching_model',
+      lastError: null,
+      checkedAt: new Date().toISOString(),
+    });
+
+    let switchError: string | null = null;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(
+        () => controller.abort('Timeout'),
+        this.config.strata.startTimeoutMs,
+      );
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        };
+        const apiKey = matched.apiKey ?? (await this.getApiKey());
+        if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+        const res = await this.fetchImpl(`http://127.0.0.1:${preStatus.port}/api/models/load`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ model: matched.modelKey }),
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          switchError = text.trim() || `POST /api/models/load failed with HTTP ${res.status}`;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      switchError = err instanceof Error ? err.message : String(err);
+    } finally {
+      this.transitionalState = null;
+    }
+
+    const finalStatus = await this.probeStatus({ forceFirewall: true });
+    if (!switchError && finalStatus.state === 'running' && finalStatus.bindOk) {
+      return {
+        ok: true,
+        action: 'switch_model',
+        status: finalStatus,
+        error: null,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+    return {
+      ok: false,
+      action: 'switch_model',
+      status: finalStatus,
+      error: switchError ?? finalStatus.lastError ?? 'Failed to switch PolyStrata model',
       durationMs: Date.now() - startedAt,
     };
   }

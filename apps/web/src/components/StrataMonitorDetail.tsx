@@ -1,22 +1,26 @@
-import { ArrowLeft, Loader2 } from 'lucide-react';
+import { ArrowLeft, ArrowUpCircle, Loader2, Trash2 } from 'lucide-react';
 import type {
   StrataControlAction,
+  StrataInstallJobStatus,
   StrataInstanceDto,
   StrataRequestRecord,
   StrataTelemetrySample,
   UpdateRunnerStrataConfigInput,
 } from '../api/types';
 import { formatStrataStatePill } from './StrataFleetOverview';
+import { StrataModelsPanel } from './StrataModelsPanel';
 import { StrataSettingsForm } from './StrataSettingsForm';
 
 export interface StrataMonitorDetailProps {
   instance: StrataInstanceDto;
   samples: StrataTelemetrySample[];
   requests: StrataRequestRecord[];
+  activeJob?: StrataInstallJobStatus | null;
   onControl: (
     runnerId: string,
     instanceId: string,
     action: StrataControlAction,
+    opts?: { model?: string },
   ) => Promise<void>;
   onUpdateConfig: (
     runnerId: string,
@@ -162,6 +166,7 @@ export function StrataMonitorDetail({
   instance,
   samples,
   requests,
+  activeJob,
   onControl,
   onUpdateConfig,
   onBack,
@@ -174,8 +179,8 @@ export function StrataMonitorDetail({
   const series = (pick: (sample: StrataTelemetrySample) => number | null | undefined) =>
     samples.slice(-90).map(pick);
 
-  const runAction = async (action: StrataControlAction) => {
-    await onControl(instance.runnerId, instance.instanceId, action);
+  const runAction = async (action: StrataControlAction, opts?: { model?: string }) => {
+    await onControl(instance.runnerId, instance.instanceId, action, opts);
     await onRefresh();
   };
 
@@ -189,7 +194,22 @@ export function StrataMonitorDetail({
         >
           <ArrowLeft className="h-3.5 w-3.5" /> Fleet Overview
         </button>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void runAction('update')}
+            className="inline-flex items-center gap-1 rounded-lg border border-indigo-600/40 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 transition hover:bg-indigo-500/20"
+          >
+            <ArrowUpCircle className="h-3 w-3" /> Update PolyStrata
+          </button>
+          <button
+            type="button"
+            onClick={() => void runAction('unload')}
+            disabled={instance.state !== 'running'}
+            className="inline-flex items-center gap-1 rounded-lg border border-amber-600/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300 transition hover:bg-amber-500/20 disabled:opacity-40"
+          >
+            <Trash2 className="h-3 w-3" /> Unload
+          </button>
           <button
             type="button"
             onClick={() => void runAction('restart')}
@@ -201,7 +221,7 @@ export function StrataMonitorDetail({
           <button
             type="button"
             onClick={() => void runAction('stop')}
-            disabled={instance.state !== 'running'}
+            disabled={instance.state === 'stopped'}
             className="rounded-lg border border-rose-600/40 dark:border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-semibold text-rose-700 dark:text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-40"
           >
             Stop
@@ -221,7 +241,11 @@ export function StrataMonitorDetail({
           {instance.displayName ?? instance.instanceId}
         </span>
         <span className="text-[var(--text-secondary)]">{instance.hostname}</span>
-        <span className="text-[var(--text-muted)]">preset {instance.preset ?? 'default'}</span>
+        {instance.runtimeVersion && (
+          <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+            {instance.runtimeVersion}
+          </span>
+        )}
         <span className="text-[var(--text-muted)]">127.0.0.1:{instance.port}</span>
         <span className="text-[var(--text-secondary)]">{instance.modelId ?? 'no model'}</span>
         <span className="text-[var(--text-muted)]">
@@ -231,6 +255,13 @@ export function StrataMonitorDetail({
           <span className="text-[var(--text-muted)]">{instance.endpoints[0]}</span>
         )}
       </div>
+
+      <StrataModelsPanel
+        instance={instance}
+        activeJob={activeJob ?? instance.activeJob}
+        onSwitchModel={(model) => runAction('switch_model', { model })}
+        onRefresh={onRefresh}
+      />
 
       <StrataSettingsForm
         instance={instance}

@@ -1924,4 +1924,165 @@ describe('Visual benchmark presets, artifact extractor, and capture RPC schemas'
     });
     expect(ackMsg.type).toBe('auth_vault_sync_ack');
   });
+
+  it('parses PolyStrata workload, GPU, lifecycle, and catalog/install RPC schemas', () => {
+    const now = new Date().toISOString();
+
+    const token = RunnerTokenSchema.parse({
+      id: 'rtok_1',
+      name: 'chris-desktop',
+      tokenPrefix: 'amr_1234…',
+      gpuInference: true,
+      agentExecution: true,
+      createdAt: now,
+    });
+    expect(token.gpuInference).toBe(true);
+
+    const createTok = CreateRunnerTokenInputSchema.parse({
+      name: 'gpu-box',
+      gpuInference: true,
+      agentExecution: false,
+    });
+    expect(createTok.gpuInference).toBe(true);
+    expect(createTok.agentExecution).toBe(false);
+
+    const updateTok = UpdateRunnerTokenInputSchema.parse({
+      gpuInference: null,
+      agentExecution: true,
+    });
+    expect(updateTok.gpuInference).toBeNull();
+
+    const hello = RunnerHelloMessageSchema.parse({
+      type: 'runner_hello',
+      runnerId: 'win-gpu-1',
+      hostname: 'CHRIS-DESKTOP',
+      platform: 'win32',
+      version: '3.20.0',
+      capabilities: [],
+      gpuInference: true,
+      gpus: [{ vendor: 'nvidia', name: 'NVIDIA GeForce RTX 3060 Ti', vramMb: 8192 }],
+      timestamp: now,
+    });
+    expect(hello.gpuInference).toBe(true);
+    expect(hello.gpus?.[0]?.vramMb).toBe(8192);
+
+    const info = RunnerInfoSchema.parse({
+      runnerId: 'win-gpu-1',
+      hostname: 'CHRIS-DESKTOP',
+      platform: 'win32',
+      version: '3.20.0',
+      role: 'local',
+      acceptingWork: true,
+      capabilities: [],
+      connectedAt: now,
+      lastHeartbeatAt: now,
+    });
+    expect(info.gpuInference).toBe(false);
+    expect(info.gpus).toEqual([]);
+
+    const strataStatus = RunnerStrataStatusSchema.parse({
+      installed: false,
+      gpuEligible: true,
+      state: 'uninstalled',
+      preset: null,
+      expectedAccess: 'local',
+      configuredAccess: null,
+      port: 8080,
+      bindStatus: 'not_listening',
+      bindOk: false,
+      healthOk: false,
+      modelsOk: false,
+      modelId: null,
+      contextTokens: null,
+      expectedContextTokens: null,
+      freeMemoryMb: 32768,
+      firewallRuleOk: null,
+      autoStartEnabled: false,
+      idleStopMinutes: 0,
+      lastError: null,
+      checkedAt: now,
+    });
+    expect(strataStatus.managed).toBe(true);
+    expect(strataStatus.state).toBe('uninstalled');
+    expect(strataStatus.installedModels).toEqual([]);
+
+    const installReq = ServerToRunnerMessageSchema.parse({
+      type: 'strata_install_model',
+      requestId: 'req_inst_1',
+      family: 'qwen36',
+      model: 'qwen3.6-35b-a3b-iq4_xs',
+      contextTokens: 131_072,
+      vision: 'gpu',
+      dataDir: 'E:\\AI\\LLM\\PolyStrata-data',
+    });
+    expect(installReq.type).toBe('strata_install_model');
+
+    const catalogReq = ServerToRunnerMessageSchema.parse({
+      type: 'strata_catalog_request',
+      requestId: 'req_cat_1',
+    });
+    expect(catalogReq.type).toBe('strata_catalog_request');
+
+    const removeReq = ServerToRunnerMessageSchema.parse({
+      type: 'strata_remove_model',
+      requestId: 'req_rm_1',
+      model: 'qwen3.6-35b-a3b-iq4_xs',
+      deleteFiles: true,
+    });
+    expect(removeReq.type).toBe('strata_remove_model');
+
+    const cancelReq = ServerToRunnerMessageSchema.parse({
+      type: 'strata_cancel_job',
+      requestId: 'req_can_1',
+      jobId: 'job_1',
+    });
+    expect(cancelReq.type).toBe('strata_cancel_job');
+
+    const catalogRes = RunnerToServerMessageSchema.parse({
+      type: 'strata_catalog_result',
+      requestId: 'req_cat_1',
+      ok: true,
+      families: [
+        {
+          id: 'qwen36',
+          name: 'Qwen 3.6',
+          contexts: ['32k', '128k'],
+          defaultContext: '128k',
+          vision: true,
+          models: [{ id: 'qwen3.6-35b-a3b-iq4_xs', downloadGb: 20.5, ramGb: 24 }],
+        },
+      ],
+      defaultDataDir: '/var/lib/polystrata',
+      diskFreeByPath: [{ path: 'E:\\', freeMb: 500_000 }],
+      gpus: [{ vendor: 'nvidia', name: 'RTX 3060 Ti', vramMb: 8192 }],
+    });
+    expect(catalogRes.type).toBe('strata_catalog_result');
+
+    const jobProg = RunnerToServerMessageSchema.parse({
+      type: 'strata_job_progress',
+      runnerId: 'win-gpu-1',
+      instanceId: 'default',
+      job: {
+        jobId: 'job_1',
+        kind: 'install_model',
+        state: 'running',
+        family: 'qwen36',
+        model: 'qwen3.6-35b-a3b-iq4_xs',
+        step: 'download',
+        stepTitle: 'Downloading model weights',
+        doneBytes: 1_024_000,
+        totalBytes: 10_240_000,
+        startedAt: now,
+        updatedAt: now,
+      },
+      timestamp: now,
+    });
+    expect(jobProg.type).toBe('strata_job_progress');
+
+    const ctrlInput = StrataControlInputSchema.parse({
+      action: 'switch_model',
+      model: 'gemma-4-26b-a4b',
+    });
+    expect(ctrlInput.action).toBe('switch_model');
+  });
 });

@@ -9,11 +9,13 @@ import {
   type HarnessType,
   type ProviderHealthProbeTarget,
   type RunnerCapability,
+  type RunnerGpuInfo,
   type RunnerRole,
   type RunnerStrataStatus,
   type RunnerToServerMessage,
   type RunnerTurnEvent,
   type ServerToRunnerMessage,
+  type StrataInstallJobStatus,
   type TurnUsageSummary,
 } from '@agentmesh/shared';
 import type { RunnerConfig } from './config.js';
@@ -63,6 +65,7 @@ import {
 } from './benchmark/visual-capture.js';
 import { TerminalManager } from './process/terminal-manager.js';
 import {
+  detectHostGpus,
   StrataFleetManager,
   StrataManager,
   StrataProxyHandler,
@@ -157,6 +160,22 @@ export type ServerStrataConfigUpdateMessage = Extract<
   ServerToRunnerMessage,
   { type: 'strata_config_update' }
 >;
+export type ServerStrataCatalogRequestMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'strata_catalog_request' }
+>;
+export type ServerStrataInstallModelMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'strata_install_model' }
+>;
+export type ServerStrataRemoveModelMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'strata_remove_model' }
+>;
+export type ServerStrataCancelJobMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'strata_cancel_job' }
+>;
 
 export interface TurnExecutionRequest extends ServerDispatchTurnMessage {
   /** Resolved worktree directory guaranteed to exist on disk when autoPrepareWorktree is enabled. */
@@ -249,6 +268,7 @@ export interface RunnerDaemonOptions {
   ) => void;
   strataManager?: StrataManager;
   strataFleetManager?: StrataFleetManager;
+  detectGpusImpl?: () => Promise<RunnerGpuInfo[]>;
   onStrataActionCompleted?: (outcome: StrataControlOutcome) => void;
   logger?: RunnerWsClientLogger;
 }
@@ -454,6 +474,7 @@ export class RunnerDaemon {
   readonly strataFleetManager: StrataFleetManager;
   readonly strataProxyHandler: StrataProxyHandler;
   readonly strataTelemetryCollector: StrataTelemetryCollector;
+  private readonly detectGpusImpl: () => Promise<RunnerGpuInfo[]>;
   private readonly onStrataActionCompleted?: (outcome: StrataControlOutcome) => void;
   private readonly activeTurns = new Map<string, ActiveTurnRecord>();
   private readonly activeTurnPromises = new Set<Promise<void>>();
@@ -527,10 +548,22 @@ export class RunnerDaemon {
     this.serverAcceptingWork = this.config.role !== 'local';
     this.onSyncProviderProbes = options.onSyncProviderProbes;
     this.onStrataActionCompleted = options.onStrataActionCompleted;
+    this.detectGpusImpl = options.detectGpusImpl ?? (() => detectHostGpus());
+    const emitJobProgress = (instanceId: string, job: StrataInstallJobStatus) => {
+      this.wsClient.send({
+        type: 'strata_job_progress',
+        runnerId: this.config.runnerId,
+        instanceId,
+        job,
+        timestamp: new Date().toISOString(),
+      });
+    };
     this.strataManager =
       options.strataManager ??
       new StrataManager({
         config: this.config,
+        detectGpusImpl: this.detectGpusImpl,
+        onJobProgress: emitJobProgress,
         logger: options.logger,
       });
     this.strataFleetManager =
@@ -538,6 +571,7 @@ export class RunnerDaemon {
       new StrataFleetManager({
         config: this.config,
         primaryManager: this.strataManager,
+        onJobProgress: emitJobProgress,
         logger: options.logger,
       });
     this.strataProxyHandler = new StrataProxyHandler({
@@ -784,12 +818,14 @@ export class RunnerDaemon {
     // Refresh on every (re)connect so CLIs installed after startup are seen
     // without a runner restart; bounded by per-probe timeouts.
     await this.refreshCapabilities(true);
-    const [desktopLocked, strataInstances] = await Promise.all([
+    const [desktopLocked, strataInstances, gpus] = await Promise.all([
       this.sessionMonitor.isSupported
         ? this.sessionMonitor.isDesktopLocked().catch(() => undefined)
         : Promise.resolve(undefined),
       this.strataFleetManager.getStatuses({ maxAgeMs: 0 }).catch(() => []),
+      this.detectGpusImpl().catch(() => []),
     ]);
+    const gpuInference = this.config.gpuInference ?? gpus.length > 0;
     const strata = strataInstances.find((entry) => entry.instanceId === 'default') ?? null;
     const authBundleHashes = this.config.authSyncEnabled
       ? await readAuthVaultHashes(this.config.stateRoot).catch(() => ({}))
@@ -797,6 +833,8 @@ export class RunnerDaemon {
     return {
       type: 'runner_hello',
       agentExecution: this.config.agentExecution,
+      gpuInference,
+      gpus,
       ...(strataInstances.length > 0 ? { strataInstances } : {}),
       runnerId: this.config.runnerId,
       hostname: os.hostname() || 'localhost',
@@ -824,13 +862,15 @@ export class RunnerDaemon {
   > {
     const load1m = os.loadavg()[0] ?? 0;
     const freeMemoryMb = Math.floor(os.freemem() / (1024 * 1024));
-    const [diskFreeMb, desktopLocked, strataInstances] = await Promise.all([
+    const [diskFreeMb, desktopLocked, strataInstances, gpus] = await Promise.all([
       getDiskFreeMb(this.config.workspacesRoot),
       this.sessionMonitor.isSupported
         ? this.sessionMonitor.isDesktopLocked().catch(() => undefined)
         : Promise.resolve(undefined),
       this.strataFleetManager.getStatuses({ maxAgeMs: 10_000 }).catch(() => []),
+      this.detectGpusImpl().catch(() => []),
     ]);
+    const gpuInference = this.config.gpuInference ?? gpus.length > 0;
     const strata = strataInstances.find((entry) => entry.instanceId === 'default') ?? null;
 
     // Re-probe CLI capabilities on a TTL so runners pick up CLIs installed
@@ -853,6 +893,8 @@ export class RunnerDaemon {
       freeMemoryMb: Math.max(0, freeMemoryMb),
       ...(diskFreeMb !== undefined ? { diskFreeMb } : {}),
       ...(desktopLocked !== undefined ? { desktopLocked } : {}),
+      gpuInference,
+      gpus,
       ...(strata !== null ? { strata } : {}),
       ...(strataInstances.length > 0 ? { strataInstances } : {}),
       visualCaptureAvailable: detectVisualCaptureAvailable(),
@@ -927,6 +969,18 @@ export class RunnerDaemon {
         break;
       case 'strata_config_update':
         void this.handleStrataConfigUpdate(message);
+        break;
+      case 'strata_catalog_request':
+        void this.handleStrataCatalogRequest(message);
+        break;
+      case 'strata_install_model':
+        void this.handleStrataInstallModel(message);
+        break;
+      case 'strata_remove_model':
+        void this.handleStrataRemoveModel(message);
+        break;
+      case 'strata_cancel_job':
+        void this.handleStrataCancelJob(message);
         break;
       case 'strata_http_request':
         void this.strataProxyHandler.handleRequest(message);
@@ -1100,6 +1154,7 @@ export class RunnerDaemon {
   private async handleStrataControl(message: ServerStrataControlMessage): Promise<void> {
     const outcome = await this.strataFleetManager.control(message.instanceId, message.action, {
       preset: message.preset,
+      model: message.model,
       reason: message.reason,
     });
     this.wsClient.send({
@@ -1117,7 +1172,10 @@ export class RunnerDaemon {
       message.action === 'start' ||
       message.action === 'stop' ||
       message.action === 'restart' ||
-      message.action === 'unload'
+      message.action === 'unload' ||
+      message.action === 'bootstrap' ||
+      message.action === 'update' ||
+      message.action === 'switch_model'
     ) {
       this.onStrataActionCompleted?.(outcome);
     }
@@ -1130,6 +1188,8 @@ export class RunnerDaemon {
       preset: message.preset,
       model: message.model,
       contextTokens: message.contextTokens,
+      dataDir: message.dataDir,
+      switchOnRequest: message.switchOnRequest,
     });
     this.wsClient.send({
       type: 'strata_control_result',
@@ -1142,6 +1202,179 @@ export class RunnerDaemon {
       durationMs: outcome.durationMs,
     });
     this.sendStrataStatus(outcome.status);
+  }
+
+  private async handleStrataCatalogRequest(
+    message: ServerStrataCatalogRequestMessage,
+  ): Promise<void> {
+    try {
+      const catalog = await this.strataFleetManager.getCatalog(message.instanceId);
+      this.wsClient.send({
+        type: 'strata_catalog_result',
+        requestId: message.requestId,
+        ok: catalog.ok,
+        families: catalog.families,
+        defaultDataDir: catalog.defaultDataDir,
+        diskFreeByPath: catalog.diskFreeByPath,
+        gpus: catalog.gpus,
+        ...(catalog.error ? { error: catalog.error } : {}),
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'strata_catalog_result',
+        requestId: message.requestId,
+        ok: false,
+        families: [],
+        diskFreeByPath: [],
+        gpus: [],
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleStrataInstallModel(
+    message: ServerStrataInstallModelMessage,
+  ): Promise<void> {
+    const instanceId = message.instanceId ?? 'default';
+    const installPromise = this.strataFleetManager.installModel(instanceId, {
+      family: message.family,
+      model: message.model,
+      ...(message.contextTokens !== undefined ? { contextTokens: message.contextTokens } : {}),
+      ...(message.vision !== undefined ? { vision: message.vision } : {}),
+      ...(message.kv !== undefined ? { kv: message.kv } : {}),
+      ...(message.dataDir !== undefined ? { dataDir: message.dataDir } : {}),
+      ...(message.gpu !== undefined ? { gpu: message.gpu } : {}),
+      ...(message.gpus !== undefined ? { gpus: message.gpus } : {}),
+    });
+
+    // Wait briefly so synchronous validation/spawn failures return immediately,
+    // while long model downloads return an active job and stream progress via WS.
+    let settledEarly:
+      | { ok: true; job: StrataInstallJobStatus }
+      | { ok: false; error: string }
+      | null = null;
+
+    await Promise.race([
+      installPromise.then(
+        (job) => {
+          settledEarly =
+            job.state === 'failed'
+              ? { ok: false, error: job.error ?? 'Model installation failed' }
+              : { ok: true, job };
+        },
+        (err) => {
+          settledEarly = { ok: false, error: err instanceof Error ? err.message : String(err) };
+        },
+      ),
+      new Promise<void>((resolve) => setTimeout(resolve, 100)),
+    ]);
+
+    if (settledEarly) {
+      const outcome = settledEarly as { ok: true; job: StrataInstallJobStatus } | { ok: false; error: string };
+      const status = await this.strataFleetManager
+        .getManager(instanceId)
+        .getStatus({ maxAgeMs: 0 })
+        .catch(() => null);
+      this.wsClient.send({
+        type: 'strata_job_action_result',
+        requestId: message.requestId,
+        runnerId: this.config.runnerId,
+        instanceId,
+        ok: outcome.ok,
+        ...(outcome.ok ? { job: outcome.job } : { error: outcome.error }),
+        ...(status ? { strata: status } : {}),
+      });
+      if (status) this.sendStrataStatus(status);
+      return;
+    }
+
+    const activeJob = this.strataFleetManager.getManager(instanceId).installer.getActiveJob();
+    this.wsClient.send({
+      type: 'strata_job_action_result',
+      requestId: message.requestId,
+      runnerId: this.config.runnerId,
+      instanceId,
+      ok: true,
+      ...(activeJob ? { job: activeJob } : {}),
+    });
+
+    void installPromise
+      .then(async () => {
+        const status = await this.strataFleetManager
+          .getManager(instanceId)
+          .getStatus({ maxAgeMs: 0 })
+          .catch(() => null);
+        if (status) this.sendStrataStatus(status);
+      })
+      .catch(() => undefined);
+  }
+
+  private async handleStrataRemoveModel(
+    message: ServerStrataRemoveModelMessage,
+  ): Promise<void> {
+    const instanceId = message.instanceId ?? 'default';
+    try {
+      const res = await this.strataFleetManager.removeModel(instanceId, {
+        model: message.model,
+        deleteFiles: message.deleteFiles,
+      });
+      const status = await this.strataFleetManager
+        .getManager(instanceId)
+        .getStatus({ maxAgeMs: 0 })
+        .catch(() => null);
+      this.wsClient.send({
+        type: 'strata_job_action_result',
+        requestId: message.requestId,
+        runnerId: this.config.runnerId,
+        instanceId,
+        ok: res.ok,
+        ...(status ? { strata: status } : {}),
+        ...(res.error ? { error: res.error } : {}),
+      });
+      if (status) this.sendStrataStatus(status);
+    } catch (err) {
+      this.wsClient.send({
+        type: 'strata_job_action_result',
+        requestId: message.requestId,
+        runnerId: this.config.runnerId,
+        instanceId,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleStrataCancelJob(
+    message: ServerStrataCancelJobMessage,
+  ): Promise<void> {
+    const instanceId = message.instanceId ?? 'default';
+    try {
+      const res = await this.strataFleetManager.cancelJob(instanceId, message.jobId);
+      const status = await this.strataFleetManager
+        .getManager(instanceId)
+        .getStatus({ maxAgeMs: 0 })
+        .catch(() => null);
+      this.wsClient.send({
+        type: 'strata_job_action_result',
+        requestId: message.requestId,
+        runnerId: this.config.runnerId,
+        instanceId,
+        ok: res.ok,
+        ...(res.job ? { job: res.job } : {}),
+        ...(status ? { strata: status } : {}),
+        ...(res.error ? { error: res.error } : {}),
+      });
+      if (status) this.sendStrataStatus(status);
+    } catch (err) {
+      this.wsClient.send({
+        type: 'strata_job_action_result',
+        requestId: message.requestId,
+        runnerId: this.config.runnerId,
+        instanceId,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   private async handleUpdateRunner(message: ServerUpdateRunnerMessage): Promise<void> {

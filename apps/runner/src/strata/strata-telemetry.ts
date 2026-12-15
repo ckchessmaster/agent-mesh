@@ -287,10 +287,17 @@ export class StrataTelemetryCollector {
     );
     const modelId =
       typeof engine?.model === 'string' && engine.model.trim() ? engine.model.trim() : null;
+    const isUnloaded =
+      monitor?.loaded === false ||
+      monitor?.running === false ||
+      monitor?.state === 'unloaded' ||
+      monitor?.status === 'unloaded' ||
+      engine?.state === 'unloaded';
 
     return {
       instanceId,
       capturedAt,
+      ...(isUnloaded ? { state: 'unloaded' as const } : {}),
       ...(modelId ? { modelId } : {}),
       ...(gpu
         ? {

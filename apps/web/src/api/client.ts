@@ -70,8 +70,11 @@ import type {
   StartFollowUpPatchInput,
   StartFollowUpPatchResponse,
   StartShipInput,
+  StrataCatalogResponse,
   StrataControlInput,
   StrataControlResponse,
+  StrataInstallJobStatus,
+  StrataInstallModelInput,
   StrataInstanceDto,
   StrataTelemetrySnapshot,
   TriggerBenchmarkCaptureInput,
@@ -1163,11 +1166,26 @@ export class ApiClient {
 
   async createRunnerToken(
     name: string,
-    labels?: string[] | null,
+    labelsOrOptions?:
+      | string[]
+      | null
+      | {
+          labels?: string[] | null;
+          priority?: number | null;
+          dedicated?: boolean | null;
+          agentExecution?: boolean | null;
+          gpuInference?: boolean | null;
+        },
   ): Promise<CreateRunnerTokenResponse> {
+    const payload =
+      Array.isArray(labelsOrOptions) || labelsOrOptions === null
+        ? { name, labels: labelsOrOptions }
+        : labelsOrOptions
+          ? { name, ...labelsOrOptions }
+          : { name };
     return this.request<CreateRunnerTokenResponse>('/api/runner-tokens', {
       method: 'POST',
-      body: JSON.stringify(labels !== undefined ? { name, labels } : { name }),
+      body: JSON.stringify(payload),
     });
   }
 
@@ -1178,6 +1196,7 @@ export class ApiClient {
       priority?: number | null;
       dedicated?: boolean | null;
       agentExecution?: boolean | null;
+      gpuInference?: boolean | null;
     },
   ): Promise<RunnerTokenDto> {
     const res = await this.request<{ runnerToken: RunnerTokenDto }>(
@@ -1234,6 +1253,67 @@ export class ApiClient {
   getStrataMetrics(runnerId: string, instanceId: string): Promise<StrataTelemetrySnapshot> {
     return this.request<StrataTelemetrySnapshot>(
       `/api/strata/${encodeURIComponent(runnerId)}/${encodeURIComponent(instanceId)}/metrics`,
+    );
+  }
+
+  getStrataCatalog(runnerId: string, instanceId: string): Promise<StrataCatalogResponse> {
+    return this.request<StrataCatalogResponse>(
+      `/api/strata/${encodeURIComponent(runnerId)}/${encodeURIComponent(instanceId)}/catalog`,
+    );
+  }
+
+  installStrataModel(
+    runnerId: string,
+    instanceId: string,
+    input: StrataInstallModelInput,
+  ): Promise<{ ok: boolean; job: StrataInstallJobStatus | null; strata?: StrataInstanceDto }> {
+    return this.request<{ ok: boolean; job: StrataInstallJobStatus | null; strata?: StrataInstanceDto }>(
+      `/api/strata/${encodeURIComponent(runnerId)}/${encodeURIComponent(instanceId)}/models/install`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  removeStrataModel(
+    runnerId: string,
+    instanceId: string,
+    model: string,
+    deleteFiles = false,
+  ): Promise<{ ok: boolean; strata?: StrataInstanceDto }> {
+    const qs = deleteFiles ? '?deleteFiles=true' : '';
+    return this.request<{ ok: boolean; strata?: StrataInstanceDto }>(
+      `/api/strata/${encodeURIComponent(runnerId)}/${encodeURIComponent(instanceId)}/models/${encodeURIComponent(model)}${qs}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  switchStrataModel(
+    runnerId: string,
+    instanceId: string,
+    model: string,
+  ): Promise<StrataControlResponse> {
+    return this.request<StrataControlResponse>(
+      `/api/strata/${encodeURIComponent(runnerId)}/${encodeURIComponent(instanceId)}/models/switch`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ model }),
+      },
+    );
+  }
+
+  cancelStrataJob(
+    runnerId: string,
+    instanceId: string,
+    jobId?: string,
+  ): Promise<{ ok: boolean; job: StrataInstallJobStatus | null; error?: string | null }> {
+    return this.request<{ ok: boolean; job: StrataInstallJobStatus | null; error?: string | null }>(
+      `/api/strata/${encodeURIComponent(runnerId)}/${encodeURIComponent(instanceId)}/jobs/cancel`,
+      {
+        method: 'POST',
+        body: JSON.stringify(jobId ? { jobId } : {}),
+      },
     );
   }
 

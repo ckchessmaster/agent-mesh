@@ -31,6 +31,7 @@ export function registerRunnerTokenRoutes(
         priority: parsed.priority,
         dedicated: parsed.dedicated,
         agentExecution: parsed.agentExecution,
+        gpuInference: parsed.gpuInference,
       });
       return reply.code(201).send(created);
     } catch (err) {
@@ -50,6 +51,7 @@ export function registerRunnerTokenRoutes(
         priority: parsed.priority,
         dedicated: parsed.dedicated,
         agentExecution: parsed.agentExecution,
+        gpuInference: parsed.gpuInference,
       });
       if (!updated) {
         return reply.code(404).send({
@@ -62,6 +64,7 @@ export function registerRunnerTokenRoutes(
         priority: updated.priority ?? null,
         dedicated: updated.dedicated ?? null,
         agentExecution: updated.agentExecution ?? null,
+        gpuInference: updated.gpuInference ?? null,
       });
       return { runnerToken: updated };
     },

@@ -162,10 +162,25 @@ export const ShipActionTypeSchema = z.enum([
 export type ShipActionType = z.infer<typeof ShipActionTypeSchema>;
 
 // ---------------------------------------------------------------------------
-// Runner-Managed Strata Lifecycle Schemas
+// Runner-Managed PolyStrata Lifecycle & Workload Schemas
 // ---------------------------------------------------------------------------
 
+export const RunnerWorkloadModeSchema = z.enum(['auto', 'gpu', 'projects', 'both']);
+export type RunnerWorkloadMode = z.infer<typeof RunnerWorkloadModeSchema>;
+
+export const RunnerGpuInfoSchema = z.object({
+  vendor: z.enum(['nvidia', 'amd', 'intel', 'unknown']),
+  name: z.string().min(1),
+  vramMb: z.number().nonnegative().nullable(),
+});
+export type RunnerGpuInfo = z.infer<typeof RunnerGpuInfoSchema>;
+
 export const RunnerStrataStateSchema = z.enum([
+  'uninstalled',
+  'bootstrapping',
+  'installing_model',
+  'unloaded',
+  'switching_model',
   'stopped',
   'starting',
   'running',
@@ -183,14 +198,113 @@ export const RunnerStrataBindStatusSchema = z.enum([
 ]);
 export type RunnerStrataBindStatus = z.infer<typeof RunnerStrataBindStatusSchema>;
 
-export const StrataControlActionSchema = z.enum(['start', 'stop', 'restart', 'unload', 'status']);
+export const StrataControlActionSchema = z.enum([
+  'start',
+  'stop',
+  'restart',
+  'unload',
+  'status',
+  'bootstrap',
+  'update',
+  'switch_model',
+]);
 export type StrataControlAction = z.infer<typeof StrataControlActionSchema>;
 
 export const StrataControlReasonSchema = z.enum(['manual', 'auto_start', 'idle_timeout']);
 export type StrataControlReason = z.infer<typeof StrataControlReasonSchema>;
 
+export const StrataInstalledModelSchema = z.object({
+  id: z.string().min(1),
+  configName: z.string().min(1),
+  family: z.string().nullable().optional(),
+  size: z.string().nullable().optional(),
+  contextTokens: z.number().int().positive().nullable().optional(),
+  vision: z.boolean().default(false),
+  ready: z.boolean().default(true),
+  active: z.boolean().default(false),
+  missingFiles: z.array(z.string()).default([]),
+});
+export type StrataInstalledModel = z.infer<typeof StrataInstalledModelSchema>;
+
+export const StrataInstallJobKindSchema = z.enum([
+  'bootstrap',
+  'update',
+  'install_model',
+  'remove_model',
+]);
+export type StrataInstallJobKind = z.infer<typeof StrataInstallJobKindSchema>;
+
+export const StrataInstallJobStateSchema = z.enum([
+  'running',
+  'completed',
+  'failed',
+  'cancelled',
+]);
+export type StrataInstallJobState = z.infer<typeof StrataInstallJobStateSchema>;
+
+export const StrataInstallJobStatusSchema = z.object({
+  jobId: z.string().min(1),
+  kind: StrataInstallJobKindSchema,
+  state: StrataInstallJobStateSchema,
+  family: z.string().nullable().optional(),
+  model: z.string().nullable().optional(),
+  step: z.string().nullable().optional(),
+  stepTitle: z.string().nullable().optional(),
+  progressLabel: z.string().nullable().optional(),
+  doneBytes: z.number().nonnegative().nullable().optional(),
+  totalBytes: z.number().nonnegative().nullable().optional(),
+  message: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
+  hint: z.string().nullable().optional(),
+  startedAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type StrataInstallJobStatus = z.infer<typeof StrataInstallJobStatusSchema>;
+
+export const StrataCatalogModelSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().optional(),
+  quant: z.string().nullable().optional(),
+  downloadGb: z.number().nonnegative().nullable().optional(),
+  ramGb: z.number().nonnegative().nullable().optional(),
+  vision: z.boolean().default(false),
+  installed: z.boolean().default(false),
+});
+export type StrataCatalogModel = z.infer<typeof StrataCatalogModelSchema>;
+
+export const StrataCatalogFamilySchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().nullable().optional(),
+  contexts: z.array(z.string()).default([]),
+  defaultContext: z.string().nullable().optional(),
+  vision: z.boolean().default(false),
+  models: z.array(StrataCatalogModelSchema).default([]),
+});
+export type StrataCatalogFamily = z.infer<typeof StrataCatalogFamilySchema>;
+
+export const StrataDiskFreeEntrySchema = z.object({
+  path: z.string().min(1),
+  freeMb: z.number().nonnegative(),
+});
+export type StrataDiskFreeEntry = z.infer<typeof StrataDiskFreeEntrySchema>;
+
+export const StrataCatalogResponseSchema = z.object({
+  ok: z.boolean(),
+  families: z.array(StrataCatalogFamilySchema).default([]),
+  defaultDataDir: z.string().nullable().optional(),
+  diskFreeByPath: z.array(StrataDiskFreeEntrySchema).default([]),
+  gpus: z.array(RunnerGpuInfoSchema).default([]),
+  error: z.string().nullable().optional(),
+});
+export type StrataCatalogResponse = z.infer<typeof StrataCatalogResponseSchema>;
+
 export const RunnerStrataStatusSchema = z.object({
   installed: z.boolean(),
+  managed: z.boolean().default(true),
+  gpuEligible: z.boolean().default(false),
+  runtimeVersion: z.string().nullable().optional(),
+  dataDir: z.string().nullable().optional(),
   state: RunnerStrataStateSchema,
   preset: z.string().nullable(),
   availablePresets: z.array(z.string()).default([]),
@@ -206,10 +320,13 @@ export const RunnerStrataStatusSchema = z.object({
   modelsOk: z.boolean(),
   modelId: z.string().nullable(),
   availableModels: z.array(z.string()).default([]),
+  installedModels: z.array(StrataInstalledModelSchema).default([]),
   configuredModel: z.string().nullable().optional(),
   contextTokens: z.number().int().positive().nullable(),
   expectedContextTokens: z.number().int().positive().nullable(),
   configuredContextTokens: z.number().int().positive().nullable().optional(),
+  switchOnRequest: z.boolean().optional(),
+  activeJob: StrataInstallJobStatusSchema.nullable().optional(),
   freeMemoryMb: z.number().nonnegative().nullable(),
   firewallRuleOk: z.boolean().nullable(),
   autoStartEnabled: z.boolean(),
@@ -395,6 +512,10 @@ export const RunnerHelloMessageSchema = z.object({
   strata: RunnerStrataStatusSchema.nullable().optional(),
   /** When false the runner is an inference-only (Strata-only) host and is never selected for agent turns. */
   agentExecution: z.boolean().optional(),
+  /** True when this runner is enabled/eligible to host GPU inference (PolyStrata). */
+  gpuInference: z.boolean().optional(),
+  /** GPUs detected on this runner host. */
+  gpus: z.array(RunnerGpuInfoSchema).optional(),
   /** Multi-instance Strata fleet statuses (defaults to the legacy single `strata` status). */
   strataInstances: z.array(RunnerStrataInstanceStatusSchema).optional(),
   /** True when the runner has headless Chromium + Playwright available for visual benchmark capture. */
@@ -441,6 +562,11 @@ export const RunnerInfoSchema = z.object({
   agentExecution: z.boolean().default(true),
   reportedAgentExecution: z.boolean().optional(),
   agentExecutionSource: z.enum(['runner', 'token']).optional(),
+  /** Effective GPU inference capability (token override > runner-reported > gpus.length > 0). */
+  gpuInference: z.boolean().default(false),
+  reportedGpuInference: z.boolean().optional(),
+  gpuInferenceSource: z.enum(['runner', 'token']).optional(),
+  gpus: z.array(RunnerGpuInfoSchema).default([]),
   strataInstances: z.array(RunnerStrataInstanceStatusSchema).default([]),
   visualCaptureAvailable: z.boolean().optional(),
   authSyncEnabled: z.boolean().optional(),
@@ -451,6 +577,7 @@ export type RunnerInfo = z.infer<typeof RunnerInfoSchema>;
 export const StrataControlInputSchema = z.object({
   action: StrataControlActionSchema,
   preset: z.string().min(1).max(64).optional(),
+  model: z.string().trim().min(1).max(256).optional(),
   /** Target a specific Strata instance (defaults to the legacy `default` instance). */
   instanceId: z.string().min(1).max(64).optional(),
 });
@@ -470,6 +597,8 @@ export const UpdateRunnerStrataConfigInputSchema = z.object({
   preset: z.string().min(1).max(64).optional(),
   model: z.string().trim().min(1).max(256).nullable().optional(),
   contextTokens: z.number().int().min(1024).max(2_097_152).nullable().optional(),
+  dataDir: z.string().trim().min(1).max(512).nullable().optional(),
+  switchOnRequest: z.boolean().optional(),
   instanceId: z.string().min(1).max(64).optional(),
 });
 export type UpdateRunnerStrataConfigInput = z.infer<typeof UpdateRunnerStrataConfigInputSchema>;
@@ -519,6 +648,8 @@ export const RunnerTokenSchema = z.object({
   dedicated: z.boolean().nullable().optional(),
   /** Server-side agent-execution override: false marks the runner Strata-only (inference host). */
   agentExecution: z.boolean().nullable().optional(),
+  /** Server-side GPU inference override: true enables PolyStrata, false marks Projects-only. */
+  gpuInference: z.boolean().nullable().optional(),
   lastUsedAt: z.string().datetime().nullable().optional(),
   lastRunnerId: z.string().min(1).nullable().optional(),
   createdAt: z.string().datetime(),
@@ -531,11 +662,12 @@ export const CreateRunnerTokenInputSchema = z.object({
   priority: z.number().int().min(0).max(1000).nullable().optional(),
   dedicated: z.boolean().nullable().optional(),
   agentExecution: z.boolean().nullable().optional(),
+  gpuInference: z.boolean().nullable().optional(),
 });
 export type CreateRunnerTokenInput = z.infer<typeof CreateRunnerTokenInputSchema>;
 
 /**
- * Partial update for a runner token: any subset of `{ labels, priority, dedicated }`.
+ * Partial update for a runner token: any subset of `{ labels, priority, dedicated, agentExecution, gpuInference }`.
  * Passing `null` for a field clears that override back to the runner `.env` / hello default.
  */
 export const UpdateRunnerTokenInputSchema = z.object({
@@ -543,6 +675,7 @@ export const UpdateRunnerTokenInputSchema = z.object({
   priority: z.number().int().min(0).max(1000).nullable().optional(),
   dedicated: z.boolean().nullable().optional(),
   agentExecution: z.boolean().nullable().optional(),
+  gpuInference: z.boolean().nullable().optional(),
 });
 export type UpdateRunnerTokenInput = z.infer<typeof UpdateRunnerTokenInputSchema>;
 
@@ -579,6 +712,8 @@ export const RunnerHeartbeatMessageSchema = z.object({
   desktopLocked: z.boolean().optional(),
   strata: RunnerStrataStatusSchema.nullable().optional(),
   agentExecution: z.boolean().optional(),
+  gpuInference: z.boolean().optional(),
+  gpus: z.array(RunnerGpuInfoSchema).optional(),
   strataInstances: z.array(RunnerStrataInstanceStatusSchema).optional(),
   visualCaptureAvailable: z.boolean().optional(),
   timestamp: z.string().datetime(),
@@ -752,12 +887,61 @@ export const RunnerStrataControlResultMessageSchema = z.object({
   type: z.literal('strata_control_result'),
   requestId: z.string().min(1),
   runnerId: z.string().min(1),
-  action: z.enum(['start', 'stop', 'restart', 'unload', 'status', 'config_update']),
+  action: z.enum([
+    'start',
+    'stop',
+    'restart',
+    'unload',
+    'status',
+    'bootstrap',
+    'update',
+    'switch_model',
+    'config_update',
+  ]),
   ok: z.boolean(),
   strata: RunnerStrataStatusSchema,
   error: z.string().nullable().optional(),
   durationMs: z.number().int().nonnegative(),
 });
+
+export const RunnerStrataCatalogResultMessageSchema = z.object({
+  type: z.literal('strata_catalog_result'),
+  requestId: z.string().min(1),
+  ok: z.boolean(),
+  families: z.array(StrataCatalogFamilySchema).default([]),
+  defaultDataDir: z.string().nullable().optional(),
+  diskFreeByPath: z.array(StrataDiskFreeEntrySchema).default([]),
+  gpus: z.array(RunnerGpuInfoSchema).default([]),
+  error: z.string().nullable().optional(),
+});
+export type RunnerStrataCatalogResultMessage = z.infer<
+  typeof RunnerStrataCatalogResultMessageSchema
+>;
+
+export const RunnerStrataJobProgressMessageSchema = z.object({
+  type: z.literal('strata_job_progress'),
+  runnerId: z.string().min(1),
+  instanceId: z.string().min(1),
+  job: StrataInstallJobStatusSchema,
+  timestamp: z.string().datetime(),
+});
+export type RunnerStrataJobProgressMessage = z.infer<
+  typeof RunnerStrataJobProgressMessageSchema
+>;
+
+export const RunnerStrataJobActionResultMessageSchema = z.object({
+  type: z.literal('strata_job_action_result'),
+  requestId: z.string().min(1),
+  runnerId: z.string().min(1),
+  instanceId: z.string().min(1),
+  ok: z.boolean(),
+  job: StrataInstallJobStatusSchema.nullable().optional(),
+  strata: RunnerStrataStatusSchema.nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+export type RunnerStrataJobActionResultMessage = z.infer<
+  typeof RunnerStrataJobActionResultMessageSchema
+>;
 
 /** Runner -> server: response status line + headers for a tunneled request. */
 export const RunnerStrataHttpResponseHeadMessageSchema = z.object({
@@ -898,6 +1082,9 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerDesktopLockAlertMessageSchema,
   RunnerStrataStatusMessageSchema,
   RunnerStrataControlResultMessageSchema,
+  RunnerStrataCatalogResultMessageSchema,
+  RunnerStrataJobProgressMessageSchema,
+  RunnerStrataJobActionResultMessageSchema,
   RunnerStrataHttpResponseHeadMessageSchema,
   RunnerStrataHttpResponseChunkMessageSchema,
   RunnerStrataHttpResponseEndMessageSchema,
@@ -1199,6 +1386,7 @@ export const ServerStrataControlMessageSchema = z.object({
   requestId: z.string().min(1),
   action: StrataControlActionSchema,
   preset: z.string().min(1).max(64).optional(),
+  model: z.string().trim().min(1).max(256).optional(),
   instanceId: z.string().min(1).max(64).optional(),
   reason: StrataControlReasonSchema.optional(),
 });
@@ -1211,8 +1399,55 @@ export const ServerStrataConfigUpdateMessageSchema = z.object({
   preset: z.string().min(1).max(64).optional(),
   model: z.string().trim().min(1).max(256).nullable().optional(),
   contextTokens: z.number().int().min(1024).max(2_097_152).nullable().optional(),
+  dataDir: z.string().trim().min(1).max(512).nullable().optional(),
+  switchOnRequest: z.boolean().optional(),
   instanceId: z.string().min(1).max(64).optional(),
 });
+
+export const ServerStrataCatalogRequestMessageSchema = z.object({
+  type: z.literal('strata_catalog_request'),
+  requestId: z.string().min(1),
+  instanceId: z.string().min(1).max(64).optional(),
+});
+export type ServerStrataCatalogRequestMessage = z.infer<
+  typeof ServerStrataCatalogRequestMessageSchema
+>;
+
+export const ServerStrataInstallModelMessageSchema = z.object({
+  type: z.literal('strata_install_model'),
+  requestId: z.string().min(1),
+  instanceId: z.string().min(1).max(64).optional(),
+  family: z.string().trim().min(1).max(128),
+  model: z.string().trim().min(1).max(256),
+  contextTokens: z.number().int().min(1024).max(2_097_152).optional(),
+  vision: z.enum(['yes', 'no', 'gpu', 'cpu']).optional(),
+  kv: z.string().trim().min(1).max(32).optional(),
+  dataDir: z.string().trim().min(1).max(512).optional(),
+  gpu: z.number().int().nonnegative().optional(),
+  gpus: z.string().trim().min(1).max(128).optional(),
+});
+export type ServerStrataInstallModelMessage = z.infer<
+  typeof ServerStrataInstallModelMessageSchema
+>;
+
+export const ServerStrataRemoveModelMessageSchema = z.object({
+  type: z.literal('strata_remove_model'),
+  requestId: z.string().min(1),
+  instanceId: z.string().min(1).max(64).optional(),
+  model: z.string().trim().min(1).max(256),
+  deleteFiles: z.boolean().optional(),
+});
+export type ServerStrataRemoveModelMessage = z.infer<
+  typeof ServerStrataRemoveModelMessageSchema
+>;
+
+export const ServerStrataCancelJobMessageSchema = z.object({
+  type: z.literal('strata_cancel_job'),
+  requestId: z.string().min(1),
+  instanceId: z.string().min(1).max(64).optional(),
+  jobId: z.string().min(1).optional(),
+});
+export type ServerStrataCancelJobMessage = z.infer<typeof ServerStrataCancelJobMessageSchema>;
 
 // ---------------------------------------------------------------------------
 // Strata inference proxy + telemetry tunnel messages
@@ -1326,6 +1561,10 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerSyncRunnerStateMessageSchema,
   ServerStrataControlMessageSchema,
   ServerStrataConfigUpdateMessageSchema,
+  ServerStrataCatalogRequestMessageSchema,
+  ServerStrataInstallModelMessageSchema,
+  ServerStrataRemoveModelMessageSchema,
+  ServerStrataCancelJobMessageSchema,
   ServerStrataHttpRequestMessageSchema,
   ServerStrataHttpAbortMessageSchema,
   ServerStrataTelemetrySubscribeMessageSchema,

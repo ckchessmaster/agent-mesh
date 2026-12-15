@@ -1,5 +1,8 @@
 import { useState } from 'react';
 import {
+  ArrowUpCircle,
+  Download,
+  Layers,
   Loader2,
   MemoryStick,
   Play,
@@ -18,6 +21,7 @@ import type {
   StrataTelemetrySample,
   UpdateRunnerStrataConfigInput,
 } from '../api/types';
+import { formatBytesCompact } from './StrataModelsPanel';
 import { StrataSettingsForm } from './StrataSettingsForm';
 
 export function formatStrataStatePill(strata: RunnerStrataStatus): {
@@ -26,10 +30,38 @@ export function formatStrataStatePill(strata: RunnerStrataStatus): {
   spinning?: boolean;
 } {
   switch (strata.state) {
+    case 'uninstalled':
+      return {
+        label: 'Not Installed',
+        className: 'border-cyan-600/40 dark:border-cyan-500/40 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300',
+      };
+    case 'bootstrapping':
+      return {
+        label: 'Setting up…',
+        className: 'border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300',
+        spinning: true,
+      };
+    case 'installing_model':
+      return {
+        label: 'Installing model…',
+        className: 'border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300',
+        spinning: true,
+      };
+    case 'switching_model':
+      return {
+        label: 'Switching model…',
+        className: 'border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300',
+        spinning: true,
+      };
+    case 'unloaded':
+      return {
+        label: 'Unloaded',
+        className: 'border-amber-600/40 dark:border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300',
+      };
     case 'running':
       return strata.bindOk
         ? {
-            label: 'Running (LAN OK)',
+            label: strata.expectedAccess === 'lan' ? 'Running (LAN OK)' : 'Running',
             className: 'border-emerald-600/40 dark:border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
           }
         : {
@@ -78,6 +110,7 @@ export interface StrataFleetOverviewProps {
     runnerId: string,
     instanceId: string,
     action: StrataControlAction,
+    opts?: { model?: string },
   ) => Promise<void>;
   onUpdateConfig: (
     runnerId: string,
@@ -132,11 +165,12 @@ export function StrataFleetOverview({
   const runAction = async (
     instance: StrataInstanceDto,
     action: StrataControlAction,
+    opts?: { model?: string },
   ) => {
     const key = `${instance.runnerId}:${instance.instanceId}:${action}`;
     setBusyKey(key);
     try {
-      await onControl(instance.runnerId, instance.instanceId, action);
+      await onControl(instance.runnerId, instance.instanceId, action, opts);
       await onRefresh();
     } finally {
       setBusyKey(null);
@@ -229,6 +263,73 @@ export function StrataFleetOverview({
             contextTokens != null && contextWindow ? (contextTokens / contextWindow) * 100 : null;
           const busy = busyKey?.startsWith(`${instance.runnerId}:${instance.instanceId}`) ?? false;
           const running = instance.state === 'running';
+          const unloaded = instance.state === 'unloaded';
+          const stopped = instance.state === 'stopped';
+          const activeJob = instance.activeJob?.state === 'running' ? instance.activeJob : null;
+          const jobPct =
+            activeJob?.doneBytes != null && activeJob.totalBytes && activeJob.totalBytes > 0
+              ? Math.min(100, Math.round((activeJob.doneBytes / activeJob.totalBytes) * 100))
+              : null;
+
+          if (!instance.installed) {
+            return (
+              <div
+                key={`${instance.runnerId}:${instance.instanceId}`}
+                className="rounded-2xl border border-dashed border-cyan-600/40 dark:border-cyan-500/35 bg-[var(--bg-surface)] p-4"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-semibold text-[var(--text-primary)]">
+                        {instance.hostname}
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${pill.className}`}
+                      >
+                        {pill.spinning && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
+                        {pill.label}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                      GPU-capable runner detected. Set up AgentMesh-managed PolyStrata to download and serve local models.
+                    </p>
+                  </div>
+                </div>
+
+                {activeJob && (
+                  <div className="mt-3 space-y-1.5 rounded-xl border border-indigo-500/30 bg-indigo-500/10 p-2.5 text-[11px]">
+                    <div className="flex items-center justify-between gap-2 font-medium text-indigo-700 dark:text-indigo-300">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        {activeJob.stepTitle ?? activeJob.kind}
+                      </span>
+                    </div>
+                    {activeJob.message && (
+                      <div className="truncate text-[10px] text-[var(--text-secondary)]">
+                        {activeJob.message}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="mt-3 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={busy || instance.state === 'bootstrapping'}
+                    onClick={() => void runAction(instance, 'bootstrap')}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-cyan-500 disabled:opacity-45"
+                  >
+                    {busy || instance.state === 'bootstrapping' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5" />
+                    )}
+                    Install PolyStrata
+                  </button>
+                </div>
+              </div>
+            );
+          }
 
           return (
             <div
@@ -258,8 +359,8 @@ export function StrataFleetOverview({
                     </span>
                   </div>
                   <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                    {instance.hostname} · port {instance.port} ·{' '}
-                    {instance.preset ?? 'default preset'}
+                    {instance.hostname} · port {instance.port}
+                    {instance.runtimeVersion ? ` · ${instance.runtimeVersion}` : ''}
                   </div>
                 </div>
                 <div className="text-right">
@@ -270,10 +371,58 @@ export function StrataFleetOverview({
                 </div>
               </div>
 
-              <div className="mt-2 truncate text-[11px] text-[var(--text-secondary)]">
-                {instance.modelId ?? 'no model loaded'}
+              {activeJob && (
+                <div className="mt-2 space-y-1 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-2.5 py-1.5 text-[10px]">
+                  <div className="flex items-center justify-between gap-2 font-medium text-indigo-700 dark:text-indigo-300">
+                    <span className="inline-flex items-center gap-1 truncate">
+                      <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
+                      {activeJob.stepTitle ?? activeJob.kind}
+                      {activeJob.model ? ` (${activeJob.model})` : ''}
+                    </span>
+                    {activeJob.doneBytes != null && activeJob.totalBytes ? (
+                      <span className="shrink-0 font-mono">
+                        {formatBytesCompact(activeJob.doneBytes)} / {formatBytesCompact(activeJob.totalBytes)}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="h-1 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+                    <div
+                      className="h-full rounded-full bg-indigo-500 transition-all"
+                      style={{ width: `${jobPct ?? 20}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div
+                className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]"
+                onClick={(e) => {
+                  if ((instance.installedModels?.length ?? 0) > 0) e.stopPropagation();
+                }}
+              >
+                {(instance.installedModels?.length ?? 0) > 0 ? (
+                  <select
+                    aria-label={`Switch model for ${instance.hostname}`}
+                    value={instance.modelId ?? instance.installedModels[0]?.id ?? ''}
+                    disabled={busy}
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        void runAction(instance, 'switch_model', { model: e.target.value });
+                      }
+                    }}
+                    className="max-w-[210px] truncate rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)]"
+                  >
+                    {instance.installedModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.id}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="truncate">{instance.modelId ?? 'no model installed'}</span>
+                )}
                 {prefillTps != null && (
-                  <span className="ml-2 font-mono text-[10px] text-[var(--text-muted)]">
+                  <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
                     prefill {prefillTps.toFixed(0)} t/s
                   </span>
                 )}
@@ -326,14 +475,15 @@ export function StrataFleetOverview({
                 <button
                   type="button"
                   disabled={busy || !running}
-                  onClick={() => void runAction(instance, 'restart')}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[10px] font-semibold text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-40"
+                  onClick={() => void runAction(instance, 'unload')}
+                  title="Unload model from VRAM/RAM without stopping server.py"
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-600/40 dark:border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] font-semibold text-amber-800 dark:text-amber-300 transition hover:bg-amber-500/20 disabled:opacity-40"
                 >
-                  <RefreshCw className="h-3 w-3" /> Restart
+                  <Trash2 className="h-3 w-3" /> Unload
                 </button>
                 <button
                   type="button"
-                  disabled={busy || !running}
+                  disabled={busy || stopped}
                   onClick={() => void runAction(instance, 'stop')}
                   className="inline-flex items-center gap-1 rounded-lg border border-rose-600/40 dark:border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] font-semibold text-rose-700 dark:text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-40"
                 >
@@ -342,11 +492,26 @@ export function StrataFleetOverview({
                 <button
                   type="button"
                   disabled={busy || !running}
-                  onClick={() => void runAction(instance, 'unload')}
-                  title="Unload model from memory"
-                  className="inline-flex items-center gap-1 rounded-lg border border-amber-600/40 dark:border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] font-semibold text-amber-800 dark:text-amber-300 transition hover:bg-amber-500/20 disabled:opacity-40"
+                  onClick={() => void runAction(instance, 'restart')}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[10px] font-semibold text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-40"
                 >
-                  <Trash2 className="h-3 w-3" /> Unload
+                  <RefreshCw className="h-3 w-3" /> Restart
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelect(instance)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[10px] font-semibold text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+                >
+                  <Layers className="h-3 w-3" /> Models
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void runAction(instance, 'update')}
+                  title="Pull latest PolyStrata updates"
+                  className="inline-flex items-center gap-1 rounded-lg border border-indigo-600/35 bg-indigo-500/10 px-2 py-1 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300 transition hover:bg-indigo-500/20 disabled:opacity-40"
+                >
+                  <ArrowUpCircle className="h-3 w-3" /> Update
                 </button>
                 <button
                   type="button"
@@ -361,6 +526,11 @@ export function StrataFleetOverview({
                 >
                   <Zap className="h-3 w-3" /> Auto-start {instance.autoStartEnabled ? 'on' : 'off'}
                 </button>
+                {unloaded && (
+                  <span className="text-[10px] text-amber-700 dark:text-amber-300">
+                    server warm (VRAM free)
+                  </span>
+                )}
                 <label className="ml-auto inline-flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
                   <Power className="h-3 w-3" />
                   idle

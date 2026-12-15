@@ -65,6 +65,7 @@ import type {
   QuotaConfig,
   ReleaseBump,
   RoutingTier,
+  RunnerGpuInfo,
   RunnerInfo,
   RunnerLatestReleaseResponse,
   RunnerReleaseAsset,
@@ -79,6 +80,7 @@ import type {
   RunnerToken,
   RunnerUpdateState,
   RunnerUpdateStatus,
+  RunnerWorkloadMode,
   ScheduleWindow,
   SessionContextUsage,
   SessionMode,
@@ -95,9 +97,17 @@ import type {
   SkillInfo,
   SkillScope,
   SkillSource,
+  StrataCatalogFamily,
+  StrataCatalogModel,
+  StrataCatalogResponse,
   StrataControlAction,
   StrataControlInput,
   StrataControlResponse,
+  StrataDiskFreeEntry,
+  StrataInstalledModel,
+  StrataInstallJobKind,
+  StrataInstallJobState,
+  StrataInstallJobStatus,
   StrataRequestRecord,
   StrataTelemetrySample,
   ToolEvent,
@@ -170,6 +180,7 @@ export type {
   ProjectContextSelection,
   ProjectLink,
   ProviderKind,
+  RunnerGpuInfo,
   RunnerInfo,
   RunnerLatestReleaseResponse,
   RunnerReleaseAsset,
@@ -184,6 +195,7 @@ export type {
   RunnerToken,
   RunnerUpdateState,
   RunnerUpdateStatus,
+  RunnerWorkloadMode,
   SessionContextUsage,
   ShipPipelineDetails,
   ShipPipelineJob,
@@ -193,9 +205,17 @@ export type {
   SkillInfo,
   SkillScope,
   SkillSource,
+  StrataCatalogFamily,
+  StrataCatalogModel,
+  StrataCatalogResponse,
   StrataControlAction,
   StrataControlInput,
   StrataControlResponse,
+  StrataDiskFreeEntry,
+  StrataInstalledModel,
+  StrataInstallJobKind,
+  StrataInstallJobState,
+  StrataInstallJobStatus,
   StrataRequestRecord,
   StrataTelemetrySample,
   TriggerRunnerUpdateInput,
@@ -221,6 +241,17 @@ export interface StrataTelemetrySnapshot {
   instanceId: string;
   samples: StrataTelemetrySample[];
   requests: StrataRequestRecord[];
+}
+
+export interface StrataInstallModelInput {
+  family: string;
+  model: string;
+  contextTokens?: number;
+  vision?: 'yes' | 'no' | 'gpu' | 'cpu';
+  kv?: string;
+  dataDir?: string;
+  gpu?: number;
+  gpus?: string;
 }
 
 export interface SkillsListResponse {

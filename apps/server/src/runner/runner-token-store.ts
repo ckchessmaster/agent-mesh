@@ -32,6 +32,7 @@ export interface RunnerTokenOverridesInput {
   priority?: number | null;
   dedicated?: boolean | null;
   agentExecution?: boolean | null;
+  gpuInference?: boolean | null;
 }
 
 export interface RunnerTokenStore {
@@ -111,6 +112,7 @@ function rowToDto(row: RunnerTokenRow): RunnerTokenDto {
     priority: row.priority ?? null,
     dedicated: row.dedicated ?? null,
     agentExecution: row.agentExecution ?? null,
+    gpuInference: row.gpuInference ?? null,
     lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : null,
     lastRunnerId: row.lastRunnerId ?? null,
     createdAt: row.createdAt.toISOString(),
@@ -155,6 +157,7 @@ export class DrizzleRunnerTokenStore implements RunnerTokenStore {
     const normalizedPriority = normalizeTokenPriority(overrides.priority) ?? null;
     const normalizedDedicated = normalizeTokenDedicated(overrides.dedicated) ?? null;
     const normalizedAgentExecution = normalizeTokenAgentExecution(overrides.agentExecution) ?? null;
+    const normalizedGpuInference = normalizeTokenAgentExecution(overrides.gpuInference) ?? null;
 
     try {
       const inserted = await this.db
@@ -168,6 +171,7 @@ export class DrizzleRunnerTokenStore implements RunnerTokenStore {
           priority: normalizedPriority,
           dedicated: normalizedDedicated,
           agentExecution: normalizedAgentExecution,
+          gpuInference: normalizedGpuInference,
           lastUsedAt: null,
           lastRunnerId: null,
           createdAt: now,
@@ -206,6 +210,9 @@ export class DrizzleRunnerTokenStore implements RunnerTokenStore {
     }
     if (overrides.agentExecution !== undefined) {
       patch.agentExecution = normalizeTokenAgentExecution(overrides.agentExecution) ?? null;
+    }
+    if (overrides.gpuInference !== undefined) {
+      patch.gpuInference = normalizeTokenAgentExecution(overrides.gpuInference) ?? null;
     }
     if (Object.keys(patch).length === 0) {
       return this.getById(id);
@@ -290,6 +297,7 @@ export class InMemoryRunnerTokenStore implements RunnerTokenStore {
       priority: normalizeTokenPriority(overrides.priority) ?? null,
       dedicated: normalizeTokenDedicated(overrides.dedicated) ?? null,
       agentExecution: normalizeTokenAgentExecution(overrides.agentExecution) ?? null,
+      gpuInference: normalizeTokenAgentExecution(overrides.gpuInference) ?? null,
       lastUsedAt: null,
       lastRunnerId: null,
       createdAt: now,
@@ -318,6 +326,9 @@ export class InMemoryRunnerTokenStore implements RunnerTokenStore {
     }
     if (overrides.agentExecution !== undefined) {
       existing.agentExecution = normalizeTokenAgentExecution(overrides.agentExecution) ?? null;
+    }
+    if (overrides.gpuInference !== undefined) {
+      existing.gpuInference = normalizeTokenAgentExecution(overrides.gpuInference) ?? null;
     }
     return rowToDto(existing);
   }
