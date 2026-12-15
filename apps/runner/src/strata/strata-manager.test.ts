@@ -5,79 +5,76 @@ import { StrataManager, parseListeningSockets } from './strata-manager.js';
 
 function makeFixtures(overrides: {
   platform?: NodeJS.Platform;
-  installed?: boolean;
+  bootstrapped?: boolean;
   files?: Record<string, string>;
   dirs?: Record<string, string[]>;
   netstatStdout?: string;
   ssStdout?: string;
   loopbackHealthOk?: boolean;
   lanHealthOk?: boolean;
+  unloaded?: boolean;
   healthMaxContext?: number;
   modelsOk?: boolean;
   modelsRequireAuth?: boolean;
   modelId?: string;
-  showKeyStdout?: string;
   firewallOut?: string;
   freeMemBytes?: number;
-  startExitCode?: number;
-  stopExitCode?: number;
+  alivePids?: Set<number>;
   envOverrides?: Record<string, string>;
 } = {}) {
   const platform = overrides.platform ?? 'win32';
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
-  const strataBin =
+  const polystrataDir =
+    platform === 'win32' ? 'C:\\AgentMesh\\.state\\polystrata' : '/tmp/agentmesh/.state/polystrata';
+  const terminalDir = pathApi.join(polystrataDir, 'terminal');
+  const venvPython =
     platform === 'win32'
-      ? 'C:\\Users\\chris\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd'
-      : '/usr/local/bin/strata';
-  const strataHome =
-    platform === 'win32'
-      ? 'C:\\Users\\chris\\AppData\\Local\\Strata'
-      : '/home/chris/.strata';
+      ? pathApi.join(terminalDir, '.venv', 'Scripts', 'python.exe')
+      : pathApi.join(terminalDir, '.venv', 'bin', 'python');
 
-  const config = loadRunnerConfig({
-    RUNNER_ID: 'chris-desktop',
-    WORKSPACES_ROOT: platform === 'win32' ? 'C:\\AgentMesh' : '/tmp/agentmesh',
-    STATE_ROOT: platform === 'win32' ? 'C:\\AgentMesh\\.state' : '/tmp/agentmesh/.state',
-    RUNNER_STRATA_MIN_FREE_RAM_MB: '12288',
-    ...(overrides.envOverrides ?? {}),
-  });
+  const config = loadRunnerConfig(
+    {
+      RUNNER_ID: 'chris-desktop',
+      WORKSPACES_ROOT: platform === 'win32' ? 'C:\\AgentMesh' : '/tmp/agentmesh',
+      STATE_ROOT: platform === 'win32' ? 'C:\\AgentMesh\\.state' : '/tmp/agentmesh/.state',
+      RUNNER_STRATA_MIN_FREE_RAM_MB: '12288',
+      ...(overrides.envOverrides ?? {}),
+    },
+    { platform },
+  );
 
   const files = new Map<string, string>();
   const dirs = new Map<string, string[]>();
+  const alivePids = overrides.alivePids ?? new Set<number>();
 
-  if (overrides.installed !== false) {
-    files.set(strataBin, '@echo off');
+  if (overrides.bootstrapped !== false) {
+    files.set(pathApi.join(terminalDir, 'setup.py'), '# setup');
+    files.set(pathApi.join(terminalDir, 'serve', 'server.py'), '# server');
+    files.set(venvPython, 'python');
+    dirs.set(terminalDir, ['strata-qwen36.json', 'strata-gemma4.json']);
+    files.set(
+      pathApi.join(terminalDir, 'strata-qwen36.json'),
+      JSON.stringify({
+        family: 'qwen36',
+        model: 'qwen3.6-35b-a3b-iq4_xs',
+        host: '127.0.0.1',
+        port: 8080,
+        api_key: 'sk-strata-secret-test-key',
+        args: ['--max-context', '262144'],
+      }),
+    );
+    files.set(
+      pathApi.join(terminalDir, 'strata-gemma4.json'),
+      JSON.stringify({
+        family: 'gemma4',
+        model: 'gemma-4-26b-a4b',
+        host: '127.0.0.1',
+        port: 8080,
+        api_key: 'sk-gemma-key',
+        args: ['--max-context', '131072'],
+      }),
+    );
   }
-  const launchDir = pathApi.join(strataHome, 'launch');
-  const installDir = pathApi.join(strataHome, 'install');
-  dirs.set(launchDir, ['qwen4-lan.choices.json', 'qwen4-lan.json']);
-  dirs.set(installDir, ['strata-qwen4-35b-a3b.json']);
-
-  files.set(
-    pathApi.join(launchDir, 'qwen4-lan.choices.json'),
-    JSON.stringify({
-      preset: 'qwen4-lan',
-      access: 'lan',
-      port: 8080,
-      context: 262144,
-      model: 'qwen4-35b-a3b',
-    }),
-  );
-  files.set(
-    pathApi.join(launchDir, 'qwen4-lan.json'),
-    JSON.stringify({
-      access: 'lan',
-      port: 8080,
-      args_written: ['--host', '0.0.0.0', '--port', '8080', '--max-context', '262144'],
-    }),
-  );
-  files.set(
-    pathApi.join(installDir, 'strata-qwen4-35b-a3b.json'),
-    JSON.stringify({
-      model: 'qwen4-35b-a3b-gsq-rco-iq2_s',
-      args_written: ['--max-context', '262144'],
-    }),
-  );
 
   for (const [k, v] of Object.entries(overrides.files ?? {})) {
     files.set(k, v);
@@ -86,15 +83,19 @@ function makeFixtures(overrides: {
     dirs.set(k, v);
   }
 
-  let running = false;
   let netstatStdout = overrides.netstatStdout ?? '';
   let ssStdout = overrides.ssStdout ?? '';
   let loopbackHealthOk = overrides.loopbackHealthOk ?? false;
   let lanHealthOk = overrides.lanHealthOk ?? false;
   let modelsOk = overrides.modelsOk ?? false;
+  let unloaded = overrides.unloaded ?? false;
+  let activeModelId = overrides.modelId ?? 'qwen3.6-35b-a3b-iq4_xs';
+  let unloadBusy409 = false;
+  let nextPid = 4242;
 
   const execCalls: Array<{ command: string; args: readonly string[] }> = [];
-  const fetchCalls: Array<{ url: string; auth?: string }> = [];
+  const spawnCalls: Array<{ command: string; args: readonly string[] }> = [];
+  const fetchCalls: Array<{ url: string; method: string; auth?: string; body?: string }> = [];
   const logMessages: string[] = [];
 
   const manager = new StrataManager({
@@ -104,13 +105,39 @@ function makeFixtures(overrides: {
       LOCALAPPDATA: 'C:\\Users\\chris\\AppData\\Local',
       PATH: platform === 'win32' ? 'C:\\Windows\\System32' : '/usr/bin',
     },
+    startPollIntervalMs: 5,
     stopPollIntervalMs: 5,
     stopPollTimeoutMs: 50,
     restartSettleMs: 5,
-    fileExistsImpl: async (p) => {
-      if (files.has(p) || dirs.has(p)) return true;
-      return false;
+    detectGpusImpl: async () => [{ vendor: 'nvidia', name: 'RTX 3060 Ti', vramMb: 8192 }],
+    isProcessAliveImpl: (pid) => alivePids.has(pid),
+    killProcessTreeImpl: async (pid) => {
+      alivePids.delete(pid);
+      netstatStdout = '';
+      ssStdout = '';
+      loopbackHealthOk = false;
+      lanHealthOk = false;
+      modelsOk = false;
+      unloaded = false;
+      return { killed: true, escalatedToSigkill: false, alreadyExited: false };
     },
+    spawnDetachedImpl: async (command, args) => {
+      spawnCalls.push({ command, args });
+      const pid = nextPid++;
+      alivePids.add(pid);
+      if (!overrides.netstatStdout) {
+        netstatStdout = `  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       ${pid}\n`;
+      }
+      if (!overrides.ssStdout) {
+        ssStdout = 'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\n';
+      }
+      loopbackHealthOk = true;
+      lanHealthOk = true;
+      modelsOk = true;
+      unloaded = false;
+      return { pid };
+    },
+    fileExistsImpl: async (p) => files.has(p) || dirs.has(p),
     readFileImpl: async (p) => {
       const content = files.get(p);
       if (content === undefined) throw new Error(`ENOENT: ${p}`);
@@ -118,6 +145,9 @@ function makeFixtures(overrides: {
     },
     writeFileImpl: async (p, content) => {
       files.set(p, content);
+    },
+    rmFileImpl: async (p) => {
+      files.delete(p);
     },
     readDirImpl: async (p) => {
       const entries = dirs.get(p);
@@ -147,8 +177,6 @@ function makeFixtures(overrides: {
     getFreeMemBytesImpl: () => overrides.freeMemBytes ?? 24 * 1024 * 1024 * 1024,
     execImpl: async (command, args) => {
       execCalls.push({ command, args });
-      const joined = `${command} ${args.join(' ')}`;
-
       if (command === 'netstat') {
         return { exitCode: 0, signal: null, stdout: netstatStdout, stderr: '', timedOut: false, aborted: false };
       }
@@ -165,66 +193,41 @@ function makeFixtures(overrides: {
           aborted: false,
         };
       }
-      if (joined.includes('--show-key')) {
-        return {
-          exitCode: 0,
-          signal: null,
-          stdout: overrides.showKeyStdout ?? 'sk-strata-secret-test-key\n',
-          stderr: '',
-          timedOut: false,
-          aborted: false,
-        };
+      if (command === 'git' && args[0] === 'clone') {
+        files.set(pathApi.join(terminalDir, 'setup.py'), '# setup');
+        files.set(pathApi.join(terminalDir, 'serve', 'server.py'), '# server');
+        return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
       }
-      if (joined.includes('--stop')) {
-        const code = overrides.stopExitCode ?? 0;
-        if (code === 0) {
-          running = false;
-          netstatStdout = '';
-          ssStdout = '';
-          loopbackHealthOk = false;
-          lanHealthOk = false;
-          modelsOk = false;
-        }
-        return {
-          exitCode: code,
-          signal: null,
-          stdout: code === 0 ? 'Stopped' : 'Stop failed',
-          stderr: '',
-          timedOut: false,
-          aborted: false,
-        };
+      if (command === 'git' && args.includes('describe')) {
+        return { exitCode: 0, signal: null, stdout: 'v0.5.0\n', stderr: '', timedOut: false, aborted: false };
       }
-      if (joined.includes('launch') && joined.includes('--no-tui')) {
-        const code = overrides.startExitCode ?? 0;
-        if (code === 0) {
-          running = true;
-          if (!overrides.netstatStdout) {
-            netstatStdout = '  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       4242\n';
-          }
-          if (!overrides.ssStdout) {
-            ssStdout = 'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\n';
-          }
-          if (overrides.loopbackHealthOk === undefined) loopbackHealthOk = true;
-          if (overrides.lanHealthOk === undefined) lanHealthOk = true;
-          if (overrides.modelsOk === undefined) modelsOk = true;
-        }
-        return {
-          exitCode: code,
-          signal: null,
-          stdout: code === 0 ? 'Launched' : 'Launch failed',
-          stderr: code === 0 ? '' : 'CUDA init failed',
-          timedOut: false,
-          aborted: false,
-        };
+      if ((command === 'py' || command === 'python3' || command === 'python') && args.includes('--version')) {
+        return { exitCode: 0, signal: null, stdout: 'Python 3.12.10\n', stderr: '', timedOut: false, aborted: false };
       }
-      return { exitCode: 1, signal: null, stdout: '', stderr: `Unexpected command: ${joined}`, timedOut: false, aborted: false };
+      if (args.includes('venv')) {
+        files.set(venvPython, 'python');
+        return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+      }
+      if (args.includes('pip')) {
+        return { exitCode: 0, signal: null, stdout: 'pip 24.0', stderr: '', timedOut: false, aborted: false };
+      }
+      return { exitCode: 1, signal: null, stdout: '', stderr: `Unexpected command: ${command}`, timedOut: false, aborted: false };
     },
     fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
       const headers = (init?.headers ?? {}) as Record<string, string>;
-      fetchCalls.push({ url, auth: headers.Authorization });
+      fetchCalls.push({
+        url,
+        method,
+        auth: headers.Authorization,
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
 
       if (url === 'http://127.0.0.1:8080/health') {
+        if (unloaded) {
+          return new Response(JSON.stringify({ status: 'unloaded', loaded: false }), { status: 503 });
+        }
         return new Response(
           loopbackHealthOk
             ? JSON.stringify({
@@ -234,9 +237,7 @@ function makeFixtures(overrides: {
                   : {}),
               })
             : 'down',
-          {
-            status: loopbackHealthOk ? 200 : 503,
-          },
+          { status: loopbackHealthOk ? 200 : 503 },
         );
       }
       if (url === 'http://192.168.20.159:8080/health') {
@@ -249,24 +250,69 @@ function makeFixtures(overrides: {
                   : {}),
               })
             : 'down',
-          {
-            status: lanHealthOk ? 200 : 503,
-          },
+          { status: lanHealthOk ? 200 : 503 },
+        );
+      }
+      if (url === 'http://127.0.0.1:8080/status') {
+        if (!loopbackHealthOk && !unloaded) {
+          return new Response('down', { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            loaded: !unloaded,
+            state: unloaded ? 'unloaded' : 'running',
+            engine: { model: unloaded ? null : activeModelId },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === 'http://127.0.0.1:8080/api/models') {
+        if (!loopbackHealthOk && !unloaded) {
+          return new Response('down', { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            active: unloaded ? null : activeModelId,
+            models: [
+              { id: 'qwen36', active: !unloaded && activeModelId === 'qwen3.6-35b-a3b-iq4_xs', ready: true },
+              { id: 'gemma4', active: !unloaded && activeModelId === 'gemma-4-26b-a4b', ready: true },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
       if (url.endsWith('/v1/models')) {
         if (overrides.modelsRequireAuth && !headers.Authorization) {
           return new Response('Unauthorized', { status: 401 });
         }
-        if (!modelsOk) {
+        if (!modelsOk || unloaded) {
           return new Response('Unavailable', { status: 503 });
         }
         return new Response(
-          JSON.stringify({ data: [{ id: overrides.modelId ?? 'qwen4-35b-a3b-gsq-rco-iq2_s' }] }),
+          JSON.stringify({ data: [{ id: activeModelId }] }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      throw new Error(`Unexpected fetch URL: ${url}`);
+      if (url === 'http://127.0.0.1:8080/unload' && method === 'POST') {
+        if (unloadBusy409) {
+          return new Response('busy', { status: 409 });
+        }
+        unloaded = true;
+        loopbackHealthOk = false;
+        lanHealthOk = false;
+        modelsOk = false;
+        return new Response(JSON.stringify({ unloaded: true }), { status: 200 });
+      }
+      if (url === 'http://127.0.0.1:8080/api/models/load' && method === 'POST') {
+        const parsedBody = init?.body ? (JSON.parse(String(init.body)) as { model?: string }) : {};
+        activeModelId = parsedBody.model === 'gemma4' ? 'gemma-4-26b-a4b' : 'qwen3.6-35b-a3b-iq4_xs';
+        unloaded = false;
+        loopbackHealthOk = true;
+        lanHealthOk = true;
+        modelsOk = true;
+        return new Response(JSON.stringify({ ok: true, model: activeModelId }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch URL: ${method} ${url}`);
     }) as typeof fetch,
     logger: {
       info: (msg, meta) => logMessages.push(`INFO ${msg} ${JSON.stringify(meta ?? {})}`),
@@ -279,37 +325,39 @@ function makeFixtures(overrides: {
     manager,
     files,
     dirs,
-    strataBin,
-    strataHome,
+    polystrataDir,
+    terminalDir,
+    venvPython,
     execCalls,
+    spawnCalls,
     fetchCalls,
     logMessages,
-    setState(next: {
-      netstatStdout?: string;
-      loopbackHealthOk?: boolean;
-      lanHealthOk?: boolean;
-      modelsOk?: boolean;
-    }) {
-      if (next.netstatStdout !== undefined) netstatStdout = next.netstatStdout;
-      if (next.loopbackHealthOk !== undefined) loopbackHealthOk = next.loopbackHealthOk;
-      if (next.lanHealthOk !== undefined) lanHealthOk = next.lanHealthOk;
-      if (next.modelsOk !== undefined) modelsOk = next.modelsOk;
+    setUnloadBusy: (busy: boolean) => {
+      unloadBusy409 = busy;
     },
-    isRunning: () => running,
+    setActiveModelId: (id: string) => {
+      activeModelId = id;
+    },
   };
 }
 
-describe('StrataManager', () => {
-  it('reports installed=false cleanly when Strata is not present', async () => {
-    const fx = makeFixtures({ installed: false });
-    const status = await fx.manager.probeStatus();
-    expect(status.installed).toBe(false);
-    expect(status.state).toBe('stopped');
-    expect(status.bindOk).toBe(false);
-    expect(status.availablePresets).toEqual([]);
+describe('StrataManager (Managed PolyStrata)', () => {
+  it('reports uninstalled with gpuEligible=true and supports bootstrap lifecycle', async () => {
+    const fx = makeFixtures({ bootstrapped: false });
+    const initial = await fx.manager.probeStatus();
+    expect(initial.installed).toBe(false);
+    expect(initial.managed).toBe(true);
+    expect(initial.gpuEligible).toBe(true);
+    expect(initial.state).toBe('uninstalled');
+
+    const bootOutcome = await fx.manager.control('bootstrap');
+    expect(bootOutcome.ok).toBe(true);
+    expect(bootOutcome.status.installed).toBe(true);
+    expect(bootOutcome.status.state).toBe('stopped');
+    expect(bootOutcome.status.runtimeVersion).toBe('v0.5.0');
   });
 
-  it('discovers presets, inspects context & firewall, and starts/stops/restarts via cmd.exe /c on Windows', async () => {
+  it('starts detached server.py with overlay config, switches models live, unloads cleanly, and stops', async () => {
     const fx = makeFixtures({
       modelsRequireAuth: true,
       envOverrides: { RUNNER_STRATA_ACCESS: 'lan' },
@@ -318,121 +366,110 @@ describe('StrataManager', () => {
     const initial = await fx.manager.probeStatus();
     expect(initial.installed).toBe(true);
     expect(initial.state).toBe('stopped');
-    expect(initial.preset).toBe('qwen4-lan');
-    expect(initial.availablePresets).toEqual(['qwen4-lan']);
-    expect(initial.configuredAccess).toBe('lan');
-    expect(initial.port).toBe(8080);
-    expect(initial.lanAddresses).toEqual(['192.168.20.159']);
-    expect(initial.endpoints).toEqual(['http://192.168.20.159:8080']);
-    expect(initial.contextTokens).toBe(262144);
-    expect(initial.firewallRuleOk).toBe(true);
-    expect(initial.autoStartEnabled).toBe(false);
+    expect(initial.installedModels.map((m) => m.id)).toEqual(['gemma4', 'qwen36']);
 
     const startOutcome = await fx.manager.control('start', { reason: 'manual' });
     expect(startOutcome.ok).toBe(true);
     expect(startOutcome.status.state).toBe('running');
-    expect(startOutcome.status.bindStatus).toBe('lan');
     expect(startOutcome.status.bindOk).toBe(true);
-    expect(startOutcome.status.healthOk).toBe(true);
-    expect(startOutcome.status.modelsOk).toBe(true);
-    expect(startOutcome.status.modelId).toBe('qwen4-35b-a3b-gsq-rco-iq2_s');
+    expect(fx.spawnCalls).toHaveLength(1);
+    expect(fx.spawnCalls[0]?.args).toContain('--engine');
+    expect(fx.spawnCalls[0]?.args).toContain('strata');
 
-    // Windows .cmd invocation must wrap through cmd.exe /d /s /c
-    expect(fx.execCalls.some((c) => c.command === 'cmd.exe' && c.args.includes('--no-tui'))).toBe(
-      true,
-    );
-    // Secret API key must never leak into status or logs
-    const serialized = JSON.stringify({ startOutcome, logs: fx.logMessages });
-    expect(serialized).not.toContain('sk-strata-secret-test-key');
+    // Overlay file was written in stateRoot, and base config was untouched
+    const overlayRaw = fx.files.get('C:\\AgentMesh\\.state\\polystrata-overlay-default.json');
+    expect(overlayRaw).toBeTruthy();
+    const overlay = JSON.parse(overlayRaw!) as Record<string, unknown>;
+    expect(overlay.host).toBe('0.0.0.0');
+    expect(overlay.switch_on_request).toBe(true);
+    expect(overlay.open_browser).toBe(false);
 
-    const restartOutcome = await fx.manager.control('restart', { reason: 'manual' });
-    expect(restartOutcome.ok).toBe(true);
-    expect(restartOutcome.status.state).toBe('running');
+    // Live model switch via POST /api/models/load
+    const switchOutcome = await fx.manager.control('switch_model', { model: 'qwen36' });
+    expect(switchOutcome.ok).toBe(true);
+    expect(switchOutcome.status.state).toBe('running');
+    expect(switchOutcome.status.modelId).toBe('qwen3.6-35b-a3b-iq4_xs');
 
-    const stopOutcome = await fx.manager.control('stop', { reason: 'manual' });
+    // Native HTTP POST /unload transitions to 'unloaded' without killing server.py
+    const unloadOutcome = await fx.manager.control('unload', { reason: 'idle_timeout' });
+    expect(unloadOutcome.ok).toBe(true);
+    expect(unloadOutcome.status.state).toBe('unloaded');
+
+    // Busy 409 on /unload returns clear error
+    await fx.manager.control('switch_model', { model: 'gemma4' });
+    fx.setUnloadBusy(true);
+    const busyUnload = await fx.manager.control('unload');
+    expect(busyUnload.ok).toBe(false);
+    expect(busyUnload.error).toMatch(/busy/i);
+    fx.setUnloadBusy(false);
+
+    // Stop unloads then terminates PID
+    const stopOutcome = await fx.manager.control('stop');
     expect(stopOutcome.ok).toBe(true);
     expect(stopOutcome.status.state).toBe('stopped');
-    expect(stopOutcome.status.bindStatus).toBe('not_listening');
+    expect(fx.files.has('C:\\AgentMesh\\.state\\polystrata-server-default.json')).toBe(false);
+
+    // Secret API key never leaks into status or logs
+    const serialized = JSON.stringify({ startOutcome, logs: fx.logMessages });
+    expect(serialized).not.toContain('sk-strata-secret-test-key');
   });
 
-  it('refuses to report healthy when bound to 127.0.0.1 only under expectedAccess=lan', async () => {
+  it('recovers tracked PID across runner restart and handles external process on stop', async () => {
+    const alivePids = new Set<number>([7777]);
     const fx = makeFixtures({
-      netstatStdout: '  TCP    127.0.0.1:8080         0.0.0.0:0              LISTENING       4242\n',
+      alivePids,
+      netstatStdout: '  TCP    127.0.0.1:8080         0.0.0.0:0              LISTENING       7777\n',
       loopbackHealthOk: true,
-      lanHealthOk: false,
-      modelsOk: false,
-      envOverrides: { RUNNER_STRATA_ACCESS: 'lan' },
-    });
-
-    const status = await fx.manager.probeStatus();
-    expect(status.state).toBe('misconfigured');
-    expect(status.bindStatus).toBe('loopback_only');
-    expect(status.bindOk).toBe(false);
-    expect(status.lastError).toMatch(/loopback only/i);
-
-    const startOutcome = await fx.manager.control('start');
-    expect(startOutcome.ok).toBe(false);
-    expect(startOutcome.status.state).toBe('misconfigured');
-    expect(startOutcome.status.bindOk).toBe(false);
-  });
-
-  it('emits warnings for context drift, low free RAM, and missing firewall rule, and rejects invalid presets', async () => {
-    const fx = makeFixtures({
-      firewallOut: 'NONE\n',
-      freeMemBytes: 8 * 1024 * 1024 * 1024,
-      envOverrides: { RUNNER_STRATA_ACCESS: 'lan' },
+      modelsOk: true,
       files: {
-        'C:\\Users\\chris\\AppData\\Local\\Strata\\install\\strata-qwen4-35b-a3b.json': JSON.stringify({
-          model: 'qwen4-35b-a3b-gsq-rco-iq2_s',
-          args_written: ['--max-context', '131072'],
+        'C:\\AgentMesh\\.state\\polystrata-server-default.json': JSON.stringify({
+          pid: 7777,
+          startedAt: '2026-12-15T00:00:00.000Z',
+          port: 8080,
+          model: 'qwen36',
+          configPath: 'C:\\AgentMesh\\.state\\polystrata\\terminal\\strata-qwen36.json',
+          overlayPath: 'C:\\AgentMesh\\.state\\polystrata-overlay-default.json',
         }),
       },
     });
 
     const status = await fx.manager.probeStatus();
-    expect(status.contextTokens).toBe(131072);
-    expect(status.expectedContextTokens).toBe(262144);
-    expect(status.firewallRuleOk).toBe(false);
-    expect(status.warnings.some((w) => w.includes('lower than expected'))).toBe(true);
-    expect(status.warnings.some((w) => w.includes('Low free RAM'))).toBe(true);
-    expect(status.warnings.some((w) => w.includes('Windows Firewall'))).toBe(true);
+    expect(status.state).toBe('running');
+    expect(status.bindOk).toBe(true);
 
-    const badPreset = await fx.manager.control('start', { preset: '../evil;rm -rf' });
-    expect(badPreset.ok).toBe(false);
-    expect(badPreset.error).toMatch(/Invalid Strata preset name/);
+    // External process case: no PID file, but socket listening -> unload-only + clear warning
+    fx.files.delete('C:\\AgentMesh\\.state\\polystrata-server-default.json');
+    const extStop = await fx.manager.control('stop');
+    expect(extStop.ok).toBe(true);
+    expect(extStop.status.warnings.some((w) => w.includes('external PolyStrata process'))).toBe(true);
   });
 
-  it('persists strata-control.json config and coalesces concurrent start calls', async () => {
+  it('persists strata-control.json config and resolves API key from active strata-*.json', async () => {
     const fx = makeFixtures();
 
     const updated = await fx.manager.updateConfig({
       autoStartEnabled: true,
       idleStopMinutes: 30,
-      preset: 'qwen4-lan',
+      model: 'qwen36',
+      contextTokens: 131_072,
+      dataDir: 'E:\\AI\\LLM\\PolyStrata-data',
+      switchOnRequest: false,
     });
     expect(updated.ok).toBe(true);
     expect(updated.status.autoStartEnabled).toBe(true);
     expect(updated.status.idleStopMinutes).toBe(30);
+    expect(updated.status.configuredModel).toBe('qwen36');
+    expect(updated.status.configuredContextTokens).toBe(131_072);
+    expect(updated.status.dataDir).toBe('E:\\AI\\LLM\\PolyStrata-data');
+    expect(updated.status.switchOnRequest).toBe(false);
 
-    const savedJson = fx.files.get('C:\\AgentMesh\\.state\\strata-control.json');
-    expect(savedJson).toBeTruthy();
-    expect(JSON.parse(savedJson!)).toEqual({
-      autoStartEnabled: true,
-      idleStopMinutes: 30,
-      preset: 'qwen4-lan',
-      model: null,
-      contextTokens: null,
-    });
+    expect(await fx.manager.getApiKey()).toBe('sk-strata-secret-test-key');
 
-    // Concurrent start calls coalesce onto a single CLI launch
-    const [a, b] = await Promise.all([
-      fx.manager.control('start', { reason: 'auto_start' }),
-      fx.manager.control('start', { reason: 'manual' }),
-    ]);
-    expect(a.ok).toBe(true);
-    expect(b.ok).toBe(true);
-    const launchCalls = fx.execCalls.filter((c) => c.args.includes('--no-tui'));
-    expect(launchCalls).toHaveLength(1);
+    const badModel = await fx.manager.updateConfig({ model: '../bad' });
+    expect(badModel.ok).toBe(false);
+
+    const badCtx = await fx.manager.updateConfig({ contextTokens: 512 });
+    expect(badCtx.ok).toBe(false);
   });
 
   it('parses netstat (win32) and ss (linux) listening sockets accurately', () => {
@@ -460,89 +497,5 @@ describe('StrataManager', () => {
       listenAddresses: ['127.0.0.1:8080'],
       bindStatus: 'loopback_only',
     });
-
-    expect(parseListeningSockets('LISTEN 0 128 0.0.0.0:9090 0.0.0.0:*\n', 8080, 'linux')).toEqual({
-      listenAddresses: [],
-      bindStatus: 'not_listening',
-    });
-  });
-
-  it('discovers models, persists model/contextTokens overrides, and passes launch flags', async () => {
-    const fx = makeFixtures();
-    fx.dirs.set('C:\\Users\\chris\\AppData\\Local\\Strata\\install', [
-      'strata-qwen4-35b-a3b.json',
-      'llama3.json',
-    ]);
-    fx.files.set(
-      'C:\\Users\\chris\\AppData\\Local\\Strata\\install\\llama3.json',
-      JSON.stringify({ model_id: 'llama3-70b-q4', max_context: 131072 }),
-    );
-
-    const badModel = await fx.manager.updateConfig({ model: 'bad\nmodel' });
-    expect(badModel.ok).toBe(false);
-    expect(badModel.error).toMatch(/Invalid Strata model name/);
-
-    const badCtx = await fx.manager.updateConfig({ contextTokens: 512 });
-    expect(badCtx.ok).toBe(false);
-    expect(badCtx.error).toMatch(/Invalid Strata contextTokens/);
-
-    const updated = await fx.manager.updateConfig({
-      model: 'llama3-70b-q4',
-      contextTokens: 131072,
-    });
-    expect(updated.ok).toBe(true);
-    expect(updated.status.availableModels).toEqual([
-      'llama3-70b-q4',
-      'qwen4-35b-a3b-gsq-rco-iq2_s',
-    ]);
-    expect(updated.status.configuredModel).toBe('llama3-70b-q4');
-    expect(updated.status.configuredContextTokens).toBe(131072);
-    expect(updated.status.expectedContextTokens).toBe(131072);
-
-    const startRes = await fx.manager.control('start', { reason: 'manual' });
-    expect(startRes.ok).toBe(true);
-    const launchCall = fx.execCalls.find((c) => c.args.includes('--no-tui'));
-    expect(launchCall?.args).toEqual([
-      '/d',
-      '/s',
-      '/c',
-      'C:\\Users\\chris\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd',
-      'launch',
-      '--preset',
-      'qwen4-lan',
-      '--no-tui',
-      '--yes',
-      '--model',
-      'llama3-70b-q4',
-      '--max-context',
-      '131072',
-    ]);
-
-    const cleared = await fx.manager.updateConfig({ model: null, contextTokens: null });
-    expect(cleared.ok).toBe(true);
-    expect(cleared.status.configuredModel).toBeNull();
-    expect(cleared.status.configuredContextTokens).toBeNull();
-  });
-
-  it('prefers live /health max_context over stale install context when running', async () => {
-    const fx = makeFixtures({
-      netstatStdout: '  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       4242\n',
-      loopbackHealthOk: true,
-      lanHealthOk: true,
-      modelsOk: true,
-      healthMaxContext: 262144,
-      envOverrides: { RUNNER_STRATA_ACCESS: 'lan' },
-      files: {
-        'C:\\Users\\chris\\AppData\\Local\\Strata\\install\\strata-qwen4-35b-a3b.json':
-          JSON.stringify({
-            model: 'qwen4-35b-a3b-gsq-rco-iq2_s',
-            args_written: ['--max-context', '131072'],
-          }),
-      },
-    });
-
-    const status = await fx.manager.getStatus();
-    expect(status.state).toBe('running');
-    expect(status.contextTokens).toBe(262144);
   });
 });

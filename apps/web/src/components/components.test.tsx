@@ -2247,6 +2247,8 @@ describe('UI component render checks', () => {
         connectedAt: '2026-12-01T00:00:00.000Z',
         lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
         diskFreeMb: 12_288,
+        gpuInference: false,
+        gpus: [],
         strataInstances: [],
       },
       {
@@ -2266,6 +2268,8 @@ describe('UI component render checks', () => {
         connectedAt: '2026-12-01T00:00:00.000Z',
         lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
         diskFreeMb: 800,
+        gpuInference: false,
+        gpus: [],
         strataInstances: [],
       },
     ];
@@ -2367,6 +2371,8 @@ describe('UI component render checks', () => {
         activeTurnIds: [],
         connectedAt: '2026-12-01T00:00:00.000Z',
         lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+        gpuInference: false,
+        gpus: [],
         strataInstances: [],
       },
       {
@@ -2384,6 +2390,8 @@ describe('UI component render checks', () => {
         activeTurnIds: [],
         connectedAt: '2026-12-01T00:00:00.000Z',
         lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+        gpuInference: false,
+        gpus: [],
         strataInstances: [],
       },
       {
@@ -2401,6 +2409,8 @@ describe('UI component render checks', () => {
         activeTurnIds: [],
         connectedAt: '2026-12-01T00:00:00.000Z',
         lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+        gpuInference: true,
+        gpus: [],
         strataInstances: [],
       },
     ];
@@ -2439,6 +2449,8 @@ describe('UI component render checks', () => {
             activeTurnIds: [],
             connectedAt: '2026-12-01T00:00:00.000Z',
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+            gpuInference: false,
+            gpus: [],
             strataInstances: [],
           },
         ]}
@@ -2572,6 +2584,8 @@ describe('UI component render checks', () => {
             activeTurnIds: [],
             connectedAt: '2026-12-01T00:00:00.000Z',
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+            gpuInference: false,
+            gpus: [],
             strataInstances: [],
           },
           {
@@ -2589,6 +2603,8 @@ describe('UI component render checks', () => {
             activeTurnIds: [],
             connectedAt: '2026-12-01T00:00:00.000Z',
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+            gpuInference: false,
+            gpus: [],
             strataInstances: [],
           },
         ]}
@@ -2646,6 +2662,8 @@ describe('UI component render checks', () => {
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
             selfUpdateSupported: true,
             desktopLocked: true,
+            gpuInference: false,
+            gpus: [],
             strataInstances: [],
           },
           {
@@ -2665,6 +2683,8 @@ describe('UI component render checks', () => {
             connectedAt: '2026-12-01T00:00:00.000Z',
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
             selfUpdateSupported: true,
+            gpuInference: false,
+            gpus: [],
             strataInstances: [],
             updateStatus: {
               state: 'downloading',
@@ -2690,6 +2710,8 @@ describe('UI component render checks', () => {
             connectedAt: '2026-12-01T00:00:00.000Z',
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
             selfUpdateSupported: true,
+            gpuInference: false,
+            gpus: [],
             strataInstances: [],
             updateStatus: {
               state: 'failed',
@@ -2741,6 +2763,8 @@ describe('UI component render checks', () => {
             connectedAt: '2026-12-01T00:00:00.000Z',
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
             selfUpdateSupported: true,
+            gpuInference: false,
+            gpus: [],
             strataInstances: [],
           },
         ]}
@@ -2774,6 +2798,8 @@ describe('UI component render checks', () => {
             connectedAt: '2026-12-01T00:00:00.000Z',
             lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
             selfUpdateSupported: true,
+            gpuInference: false,
+            gpus: [],
             strataInstances: [],
           },
         ]}
@@ -2954,9 +2980,14 @@ describe('UI component render checks', () => {
       activeTurnIds: [],
       connectedAt: '2026-12-10T00:00:00.000Z',
       lastHeartbeatAt: '2026-12-10T00:00:00.000Z',
+      gpuInference: true,
+      gpus: [],
       strataInstances: [],
       strata: {
         installed: true,
+        managed: true,
+        gpuEligible: true,
+        installedModels: [],
         state: 'misconfigured' as const,
         preset: 'qwen4-lan',
         availablePresets: ['qwen4-lan', 'qwen4-local'],
@@ -2998,6 +3029,8 @@ describe('UI component render checks', () => {
       activeTurnIds: [],
       connectedAt: '2026-12-10T00:00:00.000Z',
       lastHeartbeatAt: '2026-12-10T00:00:00.000Z',
+      gpuInference: false,
+      gpus: [],
       strataInstances: [],
       strata: null,
     };
@@ -3144,9 +3177,13 @@ describe('UI component render checks', () => {
     );
     expect(detailHtml).toContain('Qwen4 35B');
     expect(detailHtml).toContain('qwen4-35b-a3b');
+    expect(detailHtml).toContain('Installed Models');
+    expect(detailHtml).toContain('Install Model from PolyStrata Catalog');
     expect(detailHtml).toContain('Instance Settings');
     expect(detailHtml).toContain('Default Model');
+    expect(detailHtml).toContain('Model Data Directory');
     expect(detailHtml).toContain('Default Context Window');
+    expect(detailHtml).toContain('Switch model on request');
     expect(detailHtml).toContain('Save &amp; Restart');
     expect(overviewHtml).toContain('role="button"');
 
@@ -3181,6 +3218,75 @@ describe('UI component render checks', () => {
     expect(idleDetailHtml).toContain('0%');
     expect(idleDetailHtml).toContain('0k / 256k');
     expect(idleDetailHtml).not.toContain('100%');
+
+    // Uninstalled GPU-eligible runner renders Set Up PolyStrata card + live bootstrap progress
+    const uninstalledHtml = renderToStaticMarkup(
+      <StrataFleetOverview
+        instances={[
+          {
+            ...fleetInstance,
+            installed: false,
+            gpuEligible: true,
+            state: 'uninstalled',
+            installedModels: [],
+            activeJob: {
+              jobId: 'job-boot-1',
+              kind: 'bootstrap',
+              state: 'running',
+              stepTitle: 'Creating PolyStrata virtual environment',
+              startedAt: '2026-12-15T00:00:00.000Z',
+              updatedAt: '2026-12-15T00:00:01.000Z',
+            },
+          },
+        ]}
+        loading={false}
+        error={null}
+        latestSampleFor={() => undefined}
+        latestRequestFor={() => undefined}
+        onControl={vi.fn(async () => {})}
+        onUpdateConfig={vi.fn(async () => {})}
+        onSelect={vi.fn()}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+    expect(uninstalledHtml).toContain('Not Installed');
+    expect(uninstalledHtml).toContain('Install PolyStrata');
+    expect(uninstalledHtml).toContain('Creating PolyStrata virtual environment');
+
+    // RunnersPanel workload selector, GPU badges, and .env snippet
+    const gpuRunnerHtml = renderToStaticMarkup(
+      <RunnersPanel
+        runners={[
+          {
+            ...strataRunner,
+            gpuInference: true,
+            gpuInferenceSource: 'token',
+            gpus: [{ vendor: 'nvidia', name: 'NVIDIA GeForce RTX 3060 Ti', vramMb: 8192 }],
+          },
+        ]}
+        onCreateRunnerToken={vi.fn(async () => ({
+          runnerToken: {
+            id: 'rtok_gpu',
+            name: 'chris-desktop',
+            tokenPrefix: 'amr_gpu…',
+            gpuInference: true,
+            agentExecution: true,
+            createdAt: '2026-12-15T00:00:00.000Z',
+          },
+          token: 'amr_gpu_secret',
+        }))}
+        initialRevealedToken={{
+          name: 'chris-desktop',
+          token: 'amr_gpu_secret',
+          workloadMode: 'both',
+        }}
+      />,
+    );
+    expect(gpuRunnerHtml).toContain('GPU + Projects');
+    expect(gpuRunnerHtml).toContain('NVIDIA GeForce RTX 3060 Ti');
+    expect(gpuRunnerHtml).toContain('RUNNER_WORKLOAD_MODE=both');
+    expect(gpuRunnerHtml).toContain('RUNNER_STRATA_DATA_DIR=E:\\AI\\LLM\\PolyStrata-data');
+    expect(gpuRunnerHtml).toContain('New runner workload mode');
   });
 });
 
@@ -3581,6 +3687,9 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
       <StrataMonitorDetail
         instance={{
           installed: true,
+          managed: true,
+          gpuEligible: true,
+          installedModels: [],
           runnerId: 'r1',
           hostname: 'host',
           instanceId: 'default',
@@ -3729,6 +3838,8 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
         activeTurnIds: [],
         connectedAt: '2026-12-11T14:00:00.000Z',
         lastHeartbeatAt: '2026-12-11T14:00:00.000Z',
+        gpuInference: false,
+        gpus: [],
         strataInstances: [],
       },
       {
@@ -3746,6 +3857,8 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
         activeTurnIds: [],
         connectedAt: '2026-12-11T14:00:00.000Z',
         lastHeartbeatAt: '2026-12-11T14:00:00.000Z',
+        gpuInference: false,
+        gpus: [],
         strataInstances: [],
       },
     ];

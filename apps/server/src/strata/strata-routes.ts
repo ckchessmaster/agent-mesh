@@ -1,9 +1,32 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { ServerResponse } from 'node:http';
-import { StrataControlInputSchema, UpdateRunnerStrataConfigInputSchema } from '@agentmesh/shared';
+import {
+  StrataControlInputSchema,
+  UpdateRunnerStrataConfigInputSchema,
+} from '@agentmesh/shared';
+import { z } from 'zod';
 import type { RunnerHub } from '../runner/runner-hub.js';
 import { verifyStrataProxyToken } from './strata-proxy-token.js';
 import type { StrataTelemetryStore } from './strata-telemetry-store.js';
+
+const InstallModelBodySchema = z.object({
+  family: z.string().trim().min(1).max(128),
+  model: z.string().trim().min(1).max(256),
+  contextTokens: z.number().int().min(1024).max(2_097_152).optional(),
+  vision: z.enum(['yes', 'no', 'gpu', 'cpu']).optional(),
+  kv: z.string().trim().min(1).max(32).optional(),
+  dataDir: z.string().trim().min(1).max(512).optional(),
+  gpu: z.number().int().nonnegative().optional(),
+  gpus: z.string().trim().min(1).max(128).optional(),
+});
+
+const SwitchModelBodySchema = z.object({
+  model: z.string().trim().min(1).max(256),
+});
+
+const CancelJobBodySchema = z.object({
+  jobId: z.string().min(1).optional(),
+});
 
 export const RUNNER_STRATA_PROXY_PUBLIC_PATH = '/api/strata/proxy';
 export const STRATA_STREAM_PATH = '/api/strata/stream';
@@ -79,6 +102,7 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
           instanceId: request.params.instanceId,
           action: parsed.action,
           preset: parsed.preset,
+          model: parsed.model,
           reason: 'manual',
         });
         return {
@@ -113,6 +137,8 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
           preset: parsed.preset,
           model: parsed.model,
           contextTokens: parsed.contextTokens,
+          dataDir: parsed.dataDir,
+          switchOnRequest: parsed.switchOnRequest,
         });
         if (!result.ok) {
           return reply.code(400).send({
@@ -138,6 +164,168 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
     '/api/strata/:runnerId/:instanceId/metrics',
     async (request) => {
       return deps.telemetryStore.getSnapshot(request.params.runnerId, request.params.instanceId);
+    },
+  );
+
+  app.get<{ Params: { runnerId: string; instanceId: string } }>(
+    '/api/strata/:runnerId/:instanceId/catalog',
+    async (request, reply) => {
+      try {
+        const res = await deps.runnerHub.requestStrataCatalog({
+          runnerId: request.params.runnerId,
+          instanceId: request.params.instanceId,
+        });
+        return {
+          ok: res.ok,
+          families: res.families,
+          defaultDataDir: res.defaultDataDir ?? null,
+          diskFreeByPath: res.diskFreeByPath,
+          gpus: res.gpus,
+          ...(res.error ? { error: res.error } : {}),
+        };
+      } catch (err) {
+        const statusCode =
+          typeof (err as { httpStatus?: unknown }).httpStatus === 'number'
+            ? (err as { httpStatus: number }).httpStatus
+            : 500;
+        return reply.code(statusCode).send({
+          error: (err as { code?: string }).code ?? 'strata_catalog_failed',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+  );
+
+  app.post<{ Params: { runnerId: string; instanceId: string } }>(
+    '/api/strata/:runnerId/:instanceId/models/install',
+    async (request, reply) => {
+      const parsed = InstallModelBodySchema.parse(request.body ?? {});
+      try {
+        const res = await deps.runnerHub.installStrataModel({
+          runnerId: request.params.runnerId,
+          instanceId: request.params.instanceId,
+          ...parsed,
+        });
+        if (!res.ok) {
+          return reply.code(400).send({
+            error: 'strata_install_failed',
+            message: res.error ?? 'Failed to start PolyStrata model install',
+            ...(res.job ? { job: res.job } : {}),
+          });
+        }
+        return {
+          ok: true,
+          job: res.job ?? null,
+          ...(res.strata ? { strata: res.strata } : {}),
+        };
+      } catch (err) {
+        const statusCode =
+          typeof (err as { httpStatus?: unknown }).httpStatus === 'number'
+            ? (err as { httpStatus: number }).httpStatus
+            : 500;
+        return reply.code(statusCode).send({
+          error: (err as { code?: string }).code ?? 'strata_install_failed',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+  );
+
+  app.delete<{
+    Params: { runnerId: string; instanceId: string; model: string };
+    Querystring: { deleteFiles?: string };
+  }>(
+    '/api/strata/:runnerId/:instanceId/models/:model',
+    async (request, reply) => {
+      const deleteFiles =
+        request.query?.deleteFiles === 'true' || request.query?.deleteFiles === '1';
+      try {
+        const res = await deps.runnerHub.removeStrataModel({
+          runnerId: request.params.runnerId,
+          instanceId: request.params.instanceId,
+          model: request.params.model,
+          deleteFiles,
+        });
+        if (!res.ok) {
+          return reply.code(400).send({
+            error: 'strata_remove_failed',
+            message: res.error ?? 'Failed to remove PolyStrata model',
+          });
+        }
+        return {
+          ok: true,
+          ...(res.strata ? { strata: res.strata } : {}),
+        };
+      } catch (err) {
+        const statusCode =
+          typeof (err as { httpStatus?: unknown }).httpStatus === 'number'
+            ? (err as { httpStatus: number }).httpStatus
+            : 500;
+        return reply.code(statusCode).send({
+          error: (err as { code?: string }).code ?? 'strata_remove_failed',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+  );
+
+  app.post<{ Params: { runnerId: string; instanceId: string } }>(
+    '/api/strata/:runnerId/:instanceId/models/switch',
+    async (request, reply) => {
+      const parsed = SwitchModelBodySchema.parse(request.body ?? {});
+      try {
+        const result = await deps.runnerHub.controlStrata({
+          runnerId: request.params.runnerId,
+          instanceId: request.params.instanceId,
+          action: 'switch_model',
+          model: parsed.model,
+          reason: 'manual',
+        });
+        return {
+          ok: result.ok,
+          runner: result.runner,
+          strata: result.strata,
+          ...(result.error ? { error: result.error } : {}),
+        };
+      } catch (err) {
+        const statusCode =
+          typeof (err as { httpStatus?: unknown }).httpStatus === 'number'
+            ? (err as { httpStatus: number }).httpStatus
+            : 500;
+        return reply.code(statusCode).send({
+          error: (err as { code?: string }).code ?? 'strata_switch_failed',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+  );
+
+  app.post<{ Params: { runnerId: string; instanceId: string } }>(
+    '/api/strata/:runnerId/:instanceId/jobs/cancel',
+    async (request, reply) => {
+      const parsed = CancelJobBodySchema.parse(request.body ?? {});
+      try {
+        const res = await deps.runnerHub.cancelStrataJob({
+          runnerId: request.params.runnerId,
+          instanceId: request.params.instanceId,
+          jobId: parsed.jobId,
+        });
+        return {
+          ok: res.ok,
+          job: res.job ?? null,
+          ...(res.strata ? { strata: res.strata } : {}),
+          ...(res.error ? { error: res.error } : {}),
+        };
+      } catch (err) {
+        const statusCode =
+          typeof (err as { httpStatus?: unknown }).httpStatus === 'number'
+            ? (err as { httpStatus: number }).httpStatus
+            : 500;
+        return reply.code(statusCode).send({
+          error: (err as { code?: string }).code ?? 'strata_cancel_failed',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
     },
   );
 

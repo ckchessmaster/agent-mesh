@@ -1,0 +1,825 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fsSync from 'node:fs';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type {
+  RunnerGpuInfo,
+  StrataCatalogFamily,
+  StrataCatalogModel,
+  StrataDiskFreeEntry,
+  StrataInstallJobStatus,
+} from '@agentmesh/shared';
+import {
+  execInProcessGroup,
+  killProcessTree,
+  type ExecInProcessGroupResult,
+} from '../process/kill-tree.js';
+import { detectHostGpus } from './gpu-detect.js';
+import type { PolyStrataBootstrap } from './polystrata-bootstrap.js';
+
+export interface InstallModelParams {
+  family: string;
+  model: string;
+  contextTokens?: number;
+  vision?: 'yes' | 'no' | 'gpu' | 'cpu';
+  kv?: string;
+  dataDir?: string;
+  gpu?: number;
+  gpus?: string;
+  port?: number;
+  host?: string;
+}
+
+export interface RemoveModelParams {
+  model: string;
+  deleteFiles?: boolean;
+  dataDir?: string;
+}
+
+export interface PolyStrataInstallerOptions {
+  bootstrap: PolyStrataBootstrap;
+  polystrataDir: string;
+  stateRoot: string;
+  defaultDataDir: string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  execImpl?: (
+    command: string,
+    args: readonly string[],
+    options?: { timeoutMs?: number; cwd?: string; env?: NodeJS.ProcessEnv },
+  ) => Promise<ExecInProcessGroupResult>;
+  spawnImpl?: typeof spawn;
+  killTreeImpl?: typeof killProcessTree;
+  fileExistsImpl?: (filePath: string) => Promise<boolean>;
+  readFileImpl?: (filePath: string) => Promise<string>;
+  appendFileImpl?: (filePath: string, content: string) => Promise<void>;
+  readDirImpl?: (dirPath: string) => Promise<string[]>;
+  mkdirImpl?: (dirPath: string) => Promise<void>;
+  rmImpl?: (targetPath: string, opts?: { recursive?: boolean; force?: boolean }) => Promise<void>;
+  statfsImpl?: (targetPath: string) => Promise<{ bavail: number; bsize: number }>;
+  detectGpusImpl?: () => Promise<RunnerGpuInfo[]>;
+  nowImpl?: () => Date;
+  progressThrottleMs?: number;
+}
+
+const SAFE_MODEL_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/;
+const SAFE_FAMILY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+
+export function isValidPolyStrataModelId(model: string): boolean {
+  if (!model || !SAFE_MODEL_ID_RE.test(model)) return false;
+  if (model.includes('..') || model.includes('/') || model.includes('\\')) return false;
+  return true;
+}
+
+export function isValidPolyStrataFamilyId(family: string): boolean {
+  if (!family || !SAFE_FAMILY_ID_RE.test(family)) return false;
+  if (family.includes('..') || family.includes('/') || family.includes('\\')) return false;
+  return true;
+}
+
+export function isSubpathStrictlyInside(
+  parentDir: string,
+  candidatePath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+  const normParent = pathImpl.resolve(parentDir);
+  const normCandidate = pathImpl.resolve(candidatePath);
+  const compareParent = platform === 'win32' ? normParent.toLowerCase() : normParent;
+  const compareCandidate = platform === 'win32' ? normCandidate.toLowerCase() : normCandidate;
+  const rel = pathImpl.relative(compareParent, compareCandidate);
+  return Boolean(rel && rel !== '.' && !rel.startsWith('..') && !pathImpl.isAbsolute(rel));
+}
+
+function formatContextFlag(tokens: number): string {
+  if (tokens % 1024 === 0) {
+    return `${tokens / 1024}k`;
+  }
+  return String(tokens);
+}
+
+const CATALOG_PROBE_SCRIPT = `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import setup
+families_raw = getattr(setup, "FAMILIES", {})
+models_raw = getattr(setup, "MODELS", {})
+contexts_raw = getattr(setup, "CONTEXTS", {})
+
+out = []
+if isinstance(families_raw, dict):
+    for fid, fmeta in families_raw.items():
+        if not isinstance(fmeta, dict):
+            continue
+        f_models = []
+        raw_m = fmeta.get("models")
+        if isinstance(raw_m, list):
+            for entry in raw_m:
+                if isinstance(entry, str):
+                    m_info = models_raw.get(entry, {}) if isinstance(models_raw, dict) else {}
+                    f_models.append({
+                        "id": entry,
+                        "label": m_info.get("label") or m_info.get("name") or entry,
+                        "quant": m_info.get("quant"),
+                        "downloadGb": m_info.get("download_gb") or m_info.get("size_gb"),
+                        "ramGb": m_info.get("ram_gb") or m_info.get("min_ram_gb"),
+                        "vision": bool(m_info.get("vision", fmeta.get("vision", False))),
+                    })
+                elif isinstance(entry, dict) and entry.get("id"):
+                    f_models.append({
+                        "id": str(entry["id"]),
+                        "label": entry.get("label") or entry.get("name") or str(entry["id"]),
+                        "quant": entry.get("quant"),
+                        "downloadGb": entry.get("download_gb") or entry.get("size_gb"),
+                        "ramGb": entry.get("ram_gb") or entry.get("min_ram_gb"),
+                        "vision": bool(entry.get("vision", fmeta.get("vision", False))),
+                    })
+        elif isinstance(models_raw, dict):
+            for mid, m_info in models_raw.items():
+                if isinstance(m_info, dict) and m_info.get("family") == fid:
+                    f_models.append({
+                        "id": str(mid),
+                        "label": m_info.get("label") or m_info.get("name") or str(mid),
+                        "quant": m_info.get("quant"),
+                        "downloadGb": m_info.get("download_gb") or m_info.get("size_gb"),
+                        "ramGb": m_info.get("ram_gb") or m_info.get("min_ram_gb"),
+                        "vision": bool(m_info.get("vision", fmeta.get("vision", False))),
+                    })
+        ctxs = fmeta.get("contexts") or contexts_raw.get(fid) if isinstance(contexts_raw, dict) else fmeta.get("contexts")
+        ctx_list = [str(c) for c in ctxs] if isinstance(ctxs, (list, tuple)) else ["32k", "128k", "256k"]
+        out.append({
+            "id": str(fid),
+            "name": str(fmeta.get("name") or fmeta.get("title") or fid),
+            "description": fmeta.get("description") or fmeta.get("summary"),
+            "contexts": ctx_list,
+            "defaultContext": fmeta.get("default_context"),
+            "vision": bool(fmeta.get("vision", False)),
+            "models": f_models,
+        })
+print(json.dumps({"families": out}))
+`.trim();
+
+/** Parses one JSONL line emitted by `setup.py --output jsonl` and applies it to `job`. */
+export function applySetupJsonlLine(
+  job: StrataInstallJobStatus,
+  rawLine: string,
+  nowIso: string,
+): { updated: StrataInstallJobStatus; immediate: boolean } {
+  const trimmed = rawLine.trim();
+  if (!trimmed) {
+    return { updated: job, immediate: false };
+  }
+  let event: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { updated: job, immediate: false };
+    }
+    event = parsed as Record<string, unknown>;
+  } catch {
+    // Non-JSON diagnostic line; keep as message without failing
+    return {
+      updated: { ...job, message: trimmed.slice(0, 300), updatedAt: nowIso },
+      immediate: false,
+    };
+  }
+
+  const eventType = typeof event.type === 'string' ? event.type : '';
+  const next: StrataInstallJobStatus = { ...job, updatedAt: nowIso };
+
+  switch (eventType) {
+    case 'step': {
+      next.step = typeof event.step === 'string' ? event.step : next.step;
+      next.stepTitle =
+        typeof event.title === 'string'
+          ? event.title
+          : typeof event.step_title === 'string'
+            ? event.step_title
+            : next.stepTitle;
+      if (typeof event.message === 'string') {
+        next.message = event.message;
+      }
+      return { updated: next, immediate: true };
+    }
+    case 'progress': {
+      if (typeof event.label === 'string') next.progressLabel = event.label;
+      if (typeof event.done_bytes === 'number' && Number.isFinite(event.done_bytes)) {
+        next.doneBytes = Math.max(0, event.done_bytes);
+      }
+      if (typeof event.total_bytes === 'number' && Number.isFinite(event.total_bytes)) {
+        next.totalBytes = Math.max(0, event.total_bytes);
+      }
+      if (typeof event.message === 'string') next.message = event.message;
+      return { updated: next, immediate: false };
+    }
+    case 'ok':
+    case 'warning': {
+      if (typeof event.message === 'string') {
+        next.message = event.message;
+      }
+      return { updated: next, immediate: false };
+    }
+    case 'error': {
+      const msg =
+        typeof event.error === 'string'
+          ? event.error
+          : typeof event.message === 'string'
+            ? event.message
+            : 'PolyStrata setup reported an error';
+      next.error = msg;
+      next.message = msg;
+      if (typeof event.hint === 'string') {
+        next.hint = event.hint;
+      }
+      return { updated: next, immediate: true };
+    }
+    case 'done': {
+      const exitCode = typeof event.exit_code === 'number' ? event.exit_code : 0;
+      if (exitCode === 0) {
+        next.state = 'completed';
+        next.step = 'done';
+        next.stepTitle = next.stepTitle ?? 'Completed';
+      } else {
+        next.state = 'failed';
+        next.error = next.error ?? `setup.py exited with code ${exitCode}`;
+      }
+      if (typeof event.message === 'string') {
+        next.message = event.message;
+      }
+      return { updated: next, immediate: true };
+    }
+    default: {
+      if (typeof event.message === 'string') {
+        next.message = event.message;
+      }
+      return { updated: next, immediate: false };
+    }
+  }
+}
+
+export class PolyStrataInstaller {
+  private readonly bootstrap: PolyStrataBootstrap;
+  private readonly polystrataDir: string;
+  private readonly stateRoot: string;
+  private readonly defaultDataDir: string;
+  private readonly platform: NodeJS.Platform;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly execImpl: NonNullable<PolyStrataInstallerOptions['execImpl']>;
+  private readonly spawnImpl: typeof spawn;
+  private readonly killTreeImpl: typeof killProcessTree;
+  private readonly fileExistsImpl: (filePath: string) => Promise<boolean>;
+  private readonly readFileImpl: (filePath: string) => Promise<string>;
+  private readonly appendFileImpl: (filePath: string, content: string) => Promise<void>;
+  private readonly readDirImpl: (dirPath: string) => Promise<string[]>;
+  private readonly mkdirImpl: (dirPath: string) => Promise<void>;
+  private readonly rmImpl: (targetPath: string, opts?: { recursive?: boolean; force?: boolean }) => Promise<void>;
+  private readonly statfsImpl: (targetPath: string) => Promise<{ bavail: number; bsize: number }>;
+  private readonly detectGpusImpl: () => Promise<RunnerGpuInfo[]>;
+  private readonly nowImpl: () => Date;
+  private readonly progressThrottleMs: number;
+
+  private activeChild: { jobId: string; child: ChildProcess; cancelRequested: boolean } | null = null;
+  private activeJob: StrataInstallJobStatus | null = null;
+
+  constructor(options: PolyStrataInstallerOptions) {
+    this.bootstrap = options.bootstrap;
+    this.polystrataDir = options.polystrataDir;
+    this.stateRoot = options.stateRoot;
+    this.defaultDataDir = options.defaultDataDir;
+    this.platform = options.platform ?? process.platform;
+    this.env = options.env ?? process.env;
+    this.execImpl =
+      options.execImpl ??
+      ((cmd, args, opts) =>
+        execInProcessGroup(cmd, args, {
+          timeoutMs: opts?.timeoutMs ?? 20_000,
+          cwd: opts?.cwd,
+          env: opts?.env,
+          graceMs: 1_500,
+        }));
+    this.spawnImpl = options.spawnImpl ?? spawn;
+    this.killTreeImpl = options.killTreeImpl ?? killProcessTree;
+    this.fileExistsImpl =
+      options.fileExistsImpl ??
+      (async (p) => {
+        try {
+          await fs.access(p, fsSync.constants.F_OK);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    this.readFileImpl = options.readFileImpl ?? ((p) => fs.readFile(p, 'utf8'));
+    this.appendFileImpl =
+      options.appendFileImpl ??
+      (async (p, content) => {
+        await fs.mkdir(path.dirname(p), { recursive: true });
+        await fs.appendFile(p, content, 'utf8');
+      });
+    this.readDirImpl = options.readDirImpl ?? ((d) => fs.readdir(d));
+    this.mkdirImpl =
+      options.mkdirImpl ?? (async (d) => { await fs.mkdir(d, { recursive: true }); });
+    this.rmImpl =
+      options.rmImpl ??
+      (async (p, opts) => {
+        await fs.rm(p, opts);
+      });
+    this.statfsImpl =
+      options.statfsImpl ??
+      (async (p) => {
+        const s = await fs.statfs(p);
+        return { bavail: Number(s.bavail), bsize: Number(s.bsize) };
+      });
+    this.detectGpusImpl =
+      options.detectGpusImpl ?? (() => detectHostGpus({ platform: this.platform }));
+    this.nowImpl = options.nowImpl ?? (() => new Date());
+    this.progressThrottleMs = options.progressThrottleMs ?? 1_000;
+  }
+
+  private get pathApi(): typeof path.posix {
+    return this.platform === 'win32' ? path.win32 : path.posix;
+  }
+
+  private get terminalDir(): string {
+    return this.pathApi.join(this.polystrataDir, 'terminal');
+  }
+
+  private get installLogPath(): string {
+    return this.pathApi.join(this.stateRoot, 'polystrata-install.log');
+  }
+
+  getActiveJob(): StrataInstallJobStatus | null {
+    return this.activeJob;
+  }
+
+  private async listInstalledConfigModelNames(): Promise<Set<string>> {
+    const installed = new Set<string>();
+    try {
+      const entries = await this.readDirImpl(this.terminalDir);
+      for (const entry of entries) {
+        if (
+          entry.startsWith('strata-') &&
+          entry.endsWith('.json') &&
+          !entry.endsWith('.shared-settings.json') &&
+          !entry.endsWith('.bak')
+        ) {
+          installed.add(entry.slice('strata-'.length, -'.json'.length));
+        }
+      }
+    } catch {
+      // terminal dir missing
+    }
+    return installed;
+  }
+
+  private async probeFreeMb(targetPath: string): Promise<number | null> {
+    const candidates = [targetPath, this.pathApi.dirname(targetPath)];
+    for (const candidate of candidates) {
+      try {
+        const stats = await this.statfsImpl(candidate);
+        const bytes = stats.bavail * stats.bsize;
+        if (Number.isFinite(bytes) && bytes >= 0) {
+          return Math.floor(bytes / (1024 * 1024));
+        }
+      } catch {
+        // try parent
+      }
+    }
+    return null;
+  }
+
+  private async collectDiskFreeEntries(dataDir: string): Promise<StrataDiskFreeEntry[]> {
+    const entries: StrataDiskFreeEntry[] = [];
+    const seen = new Set<string>();
+    const candidates = [dataDir, this.stateRoot];
+    if (this.platform === 'win32') {
+      for (const letter of ['C', 'D', 'E', 'F', 'G']) {
+        candidates.push(`${letter}:\\`);
+      }
+    }
+    for (const candidate of candidates) {
+      if (!candidate || seen.has(candidate)) continue;
+      seen.add(candidate);
+      const freeMb = await this.probeFreeMb(candidate);
+      if (freeMb !== null) {
+        entries.push({ path: candidate, freeMb });
+      }
+    }
+    return entries;
+  }
+
+  async getCatalog(options: { dataDir?: string } = {}): Promise<{
+    ok: boolean;
+    families: StrataCatalogFamily[];
+    defaultDataDir: string;
+    diskFreeByPath: StrataDiskFreeEntry[];
+    gpus: RunnerGpuInfo[];
+    error?: string;
+  }> {
+    const dataDir = options.dataDir?.trim() || this.defaultDataDir;
+    const [gpus, diskFreeByPath, installedSet] = await Promise.all([
+      this.detectGpusImpl().catch(() => []),
+      this.collectDiskFreeEntries(dataDir),
+      this.listInstalledConfigModelNames(),
+    ]);
+
+    const venvPython = await this.bootstrap.resolveVenvPython();
+    if (!venvPython || !(await this.fileExistsImpl(this.bootstrap.setupPyPath))) {
+      return {
+        ok: false,
+        families: [],
+        defaultDataDir: dataDir,
+        diskFreeByPath,
+        gpus,
+        error: 'PolyStrata is not installed on this runner yet',
+      };
+    }
+
+    try {
+      const res = await this.execImpl(
+        venvPython,
+        ['-c', CATALOG_PROBE_SCRIPT, this.terminalDir],
+        {
+          timeoutMs: 15_000,
+          cwd: this.terminalDir,
+          env: {
+            ...this.env,
+            PYTHONUTF8: '1',
+            PYTHONIOENCODING: 'utf-8',
+          },
+        },
+      );
+      if (res.exitCode !== 0 || res.timedOut) {
+        return {
+          ok: false,
+          families: [],
+          defaultDataDir: dataDir,
+          diskFreeByPath,
+          gpus,
+          error: (res.stderr || res.stdout || `Catalog probe exited with ${res.exitCode}`).trim(),
+        };
+      }
+
+      const parsed = JSON.parse(res.stdout.trim()) as { families?: unknown[] };
+      const families: StrataCatalogFamily[] = [];
+      for (const rawFam of parsed.families ?? []) {
+        if (!rawFam || typeof rawFam !== 'object') continue;
+        const f = rawFam as Record<string, unknown>;
+        const fid = typeof f.id === 'string' ? f.id : '';
+        if (!fid) continue;
+        const models: StrataCatalogModel[] = [];
+        for (const rawModel of Array.isArray(f.models) ? f.models : []) {
+          if (!rawModel || typeof rawModel !== 'object') continue;
+          const m = rawModel as Record<string, unknown>;
+          const mid = typeof m.id === 'string' ? m.id : '';
+          if (!mid) continue;
+          models.push({
+            id: mid,
+            ...(typeof m.label === 'string' ? { label: m.label } : {}),
+            ...(typeof m.quant === 'string' || m.quant === null ? { quant: m.quant as string | null } : {}),
+            ...(typeof m.downloadGb === 'number' ? { downloadGb: m.downloadGb } : {}),
+            ...(typeof m.ramGb === 'number' ? { ramGb: m.ramGb } : {}),
+            vision: Boolean(m.vision),
+            installed: installedSet.has(mid),
+          });
+        }
+        families.push({
+          id: fid,
+          name: typeof f.name === 'string' && f.name ? f.name : fid,
+          ...(typeof f.description === 'string' ? { description: f.description } : {}),
+          contexts: Array.isArray(f.contexts)
+            ? f.contexts.filter((c): c is string => typeof c === 'string')
+            : [],
+          ...(typeof f.defaultContext === 'string' ? { defaultContext: f.defaultContext } : {}),
+          vision: Boolean(f.vision),
+          models,
+        });
+      }
+
+      return {
+        ok: true,
+        families,
+        defaultDataDir: dataDir,
+        diskFreeByPath,
+        gpus,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        families: [],
+        defaultDataDir: dataDir,
+        diskFreeByPath,
+        gpus,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async cancelActiveJob(jobId?: string): Promise<{ ok: boolean; job: StrataInstallJobStatus | null; error?: string }> {
+    const active = this.activeChild;
+    if (!active) {
+      return { ok: false, job: this.activeJob, error: 'No active PolyStrata install job' };
+    }
+    if (jobId && active.jobId !== jobId) {
+      return { ok: false, job: this.activeJob, error: `Job "${jobId}" is not currently active` };
+    }
+    active.cancelRequested = true;
+    const pid = active.child.pid;
+    if (pid) {
+      await this.killTreeImpl(pid, { graceMs: 2_000 }).catch(() => undefined);
+    } else {
+      try {
+        active.child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+    if (this.activeJob && this.activeJob.jobId === active.jobId) {
+      this.activeJob = {
+        ...this.activeJob,
+        state: 'cancelled',
+        message: 'Installation cancelled by user.',
+        updatedAt: this.nowImpl().toISOString(),
+      };
+    }
+    return { ok: true, job: this.activeJob };
+  }
+
+  async installModel(
+    params: InstallModelParams,
+    onProgress?: (job: StrataInstallJobStatus) => void,
+  ): Promise<StrataInstallJobStatus> {
+    if (this.activeChild) {
+      throw new Error('Another PolyStrata installation job is already running');
+    }
+    if (!isValidPolyStrataFamilyId(params.family)) {
+      throw new Error(`Invalid PolyStrata model family "${params.family}"`);
+    }
+    if (!isValidPolyStrataModelId(params.model)) {
+      throw new Error(`Invalid PolyStrata model name "${params.model}"`);
+    }
+
+    const venvPython = await this.bootstrap.resolveVenvPython();
+    if (!venvPython || !(await this.fileExistsImpl(this.bootstrap.setupPyPath))) {
+      throw new Error('PolyStrata is not bootstrapped yet. Run Bootstrap first.');
+    }
+
+    const dataDir = params.dataDir?.trim() || this.defaultDataDir;
+    await this.mkdirImpl(dataDir);
+
+    const args = [
+      this.bootstrap.setupPyPath,
+      '--setup',
+      '--yes',
+      '--no-start',
+      '--output',
+      'jsonl',
+      '--family',
+      params.family,
+      '--model',
+      params.model,
+      '--data-dir',
+      dataDir,
+    ];
+    if (params.contextTokens !== undefined) {
+      args.push('--context', formatContextFlag(params.contextTokens));
+    }
+    if (params.vision !== undefined) {
+      args.push('--vision', params.vision);
+    }
+    if (params.kv !== undefined && params.kv.trim()) {
+      args.push('--kv', params.kv.trim());
+    }
+    if (params.port !== undefined) {
+      args.push('--port', String(params.port));
+    }
+    if (params.host !== undefined && params.host.trim()) {
+      args.push('--host', params.host.trim());
+    }
+    if (params.gpu !== undefined) {
+      args.push('--gpu', String(params.gpu));
+    }
+    if (params.gpus !== undefined && params.gpus.trim()) {
+      args.push('--gpus', params.gpus.trim());
+    }
+
+    const startedAt = this.nowImpl().toISOString();
+    const jobId = randomUUID();
+    let currentJob: StrataInstallJobStatus = {
+      jobId,
+      kind: 'install_model',
+      state: 'running',
+      family: params.family,
+      model: params.model,
+      step: 'starting',
+      stepTitle: `Installing ${params.model}`,
+      message: `Preparing installation in ${dataDir}…`,
+      startedAt,
+      updatedAt: startedAt,
+    };
+    this.activeJob = currentJob;
+    onProgress?.(currentJob);
+
+    let lastEmittedMs = Date.now();
+    const emit = (next: StrataInstallJobStatus, immediate: boolean) => {
+      currentJob = next;
+      this.activeJob = next;
+      const nowMs = Date.now();
+      if (immediate || nowMs - lastEmittedMs >= this.progressThrottleMs) {
+        lastEmittedMs = nowMs;
+        onProgress?.(next);
+      }
+    };
+
+    const child = this.spawnImpl(venvPython, args, {
+      cwd: this.terminalDir,
+      env: {
+        ...this.env,
+        PYTHONUTF8: '1',
+        PYTHONIOENCODING: 'utf-8',
+        PYTHONUNBUFFERED: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    const activeRecord = { jobId, child, cancelRequested: false };
+    this.activeChild = activeRecord;
+
+    let stdoutBuffer = '';
+    const stderrChunks: string[] = [];
+
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      stdoutBuffer += text;
+      let newlineIdx = stdoutBuffer.indexOf('\n');
+      while (newlineIdx >= 0) {
+        const line = stdoutBuffer.slice(0, newlineIdx);
+        stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
+        const { updated, immediate } = applySetupJsonlLine(
+          currentJob,
+          line,
+          this.nowImpl().toISOString(),
+        );
+        emit(updated, immediate);
+        newlineIdx = stdoutBuffer.indexOf('\n');
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      stderrChunks.push(text);
+      void this.appendFileImpl(this.installLogPath, text).catch(() => undefined);
+    });
+
+    const exitCode = await new Promise<number>((resolve, reject) => {
+      child.once('error', (err) => reject(err));
+      child.once('close', (code) => resolve(code ?? 1));
+    }).finally(() => {
+      if (this.activeChild?.jobId === jobId) {
+        this.activeChild = null;
+      }
+    });
+
+    if (stdoutBuffer.trim()) {
+      const { updated } = applySetupJsonlLine(
+        currentJob,
+        stdoutBuffer,
+        this.nowImpl().toISOString(),
+      );
+      currentJob = updated;
+    }
+
+    const nowIso = this.nowImpl().toISOString();
+    if (activeRecord.cancelRequested) {
+      currentJob = {
+        ...currentJob,
+        state: 'cancelled',
+        message: 'Installation cancelled.',
+        updatedAt: nowIso,
+      };
+    } else if (exitCode === 0 && currentJob.state !== 'failed') {
+      currentJob = {
+        ...currentJob,
+        state: 'completed',
+        step: 'done',
+        stepTitle: 'Model installed',
+        message: `Model ${params.model} installed successfully.`,
+        updatedAt: nowIso,
+      };
+    } else {
+      const stderrSummary = stderrChunks.join('').trim().split(/\r?\n/).slice(-3).join(' | ');
+      const errMsg = currentJob.error ?? (stderrSummary || `setup.py exited with code ${exitCode}`);
+      currentJob = {
+        ...currentJob,
+        state: 'failed',
+        error: errMsg,
+        message: errMsg,
+        updatedAt: nowIso,
+      };
+    }
+
+    this.activeJob = currentJob;
+    onProgress?.(currentJob);
+    return currentJob;
+  }
+
+  async removeModel(params: RemoveModelParams): Promise<{
+    ok: boolean;
+    removedConfigFiles: string[];
+    removedDataDirs: string[];
+    error?: string;
+  }> {
+    if (!isValidPolyStrataModelId(params.model)) {
+      return {
+        ok: false,
+        removedConfigFiles: [],
+        removedDataDirs: [],
+        error: `Invalid model name "${params.model}"`,
+      };
+    }
+
+    const configName = `strata-${params.model}.json`;
+    const configPath = this.pathApi.join(this.terminalDir, configName);
+    const dataDir = params.dataDir?.trim() || this.defaultDataDir;
+
+    let parsedConfig: Record<string, unknown> | null = null;
+    try {
+      const raw = await this.readFileImpl(configPath);
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        parsedConfig = obj as Record<string, unknown>;
+      }
+    } catch {
+      // Config may already be missing or partial
+    }
+
+    const candidateFiles = [
+      configPath,
+      `${configPath}.bak`,
+      this.pathApi.join(this.terminalDir, `strata-${params.model}.shared-settings.json`),
+      this.pathApi.join(this.terminalDir, `run-${params.model}.bat`),
+      this.pathApi.join(this.terminalDir, `run-${params.model}.sh`),
+      this.pathApi.join(this.terminalDir, `strata-${params.model}.log`),
+    ];
+
+    const removedConfigFiles: string[] = [];
+    for (const file of candidateFiles) {
+      if (await this.fileExistsImpl(file)) {
+        await this.rmImpl(file, { force: true });
+        removedConfigFiles.push(file);
+      }
+    }
+
+    const removedDataDirs: string[] = [];
+    if (params.deleteFiles && parsedConfig) {
+      const candidateWeightPaths = new Set<string>();
+      for (const key of ['model_path', 'model_dir', 'pack_dir', 'weights_dir'] as const) {
+        const val = parsedConfig[key];
+        if (typeof val === 'string' && val.trim()) {
+          candidateWeightPaths.add(val.trim());
+        }
+      }
+      const args = Array.isArray(parsedConfig.args)
+        ? parsedConfig.args.filter((v): v is string => typeof v === 'string')
+        : typeof parsedConfig.args === 'string'
+          ? parsedConfig.args.trim().split(/\s+/)
+          : [];
+      for (let i = 0; i < args.length; i += 1) {
+        if ((args[i] === '--model' || args[i] === '-m') && i + 1 < args.length) {
+          const val = args[i + 1]!;
+          if (val.includes('/') || val.includes('\\')) {
+            candidateWeightPaths.add(this.pathApi.dirname(val));
+          }
+        }
+      }
+
+      const allowedRoots = [
+        this.pathApi.join(dataDir, 'models'),
+        this.pathApi.join(dataDir, 'packs'),
+      ];
+
+      for (const candidate of candidateWeightPaths) {
+        const resolved = this.pathApi.resolve(candidate);
+        const isSafe = allowedRoots.some((root) =>
+          isSubpathStrictlyInside(root, resolved, this.platform),
+        );
+        if (!isSafe) {
+          return {
+            ok: false,
+            removedConfigFiles,
+            removedDataDirs,
+            error: `Refusing to delete weight path outside ${dataDir}/models or ${dataDir}/packs: ${resolved}`,
+          };
+        }
+        if (await this.fileExistsImpl(resolved)) {
+          await this.rmImpl(resolved, { recursive: true, force: true });
+          removedDataDirs.push(resolved);
+        }
+      }
+    }
+
+    return { ok: true, removedConfigFiles, removedDataDirs };
+  }
+}

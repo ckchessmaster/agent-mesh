@@ -157,39 +157,66 @@ describe('loadRunnerConfig', () => {
     );
   });
 
-  it('parses RUNNER_STRATA_* config defaults and overrides', () => {
+  it('parses RUNNER_STRATA_* and RUNNER_WORKLOAD_MODE config defaults and overrides', () => {
     const defaults = loadRunnerConfig({});
+    expect(defaults.workloadMode).toBe('auto');
+    expect(defaults.agentExecution).toBe(true);
+    expect(defaults.gpuInference).toBeUndefined();
     expect(defaults.strata).toEqual({
+      polystrataDir: '/workspaces/.state/polystrata',
+      polystrataRepo: 'https://github.com/simplexai-labs/PolyStrata.git',
+      polystrataRef: 'main',
+      dataDir: '/workspaces/.state/polystrata-data',
       expectedAccess: 'local',
       autoStartDefault: false,
       idleStopMinutesDefault: 0,
-      startTimeoutMs: 120_000,
+      startTimeoutMs: 180_000,
       minFreeRamMb: 12_288,
       publicHosts: [],
     });
 
+    const gpuOnly = loadRunnerConfig({ RUNNER_WORKLOAD_MODE: 'gpu' });
+    expect(gpuOnly.workloadMode).toBe('gpu');
+    expect(gpuOnly.agentExecution).toBe(false);
+    expect(gpuOnly.gpuInference).toBe(true);
+
+    const projectsOnly = loadRunnerConfig({ RUNNER_WORKLOAD_MODE: 'projects' });
+    expect(projectsOnly.agentExecution).toBe(true);
+    expect(projectsOnly.gpuInference).toBe(false);
+
+    const bothMode = loadRunnerConfig({ RUNNER_WORKLOAD_MODE: 'both' });
+    expect(bothMode.agentExecution).toBe(true);
+    expect(bothMode.gpuInference).toBe(true);
+
     const explicit = loadRunnerConfig({
-      RUNNER_STRATA_BINARY: 'C:\\Users\\chris\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd',
-      RUNNER_STRATA_HOME: 'C:\\Users\\chris\\AppData\\Local\\Strata',
-      RUNNER_STRATA_PRESET: 'qwen4-lan',
+      RUNNER_WORKLOAD_MODE: 'projects',
+      RUNNER_GPU_INFERENCE: 'true',
+      RUNNER_AGENT_EXECUTION: 'false',
+      RUNNER_POLYSTRATA_DIR: 'C:\\AgentMesh\\polystrata',
+      RUNNER_POLYSTRATA_REPO: 'https://mirror.example.com/PolyStrata.git',
+      RUNNER_POLYSTRATA_REF: 'v0.6.0',
+      RUNNER_STRATA_DATA_DIR: 'E:\\AI\\LLM\\PolyStrata-data',
       RUNNER_STRATA_ACCESS: 'local',
       RUNNER_STRATA_PORT: '8081',
       RUNNER_STRATA_AUTO_START: 'true',
       RUNNER_STRATA_IDLE_STOP_MINUTES: '45',
-      RUNNER_STRATA_START_TIMEOUT_MS: '180000',
+      RUNNER_STRATA_START_TIMEOUT_MS: '240000',
       RUNNER_STRATA_MIN_FREE_RAM_MB: '16384',
       RUNNER_STRATA_EXPECTED_CONTEXT: '262144',
       RUNNER_STRATA_PUBLIC_HOSTS: '192.168.20.159, chris-pc.ts.net',
     });
+    expect(explicit.agentExecution).toBe(false);
+    expect(explicit.gpuInference).toBe(true);
     expect(explicit.strata).toEqual({
-      binaryPath: 'C:\\Users\\chris\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd',
-      homeDir: 'C:\\Users\\chris\\AppData\\Local\\Strata',
-      preset: 'qwen4-lan',
+      polystrataDir: 'C:\\AgentMesh\\polystrata',
+      polystrataRepo: 'https://mirror.example.com/PolyStrata.git',
+      polystrataRef: 'v0.6.0',
+      dataDir: 'E:\\AI\\LLM\\PolyStrata-data',
       expectedAccess: 'local',
       port: 8081,
       autoStartDefault: true,
       idleStopMinutesDefault: 45,
-      startTimeoutMs: 180_000,
+      startTimeoutMs: 240_000,
       minFreeRamMb: 16_384,
       expectedContextTokens: 262_144,
       publicHosts: ['192.168.20.159', 'chris-pc.ts.net'],

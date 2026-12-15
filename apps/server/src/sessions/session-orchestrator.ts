@@ -1708,6 +1708,9 @@ export class SessionOrchestrator {
         installed: boolean;
         autoStartEnabled: boolean;
         preset: string | null;
+        modelId: string | null;
+        availableModels: string[];
+        installedModels: Array<{ id: string }>;
       };
     } | null => {
       if (provider.kind !== 'strata') return null;
@@ -1728,6 +1731,9 @@ export class SessionOrchestrator {
           installed: status.installed,
           autoStartEnabled: status.autoStartEnabled,
           preset: status.preset,
+          modelId: status.modelId ?? null,
+          availableModels: status.availableModels ?? [],
+          installedModels: status.installedModels ?? [],
         },
       };
     };
@@ -1753,7 +1759,9 @@ export class SessionOrchestrator {
         if (
           strata?.installed &&
           strata.autoStartEnabled &&
-          (strata.state === 'stopped' || strata.state === 'starting')
+          (strata.state === 'stopped' ||
+            strata.state === 'starting' ||
+            strata.state === 'unloaded')
         ) {
           ids.add(candidate.id);
         }
@@ -1977,25 +1985,44 @@ export class SessionOrchestrator {
       const strataTarget =
         provider.kind === 'strata' ? resolveStrataInstanceStatus(provider) : null;
       const strataAutoStartStatus = strataTarget?.status ?? matchedStrataRunner?.strata ?? null;
+      const targetModel = (effectiveModel || provider.modelId || '').trim() || undefined;
+      const installedMatch =
+        targetModel && strataTarget
+          ? strataTarget.status.installedModels.some((m) => m.id === targetModel) ||
+            strataTarget.status.availableModels.includes(targetModel)
+          : false;
+      const needsAutoStart =
+        Boolean(strataAutoStartStatus?.installed) &&
+        Boolean(strataAutoStartStatus?.autoStartEnabled) &&
+        (strataAutoStartStatus?.state === 'stopped' ||
+          strataAutoStartStatus?.state === 'starting' ||
+          strataAutoStartStatus?.state === 'unloaded');
+      const needsModelSwitch =
+        Boolean(strataTarget) &&
+        strataTarget!.status.state === 'running' &&
+        Boolean(targetModel) &&
+        strataTarget!.status.modelId !== targetModel &&
+        installedMatch;
+
       if (
-        strataAutoStartStatus?.installed &&
-        strataAutoStartStatus.autoStartEnabled &&
-        (strataAutoStartStatus.state === 'stopped' ||
-          strataAutoStartStatus.state === 'starting') &&
+        (needsAutoStart || needsModelSwitch) &&
         this.deps.runnerDispatcher.controlStrata &&
         (strataTarget || matchedStrataRunner)
       ) {
         const strataRunnerId = strataTarget?.runnerId ?? matchedStrataRunner!.runnerId;
         const strataInstanceId = strataTarget?.instanceId ?? 'default';
         const strataHostname = strataTarget?.hostname ?? matchedStrataRunner!.hostname;
-        const presetLabel = strataAutoStartStatus.preset ?? 'default';
+        const modelLabel = targetModel ?? strataAutoStartStatus?.preset ?? 'default';
+        const controlAction = needsModelSwitch ? 'switch_model' : 'start';
         this.deps.eventBus.publish(sessionId, {
           type: 'session_notice',
           sessionId: session.id,
           turnId: work.turnId,
           timestamp: this.getNow().toISOString(),
           kind: 'info',
-          summary: `Starting Strata (${presetLabel}) on ${strataHostname}…`,
+          summary: needsModelSwitch
+            ? `Switching PolyStrata on ${strataHostname} to ${modelLabel}…`
+            : `Starting PolyStrata (${modelLabel}) on ${strataHostname}…`,
         });
 
         let startOk = false;
@@ -2005,9 +2032,10 @@ export class SessionOrchestrator {
           const startRes = await this.deps.runnerDispatcher.controlStrata({
             runnerId: strataRunnerId,
             instanceId: strataInstanceId,
-            action: 'start',
+            action: controlAction,
+            ...(targetModel ? { model: targetModel } : {}),
             reason: 'auto_start',
-            timeoutMs: 135_000,
+            timeoutMs: 185_000,
           });
           startOk = startRes.ok;
           startBindOk = startRes.strata.bindOk;
@@ -2028,7 +2056,7 @@ export class SessionOrchestrator {
             turnId: work.turnId,
             timestamp: this.getNow().toISOString(),
             kind: 'info',
-            summary: `Strata ready (${presetLabel}) on ${strataHostname}.`,
+            summary: `PolyStrata ready (${modelLabel}) on ${strataHostname}.`,
           });
         } else {
           const failureTime = this.getNow();

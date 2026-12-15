@@ -6,7 +6,9 @@ import {
   DEFAULT_POOLED_RUNNER_PRIORITY,
   RunnerLabelSchema,
   RunnerRoleSchema,
+  RunnerWorkloadModeSchema,
   type RunnerRole,
+  type RunnerWorkloadMode,
 } from '@agentmesh/shared';
 import { z } from 'zod';
 import { DEFAULT_WINDOWS_AUTOSTART_TASK_NAME } from './autostart/windows-autostart.js';
@@ -104,6 +106,11 @@ const optionalPortInt = z.preprocess(
   z.coerce.number().int().min(1).max(65535).optional(),
 );
 
+const optionalWorkloadModeSchema = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+  RunnerWorkloadModeSchema.default('auto'),
+);
+
 export const RunnerEnvSchema = z.object({
   SERVER_WS_URL: wsUrlSchema.optional(),
   RUNNER_SERVER_URL: wsUrlSchema.optional(),
@@ -114,7 +121,9 @@ export const RunnerEnvSchema = z.object({
   RUNNER_LABELS: optionalNonEmptyString,
   RUNNER_PRIORITY: z.coerce.number().int().min(0).max(1000).optional(),
   RUNNER_DEDICATED: optionalBooleanFalseDefault,
-  RUNNER_AGENT_EXECUTION: optionalBooleanTrueDefault,
+  RUNNER_WORKLOAD_MODE: optionalWorkloadModeSchema,
+  RUNNER_AGENT_EXECUTION: optionalBooleanUnsetDefault,
+  RUNNER_GPU_INFERENCE: optionalBooleanUnsetDefault,
   WORKSPACES_ROOT: optionalNonEmptyString,
   RUNNER_WORKSPACES_ROOT: optionalNonEmptyString,
   STATE_ROOT: z.string().min(1).optional(),
@@ -135,9 +144,10 @@ export const RunnerEnvSchema = z.object({
   RUNNER_AUTO_START: optionalBooleanUnsetDefault,
   RUNNER_AUTO_START_TASK_NAME: optionalNonEmptyString,
   RUNNER_LOG_FILE: optionalNonEmptyString,
-  RUNNER_STRATA_BINARY: optionalNonEmptyString,
-  RUNNER_STRATA_HOME: optionalNonEmptyString,
-  RUNNER_STRATA_PRESET: optionalNonEmptyString,
+  RUNNER_POLYSTRATA_DIR: optionalNonEmptyString,
+  RUNNER_POLYSTRATA_REPO: optionalNonEmptyString,
+  RUNNER_POLYSTRATA_REF: optionalNonEmptyString,
+  RUNNER_STRATA_DATA_DIR: optionalNonEmptyString,
   RUNNER_STRATA_ACCESS: optionalStrataAccessSchema,
   RUNNER_STRATA_PORT: optionalPortInt,
   RUNNER_STRATA_AUTO_START: optionalBooleanFalseDefault,
@@ -146,8 +156,8 @@ export const RunnerEnvSchema = z.object({
     z.coerce.number().int().min(0).max(1440).default(0),
   ),
   RUNNER_STRATA_START_TIMEOUT_MS: z.preprocess(
-    (value) => (value === undefined || value === null || value === '' ? 120_000 : value),
-    z.coerce.number().int().min(15_000).max(300_000).default(120_000),
+    (value) => (value === undefined || value === null || value === '' ? 180_000 : value),
+    z.coerce.number().int().min(15_000).max(600_000).default(180_000),
   ),
   RUNNER_STRATA_MIN_FREE_RAM_MB: z.preprocess(
     (value) => (value === undefined || value === null || value === '' ? 12_288 : value),
@@ -158,6 +168,9 @@ export const RunnerEnvSchema = z.object({
 });
 
 export type RunnerEnv = z.infer<typeof RunnerEnvSchema>;
+
+export const DEFAULT_POLYSTRATA_REPO = 'https://github.com/simplexai-labs/PolyStrata.git';
+export const DEFAULT_POLYSTRATA_REF = 'main';
 
 export interface RunnerConfig {
   serverWsUrl: string;
@@ -170,8 +183,12 @@ export interface RunnerConfig {
   priority: number;
   /** When true, this runner only accepts dispatches whose requiredLabels match. */
   dedicated: boolean;
+  /** Configured runner workload mode ('auto' | 'gpu' | 'projects' | 'both'). */
+  workloadMode: RunnerWorkloadMode;
   /** When false the runner is a Strata-only inference host and never executes agent turns. */
   agentExecution: boolean;
+  /** Explicit GPU inference override (undefined = auto-detect from host GPUs). */
+  gpuInference?: boolean;
   workspacesRoot: string;
   stateRoot: string;
   maxConcurrentTurns: number;
@@ -190,9 +207,10 @@ export interface RunnerConfig {
   autoStartTaskName: string;
   logFile?: string;
   strata: {
-    binaryPath?: string;
-    homeDir?: string;
-    preset?: string;
+    polystrataDir: string;
+    polystrataRepo: string;
+    polystrataRef: string;
+    dataDir: string;
     expectedAccess: StrataAccessMode;
     port?: number;
     autoStartDefault: boolean;
@@ -274,12 +292,28 @@ export interface LoadRunnerConfigOptions {
   isStandalone?: boolean;
 }
 
+const warnedLegacyStrataEnvVars = new Set<string>();
+
+function warnDeprecatedStrataEnvVars(env: NodeJS.ProcessEnv): void {
+  for (const key of ['RUNNER_STRATA_BINARY', 'RUNNER_STRATA_HOME', 'RUNNER_STRATA_PRESET'] as const) {
+    const val = env[key];
+    if (typeof val === 'string' && val.trim() !== '' && !warnedLegacyStrataEnvVars.has(key)) {
+      warnedLegacyStrataEnvVars.add(key);
+      console.warn(
+        `[runner] ${key} is deprecated and ignored by AgentMesh-managed PolyStrata. Remove it from your runner .env.`,
+      );
+    }
+  }
+}
+
 export function loadRunnerConfig(
   env: NodeJS.ProcessEnv = process.env,
   options: LoadRunnerConfigOptions = {},
 ): RunnerConfig {
+  warnDeprecatedStrataEnvVars(env);
   const parsed = RunnerEnvSchema.parse(env);
   const platform = options.platform ?? process.platform;
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
   const isStandalone = options.isStandalone ?? isStandaloneRunnerBinary();
   const serverWsUrl =
     parsed.SERVER_WS_URL ?? parsed.RUNNER_SERVER_URL ?? 'ws://127.0.0.1:3001/ws/runner';
@@ -289,9 +323,23 @@ export function loadRunnerConfig(
     parsed.STATE_ROOT ??
     (workspacesRoot === '/workspaces'
       ? '/workspaces/.state'
-      : path.join(workspacesRoot, '.state'));
+      : pathImpl.join(workspacesRoot, '.state'));
   const runnerId = parsed.RUNNER_ID ?? (os.hostname() || 'runner-local');
   const labels = parseRunnerLabels(parsed.RUNNER_LABELS);
+
+  const workloadMode = parsed.RUNNER_WORKLOAD_MODE;
+  const agentExecution =
+    parsed.RUNNER_AGENT_EXECUTION !== undefined
+      ? parsed.RUNNER_AGENT_EXECUTION
+      : workloadMode !== 'gpu';
+  const gpuInference =
+    parsed.RUNNER_GPU_INFERENCE !== undefined
+      ? parsed.RUNNER_GPU_INFERENCE
+      : workloadMode === 'gpu' || workloadMode === 'both'
+        ? true
+        : workloadMode === 'projects'
+          ? false
+          : undefined;
 
   const hasExplicitWrapperAllowlist = Boolean(parsed.ALLOWED_WRAPPER_BINARIES);
   const allowSet = new Set<string>();
@@ -336,7 +384,9 @@ export function loadRunnerConfig(
         ? DEFAULT_LOCAL_RUNNER_PRIORITY
         : DEFAULT_POOLED_RUNNER_PRIORITY),
     dedicated: parsed.RUNNER_DEDICATED,
-    agentExecution: parsed.RUNNER_AGENT_EXECUTION,
+    workloadMode,
+    agentExecution,
+    ...(gpuInference !== undefined ? { gpuInference } : {}),
     workspacesRoot,
     stateRoot,
     maxConcurrentTurns: parsed.MAX_CONCURRENT_TURNS,
@@ -357,9 +407,10 @@ export function loadRunnerConfig(
     autoStartTaskName,
     ...(parsed.RUNNER_LOG_FILE ? { logFile: parsed.RUNNER_LOG_FILE } : {}),
     strata: {
-      ...(parsed.RUNNER_STRATA_BINARY ? { binaryPath: parsed.RUNNER_STRATA_BINARY } : {}),
-      ...(parsed.RUNNER_STRATA_HOME ? { homeDir: parsed.RUNNER_STRATA_HOME } : {}),
-      ...(parsed.RUNNER_STRATA_PRESET ? { preset: parsed.RUNNER_STRATA_PRESET } : {}),
+      polystrataDir: parsed.RUNNER_POLYSTRATA_DIR ?? pathImpl.join(stateRoot, 'polystrata'),
+      polystrataRepo: parsed.RUNNER_POLYSTRATA_REPO ?? DEFAULT_POLYSTRATA_REPO,
+      polystrataRef: parsed.RUNNER_POLYSTRATA_REF ?? DEFAULT_POLYSTRATA_REF,
+      dataDir: parsed.RUNNER_STRATA_DATA_DIR ?? pathImpl.join(stateRoot, 'polystrata-data'),
       expectedAccess: parsed.RUNNER_STRATA_ACCESS,
       ...(parsed.RUNNER_STRATA_PORT !== undefined ? { port: parsed.RUNNER_STRATA_PORT } : {}),
       autoStartDefault: parsed.RUNNER_STRATA_AUTO_START,

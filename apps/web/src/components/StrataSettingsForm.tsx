@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Loader2, RotateCcw, Save, X } from 'lucide-react';
 import type {
   DiscoveredModel,
@@ -68,31 +68,41 @@ export function StrataSettingsForm({
   onClose,
   compact = false,
 }: StrataSettingsFormProps) {
-  const availableModels = instance.availableModels ?? [];
-  const availablePresets = instance.availablePresets ?? [];
+  const availableModels = useMemo(() => {
+    const set = new Set<string>(instance.availableModels ?? []);
+    for (const m of instance.installedModels ?? []) {
+      set.add(m.id);
+    }
+    return Array.from(set);
+  }, [instance.availableModels, instance.installedModels]);
 
-  const [preset, setPreset] = useState<string>(instance.preset ?? '');
   const [model, setModel] = useState<string>(instance.configuredModel ?? '');
+  const [dataDir, setDataDir] = useState<string>(instance.dataDir ?? '');
   const [contextInput, setContextInput] = useState<string>(() =>
     formatContextInput(instance.configuredContextTokens),
   );
   const [autoStartEnabled, setAutoStartEnabled] = useState<boolean>(instance.autoStartEnabled);
   const [idleStopMinutes, setIdleStopMinutes] = useState<number>(instance.idleStopMinutes);
+  const [switchOnRequest, setSwitchOnRequest] = useState<boolean>(
+    instance.switchOnRequest ?? true,
+  );
   const [busy, setBusy] = useState<'save' | 'restart' | 'reset' | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    setPreset(instance.preset ?? '');
     setModel(instance.configuredModel ?? '');
+    setDataDir(instance.dataDir ?? '');
     setContextInput(formatContextInput(instance.configuredContextTokens));
     setAutoStartEnabled(instance.autoStartEnabled);
     setIdleStopMinutes(instance.idleStopMinutes);
+    setSwitchOnRequest(instance.switchOnRequest ?? true);
   }, [
-    instance.preset,
     instance.configuredModel,
+    instance.dataDir,
     instance.configuredContextTokens,
     instance.autoStartEnabled,
     instance.idleStopMinutes,
+    instance.switchOnRequest,
     instance.availableModels,
   ]);
 
@@ -104,14 +114,16 @@ export function StrataSettingsForm({
     }
 
     const resolvedModel = model.trim() || null;
+    const resolvedDataDir = dataDir.trim() || null;
 
     return {
       instanceId: instance.instanceId,
-      ...(preset ? { preset } : {}),
       model: resolvedModel,
       contextTokens: parsedContext,
+      dataDir: resolvedDataDir,
       autoStartEnabled,
       idleStopMinutes,
+      switchOnRequest,
     };
   };
 
@@ -154,10 +166,6 @@ export function StrataSettingsForm({
   };
 
   const parsedContextPreview = parseContextInput(contextInput);
-  const presetOptions =
-    instance.preset && !availablePresets.includes(instance.preset)
-      ? [instance.preset, ...availablePresets]
-      : availablePresets;
   const hasOverrides =
     instance.configuredModel != null ||
     instance.configuredContextTokens != null ||
@@ -191,24 +199,6 @@ export function StrataSettingsForm({
       </div>
 
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-        {presetOptions.length > 0 && (
-          <label className="block space-y-1 text-[11px]">
-            <span className="font-medium text-[var(--text-secondary)]">Preset</span>
-            <select
-              value={preset}
-              disabled={busy !== null}
-              onChange={(e) => setPreset(e.target.value)}
-              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
-            >
-              {presetOptions.map((p) => (
-                <option key={p} value={p}>
-                  {p}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-
         <div className="space-y-1 text-[11px]">
           <span className="block font-medium text-[var(--text-secondary)]">Default Model</span>
           <ModelSelectorDropdown
@@ -218,19 +208,37 @@ export function StrataSettingsForm({
             models={modelOptions}
             disabled={busy !== null}
             allowEmpty={true}
-            emptyLabel="Preset default"
-            customPlaceholder="e.g. Qwen4-35B-A3B-IQ2_S"
+            emptyLabel="First installed model"
+            customPlaceholder="e.g. qwen3.6-35b-a3b-iq4_xs"
           />
         </div>
+
+        <label className="block space-y-1 text-[11px]">
+          <span className="font-medium text-[var(--text-secondary)]">Model Data Directory</span>
+          <input
+            type="text"
+            aria-label="Model Data Directory"
+            value={dataDir}
+            disabled={busy !== null}
+            onChange={(e) => setDataDir(e.target.value)}
+            placeholder="e.g. E:\AI\LLM\PolyStrata-data"
+            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
+          />
+        </label>
       </div>
 
       <div className="space-y-1.5 text-[11px]">
         <div className="flex flex-wrap items-center justify-between gap-1">
-          <span className="font-medium text-[var(--text-secondary)]">Default Context Window</span>
+          <span className="font-medium text-[var(--text-secondary)]">
+            Default Context Window
+            <span className="ml-1.5 text-[10px] font-normal text-[var(--text-muted)]">
+              (runner-managed overlay config; PolyStrata files stay untouched)
+            </span>
+          </span>
           <span className="font-mono text-[10px] text-[var(--text-muted)]">
             {parsedContextPreview !== 'invalid' && parsedContextPreview != null
               ? `${parsedContextPreview.toLocaleString()} tokens`
-              : 'preset default'}
+              : 'model default'}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -279,7 +287,7 @@ export function StrataSettingsForm({
           Auto-start on demand
         </label>
         <label className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
-          Idle auto-stop
+          Idle auto-unload
           <select
             value={String(idleStopMinutes)}
             disabled={busy !== null}
@@ -292,6 +300,16 @@ export function StrataSettingsForm({
               </option>
             ))}
           </select>
+        </label>
+        <label className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--text-secondary)]">
+          <input
+            type="checkbox"
+            checked={switchOnRequest}
+            disabled={busy !== null}
+            onChange={(e) => setSwitchOnRequest(e.target.checked)}
+            className="rounded border-[var(--border-strong)]"
+          />
+          Switch model on request
         </label>
       </div>
 

@@ -13,12 +13,14 @@ import type {
   ProviderQuotaProbeTarget,
   ProviderQuotaSnapshot,
   RunnerCapability,
+  RunnerGpuInfo,
   RunnerInfo,
   RunnerRole,
   RunnerStartupStatus,
   RunnerStrataInstanceStatus,
   RunnerStrataStatus,
   RunnerToServerMessage,
+  StrataInstallJobStatus,
   StrataRequestRecord,
   StrataTelemetrySample,
   RunnerTurnEvent,
@@ -106,6 +108,14 @@ export type RunnerBranchPreparedResultMessage = Extract<
 export type RunnerStrataControlResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'strata_control_result' }
+>;
+export type RunnerStrataCatalogResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'strata_catalog_result' }
+>;
+export type RunnerStrataJobActionResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'strata_job_action_result' }
 >;
 
 export interface StrataControlRpcResult {
@@ -262,6 +272,7 @@ export interface RunnerDispatcher {
     runnerId: string;
     action: StrataControlAction;
     preset?: string;
+    model?: string;
     instanceId?: string;
     reason?: StrataControlReason;
     timeoutMs?: number;
@@ -273,6 +284,8 @@ export interface RunnerDispatcher {
     preset?: string;
     model?: string | null;
     contextTokens?: number | null;
+    dataDir?: string | null;
+    switchOnRequest?: boolean;
     instanceId?: string;
     timeoutMs?: number;
   }): Promise<StrataControlRpcResult>;
@@ -373,9 +386,12 @@ interface ConnectedRunner {
   reportedPriority?: number;
   reportedDedicated?: boolean;
   reportedAgentExecution?: boolean;
+  reportedGpuInference?: boolean;
+  reportedGpus: RunnerGpuInfo[];
   tokenPriorityOverride: number | null;
   tokenDedicatedOverride: boolean | null;
   tokenAgentExecutionOverride: boolean | null;
+  tokenGpuInferenceOverride: boolean | null;
 }
 
 function normalizeLabelList(labels: readonly string[]): string[] {
@@ -436,23 +452,29 @@ export function resolveEffectiveRunnerScheduling(
     priority?: number | null;
     dedicated?: boolean | null;
     agentExecution?: boolean | null;
+    gpuInference?: boolean | null;
+    gpus?: readonly RunnerGpuInfo[];
   },
   tokenOverride: {
     priority?: number | null;
     dedicated?: boolean | null;
     agentExecution?: boolean | null;
+    gpuInference?: boolean | null;
   },
 ): {
   priority: number;
   dedicated: boolean;
   agentExecution: boolean;
+  gpuInference: boolean;
   prioritySource: 'runner' | 'token';
   dedicatedSource: 'runner' | 'token';
   agentExecutionSource: 'runner' | 'token';
+  gpuInferenceSource: 'runner' | 'token';
 } {
   const tokenPriority = normalizePriorityOverride(tokenOverride.priority);
   const tokenDedicated = normalizeDedicatedOverride(tokenOverride.dedicated);
   const tokenAgentExecution = normalizeDedicatedOverride(tokenOverride.agentExecution);
+  const tokenGpuInference = normalizeDedicatedOverride(tokenOverride.gpuInference);
 
   const priority =
     tokenPriority ??
@@ -461,14 +483,21 @@ export function resolveEffectiveRunnerScheduling(
   const dedicated = tokenDedicated ?? reported.dedicated === true;
   // Strata-only inference hosts opt out explicitly; anything else can execute agent turns.
   const agentExecution = tokenAgentExecution ?? reported.agentExecution !== false;
+  const gpuInference =
+    tokenGpuInference ??
+    (reported.gpuInference !== undefined && reported.gpuInference !== null
+      ? Boolean(reported.gpuInference)
+      : (reported.gpus?.length ?? 0) > 0);
 
   return {
     priority,
     dedicated,
     agentExecution,
+    gpuInference,
     prioritySource: tokenPriority !== null ? 'token' : 'runner',
     dedicatedSource: tokenDedicated !== null ? 'token' : 'runner',
     agentExecutionSource: tokenAgentExecution !== null ? 'token' : 'runner',
+    gpuInferenceSource: tokenGpuInference !== null ? 'token' : 'runner',
   };
 }
 
@@ -484,7 +513,7 @@ export function normalizeRunnerStrataInstances(
   if (instances && instances.length > 0) {
     return instances.map((instance) => ({ ...instance }));
   }
-  if (legacy && legacy.installed) {
+  if (legacy && (legacy.installed || legacy.gpuEligible)) {
     return [{ ...legacy, instanceId: 'default' }];
   }
   return [];
@@ -537,6 +566,11 @@ export interface RunnerHubOptions {
     runnerId: string,
     instanceId: string,
     record: StrataRequestRecord,
+  ) => void;
+  onStrataJobProgress?: (
+    runnerId: string,
+    instanceId: string,
+    job: StrataInstallJobStatus,
   ) => void;
   idleStopCheckIntervalMs?: number;
   pingIntervalMs?: number;
@@ -639,6 +673,14 @@ export class RunnerHub implements RunnerDispatcher {
     string,
     PendingRpc<RunnerStrataControlResultMessage>
   >();
+  private readonly pendingStrataCatalogs = new Map<
+    string,
+    PendingRpc<RunnerStrataCatalogResultMessage>
+  >();
+  private readonly pendingStrataJobActions = new Map<
+    string,
+    PendingRpc<RunnerStrataJobActionResultMessage>
+  >();
   private readonly strataActivity = new Map<
     string,
     { activeTurns: number; lastActivityAt: number }
@@ -665,6 +707,7 @@ export class RunnerHub implements RunnerDispatcher {
   private onStrataStateChange?: RunnerHubOptions['onStrataStateChange'];
   private onStrataTelemetrySample?: RunnerHubOptions['onStrataTelemetrySample'];
   private onStrataRequestRecord?: RunnerHubOptions['onStrataRequestRecord'];
+  private onStrataJobProgress?: RunnerHubOptions['onStrataJobProgress'];
   private readonly turnEventListeners = new Map<
     string,
     (event: RunnerTurnEvent) => void | Promise<void>
@@ -737,6 +780,7 @@ export class RunnerHub implements RunnerDispatcher {
     this.onStrataStateChange = options.onStrataStateChange;
     this.onStrataTelemetrySample = options.onStrataTelemetrySample;
     this.onStrataRequestRecord = options.onStrataRequestRecord;
+    this.onStrataJobProgress = options.onStrataJobProgress;
     this.defaultTurnTimeoutMs = options.defaultTurnTimeoutMs ?? 30 * 60 * 1000;
     this.defaultRpcTimeoutMs = options.defaultRpcTimeoutMs ?? 30_000;
     this.logger = options.logger;
@@ -816,6 +860,7 @@ export class RunnerHub implements RunnerDispatcher {
                 tokenPriorityOverride: dbToken.priority ?? null,
                 tokenDedicatedOverride: dbToken.dedicated ?? null,
                 tokenAgentExecutionOverride: dbToken.agentExecution ?? null,
+                tokenGpuInferenceOverride: dbToken.gpuInference ?? null,
                 initialFrames: pendingFrames,
               });
               return;
@@ -963,6 +1008,7 @@ export class RunnerHub implements RunnerDispatcher {
             runnerId: request.params.runnerId,
             action: parsed.action,
             preset: parsed.preset,
+            model: parsed.model,
             instanceId: parsed.instanceId,
             reason: 'manual',
           });
@@ -1004,6 +1050,8 @@ export class RunnerHub implements RunnerDispatcher {
             preset: parsed.preset,
             model: parsed.model,
             contextTokens: parsed.contextTokens,
+            dataDir: parsed.dataDir,
+            switchOnRequest: parsed.switchOnRequest,
             instanceId: parsed.instanceId,
           });
           if (!result.ok) {
@@ -1042,6 +1090,7 @@ export class RunnerHub implements RunnerDispatcher {
       tokenPriorityOverride?: number | null;
       tokenDedicatedOverride?: boolean | null;
       tokenAgentExecutionOverride?: boolean | null;
+      tokenGpuInferenceOverride?: boolean | null;
       initialFrames?: RawData[];
     } = {},
   ): void {
@@ -1058,6 +1107,7 @@ export class RunnerHub implements RunnerDispatcher {
     const tokenAgentExecutionOverride = normalizeDedicatedOverride(
       meta.tokenAgentExecutionOverride,
     );
+    const tokenGpuInferenceOverride = normalizeDedicatedOverride(meta.tokenGpuInferenceOverride);
 
     const processFrame = (rawData: RawData) => {
       let json: unknown;
@@ -1087,6 +1137,7 @@ export class RunnerHub implements RunnerDispatcher {
         tokenPriorityOverride,
         tokenDedicatedOverride,
         tokenAgentExecutionOverride,
+        tokenGpuInferenceOverride,
       );
     };
 
@@ -1145,13 +1196,15 @@ export class RunnerHub implements RunnerDispatcher {
       priority?: number | null;
       dedicated?: boolean | null;
       agentExecution?: boolean | null;
+      gpuInference?: boolean | null;
     },
   ): RunnerConnectionInfo[] {
     const hasAnyOverrideField =
       overrides.labels !== undefined ||
       overrides.priority !== undefined ||
       overrides.dedicated !== undefined ||
-      overrides.agentExecution !== undefined;
+      overrides.agentExecution !== undefined ||
+      overrides.gpuInference !== undefined;
     if (!hasAnyOverrideField) return [];
 
     const normalizedLabels =
@@ -1170,6 +1223,10 @@ export class RunnerHub implements RunnerDispatcher {
       overrides.agentExecution === undefined
         ? undefined
         : normalizeDedicatedOverride(overrides.agentExecution);
+    const normalizedGpuInference =
+      overrides.gpuInference === undefined
+        ? undefined
+        : normalizeDedicatedOverride(overrides.gpuInference);
 
     const updated: RunnerConnectionInfo[] = [];
     for (const runner of this.runners.values()) {
@@ -1185,6 +1242,9 @@ export class RunnerHub implements RunnerDispatcher {
       }
       if (normalizedAgentExecution !== undefined) {
         runner.tokenAgentExecutionOverride = normalizedAgentExecution;
+      }
+      if (normalizedGpuInference !== undefined) {
+        runner.tokenGpuInferenceOverride = normalizedGpuInference;
       }
       this.refreshRunnerSchedulingInfo(runner);
       updated.push({
@@ -1211,11 +1271,14 @@ export class RunnerHub implements RunnerDispatcher {
         priority: runner.reportedPriority,
         dedicated: runner.reportedDedicated,
         agentExecution: runner.reportedAgentExecution,
+        gpuInference: runner.reportedGpuInference,
+        gpus: runner.reportedGpus,
       },
       {
         priority: runner.tokenPriorityOverride,
         dedicated: runner.tokenDedicatedOverride,
         agentExecution: runner.tokenAgentExecutionOverride,
+        gpuInference: runner.tokenGpuInferenceOverride,
       },
     );
     runner.info.priority = scheduling.priority;
@@ -1227,6 +1290,10 @@ export class RunnerHub implements RunnerDispatcher {
     runner.info.agentExecution = scheduling.agentExecution;
     runner.info.reportedAgentExecution = runner.reportedAgentExecution ?? undefined;
     runner.info.agentExecutionSource = scheduling.agentExecutionSource;
+    runner.info.gpuInference = scheduling.gpuInference;
+    runner.info.reportedGpuInference = runner.reportedGpuInference ?? undefined;
+    runner.info.gpuInferenceSource = scheduling.gpuInferenceSource;
+    runner.info.gpus = [...runner.reportedGpus];
   }
 
   private handleMessage(
@@ -1239,6 +1306,7 @@ export class RunnerHub implements RunnerDispatcher {
     tokenPriorityOverride: number | null = null,
     tokenDedicatedOverride: boolean | null = null,
     tokenAgentExecutionOverride: boolean | null = null,
+    tokenGpuInferenceOverride: boolean | null = null,
   ): void {
     switch (message.type) {
       case 'runner_hello': {
@@ -1265,17 +1333,23 @@ export class RunnerHub implements RunnerDispatcher {
           message.dedicated !== undefined ? Boolean(message.dedicated) : undefined;
         const reportedAgentExecution =
           message.agentExecution !== undefined ? Boolean(message.agentExecution) : undefined;
+        const reportedGpuInference =
+          message.gpuInference !== undefined ? Boolean(message.gpuInference) : undefined;
+        const reportedGpus = message.gpus ?? [];
         const scheduling = resolveEffectiveRunnerScheduling(
           role,
           {
             priority: reportedPriority,
             dedicated: reportedDedicated,
             agentExecution: reportedAgentExecution,
+            gpuInference: reportedGpuInference,
+            gpus: reportedGpus,
           },
           {
             priority: tokenPriorityOverride,
             dedicated: tokenDedicatedOverride,
             agentExecution: tokenAgentExecutionOverride,
+            gpuInference: tokenGpuInferenceOverride,
           },
         );
         const strataInstances = normalizeRunnerStrataInstances(
@@ -1323,9 +1397,12 @@ export class RunnerHub implements RunnerDispatcher {
           reportedPriority,
           reportedDedicated,
           reportedAgentExecution,
+          reportedGpuInference,
+          reportedGpus,
           tokenPriorityOverride,
           tokenDedicatedOverride,
           tokenAgentExecutionOverride,
+          tokenGpuInferenceOverride,
           info: {
             runnerId: message.runnerId,
             hostname: message.hostname,
@@ -1345,6 +1422,10 @@ export class RunnerHub implements RunnerDispatcher {
             agentExecution: scheduling.agentExecution,
             reportedAgentExecution,
             agentExecutionSource: scheduling.agentExecutionSource,
+            gpuInference: scheduling.gpuInference,
+            reportedGpuInference,
+            gpuInferenceSource: scheduling.gpuInferenceSource,
+            gpus: reportedGpus,
             strataInstances,
             acceptingWork,
             authTokenId,
@@ -1451,23 +1532,37 @@ export class RunnerHub implements RunnerDispatcher {
         if (message.visualCaptureAvailable !== undefined) {
           runner.info.visualCaptureAvailable = message.visualCaptureAvailable;
         }
-        if (message.agentExecution !== undefined) {
-          runner.reportedAgentExecution = Boolean(message.agentExecution);
+        if (message.agentExecution !== undefined || message.gpuInference !== undefined || message.gpus !== undefined) {
+          if (message.agentExecution !== undefined) {
+            runner.reportedAgentExecution = Boolean(message.agentExecution);
+          }
+          if (message.gpuInference !== undefined) {
+            runner.reportedGpuInference = Boolean(message.gpuInference);
+          }
+          if (message.gpus !== undefined) {
+            runner.reportedGpus = [...message.gpus];
+          }
           const resolved = resolveEffectiveRunnerScheduling(
             runner.info.role,
             {
               priority: runner.reportedPriority,
               dedicated: runner.reportedDedicated,
               agentExecution: runner.reportedAgentExecution,
+              gpuInference: runner.reportedGpuInference,
+              gpus: runner.reportedGpus,
             },
             {
               priority: runner.tokenPriorityOverride,
               dedicated: runner.tokenDedicatedOverride,
               agentExecution: runner.tokenAgentExecutionOverride,
+              gpuInference: runner.tokenGpuInferenceOverride,
             },
           );
           runner.info.agentExecution = resolved.agentExecution;
           runner.info.agentExecutionSource = resolved.agentExecutionSource;
+          runner.info.gpuInference = resolved.gpuInference;
+          runner.info.gpuInferenceSource = resolved.gpuInferenceSource;
+          runner.info.gpus = [...runner.reportedGpus];
         }
         if (message.strataInstances !== undefined) {
           runner.info.strataInstances = normalizeRunnerStrataInstances(
@@ -1844,6 +1939,44 @@ export class RunnerHub implements RunnerDispatcher {
         this.onStrataTelemetrySample?.(message.runnerId, message.instanceId, message.sample);
         break;
       }
+
+      case 'strata_catalog_result': {
+        const pending = this.pendingStrataCatalogs.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingStrataCatalogs.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
+
+      case 'strata_job_action_result': {
+        const pending = this.pendingStrataJobActions.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingStrataJobActions.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
+
+      case 'strata_job_progress': {
+        const runner = this.runners.get(message.runnerId);
+        if (runner) {
+          if (message.instanceId === 'default' && runner.info.strata) {
+            runner.info.strata = { ...runner.info.strata, activeJob: message.job };
+          }
+          if (runner.info.strataInstances) {
+            runner.info.strataInstances = runner.info.strataInstances.map((entry) =>
+              entry.instanceId === message.instanceId
+                ? { ...entry, activeJob: message.job }
+                : entry,
+            );
+          }
+        }
+        this.onStrataJobProgress?.(message.runnerId, message.instanceId, message.job);
+        break;
+      }
     }
   }
 
@@ -1929,6 +2062,8 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingBranchPrepared);
     rejectMap(this.pendingInstallCompanion);
     rejectMap(this.pendingStrataControls);
+    rejectMap(this.pendingStrataCatalogs);
+    rejectMap(this.pendingStrataJobActions);
 
     for (const [terminalId, mappedRunnerId] of this.terminalRunnerMap.entries()) {
       if (mappedRunnerId === runnerId) {
@@ -3316,6 +3451,7 @@ export class RunnerHub implements RunnerDispatcher {
     runnerId: string;
     action: StrataControlAction;
     preset?: string;
+    model?: string;
     instanceId?: string;
     reason?: StrataControlReason;
     timeoutMs?: number;
@@ -3328,7 +3464,11 @@ export class RunnerHub implements RunnerDispatcher {
     const requestId = randomUUID();
     const timeoutMs =
       params.timeoutMs ??
-      (params.action === 'start' || params.action === 'restart' ? 140_000 : 45_000);
+      (params.action === 'bootstrap' || params.action === 'update'
+        ? 300_000
+        : params.action === 'start' || params.action === 'restart' || params.action === 'switch_model'
+          ? 180_000
+          : 45_000);
 
     const result = await new Promise<RunnerStrataControlResultMessage>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -3349,6 +3489,7 @@ export class RunnerHub implements RunnerDispatcher {
           requestId,
           action: params.action,
           ...(params.preset !== undefined ? { preset: params.preset } : {}),
+          ...(params.model !== undefined ? { model: params.model } : {}),
           ...(params.instanceId !== undefined ? { instanceId: params.instanceId } : {}),
           ...(params.reason !== undefined ? { reason: params.reason } : {}),
         });
@@ -3379,6 +3520,8 @@ export class RunnerHub implements RunnerDispatcher {
     preset?: string;
     model?: string | null;
     contextTokens?: number | null;
+    dataDir?: string | null;
+    switchOnRequest?: boolean;
     instanceId?: string;
     timeoutMs?: number;
   }): Promise<StrataControlRpcResult> {
@@ -3416,6 +3559,10 @@ export class RunnerHub implements RunnerDispatcher {
           ...(params.preset !== undefined ? { preset: params.preset } : {}),
           ...(params.model !== undefined ? { model: params.model } : {}),
           ...(params.contextTokens !== undefined ? { contextTokens: params.contextTokens } : {}),
+          ...(params.dataDir !== undefined ? { dataDir: params.dataDir } : {}),
+          ...(params.switchOnRequest !== undefined
+            ? { switchOnRequest: params.switchOnRequest }
+            : {}),
           ...(params.instanceId !== undefined ? { instanceId: params.instanceId } : {}),
         });
       } catch (err) {
@@ -3436,6 +3583,172 @@ export class RunnerHub implements RunnerDispatcher {
       error: result.error ?? null,
       durationMs: result.durationMs,
     };
+  }
+
+  async requestStrataCatalog(params: {
+    runnerId: string;
+    instanceId?: string;
+    timeoutMs?: number;
+  }): Promise<RunnerStrataCatalogResultMessage> {
+    const runner = this.runners.get(params.runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
+      throw new RunnerUnavailableError(`Runner "${params.runnerId}" is not connected`);
+    }
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? 20_000;
+    return new Promise<RunnerStrataCatalogResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingStrataCatalogs.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`Strata catalog request timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pendingStrataCatalogs.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+      try {
+        this.sendToRunner(runner, {
+          type: 'strata_catalog_request',
+          requestId,
+          ...(params.instanceId !== undefined ? { instanceId: params.instanceId } : {}),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingStrataCatalogs.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async installStrataModel(params: {
+    runnerId: string;
+    instanceId?: string;
+    family: string;
+    model: string;
+    contextTokens?: number;
+    vision?: 'yes' | 'no' | 'gpu' | 'cpu';
+    kv?: string;
+    dataDir?: string;
+    gpu?: number;
+    gpus?: string;
+    timeoutMs?: number;
+  }): Promise<RunnerStrataJobActionResultMessage> {
+    const runner = this.runners.get(params.runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
+      throw new RunnerUnavailableError(`Runner "${params.runnerId}" is not connected`);
+    }
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? 30_000;
+    return new Promise<RunnerStrataJobActionResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingStrataJobActions.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`Strata install request timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pendingStrataJobActions.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+      try {
+        this.sendToRunner(runner, {
+          type: 'strata_install_model',
+          requestId,
+          family: params.family,
+          model: params.model,
+          ...(params.instanceId !== undefined ? { instanceId: params.instanceId } : {}),
+          ...(params.contextTokens !== undefined ? { contextTokens: params.contextTokens } : {}),
+          ...(params.vision !== undefined ? { vision: params.vision } : {}),
+          ...(params.kv !== undefined ? { kv: params.kv } : {}),
+          ...(params.dataDir !== undefined ? { dataDir: params.dataDir } : {}),
+          ...(params.gpu !== undefined ? { gpu: params.gpu } : {}),
+          ...(params.gpus !== undefined ? { gpus: params.gpus } : {}),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingStrataJobActions.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async removeStrataModel(params: {
+    runnerId: string;
+    instanceId?: string;
+    model: string;
+    deleteFiles?: boolean;
+    timeoutMs?: number;
+  }): Promise<RunnerStrataJobActionResultMessage> {
+    const runner = this.runners.get(params.runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
+      throw new RunnerUnavailableError(`Runner "${params.runnerId}" is not connected`);
+    }
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? 60_000;
+    return new Promise<RunnerStrataJobActionResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingStrataJobActions.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`Strata remove model timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pendingStrataJobActions.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+      try {
+        this.sendToRunner(runner, {
+          type: 'strata_remove_model',
+          requestId,
+          model: params.model,
+          ...(params.instanceId !== undefined ? { instanceId: params.instanceId } : {}),
+          ...(params.deleteFiles !== undefined ? { deleteFiles: params.deleteFiles } : {}),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingStrataJobActions.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async cancelStrataJob(params: {
+    runnerId: string;
+    instanceId?: string;
+    jobId?: string;
+    timeoutMs?: number;
+  }): Promise<RunnerStrataJobActionResultMessage> {
+    const runner = this.runners.get(params.runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
+      throw new RunnerUnavailableError(`Runner "${params.runnerId}" is not connected`);
+    }
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? 20_000;
+    return new Promise<RunnerStrataJobActionResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingStrataJobActions.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`Strata cancel job timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pendingStrataJobActions.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+      try {
+        this.sendToRunner(runner, {
+          type: 'strata_cancel_job',
+          requestId,
+          ...(params.instanceId !== undefined ? { instanceId: params.instanceId } : {}),
+          ...(params.jobId !== undefined ? { jobId: params.jobId } : {}),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingStrataJobActions.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
   }
 
   async checkIdleStrataStops(nowMs: number = Date.now()): Promise<string[]> {
@@ -3474,16 +3787,16 @@ export class RunnerHub implements RunnerDispatcher {
         try {
           this.logger?.info(
             {
-              event: 'strata_idle_auto_stop',
+              event: 'strata_idle_auto_unload',
               runnerId,
               instanceId: strata.instanceId,
               idleStopMinutes: strata.idleStopMinutes,
             },
-            'strata_idle_auto_stop',
+            'strata_idle_auto_unload',
           );
           const res = await this.controlStrata({
             runnerId,
-            action: 'stop',
+            action: 'unload',
             instanceId: strata.instanceId,
             reason: 'idle_timeout',
           });
@@ -3491,7 +3804,7 @@ export class RunnerHub implements RunnerDispatcher {
             stoppedRunners.push(runnerId);
           }
         } catch {
-          // Best-effort idle stop
+          // Best-effort idle unload
         } finally {
           this.strataIdleStopInFlight.delete(inFlightKey);
         }
@@ -3501,7 +3814,7 @@ export class RunnerHub implements RunnerDispatcher {
   }
 
   /**
-   * Flattened fleet view of installed Strata instances reported by connected runners.
+   * Flattened fleet view of installed or GPU-eligible PolyStrata instances reported by connected runners.
    */
   listStrataInstances(): Array<RunnerStrataInstanceStatus & { runnerId: string; hostname: string }> {
     const out: Array<RunnerStrataInstanceStatus & { runnerId: string; hostname: string }> = [];
@@ -3511,7 +3824,7 @@ export class RunnerHub implements RunnerDispatcher {
         runner.info.strataInstances,
         runner.info.strata,
       )) {
-        if (!instance.installed) continue;
+        if (!instance.installed && !runner.info.gpuInference && !instance.gpuEligible) continue;
         out.push({ ...instance, runnerId: runner.info.runnerId, hostname: runner.info.hostname });
       }
     }

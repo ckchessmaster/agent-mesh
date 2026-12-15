@@ -4092,7 +4092,7 @@ describe('Per-provider max concurrency (queueing, spillover, cancellation)', () 
         (e) =>
           e.type === 'session_notice' &&
           e.kind === 'info' &&
-          e.summary.includes('Starting Strata (qwen4-lan) on CHRIS-DESKTOP'),
+          e.summary.includes('Starting PolyStrata (qwen4-35b-a3b) on CHRIS-DESKTOP'),
       ),
     ).toBe(true);
     expect((await app.ctx.providerStore.getById('strata-qwen4'))?.healthState).toBe('healthy');
@@ -4164,6 +4164,184 @@ describe('Per-provider max concurrency (queueing, spillover, cancellation)', () 
           e.toAccountId === 'cloud-sonnet',
       ),
     ).toBe(true);
+
+    await app.close();
+  });
+
+  it('auto-starts from unloaded and auto-switches PolyStrata model before dispatching a turn', async () => {
+    const mockRunner = new MockRunnerDispatcher();
+    const baseStrata = {
+      installed: true,
+      managed: true,
+      gpuEligible: true,
+      state: 'unloaded' as const,
+      preset: null,
+      availablePresets: [],
+      expectedAccess: 'local' as const,
+      configuredAccess: 'local' as const,
+      port: 8080,
+      lanAddresses: [],
+      endpoints: ['http://127.0.0.1:8080'],
+      bindStatus: 'loopback_only' as const,
+      bindOk: true,
+      listenAddresses: ['127.0.0.1:8080'],
+      healthOk: false,
+      modelsOk: false,
+      modelId: 'qwen36',
+      availableModels: ['qwen36', 'gemma4'],
+      installedModels: [
+        { id: 'qwen36', configName: 'strata-qwen36.json', vision: false, ready: true, active: false, missingFiles: [] },
+        { id: 'gemma4', configName: 'strata-gemma4.json', vision: false, ready: true, active: false, missingFiles: [] },
+      ],
+      contextTokens: 131072,
+      expectedContextTokens: 131072,
+      freeMemoryMb: 32000,
+      firewallRuleOk: null,
+      autoStartEnabled: true,
+      idleStopMinutes: 15,
+      warnings: [],
+      lastError: null,
+      checkedAt: new Date().toISOString(),
+    };
+
+    let currentStrata: typeof baseStrata & {
+      state: 'unloaded' | 'running';
+      modelId: string | null;
+    } = { ...baseStrata };
+    const controlCalls: Array<{ action: string; model?: string }> = [];
+
+    mockRunner.findStrataRunnerForInstance = (runnerId, instanceId) => {
+      if (runnerId === 'chris-desktop' && instanceId === 'default') {
+        return {
+          runnerId: 'chris-desktop',
+          hostname: 'CHRIS-DESKTOP',
+          platform: 'win32',
+          version: '3.20.0',
+          role: 'local',
+          labels: [],
+          priority: 10,
+          dedicated: false,
+          acceptingWork: true,
+          capabilities: [],
+          activeTurnIds: [],
+          connectedAt: baseStrata.checkedAt,
+          lastHeartbeatAt: baseStrata.checkedAt,
+          strata: currentStrata,
+          strataInstances: [{ ...currentStrata, instanceId: 'default' }],
+        };
+      }
+      return null;
+    };
+    mockRunner.controlStrata = async ({ action, model }) => {
+      controlCalls.push({ action, model });
+      currentStrata = {
+        ...currentStrata,
+        state: 'running',
+        bindOk: true,
+        healthOk: true,
+        modelsOk: true,
+        modelId: model ?? currentStrata.modelId,
+      };
+      return {
+        ok: true,
+        runner: mockRunner.findStrataRunnerForInstance!('chris-desktop', 'default')!,
+        strata: currentStrata,
+        error: null,
+        durationMs: 10,
+      };
+    };
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+      startShipPoller: false,
+      logger: false,
+    });
+    await app.ready();
+    const headers = { authorization: 'Bearer test-api-key' };
+
+    const repo = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/repos',
+        headers,
+        payload: { name: 'poly-app', cloneUrl: 'https://github.com/acme/poly-app.git' },
+      })
+    ).json().repo as { id: string };
+
+    await app.ctx.providerStore.create({
+      id: 'strata-qwen36',
+      name: 'PolyStrata Qwen36',
+      kind: 'strata',
+      harnessType: 'claude',
+      modelId: 'qwen36',
+      strataRunnerId: 'chris-desktop',
+      strataInstanceId: 'default',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+    await app.ctx.providerStore.create({
+      id: 'strata-gemma4',
+      name: 'PolyStrata Gemma4',
+      kind: 'strata',
+      harnessType: 'claude',
+      modelId: 'gemma4',
+      strataRunnerId: 'chris-desktop',
+      strataInstanceId: 'default',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+
+    // 1. Unloaded -> auto-starts qwen36
+    const s1 = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: {
+          repoId: repo.id,
+          title: 'Wake Unloaded',
+          mode: 'interactive',
+          phase: 'chat',
+          routingOverride: 'strata-qwen36',
+        },
+      })
+    ).json().session.id as string;
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${s1}/messages`,
+      headers,
+      payload: { content: 'Hello qwen' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(s1);
+    expect(controlCalls).toEqual([{ action: 'start', model: 'qwen36' }]);
+
+    // 2. Running qwen36 -> turn routed to gemma4 triggers switch_model
+    controlCalls.length = 0;
+    const s2 = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: {
+          repoId: repo.id,
+          title: 'Hot Switch',
+          mode: 'interactive',
+          phase: 'chat',
+          routingOverride: 'strata-gemma4',
+        },
+      })
+    ).json().session.id as string;
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${s2}/messages`,
+      headers,
+      payload: { content: 'Hello gemma' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(s2);
+    expect(controlCalls).toEqual([{ action: 'switch_model', model: 'gemma4' }]);
 
     await app.close();
   });

@@ -1799,9 +1799,13 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
 
     const baseStatus = {
       installed: true,
+      managed: true,
+      gpuEligible: true,
+      runtimeVersion: 'v0.5.0',
+      dataDir: '/tmp/polystrata-data',
       state: 'stopped' as const,
-      preset: 'qwen4-lan',
-      availablePresets: ['qwen4-lan'],
+      preset: null,
+      availablePresets: [],
       expectedAccess: 'lan' as const,
       configuredAccess: 'lan' as const,
       port: 8080,
@@ -1813,6 +1817,8 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       healthOk: false,
       modelsOk: false,
       modelId: 'qwen4-35b-a3b',
+      availableModels: ['qwen4-35b-a3b'],
+      installedModels: [],
       contextTokens: 262144,
       expectedContextTokens: 262144,
       freeMemoryMb: 32000,
@@ -1853,6 +1859,16 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
         error: null,
         durationMs: 5,
       })),
+      getCatalog: vi.fn(async () => ({
+        ok: true,
+        families: [{ id: 'qwen36', name: 'Qwen 3.6', contexts: ['32k'], vision: false, models: [] }],
+        defaultDataDir: '/tmp/polystrata-data',
+        diskFreeByPath: [{ path: '/tmp', freeMb: 100_000 }],
+        gpus: [{ vendor: 'nvidia' as const, name: 'RTX 3060 Ti', vramMb: 8192 }],
+      })),
+      removeModel: vi.fn(async () => ({ ok: true, removedConfigFiles: [], removedDataDirs: [] })),
+      cancelJob: vi.fn(async () => ({ ok: true, job: null })),
+      installer: { getActiveJob: () => null },
     };
 
     const actionCompletedSpy = vi.fn();
@@ -1861,6 +1877,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       autoPrepareWorktree: false,
       logger: silentLogger,
       detectCapabilities: async () => [],
+      detectGpusImpl: async () => [{ vendor: 'nvidia', name: 'RTX 3060 Ti', vramMb: 8192 }],
       syncCliAuthStateImpl: skipCliAuthSync,
       strataManager: mockStrataManager as never,
       onStrataActionCompleted: actionCompletedSpy,
@@ -1870,6 +1887,19 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     const hello = await server.waitForMessage('runner_hello');
     expect(hello.strata?.installed).toBe(true);
     expect(hello.strata?.state).toBe('stopped');
+    expect(hello.gpuInference).toBe(true);
+    expect(hello.gpus?.[0]?.name).toBe('RTX 3060 Ti');
+
+    server.sendToLatest({
+      type: 'strata_catalog_request',
+      requestId: 'cat-1',
+    });
+    const catRes = await server.waitForMessage(
+      'strata_catalog_result',
+      (m) => m.requestId === 'cat-1',
+    );
+    expect(catRes.ok).toBe(true);
+    expect(catRes.families[0]?.id).toBe('qwen36');
 
     server.sendToLatest({
       type: 'strata_config_update',

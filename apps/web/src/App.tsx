@@ -417,18 +417,30 @@ function WorkspaceShell() {
     return () => window.clearInterval(timer);
   }, [shouldPollBootingRunners, hasActiveRunnerUpdate]);
 
-  const handleCreateRunnerToken = useCallback(async (name: string) => {
-    const created = await apiClient.createRunnerToken(name);
-    setRunnerTokens((prev) =>
-      [...prev, created.runnerToken].sort((a, b) => a.name.localeCompare(b.name)),
-    );
-    return created;
-  }, []);
+  const handleCreateRunnerToken = useCallback(
+    async (
+      name: string,
+      options?: { agentExecution?: boolean | null; gpuInference?: boolean | null },
+    ) => {
+      const created = await apiClient.createRunnerToken(name, options);
+      setRunnerTokens((prev) =>
+        [...prev, created.runnerToken].sort((a, b) => a.name.localeCompare(b.name)),
+      );
+      return created;
+    },
+    [],
+  );
 
   const handleUpdateRunnerToken = useCallback(
     async (
       id: string,
-      input: { labels?: string[] | null; priority?: number | null; dedicated?: boolean | null },
+      input: {
+        labels?: string[] | null;
+        priority?: number | null;
+        dedicated?: boolean | null;
+        agentExecution?: boolean | null;
+        gpuInference?: boolean | null;
+      },
     ) => {
       const updated = await apiClient.updateRunnerToken(id, input);
       setRunnerTokens((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));

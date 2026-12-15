@@ -1,6 +1,11 @@
 import path from 'node:path';
-import type { RunnerStrataInstanceStatus, StrataControlAction } from '@agentmesh/shared';
+import type {
+  RunnerStrataInstanceStatus,
+  StrataControlAction,
+  StrataInstallJobStatus,
+} from '@agentmesh/shared';
 import type { RunnerConfig } from '../config.js';
+import type { InstallModelParams, RemoveModelParams } from './polystrata-installer.js';
 import {
   StrataManager,
   isValidStrataPresetName,
@@ -32,6 +37,7 @@ export interface StrataFleetManagerOptions {
   readFileImpl?: (filePath: string) => Promise<string>;
   writeFileImpl?: (filePath: string, content: string) => Promise<void>;
   onStatusChange?: (statuses: RunnerStrataInstanceStatus[]) => void;
+  onJobProgress?: (instanceId: string, job: StrataInstallJobStatus) => void;
   logger?: StrataManagerLogger;
 }
 
@@ -58,6 +64,7 @@ export class StrataFleetManager {
   private readonly readFileImpl?: (filePath: string) => Promise<string>;
   private readonly writeFileImpl?: (filePath: string, content: string) => Promise<void>;
   private readonly onStatusChange?: (statuses: RunnerStrataInstanceStatus[]) => void;
+  private readonly onJobProgress?: (instanceId: string, job: StrataInstallJobStatus) => void;
   private readonly logger?: StrataManagerLogger;
   private readonly extraManagers = new Map<string, StrataManager>();
   private fleetConfigLoaded = false;
@@ -71,6 +78,7 @@ export class StrataFleetManager {
     this.readFileImpl = options.readFileImpl;
     this.writeFileImpl = options.writeFileImpl;
     this.onStatusChange = options.onStatusChange;
+    this.onJobProgress = options.onJobProgress;
     this.logger = options.logger;
   }
 
@@ -140,12 +148,12 @@ export class StrataFleetManager {
               ...this.config,
               strata: {
                 ...this.config.strata,
-                ...(instance.preset ? { preset: instance.preset } : {}),
                 ...(instance.port !== undefined ? { port: instance.port } : {}),
               },
             },
             instanceId: instance.instanceId,
             ...(this.execImpl ? { execImpl: this.execImpl } : {}),
+            ...(this.onJobProgress ? { onJobProgress: this.onJobProgress } : {}),
             ...(this.logger ? { logger: this.logger } : {}),
           }),
         );
@@ -198,7 +206,7 @@ export class StrataFleetManager {
   async control(
     instanceId: string | undefined,
     action: StrataControlAction,
-    options: { preset?: string; reason?: 'manual' | 'auto_start' | 'idle_timeout' } = {},
+    options: { preset?: string; model?: string; reason?: 'manual' | 'auto_start' | 'idle_timeout' } = {},
   ): Promise<StrataControlOutcome> {
     const manager = this.getManager(instanceId);
     return manager.control(action, options);
@@ -212,10 +220,32 @@ export class StrataFleetManager {
       preset?: string;
       model?: string | null;
       contextTokens?: number | null;
+      dataDir?: string | null;
+      switchOnRequest?: boolean;
     },
   ): Promise<StrataControlOutcome> {
     const manager = this.getManager(instanceId);
     return manager.updateConfig(input);
+  }
+
+  async getCatalog(instanceId: string | undefined) {
+    const manager = this.getManager(instanceId);
+    return manager.getCatalog();
+  }
+
+  async installModel(instanceId: string | undefined, params: InstallModelParams) {
+    const manager = this.getManager(instanceId);
+    return manager.installModel(params);
+  }
+
+  async removeModel(instanceId: string | undefined, params: RemoveModelParams) {
+    const manager = this.getManager(instanceId);
+    return manager.removeModel(params);
+  }
+
+  async cancelJob(instanceId: string | undefined, jobId?: string) {
+    const manager = this.getManager(instanceId);
+    return manager.cancelJob(jobId);
   }
 
   /** Resolves the loopback endpoint + local API key for a tunneled request. */

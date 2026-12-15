@@ -379,6 +379,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       onStrataRequestRecord: (runnerId, instanceId, record) => {
         strataTelemetryStore.recordRequest(runnerId, instanceId, record);
       },
+      onStrataJobProgress: (runnerId, instanceId, job) => {
+        strataTelemetryStore.recordJobProgress(runnerId, instanceId, job);
+      },
       logger: app.log,
     });
 

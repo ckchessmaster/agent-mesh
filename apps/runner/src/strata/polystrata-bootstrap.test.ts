@@ -1,0 +1,124 @@
+import { describe, expect, it } from 'vitest';
+import { PolyStrataBootstrap, isPython310OrNewer } from './polystrata-bootstrap.js';
+
+describe('PolyStrataBootstrap', () => {
+  it('checks Python >= 3.10 version strings', () => {
+    expect(isPython310OrNewer('Python 3.12.10')).toBe(true);
+    expect(isPython310OrNewer('Python 3.10.0')).toBe(true);
+    expect(isPython310OrNewer('Python 3.9.18')).toBe(false);
+    expect(isPython310OrNewer('Python 2.7.18')).toBe(false);
+  });
+
+  it('bootstraps repo, detects Python, creates venv, and reads runtime version', async () => {
+    const files = new Set<string>();
+    const dirs = new Map<string, string[]>();
+    const execCalls: Array<{ command: string; args: readonly string[] }> = [];
+    const progressEvents: string[] = [];
+
+    const bootstrap = new PolyStrataBootstrap({
+      polystrataDir: '/state/polystrata',
+      repoUrl: 'https://github.com/simplexai-labs/PolyStrata.git',
+      repoRef: 'main',
+      stateRoot: '/state',
+      platform: 'linux',
+      fileExistsImpl: async (p) => files.has(p),
+      readDirImpl: async (d) => dirs.get(d) ?? [],
+      mkdirImpl: async () => undefined,
+      execImpl: async (command, args) => {
+        execCalls.push({ command, args });
+        if (command === 'git' && args[0] === 'clone') {
+          files.add('/state/polystrata/terminal/setup.py');
+          files.add('/state/polystrata/terminal/serve/server.py');
+          return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+        }
+        if (command === 'python3' && args.includes('--version')) {
+          return { exitCode: 0, signal: null, stdout: 'Python 3.12.4\n', stderr: '', timedOut: false, aborted: false };
+        }
+        if (command === 'python3' && args.includes('venv')) {
+          files.add('/state/polystrata/terminal/.venv/bin/python');
+          return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+        }
+        if (command.endsWith('/bin/python') && args.includes('pip')) {
+          return { exitCode: 0, signal: null, stdout: 'pip 24.0', stderr: '', timedOut: false, aborted: false };
+        }
+        if (command === 'git' && args.includes('describe')) {
+          return { exitCode: 0, signal: null, stdout: 'v0.5.0-3-gabc1234\n', stderr: '', timedOut: false, aborted: false };
+        }
+        if (command === 'git' && args.includes('fetch')) {
+          return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+        }
+        if (command === 'git' && args.includes('reset')) {
+          return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+        }
+        if (args.includes('--update')) {
+          return { exitCode: 0, signal: null, stdout: '{"type":"done","exit_code":0}\n', stderr: '', timedOut: false, aborted: false };
+        }
+        return { exitCode: 1, signal: null, stdout: '', stderr: 'unexpected', timedOut: false, aborted: false };
+      },
+    });
+
+    expect(await bootstrap.isBootstrapped()).toBe(false);
+
+    const res = await bootstrap.bootstrap((job) => {
+      progressEvents.push(`${job.state}:${job.step ?? ''}`);
+    });
+    expect(res.runtimeVersion).toBe('v0.5.0-3-gabc1234');
+    expect(res.venvPython).toBe('/state/polystrata/terminal/.venv/bin/python');
+    expect(await bootstrap.isBootstrapped()).toBe(true);
+    expect(progressEvents).toContain('running:clone');
+    expect(progressEvents).toContain('completed:done');
+
+    // Update pulls git and runs setup.py --update when models exist
+    dirs.set('/state/polystrata/terminal', ['strata-qwen36.json']);
+    const upd = await bootstrap.update();
+    expect(upd.runtimeVersion).toBe('v0.5.0-3-gabc1234');
+    expect(execCalls.some((c) => c.args.includes('--update'))).toBe(true);
+  });
+
+  it('auto-installs Python 3.12 on Windows when missing', async () => {
+    const files = new Set<string>([
+      'C:\\state\\polystrata\\terminal\\setup.py',
+      'C:\\state\\polystrata\\terminal\\serve\\server.py',
+    ]);
+    let pythonInstalled = false;
+    const execCalls: string[] = [];
+
+    const bootstrap = new PolyStrataBootstrap({
+      polystrataDir: 'C:\\state\\polystrata',
+      repoUrl: 'https://github.com/simplexai-labs/PolyStrata.git',
+      repoRef: 'main',
+      stateRoot: 'C:\\state',
+      platform: 'win32',
+      env: { LOCALAPPDATA: 'C:\\Users\\chris\\AppData\\Local' },
+      fileExistsImpl: async (p) => files.has(p),
+      mkdirImpl: async () => undefined,
+      execImpl: async (command, args) => {
+        execCalls.push(`${command} ${args.join(' ')}`);
+        if (command === 'winget') {
+          pythonInstalled = true;
+          return { exitCode: 0, signal: null, stdout: 'Installed', stderr: '', timedOut: false, aborted: false };
+        }
+        if (args.includes('--version') && !args.includes('pip')) {
+          return pythonInstalled
+            ? { exitCode: 0, signal: null, stdout: 'Python 3.12.10', stderr: '', timedOut: false, aborted: false }
+            : { exitCode: 1, signal: null, stdout: '', stderr: 'not found', timedOut: false, aborted: false };
+        }
+        if (args.includes('venv')) {
+          files.add('C:\\state\\polystrata\\terminal\\.venv\\Scripts\\python.exe');
+          return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+        }
+        if (args.includes('pip')) {
+          return { exitCode: 0, signal: null, stdout: 'pip 24.0', stderr: '', timedOut: false, aborted: false };
+        }
+        if (command === 'git') {
+          return { exitCode: 0, signal: null, stdout: 'main-123\n', stderr: '', timedOut: false, aborted: false };
+        }
+        return { exitCode: 1, signal: null, stdout: '', stderr: 'unexpected', timedOut: false, aborted: false };
+      },
+    });
+
+    const res = await bootstrap.bootstrap();
+    expect(res.venvPython).toBe('C:\\state\\polystrata\\terminal\\.venv\\Scripts\\python.exe');
+    expect(execCalls.some((c) => c.startsWith('winget install'))).toBe(true);
+  });
+});
