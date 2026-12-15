@@ -21,6 +21,7 @@ function makeFixtures(overrides: {
   freeMemBytes?: number;
   alivePids?: Set<number>;
   envOverrides?: Record<string, string>;
+  loadStatus?: number;
 } = {}) {
   const platform = overrides.platform ?? 'win32';
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
@@ -304,8 +305,16 @@ function makeFixtures(overrides: {
         return new Response(JSON.stringify({ unloaded: true }), { status: 200 });
       }
       if (url === 'http://127.0.0.1:8080/api/models/load' && method === 'POST') {
+        if (overrides.loadStatus && overrides.loadStatus !== 200) {
+          return new Response(JSON.stringify({ error: { message: 'no model named', models: [] } }), {
+            status: overrides.loadStatus,
+          });
+        }
         const parsedBody = init?.body ? (JSON.parse(String(init.body)) as { model?: string }) : {};
-        activeModelId = parsedBody.model === 'gemma4' ? 'gemma-4-26b-a4b' : 'qwen3.6-35b-a3b-iq4_xs';
+        activeModelId =
+          parsedBody.model === 'gemma4' || parsedBody.model === 'strata-gemma4.json'
+            ? 'gemma-4-26b-a4b'
+            : 'qwen3.6-35b-a3b-iq4_xs';
         unloaded = false;
         loopbackHealthOk = true;
         lanHealthOk = true;
@@ -376,19 +385,23 @@ describe('StrataManager (Managed PolyStrata)', () => {
     expect(fx.spawnCalls[0]?.args).toContain('--engine');
     expect(fx.spawnCalls[0]?.args).toContain('strata');
 
-    // Overlay file was written in stateRoot, and base config was untouched
-    const overlayRaw = fx.files.get('C:\\AgentMesh\\.state\\polystrata-overlay-default.json');
+    // Overlay file was written in terminalDir, and base config was untouched
+    const overlayRaw = fx.files.get(
+      'C:\\AgentMesh\\.state\\polystrata\\terminal\\polystrata-overlay-default.json',
+    );
     expect(overlayRaw).toBeTruthy();
     const overlay = JSON.parse(overlayRaw!) as Record<string, unknown>;
     expect(overlay.host).toBe('0.0.0.0');
     expect(overlay.switch_on_request).toBe(true);
     expect(overlay.open_browser).toBe(false);
 
-    // Live model switch via POST /api/models/load
+    // Live model switch via POST /api/models/load sends configName
     const switchOutcome = await fx.manager.control('switch_model', { model: 'qwen36' });
     expect(switchOutcome.ok).toBe(true);
     expect(switchOutcome.status.state).toBe('running');
     expect(switchOutcome.status.modelId).toBe('qwen3.6-35b-a3b-iq4_xs');
+    const loadCall = fx.fetchCalls.find((c) => c.url.endsWith('/api/models/load'));
+    expect(JSON.parse(loadCall!.body!)).toEqual({ model: 'strata-qwen36.json' });
 
     // Native HTTP POST /unload transitions to 'unloaded' without killing server.py
     const unloadOutcome = await fx.manager.control('unload', { reason: 'idle_timeout' });
@@ -569,5 +582,92 @@ describe('StrataManager (Managed PolyStrata)', () => {
       'application/json',
     );
     expect(unloadCalls[0]?.init?.body).toBe('{}');
+  });
+
+  it('auto-restarts on stale stateRoot overlay path or HTTP 404 from /api/models/load', async () => {
+    // Case 1: pidState points to legacy stateRoot overlay path
+    const alivePids = new Set<number>([7777]);
+    const fxStale = makeFixtures({
+      alivePids,
+      netstatStdout: '  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       7777\n',
+      loopbackHealthOk: true,
+      lanHealthOk: true,
+      modelsOk: true,
+      envOverrides: { RUNNER_STRATA_ACCESS: 'lan' },
+      files: {
+        'C:\\AgentMesh\\.state\\polystrata-overlay-default.json': '{"legacy":true}',
+        'C:\\AgentMesh\\.state\\polystrata-server-default.json': JSON.stringify({
+          pid: 7777,
+          startedAt: '2026-12-15T00:00:00.000Z',
+          port: 8080,
+          model: 'gemma4',
+          configPath: 'C:\\AgentMesh\\.state\\polystrata\\terminal\\strata-gemma4.json',
+          overlayPath: 'C:\\AgentMesh\\.state\\polystrata-overlay-default.json',
+        }),
+      },
+    });
+    const staleSwitch = await fxStale.manager.control('switch_model', { model: 'qwen36' });
+    expect(staleSwitch.ok).toBe(true);
+    expect(fxStale.spawnCalls).toHaveLength(1);
+    expect(fxStale.fetchCalls.some((c) => c.url.endsWith('/api/models/load'))).toBe(false);
+    expect(fxStale.files.has('C:\\AgentMesh\\.state\\polystrata-overlay-default.json')).toBe(false);
+    expect(
+      fxStale.files.has(
+        'C:\\AgentMesh\\.state\\polystrata\\terminal\\polystrata-overlay-default.json',
+      ),
+    ).toBe(true);
+
+    // Case 2: POST /api/models/load returns 404 -> falls back to stop + start
+    const fx404 = makeFixtures({
+      alivePids: new Set<number>([8888]),
+      netstatStdout: '  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       8888\n',
+      loopbackHealthOk: true,
+      lanHealthOk: true,
+      modelsOk: true,
+      loadStatus: 404,
+      envOverrides: { RUNNER_STRATA_ACCESS: 'lan' },
+      files: {
+        'C:\\AgentMesh\\.state\\polystrata-server-default.json': JSON.stringify({
+          pid: 8888,
+          startedAt: '2026-12-15T00:00:00.000Z',
+          port: 8080,
+          model: 'gemma4',
+          configPath: 'C:\\AgentMesh\\.state\\polystrata\\terminal\\strata-gemma4.json',
+          overlayPath:
+            'C:\\AgentMesh\\.state\\polystrata\\terminal\\polystrata-overlay-default.json',
+        }),
+      },
+    });
+    const fallbackSwitch = await fx404.manager.control('switch_model', { model: 'qwen36' });
+    expect(fallbackSwitch.ok).toBe(true);
+    expect(fx404.fetchCalls.some((c) => c.url.endsWith('/api/models/load'))).toBe(true);
+    expect(fx404.spawnCalls).toHaveLength(1);
+  });
+
+  it('detects missing sibling GGUF shards in probeStatus and fails fast in performStart', async () => {
+    const shard1 = 'C:\\AgentMesh\\data\\qwen4-00001-of-00002.gguf';
+    const fx = makeFixtures({
+      dirs: {
+        'C:\\AgentMesh\\.state\\polystrata\\terminal': ['strata-qwen4-ud-iq4_xs.json'],
+      },
+      files: {
+        'C:\\AgentMesh\\.state\\polystrata\\terminal\\strata-qwen4-ud-iq4_xs.json': JSON.stringify({
+          model_name: 'Qwen4-35B-A3B',
+          port: 8080,
+          args: ['--model', shard1, '--max-context', '131072'],
+        }),
+        [shard1]: 'shard-1-data',
+      },
+    });
+
+    const status = await fx.manager.probeStatus();
+    expect(status.installedModels).toHaveLength(1);
+    expect(status.installedModels[0]?.ready).toBe(false);
+    expect(status.installedModels[0]?.missingFiles).toEqual(['qwen4-00002-of-00002.gguf']);
+
+    const startOutcome = await fx.manager.control('start');
+    expect(startOutcome.ok).toBe(false);
+    expect(startOutcome.error).toContain('qwen4-00002-of-00002.gguf');
+    expect(fx.spawnCalls).toHaveLength(0);
   });
 });

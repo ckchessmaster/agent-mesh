@@ -30,7 +30,7 @@ export interface ActiveExportSession {
 
 const DEFAULT_EXPORT_IDLE_TTL_MS = 30 * 60_000;
 
-function extractCandidatePathsFromConfig(obj: Record<string, unknown>): string[] {
+export function extractCandidatePathsFromConfig(obj: Record<string, unknown>): string[] {
   const candidates: string[] = [];
   const collectValue = (val: unknown) => {
     if (typeof val === 'string') {
@@ -61,6 +61,36 @@ function extractCandidatePathsFromConfig(obj: Record<string, unknown>): string[]
     collectValue(value);
   }
   return candidates;
+}
+
+const GGUF_SHARD_RE = /^(.*)-(\d{5})-of-(\d{5})(\.gguf)$/i;
+
+/**
+ * If `filePath` is a sharded GGUF filename (`*-NNNNN-of-MMMMM.gguf`), returns
+ * all expected sibling shard paths `00001..MMMMM` in the same directory.
+ * Otherwise returns `[filePath]`.
+ */
+export function expandGgufShardPaths(
+  filePath: string,
+  pathImpl: typeof path.posix = path.posix,
+): string[] {
+  const base = pathImpl.basename(filePath);
+  const match = GGUF_SHARD_RE.exec(base);
+  if (!match) return [filePath];
+  const prefix = match[1]!;
+  const totalStr = match[3]!;
+  const ext = match[4]!;
+  const totalShards = Number.parseInt(totalStr, 10);
+  if (!Number.isInteger(totalShards) || totalShards <= 1 || totalShards > 99999) {
+    return [filePath];
+  }
+  const dir = pathImpl.dirname(filePath);
+  const shards: string[] = [];
+  for (let i = 1; i <= totalShards; i += 1) {
+    const idxStr = String(i).padStart(5, '0');
+    shards.push(pathImpl.join(dir, `${prefix}-${idxStr}-of-${totalStr}${ext}`));
+  }
+  return shards;
 }
 
 async function walkFilesRecursive(
@@ -173,8 +203,32 @@ export async function collectModelExportFiles(options: {
     }
     if (st.isSymbolicLink()) continue;
     if (st.isFile()) {
-      const rel = pathImpl.relative(resolvedDataDir, resolved);
-      await addFile('data', resolved, rel);
+      const shardPaths = expandGgufShardPaths(resolved, pathImpl);
+      if (shardPaths.length > 1) {
+        const missingShards: string[] = [];
+        for (const shardPath of shardPaths) {
+          if (!isSubpathStrictlyInside(resolvedDataDir, shardPath, platform)) continue;
+          try {
+            const shardStat = await fs.lstat(shardPath);
+            if (shardStat.isSymbolicLink() || !shardStat.isFile()) {
+              missingShards.push(pathImpl.basename(shardPath));
+              continue;
+            }
+            const rel = pathImpl.relative(resolvedDataDir, shardPath);
+            await addFile('data', shardPath, rel);
+          } catch {
+            missingShards.push(pathImpl.basename(shardPath));
+          }
+        }
+        if (missingShards.length > 0) {
+          throw new Error(
+            `Cannot export model "${options.model}": missing GGUF shard(s): ${missingShards.join(', ')}`,
+          );
+        }
+      } else {
+        const rel = pathImpl.relative(resolvedDataDir, resolved);
+        await addFile('data', resolved, rel);
+      }
     } else if (st.isDirectory()) {
       const nested = await walkFilesRecursive(resolved, pathImpl);
       for (const filePath of nested) {

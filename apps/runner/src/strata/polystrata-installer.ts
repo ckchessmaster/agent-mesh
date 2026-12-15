@@ -750,6 +750,29 @@ export class PolyStrataInstaller {
           }
 
           await this.mkdirImpl(this.pathApi.dirname(destPath));
+
+          if (file.kind === 'data') {
+            try {
+              const existingStat = await fs.stat(destPath);
+              if (existingStat.isFile() && existingStat.size === file.sizeBytes) {
+                doneBytes += file.sizeBytes;
+                emit(
+                  {
+                    ...currentJob,
+                    doneBytes,
+                    progressLabel: file.relativePath,
+                    message: `Verified existing ${file.relativePath} (skipping download)`,
+                    updatedAt: this.nowImpl().toISOString(),
+                  },
+                  false,
+                );
+                continue;
+              }
+            } catch {
+              // File does not exist yet; proceed with download
+            }
+          }
+
           const res = await this.fetchImpl(
             `${baseUrl}/file?id=${encodeURIComponent(file.id)}`,
             { headers: authHeaders, signal: controller.signal },
