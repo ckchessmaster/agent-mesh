@@ -4,6 +4,7 @@ import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
 import { isImageFilePath } from './attachments.js';
 import { resolveVaultAuthDir } from './auth-bundle.js';
 import {
+  STDIN_PROMPT_THRESHOLD_CHARS,
   sanitizeProfileSegment,
   type CliHarnessAdapter,
   type HarnessInvocation,
@@ -100,6 +101,9 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
 
     const imageAttachments = stagedAttachments.filter(isImageFilePath);
 
+    const useStdin = prompt.length > STDIN_PROMPT_THRESHOLD_CHARS;
+    const promptArg = useStdin ? '-' : prompt;
+
     if (request.externalSessionId?.trim()) {
       const sessionId = request.externalSessionId.trim();
       if (imageAttachments.length > 0) {
@@ -107,13 +111,13 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
         for (const attachmentPath of imageAttachments) {
           args.push('-i', attachmentPath);
         }
-        args.push('--', sessionId, prompt);
+        args.push('--', sessionId, promptArg);
       } else {
         args.push('resume', sessionId);
-        if (prompt.startsWith('-')) {
-          args.push('--', prompt);
+        if (!useStdin && promptArg.startsWith('-')) {
+          args.push('--', promptArg);
         } else {
-          args.push(prompt);
+          args.push(promptArg);
         }
       }
     } else {
@@ -121,10 +125,10 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
         args.push('-i', attachmentPath);
       }
 
-      if (imageAttachments.length > 0 || prompt.startsWith('-')) {
-        args.push('--', prompt);
+      if (imageAttachments.length > 0 || (!useStdin && promptArg.startsWith('-'))) {
+        args.push('--', promptArg);
       } else {
-        args.push(prompt);
+        args.push(promptArg);
       }
     }
 
@@ -177,6 +181,7 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
       args,
       env,
       cwd: request.worktreePath,
+      ...(useStdin ? { stdin: prompt } : {}),
     };
   }
 

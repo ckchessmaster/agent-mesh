@@ -113,6 +113,10 @@ export type RunnerStrataCatalogResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'strata_catalog_result' }
 >;
+export type RunnerStrataLogsResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'strata_logs_result' }
+>;
 export type RunnerStrataJobActionResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'strata_job_action_result' }
@@ -680,6 +684,10 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly pendingStrataCatalogs = new Map<
     string,
     PendingRpc<RunnerStrataCatalogResultMessage>
+  >();
+  private readonly pendingStrataLogs = new Map<
+    string,
+    PendingRpc<RunnerStrataLogsResultMessage>
   >();
   private readonly pendingStrataJobActions = new Map<
     string,
@@ -1962,6 +1970,16 @@ export class RunnerHub implements RunnerDispatcher {
         break;
       }
 
+      case 'strata_logs_result': {
+        const pending = this.pendingStrataLogs.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingStrataLogs.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
+
       case 'strata_job_action_result': {
         const pending = this.pendingStrataJobActions.get(message.requestId);
         if (pending) {
@@ -2096,6 +2114,7 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingInstallCompanion);
     rejectMap(this.pendingStrataControls);
     rejectMap(this.pendingStrataCatalogs);
+    rejectMap(this.pendingStrataLogs);
     rejectMap(this.pendingStrataJobActions);
     rejectMap(this.pendingStrataModelExports);
 
@@ -2719,7 +2738,10 @@ export class RunnerHub implements RunnerDispatcher {
         input.useWorktrees,
       ),
     };
-    const runner = this.selectLeastLoadedRunner(selectOpts);
+    const { runner: pinnedOrLeast } = this.selectSessionPinnedRunner(input.sessionId, selectOpts, {
+      requireEligibleForNewTurn: true,
+    });
+    const runner = pinnedOrLeast;
     if (!runner) {
       throw this.buildSelectionUnavailableError(
         selectOpts,
@@ -2797,6 +2819,37 @@ export class RunnerHub implements RunnerDispatcher {
     return this.sessionRunnerMap.get(sessionId);
   }
 
+  private selectSessionPinnedRunner(
+    sessionId: string | undefined,
+    selectOpts: SelectRunnerOptions,
+    opts: { requireEligibleForNewTurn?: boolean } = {},
+  ): { runner: ConnectedRunner | null; pinnedRunnerId: string | null } {
+    const pinnedRunnerId = sessionId ? (this.sessionRunnerMap.get(sessionId) ?? null) : null;
+    if (pinnedRunnerId) {
+      const pinned = this.runners.get(pinnedRunnerId);
+      const requiredLabels = (selectOpts.requiredLabels ?? []).map((l) => l.trim()).filter(Boolean);
+      const isOnlineAndMatchesLabels =
+        pinned !== undefined &&
+        pinned.socket.readyState === WS_OPEN &&
+        pinned.info.agentExecution !== false &&
+        this.runnerHasLabels(pinned, requiredLabels);
+
+      if (isOnlineAndMatchesLabels) {
+        if (!opts.requireEligibleForNewTurn) {
+          return { runner: pinned, pinnedRunnerId };
+        }
+        const acceptOk = !(selectOpts.requireAcceptingWork ?? true) || pinned.info.acceptingWork;
+        const dedicatedOk = !pinned.info.dedicated || requiredLabels.length > 0;
+        const harnessOk = this.runnerHasHarness(pinned, selectOpts.harness);
+        const diskOk = this.runnerHasDiskSpace(pinned, selectOpts.minFreeDiskMb);
+        if (acceptOk && dedicatedOk && harnessOk && diskOk) {
+          return { runner: pinned, pinnedRunnerId };
+        }
+      }
+    }
+    return { runner: this.selectLeastLoadedRunner(selectOpts), pinnedRunnerId };
+  }
+
   async cancelTurn(params: {
     sessionId: string;
     turnId: string;
@@ -2844,7 +2897,16 @@ export class RunnerHub implements RunnerDispatcher {
       requiredLabels: input.requiredLabels,
       requireAcceptingWork: false,
     };
-    const runner = this.selectLeastLoadedRunner(selectOpts);
+    const { runner: selectedRunner, pinnedRunnerId } = this.selectSessionPinnedRunner(
+      input.sessionId,
+      selectOpts,
+    );
+    if (pinnedRunnerId && selectedRunner?.info.runnerId !== pinnedRunnerId) {
+      throw new RunnerUnavailableError(
+        `Runner "${pinnedRunnerId}" (which holds this session's worktree) is offline`,
+      );
+    }
+    const runner = selectedRunner;
     if (!runner) {
       throw this.buildSelectionUnavailableError(
         selectOpts,
@@ -2888,7 +2950,20 @@ export class RunnerHub implements RunnerDispatcher {
       requiredLabels: input.requiredLabels,
       requireAcceptingWork: true,
     };
-    const runner = this.selectLeastLoadedRunner(selectOpts);
+    const { runner: selectedRunner, pinnedRunnerId } = this.selectSessionPinnedRunner(
+      input.sessionId,
+      selectOpts,
+    );
+    if (
+      input.action === 'push' &&
+      pinnedRunnerId &&
+      selectedRunner?.info.runnerId !== pinnedRunnerId
+    ) {
+      throw new RunnerUnavailableError(
+        `Runner "${pinnedRunnerId}" (which holds this session's worktree) is offline; reconnect it to commit and push changes`,
+      );
+    }
+    const runner = selectedRunner;
     if (!runner) {
       throw this.buildSelectionUnavailableError(
         selectOpts,
@@ -3655,6 +3730,44 @@ export class RunnerHub implements RunnerDispatcher {
     });
   }
 
+  async requestStrataLogs(params: {
+    runnerId: string;
+    instanceId?: string;
+    maxLines?: number;
+    timeoutMs?: number;
+  }): Promise<RunnerStrataLogsResultMessage> {
+    const runner = this.runners.get(params.runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
+      throw new RunnerUnavailableError(`Runner "${params.runnerId}" is not connected`);
+    }
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? 15_000;
+    return new Promise<RunnerStrataLogsResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingStrataLogs.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`Strata logs request timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pendingStrataLogs.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+      try {
+        this.sendToRunner(runner, {
+          type: 'strata_logs_request',
+          requestId,
+          ...(params.instanceId !== undefined ? { instanceId: params.instanceId } : {}),
+          ...(params.maxLines !== undefined ? { maxLines: params.maxLines } : {}),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingStrataLogs.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
   async installStrataModel(params: {
     runnerId: string;
     instanceId?: string;
@@ -4405,7 +4518,7 @@ export class RunnerHub implements RunnerDispatcher {
       requireAcceptingWork: true,
       minFreeDiskMb: this.getRequiredDiskForCheckout(true, input.useWorktrees),
     };
-    const runner = this.selectLeastLoadedRunner(selectOpts);
+    const { runner } = this.selectSessionPinnedRunner(input.sessionId, selectOpts);
     if (!runner) {
       throw this.buildSelectionUnavailableError(
         selectOpts,

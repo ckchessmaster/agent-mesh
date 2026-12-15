@@ -4042,4 +4042,92 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     expect(routingHtml).toContain('Chris Desktop');
     expect(routingHtml).toContain('Signed in as chris_personal (OS keyring)');
   });
+
+  it('lists installed Fleet PolyStrata devices in BenchmarkConfigEditor Inference mode and skips cli initial target', () => {
+    const cliOnlyProvider = {
+      ...sampleProviderStatus.provider,
+      id: 'cli-copilot',
+      name: 'Copilot CLI',
+      kind: 'cli' as const,
+      harnessType: 'copilot' as const,
+      modelId: 'gpt-5',
+    };
+    const fleetRunner: RunnerDto = {
+      runnerId: 'custom-gpu-box',
+      hostname: 'CUSTOM-GPU-BOX',
+      platform: 'win32',
+      version: '3.18.4',
+      role: 'local',
+      labels: [],
+      priority: 10,
+      dedicated: false,
+      agentExecution: true,
+      acceptingWork: true,
+      capabilities: [{ harness: 'copilot', available: true }],
+      activeTurnIds: [],
+      connectedAt: '2026-12-15T00:00:00.000Z',
+      lastHeartbeatAt: '2026-12-15T00:00:00.000Z',
+      gpuInference: true,
+      gpus: [],
+      strataInstances: [
+        {
+          instanceId: 'default',
+          installed: true,
+          managed: true,
+          gpuEligible: true,
+          state: 'stopped',
+          preset: 'qwen4-35b',
+          availablePresets: ['qwen4-35b', 'gemma4-26b'],
+          expectedAccess: 'lan',
+          configuredAccess: 'lan',
+          port: 8080,
+          lanAddresses: ['192.168.1.50'],
+          endpoints: ['http://192.168.1.50:8080'],
+          bindStatus: 'not_listening',
+          bindOk: false,
+          listenAddresses: [],
+          healthOk: false,
+          modelsOk: false,
+          modelId: null,
+          configuredModel: 'qwen4-35b-iq4',
+          availableModels: ['qwen4-35b-iq4'],
+          installedModels: [
+            {
+              id: 'qwen4-35b-iq4',
+              configName: 'strata-qwen4.json',
+              vision: false,
+              ready: true,
+              active: false,
+              missingFiles: [],
+            },
+          ],
+          contextTokens: null,
+          expectedContextTokens: 262144,
+          freeMemoryMb: 32768,
+          firewallRuleOk: true,
+          autoStartEnabled: false,
+          idleStopMinutes: 30,
+          warnings: [],
+          lastError: null,
+          checkedAt: '2026-12-15T00:00:00.000Z',
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      <BenchmarkConfigEditor
+        providers={[cliOnlyProvider]}
+        repos={[sampleRepo]}
+        runners={[fleetRunner]}
+        onRunNow={vi.fn(async () => {})}
+        onSaveSuite={vi.fn(async () => {})}
+      />,
+    );
+    expect(html).toContain('Fleet PolyStrata Devices');
+    expect(html).toContain('CUSTOM-GPU-BOX (strata · Fleet [stopped])');
+    expect(html).toContain('strata::custom-gpu-box::default');
+    expect(html).toContain('qwen4-35b-iq4');
+    // CLI provider must not be selected as an Inference target
+    expect(html).not.toContain('Copilot CLI (cli · copilot)');
+  });
 });

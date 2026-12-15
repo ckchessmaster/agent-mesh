@@ -164,6 +164,10 @@ export type ServerStrataCatalogRequestMessage = Extract<
   ServerToRunnerMessage,
   { type: 'strata_catalog_request' }
 >;
+export type ServerStrataLogsRequestMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'strata_logs_request' }
+>;
 export type ServerStrataInstallModelMessage = Extract<
   ServerToRunnerMessage,
   { type: 'strata_install_model' }
@@ -985,6 +989,9 @@ export class RunnerDaemon {
       case 'strata_catalog_request':
         void this.handleStrataCatalogRequest(message);
         break;
+      case 'strata_logs_request':
+        void this.handleStrataLogsRequest(message);
+        break;
       case 'strata_install_model':
         void this.handleStrataInstallModel(message);
         break;
@@ -1248,6 +1255,34 @@ export class RunnerDaemon {
         families: [],
         diskFreeByPath: [],
         gpus: [],
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleStrataLogsRequest(
+    message: ServerStrataLogsRequestMessage,
+  ): Promise<void> {
+    const instanceId = message.instanceId ?? 'default';
+    try {
+      const result = await this.strataFleetManager.getServerLogs(instanceId, message.maxLines);
+      this.wsClient.send({
+        type: 'strata_logs_result',
+        requestId: message.requestId,
+        ok: true,
+        instanceId,
+        logPath: result.logPath,
+        content: result.content,
+        truncated: result.truncated,
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'strata_logs_result',
+        requestId: message.requestId,
+        ok: false,
+        instanceId,
+        content: '',
+        truncated: false,
         error: err instanceof Error ? err.message : String(err),
       });
     }

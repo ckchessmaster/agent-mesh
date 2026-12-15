@@ -1006,6 +1006,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
         });
 
         if (invocation.stdin !== undefined && child.stdin) {
+          child.stdin.on('error', () => {});
           child.stdin.write(invocation.stdin);
           child.stdin.end();
         }

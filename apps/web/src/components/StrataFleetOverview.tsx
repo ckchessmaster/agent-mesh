@@ -161,17 +161,29 @@ export function StrataFleetOverview({
 }: StrataFleetOverviewProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [openSettingsKey, setOpenSettingsKey] = useState<string | null>(null);
+  const [actionErrorByInstance, setActionErrorByInstance] = useState<Record<string, string>>({});
 
   const runAction = async (
     instance: StrataInstanceDto,
     action: StrataControlAction,
     opts?: { model?: string },
   ) => {
-    const key = `${instance.runnerId}:${instance.instanceId}:${action}`;
+    const instKey = `${instance.runnerId}:${instance.instanceId}`;
+    const key = `${instKey}:${action}`;
     setBusyKey(key);
+    setActionErrorByInstance((prev) => {
+      if (!(instKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[instKey];
+      return next;
+    });
     try {
       await onControl(instance.runnerId, instance.instanceId, action, opts);
       await onRefresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setActionErrorByInstance((prev) => ({ ...prev, [instKey]: msg }));
+      await onRefresh().catch(() => undefined);
     } finally {
       setBusyKey(null);
     }
@@ -606,10 +618,16 @@ export function StrataFleetOverview({
                 </div>
               )}
               {instance.lastError && (
-                <div className="mt-2 rounded-lg border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-700 dark:text-rose-300">
+                <div className="mt-2 max-h-28 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-700 dark:text-rose-300">
                   {instance.lastError}
                 </div>
               )}
+              {actionErrorByInstance[`${instance.runnerId}:${instance.instanceId}`] &&
+                actionErrorByInstance[`${instance.runnerId}:${instance.instanceId}`] !== instance.lastError && (
+                  <div className="mt-2 max-h-28 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-700 dark:text-rose-300">
+                    {actionErrorByInstance[`${instance.runnerId}:${instance.instanceId}`]}
+                  </div>
+                )}
             </div>
           );
         })}

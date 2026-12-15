@@ -1,5 +1,9 @@
-import { useEffect, useState } from 'react';
-import { BUILTIN_BENCHMARK_PRESETS } from '@agentmesh/shared';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  BUILTIN_BENCHMARK_PRESETS,
+  makeFleetStrataProviderId,
+  parseFleetStrataProviderId,
+} from '@agentmesh/shared';
 import { Play, Plus, Save, Sparkles, Trash2 } from 'lucide-react';
 import { apiClient } from '../../api/client';
 import { ModelSelectorDropdown } from '../ModelSelectorDropdown';
@@ -13,12 +17,14 @@ import type {
   BenchmarkTarget,
   CreateBenchmarkRunInput,
   CreateBenchmarkSuiteInput,
+  DiscoveredModel,
   InferenceConfig,
   InferencePrompt,
   JudgeConfig,
   ProviderAccountDto,
   RepoDto,
   RunnerDto,
+  RunnerStrataInstanceStatus,
 } from '../../api/types';
 
 export interface BenchmarkConfigEditorProps {
@@ -38,6 +44,58 @@ function makeId(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+interface FleetStrataTargetOption {
+  providerId: string;
+  runnerId: string;
+  instanceId: string;
+  label: string;
+  defaultModelId: string;
+  instance: RunnerStrataInstanceStatus;
+}
+
+function buildFleetStrataOptions(
+  runners: RunnerDto[],
+  providers: ProviderAccountDto[],
+): FleetStrataTargetOption[] {
+  const options: FleetStrataTargetOption[] = [];
+  for (const runner of runners) {
+    const instances: RunnerStrataInstanceStatus[] =
+      runner.strataInstances && runner.strataInstances.length > 0
+        ? runner.strataInstances
+        : runner.strata
+          ? [{ ...runner.strata, instanceId: 'default' }]
+          : [];
+    for (const inst of instances) {
+      if (!inst.installed) continue;
+      const alreadyLinked = providers.some(
+        (p) =>
+          p.kind === 'strata' &&
+          p.strataRunnerId === runner.runnerId &&
+          (p.strataInstanceId ?? 'default') === inst.instanceId,
+      );
+      if (alreadyLinked) continue;
+      const hostLabel = runner.hostname || runner.runnerId;
+      const suffix = inst.instanceId !== 'default' ? ` · ${inst.instanceId}` : '';
+      const statusTag = ` [${inst.state}]`;
+      const defaultModelId =
+        inst.configuredModel ??
+        inst.modelId ??
+        inst.installedModels[0]?.id ??
+        inst.availableModels[0] ??
+        '';
+      options.push({
+        providerId: makeFleetStrataProviderId(runner.runnerId, inst.instanceId),
+        runnerId: runner.runnerId,
+        instanceId: inst.instanceId,
+        label: `${hostLabel}${suffix} (strata · Fleet${statusTag})`,
+        defaultModelId,
+        instance: inst,
+      });
+    }
+  }
+  return options;
+}
+
 export function BenchmarkConfigEditor({
   providers,
   repos,
@@ -52,14 +110,35 @@ export function BenchmarkConfigEditor({
   const [description, setDescription] = useState(initialSuite?.description ?? '');
   const [mode, setMode] = useState<BenchmarkMode>(initialSuite?.mode ?? 'inference');
 
+  const fleetStrataOptions = useMemo(
+    () => buildFleetStrataOptions(runners, providers),
+    [runners, providers],
+  );
+
   const [targets, setTargets] = useState<BenchmarkTarget[]>(() => {
     if (initialSuite?.targets && initialSuite.targets.length > 0) {
       return initialSuite.targets;
     }
-    const first = providers.find((p) => p.enabled) ?? providers[0];
-    return first
-      ? [{ id: makeId('t'), providerId: first.id, modelId: first.modelId }]
-      : [];
+    const initMode = initialSuite?.mode ?? 'inference';
+    const initEligible =
+      initMode === 'inference' ? providers.filter((p) => p.kind !== 'cli') : providers;
+    const first = initEligible.find((p) => p.enabled) ?? initEligible[0];
+    if (first) {
+      return [{ id: makeId('t'), providerId: first.id, modelId: first.modelId }];
+    }
+    if (initMode === 'inference' && fleetStrataOptions.length > 0) {
+      const fleetFirst = fleetStrataOptions[0]!;
+      return [
+        {
+          id: makeId('t'),
+          providerId: fleetFirst.providerId,
+          modelId: fleetFirst.defaultModelId || undefined,
+          strataRunnerId: fleetFirst.runnerId,
+          strataInstanceId: fleetFirst.instanceId,
+        },
+      ];
+    }
+    return [];
   });
 
   const initialInf =
@@ -230,11 +309,56 @@ export function BenchmarkConfigEditor({
       ? providers.filter((p) => p.kind !== 'cli')
       : providers;
 
+  const availableFleetOptions = mode === 'inference' ? fleetStrataOptions : [];
+
+  const handleModeChange = (nextMode: BenchmarkMode) => {
+    setMode(nextMode);
+    const nextEligibleProviders =
+      nextMode === 'inference' ? providers.filter((p) => p.kind !== 'cli') : providers;
+    const nextFleetOptions = nextMode === 'inference' ? fleetStrataOptions : [];
+    const fallbackProvider =
+      nextEligibleProviders.find((p) => p.enabled) ?? nextEligibleProviders[0];
+    const fallbackFleet = nextFleetOptions[0];
+
+    setTargets((prev) =>
+      prev.map((t) => {
+        const isEligibleProvider = nextEligibleProviders.some((p) => p.id === t.providerId);
+        const isEligibleFleet = nextFleetOptions.some((f) => f.providerId === t.providerId);
+        if (isEligibleProvider || isEligibleFleet) return t;
+        if (fallbackProvider) {
+          return {
+            ...t,
+            providerId: fallbackProvider.id,
+            modelId: fallbackProvider.modelId,
+            strataPreset: undefined,
+            strataRunnerId: undefined,
+            strataInstanceId: undefined,
+          };
+        }
+        if (fallbackFleet) {
+          return {
+            ...t,
+            providerId: fallbackFleet.providerId,
+            modelId: fallbackFleet.defaultModelId || undefined,
+            strataPreset: undefined,
+            strataRunnerId: fallbackFleet.runnerId,
+            strataInstanceId: fallbackFleet.instanceId,
+          };
+        }
+        return t;
+      }),
+    );
+  };
+
   const judgeEligibleProviders = providers;
   const selectedJudgeProvider = providers.find((p) => p.id === judgeProviderId) ?? null;
 
-  const getStrataPresetsForProvider = (providerId: string): string[] => {
-    const provider = providers.find((p) => p.id === providerId);
+  const getStrataPresetsForTarget = (target: BenchmarkTarget): string[] => {
+    const fleetOpt = fleetStrataOptions.find((f) => f.providerId === target.providerId);
+    if (fleetOpt) {
+      return fleetOpt.instance.availablePresets ?? [];
+    }
+    const provider = providers.find((p) => p.id === target.providerId);
     if (!provider || provider.kind !== 'strata') return [];
     const runner = runners.find((r) => r.runnerId === provider.strataRunnerId);
     if (!runner) return [];
@@ -244,13 +368,44 @@ export function BenchmarkConfigEditor({
     return inst?.availablePresets ?? runner.strata?.availablePresets ?? [];
   };
 
+  const getFleetModelsForTarget = (fleetOpt: FleetStrataTargetOption): DiscoveredModel[] => {
+    if (fleetOpt.instance.installedModels.length > 0) {
+      return fleetOpt.instance.installedModels.map((m) => ({
+        id: m.id,
+        displayName: m.size ? `${m.id} (${m.size})` : m.id,
+        source: 'api' as const,
+        ...(m.contextTokens ? { contextWindowTokens: m.contextTokens } : {}),
+      }));
+    }
+    return fleetOpt.instance.availableModels.map((id) => ({
+      id,
+      displayName: id,
+      source: 'api' as const,
+    }));
+  };
+
   const addTarget = () => {
     const fallback = eligibleProviders.find((p) => p.enabled) ?? eligibleProviders[0];
-    if (!fallback) return;
-    setTargets((prev) => [
-      ...prev,
-      { id: makeId('t'), providerId: fallback.id, modelId: fallback.modelId },
-    ]);
+    if (fallback) {
+      setTargets((prev) => [
+        ...prev,
+        { id: makeId('t'), providerId: fallback.id, modelId: fallback.modelId },
+      ]);
+      return;
+    }
+    const fleetFallback = availableFleetOptions[0];
+    if (fleetFallback) {
+      setTargets((prev) => [
+        ...prev,
+        {
+          id: makeId('t'),
+          providerId: fleetFallback.providerId,
+          modelId: fleetFallback.defaultModelId || undefined,
+          strataRunnerId: fleetFallback.runnerId,
+          strataInstanceId: fleetFallback.instanceId,
+        },
+      ]);
+    }
   };
 
   const updateTarget = (idx: number, patch: Partial<BenchmarkTarget>) => {
@@ -408,7 +563,7 @@ export function BenchmarkConfigEditor({
         <div className="inline-flex rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-0.5 text-xs">
           <button
             type="button"
-            onClick={() => setMode('inference')}
+            onClick={() => handleModeChange('inference')}
             className={`rounded-md px-3 py-1.5 font-medium transition ${
               mode === 'inference'
                 ? 'bg-indigo-600 text-white'
@@ -419,7 +574,7 @@ export function BenchmarkConfigEditor({
           </button>
           <button
             type="button"
-            onClick={() => setMode('agentic')}
+            onClick={() => handleModeChange('agentic')}
             className={`rounded-md px-3 py-1.5 font-medium transition ${
               mode === 'agentic'
                 ? 'bg-indigo-600 text-white'
@@ -474,7 +629,7 @@ export function BenchmarkConfigEditor({
           <button
             type="button"
             onClick={addTarget}
-            disabled={eligibleProviders.length === 0}
+            disabled={eligibleProviders.length === 0 && availableFleetOptions.length === 0}
             className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
           >
             <Plus className="h-3.5 w-3.5" /> Add Target
@@ -483,24 +638,46 @@ export function BenchmarkConfigEditor({
 
         <div className="space-y-2">
           {targets.map((target, idx) => {
-            const presets = getStrataPresetsForProvider(target.providerId);
+            const presets = getStrataPresetsForTarget(target);
             const selectedProvider = providers.find((p) => p.id === target.providerId);
+            const selectedFleetOpt =
+              availableFleetOptions.find((f) => f.providerId === target.providerId) ??
+              fleetStrataOptions.find((f) => f.providerId === target.providerId) ??
+              null;
+            const parsedFleet = parseFleetStrataProviderId(target.providerId);
+            const fleetModels = selectedFleetOpt ? getFleetModelsForTarget(selectedFleetOpt) : undefined;
             return (
               <div
                 key={target.id}
                 className="grid gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 sm:grid-cols-12"
               >
                 <div className="sm:col-span-4">
-                  <label className="mb-1 block text-[11px] text-[var(--text-muted)]">Provider</label>
+                  <label className="mb-1 block text-[11px] text-[var(--text-muted)]">Provider / Device</label>
                   <select
                     value={target.providerId}
                     onChange={(e) => {
-                      const p = providers.find((x) => x.id === e.target.value);
-                      updateTarget(idx, {
-                        providerId: e.target.value,
-                        modelId: p?.modelId ?? '',
-                        strataPreset: undefined,
-                      });
+                      const nextId = e.target.value;
+                      const p = providers.find((x) => x.id === nextId);
+                      if (p) {
+                        updateTarget(idx, {
+                          providerId: nextId,
+                          modelId: p.modelId ?? '',
+                          strataPreset: undefined,
+                          strataRunnerId: undefined,
+                          strataInstanceId: undefined,
+                        });
+                        return;
+                      }
+                      const f = availableFleetOptions.find((x) => x.providerId === nextId);
+                      if (f) {
+                        updateTarget(idx, {
+                          providerId: nextId,
+                          modelId: f.defaultModelId || undefined,
+                          strataPreset: undefined,
+                          strataRunnerId: f.runnerId,
+                          strataInstanceId: f.instanceId,
+                        });
+                      }
                     }}
                     className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                   >
@@ -509,6 +686,20 @@ export function BenchmarkConfigEditor({
                         {p.name} ({p.kind} · {p.harnessType})
                       </option>
                     ))}
+                    {availableFleetOptions.length > 0 && (
+                      <optgroup label="Fleet PolyStrata Devices">
+                        {availableFleetOptions.map((f) => (
+                          <option key={f.providerId} value={f.providerId}>
+                            {f.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {!selectedProvider && !selectedFleetOpt && parsedFleet && (
+                      <option value={target.providerId}>
+                        {parsedFleet.runnerId} · {parsedFleet.instanceId} (Fleet Strata)
+                      </option>
+                    )}
                   </select>
                 </div>
 
@@ -519,11 +710,14 @@ export function BenchmarkConfigEditor({
                     value={target.modelId ?? ''}
                     onChange={(nextModel) => updateTarget(idx, { modelId: nextModel })}
                     provider={selectedProvider ?? null}
+                    models={fleetModels}
                     allowEmpty={true}
                     emptyLabel={
                       selectedProvider?.modelId
                         ? `Default (${selectedProvider.modelId})`
-                        : 'Provider default'
+                        : selectedFleetOpt?.defaultModelId
+                          ? `Default (${selectedFleetOpt.defaultModelId})`
+                          : 'Provider default'
                     }
                     placeholder="Select model…"
                   />

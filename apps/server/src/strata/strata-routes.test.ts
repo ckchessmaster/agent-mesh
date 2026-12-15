@@ -231,6 +231,15 @@ describe('registerStrataRoutes proxy HTTP lifecycle', () => {
           updatedAt: '2026-12-15T00:00:01.000Z',
         },
       })),
+      requestStrataLogs: vi.fn(async () => ({
+        type: 'strata_logs_result' as const,
+        requestId: 'logs-1',
+        ok: true,
+        instanceId: 'default',
+        logPath: 'C:\\AgentMesh\\.state\\polystrata-server-default.log',
+        content: 'EngineDied: cannot open shard 2',
+        truncated: false,
+      })),
     };
 
     registerStrataRoutes(app, {
@@ -278,6 +287,18 @@ describe('registerStrataRoutes proxy HTTP lifecycle', () => {
       instanceId: 'default',
       model: 'qwen3.6-35b',
       deleteFiles: true,
+    });
+
+    const logsRes = await app.inject({
+      method: 'GET',
+      url: '/api/strata/chris-desktop/default/logs?lines=100',
+    });
+    expect(logsRes.statusCode).toBe(200);
+    expect(logsRes.json().content).toContain('cannot open shard 2');
+    expect(mockRunnerHub.requestStrataLogs).toHaveBeenCalledWith({
+      runnerId: 'chris-desktop',
+      instanceId: 'default',
+      maxLines: 100,
     });
 
     const cancelRes = await app.inject({

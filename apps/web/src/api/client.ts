@@ -1273,6 +1273,23 @@ export class ApiClient {
     );
   }
 
+  getStrataLogs(
+    runnerId: string,
+    instanceId: string,
+    lines = 200,
+  ): Promise<{
+    ok: boolean;
+    instanceId: string;
+    logPath: string | null;
+    content: string;
+    truncated: boolean;
+    error?: string;
+  }> {
+    return this.request(
+      `/api/strata/${encodeURIComponent(runnerId)}/${encodeURIComponent(instanceId)}/logs?lines=${encodeURIComponent(String(lines))}`,
+    );
+  }
+
   installStrataModel(
     runnerId: string,
     instanceId: string,
