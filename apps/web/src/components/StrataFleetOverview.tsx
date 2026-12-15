@@ -437,7 +437,14 @@ export function StrataFleetOverview({
                 {(instance.installedModels?.length ?? 0) > 0 ? (
                   <select
                     aria-label={`Switch model for ${instance.hostname}`}
-                    value={instance.modelId ?? instance.installedModels[0]?.id ?? ''}
+                    value={
+                      instance.installedModels.find((m) => m.active)?.id ??
+                      instance.installedModels.find(
+                        (m) => m.id === instance.configuredModel || m.id === instance.modelId,
+                      )?.id ??
+                      instance.installedModels[0]?.id ??
+                      ''
+                    }
                     disabled={busy}
                     onChange={(e) => {
                       if (e.target.value) {

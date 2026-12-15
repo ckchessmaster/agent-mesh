@@ -3403,6 +3403,46 @@ describe('UI component render checks', () => {
     );
     expect(failedJobHtml).toContain('ENOENT: no such file or directory');
 
+    // Dropdown selects active installed model key even when live modelId is a different model_name
+    const activeModelHtml = renderToStaticMarkup(
+      <StrataFleetOverview
+        instances={[
+          {
+            ...fleetInstance,
+            modelId: 'Qwen4-35B-A3B',
+            configuredModel: 'qwen4-ud-iq4_xs',
+            installedModels: [
+              {
+                id: 'qwen4-gsq-iq2_s',
+                configName: 'strata-qwen4-gsq-iq2_s.json',
+                vision: false,
+                ready: true,
+                active: false,
+                missingFiles: [],
+              },
+              {
+                id: 'qwen4-ud-iq4_xs',
+                configName: 'strata-qwen4-ud-iq4_xs.json',
+                vision: false,
+                ready: true,
+                active: true,
+                missingFiles: [],
+              },
+            ],
+          },
+        ]}
+        loading={false}
+        error={null}
+        latestSampleFor={() => undefined}
+        latestRequestFor={() => undefined}
+        onControl={vi.fn(async () => {})}
+        onUpdateConfig={vi.fn(async () => {})}
+        onSelect={vi.fn()}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+    expect(activeModelHtml).toContain('<option value="qwen4-ud-iq4_xs" selected=""');
+
     // RunnersPanel workload selector, GPU badges, and .env snippet
     const gpuRunnerHtml = renderToStaticMarkup(
       <RunnersPanel

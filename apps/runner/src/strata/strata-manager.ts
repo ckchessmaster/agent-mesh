@@ -32,6 +32,8 @@ import { buildAndWriteOverlayConfig } from './polystrata-overlay.js';
 import {
   PolyStrataExportManager,
   collectModelExportFiles,
+  expandGgufShardPaths,
+  extractCandidatePathsFromConfig,
 } from './polystrata-transfer.js';
 
 const PRESET_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -342,7 +344,7 @@ function parseContextFromJson(obj: Record<string, unknown>): number | null {
 }
 
 function parseModelFromJson(obj: Record<string, unknown>): string | null {
-  for (const key of ['model_id', 'modelId', 'model'] as const) {
+  for (const key of ['model_name', 'model_id', 'modelId', 'model'] as const) {
     const val = obj[key];
     if (typeof val === 'string' && val.trim().length > 0) {
       return val.trim();
@@ -612,7 +614,50 @@ export class StrataManager {
   }
 
   private get overlayConfigPath(): string {
+    return this.pathApi.join(this.terminalDir, `polystrata-overlay-${this.instanceId}.json`);
+  }
+
+  private get legacyOverlayConfigPath(): string {
     return this.pathApi.join(this.config.stateRoot, `polystrata-overlay-${this.instanceId}.json`);
+  }
+
+  private isPathOutsideDir(filePath: string, dirPath: string): boolean {
+    const resolvedFileDir = this.pathApi.dirname(this.pathApi.resolve(filePath));
+    const resolvedDir = this.pathApi.resolve(dirPath);
+    if (this.platform === 'win32') {
+      return resolvedFileDir.toLowerCase() !== resolvedDir.toLowerCase();
+    }
+    return resolvedFileDir !== resolvedDir;
+  }
+
+  private async findMissingModelFiles(obj: Record<string, unknown>): Promise<string[]> {
+    const candidates = extractCandidatePathsFromConfig(obj);
+    const weightPaths = new Set<string>();
+    const weightExtRe = /\.(gguf|safetensors|bin|ggml)$/i;
+
+    for (const candidate of candidates) {
+      if (!this.pathApi.isAbsolute(candidate)) continue;
+      if (!weightExtRe.test(candidate)) continue;
+      const expanded = expandGgufShardPaths(this.pathApi.resolve(candidate), this.pathApi);
+      for (const p of expanded) {
+        weightPaths.add(p);
+      }
+    }
+
+    const missing: string[] = [];
+    const seenMissing = new Set<string>();
+    for (const filePath of weightPaths) {
+      const exists = await this.fileExistsImpl(filePath);
+      if (!exists) {
+        const name = this.pathApi.basename(filePath);
+        const key = this.platform === 'win32' ? name.toLowerCase() : name;
+        if (!seenMissing.has(key)) {
+          seenMissing.add(key);
+          missing.push(name);
+        }
+      }
+    }
+    return missing;
   }
 
   private get serverLogPath(): string {
@@ -1073,7 +1118,7 @@ export class StrataManager {
   ): Promise<{
     reachable: boolean;
     activeModel: string | null;
-    items: Array<{ id: string; ready?: boolean; active?: boolean; missingFiles?: string[] }>;
+    items: Array<{ id: string; config?: string; ready?: boolean; active?: boolean; missingFiles?: string[] }>;
   } | null> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort('Timeout'), HTTP_PROBE_TIMEOUT_MS);
@@ -1100,7 +1145,7 @@ export class StrataManager {
             : typeof payload.model === 'string' && payload.model.trim()
               ? payload.model.trim()
               : null;
-      const items: Array<{ id: string; ready?: boolean; active?: boolean; missingFiles?: string[] }> = [];
+      const items: Array<{ id: string; config?: string; ready?: boolean; active?: boolean; missingFiles?: string[] }> = [];
       for (const entry of payload.models ?? []) {
         if (!entry || typeof entry !== 'object') continue;
         const id =
@@ -1110,6 +1155,10 @@ export class StrataManager {
               ? entry.name
               : '';
         if (!id) continue;
+        const config =
+          typeof entry.config === 'string' && entry.config.trim()
+            ? this.pathApi.basename(entry.config.trim())
+            : undefined;
         const isCurrent =
           typeof entry.current === 'boolean'
             ? entry.current
@@ -1118,6 +1167,7 @@ export class StrataManager {
               : undefined;
         items.push({
           id,
+          ...(config ? { config } : {}),
           ...(typeof entry.ready === 'boolean' ? { ready: entry.ready } : {}),
           ...(isCurrent !== undefined ? { active: isCurrent } : {}),
           ...(Array.isArray(entry.missing_files)
@@ -1421,27 +1471,36 @@ export class StrataManager {
     const expectedContextTokens =
       configuredContextTokens ?? this.config.strata.expectedContextTokens ?? activeConfig?.contextTokens ?? liveContextTokens;
 
-    const installedModels: StrataInstalledModel[] = configs.map((cfg) => {
-      const apiMatch = apiModelsProbe?.items.find(
-        (item) => item.id === cfg.modelKey || item.id === cfg.modelId,
-      );
-      const isActive =
-        state === 'running' &&
-        (apiMatch?.active === true ||
-          cfg.modelKey === effectiveModelId ||
-          cfg.modelId === effectiveModelId);
-      return {
-        id: cfg.modelKey,
-        configName: cfg.configName,
-        family: cfg.family,
-        size: cfg.size,
-        contextTokens: cfg.contextTokens,
-        vision: cfg.vision,
-        ready: apiMatch?.ready ?? true,
-        active: isActive,
-        missingFiles: apiMatch?.missingFiles ?? [],
-      };
-    });
+    const installedModels: StrataInstalledModel[] = await Promise.all(
+      configs.map(async (cfg) => {
+        const apiMatch = apiModelsProbe?.items.find(
+          (item) =>
+            item.id === cfg.modelKey ||
+            item.id === cfg.modelId ||
+            (item.config !== undefined && item.config === cfg.configName),
+        );
+        const localMissingFiles = await this.findMissingModelFiles(cfg.obj);
+        const missingFiles = Array.from(
+          new Set([...(apiMatch?.missingFiles ?? []), ...localMissingFiles]),
+        );
+        const isActive =
+          state === 'running' &&
+          (apiMatch?.active === true ||
+            cfg.modelKey === effectiveModelId ||
+            cfg.modelId === effectiveModelId);
+        return {
+          id: cfg.modelKey,
+          configName: cfg.configName,
+          family: cfg.family,
+          size: cfg.size,
+          contextTokens: cfg.contextTokens,
+          vision: cfg.vision,
+          ready: (apiMatch?.ready ?? true) && missingFiles.length === 0,
+          active: isActive,
+          missingFiles,
+        };
+      }),
+    );
 
     const availableModels = Array.from(
       new Set([
@@ -1894,6 +1953,20 @@ export class StrataManager {
       };
     }
 
+    const missingFiles = await this.findMissingModelFiles(activeConfig.obj);
+    if (missingFiles.length > 0) {
+      const missingMsg = `Missing model file(s) for "${activeConfig.modelKey}": ${missingFiles.join(', ')}. Re-pull from a peer runner or reinstall the model.`;
+      this.lastLaunchError = missingMsg;
+      const errStatus = await this.probeStatus();
+      return {
+        ok: false,
+        action: reportedAction,
+        status: errStatus.lastError ? errStatus : { ...errStatus, lastError: missingMsg },
+        error: missingMsg,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
     // If server.py is already alive in unloaded state, load the model via HTTP instead of respawning
     if (preStatus.state === 'unloaded') {
       const loadOutcome = await this.performSwitchModel(activeConfig.modelKey, startedAt);
@@ -1925,6 +1998,7 @@ export class StrataManager {
 
     let startError: string | null = null;
     try {
+      await this.rmFileImpl(this.legacyOverlayConfigPath).catch(() => undefined);
       const { overlayPath } = await buildAndWriteOverlayConfig({
         baseConfigPath: activeConfig.configPath,
         overlayPath: this.overlayConfigPath,
@@ -2265,6 +2339,20 @@ export class StrataManager {
       };
     }
 
+    const missingFiles = await this.findMissingModelFiles(matched.obj);
+    if (missingFiles.length > 0) {
+      const missingMsg = `Missing model file(s) for "${matched.modelKey}": ${missingFiles.join(', ')}. Re-pull from a peer runner or reinstall the model.`;
+      this.lastLaunchError = missingMsg;
+      const errStatus = await this.probeStatus();
+      return {
+        ok: false,
+        action: 'switch_model',
+        status: errStatus.lastError ? errStatus : { ...errStatus, lastError: missingMsg },
+        error: missingMsg,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
     this.persistedConfig.model = matched.modelKey;
     await this.savePersistedConfig().catch(() => undefined);
 
@@ -2273,6 +2361,22 @@ export class StrataManager {
       return { ...startOutcome, action: 'switch_model' };
     }
     if (preStatus.state === 'error' || preStatus.state === 'misconfigured') {
+      await this.performStop(startedAt, 'stop');
+      const startOutcome = await this.performStart(startedAt, 'start');
+      return { ...startOutcome, action: 'switch_model' };
+    }
+
+    const pidState = await this.readPidState();
+    if (
+      pidState !== null &&
+      pidState.overlayPath.trim().length > 0 &&
+      this.isPathOutsideDir(pidState.overlayPath, this.terminalDir)
+    ) {
+      this.logger.info('Restarting PolyStrata to migrate legacy overlay path into terminalDir', {
+        instanceId: this.instanceId,
+        oldOverlayPath: pidState.overlayPath,
+        newOverlayPath: this.overlayConfigPath,
+      });
       await this.performStop(startedAt, 'stop');
       const startOutcome = await this.performStart(startedAt, 'start');
       return { ...startOutcome, action: 'switch_model' };
@@ -2287,6 +2391,7 @@ export class StrataManager {
     });
 
     let switchError: string | null = null;
+    let needsRestartFallback = false;
     try {
       const controller = new AbortController();
       const timer = setTimeout(
@@ -2303,10 +2408,12 @@ export class StrataManager {
         const res = await this.fetchImpl(`http://127.0.0.1:${preStatus.port}/api/models/load`, {
           method: 'POST',
           headers,
-          body: JSON.stringify({ model: matched.modelKey }),
+          body: JSON.stringify({ model: matched.configName }),
           signal: controller.signal,
         });
-        if (!res.ok) {
+        if (res.status === 404) {
+          needsRestartFallback = true;
+        } else if (!res.ok) {
           const text = await res.text().catch(() => '');
           switchError = text.trim() || `POST /api/models/load failed with HTTP ${res.status}`;
         }
@@ -2317,6 +2424,17 @@ export class StrataManager {
       switchError = err instanceof Error ? err.message : String(err);
     } finally {
       this.transitionalState = null;
+    }
+
+    if (needsRestartFallback) {
+      this.logger.warn('POST /api/models/load returned 404 for installed model; falling back to restart', {
+        instanceId: this.instanceId,
+        model: matched.modelKey,
+        configName: matched.configName,
+      });
+      await this.performStop(startedAt, 'stop');
+      const startOutcome = await this.performStart(startedAt, 'start');
+      return { ...startOutcome, action: 'switch_model' };
     }
 
     if (switchError) {
