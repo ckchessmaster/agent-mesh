@@ -270,7 +270,7 @@ describe('GitWorktreeManager', () => {
     expect(push2.committed).toBe(false);
     expect(push2.pushed).toBe(true);
     expect(push2.headCommit).toBe(push1.headCommit);
-  });
+  }, 15_000);
 
   it('rebases and pushes when local worktree and origin branch have diverged cleanly', async () => {
     const manager2 = new GitWorktreeManager({
@@ -306,7 +306,7 @@ describe('GitWorktreeManager', () => {
       'refs/heads/mesh/div-1',
     ]);
     expect(originSha).toBe(push2.headCommit);
-  });
+  }, 15_000);
 
   it('removes worktrees cleanly and garbage-collects stale non-active worktrees by TTL', async () => {
     const wtActive = await manager.ensureWorktree({

@@ -914,7 +914,21 @@ export class GitWorktreeManager {
       if (ancestorRes.exitCode === 0) {
         await this.runGit(['-C', resolvedPath, 'merge', '--ff-only', remoteRef]);
       } else {
-        const rebaseRes = await this.runGit(['-C', resolvedPath, 'rebase', remoteRef], {
+        const rebaseArgs = ['-C', resolvedPath];
+        const nameRes = await this.runGit(['-C', resolvedPath, 'config', '--get', 'user.name'], {
+          allowNonZero: true,
+        });
+        const emailRes = await this.runGit(['-C', resolvedPath, 'config', '--get', 'user.email'], {
+          allowNonZero: true,
+        });
+        if (nameRes.exitCode !== 0 || !nameRes.stdout.trim()) {
+          rebaseArgs.push('-c', `user.name=${this.defaultAuthorName}`);
+        }
+        if (emailRes.exitCode !== 0 || !emailRes.stdout.trim()) {
+          rebaseArgs.push('-c', `user.email=${this.defaultAuthorEmail}`);
+        }
+        rebaseArgs.push('rebase', remoteRef);
+        const rebaseRes = await this.runGit(rebaseArgs, {
           allowNonZero: true,
         });
         if (rebaseRes.exitCode !== 0) {

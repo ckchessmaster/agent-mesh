@@ -413,7 +413,16 @@ describe('AgyHarnessAdapter ACP execution', () => {
       controller.signal,
     );
 
-    setTimeout(() => controller.abort('User cancelled plan turn'), 400);
+    // Wait until permission response has been recorded before cancelling
+    for (let i = 0; i < 40; i += 1) {
+      const exists = await fs
+        .access(capturePath)
+        .then(() => true)
+        .catch(() => false);
+      if (exists) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    controller.abort('User cancelled plan turn');
     const result = await turnPromise;
 
     expect(result.status).toBe('cancelled');
