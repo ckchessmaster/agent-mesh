@@ -230,6 +230,7 @@ export const StrataInstallJobKindSchema = z.enum([
   'bootstrap',
   'update',
   'install_model',
+  'pull_model',
   'remove_model',
 ]);
 export type StrataInstallJobKind = z.infer<typeof StrataInstallJobKindSchema>;
@@ -929,6 +930,33 @@ export type RunnerStrataJobProgressMessage = z.infer<
   typeof RunnerStrataJobProgressMessageSchema
 >;
 
+export const StrataExportFileEntrySchema = z.object({
+  id: z.string().min(1),
+  kind: z.enum(['config', 'data']),
+  relativePath: z.string().min(1),
+  sizeBytes: z.number().nonnegative(),
+});
+export type StrataExportFileEntry = z.infer<typeof StrataExportFileEntrySchema>;
+
+export const RunnerStrataModelExportPreparedMessageSchema = z.object({
+  type: z.literal('strata_model_export_prepared'),
+  requestId: z.string().min(1),
+  runnerId: z.string().min(1),
+  instanceId: z.string().min(1),
+  ok: z.boolean(),
+  exportId: z.string().min(1).optional(),
+  port: z.number().int().min(1).max(65535).optional(),
+  token: z.string().min(1).optional(),
+  lanAddresses: z.array(z.string()).default([]),
+  sourceDataDir: z.string().min(1).optional(),
+  totalBytes: z.number().nonnegative().default(0),
+  files: z.array(StrataExportFileEntrySchema).default([]),
+  error: z.string().nullable().optional(),
+});
+export type RunnerStrataModelExportPreparedMessage = z.infer<
+  typeof RunnerStrataModelExportPreparedMessageSchema
+>;
+
 export const RunnerStrataJobActionResultMessageSchema = z.object({
   type: z.literal('strata_job_action_result'),
   requestId: z.string().min(1),
@@ -1085,6 +1113,7 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerStrataCatalogResultMessageSchema,
   RunnerStrataJobProgressMessageSchema,
   RunnerStrataJobActionResultMessageSchema,
+  RunnerStrataModelExportPreparedMessageSchema,
   RunnerStrataHttpResponseHeadMessageSchema,
   RunnerStrataHttpResponseChunkMessageSchema,
   RunnerStrataHttpResponseEndMessageSchema,
@@ -1449,6 +1478,41 @@ export const ServerStrataCancelJobMessageSchema = z.object({
 });
 export type ServerStrataCancelJobMessage = z.infer<typeof ServerStrataCancelJobMessageSchema>;
 
+export const ServerStrataPrepareModelExportMessageSchema = z.object({
+  type: z.literal('strata_prepare_model_export'),
+  requestId: z.string().min(1),
+  instanceId: z.string().min(1).max(64).optional(),
+  model: z.string().trim().min(1).max(256),
+});
+export type ServerStrataPrepareModelExportMessage = z.infer<
+  typeof ServerStrataPrepareModelExportMessageSchema
+>;
+
+export const ServerStrataCloseModelExportMessageSchema = z.object({
+  type: z.literal('strata_close_model_export'),
+  instanceId: z.string().min(1).max(64).optional(),
+  exportId: z.string().min(1),
+});
+export type ServerStrataCloseModelExportMessage = z.infer<
+  typeof ServerStrataCloseModelExportMessageSchema
+>;
+
+export const ServerStrataPullModelMessageSchema = z.object({
+  type: z.literal('strata_pull_model'),
+  requestId: z.string().min(1),
+  instanceId: z.string().min(1).max(64).optional(),
+  model: z.string().trim().min(1).max(256),
+  sourceRunnerId: z.string().min(1),
+  sourceHostname: z.string().min(1),
+  sourceUrls: z.array(z.string().min(1)).min(1),
+  token: z.string().min(1),
+  sourceDataDir: z.string().min(1),
+  targetDataDir: z.string().trim().min(1).max(512).optional(),
+  totalBytes: z.number().nonnegative(),
+  files: z.array(StrataExportFileEntrySchema).min(1),
+});
+export type ServerStrataPullModelMessage = z.infer<typeof ServerStrataPullModelMessageSchema>;
+
 // ---------------------------------------------------------------------------
 // Strata inference proxy + telemetry tunnel messages
 // ---------------------------------------------------------------------------
@@ -1565,6 +1629,9 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerStrataInstallModelMessageSchema,
   ServerStrataRemoveModelMessageSchema,
   ServerStrataCancelJobMessageSchema,
+  ServerStrataPrepareModelExportMessageSchema,
+  ServerStrataCloseModelExportMessageSchema,
+  ServerStrataPullModelMessageSchema,
   ServerStrataHttpRequestMessageSchema,
   ServerStrataHttpAbortMessageSchema,
   ServerStrataTelemetrySubscribeMessageSchema,

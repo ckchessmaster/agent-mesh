@@ -8,6 +8,7 @@ import type {
   StrataCatalogFamily,
   StrataCatalogModel,
   StrataDiskFreeEntry,
+  StrataExportFileEntry,
   StrataInstallJobStatus,
 } from '@agentmesh/shared';
 import {
@@ -17,6 +18,7 @@ import {
 } from '../process/kill-tree.js';
 import { detectHostGpus } from './gpu-detect.js';
 import type { PolyStrataBootstrap } from './polystrata-bootstrap.js';
+import { rewriteConfigDataDir } from './polystrata-transfer.js';
 
 export interface InstallModelParams {
   family: string;
@@ -35,6 +37,18 @@ export interface RemoveModelParams {
   model: string;
   deleteFiles?: boolean;
   dataDir?: string;
+}
+
+export interface PullModelParams {
+  model: string;
+  sourceRunnerId: string;
+  sourceHostname: string;
+  sourceUrls: string[];
+  token: string;
+  sourceDataDir: string;
+  targetDataDir?: string;
+  totalBytes: number;
+  files: StrataExportFileEntry[];
 }
 
 export interface PolyStrataInstallerOptions {
@@ -59,6 +73,7 @@ export interface PolyStrataInstallerOptions {
   rmImpl?: (targetPath: string, opts?: { recursive?: boolean; force?: boolean }) => Promise<void>;
   statfsImpl?: (targetPath: string) => Promise<{ bavail: number; bsize: number }>;
   detectGpusImpl?: () => Promise<RunnerGpuInfo[]>;
+  fetchImpl?: typeof fetch;
   nowImpl?: () => Date;
   progressThrottleMs?: number;
 }
@@ -210,12 +225,22 @@ export function applySetupJsonlLine(
     };
   }
 
-  const eventType = typeof event.type === 'string' ? event.type : '';
+  const eventType =
+    typeof event.event === 'string'
+      ? event.event
+      : typeof event.type === 'string'
+        ? event.type
+        : '';
   const next: StrataInstallJobStatus = { ...job, updatedAt: nowIso };
 
   switch (eventType) {
     case 'step': {
-      next.step = typeof event.step === 'string' ? event.step : next.step;
+      next.step =
+        typeof event.step === 'string'
+          ? event.step
+          : typeof event.n === 'number' || typeof event.n === 'string'
+            ? String(event.n)
+            : next.step;
       next.stepTitle =
         typeof event.title === 'string'
           ? event.title
@@ -301,10 +326,12 @@ export class PolyStrataInstaller {
   private readonly rmImpl: (targetPath: string, opts?: { recursive?: boolean; force?: boolean }) => Promise<void>;
   private readonly statfsImpl: (targetPath: string) => Promise<{ bavail: number; bsize: number }>;
   private readonly detectGpusImpl: () => Promise<RunnerGpuInfo[]>;
+  private readonly fetchImpl: typeof fetch;
   private readonly nowImpl: () => Date;
   private readonly progressThrottleMs: number;
 
   private activeChild: { jobId: string; child: ChildProcess; cancelRequested: boolean } | null = null;
+  private activePull: { jobId: string; controller: AbortController; cancelRequested: boolean } | null = null;
   private activeJob: StrataInstallJobStatus | null = null;
 
   constructor(options: PolyStrataInstallerOptions) {
@@ -358,6 +385,7 @@ export class PolyStrataInstaller {
       });
     this.detectGpusImpl =
       options.detectGpusImpl ?? (() => detectHostGpus({ platform: this.platform }));
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.nowImpl = options.nowImpl ?? (() => new Date());
     this.progressThrottleMs = options.progressThrottleMs ?? 1_000;
   }
@@ -548,6 +576,24 @@ export class PolyStrataInstaller {
   }
 
   async cancelActiveJob(jobId?: string): Promise<{ ok: boolean; job: StrataInstallJobStatus | null; error?: string }> {
+    const activePull = this.activePull;
+    if (activePull) {
+      if (jobId && activePull.jobId !== jobId) {
+        return { ok: false, job: this.activeJob, error: `Job "${jobId}" is not currently active` };
+      }
+      activePull.cancelRequested = true;
+      activePull.controller.abort();
+      if (this.activeJob && this.activeJob.jobId === activePull.jobId) {
+        this.activeJob = {
+          ...this.activeJob,
+          state: 'cancelled',
+          message: 'Model transfer cancelled by user.',
+          updatedAt: this.nowImpl().toISOString(),
+        };
+      }
+      return { ok: true, job: this.activeJob };
+    }
+
     const active = this.activeChild;
     if (!active) {
       return { ok: false, job: this.activeJob, error: 'No active PolyStrata install job' };
@@ -577,11 +623,292 @@ export class PolyStrataInstaller {
     return { ok: true, job: this.activeJob };
   }
 
+  async pullModel(
+    params: PullModelParams,
+    onProgress?: (job: StrataInstallJobStatus) => void,
+  ): Promise<StrataInstallJobStatus> {
+    if (this.activeChild || this.activePull) {
+      throw new Error('Another PolyStrata installation or transfer job is already running');
+    }
+    if (!isValidPolyStrataModelId(params.model)) {
+      throw new Error(`Invalid PolyStrata model name "${params.model}"`);
+    }
+    const venvPython = await this.bootstrap.resolveVenvPython();
+    if (!venvPython || !(await this.fileExistsImpl(this.bootstrap.setupPyPath))) {
+      throw new Error('PolyStrata is not bootstrapped yet. Run Install PolyStrata first.');
+    }
+
+    const targetDataDir = params.targetDataDir?.trim() || this.defaultDataDir;
+    await this.mkdirImpl(targetDataDir);
+
+    const startedAt = this.nowImpl().toISOString();
+    const jobId = randomUUID();
+    const controller = new AbortController();
+    const pullRecord = { jobId, controller, cancelRequested: false };
+    this.activePull = pullRecord;
+
+    let currentJob: StrataInstallJobStatus = {
+      jobId,
+      kind: 'pull_model',
+      state: 'running',
+      model: params.model,
+      step: 'connect',
+      stepTitle: `Connecting to ${params.sourceHostname}`,
+      doneBytes: 0,
+      totalBytes: params.totalBytes,
+      message: `Probing LAN addresses for ${params.sourceHostname}…`,
+      startedAt,
+      updatedAt: startedAt,
+    };
+    this.activeJob = currentJob;
+    onProgress?.(currentJob);
+
+    let lastEmittedMs = Date.now();
+    const emit = (next: StrataInstallJobStatus, immediate: boolean) => {
+      currentJob = next;
+      this.activeJob = next;
+      const nowMs = Date.now();
+      if (immediate || nowMs - lastEmittedMs >= this.progressThrottleMs) {
+        lastEmittedMs = nowMs;
+        onProgress?.(next);
+      }
+    };
+
+    try {
+      let baseUrl: string | null = null;
+      const authHeaders = { Authorization: `Bearer ${params.token}` };
+      for (const candidate of params.sourceUrls) {
+        if (pullRecord.cancelRequested) break;
+        const clean = candidate.replace(/\/+$/, '');
+        try {
+          const probeSignal = AbortSignal.any([
+            controller.signal,
+            AbortSignal.timeout(4_000),
+          ]);
+          const res = await this.fetchImpl(`${clean}/health`, {
+            headers: authHeaders,
+            signal: probeSignal,
+          });
+          if (res.ok) {
+            baseUrl = clean;
+            break;
+          }
+        } catch {
+          // try next address
+        }
+      }
+
+      if (pullRecord.cancelRequested) {
+        const cancelled: StrataInstallJobStatus = {
+          ...currentJob,
+          state: 'cancelled',
+          message: 'Model transfer cancelled.',
+          updatedAt: this.nowImpl().toISOString(),
+        };
+        emit(cancelled, true);
+        return cancelled;
+      }
+
+      if (!baseUrl) {
+        throw new Error(
+          `Could not reach ${params.sourceHostname} on LAN (tried ${params.sourceUrls.join(', ')}). Check that both machines are on the same network and Windows Firewall allows inbound connections to the runner.`,
+        );
+      }
+
+      emit(
+        {
+          ...currentJob,
+          step: 'download',
+          stepTitle: `Transferring ${params.model} from ${params.sourceHostname}`,
+          message: `Connected to ${baseUrl}; copying ${params.files.length} file(s)…`,
+          updatedAt: this.nowImpl().toISOString(),
+        },
+        true,
+      );
+
+      let doneBytes = 0;
+      const partPathsToCleanup: string[] = [];
+
+      try {
+        for (const file of params.files) {
+          if (pullRecord.cancelRequested) {
+            throw new Error('Transfer cancelled');
+          }
+          const relParts = file.relativePath.split('/').filter(Boolean);
+          if (relParts.length === 0 || relParts.some((p) => p === '..' || p === '.')) {
+            throw new Error(`Unsafe relative path in export manifest: ${file.relativePath}`);
+          }
+
+          const destPath =
+            file.kind === 'config'
+              ? this.pathApi.join(this.terminalDir, ...relParts)
+              : this.pathApi.join(targetDataDir, ...relParts);
+
+          const allowedParent = file.kind === 'config' ? this.terminalDir : targetDataDir;
+          if (!isSubpathStrictlyInside(allowedParent, destPath, this.platform)) {
+            throw new Error(`Refusing to write outside target directory: ${destPath}`);
+          }
+
+          await this.mkdirImpl(this.pathApi.dirname(destPath));
+          const res = await this.fetchImpl(
+            `${baseUrl}/file?id=${encodeURIComponent(file.id)}`,
+            { headers: authHeaders, signal: controller.signal },
+          );
+          if (!res.ok) {
+            throw new Error(
+              `Failed to fetch ${file.relativePath} from ${baseUrl} (HTTP ${res.status})`,
+            );
+          }
+
+          if (file.kind === 'config') {
+            const rawText = await res.text();
+            const rewritten = rewriteConfigDataDir(
+              rawText,
+              params.sourceDataDir,
+              targetDataDir,
+              this.platform,
+            );
+            await fs.writeFile(destPath, rewritten, 'utf8');
+            doneBytes += file.sizeBytes;
+            emit(
+              {
+                ...currentJob,
+                doneBytes,
+                progressLabel: file.relativePath,
+                message: `Saved ${file.relativePath}`,
+                updatedAt: this.nowImpl().toISOString(),
+              },
+              false,
+            );
+            continue;
+          }
+
+          const partPath = `${destPath}.part`;
+          partPathsToCleanup.push(partPath);
+          const writer = fsSync.createWriteStream(partPath);
+          const reader = res.body?.getReader();
+          if (!reader) {
+            writer.close();
+            throw new Error(`Empty response stream for ${file.relativePath}`);
+          }
+
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                await new Promise<void>((resolve, reject) => {
+                  const ok = writer.write(value, (err) => (err ? reject(err) : resolve()));
+                  if (!ok) {
+                    writer.once('drain', resolve);
+                  }
+                });
+                doneBytes += value.byteLength;
+                emit(
+                  {
+                    ...currentJob,
+                    doneBytes,
+                    progressLabel: file.relativePath,
+                    message: `Copying ${file.relativePath}…`,
+                    updatedAt: this.nowImpl().toISOString(),
+                  },
+                  false,
+                );
+              }
+            }
+            await new Promise<void>((resolve, reject) => {
+              writer.end((err?: Error | null) => (err ? reject(err) : resolve()));
+            });
+            await fs.rename(partPath, destPath);
+          } catch (err) {
+            writer.destroy();
+            await fs.rm(partPath, { force: true }).catch(() => undefined);
+            throw err;
+          }
+        }
+      } catch (err) {
+        for (const p of partPathsToCleanup) {
+          await fs.rm(p, { force: true }).catch(() => undefined);
+        }
+        throw err;
+      }
+
+      emit(
+        {
+          ...currentJob,
+          doneBytes: params.totalBytes,
+          step: 'engine',
+          stepTitle: 'Verifying PolyStrata engine',
+          message: 'Ensuring strata-poly engine binary is ready…',
+          updatedAt: this.nowImpl().toISOString(),
+        },
+        true,
+      );
+
+      let engineWarning: string | null = null;
+      try {
+        const setupEnv = await this.bootstrap.resolveSetupEnv(venvPython);
+        const updRes = await this.execImpl(
+          venvPython,
+          [this.bootstrap.setupPyPath, '--update', '--yes', '--no-start', '--output', 'jsonl'],
+          { timeoutMs: 300_000, cwd: this.terminalDir, env: setupEnv },
+        );
+        if (updRes.exitCode !== 0 || updRes.timedOut) {
+          engineWarning =
+            'Model files transferred, but engine binary refresh failed (if offline, ensure strata-poly is installed).';
+        }
+      } catch {
+        engineWarning = 'Model files transferred, but engine binary verification could not complete.';
+      }
+
+      const completed: StrataInstallJobStatus = {
+        ...currentJob,
+        state: 'completed',
+        step: 'done',
+        stepTitle: 'Model transferred',
+        doneBytes: params.totalBytes,
+        message:
+          engineWarning ??
+          `Model ${params.model} copied from ${params.sourceHostname}.`,
+        ...(engineWarning ? { hint: engineWarning } : {}),
+        updatedAt: this.nowImpl().toISOString(),
+      };
+      emit(completed, true);
+      return completed;
+    } catch (err) {
+      const nowIso = this.nowImpl().toISOString();
+      if (pullRecord.cancelRequested) {
+        const cancelled: StrataInstallJobStatus = {
+          ...currentJob,
+          state: 'cancelled',
+          message: 'Model transfer cancelled.',
+          updatedAt: nowIso,
+        };
+        emit(cancelled, true);
+        return cancelled;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      const failed: StrataInstallJobStatus = {
+        ...currentJob,
+        state: 'failed',
+        error: msg,
+        message: msg,
+        updatedAt: nowIso,
+      };
+      emit(failed, true);
+      return failed;
+    } finally {
+      if (this.activePull?.jobId === jobId) {
+        this.activePull = null;
+      }
+    }
+  }
+
   async installModel(
     params: InstallModelParams,
     onProgress?: (job: StrataInstallJobStatus) => void,
   ): Promise<StrataInstallJobStatus> {
-    if (this.activeChild) {
+    if (this.activeChild || this.activePull) {
       throw new Error('Another PolyStrata installation job is already running');
     }
     if (!isValidPolyStrataFamilyId(params.family)) {

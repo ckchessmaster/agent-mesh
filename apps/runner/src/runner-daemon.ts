@@ -176,6 +176,18 @@ export type ServerStrataCancelJobMessage = Extract<
   ServerToRunnerMessage,
   { type: 'strata_cancel_job' }
 >;
+export type ServerStrataPrepareModelExportMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'strata_prepare_model_export' }
+>;
+export type ServerStrataCloseModelExportMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'strata_close_model_export' }
+>;
+export type ServerStrataPullModelMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'strata_pull_model' }
+>;
 
 export interface TurnExecutionRequest extends ServerDispatchTurnMessage {
   /** Resolved worktree directory guaranteed to exist on disk when autoPrepareWorktree is enabled. */
@@ -982,6 +994,15 @@ export class RunnerDaemon {
       case 'strata_cancel_job':
         void this.handleStrataCancelJob(message);
         break;
+      case 'strata_prepare_model_export':
+        void this.handleStrataPrepareModelExport(message);
+        break;
+      case 'strata_close_model_export':
+        void this.strataFleetManager.closeModelExport(message.instanceId, message.exportId).catch(() => undefined);
+        break;
+      case 'strata_pull_model':
+        void this.handleStrataPullModel(message);
+        break;
       case 'strata_http_request':
         void this.strataProxyHandler.handleRequest(message);
         break;
@@ -1375,6 +1396,117 @@ export class RunnerDaemon {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  private async handleStrataPrepareModelExport(
+    message: ServerStrataPrepareModelExportMessage,
+  ): Promise<void> {
+    const instanceId = message.instanceId ?? 'default';
+    try {
+      const prepared = await this.strataFleetManager.prepareModelExport(instanceId, message.model);
+      this.wsClient.send({
+        type: 'strata_model_export_prepared',
+        requestId: message.requestId,
+        runnerId: this.config.runnerId,
+        instanceId,
+        ok: true,
+        exportId: prepared.exportId,
+        port: prepared.port,
+        token: prepared.token,
+        lanAddresses: prepared.lanAddresses,
+        sourceDataDir: prepared.sourceDataDir,
+        totalBytes: prepared.totalBytes,
+        files: prepared.files,
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'strata_model_export_prepared',
+        requestId: message.requestId,
+        runnerId: this.config.runnerId,
+        instanceId,
+        ok: false,
+        lanAddresses: [],
+        totalBytes: 0,
+        files: [],
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleStrataPullModel(
+    message: ServerStrataPullModelMessage,
+  ): Promise<void> {
+    const instanceId = message.instanceId ?? 'default';
+    const pullPromise = this.strataFleetManager.pullModel(instanceId, {
+      model: message.model,
+      sourceRunnerId: message.sourceRunnerId,
+      sourceHostname: message.sourceHostname,
+      sourceUrls: message.sourceUrls,
+      token: message.token,
+      sourceDataDir: message.sourceDataDir,
+      ...(message.targetDataDir !== undefined ? { targetDataDir: message.targetDataDir } : {}),
+      totalBytes: message.totalBytes,
+      files: message.files,
+    });
+
+    let settledEarly:
+      | { ok: true; job: StrataInstallJobStatus }
+      | { ok: false; error: string }
+      | null = null;
+
+    await Promise.race([
+      pullPromise.then(
+        (job) => {
+          settledEarly =
+            job.state === 'failed'
+              ? { ok: false, error: job.error ?? 'Model transfer failed' }
+              : { ok: true, job };
+        },
+        (err) => {
+          settledEarly = { ok: false, error: err instanceof Error ? err.message : String(err) };
+        },
+      ),
+      new Promise<void>((resolve) => setTimeout(resolve, 100)),
+    ]);
+
+    if (settledEarly) {
+      const outcome = settledEarly as { ok: true; job: StrataInstallJobStatus } | { ok: false; error: string };
+      const status = await this.strataFleetManager
+        .getManager(instanceId)
+        .getStatus({ maxAgeMs: 0 })
+        .catch(() => null);
+      this.wsClient.send({
+        type: 'strata_job_action_result',
+        requestId: message.requestId,
+        runnerId: this.config.runnerId,
+        instanceId,
+        ok: outcome.ok,
+        ...(outcome.ok ? { job: outcome.job } : { error: outcome.error }),
+        ...(status ? { strata: status } : {}),
+      });
+      if (status) this.sendStrataStatus(status);
+      return;
+    }
+
+    const activeJob = this.strataFleetManager.getManager(instanceId).installer.getActiveJob();
+    this.wsClient.send({
+      type: 'strata_job_action_result',
+      requestId: message.requestId,
+      runnerId: this.config.runnerId,
+      instanceId,
+      ok: true,
+      ...(activeJob ? { job: activeJob } : {}),
+    });
+
+    void pullPromise
+      .then(async () => {
+        const status = await this.strataFleetManager
+          .getManager(instanceId)
+          .getStatus({ maxAgeMs: 0 })
+          .catch(() => null);
+        if (status) this.sendStrataStatus(status);
+      })
+      .catch(() => undefined);
   }
 
   private async handleUpdateRunner(message: ServerUpdateRunnerMessage): Promise<void> {

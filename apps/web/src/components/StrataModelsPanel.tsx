@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowRightLeft,
   CheckCircle2,
   Download,
   FolderOpen,
@@ -20,6 +21,7 @@ import type {
 
 export interface StrataModelsPanelProps {
   instance: StrataInstanceDto;
+  allInstances?: StrataInstanceDto[];
   activeJob?: StrataInstallJobStatus | null;
   onSwitchModel: (model: string) => Promise<void>;
   onRefresh: () => Promise<void>;
@@ -44,6 +46,7 @@ export function formatBytesCompact(bytes: number | null | undefined): string {
 
 export function StrataModelsPanel({
   instance,
+  allInstances = [],
   activeJob: externalJob,
   onSwitchModel,
   onRefresh,
@@ -62,6 +65,37 @@ export function StrataModelsPanel({
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmRemoveModel, setConfirmRemoveModel] = useState<string | null>(null);
   const [deleteFilesOnRemove, setDeleteFilesOnRemove] = useState(false);
+
+  const peerSources = useMemo(() => {
+    const out: Array<{
+      key: string;
+      runnerId: string;
+      instanceId: string;
+      hostname: string;
+      model: string;
+    }> = [];
+    for (const peer of allInstances) {
+      if (peer.runnerId === instance.runnerId) continue;
+      if (!peer.installed || peer.installedModels.length === 0) continue;
+      for (const m of peer.installedModels) {
+        if (!m.ready) continue;
+        out.push({
+          key: `${peer.runnerId}|${peer.instanceId}|${m.id}`,
+          runnerId: peer.runnerId,
+          instanceId: peer.instanceId,
+          hostname: peer.hostname,
+          model: m.id,
+        });
+      }
+    }
+    return out;
+  }, [allInstances, instance.runnerId]);
+
+  const [selectedPeerKey, setSelectedPeerKey] = useState('');
+  const selectedPeer = useMemo(
+    () => peerSources.find((p) => p.key === selectedPeerKey) ?? peerSources[0],
+    [peerSources, selectedPeerKey],
+  );
 
   const job = externalJob ?? instance.activeJob ?? null;
   const isJobRunning = job?.state === 'running';
@@ -129,6 +163,25 @@ export function StrataModelsPanel({
       await onRefresh();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to start model install');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handlePull = async () => {
+    if (!selectedPeer) return;
+    setActionError(null);
+    setBusyAction('pull');
+    try {
+      await apiClient.pullStrataModel(instance.runnerId, instance.instanceId, {
+        sourceRunnerId: selectedPeer.runnerId,
+        sourceInstanceId: selectedPeer.instanceId,
+        model: selectedPeer.model,
+        ...(dataDir.trim() ? { targetDataDir: dataDir.trim() } : {}),
+      });
+      await onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to start LAN model transfer');
     } finally {
       setBusyAction(null);
     }
@@ -515,6 +568,50 @@ export function StrataModelsPanel({
             </button>
           </div>
         </form>
+      )}
+
+      {instance.installed && peerSources.length > 0 && (
+        <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3 text-xs">
+          <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+            <ArrowRightLeft className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+            Copy Model from Another Runner (LAN)
+          </div>
+          <p className="text-[11px] text-[var(--text-secondary)]">
+            Stream an already-installed model directly over your local network into{' '}
+            <span className="font-mono text-[var(--text-primary)]">
+              {dataDir.trim() || instance.dataDir || 'default data directory'}
+            </span>
+            .
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Copy Model from Runner"
+              value={selectedPeer?.key ?? ''}
+              disabled={isJobRunning || busyAction !== null}
+              onChange={(e) => setSelectedPeerKey(e.target.value)}
+              className="min-w-[240px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
+            >
+              {peerSources.map((peer) => (
+                <option key={peer.key} value={peer.key}>
+                  {peer.hostname}: {peer.model}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={isJobRunning || busyAction !== null || !selectedPeer}
+              onClick={() => void handlePull()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-45"
+            >
+              {busyAction === 'pull' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ArrowRightLeft className="h-3.5 w-3.5" />
+              )}
+              Copy from Runner
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

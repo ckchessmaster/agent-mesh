@@ -13,6 +13,7 @@ import { StrataSettingsForm } from './StrataSettingsForm';
 
 export interface StrataMonitorDetailProps {
   instance: StrataInstanceDto;
+  allInstances?: StrataInstanceDto[];
   samples: StrataTelemetrySample[];
   requests: StrataRequestRecord[];
   activeJob?: StrataInstallJobStatus | null;
@@ -164,6 +165,7 @@ function ContextDonut({ used, total }: { used: number | null; total: number | nu
 
 export function StrataMonitorDetail({
   instance,
+  allInstances = [],
   samples,
   requests,
   activeJob,
@@ -258,6 +260,7 @@ export function StrataMonitorDetail({
 
       <StrataModelsPanel
         instance={instance}
+        allInstances={allInstances}
         activeJob={activeJob ?? instance.activeJob}
         onSwitchModel={(model) => runAction('switch_model', { model })}
         onRefresh={onRefresh}

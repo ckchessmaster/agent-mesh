@@ -117,6 +117,10 @@ export type RunnerStrataJobActionResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'strata_job_action_result' }
 >;
+export type RunnerStrataModelExportPreparedMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'strata_model_export_prepared' }
+>;
 
 export interface StrataControlRpcResult {
   ok: boolean;
@@ -680,6 +684,14 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly pendingStrataJobActions = new Map<
     string,
     PendingRpc<RunnerStrataJobActionResultMessage>
+  >();
+  private readonly pendingStrataModelExports = new Map<
+    string,
+    PendingRpc<RunnerStrataModelExportPreparedMessage>
+  >();
+  private readonly activePullExports = new Map<
+    string,
+    { sourceRunnerId: string; sourceInstanceId: string; exportId: string }
   >();
   private readonly strataActivity = new Map<
     string,
@@ -1960,6 +1972,16 @@ export class RunnerHub implements RunnerDispatcher {
         break;
       }
 
+      case 'strata_model_export_prepared': {
+        const pending = this.pendingStrataModelExports.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingStrataModelExports.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
+
       case 'strata_job_progress': {
         const runner = this.runners.get(message.runnerId);
         if (runner) {
@@ -1972,6 +1994,17 @@ export class RunnerHub implements RunnerDispatcher {
                 ? { ...entry, activeJob: message.job }
                 : entry,
             );
+          }
+        }
+        if (message.job.state !== 'running') {
+          const tracked = this.activePullExports.get(message.job.jobId);
+          if (tracked) {
+            this.activePullExports.delete(message.job.jobId);
+            this.closeStrataModelExport({
+              runnerId: tracked.sourceRunnerId,
+              instanceId: tracked.sourceInstanceId,
+              exportId: tracked.exportId,
+            });
           }
         }
         this.onStrataJobProgress?.(message.runnerId, message.instanceId, message.job);
@@ -2064,6 +2097,7 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingStrataControls);
     rejectMap(this.pendingStrataCatalogs);
     rejectMap(this.pendingStrataJobActions);
+    rejectMap(this.pendingStrataModelExports);
 
     for (const [terminalId, mappedRunnerId] of this.terminalRunnerMap.entries()) {
       if (mappedRunnerId === runnerId) {
@@ -3749,6 +3783,164 @@ export class RunnerHub implements RunnerDispatcher {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  async prepareStrataModelExport(params: {
+    runnerId: string;
+    instanceId?: string;
+    model: string;
+    timeoutMs?: number;
+  }): Promise<RunnerStrataModelExportPreparedMessage> {
+    const runner = this.runners.get(params.runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
+      throw new RunnerUnavailableError(`Runner "${params.runnerId}" is not connected`);
+    }
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? 30_000;
+    return new Promise<RunnerStrataModelExportPreparedMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingStrataModelExports.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`Strata prepare model export timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pendingStrataModelExports.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+      try {
+        this.sendToRunner(runner, {
+          type: 'strata_prepare_model_export',
+          requestId,
+          model: params.model,
+          ...(params.instanceId !== undefined ? { instanceId: params.instanceId } : {}),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingStrataModelExports.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  closeStrataModelExport(params: {
+    runnerId: string;
+    instanceId?: string;
+    exportId: string;
+  }): void {
+    const runner = this.runners.get(params.runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) return;
+    try {
+      this.sendToRunner(runner, {
+        type: 'strata_close_model_export',
+        exportId: params.exportId,
+        ...(params.instanceId !== undefined ? { instanceId: params.instanceId } : {}),
+      });
+    } catch {
+      // best-effort
+    }
+  }
+
+  async pullStrataModel(params: {
+    runnerId: string;
+    instanceId?: string;
+    sourceRunnerId: string;
+    sourceInstanceId?: string;
+    model: string;
+    targetDataDir?: string;
+    timeoutMs?: number;
+  }): Promise<RunnerStrataJobActionResultMessage> {
+    if (params.runnerId === params.sourceRunnerId) {
+      throw new Error('Source and target runners must be different');
+    }
+    const sourceRunner = this.runners.get(params.sourceRunnerId);
+    if (!sourceRunner || sourceRunner.socket.readyState !== WS_OPEN) {
+      throw new RunnerUnavailableError(`Source runner "${params.sourceRunnerId}" is not connected`);
+    }
+    const targetRunner = this.runners.get(params.runnerId);
+    if (!targetRunner || targetRunner.socket.readyState !== WS_OPEN) {
+      throw new RunnerUnavailableError(`Runner "${params.runnerId}" is not connected`);
+    }
+
+    const prepared = await this.prepareStrataModelExport({
+      runnerId: params.sourceRunnerId,
+      instanceId: params.sourceInstanceId,
+      model: params.model,
+    });
+    if (!prepared.ok || !prepared.exportId || !prepared.port || !prepared.token || !prepared.sourceDataDir) {
+      throw new Error(prepared.error ?? `Source runner failed to prepare export for "${params.model}"`);
+    }
+
+    const sourceUrls = prepared.lanAddresses
+      .filter((addr) => addr.trim().length > 0)
+      .map((addr) => `http://${addr.trim()}:${prepared.port}`);
+    if (sourceUrls.length === 0) {
+      this.closeStrataModelExport({
+        runnerId: params.sourceRunnerId,
+        instanceId: params.sourceInstanceId,
+        exportId: prepared.exportId,
+      });
+      throw new Error(`Source runner "${params.sourceRunnerId}" has no advertised LAN addresses`);
+    }
+
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? 30_000;
+    try {
+      const res = await new Promise<RunnerStrataJobActionResultMessage>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pendingStrataJobActions.delete(requestId);
+          reject(new RunnerRpcTimeoutError(`Strata pull model timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        this.pendingStrataJobActions.set(requestId, {
+          runnerId: targetRunner.info.runnerId,
+          resolve,
+          reject,
+          timer,
+        });
+        try {
+          this.sendToRunner(targetRunner, {
+            type: 'strata_pull_model',
+            requestId,
+            model: params.model,
+            sourceRunnerId: params.sourceRunnerId,
+            sourceHostname: sourceRunner.info.hostname || params.sourceRunnerId,
+            sourceUrls,
+            token: prepared.token!,
+            sourceDataDir: prepared.sourceDataDir!,
+            totalBytes: prepared.totalBytes,
+            files: prepared.files,
+            ...(params.instanceId !== undefined ? { instanceId: params.instanceId } : {}),
+            ...(params.targetDataDir !== undefined ? { targetDataDir: params.targetDataDir } : {}),
+          });
+        } catch (err) {
+          clearTimeout(timer);
+          this.pendingStrataJobActions.delete(requestId);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+
+      if (res.ok && res.job?.state === 'running') {
+        this.activePullExports.set(res.job.jobId, {
+          sourceRunnerId: params.sourceRunnerId,
+          sourceInstanceId: params.sourceInstanceId ?? 'default',
+          exportId: prepared.exportId,
+        });
+      } else {
+        this.closeStrataModelExport({
+          runnerId: params.sourceRunnerId,
+          instanceId: params.sourceInstanceId,
+          exportId: prepared.exportId,
+        });
+      }
+      return res;
+    } catch (err) {
+      this.closeStrataModelExport({
+        runnerId: params.sourceRunnerId,
+        instanceId: params.sourceInstanceId,
+        exportId: prepared.exportId,
+      });
+      throw err;
+    }
   }
 
   async checkIdleStrataStops(nowMs: number = Date.now()): Promise<string[]> {

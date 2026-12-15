@@ -295,6 +295,7 @@ export function FleetView({
         <div className="mx-auto w-full max-w-6xl space-y-4 p-3 sm:p-4">
           <StrataMonitorDetail
             instance={selected}
+            allInstances={fleet.instances}
             samples={fleet.samplesFor(selected.runnerId, selected.instanceId)}
             requests={fleet.requests.filter(
               (record) =>

@@ -5,7 +5,11 @@ import type {
   StrataInstallJobStatus,
 } from '@agentmesh/shared';
 import type { RunnerConfig } from '../config.js';
-import type { InstallModelParams, RemoveModelParams } from './polystrata-installer.js';
+import type {
+  InstallModelParams,
+  PullModelParams,
+  RemoveModelParams,
+} from './polystrata-installer.js';
 import {
   StrataManager,
   isValidStrataPresetName,
@@ -246,6 +250,21 @@ export class StrataFleetManager {
   async cancelJob(instanceId: string | undefined, jobId?: string) {
     const manager = this.getManager(instanceId);
     return manager.cancelJob(jobId);
+  }
+
+  async prepareModelExport(instanceId: string | undefined, model: string) {
+    const manager = this.getManager(instanceId);
+    return manager.prepareModelExport(model);
+  }
+
+  async closeModelExport(instanceId: string | undefined, exportId: string) {
+    const manager = this.getManager(instanceId);
+    return manager.closeModelExport(exportId);
+  }
+
+  async pullModel(instanceId: string | undefined, params: PullModelParams) {
+    const manager = this.getManager(instanceId);
+    return manager.pullModel(params);
   }
 
   /** Resolves the loopback endpoint + local API key for a tunneled request. */

@@ -3210,6 +3210,16 @@ describe('UI component render checks', () => {
     const detailHtml = renderToStaticMarkup(
       <StrataMonitorDetail
         instance={fleetInstance}
+        allInstances={[
+          fleetInstance,
+          {
+            ...fleetInstance,
+            runnerId: 'beeline-laptop',
+            hostname: 'Beeline Laptop',
+            installedModels: [],
+            modelId: null,
+          },
+        ]}
         samples={[fleetSample]}
         requests={[fleetReq]}
         onControl={vi.fn(async () => {})}
@@ -3249,7 +3259,31 @@ describe('UI component render checks', () => {
 
     const idleDetailHtml = renderToStaticMarkup(
       <StrataMonitorDetail
-        instance={idleInstance}
+        instance={{
+          ...idleInstance,
+          runnerId: 'beeline-laptop',
+          hostname: 'Beeline Laptop',
+          installedModels: [],
+          modelId: null,
+        }}
+        allInstances={[
+          {
+            ...fleetInstance,
+            runnerId: 'chris-desktop',
+            hostname: 'CHRIS-DESKTOP',
+            installed: true,
+            installedModels: [
+              {
+                id: 'qwen4-gsq-iq2_s',
+                configName: 'strata-qwen4-gsq-iq2_s.json',
+                vision: false,
+                ready: true,
+                active: true,
+                missingFiles: [],
+              },
+            ],
+          },
+        ]}
         samples={[]}
         requests={[]}
         onControl={vi.fn(async () => {})}
@@ -3261,6 +3295,8 @@ describe('UI component render checks', () => {
     expect(idleDetailHtml).toContain('0%');
     expect(idleDetailHtml).toContain('0k / 256k');
     expect(idleDetailHtml).not.toContain('100%');
+    expect(idleDetailHtml).toContain('Copy Model from Another Runner (LAN)');
+    expect(idleDetailHtml).toContain('CHRIS-DESKTOP: qwen4-gsq-iq2_s');
 
     // Uninstalled GPU-eligible runner renders Set Up PolyStrata card + live bootstrap progress
     const uninstalledHtml = renderToStaticMarkup(

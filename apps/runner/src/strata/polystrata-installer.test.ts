@@ -61,6 +61,40 @@ describe('PolyStrataInstaller', () => {
     );
     expect(done.immediate).toBe(true);
     expect(done.updated.state).toBe('completed');
+
+    // Real setup.py schema uses `"event"` (not `"type"`) and `"n"` for step numbers
+    const realStep = applySetupJsonlLine(
+      base,
+      JSON.stringify({ schema_version: 1, event: 'step', n: 5, title: 'downloading Qwen4' }),
+      '2026-12-15T00:00:05.000Z',
+    );
+    expect(realStep.immediate).toBe(true);
+    expect(realStep.updated.step).toBe('5');
+    expect(realStep.updated.stepTitle).toBe('downloading Qwen4');
+
+    const realProg = applySetupJsonlLine(
+      realStep.updated,
+      JSON.stringify({
+        schema_version: 1,
+        event: 'progress',
+        label: 'UD-IQ4_XS.gguf',
+        done_bytes: 1024,
+        total_bytes: 4096,
+      }),
+      '2026-12-15T00:00:06.000Z',
+    );
+    expect(realProg.updated.progressLabel).toBe('UD-IQ4_XS.gguf');
+    expect(realProg.updated.doneBytes).toBe(1024);
+    expect(realProg.updated.totalBytes).toBe(4096);
+
+    const realErr = applySetupJsonlLine(
+      realProg.updated,
+      JSON.stringify({ schema_version: 1, event: 'error', message: 'Network timeout', hint: 'Retry' }),
+      '2026-12-15T00:00:07.000Z',
+    );
+    expect(realErr.immediate).toBe(true);
+    expect(realErr.updated.error).toBe('Network timeout');
+    expect(realErr.updated.hint).toBe('Retry');
   });
 
   it('guards subpath containment against traversal and root deletion', () => {

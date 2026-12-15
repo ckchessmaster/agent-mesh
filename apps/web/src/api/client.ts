@@ -1287,6 +1287,25 @@ export class ApiClient {
     );
   }
 
+  pullStrataModel(
+    runnerId: string,
+    instanceId: string,
+    input: {
+      sourceRunnerId: string;
+      sourceInstanceId?: string;
+      model: string;
+      targetDataDir?: string;
+    },
+  ): Promise<{ ok: boolean; job: StrataInstallJobStatus | null; strata?: StrataInstanceDto }> {
+    return this.request<{ ok: boolean; job: StrataInstallJobStatus | null; strata?: StrataInstanceDto }>(
+      `/api/strata/${encodeURIComponent(runnerId)}/${encodeURIComponent(instanceId)}/models/pull`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
   removeStrataModel(
     runnerId: string,
     instanceId: string,
