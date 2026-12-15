@@ -121,4 +121,60 @@ describe('PolyStrataBootstrap', () => {
     expect(res.venvPython).toBe('C:\\state\\polystrata\\terminal\\.venv\\Scripts\\python.exe');
     expect(execCalls.some((c) => c.startsWith('winget install'))).toBe(true);
   });
+
+  it('resolves STRATA_POLY_PREBUILT_URL for tagged prereleases and sets CUDAFLAGS on Windows', async () => {
+    const files = new Set<string>([
+      'C:\\state\\polystrata\\.git',
+      'C:\\state\\polystrata\\terminal\\setup.py',
+      'C:\\state\\polystrata\\terminal\\.venv\\Scripts\\python.exe',
+    ]);
+    const fetchedUrls: string[] = [];
+
+    const bootstrap = new PolyStrataBootstrap({
+      polystrataDir: 'C:\\state\\polystrata',
+      repoUrl: 'https://github.com/simplexai-labs/PolyStrata.git',
+      repoRef: 'main',
+      stateRoot: 'C:\\state',
+      platform: 'win32',
+      env: {},
+      fileExistsImpl: async (p) => files.has(p),
+      execImpl: async (command, args) => {
+        if (command.endsWith('python.exe') && args.includes('-c')) {
+          return {
+            exitCode: 0,
+            signal: null,
+            stdout: 'strata-poly-windows-x64-4c9df3ee50f7b7fb.zip\n',
+            stderr: '',
+            timedOut: false,
+            aborted: false,
+          };
+        }
+        if (command === 'git' && args.includes('describe')) {
+          return {
+            exitCode: 0,
+            signal: null,
+            stdout: 'v0.2.20-poly.15-rc.1\n',
+            stderr: '',
+            timedOut: false,
+            aborted: false,
+          };
+        }
+        return { exitCode: 1, signal: null, stdout: '', stderr: 'unexpected', timedOut: false, aborted: false };
+      },
+      fetchImpl: (async (url: string | URL | Request) => {
+        const u = String(url);
+        fetchedUrls.push(u);
+        return new Response(null, { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const setupEnv = await bootstrap.resolveSetupEnv();
+    expect(setupEnv.CUDAFLAGS).toBe('-allow-unsupported-compiler');
+    expect(setupEnv.STRATA_POLY_PREBUILT_URL).toBe(
+      'https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.15-rc.1/',
+    );
+    expect(fetchedUrls).toEqual([
+      'https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.15-rc.1/strata-poly-windows-x64-4c9df3ee50f7b7fb.zip',
+    ]);
+  });
 });
