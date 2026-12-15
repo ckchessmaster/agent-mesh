@@ -753,6 +753,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
     });
 
     if (ctx.invocation.stdin !== undefined && child.stdin) {
+      child.stdin.on('error', () => {});
       child.stdin.write(ctx.invocation.stdin);
       child.stdin.end();
     }

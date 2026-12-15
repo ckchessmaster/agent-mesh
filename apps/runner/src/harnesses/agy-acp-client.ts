@@ -333,6 +333,9 @@ export async function executeAgyAcpTurn(
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
+  child.stdin?.on('error', () => {
+    // Ignore EPIPE when child exits before reading stdin (e.g. legacy agy without acp)
+  });
 
   let nextId = 1;
   const pendingRequests = new Map<number, PendingRpc>();
