@@ -9,6 +9,7 @@ import type {
   RunnerStrataState,
   RunnerStrataStatus,
   StrataControlAction,
+  StrataExportFileEntry,
   StrataInstallJobStatus,
   StrataInstalledModel,
 } from '@agentmesh/shared';
@@ -24,9 +25,14 @@ import { PolyStrataBootstrap } from './polystrata-bootstrap.js';
 import {
   PolyStrataInstaller,
   type InstallModelParams,
+  type PullModelParams,
   type RemoveModelParams,
 } from './polystrata-installer.js';
 import { buildAndWriteOverlayConfig } from './polystrata-overlay.js';
+import {
+  PolyStrataExportManager,
+  collectModelExportFiles,
+} from './polystrata-transfer.js';
 
 const PRESET_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const DEFAULT_STRATA_PORT = 8080;
@@ -460,6 +466,7 @@ export class StrataManager {
 
   readonly bootstrap: PolyStrataBootstrap;
   readonly installer: PolyStrataInstaller;
+  private readonly exportManager = new PolyStrataExportManager();
   readonly instanceId: string;
 
   private persistedConfig: StrataPersistedConfig;
@@ -1505,6 +1512,71 @@ export class StrataManager {
     }
     await this.probeStatus().catch(() => undefined);
     return res;
+  }
+
+  async prepareModelExport(model: string): Promise<{
+    exportId: string;
+    port: number;
+    token: string;
+    lanAddresses: string[];
+    sourceDataDir: string;
+    totalBytes: number;
+    files: StrataExportFileEntry[];
+  }> {
+    await this.ensurePersistedConfigLoaded();
+    const dataDir = this.getEffectiveDataDir();
+    const manifest = await collectModelExportFiles({
+      terminalDir: this.terminalDir,
+      dataDir,
+      model,
+      platform: this.platform,
+    });
+    const session = await this.exportManager.createExportSession(manifest);
+    return {
+      exportId: session.exportId,
+      port: session.port,
+      token: session.token,
+      lanAddresses: this.collectLanAddresses(),
+      sourceDataDir: manifest.sourceDataDir,
+      totalBytes: manifest.totalBytes,
+      files: manifest.files.map((f) => f.entry),
+    };
+  }
+
+  async closeModelExport(exportId: string): Promise<boolean> {
+    return this.exportManager.closeExportSession(exportId);
+  }
+
+  async pullModel(params: PullModelParams): Promise<StrataInstallJobStatus> {
+    await this.ensurePersistedConfigLoaded();
+    const targetDataDir = params.targetDataDir?.trim() || this.getEffectiveDataDir();
+    if (params.targetDataDir?.trim() && params.targetDataDir.trim() !== this.persistedConfig.dataDir) {
+      this.persistedConfig.dataDir = params.targetDataDir.trim();
+      await this.savePersistedConfig().catch(() => undefined);
+    }
+
+    this.transitionalState = 'installing_model';
+    try {
+      const result = await this.installer.pullModel(
+        {
+          ...params,
+          targetDataDir,
+        },
+        (job) => {
+          this.activeJob = job;
+          this.onJobProgress?.(this.instanceId, job);
+        },
+      );
+      this.activeJob = result;
+      if (result.state === 'completed' && !this.persistedConfig.model) {
+        this.persistedConfig.model = params.model;
+        await this.savePersistedConfig().catch(() => undefined);
+      }
+      return result;
+    } finally {
+      this.transitionalState = null;
+      await this.probeStatus().catch(() => undefined);
+    }
   }
 
   async control(

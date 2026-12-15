@@ -24,6 +24,13 @@ const SwitchModelBodySchema = z.object({
   model: z.string().trim().min(1).max(256),
 });
 
+const PullModelBodySchema = z.object({
+  sourceRunnerId: z.string().trim().min(1).max(128),
+  sourceInstanceId: z.string().trim().min(1).max(64).optional(),
+  model: z.string().trim().min(1).max(256),
+  targetDataDir: z.string().trim().min(1).max(512).optional(),
+});
+
 const CancelJobBodySchema = z.object({
   jobId: z.string().min(1).optional(),
 });
@@ -225,6 +232,44 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
             : 500;
         return reply.code(statusCode).send({
           error: (err as { code?: string }).code ?? 'strata_install_failed',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+  );
+
+  app.post<{ Params: { runnerId: string; instanceId: string } }>(
+    '/api/strata/:runnerId/:instanceId/models/pull',
+    async (request, reply) => {
+      const parsed = PullModelBodySchema.parse(request.body ?? {});
+      try {
+        const res = await deps.runnerHub.pullStrataModel({
+          runnerId: request.params.runnerId,
+          instanceId: request.params.instanceId,
+          sourceRunnerId: parsed.sourceRunnerId,
+          ...(parsed.sourceInstanceId ? { sourceInstanceId: parsed.sourceInstanceId } : {}),
+          model: parsed.model,
+          ...(parsed.targetDataDir ? { targetDataDir: parsed.targetDataDir } : {}),
+        });
+        if (!res.ok) {
+          return reply.code(400).send({
+            error: 'strata_pull_failed',
+            message: res.error ?? 'Failed to start PolyStrata model transfer',
+            ...(res.job ? { job: res.job } : {}),
+          });
+        }
+        return {
+          ok: true,
+          job: res.job ?? null,
+          ...(res.strata ? { strata: res.strata } : {}),
+        };
+      } catch (err) {
+        const statusCode =
+          typeof (err as { httpStatus?: unknown }).httpStatus === 'number'
+            ? (err as { httpStatus: number }).httpStatus
+            : 500;
+        return reply.code(statusCode).send({
+          error: (err as { code?: string }).code ?? 'strata_pull_failed',
           message: err instanceof Error ? err.message : String(err),
         });
       }
