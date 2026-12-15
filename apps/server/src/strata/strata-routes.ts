@@ -203,6 +203,44 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
     },
   );
 
+  app.get<{
+    Params: { runnerId: string; instanceId: string };
+    Querystring: { lines?: string };
+  }>(
+    '/api/strata/:runnerId/:instanceId/logs',
+    async (request, reply) => {
+      const parsedLines = request.query.lines ? Number(request.query.lines) : undefined;
+      const maxLines =
+        parsedLines !== undefined && Number.isFinite(parsedLines)
+          ? Math.max(1, Math.min(1000, Math.floor(parsedLines)))
+          : undefined;
+      try {
+        const res = await deps.runnerHub.requestStrataLogs({
+          runnerId: request.params.runnerId,
+          instanceId: request.params.instanceId,
+          ...(maxLines !== undefined ? { maxLines } : {}),
+        });
+        return {
+          ok: res.ok,
+          instanceId: res.instanceId,
+          logPath: res.logPath ?? null,
+          content: res.content,
+          truncated: res.truncated,
+          ...(res.error ? { error: res.error } : {}),
+        };
+      } catch (err) {
+        const statusCode =
+          typeof (err as { httpStatus?: unknown }).httpStatus === 'number'
+            ? (err as { httpStatus: number }).httpStatus
+            : 500;
+        return reply.code(statusCode).send({
+          error: (err as { code?: string }).code ?? 'strata_logs_failed',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+  );
+
   app.post<{ Params: { runnerId: string; instanceId: string } }>(
     '/api/strata/:runnerId/:instanceId/models/install',
     async (request, reply) => {

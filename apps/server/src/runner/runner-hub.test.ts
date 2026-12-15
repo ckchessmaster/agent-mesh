@@ -67,6 +67,28 @@ async function connectTestRunner(
           durationMs: 10,
         }),
       );
+    } else if (parsed.type === 'request_ship_action') {
+      ws.send(
+        JSON.stringify({
+          type: 'command_result',
+          requestId: parsed.requestId,
+          command: parsed.action,
+          exitCode: 0,
+          stdout: JSON.stringify({ runnerId: options.runnerId, action: parsed.action }),
+          stderr: '',
+          durationMs: 5,
+        }),
+      );
+    } else if (parsed.type === 'request_diff') {
+      ws.send(
+        JSON.stringify({
+          type: 'diff_result',
+          requestId: parsed.requestId,
+          sessionId: parsed.sessionId,
+          patch: `diff from ${options.runnerId}`,
+          files: [],
+        }),
+      );
     }
   });
 
@@ -1018,6 +1040,85 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
     expect(app.ctx.runnerHub.getLastRunnerForSession?.('sess-affinity-1')).toBe(
       'affinity-runner-2',
     );
+  });
+
+  it('pins requestDiff and requestShipAction to the session runner and fails push if that runner is offline', async () => {
+    const { app, wsUrl } = await startHubApp();
+
+    const turnRunner = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'win-turn-runner',
+      priority: 10,
+      diskFreeMb: 50_000,
+    });
+    const higherPriorityRunner = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'linux-high-prio',
+      priority: 500,
+      diskFreeMb: 50_000,
+    });
+    cleanups.push(() => turnRunner.close(), () => higherPriorityRunner.close());
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Force the turn onto win-turn-runner using a label only it has, or disconnect high-prio first
+    await higherPriorityRunner.close();
+    await new Promise((r) => setTimeout(r, 20));
+
+    await app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({
+        sessionId: 'sess-ship-pin',
+        useWorktrees: false,
+      }),
+    );
+    expect(app.ctx.runnerHub.getLastRunnerForSession?.('sess-ship-pin')).toBe('win-turn-runner');
+
+    // Reconnect the higher-priority runner
+    const highPrioAgain = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'linux-high-prio',
+      priority: 500,
+      diskFreeMb: 50_000,
+    });
+    cleanups.push(() => highPrioAgain.close());
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Diff and Ship push must still go to win-turn-runner, NOT linux-high-prio
+    const diffRes = await app.ctx.runnerHub.requestDiff({
+      sessionId: 'sess-ship-pin',
+      worktreePath: '/workspaces/sessions/sess-ship-pin',
+      baseBranch: 'main',
+    });
+    expect(diffRes.patch).toBe('diff from win-turn-runner');
+
+    const pushRes = await app.ctx.runnerHub.requestShipAction({
+      shipRunId: 'ship-1',
+      sessionId: 'sess-ship-pin',
+      worktreePath: '/workspaces/sessions/sess-ship-pin',
+      repoRemoteUrl: 'https://github.com/acme/game.git',
+      branchName: 'agentmesh/sess-ship-pin',
+      baseBranch: 'main',
+      action: 'push',
+    });
+    expect(JSON.parse(pushRes.stdout)).toMatchObject({ runnerId: 'win-turn-runner', action: 'push' });
+
+    // If win-turn-runner disconnects, push must fail clearly rather than pushing an empty branch from linux-high-prio
+    await turnRunner.close();
+    await new Promise((r) => setTimeout(r, 40));
+
+    await expect(
+      app.ctx.runnerHub.requestShipAction({
+        shipRunId: 'ship-2',
+        sessionId: 'sess-ship-pin',
+        worktreePath: '/workspaces/sessions/sess-ship-pin',
+        repoRemoteUrl: 'https://github.com/acme/game.git',
+        branchName: 'agentmesh/sess-ship-pin',
+        baseBranch: 'main',
+        action: 'push',
+      }),
+    ).rejects.toMatchObject({
+      name: 'RunnerUnavailableError',
+      message: expect.stringContaining('win-turn-runner'),
+    });
   });
 
   it('applies token priority/dedicated overrides live and reverts to runner-reported values when cleared', async () => {

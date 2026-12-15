@@ -5,6 +5,7 @@ import { killProcessTree, spawnInProcessGroup } from '../process/kill-tree.js';
 import { AcpNotSupportedError, executeAgyAcpTurn } from './agy-acp-client.js';
 import { resolveVaultAuthDir } from './auth-bundle.js';
 import {
+  STDIN_PROMPT_THRESHOLD_CHARS,
   sanitizeProfileSegment,
   type CliHarnessAdapter,
   type HarnessCustomExecuteContext,
@@ -73,7 +74,12 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
       args.push('--mode', 'plan', '--dangerously-skip-permissions');
     }
 
-    args.push('--output-format', 'stream-json', '-p', prompt);
+    const useStdin = prompt.length > STDIN_PROMPT_THRESHOLD_CHARS;
+    if (useStdin) {
+      args.push('--output-format', 'stream-json');
+    } else {
+      args.push('--output-format', 'stream-json', '-p', prompt);
+    }
 
     const env: NodeJS.ProcessEnv = {
       ...baseEnv,
@@ -146,6 +152,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
       args,
       env,
       cwd: request.worktreePath,
+      ...(useStdin ? { stdin: prompt } : {}),
     };
   }
 

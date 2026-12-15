@@ -153,9 +153,30 @@ export const BenchmarkTargetSchema = z.object({
   providerId: z.string().min(1),
   modelId: z.string().trim().min(1).optional(),
   strataPreset: z.string().trim().min(1).max(64).optional(),
+  strataRunnerId: z.string().min(1).optional(),
+  strataInstanceId: z.string().min(1).max(64).optional(),
   systemPromptOverride: z.string().max(16_000).optional(),
 });
 export type BenchmarkTarget = z.infer<typeof BenchmarkTargetSchema>;
+
+const FLEET_STRATA_PROVIDER_PREFIX = 'strata::';
+
+export function makeFleetStrataProviderId(runnerId: string, instanceId: string): string {
+  return `${FLEET_STRATA_PROVIDER_PREFIX}${runnerId}::${instanceId}`;
+}
+
+export function parseFleetStrataProviderId(
+  providerId: string,
+): { runnerId: string; instanceId: string } | null {
+  if (!providerId.startsWith(FLEET_STRATA_PROVIDER_PREFIX)) return null;
+  const rest = providerId.slice(FLEET_STRATA_PROVIDER_PREFIX.length);
+  const sepIndex = rest.indexOf('::');
+  if (sepIndex <= 0) return null;
+  const runnerId = rest.slice(0, sepIndex).trim();
+  const instanceId = rest.slice(sepIndex + 2).trim();
+  if (!runnerId || !instanceId) return null;
+  return { runnerId, instanceId };
+}
 
 export const InferencePromptSchema = z.object({
   id: z.string().min(1),

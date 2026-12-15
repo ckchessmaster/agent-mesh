@@ -435,6 +435,40 @@ export function parseListeningSockets(
   };
 }
 
+export function parseListeningPids(
+  output: string,
+  port: number,
+  platform: NodeJS.Platform,
+): number[] {
+  const pids = new Set<number>();
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const cols = line.split(/\s+/);
+    if (platform === 'win32') {
+      if (cols.length < 5) continue;
+      const proto = cols[0]!.toUpperCase();
+      const state = cols[3]!.toUpperCase();
+      if (!proto.startsWith('TCP') || state !== 'LISTENING') continue;
+      if (extractPortFromListenAddress(cols[1]!) !== port) continue;
+      const pid = Number(cols[4]);
+      if (Number.isInteger(pid) && pid > 0) {
+        pids.add(pid);
+      }
+    } else {
+      if (!/^LISTEN\b/i.test(cols[0] ?? '') && !cols.includes('LISTEN')) continue;
+      if (!cols.some((col) => extractPortFromListenAddress(col) === port)) continue;
+      for (const match of line.matchAll(/pid=(\d+)/g)) {
+        const pid = Number(match[1]);
+        if (Number.isInteger(pid) && pid > 0) {
+          pids.add(pid);
+        }
+      }
+    }
+  }
+  return [...pids];
+}
+
 /**
  * Manages AgentMesh-managed `simplexai-labs/PolyStrata` (`terminal/serve/server.py`,
  * `terminal/strata-*.json`, runner-owned overlay configs, and live HTTP model switching).
@@ -473,6 +507,7 @@ export class StrataManager {
   private configLoaded = false;
   private lastStatus: RunnerStrataStatus | null = null;
   private lastStatusAt = 0;
+  private lastLaunchError: string | null = null;
   private transitionalState:
     | 'starting'
     | 'stopping'
@@ -582,6 +617,78 @@ export class StrataManager {
 
   private get serverLogPath(): string {
     return this.pathApi.join(this.config.stateRoot, `polystrata-server-${this.instanceId}.log`);
+  }
+
+  private async getServerLogSize(): Promise<number> {
+    try {
+      const stat = await fs.stat(this.serverLogPath);
+      return stat.size;
+    } catch {
+      return 0;
+    }
+  }
+
+  private async readServerLogTail(options?: {
+    maxLines?: number;
+    maxBytes?: number;
+    startOffset?: number;
+  }): Promise<{ content: string; truncated: boolean }> {
+    const maxLines = options?.maxLines ?? 40;
+    const maxBytes = options?.maxBytes ?? 16_384;
+    const startOffset = options?.startOffset ?? 0;
+    let raw = '';
+    let truncated = false;
+    try {
+      const stat = await fs.stat(this.serverLogPath);
+      if (stat.size === 0) {
+        return { content: '', truncated: false };
+      }
+      const effectiveStart = startOffset > 0 && startOffset < stat.size ? startOffset : 0;
+      const available = stat.size - effectiveStart;
+      const readStart = available > maxBytes ? stat.size - maxBytes : effectiveStart;
+      truncated = readStart > effectiveStart;
+      const length = stat.size - readStart;
+      const handle = await fs.open(this.serverLogPath, 'r');
+      try {
+        const buf = Buffer.alloc(length);
+        await handle.read(buf, 0, length, readStart);
+        raw = buf.toString('utf8');
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+    } catch {
+      try {
+        raw = await this.readFileImpl(this.serverLogPath);
+      } catch {
+        return { content: '', truncated: false };
+      }
+    }
+    const lines = raw.split(/\r?\n/);
+    if (lines.length > maxLines) {
+      truncated = true;
+      return {
+        content: lines.slice(-maxLines).join('\n').trim(),
+        truncated,
+      };
+    }
+    return { content: raw.trim(), truncated };
+  }
+
+  async readServerLogs(maxLines = 200): Promise<{
+    logPath: string;
+    content: string;
+    truncated: boolean;
+  }> {
+    const clampedLines = Math.max(1, Math.min(1000, Math.floor(maxLines)));
+    const { content, truncated } = await this.readServerLogTail({
+      maxLines: clampedLines,
+      maxBytes: 64 * 1024,
+    });
+    return {
+      logPath: this.serverLogPath,
+      content,
+      truncated,
+    };
   }
 
   private getEffectiveDataDir(): string {
@@ -831,6 +938,25 @@ export class StrataManager {
     return { listenAddresses: [], bindStatus: 'unknown' };
   }
 
+  private async findListeningPids(port: number): Promise<number[]> {
+    try {
+      if (this.platform === 'win32') {
+        const res = await this.execImpl('netstat', ['-ano', '-p', 'TCP'], { timeoutMs: 5_000 });
+        if (res.exitCode === 0 && !res.timedOut) {
+          return parseListeningPids(res.stdout, port, 'win32');
+        }
+      } else {
+        const ssRes = await this.execImpl('ss', ['-tlnp'], { timeoutMs: 5_000 });
+        if (ssRes.exitCode === 0 && !ssRes.timedOut) {
+          return parseListeningPids(ssRes.stdout, port, this.platform);
+        }
+      }
+    } catch {
+      // Ignore probe errors
+    }
+    return [];
+  }
+
   private async probeHttpHealth(
     url: string,
   ): Promise<{ ok: boolean; status: number | null; maxContext: number | null; unloaded: boolean }> {
@@ -961,16 +1087,19 @@ export class StrataManager {
       });
       if (!res.ok) return null;
       const payload = (await res.json()) as {
+        current?: unknown;
         active?: unknown;
         model?: unknown;
         models?: Array<Record<string, unknown>>;
       };
       const activeModel =
-        typeof payload.active === 'string' && payload.active.trim()
-          ? payload.active.trim()
-          : typeof payload.model === 'string' && payload.model.trim()
-            ? payload.model.trim()
-            : null;
+        typeof payload.current === 'string' && payload.current.trim()
+          ? payload.current.trim()
+          : typeof payload.active === 'string' && payload.active.trim()
+            ? payload.active.trim()
+            : typeof payload.model === 'string' && payload.model.trim()
+              ? payload.model.trim()
+              : null;
       const items: Array<{ id: string; ready?: boolean; active?: boolean; missingFiles?: string[] }> = [];
       for (const entry of payload.models ?? []) {
         if (!entry || typeof entry !== 'object') continue;
@@ -981,10 +1110,16 @@ export class StrataManager {
               ? entry.name
               : '';
         if (!id) continue;
+        const isCurrent =
+          typeof entry.current === 'boolean'
+            ? entry.current
+            : typeof entry.active === 'boolean'
+              ? entry.active
+              : undefined;
         items.push({
           id,
           ...(typeof entry.ready === 'boolean' ? { ready: entry.ready } : {}),
-          ...(typeof entry.active === 'boolean' ? { active: entry.active } : {}),
+          ...(isCurrent !== undefined ? { active: isCurrent } : {}),
           ...(Array.isArray(entry.missing_files)
             ? { missingFiles: entry.missing_files.filter((v): v is string => typeof v === 'string') }
             : {}),
@@ -1267,6 +1402,12 @@ export class StrataManager {
       state !== 'misconfigured'
     ) {
       state = this.transitionalState;
+    }
+
+    if ((state === 'running' && bindOk) || state === 'unloaded') {
+      this.lastLaunchError = null;
+    } else if (!lastError && this.lastLaunchError && (state === 'stopped' || state === 'error')) {
+      lastError = this.lastLaunchError;
     }
 
     const configuredModel = this.persistedConfig.model;
@@ -1773,6 +1914,7 @@ export class StrataManager {
     const port = this.config.strata.port ?? activeConfig.port ?? DEFAULT_STRATA_PORT;
     const host = this.config.strata.expectedAccess === 'lan' ? '0.0.0.0' : '127.0.0.1';
 
+    this.lastLaunchError = null;
     this.transitionalState = 'starting';
     this.emitStatusIfChanged({
       ...preStatus,
@@ -1816,6 +1958,7 @@ export class StrataManager {
         overlayPath,
       });
 
+      const logStartOffset = await this.getServerLogSize();
       const { pid } = await this.spawnDetachedImpl(venvPython, serverArgs, {
         cwd: this.terminalDir,
         env: this.bootstrap.pythonEnv,
@@ -1834,12 +1977,21 @@ export class StrataManager {
       const deadline = Date.now() + this.config.strata.startTimeoutMs;
       while (Date.now() < deadline) {
         if (!this.isProcessAliveImpl(pid)) {
-          startError = `PolyStrata server.py (PID ${pid}) exited prematurely; check ${this.serverLogPath}`;
+          await this.rmFileImpl(this.pidStatePath).catch(() => undefined);
+          const logTail = await this.readServerLogTail({
+            startOffset: logStartOffset,
+            maxLines: 25,
+            maxBytes: 8_192,
+          });
+          startError = logTail.content
+            ? `PolyStrata server.py (PID ${pid}) exited prematurely:\n${logTail.content}`
+            : `PolyStrata server.py (PID ${pid}) exited prematurely; check ${this.serverLogPath}`;
           break;
         }
         const status = await this.probeStatus({ forceFirewall: true });
         if (status.state === 'running' && status.bindOk) {
           this.transitionalState = null;
+          this.lastLaunchError = null;
           return {
             ok: true,
             action: reportedAction,
@@ -1863,8 +2015,12 @@ export class StrataManager {
       this.transitionalState = null;
     }
 
+    if (startError) {
+      this.lastLaunchError = startError;
+    }
     const finalStatus = await this.probeStatus({ forceFirewall: true });
     if (finalStatus.state === 'running' && finalStatus.bindOk) {
+      this.lastLaunchError = null;
       return {
         ok: true,
         action: reportedAction,
@@ -1873,11 +2029,14 @@ export class StrataManager {
         durationMs: Date.now() - startedAt,
       };
     }
+    const resolvedError =
+      startError ?? finalStatus.lastError ?? `PolyStrata failed to start (state: ${finalStatus.state})`;
+    this.lastLaunchError = resolvedError;
     return {
       ok: false,
       action: reportedAction,
-      status: finalStatus,
-      error: startError ?? finalStatus.lastError ?? `PolyStrata failed to start (state: ${finalStatus.state})`,
+      status: finalStatus.lastError ? finalStatus : { ...finalStatus, lastError: resolvedError },
+      error: resolvedError,
       durationMs: Date.now() - startedAt,
     };
   }
@@ -1886,11 +2045,14 @@ export class StrataManager {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort('Timeout'), 15_000);
     try {
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
       if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
       const res = await this.fetchImpl(`http://127.0.0.1:${port}/unload`, {
         method: 'POST',
         headers,
+        body: '{}',
         signal: controller.signal,
       });
       if (res.status === 409) {
@@ -1969,6 +2131,7 @@ export class StrataManager {
       };
     }
 
+    this.lastLaunchError = null;
     this.transitionalState = 'stopping';
     this.emitStatusIfChanged({
       ...preStatus,
@@ -2007,21 +2170,41 @@ export class StrataManager {
         }
         await this.rmFileImpl(this.pidStatePath).catch(() => undefined);
       } else if (!stopError && !pidState && preStatus.bindStatus !== 'not_listening') {
-        const apiKey = await this.getApiKey();
-        await this.callUnloadEndpoint(preStatus.port, apiKey);
-        this.transitionalState = null;
-        const externalStatus = await this.probeStatus();
-        const warning = `Port ${preStatus.port} is held by an external PolyStrata process not tracked by AgentMesh; model was unloaded but the external server process is still listening.`;
-        return {
-          ok: true,
-          action: reportedAction,
-          status: {
-            ...externalStatus,
-            warnings: [...externalStatus.warnings, warning],
-          },
-          error: null,
-          durationMs: Date.now() - startedAt,
-        };
+        if (preStatus.state === 'error' || preStatus.state === 'misconfigured') {
+          const listeningPids = await this.findListeningPids(preStatus.port);
+          for (const orphanPid of listeningPids) {
+            if (orphanPid === process.pid) continue;
+            this.logger.info('Terminating orphaned PolyStrata listener on unhealthy port', {
+              instanceId: this.instanceId,
+              pid: orphanPid,
+              port: preStatus.port,
+            });
+            await this.killProcessTreeImpl(orphanPid, {
+              graceMs: Math.min(this.stopPollTimeoutMs, 10_000),
+              pollIntervalMs: Math.min(this.stopPollIntervalMs, 250),
+            }).catch(() => undefined);
+          }
+          if (listeningPids.length === 0) {
+            const apiKey = await this.getApiKey();
+            await this.callUnloadEndpoint(preStatus.port, apiKey);
+          }
+        } else {
+          const apiKey = await this.getApiKey();
+          await this.callUnloadEndpoint(preStatus.port, apiKey);
+          this.transitionalState = null;
+          const externalStatus = await this.probeStatus();
+          const warning = `Port ${preStatus.port} is held by an external PolyStrata process not tracked by AgentMesh; model was unloaded but the external server process is still listening.`;
+          return {
+            ok: true,
+            action: reportedAction,
+            status: {
+              ...externalStatus,
+              warnings: [...externalStatus.warnings, warning],
+            },
+            error: null,
+            durationMs: Date.now() - startedAt,
+          };
+        }
       }
     } catch (err) {
       stopError = err instanceof Error ? err.message : String(err);
@@ -2089,6 +2272,11 @@ export class StrataManager {
       const startOutcome = await this.performStart(startedAt, 'start');
       return { ...startOutcome, action: 'switch_model' };
     }
+    if (preStatus.state === 'error' || preStatus.state === 'misconfigured') {
+      await this.performStop(startedAt, 'stop');
+      const startOutcome = await this.performStart(startedAt, 'start');
+      return { ...startOutcome, action: 'switch_model' };
+    }
 
     this.transitionalState = 'switching_model';
     this.emitStatusIfChanged({
@@ -2131,8 +2319,12 @@ export class StrataManager {
       this.transitionalState = null;
     }
 
+    if (switchError) {
+      this.lastLaunchError = switchError;
+    }
     const finalStatus = await this.probeStatus({ forceFirewall: true });
     if (!switchError && finalStatus.state === 'running' && finalStatus.bindOk) {
+      this.lastLaunchError = null;
       return {
         ok: true,
         action: 'switch_model',
@@ -2141,11 +2333,13 @@ export class StrataManager {
         durationMs: Date.now() - startedAt,
       };
     }
+    const resolvedError = switchError ?? finalStatus.lastError ?? 'Failed to switch PolyStrata model';
+    this.lastLaunchError = resolvedError;
     return {
       ok: false,
       action: 'switch_model',
-      status: finalStatus,
-      error: switchError ?? finalStatus.lastError ?? 'Failed to switch PolyStrata model',
+      status: finalStatus.lastError ? finalStatus : { ...finalStatus, lastError: resolvedError },
+      error: resolvedError,
       durationMs: Date.now() - startedAt,
     };
   }

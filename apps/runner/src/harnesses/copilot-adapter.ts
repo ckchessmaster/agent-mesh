@@ -4,6 +4,7 @@ import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
 import { resolveVaultAuthDir } from './auth-bundle.js';
 import { getPlanModeAllowedMcpServers } from './mcp-config.js';
 import {
+  STDIN_PROMPT_THRESHOLD_CHARS,
   sanitizeProfileSegment,
   type CliHarnessAdapter,
   type HarnessInvocation,
@@ -317,7 +318,12 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
       args.push('--additional-mcp-config', `@${mcpConfig.copilotConfigPath}`);
     }
 
-    args.push('--no-color', '--output-format', 'json', '--stream', 'on', '-p', prompt);
+    const useStdin = prompt.length > STDIN_PROMPT_THRESHOLD_CHARS;
+    if (useStdin) {
+      args.push('--no-color', '--output-format', 'json', '--stream', 'on');
+    } else {
+      args.push('--no-color', '--output-format', 'json', '--stream', 'on', '-p', prompt);
+    }
 
     const env = await isolateCopilotEnvironment({
       baseEnv,
@@ -336,6 +342,7 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
       args,
       env,
       cwd: request.worktreePath,
+      ...(useStdin ? { stdin: prompt } : {}),
     };
   }
 

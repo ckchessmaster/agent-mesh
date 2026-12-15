@@ -919,6 +919,20 @@ export type RunnerStrataCatalogResultMessage = z.infer<
   typeof RunnerStrataCatalogResultMessageSchema
 >;
 
+export const RunnerStrataLogsResultMessageSchema = z.object({
+  type: z.literal('strata_logs_result'),
+  requestId: z.string().min(1),
+  ok: z.boolean(),
+  instanceId: z.string().min(1),
+  logPath: z.string().nullable().optional(),
+  content: z.string().default(''),
+  truncated: z.boolean().default(false),
+  error: z.string().nullable().optional(),
+});
+export type RunnerStrataLogsResultMessage = z.infer<
+  typeof RunnerStrataLogsResultMessageSchema
+>;
+
 export const RunnerStrataJobProgressMessageSchema = z.object({
   type: z.literal('strata_job_progress'),
   runnerId: z.string().min(1),
@@ -1111,6 +1125,7 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerStrataStatusMessageSchema,
   RunnerStrataControlResultMessageSchema,
   RunnerStrataCatalogResultMessageSchema,
+  RunnerStrataLogsResultMessageSchema,
   RunnerStrataJobProgressMessageSchema,
   RunnerStrataJobActionResultMessageSchema,
   RunnerStrataModelExportPreparedMessageSchema,
@@ -1442,6 +1457,16 @@ export type ServerStrataCatalogRequestMessage = z.infer<
   typeof ServerStrataCatalogRequestMessageSchema
 >;
 
+export const ServerStrataLogsRequestMessageSchema = z.object({
+  type: z.literal('strata_logs_request'),
+  requestId: z.string().min(1),
+  instanceId: z.string().min(1).max(64).optional(),
+  maxLines: z.number().int().min(1).max(1000).optional(),
+});
+export type ServerStrataLogsRequestMessage = z.infer<
+  typeof ServerStrataLogsRequestMessageSchema
+>;
+
 export const ServerStrataInstallModelMessageSchema = z.object({
   type: z.literal('strata_install_model'),
   requestId: z.string().min(1),
@@ -1626,6 +1651,7 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerStrataControlMessageSchema,
   ServerStrataConfigUpdateMessageSchema,
   ServerStrataCatalogRequestMessageSchema,
+  ServerStrataLogsRequestMessageSchema,
   ServerStrataInstallModelMessageSchema,
   ServerStrataRemoveModelMessageSchema,
   ServerStrataCancelJobMessageSchema,

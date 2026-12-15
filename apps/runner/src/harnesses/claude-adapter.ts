@@ -8,6 +8,7 @@ import {
 import { resolveVaultAuthDir } from './auth-bundle.js';
 import { getPlanModeAllowedMcpServers } from './mcp-config.js';
 import {
+  STDIN_PROMPT_THRESHOLD_CHARS,
   sanitizeProfileSegment,
   type CliHarnessAdapter,
   type HarnessInvocation,
@@ -129,12 +130,15 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       }
     }
 
-    // `--mcp-config <configs...>` and `--allowedTools <tools...>` are variadic in Claude CLI;
-    // terminate options with `--` so the positional prompt is never parsed as an option value.
-    if (mcpConfig?.claudeConfigPath || allowedPlanTools.length > 0 || prompt.startsWith('-')) {
-      args.push('--', prompt);
-    } else {
-      args.push(prompt);
+    const useStdin = prompt.length > STDIN_PROMPT_THRESHOLD_CHARS;
+    if (!useStdin) {
+      // `--mcp-config <configs...>` and `--allowedTools <tools...>` are variadic in Claude CLI;
+      // terminate options with `--` so the positional prompt is never parsed as an option value.
+      if (mcpConfig?.claudeConfigPath || allowedPlanTools.length > 0 || prompt.startsWith('-')) {
+        args.push('--', prompt);
+      } else {
+        args.push(prompt);
+      }
     }
 
     const env: NodeJS.ProcessEnv = {
@@ -227,6 +231,7 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       args,
       env,
       cwd: request.worktreePath,
+      ...(useStdin ? { stdin: prompt } : {}),
     };
   }
 

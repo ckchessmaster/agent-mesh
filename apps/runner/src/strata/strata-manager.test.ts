@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { loadRunnerConfig } from '../config.js';
-import { StrataManager, parseListeningSockets } from './strata-manager.js';
+import { StrataManager, parseListeningPids, parseListeningSockets } from './strata-manager.js';
 
 function makeFixtures(overrides: {
   platform?: NodeJS.Platform;
@@ -497,5 +497,77 @@ describe('StrataManager (Managed PolyStrata)', () => {
       listenAddresses: ['127.0.0.1:8080'],
       bindStatus: 'loopback_only',
     });
+  });
+
+  it('parses listening PIDs and terminates orphaned listener in error state on stop', async () => {
+    expect(
+      parseListeningPids(
+        '  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       4321\n',
+        8080,
+        'win32',
+      ),
+    ).toEqual([4321]);
+    expect(
+      parseListeningPids(
+        'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:(("python3",pid=9876,fd=5))\n',
+        8080,
+        'linux',
+      ),
+    ).toEqual([9876]);
+
+    const alivePids = new Set<number>([4321]);
+    const fx = makeFixtures({
+      alivePids,
+      netstatStdout: '  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       4321\n',
+      loopbackHealthOk: false,
+      lanHealthOk: false,
+      modelsOk: false,
+    });
+    const pre = await fx.manager.probeStatus();
+    expect(pre.state).toBe('error');
+
+    const stopOutcome = await fx.manager.control('stop');
+    expect(stopOutcome.ok).toBe(true);
+    expect(stopOutcome.status.state).toBe('stopped');
+    expect(alivePids.has(4321)).toBe(false);
+  });
+
+  it('captures server.log crash tail on premature exit and sends JSON body on POST /unload', async () => {
+    const fx = makeFixtures({
+      files: {
+        'C:\\AgentMesh\\.state\\polystrata-server-default.log':
+          'loading the model...\nstrata-poly: cannot open missing-00002-of-00002.gguf\n',
+      },
+    });
+    // Override spawnDetachedImpl to simulate immediate exit (PID not in alivePids)
+    (fx.manager as unknown as { spawnDetachedImpl: () => Promise<{ pid: number }> }).spawnDetachedImpl =
+      async () => ({ pid: 9999 });
+
+    const startOutcome = await fx.manager.control('start');
+    expect(startOutcome.ok).toBe(false);
+    expect(startOutcome.error).toContain('cannot open missing-00002-of-00002.gguf');
+
+    // Subsequent probeStatus preserves lastError when stopped
+    const statusAfter = await fx.manager.probeStatus();
+    expect(statusAfter.state).toBe('stopped');
+    expect(statusAfter.lastError).toContain('cannot open missing-00002-of-00002.gguf');
+
+    // Verify POST /unload sends Content-Type: application/json and body '{}'
+    const unloadCalls: Array<{ url: string; init?: RequestInit }> = [];
+    (fx.manager as unknown as { fetchImpl: typeof fetch }).fetchImpl = async (input, init) => {
+      unloadCalls.push({ url: String(input), init });
+      return new Response('{}', { status: 200 });
+    };
+    const unloadRes = await (
+      fx.manager as unknown as {
+        callUnloadEndpoint: (port: number, apiKey: string | null) => Promise<{ ok: boolean }>;
+      }
+    ).callUnloadEndpoint(8080, 'sk-test');
+    expect(unloadRes.ok).toBe(true);
+    expect(unloadCalls[0]?.init?.method).toBe('POST');
+    expect((unloadCalls[0]?.init?.headers as Record<string, string>)['Content-Type']).toBe(
+      'application/json',
+    );
+    expect(unloadCalls[0]?.init?.body).toBe('{}');
   });
 });

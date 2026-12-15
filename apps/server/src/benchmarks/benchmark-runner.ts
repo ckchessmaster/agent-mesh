@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { parseFleetStrataProviderId } from '@agentmesh/shared';
 import type {
   AgenticConfig,
   AgenticPrompt,
@@ -255,6 +256,52 @@ export class BenchmarkRunner {
 
     const providers = await this.deps.providerStore.list();
     const providerMap = new Map(providers.map((p) => [p.id, p]));
+    const runnerNameMap = new Map(
+      (this.deps.runnerHub?.listRunners?.() ?? []).map((r) => [
+        r.runnerId,
+        r.hostname || r.runnerId,
+      ]),
+    );
+
+    const resolveInferenceTargetProvider = (target: BenchmarkTarget): ProviderAccountDto | undefined => {
+      const existing = providerMap.get(target.providerId);
+      if (existing) return existing;
+      const parsedFleet = parseFleetStrataProviderId(target.providerId);
+      const strataRunnerId = target.strataRunnerId ?? parsedFleet?.runnerId;
+      const strataInstanceId = target.strataInstanceId ?? parsedFleet?.instanceId ?? 'default';
+      if (!strataRunnerId) return undefined;
+      const nowIso = new Date().toISOString();
+      const runnerLabel = runnerNameMap.get(strataRunnerId) ?? strataRunnerId;
+      const synthetic: ProviderAccountDto = {
+        id: target.providerId,
+        name: `${runnerLabel} (${strataInstanceId})`,
+        kind: 'strata',
+        harnessType: 'codex',
+        baseUrl: null,
+        modelId: target.modelId || 'default',
+        commandPrefix: [],
+        maxAutopilotContinues: null,
+        maxConcurrentTurns: 1,
+        contextWindowTokens: null,
+        httpTimeoutMs: null,
+        fallbackProviderId: null,
+        strataRunnerId,
+        strataInstanceId,
+        companionId: null,
+        hasCredentials: false,
+        envKeys: [],
+        scheduleJson: [],
+        quotaConfigJson: {},
+        healthState: 'healthy',
+        cooldownUntil: null,
+        lastError: null,
+        enabled: true,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      providerMap.set(target.providerId, synthetic);
+      return synthetic;
+    };
 
     const cellInputs: CreateBenchmarkCellRecordInput[] = [];
     if (mode === 'inference' && inferenceConfig) {
@@ -262,7 +309,8 @@ export class BenchmarkRunner {
         inferenceConfig.contextLengths.length > 0 ? inferenceConfig.contextLengths : [0];
       const repeats = Math.max(1, inferenceConfig.repeats ?? 1);
       for (const target of targets) {
-        const provider = providerMap.get(target.providerId);
+        const provider = resolveInferenceTargetProvider(target);
+        const parsedFleet = parseFleetStrataProviderId(target.providerId);
         const modelId = target.modelId || provider?.modelId || 'unknown';
         const targetLabel =
           target.label?.trim() ||
@@ -276,8 +324,8 @@ export class BenchmarkRunner {
                 targetLabel,
                 providerId: target.providerId,
                 modelId,
-                strataRunnerId: provider?.strataRunnerId ?? null,
-                strataInstanceId: provider?.strataInstanceId ?? null,
+                strataRunnerId: provider?.strataRunnerId ?? target.strataRunnerId ?? parsedFleet?.runnerId ?? null,
+                strataInstanceId: provider?.strataInstanceId ?? target.strataInstanceId ?? parsedFleet?.instanceId ?? null,
                 strataPreset: target.strataPreset ?? null,
                 promptId: prompt.id,
                 promptLabel: prompt.label,
@@ -862,7 +910,46 @@ export class BenchmarkRunner {
     providerMap: Map<string, ProviderAccountDto>,
     signal: AbortSignal,
   ): Promise<void> {
-    const provider = providerMap.get(cell.providerId);
+    const target = run.configSnapshot.targets.find((t) => t.id === cell.targetId);
+    let provider = providerMap.get(cell.providerId);
+    if (!provider && run.mode === 'inference') {
+      const parsedFleet = parseFleetStrataProviderId(cell.providerId);
+      const strataRunnerId =
+        cell.strataRunnerId ?? target?.strataRunnerId ?? parsedFleet?.runnerId ?? null;
+      const strataInstanceId =
+        cell.strataInstanceId ?? target?.strataInstanceId ?? parsedFleet?.instanceId ?? 'default';
+      if (strataRunnerId) {
+        const nowIso = new Date().toISOString();
+        provider = {
+          id: cell.providerId,
+          name: cell.targetLabel || `${strataRunnerId} (${strataInstanceId})`,
+          kind: 'strata',
+          harnessType: 'codex',
+          baseUrl: null,
+          modelId: cell.modelId || target?.modelId || 'default',
+          commandPrefix: [],
+          maxAutopilotContinues: null,
+          maxConcurrentTurns: 1,
+          contextWindowTokens: null,
+          httpTimeoutMs: null,
+          fallbackProviderId: null,
+          strataRunnerId,
+          strataInstanceId,
+          companionId: null,
+          hasCredentials: false,
+          envKeys: [],
+          scheduleJson: [],
+          quotaConfigJson: {},
+          healthState: 'healthy',
+          cooldownUntil: null,
+          lastError: null,
+          enabled: true,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        providerMap.set(cell.providerId, provider);
+      }
+    }
     if (!provider) {
       const failed = await this.deps.benchmarkStore.updateCell(cell.id, {
         status: 'failed',
@@ -874,8 +961,6 @@ export class BenchmarkRunner {
       }
       return;
     }
-
-    const target = run.configSnapshot.targets.find((t) => t.id === cell.targetId);
     // Benchmark-level provider slots are only acquired for inference cells:
     // those execute directly against the runner hub (bypassing the session
     // orchestrator), so this grant is their only per-provider concurrency cap.

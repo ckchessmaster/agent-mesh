@@ -1,4 +1,6 @@
-import { ArrowLeft, ArrowUpCircle, Loader2, Trash2 } from 'lucide-react';
+import { useState } from 'react';
+import { ArrowLeft, ArrowUpCircle, FileText, Loader2, RefreshCw, Trash2 } from 'lucide-react';
+import { apiClient } from '../api/client';
 import type {
   StrataControlAction,
   StrataInstallJobStatus,
@@ -181,9 +183,41 @@ export function StrataMonitorDetail({
   const series = (pick: (sample: StrataTelemetrySample) => number | null | undefined) =>
     samples.slice(-90).map(pick);
 
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [logsOpen, setLogsOpen] = useState(false);
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [logsError, setLogsError] = useState<string | null>(null);
+  const [logsContent, setLogsContent] = useState<string>('');
+  const [logsPath, setLogsPath] = useState<string | null>(null);
+  const [logsTruncated, setLogsTruncated] = useState(false);
+
+  const loadLogs = async () => {
+    setLogsLoading(true);
+    setLogsError(null);
+    try {
+      const res = await apiClient.getStrataLogs(instance.runnerId, instance.instanceId, 200);
+      setLogsPath(res.logPath);
+      setLogsContent(res.content);
+      setLogsTruncated(res.truncated);
+      if (!res.ok && res.error) {
+        setLogsError(res.error);
+      }
+    } catch (err) {
+      setLogsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLogsLoading(false);
+    }
+  };
+
   const runAction = async (action: StrataControlAction, opts?: { model?: string }) => {
-    await onControl(instance.runnerId, instance.instanceId, action, opts);
-    await onRefresh();
+    setActionError(null);
+    try {
+      await onControl(instance.runnerId, instance.instanceId, action, opts);
+      await onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+      await onRefresh().catch(() => undefined);
+    }
   };
 
   return (
@@ -400,7 +434,7 @@ export function StrataMonitorDetail({
         </div>
       </div>
 
-      {(instance.warnings.length > 0 || instance.lastError) && (
+      {(instance.warnings.length > 0 || instance.lastError || actionError) && (
         <div className="space-y-1.5">
           {instance.warnings.map((warning) => (
             <div
@@ -411,12 +445,76 @@ export function StrataMonitorDetail({
             </div>
           ))}
           {instance.lastError && (
-            <div className="rounded-lg border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+            <div className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 px-3 py-1.5 font-mono text-[11px] text-rose-700 dark:text-rose-300">
               {instance.lastError}
+            </div>
+          )}
+          {actionError && actionError !== instance.lastError && (
+            <div className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 px-3 py-1.5 font-mono text-[11px] text-rose-700 dark:text-rose-300">
+              {actionError}
             </div>
           )}
         </div>
       )}
+
+      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+            <FileText className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <span>Server Logs</span>
+            {logsPath && (
+              <span className="truncate font-mono text-[10px] font-normal text-[var(--text-muted)]">
+                {logsPath}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {logsOpen && (
+              <button
+                type="button"
+                onClick={() => void loadLogs()}
+                disabled={logsLoading}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${logsLoading ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                const next = !logsOpen;
+                setLogsOpen(next);
+                if (next && !logsContent && !logsLoading) {
+                  void loadLogs();
+                }
+              }}
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              {logsOpen ? 'Hide Logs' : 'View Server Logs'}
+            </button>
+          </div>
+        </div>
+        {logsOpen && (
+          <div className="mt-2 space-y-1.5">
+            {logsError && (
+              <div className="rounded-lg border border-rose-600/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+                {logsError}
+              </div>
+            )}
+            {logsTruncated && (
+              <p className="text-[10px] text-[var(--text-muted)]">
+                Showing last 200 lines of the server log.
+              </p>
+            )}
+            <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2.5 font-mono text-[10px] leading-relaxed text-[var(--text-secondary)]">
+              {logsLoading && !logsContent
+                ? 'Loading server logs…'
+                : logsContent || 'No server log output recorded yet.'}
+            </pre>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

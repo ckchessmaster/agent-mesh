@@ -237,6 +237,11 @@ export class StrataFleetManager {
     return manager.getCatalog();
   }
 
+  async getServerLogs(instanceId: string | undefined, maxLines?: number) {
+    const manager = this.getManager(instanceId);
+    return manager.readServerLogs(maxLines);
+  }
+
   async installModel(instanceId: string | undefined, params: InstallModelParams) {
     const manager = this.getManager(instanceId);
     return manager.installModel(params);

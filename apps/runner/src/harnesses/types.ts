@@ -57,6 +57,13 @@ export interface HarnessInvocation {
   stdin?: string;
 }
 
+/**
+ * Prompts longer than this threshold are piped via `stdin` instead of CLI args
+ * to avoid Windows `CreateProcessW` (32,767 chars / 8,191 via cmd.exe) `ENAMETOOLONG`
+ * and Linux `MAX_ARG_STRLEN` `E2BIG` limits.
+ */
+export const STDIN_PROMPT_THRESHOLD_CHARS = 4_000;
+
 export interface HarnessInvocationContext {
   request: HarnessTurnRequest;
   prompt: string;

@@ -3281,4 +3281,80 @@ process.exit(1);
       outputTokens: 41,
     });
   });
+
+  it('pipes prompts exceeding 4000 chars via stdin across all 4 adapters to avoid ENAMETOOLONG', async () => {
+    const executor = new HarnessTurnExecutor({ stateRoot: stateDir });
+    const shortPrompt = 'Short prompt';
+    const longPrompt = 'x'.repeat(4_500);
+
+    for (const harness of ['copilot', 'claude', 'codex', 'agy'] as const) {
+      const adapter = executor.getAdapter(harness);
+      const shortInv = await adapter.buildInvocation({
+        request: makeTurnRequest(worktreeDir, { harness }),
+        prompt: shortPrompt,
+        stagedAttachments: [],
+        stateRoot: stateDir,
+        baseEnv: {},
+      });
+      expect(shortInv.stdin).toBeUndefined();
+      expect(shortInv.args).toContain(shortPrompt);
+
+      const longInv = await adapter.buildInvocation({
+        request: makeTurnRequest(worktreeDir, { harness }),
+        prompt: longPrompt,
+        stagedAttachments: [],
+        stateRoot: stateDir,
+        baseEnv: {},
+      });
+      expect(longInv.stdin).toBe(longPrompt);
+      expect(longInv.args).not.toContain(longPrompt);
+      if (harness === 'copilot' || harness === 'agy') {
+        expect(longInv.args).not.toContain('-p');
+      } else if (harness === 'claude') {
+        expect(longInv.args).toContain('-p');
+      } else if (harness === 'codex') {
+        expect(longInv.args[longInv.args.length - 1]).toBe('-');
+      }
+    }
+
+    // Verify HarnessTurnExecutor pipes stdin into the spawned process
+    const stdinCapturePath = path.join(rootDir, 'stdin-capture.txt');
+    const stubCopilot = await writeStubCli(
+      binDir,
+      'stub-copilot-stdin',
+      `
+      const fs = require('node:fs');
+      let data = '';
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', (chunk) => { data += chunk; });
+      process.stdin.on('end', () => {
+        fs.writeFileSync(${JSON.stringify(stdinCapturePath)}, data);
+        process.stdout.write(JSON.stringify({ type: 'assistant.message', sessionId: 'cop-stdin-1', data: { content: 'Read from stdin' } }) + '\\n');
+      });
+      `,
+    );
+
+    let copilotStubBin = stubCopilot;
+    if (process.platform === 'win32') {
+      copilotStubBin = path.join(binDir, 'stub-copilot-stdin.cmd');
+      await fs.writeFile(
+        copilotStubBin,
+        `@echo off\r\n"${process.execPath}" "${stubCopilot}" %*\r\n`,
+        'utf8',
+      );
+    }
+
+    const execWithStub = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { copilot: copilotStubBin },
+    });
+    const res = await execWithStub.executeTurn(
+      makeTurnRequest(worktreeDir, { harness: 'copilot', prompt: longPrompt }),
+      () => {},
+      new AbortController().signal,
+    );
+    expect(res.status).toBe('completed');
+    expect(res.finalText).toBe('Read from stdin');
+    expect(await fs.readFile(stdinCapturePath, 'utf8')).toBe(longPrompt);
+  });
 });
