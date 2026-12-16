@@ -757,6 +757,26 @@ export function SideDrawer({
                 <ol className="space-y-2.5">
                   {(() => {
                     const prChecks = activeRun.pipelineDetails?.prChecks ?? [];
+                    const reviewVerdict = activeRun.pipelineDetails?.reviewVerdict ?? null;
+                    const reviewCommentUrl =
+                      activeRun.pipelineDetails?.reviewCommentUrl ?? null;
+                    const reviewSessionId =
+                      activeRun.reviewSessionId ??
+                      activeRun.pipelineDetails?.reviewSessionId ??
+                      null;
+                    const reviewFixAttempts = activeRun.reviewFixAttempts ?? 0;
+                    const reviewStepDetail =
+                      activeRun.status === 'pr_reviewing'
+                        ? 'Reviewer session analyzing the PR diff…'
+                        : activeRun.status === 'pr_review_fixing'
+                          ? `Fixing review findings (attempt ${reviewFixAttempts})…`
+                          : reviewVerdict === 'approve'
+                            ? 'Approved by automated reviewer'
+                            : reviewVerdict === 'request_changes'
+                              ? 'Changes requested by automated reviewer'
+                              : reviewVerdict === 'comment'
+                                ? 'Reviewer left non-blocking comments'
+                                : 'Pending CI';
                     const releaseWorkflowStatus =
                       activeRun.pipelineDetails?.releaseWorkflowStatus ?? 'none';
                     const releaseWorkflowRuns =
@@ -857,6 +877,34 @@ export function SideDrawer({
                           prChecks.length > 0 ? (
                             <ShipPipelineJobs jobs={prChecks} />
                           ) : null,
+                      },
+                      {
+                        key: 'review',
+                        label: 'PR Review',
+                        icon: Eye,
+                        detail: (
+                          <span className="inline-flex flex-wrap items-center gap-1.5">
+                            <span>{reviewStepDetail}</span>
+                            {reviewCommentUrl && (
+                              <a
+                                href={reviewCommentUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-indigo-700 dark:text-indigo-400 hover:underline"
+                              >
+                                View review on GitHub
+                                <ExternalLink className="h-3 w-3" />
+                              </a>
+                            )}
+                          </span>
+                        ),
+                        extra: reviewSessionId ? (
+                          <div className="mt-1">
+                            <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                              {`review session: ${reviewSessionId}`}
+                            </span>
+                          </div>
+                        ) : null,
                       },
                       {
                         key: 'merged',

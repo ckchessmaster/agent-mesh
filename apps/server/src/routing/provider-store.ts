@@ -8,6 +8,8 @@ import {
   QuotaConfigSchema,
   resolveProviderKind,
   ScheduleWindowSchema,
+  THINKING_LEVELS,
+  ThinkingLevelSchema,
 } from '@agentmesh/shared';
 import type {
   HarnessType,
@@ -15,6 +17,7 @@ import type {
   ProviderKind,
   QuotaConfig,
   ScheduleWindow,
+  ThinkingLevel,
 } from '@agentmesh/shared';
 import { asc, eq } from 'drizzle-orm';
 import { z } from 'zod';
@@ -89,6 +92,7 @@ export const CreateProviderBodySchema = z.object({
   maxConcurrentTurns: MaxConcurrentTurnsSchema.nullable().optional(),
   contextWindowTokens: ContextWindowTokensSchema.nullable().optional(),
   httpTimeoutMs: HttpTimeoutMsSchema.nullable().optional(),
+  thinkingLevel: ThinkingLevelSchema.nullable().optional(),
   fallbackProviderId: FallbackProviderIdSchema.nullable().optional(),
   strataRunnerId: z.string().min(1).max(200).nullable().optional(),
   strataInstanceId: z.string().min(1).max(200).nullable().optional(),
@@ -112,6 +116,7 @@ export const UpdateProviderBodySchema = z.object({
   maxConcurrentTurns: MaxConcurrentTurnsSchema.nullable().optional(),
   contextWindowTokens: ContextWindowTokensSchema.nullable().optional(),
   httpTimeoutMs: HttpTimeoutMsSchema.nullable().optional(),
+  thinkingLevel: ThinkingLevelSchema.nullable().optional(),
   fallbackProviderId: FallbackProviderIdSchema.nullable().optional(),
   strataRunnerId: z.string().min(1).max(200).nullable().optional(),
   strataInstanceId: z.string().min(1).max(200).nullable().optional(),
@@ -148,6 +153,8 @@ export interface ProviderAccountDto {
   maxConcurrentTurns: number | null;
   contextWindowTokens: number | null;
   httpTimeoutMs: number | null;
+  /** Optional provider-scoped thinking / reasoning effort override. */
+  thinkingLevel: ThinkingLevel | null;
   fallbackProviderId: string | null;
   strataRunnerId: string | null;
   strataInstanceId: string | null;
@@ -326,6 +333,11 @@ function mergeProviderCredentials(
   return Object.keys(next).length > 0 ? next : null;
 }
 
+/** Narrows an untrusted `thinking_level` column value to a valid `ThinkingLevel`. */
+function isThinkingLevel(value: unknown): value is ThinkingLevel {
+  return typeof value === 'string' && (THINKING_LEVELS as readonly string[]).includes(value);
+}
+
 function rowToDto(row: ProviderAccountRow, encryptionKey: Buffer): ProviderAccountDto {
   const nowFallback = new Date();
   const quotaConfigJson =
@@ -362,6 +374,7 @@ function rowToDto(row: ProviderAccountRow, encryptionKey: Buffer): ProviderAccou
       typeof row.httpTimeoutMs === 'number' && Number.isInteger(row.httpTimeoutMs)
         ? row.httpTimeoutMs
         : null,
+    thinkingLevel: isThinkingLevel(row.thinkingLevel) ? row.thinkingLevel : null,
     fallbackProviderId: row.fallbackProviderId ?? null,
     strataRunnerId: row.strataRunnerId ?? null,
     strataInstanceId: row.strataInstanceId ?? null,
@@ -445,6 +458,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
           maxConcurrentTurns: input.maxConcurrentTurns ?? null,
           contextWindowTokens: input.contextWindowTokens ?? null,
           httpTimeoutMs: input.httpTimeoutMs ?? null,
+          thinkingLevel: input.thinkingLevel ?? null,
           fallbackProviderId: input.fallbackProviderId ?? null,
           strataRunnerId: input.strataRunnerId ?? null,
           strataInstanceId: input.strataInstanceId ?? null,
@@ -496,6 +510,9 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
     }
     if (input.httpTimeoutMs !== undefined) {
       patch.httpTimeoutMs = input.httpTimeoutMs;
+    }
+    if (input.thinkingLevel !== undefined) {
+      patch.thinkingLevel = input.thinkingLevel;
     }
     if (input.fallbackProviderId !== undefined) {
       if (input.fallbackProviderId) {
@@ -628,6 +645,7 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
       maxConcurrentTurns: input.maxConcurrentTurns ?? null,
       contextWindowTokens: input.contextWindowTokens ?? null,
       httpTimeoutMs: input.httpTimeoutMs ?? null,
+      thinkingLevel: input.thinkingLevel ?? null,
       fallbackProviderId: input.fallbackProviderId ?? null,
       strataRunnerId: input.strataRunnerId ?? null,
       strataInstanceId: input.strataInstanceId ?? null,
@@ -692,6 +710,8 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
           : existing.contextWindowTokens,
       httpTimeoutMs:
         input.httpTimeoutMs !== undefined ? input.httpTimeoutMs : existing.httpTimeoutMs,
+      thinkingLevel:
+        input.thinkingLevel !== undefined ? input.thinkingLevel : existing.thinkingLevel,
       fallbackProviderId:
         input.fallbackProviderId !== undefined
           ? input.fallbackProviderId

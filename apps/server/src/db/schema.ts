@@ -47,12 +47,14 @@ import type {
   ProviderQuotaUnit,
   QuotaConfig,
   ScheduleWindow,
+  SessionKind,
   SessionMode,
   SessionPhase,
   SessionStatus,
   ShipPipelineDetails,
   ShipPolicy,
   ShipRunStatus,
+  ThinkingLevel,
   ToolEvent,
 } from '@agentmesh/shared';
 
@@ -145,6 +147,8 @@ export const providerAccounts = pgTable(
     maxConcurrentTurns: integer('max_concurrent_turns'),
     contextWindowTokens: integer('context_window_tokens'),
     httpTimeoutMs: integer('http_timeout_ms'),
+    /** Optional provider-scoped thinking / reasoning effort override. */
+    thinkingLevel: text('thinking_level').$type<ThinkingLevel>(),
     fallbackProviderId: text('fallback_provider_id').references(
       (): AnyPgColumn => providerAccounts.id,
       { onDelete: 'set null' },
@@ -272,6 +276,8 @@ export const sessions = pgTable(
       onDelete: 'set null',
     }),
     title: text('title').notNull(),
+    /** Distinguishes user sessions from control-plane spawned child sessions. */
+    sessionKind: text('session_kind').$type<SessionKind>().notNull().default('standard'),
     mode: text('mode').$type<SessionMode>().notNull().default('interactive'),
     phase: text('phase').$type<SessionPhase>().notNull().default('chat'),
     status: text('status').$type<SessionStatus>().notNull().default('idle'),
@@ -410,6 +416,12 @@ export const shipRuns = pgTable(
     branchName: text('branch_name').notNull(),
     ciStatus: text('ci_status').$type<CiStatus>().notNull().default('unknown'),
     ciFixAttempts: integer('ci_fix_attempts').notNull().default(0),
+    /** Attached read-only child session spawned to review the PR. */
+    reviewSessionId: text('review_session_id').references((): AnyPgColumn => sessions.id, {
+      onDelete: 'set null',
+    }),
+    /** Automated fix attempts dispatched after a request_changes review verdict. */
+    reviewFixAttempts: integer('review_fix_attempts').notNull().default(0),
     mergedAt: timestamp('merged_at', { withTimezone: true }),
     releaseTag: text('release_tag'),
     releaseUrl: text('release_url'),

@@ -285,6 +285,279 @@ function formatConflictPrompt(params: {
   ].join('\n');
 }
 
+/**
+ * Structured verdict emitted by the attached PR Review session. `parsed` is
+ * false when the reviewer's output contained no readable verdict block, in
+ * which case we degrade to a non-blocking `comment` rather than stalling Ship.
+ */
+export interface PrReviewVerdict {
+  verdict: 'approve' | 'request_changes' | 'comment';
+  summary: string;
+  blockingIssues: string[];
+  nonBlockingNotes: string[];
+  /** Markdown review body intended for the GitHub PR. */
+  body: string;
+  parsed: boolean;
+}
+
+const PR_REVIEW_JSON_BLOCK_RE = /```json\s*([\s\S]*?)```/i;
+
+const PR_REVIEW_VERDICS = new Set(['approve', 'request_changes', 'comment']);
+
+function parseFencedJsonBlock(text: string): Record<string, unknown> | null {
+  const match = PR_REVIEW_JSON_BLOCK_RE.exec(text);
+  if (!match?.[1]) return null;
+  try {
+    const parsed: unknown = JSON.parse(match[1]);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function toBoundedStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item) => (typeof item === 'string' ? item.trim() : JSON.stringify(item)))
+    .filter((item) => item.length > 0)
+    .slice(0, 25);
+}
+
+/**
+ * Parses the reviewer's required JSON verdict block out of its final message.
+ *
+ * Blocking issues are authoritative: a reviewer that reports any but claims
+ * `approve` is treated as `request_changes`, so known-bad code never slips
+ * through on a self-contradictory verdict.
+ */
+export function parsePrReviewVerdict(rawText: string | null | undefined): PrReviewVerdict {
+  const text = (rawText ?? '').trim();
+  const json = parseFencedJsonBlock(text);
+
+  const rawVerdict = typeof json?.verdict === 'string' ? json.verdict.trim().toLowerCase() : '';
+  const statedVerdict = PR_REVIEW_VERDICS.has(rawVerdict)
+    ? (rawVerdict as PrReviewVerdict['verdict'])
+    : 'comment';
+
+  const blockingIssues = toBoundedStringArray(json?.blockingIssues);
+  const nonBlockingNotes = toBoundedStringArray(json?.nonBlockingNotes);
+  const summary =
+    typeof json?.summary === 'string' ? json.summary.trim().slice(0, 2000) : '';
+
+  // Markdown review body = everything after the verdict block (whole message
+  // when the reviewer skipped the block).
+  let body = text;
+  const match = PR_REVIEW_JSON_BLOCK_RE.exec(text);
+  if (match) {
+    body = text.slice(match.index + match[0].length).trim();
+  }
+
+  const verdict: PrReviewVerdict['verdict'] =
+    blockingIssues.length > 0 ? 'request_changes' : statedVerdict;
+
+  return {
+    verdict,
+    summary: summary || (body ? body.slice(0, 500) : 'No summary provided.'),
+    blockingIssues,
+    nonBlockingNotes,
+    body,
+    parsed: Boolean(json),
+  };
+}
+
+function formatPrReviewPrompt(params: {
+  prNumber: number;
+  prUrl: string | null;
+  branchName: string;
+  baseBranch: string;
+  headSha: string | null;
+}): string {
+  const headLine = params.headSha
+    ? `Head commit under review: \`${params.headSha}\`.\n`
+    : '';
+  return [
+    `Automated pull request review for PR #${params.prNumber}${params.prUrl ? ` (${params.prUrl})` : ''} on branch \`${params.branchName}\` targeting \`${params.baseBranch}\`.`,
+    headLine,
+    '### Scope',
+    `Inspect the change set with \`git diff origin/${params.baseBranch}...HEAD\` and \`git log origin/${params.baseBranch}..HEAD --oneline\`. Read surrounding files for context.`,
+    'This session is attached **read-only**: do not edit, create, or delete files, and do not commit or push.',
+    '',
+    '### What to check',
+    '1. **Correctness** — logic errors, broken edge cases, regressions to existing behavior.',
+    '2. **Security** — injection, authz gaps, secrets in code or logs, unsafe input handling.',
+    '3. **Tests** — is the change covered? Are existing tests still meaningful?',
+    '4. **Maintainability** — dead code, unclear naming, needless complexity, missing error handling.',
+    '',
+    '### Required output format',
+    'Start with exactly one fenced JSON block:',
+    '',
+    '```json',
+    '{',
+    '  "verdict": "approve" | "request_changes" | "comment",',
+    '  "summary": "one or two sentence overall assessment",',
+    '  "blockingIssues": ["must-fix item, or omit"],',
+    '  "nonBlockingNotes": ["suggestion, or omit"]',
+    '}',
+    '```',
+    '',
+    'Use `request_changes` only for issues that genuinely block merge; use `comment` for advisory feedback that should not block. Then write the detailed review under a `## Review` heading (cite `file:line` where useful).',
+  ].join('\n');
+}
+
+function formatPrReviewFixPrompt(params: {
+  prNumber: number;
+  branchName: string;
+  baseBranch: string;
+  attempt: number;
+  maxAttempts: number;
+  summary: string;
+  blockingIssues: string[];
+}): string {
+  return [
+    `PR #${params.prNumber} on branch \`${params.branchName}\` was reviewed and changes were requested.`,
+    `Automated fix attempt ${params.attempt}/${params.maxAttempts}.`,
+    '',
+    `Review summary: ${params.summary}`,
+    '',
+    '### Blocking issues to fix',
+    ...params.blockingIssues.map((issue, idx) => `${idx + 1}. ${issue}`),
+    '',
+    '### Instructions',
+    '1. Fix every blocking issue listed above at its root cause.',
+    '2. Add or update tests covering each fix.',
+    '3. Run the relevant build/tests locally and confirm they pass.',
+    '4. Commit the fixes so the Ship Loop can push, re-run CI, and re-review.',
+  ].join('\n');
+}
+
+function formatPrReviewMessage(params: {
+  run: ShipRunDto;
+  verdict: PrReviewVerdict;
+  reviewSessionId: string | null;
+  commentUrl: string | null;
+}): string {
+  const prLink = params.run.prUrl
+    ? `[PR #${params.run.prNumber}](${params.run.prUrl})`
+    : `PR #${params.run.prNumber}`;
+  const verdictLabel =
+    params.verdict.verdict === 'approve'
+      ? 'approved'
+      : params.verdict.verdict === 'request_changes'
+        ? 'requested changes'
+        : 'commented';
+
+  const lines = [
+    `PR review complete: automated reviewer ${verdictLabel} ${prLink}.`,
+    params.verdict.summary,
+  ];
+  if (params.verdict.blockingIssues.length > 0) {
+    lines.push('', 'Blocking issues:');
+    lines.push(...params.verdict.blockingIssues.map((issue) => `- ${issue}`));
+  }
+  if (params.verdict.nonBlockingNotes.length > 0) {
+    lines.push('', 'Non-blocking notes:');
+    lines.push(...params.verdict.nonBlockingNotes.map((note) => `- ${note}`));
+  }
+  if (params.commentUrl) {
+    lines.push('', `Review posted: ${params.commentUrl}`);
+  }
+  if (params.reviewSessionId) {
+    lines.push(`Open the review session \`${params.reviewSessionId}\` for the full analysis.`);
+  }
+  return lines.join('\n');
+}
+
+/** Markdown artifact persisted on the main session with the full review record. */
+function formatPrReviewArtifact(params: {
+  run: ShipRunDto;
+  verdict: PrReviewVerdict;
+  reviewSessionId: string;
+}): string {
+  const { run, verdict, reviewSessionId } = params;
+  const prRef = run.prNumber ? `PR #${run.prNumber}` : `branch \`${run.branchName}\``;
+  const verdictLabel =
+    verdict.verdict === 'approve'
+      ? 'Approved'
+      : verdict.verdict === 'request_changes'
+        ? 'Changes requested'
+        : 'Commented';
+
+  const lines = [
+    `# Automated PR Review — ${prRef}`,
+    '',
+    `**Verdict:** ${verdictLabel}`,
+    `**Review session:** \`${reviewSessionId}\``,
+    run.prUrl ? `**PR:** ${run.prUrl}` : null,
+    '',
+    `## Summary`,
+    '',
+    verdict.summary || 'No summary provided.',
+  ];
+
+  if (verdict.blockingIssues.length > 0) {
+    lines.push('', '## Blocking issues', '');
+    lines.push(...verdict.blockingIssues.map((issue) => `- ${issue}`));
+  }
+  if (verdict.nonBlockingNotes.length > 0) {
+    lines.push('', '## Non-blocking notes', '');
+    lines.push(...verdict.nonBlockingNotes.map((note) => `- ${note}`));
+  }
+  if (verdict.body) {
+    lines.push('', '## Review', '', verdict.body);
+  }
+  if (!verdict.parsed) {
+    lines.push(
+      '',
+      '_Note: the reviewer output did not include a structured verdict block; the review was treated as a non-blocking comment._',
+    );
+  }
+
+  return lines.filter((line) => line !== null).join('\n');
+}
+
+/** Markdown body posted as the GitHub pull request review. */
+function formatPrReviewGithubBody(params: {
+  run: ShipRunDto;
+  verdict: PrReviewVerdict;
+}): string {
+  const { run, verdict } = params;
+  const verdictLabel =
+    verdict.verdict === 'approve'
+      ? '✅ Approved'
+      : verdict.verdict === 'request_changes'
+        ? '🔁 Changes requested'
+        : '💬 Commented';
+
+  const lines = [
+    `## Automated PR Review — ${verdictLabel}`,
+    '',
+    verdict.summary || 'No summary provided.',
+  ];
+
+  if (verdict.blockingIssues.length > 0) {
+    lines.push('', '### Blocking issues', '');
+    lines.push(...verdict.blockingIssues.map((issue) => `- ${issue}`));
+  }
+  if (verdict.nonBlockingNotes.length > 0) {
+    lines.push('', '### Non-blocking notes', '');
+    lines.push(...verdict.nonBlockingNotes.map((note) => `- ${note}`));
+  }
+  if (verdict.body) {
+    lines.push('', verdict.body);
+  }
+
+  lines.push(
+    '',
+    run.prNumber
+      ? `_Posted automatically by the AgentMesh ship loop for PR #${run.prNumber}._`
+      : '_Posted automatically by the AgentMesh ship loop._',
+  );
+
+  return lines.join('\n');
+}
+
 function formatPrReadyMessage(run: ShipRunDto): string {
   const prLink = run.prUrl ? `[PR #${run.prNumber}](${run.prUrl})` : `PR #${run.prNumber}`;
   return [
@@ -338,6 +611,11 @@ function normalizePipelineDetails(
     branchUpdatedFromSha: existing?.branchUpdatedFromSha ?? null,
     branchUpdatedAt: existing?.branchUpdatedAt ?? null,
     mergeDeferredSince: existing?.mergeDeferredSince ?? null,
+    reviewSessionId: existing?.reviewSessionId ?? null,
+    reviewVerdict: existing?.reviewVerdict ?? null,
+    reviewSummary: existing?.reviewSummary ?? null,
+    reviewCommentUrl: existing?.reviewCommentUrl ?? null,
+    reviewedHeadSha: existing?.reviewedHeadSha ?? null,
     updatedAt: existing?.updatedAt ?? null,
   };
 }
@@ -732,6 +1010,12 @@ export class ShipRunner {
         case 'ci_fixing':
           return await this.handleCiFixingState(current, session, repo, policy, worktreePath);
 
+        case 'pr_reviewing':
+          return await this.handlePrReviewingState(current, session, repo, policy);
+
+        case 'pr_review_fixing':
+          return await this.handlePrReviewFixingState(current, session, repo, policy, worktreePath);
+
         case 'merging':
           return await this.handleMergingState(current, session, repo, policy);
 
@@ -995,7 +1279,9 @@ export class ShipRunner {
         return completed;
       }
 
-      const nextStatus: ShipRunStatus = policy.requireCiPass ? 'ci_running' : 'merging';
+      const nextStatus: ShipRunStatus = policy.requireCiPass
+        ? 'ci_running'
+        : this.resolveAfterCiStatus(policy);
       const nextCiStatus: CiStatus = policy.requireCiPass ? 'pending' : 'unknown';
 
       const updated =
@@ -1036,6 +1322,20 @@ export class ShipRunner {
     return null;
   }
 
+  /**
+   * Resolves the status to enter once CI is satisfied (or not required): the
+   * attached PR review stage when enabled, else `completed` for a `pr_only` run
+   * that skips CI, else `merging`.
+   */
+  private resolveAfterCiStatus(
+    policy: ShipPolicy,
+    opts: { prOnlyWithoutCi?: boolean } = {},
+  ): ShipRunStatus {
+    if (policy.enablePrReview) return 'pr_reviewing';
+    if (opts.prOnlyWithoutCi) return 'completed';
+    return 'merging';
+  }
+
   private async handlePrOpenState(
     run: ShipRunDto,
     session: SessionDto,
@@ -1054,7 +1354,9 @@ export class ShipRunner {
       return completed;
     }
 
-    const nextStatus: ShipRunStatus = policy.requireCiPass ? 'ci_running' : 'merging';
+    const nextStatus: ShipRunStatus = policy.requireCiPass
+      ? 'ci_running'
+      : this.resolveAfterCiStatus(policy);
     const updated =
       (await this.deps.shipStore.update(run.id, {
         status: nextStatus,
@@ -1162,6 +1464,23 @@ export class ShipRunner {
     }
 
     if (rollupRes.rollup === 'success') {
+      // CI green: run the attached PR review stage first when enabled, so a
+      // review verdict gates merge (and the pr_only "ready" handoff).
+      if (policy.enablePrReview) {
+        const reviewing =
+          (await this.deps.shipStore.update(run.id, {
+            ciStatus: 'passing',
+            pipelineDetails: nextPipelineDetails,
+            status: 'pr_reviewing',
+            lastError: null,
+          })) ?? run;
+        this.emitShipUpdated(
+          reviewing,
+          `CI passed on PR #${run.prNumber}; running automated PR review.`,
+        );
+        return reviewing;
+      }
+
       if (policy.mode === 'pr_only') {
         const completed =
           (await this.deps.shipStore.update(run.id, {
@@ -1328,6 +1647,360 @@ export class ShipRunner {
     this.emitShipUpdated(
       watching,
       `Pushed fix attempt ${run.ciFixAttempts}; watching CI checks.`,
+    );
+    return watching;
+  }
+
+  /**
+   * Creates the attached read-only reviewer session for this ship run and
+   * dispatches the structured review prompt into it.
+   */
+  private async dispatchPrReview(
+    run: ShipRunDto,
+    session: SessionDto,
+    headSha: string | null,
+    baseBranch: string,
+  ): Promise<ShipRunDto> {
+    const reviewSession = await this.deps.sessionStore.create({
+      parentSessionId: session.id,
+      sessionKind: 'pr_review',
+      projectId: session.projectId,
+      repoId: session.repoId,
+      title: `PR Review: ${session.title}`,
+      mode: 'interactive',
+      phase: 'pr_review',
+      status: 'idle',
+      branchName: session.branchName,
+      worktreePath: session.worktreePath?.trim() || `/workspaces/sessions/${session.id}`,
+      requiredLabels: session.requiredLabels,
+    });
+
+    await this.deps.shipStore.update(run.id, { reviewSessionId: reviewSession.id });
+
+    const prompt = formatPrReviewPrompt({
+      prNumber: run.prNumber!,
+      prUrl: run.prUrl,
+      branchName: run.branchName,
+      baseBranch,
+      headSha,
+    });
+
+    try {
+      await this.deps.sessionOrchestrator.sendMessage(reviewSession.id, { content: prompt });
+    } catch (err) {
+      return this.failRun(
+        run,
+        session,
+        `Could not dispatch PR review turn: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const updated = (await this.deps.shipStore.getById(run.id)) ?? run;
+    this.emitShipUpdated(updated, `PR #${run.prNumber} review started in attached session.`);
+    return updated;
+  }
+
+  /**
+   * Runs the attached read-only PR Review stage.
+   *
+   * Spawns (or reuses) a child session pinned to this ship run's worktree,
+   * dispatches the structured review prompt, and — once the reviewer's turn
+   * finishes — records the verdict as an artifact on the main session, posts it
+   * to GitHub, and summarizes it in the main thread. Non-blocking verdicts
+   * advance to merge (or completion for `pr_only`); requested changes either
+   * dispatch a fix turn on the main session or fail/complete-with-warning once
+   * the configured retries are exhausted.
+   */
+  private async handlePrReviewingState(
+    run: ShipRunDto,
+    session: SessionDto,
+    repo: RepoDto,
+    policy: ShipPolicy,
+  ): Promise<ShipRunDto> {
+    if (!run.prNumber) {
+      return this.failRun(run, session, 'Missing PR number while running PR review');
+    }
+
+    const github = await this.getGitHubClient(repo);
+    const { owner, repo: repoName } = parseGitHubOwnerRepo(repo.cloneUrl);
+
+    const pr = await github.getPullRequestStatus(owner, repoName, run.prNumber);
+    if (pr.merged) {
+      return this.handleAlreadyMerged(run, session, repo, policy);
+    }
+    if (pr.state === 'closed') {
+      return this.failRun(run, session, `PR #${run.prNumber} was closed during PR review`);
+    }
+
+    const details = normalizePipelineDetails(run.pipelineDetails);
+    const headSha = pr.headSha || null;
+    const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
+
+    // This exact head already cleared review — nothing left to do.
+    if (headSha && details.reviewedHeadSha === headSha) {
+      return this.advanceAfterReview(run, session, policy, details);
+    }
+
+    const existingReviewSessionId = run.reviewSessionId ?? details.reviewSessionId ?? null;
+    const reviewSession = existingReviewSessionId
+      ? await this.deps.sessionStore.getById(existingReviewSessionId)
+      : null;
+
+    if (!reviewSession) {
+      return this.dispatchPrReview(run, session, headSha, baseBranch);
+    }
+
+    // Reviewer turn still in flight.
+    if (reviewSession.status === 'running' || reviewSession.status === 'queued') {
+      return run;
+    }
+
+    if (reviewSession.status === 'error') {
+      return this.failRun(
+        run,
+        session,
+        `PR review turn failed for PR #${run.prNumber}; retry the ship run to re-review`,
+      );
+    }
+
+    const messages = await this.deps.sessionStore.listMessages(reviewSession.id);
+    const lastAssistant = [...messages]
+      .reverse()
+      .find((m) => m.role === 'assistant' && m.content.trim().length > 0);
+
+    const verdict = parsePrReviewVerdict(lastAssistant?.content ?? null);
+    const nowIso = this.getNow().toISOString();
+
+    // Persist the review as an artifact on the main session.
+    await this.deps.sessionStore.upsertArtifact(session.id, 'pr-review', {
+      kind: 'pr_review',
+      content: formatPrReviewArtifact({ run, verdict, reviewSessionId: reviewSession.id }),
+    });
+
+    // Best-effort GitHub review; a posting failure must not block Ship.
+    let commentUrl: string | null = null;
+    let githubNote = '';
+    try {
+      const reviewRes = await github.createPullRequestReview(owner, repoName, run.prNumber, {
+        body: formatPrReviewGithubBody({ run, verdict }),
+        event:
+          verdict.verdict === 'approve'
+            ? 'APPROVE'
+            : verdict.verdict === 'request_changes'
+              ? 'REQUEST_CHANGES'
+              : 'COMMENT',
+      });
+      commentUrl = reviewRes.htmlUrl;
+      if (reviewRes.downgraded) {
+        githubNote =
+          ' (posted as a comment: GitHub does not allow approving or requesting changes on your own PR)';
+      }
+    } catch (err) {
+      githubNote = ` (GitHub review not posted: ${err instanceof Error ? err.message : String(err)})`;
+    }
+
+    const reviewedDetails: ShipPipelineDetails = {
+      ...details,
+      reviewSessionId: reviewSession.id,
+      reviewVerdict: verdict.verdict,
+      reviewSummary: verdict.summary,
+      reviewCommentUrl: commentUrl,
+      // Only stamp the head when we are clearing it to merge; blocking verdicts
+      // leave it unset so the post-fix head gets re-reviewed.
+      reviewedHeadSha:
+        verdict.verdict === 'request_changes' || !headSha ? null : headSha,
+      updatedAt: nowIso,
+    };
+
+    await this.postChatSummary(
+      session.id,
+      formatPrReviewMessage({
+        run,
+        verdict,
+        reviewSessionId: reviewSession.id,
+        commentUrl,
+      }) + githubNote,
+    );
+
+    if (verdict.verdict !== 'request_changes') {
+      return this.advanceAfterReview(run, session, policy, reviewedDetails);
+    }
+
+    // Requested changes -> automated fix loop on the main session.
+    if (run.reviewFixAttempts >= policy.maxReviewFixAttempts) {
+      const reason = `PR review requested changes on PR #${run.prNumber} after exhausting ${policy.maxReviewFixAttempts} automated fix attempt(s)`;
+      if (policy.mode === 'pr_only') {
+        const completed =
+          (await this.deps.shipStore.update(run.id, {
+            status: 'completed',
+            pipelineDetails: reviewedDetails,
+            lastError: `${reason}; PR left open for manual follow-up`,
+          })) ?? run;
+        await this.deps.sessionStore.update(session.id, { status: 'idle', phase: 'qa' });
+        this.emitShipUpdated(completed, reason);
+        return completed;
+      }
+      return this.failRun(run, session, reason, run.ciStatus, reviewedDetails);
+    }
+
+    const nextAttempts = run.reviewFixAttempts + 1;
+    const fixing =
+      (await this.deps.shipStore.update(run.id, {
+        status: 'pr_review_fixing',
+        reviewFixAttempts: nextAttempts,
+        pipelineDetails: reviewedDetails,
+        lastError: `PR review requested changes; dispatching fix attempt ${nextAttempts}/${policy.maxReviewFixAttempts}`,
+      })) ?? run;
+
+    this.emitShipUpdated(
+      fixing,
+      `PR review requested changes; dispatching fix attempt ${nextAttempts}/${policy.maxReviewFixAttempts}.`,
+    );
+
+    await this.deps.sessionStore.update(session.id, {
+      mode: 'autopilot',
+      phase: 'ship',
+      consecutiveFailures: nextAttempts === 1 ? 0 : nextAttempts,
+    });
+
+    const fixPrompt = formatPrReviewFixPrompt({
+      prNumber: run.prNumber,
+      branchName: run.branchName,
+      baseBranch,
+      attempt: nextAttempts,
+      maxAttempts: policy.maxReviewFixAttempts,
+      summary: verdict.summary,
+      blockingIssues: verdict.blockingIssues,
+    });
+
+    try {
+      await this.deps.sessionOrchestrator.sendMessage(session.id, { content: fixPrompt });
+    } catch (err) {
+      return this.failRun(
+        run,
+        session,
+        `Could not dispatch PR review fix turn: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    return fixing;
+  }
+
+  /**
+   * Advances a run whose review cleared: `completed` for `pr_only`, otherwise
+   * `merging`.
+   */
+  private async advanceAfterReview(
+    run: ShipRunDto,
+    session: SessionDto,
+    policy: ShipPolicy,
+    details: ShipPipelineDetails,
+  ): Promise<ShipRunDto> {
+    if (policy.mode === 'pr_only') {
+      const completed =
+        (await this.deps.shipStore.update(run.id, {
+          status: 'completed',
+          pipelineDetails: details,
+          lastError: null,
+        })) ?? run;
+      await this.deps.sessionStore.update(session.id, { status: 'idle', phase: 'qa' });
+      this.emitShipUpdated(completed, `PR #${run.prNumber} review cleared; ready for review.`);
+      await this.postChatSummary(session.id, formatPrReadyMessage(completed));
+      await this.notifyPush(session, {
+        title: `PR #${run.prNumber} reviewed: ${session.title}`,
+        body: completed.prUrl ?? `PR #${run.prNumber} cleared automated review.`,
+      });
+      return completed;
+    }
+
+    const merging =
+      (await this.deps.shipStore.update(run.id, {
+        status: 'merging',
+        pipelineDetails: details,
+        lastError: null,
+      })) ?? run;
+    this.emitShipUpdated(merging, `PR #${run.prNumber} review cleared; merging pull request.`);
+    return merging;
+  }
+
+  /**
+   * Waits for the main session's review-fix turn, pushes the resulting commits,
+   * and returns the run to CI (when required) or a fresh review pass.
+   */
+  private async handlePrReviewFixingState(
+    run: ShipRunDto,
+    session: SessionDto,
+    repo: RepoDto,
+    policy: ShipPolicy,
+    worktreePath: string,
+  ): Promise<ShipRunDto> {
+    if (session.status === 'running' || session.status === 'queued') {
+      return run;
+    }
+
+    if (session.status === 'error') {
+      if (run.reviewFixAttempts >= policy.maxReviewFixAttempts) {
+        return this.failRun(
+          run,
+          session,
+          `PR review fix attempt ${run.reviewFixAttempts}/${policy.maxReviewFixAttempts} failed`,
+        );
+      }
+      const resumed =
+        (await this.deps.shipStore.update(run.id, { status: 'pr_reviewing' })) ?? run;
+      this.emitShipUpdated(resumed, 'Review fix turn failed; re-running PR review.');
+      return resumed;
+    }
+
+    const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
+    const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
+    const runnerOpts = await this.resolveProjectRunnerOptions(session);
+    const pushRes = await this.deps.runnerDispatcher.requestShipAction({
+      shipRunId: run.id,
+      sessionId: session.id,
+      worktreePath,
+      repoRemoteUrl: repo.cloneUrl,
+      branchName: run.branchName,
+      baseBranch,
+      action: 'push',
+      policy,
+      ...(pat ? { githubPat: pat } : {}),
+      ...runnerOpts,
+      prTitle: `fix: PR review fix attempt ${run.reviewFixAttempts}`,
+    });
+
+    if (pushRes.exitCode !== 0) {
+      const errText =
+        pushRes.error || pushRes.stderr.trim() || `git push exited with code ${pushRes.exitCode}`;
+      return this.failRun(run, session, `Failed to push review fix: ${errText}`);
+    }
+
+    await this.deps.sessionStore.update(session.id, { phase: 'ship', status: 'shipping' });
+
+    const details = normalizePipelineDetails(run.pipelineDetails);
+    const reReviewDetails: ShipPipelineDetails = {
+      ...details,
+      // Detach the reviewer so the next review pass reads a fresh turn instead
+      // of re-parsing the previous round's verdict.
+      reviewSessionId: null,
+      reviewedHeadSha: null,
+      updatedAt: this.getNow().toISOString(),
+    };
+
+    const watching =
+      (await this.deps.shipStore.update(run.id, {
+        status: policy.requireCiPass ? 'ci_running' : 'pr_reviewing',
+        ...(policy.requireCiPass ? { ciStatus: 'pending' as CiStatus } : {}),
+        reviewSessionId: null,
+        pipelineDetails: reReviewDetails,
+        lastError: null,
+      })) ?? run;
+
+    this.emitShipUpdated(
+      watching,
+      policy.requireCiPass
+        ? `Pushed review fix ${run.reviewFixAttempts}; watching CI checks.`
+        : `Pushed review fix ${run.reviewFixAttempts}; re-running PR review.`,
     );
     return watching;
   }

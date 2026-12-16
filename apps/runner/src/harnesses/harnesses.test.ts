@@ -3374,4 +3374,37 @@ process.exit(1);
     expect(res.finalText).toBe('Read from stdin');
     expect(await fs.readFile(stdinCapturePath, 'utf8')).toBe(longPrompt);
   });
+
+  it('maps thinkingLevel to the expected CLI effort flags across all 4 adapters', async () => {
+    const executor = new HarnessTurnExecutor({ stateRoot: stateDir });
+
+    const build = (harness: 'claude' | 'codex' | 'copilot' | 'agy', thinkingLevel?: 'off' | 'high' | 'max' | null) =>
+      executor.getAdapter(harness).buildInvocation({
+        request: makeTurnRequest(worktreeDir, { harness, thinkingLevel }),
+        prompt: 'hello',
+        stagedAttachments: [],
+        stateRoot: stateDir,
+        baseEnv: {},
+      });
+
+    // Claude: --effort <low..max>, omits flag on 'off'
+    expect((await build('claude', 'high')).args).toEqual(expect.arrayContaining(['--effort', 'high']));
+    expect((await build('claude', 'max')).args).toEqual(expect.arrayContaining(['--effort', 'max']));
+    expect((await build('claude', 'off')).args).not.toContain('--effort');
+    expect((await build('claude', null)).args).not.toContain('--effort');
+
+    // Codex: -c model_reasoning_effort=<none|low|medium|high|xhigh>, max -> xhigh
+    expect((await build('codex', 'off')).args).toEqual(expect.arrayContaining(['-c', 'model_reasoning_effort=none']));
+    expect((await build('codex', 'high')).args).toEqual(expect.arrayContaining(['-c', 'model_reasoning_effort=high']));
+    expect((await build('codex', 'max')).args).toEqual(expect.arrayContaining(['-c', 'model_reasoning_effort=xhigh']));
+
+    // Copilot: --reasoning-effort <none|low..max>
+    expect((await build('copilot', 'off')).args).toEqual(expect.arrayContaining(['--reasoning-effort', 'none']));
+    expect((await build('copilot', 'max')).args).toEqual(expect.arrayContaining(['--reasoning-effort', 'max']));
+
+    // Agy: --effort <none|low..max>
+    expect((await build('agy', 'off')).args).toEqual(expect.arrayContaining(['--effort', 'none']));
+    expect((await build('agy', 'high')).args).toEqual(expect.arrayContaining(['--effort', 'high']));
+    expect((await build('agy', 'max')).args).toEqual(expect.arrayContaining(['--effort', 'max']));
+  });
 });

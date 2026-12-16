@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
+import { agyEffortArg, isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
 import { killProcessTree, spawnInProcessGroup } from '../process/kill-tree.js';
 import { AcpNotSupportedError, executeAgyAcpTurn } from './agy-acp-client.js';
 import { resolveVaultAuthDir } from './auth-bundle.js';
@@ -66,6 +66,12 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
 
     if (request.model.trim()) {
       args.push('--model', request.model.trim());
+    }
+
+    // Antigravity CLI accepts `none` for "no thinking"; other levels pass through.
+    const effortArg = agyEffortArg(request.thinkingLevel);
+    if (effortArg) {
+      args.push('--effort', effortArg);
     }
 
     if (isAutopilotMode(request.mode)) {

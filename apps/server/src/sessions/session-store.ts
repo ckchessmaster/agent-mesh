@@ -5,6 +5,7 @@ import type {
   MessageActivityItem,
   MessageRole,
   ProjectContextSelection,
+  SessionKind,
   SessionMode,
   SessionPhase,
   SessionStatus,
@@ -26,6 +27,8 @@ export interface SessionDto {
   projectId: string | null;
   repoId: string | null;
   parentSessionId: string | null;
+  /** Distinguishes user sessions from control-plane spawned child sessions. */
+  sessionKind: SessionKind;
   title: string;
   mode: SessionMode;
   phase: SessionPhase;
@@ -79,6 +82,8 @@ export interface CreateSessionRecordInput {
   projectId?: string | null;
   repoId?: string | null;
   parentSessionId?: string | null;
+  /** Defaults to `'standard'`; the Ship lifecycle sets `'pr_review'` for reviewers. */
+  sessionKind?: SessionKind;
   title: string;
   mode?: SessionMode;
   phase?: SessionPhase;
@@ -145,6 +150,11 @@ export interface ListSessionsFilter {
   status?: SessionStatus;
   includeArchived?: boolean;
   includeBenchmarkSessions?: boolean;
+  /**
+   * When false (default), control-plane spawned child sessions (e.g. `pr_review`
+   * reviewers) are excluded so they stay out of the top-level session list.
+   */
+  includeChildSessions?: boolean;
 }
 
 export interface SessionStore {
@@ -244,6 +254,7 @@ function sessionRowToDto(row: SessionRow): SessionDto {
     projectId: row.projectId ?? null,
     repoId: row.repoId ?? null,
     parentSessionId: row.parentSessionId ?? null,
+    sessionKind: row.sessionKind ?? 'standard',
     title: row.title,
     mode: row.mode,
     phase: row.phase,
@@ -339,6 +350,9 @@ export class DrizzleSessionStore implements SessionStore {
     if (!filter.includeBenchmarkSessions) {
       conditions.push(isNull(sessions.benchmarkCellId));
     }
+    if (!filter.includeChildSessions) {
+      conditions.push(eq(sessions.sessionKind, 'standard'));
+    }
 
     const rows =
       conditions.length > 0
@@ -370,6 +384,7 @@ export class DrizzleSessionStore implements SessionStore {
         projectId: input.projectId ?? null,
         repoId: input.repoId ?? null,
         parentSessionId: input.parentSessionId ?? null,
+        sessionKind: input.sessionKind ?? 'standard',
         title: stripNullBytes(input.title),
         mode: input.mode ?? 'interactive',
         phase: input.phase ?? 'chat',
@@ -627,6 +642,7 @@ export class InMemorySessionStore implements SessionStore {
         if (filter.status && s.status !== filter.status) return false;
         if (filter.includeArchived === false && s.archivedAt !== null) return false;
         if (!filter.includeBenchmarkSessions && s.benchmarkCellId !== null) return false;
+        if (!filter.includeChildSessions && s.sessionKind !== 'standard') return false;
         return true;
       })
       .sort((a, b) => {
@@ -649,6 +665,7 @@ export class InMemorySessionStore implements SessionStore {
       projectId: input.projectId ?? null,
       repoId: input.repoId ?? null,
       parentSessionId: input.parentSessionId ?? null,
+      sessionKind: input.sessionKind ?? 'standard',
       title: input.title,
       mode: input.mode ?? 'interactive',
       phase: input.phase ?? 'chat',

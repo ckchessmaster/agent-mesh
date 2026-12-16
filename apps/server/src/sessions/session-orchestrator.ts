@@ -2564,6 +2564,7 @@ export class SessionOrchestrator {
               instanceId: strataTarget.instanceId,
               sessionId: session.id,
               turnId: work.turnId,
+              thinkingLevel: provider.thinkingLevel ?? null,
             })
           : null;
       if (provider.kind === 'strata' && !strataProxyToken) {
@@ -2626,6 +2627,9 @@ export class SessionOrchestrator {
                 : {}),
               ...(provider.httpTimeoutMs != null
                 ? { httpTimeoutMs: provider.httpTimeoutMs }
+                : {}),
+              ...(provider.thinkingLevel != null
+                ? { thinkingLevel: provider.thinkingLevel }
                 : {}),
               ...(shouldPreflight ? { preflightRequired: true } : {}),
               ...(strataTarget && strataProxyToken

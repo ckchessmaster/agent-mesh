@@ -30,14 +30,17 @@ import {
 import type {
   CheckRunsRollup,
   CommitWorkflowJobsLookup,
+  CreatePullRequestReviewResult,
   GitHubClient,
   GitHubReleaseResult,
   MergePullRequestResult,
+  PullRequestReviewEvent,
   PullRequestStatus,
   UpdatePullRequestBranchResult,
 } from './github-client.js';
 import {
   createShipRunner,
+  parsePrReviewVerdict,
   parseShipSlashArgs,
   ShipRunAlreadyActiveError,
 } from './ship-runner.js';
@@ -75,6 +78,16 @@ interface HarnessContext {
     getReleaseByTag: ReturnType<typeof vi.fn<() => Promise<GitHubReleaseResult | null>>>;
     getCommitWorkflowJobs: ReturnType<typeof vi.fn<() => Promise<CommitWorkflowJobsLookup>>>;
     getReleaseWorkflowStatus: ReturnType<typeof vi.fn>;
+    createPullRequestReview: ReturnType<
+      typeof vi.fn<
+        (
+          owner: string,
+          repo: string,
+          prNumber: number,
+          options: { body: string; event?: PullRequestReviewEvent },
+        ) => Promise<CreatePullRequestReviewResult>
+      >
+    >;
   };
   repoId: string;
   sessionId: string;
@@ -264,6 +277,10 @@ async function createTestHarness(options?: {
     worktreePath: '/workspaces/sessions/ship-loop',
   });
 
+  // Baseline CI/merge flow tests run with the attached PR review stage disabled;
+  // the dedicated PR review tests re-enable it per session.
+  await sessionStore.update(session.id, { shipPolicy: { enablePrReview: false } });
+
   eventBus.subscribe(session.id, (env) => events.push(env.event));
 
   const githubMock = {
@@ -336,6 +353,13 @@ async function createTestHarness(options?: {
       }),
     ),
     getReleaseWorkflowStatus: vi.fn(async () => ({ status: 'success', runs: [] })),
+    createPullRequestReview: vi.fn(async (): Promise<CreatePullRequestReviewResult> => ({
+      event: 'COMMENT',
+      downgraded: false,
+      reviewId: 900,
+      htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42#pullrequestreview-900',
+      state: 'commented',
+    })),
   };
 
   const shipRunner = createShipRunner({
@@ -384,6 +408,50 @@ async function createTestHarness(options?: {
     events,
   };
 }
+
+describe('parsePrReviewVerdict', () => {
+  it('parses a structured verdict block and keeps the markdown body', () => {
+    const verdict = parsePrReviewVerdict(
+      [
+        '```json',
+        '{"verdict":"approve","summary":"Looks solid","blockingIssues":[],"nonBlockingNotes":["nit: rename helper"]}',
+        '```',
+        '## Review',
+        'All good, with file:line citations.',
+      ].join('\n'),
+    );
+    expect(verdict.parsed).toBe(true);
+    expect(verdict.verdict).toBe('approve');
+    expect(verdict.summary).toBe('Looks solid');
+    expect(verdict.blockingIssues).toEqual([]);
+    expect(verdict.nonBlockingNotes).toEqual(['nit: rename helper']);
+    expect(verdict.body).toContain('## Review');
+    expect(verdict.body).not.toContain('```json');
+  });
+
+  it('treats reported blocking issues as authoritative over an approve verdict', () => {
+    const verdict = parsePrReviewVerdict(
+      '```json\n{"verdict":"approve","summary":"ok","blockingIssues":["off-by-one in merge loop"]}\n```',
+    );
+    expect(verdict.verdict).toBe('request_changes');
+    expect(verdict.blockingIssues).toEqual(['off-by-one in merge loop']);
+  });
+
+  it('degrades unstructured reviewer output to a non-blocking comment', () => {
+    const verdict = parsePrReviewVerdict('LGTM overall, ship it.');
+    expect(verdict.parsed).toBe(false);
+    expect(verdict.verdict).toBe('comment');
+    expect(verdict.summary).toContain('LGTM');
+    expect(verdict.body).toContain('LGTM');
+  });
+
+  it('handles empty reviewer output without throwing', () => {
+    const verdict = parsePrReviewVerdict(null);
+    expect(verdict.parsed).toBe(false);
+    expect(verdict.verdict).toBe('comment');
+    expect(verdict.summary).toBe('No summary provided.');
+  });
+});
 
 describe('GitHubClient & URL parsing', () => {
   it('parses HTTPS and SSH GitHub clone URLs cleanly', () => {
@@ -472,6 +540,47 @@ describe('GitHubClient & URL parsing', () => {
     expect(Buffer.byteLength(logs, 'utf8')).toBeLessThanOrEqual(8192);
     expect(logs).toContain('FINAL_ERROR_LINE');
     expect(logs).toContain('truncated');
+  });
+
+  it('downgrades self-review APPROVE/REQUEST_CHANGES to COMMENT on HTTP 422', async () => {
+    const seenEvents: Array<string | undefined> = [];
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/pulls/42/reviews') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { event?: string };
+        seenEvents.push(body.event);
+        if (body.event !== 'COMMENT') {
+          return new Response(
+            JSON.stringify({ message: 'Review can not be approved on your own pull request' }),
+            { status: 422 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: 77,
+            html_url: 'https://github.com/o/r/pull/42#pullrequestreview-77',
+            state: 'commented',
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+    });
+
+    const client = createGitHubClient({
+      pat: 'ghp_unit_test_pat',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    const result = await client.createPullRequestReview('o', 'r', 42, {
+      body: 'Looks good',
+      event: 'APPROVE',
+    });
+    expect(result.downgraded).toBe(true);
+    expect(result.event).toBe('COMMENT');
+    expect(result.reviewId).toBe(77);
+    expect(result.htmlUrl).toBe('https://github.com/o/r/pull/42#pullrequestreview-77');
+    expect(seenEvents).toEqual(['APPROVE', 'COMMENT']);
   });
 
   it('fetches workflow run jobs/steps, enriches commit jobs, falls back to headSha for release runs, and handles 404 on getReleaseByTag', async () => {
@@ -701,6 +810,136 @@ describe('ShipRunner durable state machine', () => {
       'releasing',
       'completed',
     ]);
+  });
+
+  it('runs the attached PR review stage after CI passes and advances to merging on a non-blocking verdict', async () => {
+    const h = await createTestHarness();
+    await h.sessionStore.update(h.sessionId, { shipPolicy: { enablePrReview: true } });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'auto_merge' });
+    expect(started.status).toBe('ci_running');
+
+    // CI green -> the attached review stage gates the merge
+    const reviewing = await h.shipRunner.tickRun(started);
+    expect(reviewing.status).toBe('pr_reviewing');
+
+    // Next tick spawns the read-only reviewer child session
+    const dispatched = await h.shipRunner.tickRun(reviewing);
+    expect(dispatched.reviewSessionId).toBeTruthy();
+    const reviewSession = await h.sessionStore.getById(dispatched.reviewSessionId!);
+    expect(reviewSession?.sessionKind).toBe('pr_review');
+    expect(reviewSession?.parentSessionId).toBe(h.sessionId);
+    expect(reviewSession?.phase).toBe('pr_review');
+
+    await h.orchestrator.waitForSessionIdle(reviewSession!.id);
+
+    // The mock reviewer's final message has no verdict block -> non-blocking comment
+    const merging = await h.shipRunner.tickRun(dispatched);
+    expect(merging.status).toBe('merging');
+    expect(merging.pipelineDetails?.reviewVerdict).toBe('comment');
+    expect(merging.pipelineDetails?.reviewedHeadSha).toBe('head-sha-1');
+    expect(h.githubMock.createPullRequestReview).toHaveBeenCalledTimes(1);
+
+    // The review is persisted as an artifact + main-thread summary
+    const artifact = await h.sessionStore.getArtifact(h.sessionId, 'pr-review');
+    expect(artifact?.kind).toBe('pr_review');
+    expect(artifact?.content).toContain('Automated PR Review');
+    const messages = await h.sessionStore.listMessages(h.sessionId);
+    expect(messages.at(-1)?.content).toContain('PR review complete');
+
+    // Merge proceeds normally afterwards
+    const completed = await h.shipRunner.tickRun(merging);
+    expect(completed.status).toBe('completed');
+  });
+
+  it('dispatches review fixes on the main session and re-reviews the pushed head', async () => {
+    const h = await createTestHarness();
+    await h.sessionStore.update(h.sessionId, {
+      shipPolicy: { enablePrReview: true, maxReviewFixAttempts: 2 },
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'auto_merge' });
+    const reviewing = await h.shipRunner.tickRun(started);
+    const dispatched = await h.shipRunner.tickRun(reviewing);
+    const reviewSession = await h.sessionStore.getById(dispatched.reviewSessionId!);
+    await h.orchestrator.waitForSessionIdle(reviewSession!.id);
+
+    // The reviewer requests changes (the last assistant message wins)
+    await h.sessionStore.appendMessage({
+      sessionId: reviewSession!.id,
+      role: 'assistant',
+      content: [
+        '```json',
+        '{"verdict":"request_changes","summary":"Null guard missing","blockingIssues":["missing null guard in parser"],"nonBlockingNotes":["rename helper"]}',
+        '```',
+        '## Review',
+        'Needs work before merge.',
+      ].join('\n'),
+    });
+
+    const fixing = await h.shipRunner.tickRun(dispatched);
+    expect(fixing.status).toBe('pr_review_fixing');
+    expect(fixing.reviewFixAttempts).toBe(1);
+
+    await h.orchestrator.waitForSessionIdle(h.sessionId);
+    const fixTurn = h.dispatchedTurns.at(-1);
+    expect(fixTurn?.phase).toBe('ship');
+    expect(fixTurn?.prompt).toContain('missing null guard in parser');
+
+    // Fix push -> back to CI watching, reviewer detached for a fresh round
+    const pushed = await h.shipRunner.tickRun(fixing);
+    expect(pushed.status).toBe('ci_running');
+    expect(h.shipActions.at(-1)?.action).toBe('push');
+    expect(pushed.reviewSessionId).toBeNull();
+
+    // CI green -> fresh review round in a new reviewer session
+    const reviewing2 = await h.shipRunner.tickRun(pushed);
+    expect(reviewing2.status).toBe('pr_reviewing');
+    const dispatched2 = await h.shipRunner.tickRun(reviewing2);
+    expect(dispatched2.reviewSessionId).toBeTruthy();
+    expect(dispatched2.reviewSessionId).not.toBe(reviewSession!.id);
+    const reviewSession2 = await h.sessionStore.getById(dispatched2.reviewSessionId!);
+    await h.orchestrator.waitForSessionIdle(reviewSession2!.id);
+    await h.sessionStore.appendMessage({
+      sessionId: reviewSession2!.id,
+      role: 'assistant',
+      content:
+        '```json\n{"verdict":"approve","summary":"All fixed","blockingIssues":[],"nonBlockingNotes":[]}\n```',
+    });
+
+    const merging = await h.shipRunner.tickRun(dispatched2);
+    expect(merging.status).toBe('merging');
+    expect(merging.pipelineDetails?.reviewVerdict).toBe('approve');
+    expect(merging.pipelineDetails?.reviewedHeadSha).toBe('head-sha-1');
+
+    const reviewEvents = h.githubMock.createPullRequestReview.mock.calls.map(
+      (call) => call[3]?.event,
+    );
+    expect(reviewEvents).toEqual(['REQUEST_CHANGES', 'APPROVE']);
+  });
+
+  it('fails the run when review keeps requesting changes past maxReviewFixAttempts', async () => {
+    const h = await createTestHarness();
+    await h.sessionStore.update(h.sessionId, {
+      shipPolicy: { enablePrReview: true, maxReviewFixAttempts: 0 },
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'auto_merge' });
+    const reviewing = await h.shipRunner.tickRun(started);
+    const dispatched = await h.shipRunner.tickRun(reviewing);
+    const reviewSession = await h.sessionStore.getById(dispatched.reviewSessionId!);
+    await h.orchestrator.waitForSessionIdle(reviewSession!.id);
+    await h.sessionStore.appendMessage({
+      sessionId: reviewSession!.id,
+      role: 'assistant',
+      content:
+        '```json\n{"verdict":"request_changes","summary":"Nope","blockingIssues":["bug one"]}\n```',
+    });
+
+    const failed = await h.shipRunner.tickRun(dispatched);
+    expect(failed.status).toBe('failed');
+    expect(failed.lastError).toContain('exhausting 0 automated fix attempt');
+    expect(failed.reviewFixAttempts).toBe(0);
   });
 
   it('triggers ci_fix turn on failure (local-fast first, heavy escalation on repeat failure) and recovers to green -> merge', async () => {
