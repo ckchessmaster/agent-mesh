@@ -285,6 +285,7 @@ export interface RunnerDaemonOptions {
   strataManager?: StrataManager;
   strataFleetManager?: StrataFleetManager;
   detectGpusImpl?: () => Promise<RunnerGpuInfo[]>;
+  getDiskFreeMbImpl?: (targetPath: string) => Promise<number | undefined>;
   onStrataActionCompleted?: (outcome: StrataControlOutcome) => void;
   logger?: RunnerWsClientLogger;
 }
@@ -491,6 +492,8 @@ export class RunnerDaemon {
   readonly strataProxyHandler: StrataProxyHandler;
   readonly strataTelemetryCollector: StrataTelemetryCollector;
   private readonly detectGpusImpl: () => Promise<RunnerGpuInfo[]>;
+  private readonly getDiskFreeMbImpl: (targetPath: string) => Promise<number | undefined>;
+  private readonly logger?: RunnerWsClientLogger;
   private readonly onStrataActionCompleted?: (outcome: StrataControlOutcome) => void;
   private readonly activeTurns = new Map<string, ActiveTurnRecord>();
   private readonly activeTurnPromises = new Set<Promise<void>>();
@@ -510,6 +513,8 @@ export class RunnerDaemon {
   private serverAcceptingWork: boolean;
   private drainingForUpdate = false;
   private updateInProgress = false;
+  private worktreeGcTimer: ReturnType<typeof setInterval> | null = null;
+  private gcInFlight: Promise<void> | null = null;
 
   constructor(options: RunnerDaemonOptions) {
     this.config = options.config;
@@ -565,6 +570,8 @@ export class RunnerDaemon {
     this.onSyncProviderProbes = options.onSyncProviderProbes;
     this.onStrataActionCompleted = options.onStrataActionCompleted;
     this.detectGpusImpl = options.detectGpusImpl ?? (() => detectHostGpus());
+    this.getDiskFreeMbImpl = options.getDiskFreeMbImpl ?? getDiskFreeMb;
+    this.logger = options.logger;
     const emitJobProgress = (instanceId: string, job: StrataInstallJobStatus) => {
       this.wsClient.send({
         type: 'strata_job_progress',
@@ -693,7 +700,7 @@ export class RunnerDaemon {
   async getStatus(): Promise<RunnerDaemonStatus> {
     const [worktrees, diskFreeMb] = await Promise.all([
       this.worktreeManager.listSessionWorktrees(),
-      getDiskFreeMb(this.config.workspacesRoot),
+      this.getDiskFreeMbImpl(this.config.workspacesRoot),
     ]);
     return {
       runnerId: this.config.runnerId,
@@ -720,9 +727,23 @@ export class RunnerDaemon {
   start(): void {
     this.wsClient.start();
     void this.reconcileKeepAwake();
+    void this.runAutoWorktreeGc('startup');
+    if (this.config.worktreeGcIntervalMs > 0 && !this.worktreeGcTimer) {
+      this.worktreeGcTimer = setInterval(() => {
+        void this.runAutoWorktreeGc('periodic');
+      }, this.config.worktreeGcIntervalMs);
+      this.worktreeGcTimer.unref?.();
+    }
   }
 
   async stop(): Promise<void> {
+    if (this.worktreeGcTimer) {
+      clearInterval(this.worktreeGcTimer);
+      this.worktreeGcTimer = null;
+    }
+    if (this.gcInFlight) {
+      await this.gcInFlight.catch(() => undefined);
+    }
     for (const record of this.activeTurns.values()) {
       record.controller.abort('Runner shutting down');
     }
@@ -873,19 +894,72 @@ export class RunnerDaemon {
     };
   }
 
+  runAutoWorktreeGc(reason: 'startup' | 'periodic' | 'low_disk'): Promise<void> {
+    if (this.gcInFlight) {
+      return this.gcInFlight;
+    }
+    const run = (async () => {
+      try {
+        const getActiveSessionIds = () =>
+          Array.from(this.activeTurns.values()).map((t) => t.sessionId);
+
+        const ttlResult = await this.worktreeManager.gcWorktrees(
+          getActiveSessionIds(),
+          this.config.worktreeTtlHours,
+        );
+        if (ttlResult.removedPaths.length > 0) {
+          this.logger?.info?.(
+            `[runner-gc:${reason}] Removed ${ttlResult.removedPaths.length} expired worktree(s)`,
+          );
+        }
+
+        if (this.config.worktreeMinFreeDiskMb > 0) {
+          const freeMb = await this.getDiskFreeMbImpl(this.config.workspacesRoot);
+          if (freeMb !== undefined && freeMb < this.config.worktreeMinFreeDiskMb) {
+            const evictResult = await this.worktreeManager.evictWorktreesForDiskSpace(
+              getActiveSessionIds(),
+              () => this.getDiskFreeMbImpl(this.config.workspacesRoot),
+              this.config.worktreeMinFreeDiskMb,
+            );
+            if (evictResult.removedPaths.length > 0) {
+              this.logger?.info?.(
+                `[runner-gc:${reason}] Evicted ${evictResult.removedPaths.length} worktree(s) for disk space (free=${freeMb}MB < min=${this.config.worktreeMinFreeDiskMb}MB)`,
+              );
+            }
+          }
+        }
+      } catch (err) {
+        this.logger?.warn?.(
+          `[runner-gc:${reason}] Auto worktree GC failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        this.gcInFlight = null;
+      }
+    })();
+    this.gcInFlight = run;
+    return run;
+  }
+
   private async buildHeartbeatMessage(): Promise<
     Extract<RunnerToServerMessage, { type: 'runner_heartbeat' }>
   > {
     const load1m = os.loadavg()[0] ?? 0;
     const freeMemoryMb = Math.floor(os.freemem() / (1024 * 1024));
     const [diskFreeMb, desktopLocked, strataInstances, gpus] = await Promise.all([
-      getDiskFreeMb(this.config.workspacesRoot),
+      this.getDiskFreeMbImpl(this.config.workspacesRoot),
       this.sessionMonitor.isSupported
         ? this.sessionMonitor.isDesktopLocked().catch(() => undefined)
         : Promise.resolve(undefined),
       this.strataFleetManager.getStatuses({ maxAgeMs: 10_000 }).catch(() => []),
       this.detectGpusImpl().catch(() => []),
     ]);
+    if (
+      diskFreeMb !== undefined &&
+      this.config.worktreeMinFreeDiskMb > 0 &&
+      diskFreeMb < this.config.worktreeMinFreeDiskMb
+    ) {
+      void this.runAutoWorktreeGc('low_disk');
+    }
     const gpuInference = this.config.gpuInference ?? gpus.length > 0;
     const strata = strataInstances.find((entry) => entry.instanceId === 'default') ?? null;
 

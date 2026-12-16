@@ -91,7 +91,7 @@ runner:
   storage:
     enabled: true
     # Grow-only with Longhorn (allowVolumeExpansion: true)
-    size: "30Gi"
+    size: "50Gi"
     # Set to "" to use the cluster default StorageClass
     storageClassName: "longhorn"
     accessMode: "ReadWriteOnce"

@@ -652,7 +652,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       RUNNER_SHARED_SECRET: 'secret',
       RUNNER_ID: 'runner-rpc-gc',
       WORKSPACES_ROOT: testWorkspaceRoot,
-      WORKTREE_TTL_HOURS: '1',
+      WORKTREE_TTL_HOURS: '24',
       HEARTBEAT_INTERVAL_MS: '60000',
     });
 
@@ -1939,5 +1939,84 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       preset: 'qwen4-lan',
       reason: 'manual',
     });
+  });
+
+  it('runs startup GC, coalesces concurrent GC triggers, and evicts worktrees on low-disk heartbeats', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'test-secret',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '60',
+      WORKTREE_GC_INTERVAL_MS: '0',
+      WORKTREE_MIN_FREE_DISK_MB: '4096',
+    });
+
+    let resolveSlowGc: (() => void) | null = null;
+    let gcCallCount = 0;
+    const evictCalls: number[] = [];
+    const mockWorktreeManager = {
+      listSessionWorktrees: vi.fn(async () => []),
+      gcWorktrees: vi.fn(async () => {
+        gcCallCount++;
+        if (gcCallCount === 2) {
+          await new Promise<void>((resolve) => {
+            resolveSlowGc = resolve;
+          });
+        }
+        return { removedPaths: [], keptPaths: [], errors: [] };
+      }),
+      evictWorktreesForDiskSpace: vi.fn(
+        async (
+          _active: Iterable<string>,
+          _getFree: () => Promise<number | undefined>,
+          targetMb: number,
+        ) => {
+          evictCalls.push(targetMb);
+          return { removedPaths: [], keptPaths: [], errors: [] };
+        },
+      ),
+    } as unknown as GitWorktreeManager;
+
+    let simulatedFreeMb = 5000;
+    daemon = new RunnerDaemon({
+      config,
+      worktreeManager: mockWorktreeManager,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+      getDiskFreeMbImpl: async () => simulatedFreeMb,
+    });
+
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    // Startup GC ran once and did NOT evict while disk >= 4096 MB
+    await vi.waitFor(() => {
+      expect(gcCallCount).toBeGreaterThanOrEqual(1);
+    });
+    expect(evictCalls).toEqual([]);
+
+    // Concurrent calls to runAutoWorktreeGc coalesce into a single gcWorktrees invocation
+    const p1 = daemon.runAutoWorktreeGc('periodic');
+    const p2 = daemon.runAutoWorktreeGc('low_disk');
+    await vi.waitFor(() => {
+      expect(resolveSlowGc).not.toBeNull();
+    });
+    resolveSlowGc!();
+    await Promise.all([p1, p2]);
+    expect(gcCallCount).toBe(2);
+
+    // Drop free disk below 4096 MB and wait for heartbeat to trigger low-disk eviction
+    simulatedFreeMb = 1500;
+    await server.waitForMessage(
+      'runner_heartbeat',
+      (m) => m.diskFreeMb === 1500,
+    );
+    await vi.waitFor(() => {
+      expect(evictCalls).toEqual([4096]);
+    });
+
+    await daemon.stop();
   });
 });

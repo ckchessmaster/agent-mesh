@@ -129,6 +129,14 @@ export const RunnerEnvSchema = z.object({
   STATE_ROOT: z.string().min(1).optional(),
   MAX_CONCURRENT_TURNS: z.coerce.number().int().positive().default(4),
   WORKTREE_TTL_HOURS: z.coerce.number().nonnegative().default(72),
+  WORKTREE_GC_INTERVAL_MS: z.preprocess(
+    (value) => (value === undefined || value === null || value === '' ? undefined : value),
+    z.coerce.number().int().nonnegative().default(900_000),
+  ),
+  WORKTREE_MIN_FREE_DISK_MB: z.preprocess(
+    (value) => (value === undefined || value === null || value === '' ? undefined : value),
+    z.coerce.number().int().nonnegative().default(4096),
+  ),
   HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(15_000),
   ALLOWED_WRAPPER_BINARIES: optionalNonEmptyString,
   ALLOW_DB_COMPANIONS: optionalBooleanTrueDefault,
@@ -193,6 +201,8 @@ export interface RunnerConfig {
   stateRoot: string;
   maxConcurrentTurns: number;
   worktreeTtlHours: number;
+  worktreeGcIntervalMs: number;
+  worktreeMinFreeDiskMb: number;
   heartbeatIntervalMs: number;
   allowedWrapperBinaries: string[];
   allowDbCompanions: boolean;
@@ -391,6 +401,8 @@ export function loadRunnerConfig(
     stateRoot,
     maxConcurrentTurns: parsed.MAX_CONCURRENT_TURNS,
     worktreeTtlHours: parsed.WORKTREE_TTL_HOURS,
+    worktreeGcIntervalMs: parsed.WORKTREE_GC_INTERVAL_MS,
+    worktreeMinFreeDiskMb: parsed.WORKTREE_MIN_FREE_DISK_MB,
     heartbeatIntervalMs: parsed.HEARTBEAT_INTERVAL_MS,
     allowedWrapperBinaries: Array.from(allowSet),
     allowDbCompanions: parsed.ALLOW_DB_COMPANIONS,
