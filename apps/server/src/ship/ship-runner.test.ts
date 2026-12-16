@@ -34,6 +34,7 @@ import type {
   GitHubReleaseResult,
   MergePullRequestResult,
   PullRequestStatus,
+  UpdatePullRequestBranchResult,
 } from './github-client.js';
 import {
   createShipRunner,
@@ -59,6 +60,16 @@ interface HarnessContext {
     getCheckRunsRollup: ReturnType<typeof vi.fn<() => Promise<CheckRunsRollup>>>;
     getFailedJobLogs: ReturnType<typeof vi.fn<() => Promise<string>>>;
     mergePullRequest: ReturnType<typeof vi.fn<() => Promise<MergePullRequestResult>>>;
+    updatePullRequestBranch: ReturnType<
+      typeof vi.fn<
+        (
+          owner: string,
+          repo: string,
+          prNumber: number,
+          expectedHeadSha?: string,
+        ) => Promise<UpdatePullRequestBranchResult>
+      >
+    >;
     deleteBranch: ReturnType<typeof vi.fn<() => Promise<boolean>>>;
     createGitHubRelease: ReturnType<typeof vi.fn<() => Promise<GitHubReleaseResult>>>;
     getReleaseByTag: ReturnType<typeof vi.fn<() => Promise<GitHubReleaseResult | null>>>;
@@ -76,6 +87,9 @@ async function createTestHarness(options?: {
   now?: () => Date;
   releaseWorkflowDiscoveryGraceMs?: number;
   releaseLookupRetryDelayMs?: number;
+  maxBranchUpdateAttempts?: number;
+  maxMergeDeferralMs?: number;
+  branchUpdatePropagationGraceMs?: number;
 }): Promise<HarnessContext> {
   const encryptionKey = randomBytes(32);
   const repoStore = new InMemoryRepoStore(encryptionKey);
@@ -288,6 +302,12 @@ async function createTestHarness(options?: {
         message: 'Pull Request successfully merged',
       }),
     ),
+    updatePullRequestBranch: vi.fn(
+      async (): Promise<UpdatePullRequestBranchResult> => ({
+        outcome: 'updated',
+        message: 'Updating pull request branch.',
+      }),
+    ),
     deleteBranch: vi.fn(async () => true),
     createGitHubRelease: vi.fn(
       async (): Promise<GitHubReleaseResult> => ({
@@ -331,6 +351,15 @@ async function createTestHarness(options?: {
     ...(options?.now ? { now: options.now } : {}),
     ...(options?.releaseWorkflowDiscoveryGraceMs !== undefined
       ? { releaseWorkflowDiscoveryGraceMs: options.releaseWorkflowDiscoveryGraceMs }
+      : {}),
+    ...(options?.maxBranchUpdateAttempts !== undefined
+      ? { maxBranchUpdateAttempts: options.maxBranchUpdateAttempts }
+      : {}),
+    ...(options?.maxMergeDeferralMs !== undefined
+      ? { maxMergeDeferralMs: options.maxMergeDeferralMs }
+      : {}),
+    ...(options?.branchUpdatePropagationGraceMs !== undefined
+      ? { branchUpdatePropagationGraceMs: options.branchUpdatePropagationGraceMs }
       : {}),
     releaseLookupRetryDelayMs: options?.releaseLookupRetryDelayMs ?? 0,
     githubClientFactory: () => githubMock as unknown as GitHubClient,
@@ -1667,5 +1696,368 @@ describe('ShipRunner durable state machine', () => {
     expect(retried.ciFixAttempts).toBe(0);
     expect(retried.lastError).toBeNull();
     expect(retried.status).toBe('merging');
+  });
+
+  it('updatePullRequestBranch handles 202 updated, 422/409 conflict, 403 failed, and classifyMergeError detects branch_behind', async () => {
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/pulls/42/update-branch') && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as { expected_head_sha?: string };
+        if (body.expected_head_sha === 'sha-ok') {
+          return new Response(
+            JSON.stringify({ message: 'Updating pull request branch.', url: 'https://api.github.com/repos/o/r/pulls/42' }),
+            { status: 202 },
+          );
+        }
+        if (body.expected_head_sha === 'sha-conflict-422') {
+          return new Response(
+            JSON.stringify({ message: 'There was a merge conflict between base and head' }),
+            { status: 422 },
+          );
+        }
+        if (body.expected_head_sha === 'sha-conflict-409') {
+          return new Response(
+            JSON.stringify({ message: 'Conflict' }),
+            { status: 409 },
+          );
+        }
+        return new Response(
+          JSON.stringify({ message: 'Resource not accessible by integration' }),
+          { status: 403 },
+        );
+      }
+      if (url.endsWith('/pulls/42/merge') && init?.method === 'PUT') {
+        return new Response(
+          JSON.stringify({ message: 'Head branch is out of date. Review and try the merge again.' }),
+          { status: 405 },
+        );
+      }
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+    });
+
+    const client = createGitHubClient({
+      pat: 'ghp_unit_test_pat',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(await client.updatePullRequestBranch('o', 'r', 42, 'sha-ok')).toEqual({
+      outcome: 'updated',
+      message: 'Updating pull request branch.',
+      url: 'https://api.github.com/repos/o/r/pulls/42',
+    });
+    expect(await client.updatePullRequestBranch('o', 'r', 42, 'sha-conflict-422')).toEqual({
+      outcome: 'merge_conflict',
+      status: 422,
+      message: 'There was a merge conflict between base and head',
+    });
+    expect(await client.updatePullRequestBranch('o', 'r', 42, 'sha-conflict-409')).toEqual({
+      outcome: 'merge_conflict',
+      status: 409,
+      message: 'Conflict',
+    });
+    expect(await client.updatePullRequestBranch('o', 'r', 42, 'sha-forbidden')).toEqual({
+      outcome: 'failed',
+      status: 403,
+      message: 'Resource not accessible by integration',
+    });
+
+    const behindMerge = await client.mergePullRequest('o', 'r', 42, 'sha-behind');
+    expect(behindMerge.outcome).toBe('branch_behind');
+  });
+
+  it('updates behind PR branch via updatePullRequestBranch, waits for new headSha, re-watches CI, then merges', async () => {
+    let nowMs = Date.parse('2026-12-16T06:00:00.000Z');
+    const h = await createTestHarness({
+      now: () => new Date(nowMs),
+      branchUpdatePropagationGraceMs: 60_000,
+    });
+
+    h.githubMock.getPullRequestStatus
+      // Tick 1 (ci_running): CI passes -> merging
+      .mockResolvedValueOnce({
+        state: 'open',
+        merged: false,
+        mergeable: true,
+        mergeableState: 'behind',
+        headSha: 'head-sha-1',
+        headRef: 'agentmesh/ship-loop',
+        baseRef: 'main',
+        title: 'Implement durable ship loop',
+        htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+      })
+      // Tick 2 (merging): PR is behind -> calls updatePullRequestBranch -> ci_running
+      .mockResolvedValueOnce({
+        state: 'open',
+        merged: false,
+        mergeable: true,
+        mergeableState: 'behind',
+        headSha: 'head-sha-1',
+        headRef: 'agentmesh/ship-loop',
+        baseRef: 'main',
+        title: 'Implement durable ship loop',
+        htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+      })
+      // Tick 3 (ci_running): GitHub 202 hasn't advanced headSha yet -> stays ci_running without reading stale checks
+      .mockResolvedValueOnce({
+        state: 'open',
+        merged: false,
+        mergeable: true,
+        mergeableState: 'behind',
+        headSha: 'head-sha-1',
+        headRef: 'agentmesh/ship-loop',
+        baseRef: 'main',
+        title: 'Implement durable ship loop',
+        htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+      })
+      // Tick 4 (ci_running): headSha advanced to head-sha-2 -> checks pass -> merging
+      .mockResolvedValueOnce({
+        state: 'open',
+        merged: false,
+        mergeable: true,
+        mergeableState: 'clean',
+        headSha: 'head-sha-2',
+        headRef: 'agentmesh/ship-loop',
+        baseRef: 'main',
+        title: 'Implement durable ship loop',
+        htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+      })
+      // Tick 5 (merging): clean -> merges
+      .mockResolvedValueOnce({
+        state: 'open',
+        merged: false,
+        mergeable: true,
+        mergeableState: 'clean',
+        headSha: 'head-sha-2',
+        headRef: 'agentmesh/ship-loop',
+        baseRef: 'main',
+        title: 'Implement durable ship loop',
+        htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+      });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'auto_merge' });
+    const merging = await h.shipRunner.tickRun(started);
+    expect(merging.status).toBe('merging');
+
+    // Behind detected before calling mergePullRequest
+    const rewatching = await h.shipRunner.tickRun(merging);
+    expect(rewatching.status).toBe('ci_running');
+    expect(rewatching.ciStatus).toBe('pending');
+    expect(rewatching.pipelineDetails?.branchUpdateAttempts).toBe(1);
+    expect(rewatching.pipelineDetails?.branchUpdatedFromSha).toBe('head-sha-1');
+    expect(h.githubMock.updatePullRequestBranch).toHaveBeenCalledWith(
+      'ckingdon',
+      'agent-mesh',
+      42,
+      'head-sha-1',
+    );
+    expect(h.githubMock.mergePullRequest).not.toHaveBeenCalled();
+
+    // While headSha is still head-sha-1 within grace window, don't read stale green checks
+    nowMs += 10_000;
+    h.githubMock.getCheckRunsRollup.mockClear();
+    const stillWaiting = await h.shipRunner.tickRun(rewatching);
+    expect(stillWaiting.status).toBe('ci_running');
+    expect(h.githubMock.getCheckRunsRollup).not.toHaveBeenCalled();
+
+    // headSha advances -> checks pass -> clears branchUpdatedFromSha and transitions to merging
+    nowMs += 10_000;
+    const merging2 = await h.shipRunner.tickRun(stillWaiting);
+    expect(merging2.status).toBe('merging');
+    expect(merging2.pipelineDetails?.branchUpdatedFromSha).toBeNull();
+    expect(h.githubMock.getCheckRunsRollup).toHaveBeenCalledWith(
+      'ckingdon',
+      'agent-mesh',
+      'head-sha-2',
+    );
+
+    const completed = await h.shipRunner.tickRun(merging2);
+    expect(completed.status).toBe('completed');
+    expect(h.githubMock.mergePullRequest).toHaveBeenCalledTimes(1);
+    expect(h.dispatchedTurns).toHaveLength(0);
+  });
+
+  it('falls back to AI conflict resolution when updatePullRequestBranch returns merge_conflict', async () => {
+    const h = await createTestHarness();
+    h.githubMock.getPullRequestStatus
+      .mockResolvedValueOnce({
+        state: 'open',
+        merged: false,
+        mergeable: true,
+        mergeableState: 'clean',
+        headSha: 'head-sha-1',
+        headRef: 'agentmesh/ship-loop',
+        baseRef: 'main',
+        title: 'Implement durable ship loop',
+        htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+      })
+      .mockResolvedValue({
+        state: 'open',
+        merged: false,
+        mergeable: true,
+        mergeableState: 'behind',
+        headSha: 'head-sha-1',
+        headRef: 'agentmesh/ship-loop',
+        baseRef: 'main',
+        title: 'Implement durable ship loop',
+        htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+      });
+
+    h.githubMock.updatePullRequestBranch.mockResolvedValueOnce({
+      outcome: 'merge_conflict',
+      status: 422,
+      message: 'There was a merge conflict between base and head',
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, {
+      mode: 'auto_merge',
+      maxCiFixAttempts: 3,
+    });
+    const merging = await h.shipRunner.tickRun(started);
+    expect(merging.status).toBe('merging');
+
+    const resolving = await h.shipRunner.tickRun(merging);
+    expect(resolving.status).toBe('ci_fixing');
+    expect(resolving.ciFixAttempts).toBe(1);
+
+    await h.orchestrator.waitForSessionIdle(h.sessionId);
+    expect(h.dispatchedTurns).toHaveLength(1);
+    expect(h.dispatchedTurns[0]?.phase).toBe('ci_fix');
+    expect(h.dispatchedTurns[0]?.prompt).toContain('git merge origin/main');
+  });
+
+  it('bounds automatic branch updates to maxBranchUpdateAttempts and fails cleanly instead of looping', async () => {
+    let nowMs = Date.parse('2026-12-16T06:00:00.000Z');
+    const h = await createTestHarness({
+      now: () => new Date(nowMs),
+      maxBranchUpdateAttempts: 3,
+      branchUpdatePropagationGraceMs: 1_000,
+    });
+
+    h.githubMock.getPullRequestStatus.mockResolvedValue({
+      state: 'open',
+      merged: false,
+      mergeable: true,
+      mergeableState: 'behind',
+      headSha: 'head-sha-1',
+      headRef: 'agentmesh/ship-loop',
+      baseRef: 'main',
+      title: 'Implement durable ship loop',
+      htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'auto_merge' });
+    let run = await h.shipRunner.tickRun(started); // -> merging
+    expect(run.status).toBe('merging');
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      run = await h.shipRunner.tickRun(run); // merging -> behind -> ci_running
+      expect(run.status).toBe('ci_running');
+      expect(run.pipelineDetails?.branchUpdateAttempts).toBe(attempt);
+      nowMs += 2_000; // elapse propagation grace
+      run = await h.shipRunner.tickRun(run); // ci_running -> merging
+      expect(run.status).toBe('merging');
+    }
+
+    // 4th time in merging while still behind -> fails instead of infinite loop
+    const failed = await h.shipRunner.tickRun(run);
+    expect(failed.status).toBe('failed');
+    expect(failed.lastError).toContain('3 automatic branch update attempt(s)');
+    expect(h.githubMock.updatePullRequestBranch).toHaveBeenCalledTimes(3);
+  });
+
+  it('dispatches AI conflict resolution immediately when handleMergingState sees mergeableState=dirty', async () => {
+    const h = await createTestHarness();
+    h.githubMock.getPullRequestStatus
+      .mockResolvedValueOnce({
+        state: 'open',
+        merged: false,
+        mergeable: true,
+        mergeableState: 'clean',
+        headSha: 'head-sha-1',
+        headRef: 'agentmesh/ship-loop',
+        baseRef: 'main',
+        title: 'Implement durable ship loop',
+        htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+      })
+      .mockResolvedValueOnce({
+        state: 'open',
+        merged: false,
+        mergeable: false,
+        mergeableState: 'dirty',
+        headSha: 'head-sha-1',
+        headRef: 'agentmesh/ship-loop',
+        baseRef: 'main',
+        title: 'Implement durable ship loop',
+        htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+      });
+
+    const started = await h.shipRunner.startShip(h.sessionId, {
+      mode: 'auto_merge',
+      maxCiFixAttempts: 3,
+    });
+    const merging = await h.shipRunner.tickRun(started);
+    expect(merging.status).toBe('merging');
+
+    const resolving = await h.shipRunner.tickRun(merging);
+    expect(resolving.status).toBe('ci_fixing');
+    expect(resolving.ciFixAttempts).toBe(1);
+    expect(h.githubMock.mergePullRequest).not.toHaveBeenCalled();
+
+    await h.orchestrator.waitForSessionIdle(h.sessionId);
+    expect(h.dispatchedTurns).toHaveLength(1);
+    expect(h.dispatchedTurns[0]?.prompt).toContain('mergeable_state=dirty');
+  });
+
+  it('fails with an actionable message when checks_in_progress deferrals exceed maxMergeDeferralMs', async () => {
+    let nowMs = Date.parse('2026-12-16T06:00:00.000Z');
+    const h = await createTestHarness({
+      now: () => new Date(nowMs),
+      maxMergeDeferralMs: 5 * 60 * 1000,
+    });
+
+    h.githubMock.getPullRequestStatus.mockResolvedValue({
+      state: 'open',
+      merged: false,
+      mergeable: true,
+      mergeableState: 'blocked',
+      headSha: 'head-sha-1',
+      headRef: 'agentmesh/ship-loop',
+      baseRef: 'main',
+      title: 'Implement durable ship loop',
+      htmlUrl: 'https://github.com/ckingdon/agent-mesh/pull/42',
+    });
+
+    h.githubMock.mergePullRequest.mockResolvedValue({
+      outcome: 'checks_in_progress',
+      status: 405,
+      message: 'Required status check "deploy-preview" is expected.',
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'auto_merge' });
+    const merging = await h.shipRunner.tickRun(started);
+    expect(merging.status).toBe('merging');
+
+    // First deferral records mergeDeferredSince
+    const deferred = await h.shipRunner.tickRun(merging);
+    expect(deferred.status).toBe('merging');
+    expect(deferred.pipelineDetails?.mergeDeferredSince).toBe('2026-12-16T06:00:00.000Z');
+
+    // Within 5 minutes -> stays merging
+    nowMs += 4 * 60 * 1000;
+    const stillDeferred = await h.shipRunner.tickRun(deferred);
+    expect(stillDeferred.status).toBe('merging');
+
+    // Past 5 minutes -> fails cleanly and notifies chat + Web Push
+    nowMs += 61 * 1000;
+    const failed = await h.shipRunner.tickRun(stillDeferred);
+    expect(failed.status).toBe('failed');
+    expect(failed.lastError).toContain('mergeable_state=blocked');
+    expect(failed.lastError).toContain('Required status check "deploy-preview" is expected.');
+    expect(failed.pipelineDetails?.mergeDeferredSince).toBeNull();
+    expect(h.pushSendFn).toHaveBeenCalledTimes(1);
+
+    const messages = await h.sessionStore.listMessages(h.sessionId);
+    expect(messages.at(-1)?.content).toContain('Ship failed for PR #42');
+    expect(messages.at(-1)?.content).toContain('mergeable_state=blocked');
   });
 });

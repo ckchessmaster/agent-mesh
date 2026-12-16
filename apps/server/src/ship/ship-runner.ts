@@ -34,6 +34,7 @@ import type {
   CommitWorkflowJobsLookup,
   GitHubClient,
   GitHubReleaseResult,
+  PullRequestStatus,
   ReleaseWorkflowRunSummary,
 } from './github-client.js';
 import { isActiveShipRunStatus } from './ship-store.js';
@@ -68,6 +69,12 @@ export interface ShipRunnerOptions {
   releaseWorkflowDiscoveryGraceMs?: number;
   /** Brief retry delay in ms when looking up a newly published GitHub Release (default 1_500). */
   releaseLookupRetryDelayMs?: number;
+  /** Maximum automatic `update-branch` API calls per ship run when PR is `behind` (default 3). */
+  maxBranchUpdateAttempts?: number;
+  /** Maximum ms to stay in `merging` on retryable `checks_in_progress` deferrals before failing (default 5 * 60 * 1000). */
+  maxMergeDeferralMs?: number;
+  /** Grace window in ms to wait for GitHub's async `202` `update-branch` to advance `headSha` (default 60_000). */
+  branchUpdatePropagationGraceMs?: number;
   /** Factory for creating GitHub API clients (injectable in unit tests). */
   githubClientFactory?: (pat: string) => GitHubClient;
   /** Clock provider (injectable in unit tests). */
@@ -116,6 +123,9 @@ interface ParsedCutReleaseStdout {
 const DEFAULT_POLL_INTERVAL_MS = 15_000;
 const DEFAULT_RELEASE_DISCOVERY_GRACE_MS = 60_000;
 const DEFAULT_RELEASE_LOOKUP_RETRY_DELAY_MS = 1_500;
+const DEFAULT_MAX_BRANCH_UPDATE_ATTEMPTS = 3;
+const DEFAULT_MAX_MERGE_DEFERRAL_MS = 5 * 60 * 1000;
+const DEFAULT_BRANCH_UPDATE_PROPAGATION_GRACE_MS = 60_000;
 const MAX_COMBINED_CI_LOG_BYTES = 8 * 1024;
 const FAILING_CONCLUSIONS = new Set([
   'failure',
@@ -324,6 +334,10 @@ function normalizePipelineDetails(
     releaseWorkflowRuns: existing?.releaseWorkflowRuns ?? [],
     releasePublished: existing?.releasePublished ?? false,
     releaseDraft: existing?.releaseDraft ?? false,
+    branchUpdateAttempts: existing?.branchUpdateAttempts ?? 0,
+    branchUpdatedFromSha: existing?.branchUpdatedFromSha ?? null,
+    branchUpdatedAt: existing?.branchUpdatedAt ?? null,
+    mergeDeferredSince: existing?.mergeDeferredSince ?? null,
     updatedAt: existing?.updatedAt ?? null,
   };
 }
@@ -457,6 +471,9 @@ export class ShipRunner {
   private readonly pollIntervalMs: number;
   private readonly releaseWorkflowDiscoveryGraceMs: number;
   private readonly releaseLookupRetryDelayMs: number;
+  private readonly maxBranchUpdateAttempts: number;
+  private readonly maxMergeDeferralMs: number;
+  private readonly branchUpdatePropagationGraceMs: number;
   private readonly githubClientFactory: (pat: string) => GitHubClient;
   private readonly getNow: () => Date;
   private readonly tickingRunIds = new Set<string>();
@@ -470,6 +487,11 @@ export class ShipRunner {
       deps.releaseWorkflowDiscoveryGraceMs ?? DEFAULT_RELEASE_DISCOVERY_GRACE_MS;
     this.releaseLookupRetryDelayMs =
       deps.releaseLookupRetryDelayMs ?? DEFAULT_RELEASE_LOOKUP_RETRY_DELAY_MS;
+    this.maxBranchUpdateAttempts =
+      deps.maxBranchUpdateAttempts ?? DEFAULT_MAX_BRANCH_UPDATE_ATTEMPTS;
+    this.maxMergeDeferralMs = deps.maxMergeDeferralMs ?? DEFAULT_MAX_MERGE_DEFERRAL_MS;
+    this.branchUpdatePropagationGraceMs =
+      deps.branchUpdatePropagationGraceMs ?? DEFAULT_BRANCH_UPDATE_PROPAGATION_GRACE_MS;
     this.githubClientFactory =
       deps.githubClientFactory ?? ((pat: string) => createGitHubClient({ pat }));
     this.getNow = deps.now ?? (() => new Date());
@@ -820,11 +842,23 @@ export class ShipRunner {
       status: 'shipping',
     });
 
+    const resetDetails: ShipPipelineDetails | null = latest.pipelineDetails
+      ? {
+          ...normalizePipelineDetails(latest.pipelineDetails),
+          branchUpdateAttempts: 0,
+          branchUpdatedFromSha: null,
+          branchUpdatedAt: null,
+          mergeDeferredSince: null,
+          updatedAt: this.getNow().toISOString(),
+        }
+      : null;
+
     const resumed =
       (await this.deps.shipStore.update(latest.id, {
         status: resumeStatus,
         ciStatus: resumeCiStatus,
         ciFixAttempts: 0,
+        ...(resetDetails !== null ? { pipelineDetails: resetDetails } : {}),
         lastError: null,
       })) ?? latest;
 
@@ -1063,6 +1097,30 @@ export class ShipRunner {
       );
     }
 
+    const details = normalizePipelineDetails(run.pipelineDetails);
+    let propagationElapsed = false;
+    if (details.branchUpdatedFromSha) {
+      const updatedAtMs = details.branchUpdatedAt ? Date.parse(details.branchUpdatedAt) : NaN;
+      const elapsedMs = Number.isFinite(updatedAtMs)
+        ? Math.max(0, this.getNow().getTime() - updatedAtMs)
+        : 0;
+      propagationElapsed = elapsedMs >= this.branchUpdatePropagationGraceMs;
+
+      // GitHub's update-branch returns 202 asynchronously; wait for headSha to advance
+      // so we don't read stale green checks from the pre-update commit.
+      if (pr.headSha && pr.headSha === details.branchUpdatedFromSha && !propagationElapsed) {
+        if (run.ciStatus !== 'pending') {
+          const waiting =
+            (await this.deps.shipStore.update(run.id, {
+              ciStatus: 'pending',
+            })) ?? run;
+          this.emitShipUpdated(waiting, `Waiting for updated branch commit on PR #${run.prNumber}...`);
+          return waiting;
+        }
+        return run;
+      }
+    }
+
     const rollupRes = await github.getCheckRunsRollup(owner, repoName, pr.headSha);
 
     let jobsLookup: CommitWorkflowJobsLookup | undefined;
@@ -1075,8 +1133,15 @@ export class ShipRunner {
     }
 
     const prChecks = buildPrPipelineJobs(rollupRes.checks, jobsLookup);
+    const shouldClearBranchUpdate =
+      Boolean(details.branchUpdatedFromSha) &&
+      (pr.headSha !== details.branchUpdatedFromSha || propagationElapsed);
+
     const nextPipelineDetails: ShipPipelineDetails = {
-      ...normalizePipelineDetails(run.pipelineDetails),
+      ...details,
+      ...(shouldClearBranchUpdate
+        ? { branchUpdatedFromSha: null, branchUpdatedAt: null }
+        : {}),
       prHeadSha: pr.headSha || null,
       prChecks,
       updatedAt: this.getNow().toISOString(),
@@ -1288,15 +1353,87 @@ export class ShipRunner {
       return this.failRun(run, session, `PR #${run.prNumber} was closed before merge`);
     }
 
+    if (pr.mergeable === false || pr.mergeableState === 'dirty') {
+      return this.dispatchConflictResolution(
+        run,
+        session,
+        repo,
+        policy,
+        `Pull Request has merge conflicts (mergeable_state=${pr.mergeableState})`,
+      );
+    }
+
+    if (pr.mergeableState === 'behind') {
+      return this.handleBranchBehind(run, session, repo, policy, github, owner, repoName, pr);
+    }
+
     const mergeRes = await github.mergePullRequest(owner, repoName, run.prNumber, pr.headSha, {
       mergeMethod: policy.squashMerge ? 'squash' : 'merge',
     });
 
+    if (mergeRes.outcome === 'branch_behind') {
+      return this.handleBranchBehind(
+        run,
+        session,
+        repo,
+        policy,
+        github,
+        owner,
+        repoName,
+        pr,
+        mergeRes.message,
+      );
+    }
+
     if (mergeRes.outcome === 'checks_in_progress') {
+      const now = this.getNow();
+      const nowIso = now.toISOString();
+      const details = normalizePipelineDetails(run.pipelineDetails);
+      const deferredSince = details.mergeDeferredSince ?? nowIso;
+      const deferredSinceMs = Date.parse(deferredSince);
+      const elapsedMs = Number.isFinite(deferredSinceMs)
+        ? Math.max(0, now.getTime() - deferredSinceMs)
+        : 0;
+
+      if (elapsedMs >= this.maxMergeDeferralMs) {
+        const clearedDetails: ShipPipelineDetails = {
+          ...details,
+          mergeDeferredSince: null,
+          updatedAt: nowIso,
+        };
+        return this.failRun(
+          run,
+          session,
+          `PR #${run.prNumber} could not be merged after ${Math.round(this.maxMergeDeferralMs / 60_000)}m (mergeable_state=${pr.mergeableState}): ${mergeRes.message}`,
+          undefined,
+          clearedDetails,
+        );
+      }
+
+      if (!details.mergeDeferredSince) {
+        const nextDetails: ShipPipelineDetails = {
+          ...details,
+          mergeDeferredSince: deferredSince,
+          updatedAt: nowIso,
+        };
+        const deferred =
+          (await this.deps.shipStore.update(run.id, {
+            pipelineDetails: nextDetails,
+          })) ?? run;
+        this.deps.logger?.info?.('Merge deferred because checks are still in progress', {
+          shipRunId: run.id,
+          prNumber: run.prNumber,
+          mergeableState: pr.mergeableState,
+          message: mergeRes.message,
+        });
+        return deferred;
+      }
+
       // Retryable HTTP 405 ("checks in progress"): stay in 'merging' and retry on next tick
       this.deps.logger?.info?.('Merge deferred because checks are still in progress', {
         shipRunId: run.id,
         prNumber: run.prNumber,
+        mergeableState: pr.mergeableState,
         message: mergeRes.message,
       });
       return run;
@@ -1320,6 +1457,68 @@ export class ShipRunner {
     }
 
     return this.handleAlreadyMerged(run, session, repo, policy);
+  }
+
+  private async handleBranchBehind(
+    run: ShipRunDto,
+    session: SessionDto,
+    repo: RepoDto,
+    policy: ShipPolicy,
+    github: GitHubClient,
+    owner: string,
+    repoName: string,
+    pr: PullRequestStatus,
+    reason?: string,
+  ): Promise<ShipRunDto> {
+    const details = normalizePipelineDetails(run.pipelineDetails);
+    const attempts = details.branchUpdateAttempts ?? 0;
+
+    if (attempts >= this.maxBranchUpdateAttempts) {
+      return this.failRun(
+        run,
+        session,
+        `PR #${run.prNumber} is still out of date with base branch after ${this.maxBranchUpdateAttempts} automatic branch update attempt(s)${reason ? `: ${reason}` : ''}`,
+      );
+    }
+
+    const updateRes = await github.updatePullRequestBranch(
+      owner,
+      repoName,
+      run.prNumber!,
+      pr.headSha || undefined,
+    );
+
+    if (updateRes.outcome === 'updated') {
+      const nowIso = this.getNow().toISOString();
+      const nextAttempts = attempts + 1;
+      const nextDetails: ShipPipelineDetails = {
+        ...details,
+        branchUpdateAttempts: nextAttempts,
+        branchUpdatedFromSha: pr.headSha || null,
+        branchUpdatedAt: nowIso,
+        mergeDeferredSince: null,
+        updatedAt: nowIso,
+      };
+      const watching =
+        (await this.deps.shipStore.update(run.id, {
+          status: 'ci_running',
+          ciStatus: 'pending',
+          pipelineDetails: nextDetails,
+          lastError: null,
+        })) ?? run;
+      this.emitShipUpdated(
+        watching,
+        `Updated PR #${run.prNumber} branch with ${pr.baseRef || policy.defaultBaseBranch} (attempt ${nextAttempts}/${this.maxBranchUpdateAttempts}); watching CI.`,
+      );
+      return watching;
+    }
+
+    const fallbackReason =
+      updateRes.outcome === 'merge_conflict'
+        ? `Branch is behind ${pr.baseRef || policy.defaultBaseBranch} and GitHub update-branch reported a merge conflict: ${updateRes.message}`
+        : `Branch is behind ${pr.baseRef || policy.defaultBaseBranch} and GitHub update-branch failed (HTTP ${updateRes.status}): ${updateRes.message}`;
+
+    return this.dispatchConflictResolution(run, session, repo, policy, fallbackReason);
   }
 
   private async dispatchConflictResolution(
@@ -1350,10 +1549,19 @@ export class ShipRunner {
     }
 
     const nextAttempts = run.ciFixAttempts + 1;
+    const clearedDetails: ShipPipelineDetails | undefined = run.pipelineDetails?.mergeDeferredSince
+      ? {
+          ...normalizePipelineDetails(run.pipelineDetails),
+          mergeDeferredSince: null,
+          updatedAt: this.getNow().toISOString(),
+        }
+      : undefined;
+
     const fixing =
       (await this.deps.shipStore.update(run.id, {
         status: 'ci_fixing',
         ciFixAttempts: nextAttempts,
+        ...(clearedDetails ? { pipelineDetails: clearedDetails } : {}),
         lastError: `Merge conflict detected (${reason}); dispatching conflict resolution`,
       })) ?? run;
 
@@ -1390,11 +1598,19 @@ export class ShipRunner {
     policy: ShipPolicy,
   ): Promise<ShipRunDto> {
     const mergedAt = run.mergedAt ?? this.getNow().toISOString();
+    const clearedDetails: ShipPipelineDetails | undefined = run.pipelineDetails?.mergeDeferredSince
+      ? {
+          ...normalizePipelineDetails(run.pipelineDetails),
+          mergeDeferredSince: null,
+          updatedAt: this.getNow().toISOString(),
+        }
+      : undefined;
 
     if (policy.mode === 'merge_and_release') {
       const releasing =
         (await this.deps.shipStore.update(run.id, {
           mergedAt,
+          ...(clearedDetails ? { pipelineDetails: clearedDetails } : {}),
           status: 'releasing',
           lastError: null,
         })) ?? run;
@@ -1408,6 +1624,7 @@ export class ShipRunner {
     const completed =
       (await this.deps.shipStore.update(run.id, {
         mergedAt,
+        ...(clearedDetails ? { pipelineDetails: clearedDetails } : {}),
         status: 'completed',
         lastError: null,
       })) ?? run;
