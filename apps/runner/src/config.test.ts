@@ -14,6 +14,8 @@ describe('loadRunnerConfig', () => {
     expect(config.stateRoot).toBe('/workspaces/.state');
     expect(config.maxConcurrentTurns).toBe(4);
     expect(config.worktreeTtlHours).toBe(72);
+    expect(config.worktreeGcIntervalMs).toBe(900_000);
+    expect(config.worktreeMinFreeDiskMb).toBe(4096);
     expect(config.heartbeatIntervalMs).toBe(15_000);
     expect(config.allowDbCompanions).toBe(true);
     expect(config.allowedWrapperBinaries).toEqual([]);
@@ -32,6 +34,8 @@ describe('loadRunnerConfig', () => {
       WORKSPACES_ROOT: '/var/agentmesh',
       MAX_CONCURRENT_TURNS: '8',
       WORKTREE_TTL_HOURS: '24',
+      WORKTREE_GC_INTERVAL_MS: '60000',
+      WORKTREE_MIN_FREE_DISK_MB: '8192',
       HEARTBEAT_INTERVAL_MS: '5000',
       ALLOW_DB_COMPANIONS: 'false',
       ALLOWED_WRAPPER_BINARIES: 'aip, custom-cli',
@@ -44,6 +48,8 @@ describe('loadRunnerConfig', () => {
     expect(config.stateRoot).toBe(path.join('/var/agentmesh', '.state'));
     expect(config.maxConcurrentTurns).toBe(8);
     expect(config.worktreeTtlHours).toBe(24);
+    expect(config.worktreeGcIntervalMs).toBe(60_000);
+    expect(config.worktreeMinFreeDiskMb).toBe(8192);
     expect(config.heartbeatIntervalMs).toBe(5_000);
     expect(config.allowDbCompanions).toBe(false);
     expect(config.allowedWrapperBinaries).toEqual(['aip', 'custom-cli']);

@@ -472,4 +472,77 @@ describe('GitWorktreeManager', () => {
     expect(gc.removedPaths).not.toContain(first.worktreePath);
     await expect(fs.access(first.worktreePath)).resolves.toBeUndefined();
   });
+
+  it('evicts inactive worktrees oldest-first for disk space until target is met, skipping active and direct checkouts', async () => {
+    const wtActiveOld = await manager.ensureWorktree({
+      sessionId: 'sess-evict-active',
+      repoSlug: 'acme/demo-repo',
+      cloneUrl: bareOriginPath,
+      baseBranch: 'main',
+    });
+    const wtOldest = await manager.ensureWorktree({
+      sessionId: 'sess-evict-1',
+      repoSlug: 'acme/demo-repo',
+      cloneUrl: bareOriginPath,
+      baseBranch: 'main',
+    });
+    const wtMiddle = await manager.ensureWorktree({
+      sessionId: 'sess-evict-2',
+      repoSlug: 'acme/demo-repo',
+      cloneUrl: bareOriginPath,
+      baseBranch: 'main',
+    });
+    const wtNewest = await manager.ensureWorktree({
+      sessionId: 'sess-evict-3',
+      repoSlug: 'acme/demo-repo',
+      cloneUrl: bareOriginPath,
+      baseBranch: 'main',
+    });
+    const direct = await manager.ensureDirectCheckout({
+      repoSlug: 'acme/direct-evict',
+      cloneUrl: bareOriginPath,
+      baseBranch: 'main',
+    });
+
+    const now = Date.now();
+    await fs.utimes(wtActiveOld.worktreePath, new Date(now - 50_000), new Date(now - 50_000));
+    await fs.utimes(wtOldest.worktreePath, new Date(now - 40_000), new Date(now - 40_000));
+    await fs.utimes(wtMiddle.worktreePath, new Date(now - 30_000), new Date(now - 30_000));
+    await fs.utimes(wtNewest.worktreePath, new Date(now - 20_000), new Date(now - 20_000));
+    await fs.utimes(direct.worktreePath, new Date(now - 60_000), new Date(now - 60_000));
+
+    // Simulate 1000 MB free initially, +2000 MB reclaimed per removed worktree, target 4096 MB:
+    // 1000 -> remove oldest -> 3000 -> remove middle -> 5000 >= 4096 -> stop, keeping newest!
+    const candidates = [wtOldest.worktreePath, wtMiddle.worktreePath, wtNewest.worktreePath];
+    const getFreeDiskMb = async () => {
+      let existing = 0;
+      for (const p of candidates) {
+        try {
+          await fs.access(p);
+          existing++;
+        } catch {
+          // removed
+        }
+      }
+      const removedCount = candidates.length - existing;
+      return 1000 + removedCount * 2000;
+    };
+
+    const res = await manager.evictWorktreesForDiskSpace(
+      ['sess-evict-active'],
+      getFreeDiskMb,
+      4096,
+    );
+
+    expect(res.errors).toEqual([]);
+    expect(res.removedPaths).toEqual([wtOldest.worktreePath, wtMiddle.worktreePath]);
+    expect(res.keptPaths).toEqual(
+      expect.arrayContaining([wtActiveOld.worktreePath, wtNewest.worktreePath]),
+    );
+    await expect(fs.access(wtOldest.worktreePath)).rejects.toThrow();
+    await expect(fs.access(wtMiddle.worktreePath)).rejects.toThrow();
+    await expect(fs.access(wtNewest.worktreePath)).resolves.toBeUndefined();
+    await expect(fs.access(wtActiveOld.worktreePath)).resolves.toBeUndefined();
+    await expect(fs.access(direct.worktreePath)).resolves.toBeUndefined();
+  });
 });

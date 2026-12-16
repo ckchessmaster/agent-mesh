@@ -100,21 +100,39 @@ function extractChunkText(content: unknown): string {
   return asString(rec.text) ?? asString(rec.content) ?? '';
 }
 
-function extractToolError(update: JsonRecord): string | undefined {
+const READ_ONLY_ACP_TOOL_KINDS = new Set(['read', 'search', 'think', 'fetch']);
+const MAX_TOOL_ERROR_SUMMARY_CHARS = 500;
+
+function summarizeErrorText(raw: string): string | undefined {
+  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  if (!collapsed) return undefined;
+  if (collapsed.length <= MAX_TOOL_ERROR_SUMMARY_CHARS) {
+    return collapsed;
+  }
+  return `${collapsed.slice(0, MAX_TOOL_ERROR_SUMMARY_CHARS - 3).trimEnd()}...`;
+}
+
+export function extractToolError(update: JsonRecord): string | undefined {
   const errRec = asRecord(update.error);
   const rawOutRec = asRecord(update.rawOutput);
   const rawOutErrRec = asRecord(rawOutRec?.error);
-  return (
+  const rawCandidate =
     asNonEmptyString(update.error) ??
     asNonEmptyString(errRec?.message) ??
     asNonEmptyString(update.errorMessage) ??
     asNonEmptyString(update.error_message) ??
     asNonEmptyString(rawOutRec?.error) ??
-    asNonEmptyString(rawOutErrRec?.message)
-  );
+    asNonEmptyString(rawOutErrRec?.message) ??
+    asNonEmptyString(update.rawOutput) ??
+    asNonEmptyString(rawOutRec?.stderr) ??
+    asNonEmptyString(rawOutRec?.message) ??
+    asNonEmptyString(update.message) ??
+    asNonEmptyString(extractChunkText(update.content));
+
+  return rawCandidate ? summarizeErrorText(rawCandidate) : undefined;
 }
 
-function selectPermissionOutcome(
+export function selectPermissionOutcome(
   params: JsonRecord | null,
   autopilot: boolean,
 ): Record<string, unknown> {
@@ -138,6 +156,23 @@ function selectPermissionOutcome(
       return { outcome: { outcome: 'selected', optionId } };
     }
     return { outcome: { outcome: 'cancelled' } };
+  }
+
+  const toolCallRec = asRecord(params?.toolCall);
+  const toolKind = asString(toolCallRec?.kind)?.trim().toLowerCase();
+  if (toolKind && READ_ONLY_ACP_TOOL_KINDS.has(toolKind)) {
+    const allowPreferred =
+      parsedOptions.find((o) => o.kind === 'allow_once') ??
+      parsedOptions.find((o) => o.kind === 'allow_always') ??
+      parsedOptions.find((o) => {
+        const id = asString(o.optionId)?.toLowerCase() ?? '';
+        const kind = asString(o.kind)?.toLowerCase() ?? '';
+        return id.includes('allow') || kind.includes('allow');
+      });
+    const allowOptionId = asNonEmptyString(allowPreferred?.optionId);
+    if (allowOptionId) {
+      return { outcome: { outcome: 'selected', optionId: allowOptionId } };
+    }
   }
 
   const rejectPreferred =

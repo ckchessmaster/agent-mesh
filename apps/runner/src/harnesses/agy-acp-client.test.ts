@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { RunnerTurnEventSchema, type RunnerTurnEvent } from '@agentmesh/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { extractToolError, selectPermissionOutcome } from './agy-acp-client.js';
 import { HarnessTurnExecutor } from './index.js';
 import type { HarnessTurnRequest } from './types.js';
 
@@ -476,5 +477,51 @@ describe('AgyHarnessAdapter ACP execution', () => {
     expect(result.externalSessionId).toBe('legacy-conv-1');
     expect(result.finalText).toBe('Legacy stream-json response');
     expect(result.usage?.inputTokens).toBe(50);
+  });
+});
+
+describe('agy-acp-client Plan Mode permissions and tool error extraction', () => {
+  const options = [
+    { optionId: 'allow-once', kind: 'allow_once', name: 'Allow once' },
+    { optionId: 'allow-always', kind: 'allow_always', name: 'Allow always' },
+    { optionId: 'reject-once', kind: 'reject_once', name: 'Reject once' },
+  ];
+
+  it('allows read-only ACP tool kinds in Plan Mode and rejects mutating/execute/unknown kinds', () => {
+    for (const kind of ['read', 'search', 'think', 'fetch']) {
+      expect(selectPermissionOutcome({ toolCall: { kind }, options }, false)).toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow-once' },
+      });
+    }
+
+    for (const kind of ['edit', 'delete', 'move', 'execute', 'other', undefined]) {
+      const toolCall = kind ? { kind } : {};
+      expect(selectPermissionOutcome({ toolCall, options }, false)).toEqual({
+        outcome: { outcome: 'selected', optionId: 'reject-once' },
+      });
+    }
+
+    // Autopilot mode continues to allow mutating kinds
+    expect(selectPermissionOutcome({ toolCall: { kind: 'execute' }, options }, true)).toEqual({
+      outcome: { outcome: 'selected', optionId: 'allow-always' },
+    });
+  });
+
+  it('extracts tool errors from update.content, rawOutput string/stderr/message, and update.message', () => {
+    expect(extractToolError({ error: 'Direct error' })).toBe('Direct error');
+    expect(extractToolError({ rawOutput: 'Permission denied reading /tmp/img.png' })).toBe(
+      'Permission denied reading /tmp/img.png',
+    );
+    expect(
+      extractToolError({ rawOutput: { stderr: 'line 1\n  line 2\nline 3' } }),
+    ).toBe('line 1 line 2 line 3');
+    expect(extractToolError({ rawOutput: { message: 'File not found' } })).toBe('File not found');
+    expect(extractToolError({ message: 'Tool timed out' })).toBe('Tool timed out');
+    expect(
+      extractToolError({
+        content: [{ type: 'text', text: 'Failed to inspect attachment: ENOENT' }],
+      }),
+    ).toBe('Failed to inspect attachment: ENOENT');
+    expect(extractToolError({})).toBeUndefined();
   });
 });

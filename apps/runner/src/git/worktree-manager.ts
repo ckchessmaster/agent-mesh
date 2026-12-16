@@ -1071,24 +1071,110 @@ export class GitWorktreeManager {
     }
 
     // Prune all bare mirrors for any dangling worktree records
-    if (await pathExists(this.mirrorsDir)) {
-      const mirrors = await fs.readdir(this.mirrorsDir, { withFileTypes: true });
-      for (const mirror of mirrors) {
-        if (!mirror.isDirectory()) {
-          continue;
-        }
-        const mirrorPath = path.join(this.mirrorsDir, mirror.name);
-        if (await pathExists(path.join(mirrorPath, 'HEAD'))) {
-          await this.withRepoLock(mirrorPath, async () => {
-            await this.runGit(['--git-dir', mirrorPath, 'worktree', 'prune'], {
-              allowNonZero: true,
-            });
-          }).catch(() => undefined);
-        }
+    await this.pruneAllMirrors();
+
+    return { removedPaths, keptPaths, errors };
+  }
+
+  /**
+   * Evicts inactive session worktrees oldest-first by mtime until `getFreeDiskMb()`
+   * reaches `targetFreeDiskMb` (or no inactive session worktrees remain).
+   * Never removes active session worktrees or direct checkouts.
+   */
+  async evictWorktreesForDiskSpace(
+    activeSessionIds: Iterable<string>,
+    getFreeDiskMb: () => Promise<number | undefined>,
+    targetFreeDiskMb: number,
+  ): Promise<WorktreeGcResult> {
+    const activeSet = new Set<string>();
+    for (const id of activeSessionIds) {
+      try {
+        activeSet.add(sanitizeSessionId(id));
+      } catch {
+        activeSet.add(id);
       }
     }
 
+    const removedPaths: string[] = [];
+    const keptPaths: string[] = [];
+    const errors: Array<{ path: string; error: string }> = [];
+
+    if (targetFreeDiskMb <= 0 || !(await pathExists(this.sessionsDir))) {
+      return { removedPaths, keptPaths, errors };
+    }
+
+    let currentFreeMb = await getFreeDiskMb();
+    if (currentFreeMb === undefined || currentFreeMb >= targetFreeDiskMb) {
+      return { removedPaths, keptPaths, errors };
+    }
+
+    const entries = await fs.readdir(this.sessionsDir, { withFileTypes: true });
+    const candidates: Array<{ entryPath: string; mtimeMs: number }> = [];
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      const entryPath = path.join(this.sessionsDir, entry.name);
+      if (activeSet.has(entry.name)) {
+        keptPaths.push(entryPath);
+        continue;
+      }
+      try {
+        const stat = await fs.stat(entryPath);
+        candidates.push({ entryPath, mtimeMs: stat.mtimeMs });
+      } catch (err) {
+        errors.push({
+          path: entryPath,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    candidates.sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+    for (const candidate of candidates) {
+      if (currentFreeMb !== undefined && currentFreeMb >= targetFreeDiskMb) {
+        keptPaths.push(candidate.entryPath);
+        continue;
+      }
+      try {
+        await this.removeWorktreeByPath(candidate.entryPath);
+        removedPaths.push(candidate.entryPath);
+        currentFreeMb = await getFreeDiskMb();
+      } catch (err) {
+        errors.push({
+          path: candidate.entryPath,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    if (removedPaths.length > 0) {
+      await this.pruneAllMirrors();
+    }
+
     return { removedPaths, keptPaths, errors };
+  }
+
+  private async pruneAllMirrors(): Promise<void> {
+    if (!(await pathExists(this.mirrorsDir))) {
+      return;
+    }
+    const mirrors = await fs.readdir(this.mirrorsDir, { withFileTypes: true });
+    for (const mirror of mirrors) {
+      if (!mirror.isDirectory()) {
+        continue;
+      }
+      const mirrorPath = path.join(this.mirrorsDir, mirror.name);
+      if (await pathExists(path.join(mirrorPath, 'HEAD'))) {
+        await this.withRepoLock(mirrorPath, async () => {
+          await this.runGit(['--git-dir', mirrorPath, 'worktree', 'prune'], {
+            allowNonZero: true,
+          });
+        }).catch(() => undefined);
+      }
+    }
   }
 
   /**
