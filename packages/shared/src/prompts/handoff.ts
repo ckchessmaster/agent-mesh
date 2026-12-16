@@ -47,6 +47,8 @@ const DEFAULT_PHASE_INSTRUCTIONS: Record<SessionPhase, string> = {
     'Diagnose the failing CI checks, apply the minimal root-cause fix, and verify tests pass locally.',
   ship:
     'Verify the branch is clean and tested, prepare PR/release metadata, and execute the ship workflow.',
+  pr_review:
+    'Review the pull request diff read-only. Report blocking issues, non-blocking notes, and a verdict; do not edit files.',
   qa: 'Verify edge cases, regression risks, and acceptance criteria against the current diff.',
 };
 

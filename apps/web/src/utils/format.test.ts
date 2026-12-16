@@ -116,7 +116,7 @@ describe('composer utils', () => {
         medium: [{ providerId: 'spence-qwen' }],
         low: [{ providerId: 'spence-qwen', modelId: 'qwen2.5-coder:7b' }],
       },
-      modeDefaults: { plan: 'high' as const, chat: 'medium' as const },
+      modeDefaults: { plan: 'high' as const, chat: 'medium' as const, prReview: 'high' as const },
       failoverConfig: { allowCrossTierFallback: true, maxFailoverHops: 3 },
       workHoursOverride: 'auto' as const,
       createdAt: '2026-12-01T00:00:00.000Z',

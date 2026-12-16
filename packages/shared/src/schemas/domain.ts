@@ -36,6 +36,26 @@ export type ProviderKind = z.infer<typeof ProviderKindSchema>;
 export const RoutingTierSchema = z.enum(['high', 'medium', 'low']);
 export type RoutingTier = z.infer<typeof RoutingTierSchema>;
 
+/**
+ * Optional provider-scoped thinking / reasoning effort.
+ *
+ * Each CLI harness maps this to its native flag (Claude `--effort`, Codex
+ * `-c model_reasoning_effort=`, Copilot `--reasoning-effort`, Antigravity
+ * `--effort`); `off` is normalized per-adapter (Claude omits the flag, the
+ * others map to `none`) and enforced in the Strata inference proxy.
+ */
+export const ThinkingLevelSchema = z.enum(['off', 'low', 'medium', 'high', 'xhigh', 'max']);
+export type ThinkingLevel = z.infer<typeof ThinkingLevelSchema>;
+
+export const THINKING_LEVELS: readonly ThinkingLevel[] = [
+  'off',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
+
 export const LegacyRoutingTierSchema = z.enum(['heavy', 'workhorse', 'local-fast', 'budget']);
 export type LegacyRoutingTier = z.infer<typeof LegacyRoutingTierSchema>;
 
@@ -69,6 +89,7 @@ export type RoutingTierTarget = z.infer<typeof RoutingTierTargetSchema>;
 export const RoutingModeDefaultsSchema = z.object({
   plan: RoutingTierSchema.default('high'),
   chat: RoutingTierSchema.default('medium'),
+  prReview: RoutingTierSchema.default('high'),
 });
 export type RoutingModeDefaults = z.infer<typeof RoutingModeDefaultsSchema>;
 
@@ -118,6 +139,13 @@ export const SessionModeSchema = z.enum(['interactive', 'grill_me', 'autopilot']
 export type SessionMode = z.infer<typeof SessionModeSchema>;
 
 /**
+ * Distinguishes ordinary user sessions from attached child sessions spawned by
+ * the control plane (e.g. the Ship lifecycle's read-only PR reviewer).
+ */
+export const SessionKindSchema = z.enum(['standard', 'pr_review']);
+export type SessionKind = z.infer<typeof SessionKindSchema>;
+
+/**
  * Normalizes legacy `'interactive'` sessions to Plan mode (`'grill_me'`).
  */
 export function normalizeSessionMode(mode: SessionMode | null | undefined): 'grill_me' | 'autopilot' {
@@ -135,6 +163,7 @@ export const SessionPhaseSchema = z.enum([
   'implement',
   'ci_fix',
   'ship',
+  'pr_review',
   'qa',
 ]);
 export type SessionPhase = z.infer<typeof SessionPhaseSchema>;
@@ -180,6 +209,7 @@ export const ArtifactKindSchema = z.enum([
   'handoff_brief',
   'diff',
   'qa_report',
+  'pr_review',
   'release_notes',
   'screenshot',
   'custom',
@@ -192,6 +222,8 @@ export const ShipRunStatusSchema = z.enum([
   'pr_open',
   'ci_running',
   'ci_fixing',
+  'pr_reviewing',
+  'pr_review_fixing',
   'merging',
   'releasing',
   'completed',
@@ -247,6 +279,9 @@ export const ShipReleaseWorkflowStateSchema = z.enum([
 ]);
 export type ShipReleaseWorkflowState = z.infer<typeof ShipReleaseWorkflowStateSchema>;
 
+export const ShipReviewVerdictSchema = z.enum(['approve', 'request_changes', 'comment']);
+export type ShipReviewVerdict = z.infer<typeof ShipReviewVerdictSchema>;
+
 export const ShipPipelineDetailsSchema = z.object({
   prHeadSha: z.string().nullable().optional(),
   prChecks: z.array(ShipPipelineJobSchema).default([]),
@@ -260,6 +295,13 @@ export const ShipPipelineDetailsSchema = z.object({
   branchUpdatedFromSha: z.string().nullable().optional(),
   branchUpdatedAt: z.string().nullable().optional(),
   mergeDeferredSince: z.string().nullable().optional(),
+  /** Attached read-only child session that produced the latest PR review. */
+  reviewSessionId: z.string().nullable().optional(),
+  reviewVerdict: ShipReviewVerdictSchema.nullable().optional(),
+  reviewSummary: z.string().nullable().optional(),
+  reviewCommentUrl: z.string().nullable().optional(),
+  /** Head SHA the current review verdict applies to; a newer head re-triggers review. */
+  reviewedHeadSha: z.string().nullable().optional(),
   updatedAt: z.string().nullable().optional(),
 });
 export type ShipPipelineDetails = z.infer<typeof ShipPipelineDetailsSchema>;
@@ -380,6 +422,10 @@ export const ShipPolicySchema = z.object({
   requireCiPass: z.boolean().default(true),
   autoFixCi: z.boolean().default(true),
   maxCiFixAttempts: z.number().int().min(0).max(10).default(3),
+  /** Run an attached read-only PR review session after CI passes. */
+  enablePrReview: z.boolean().default(true),
+  /** Automated fix attempts on the main session when PR review requests changes. */
+  maxReviewFixAttempts: z.number().int().min(0).max(5).default(2),
   squashMerge: z.boolean().default(true),
   deleteBranchOnMerge: z.boolean().default(true),
   releaseBump: ReleaseBumpSchema.default('patch'),
@@ -459,6 +505,7 @@ export const ProviderAccountSchema = z.object({
   cliProfile: z.string().nullable().optional(),
   baseUrl: z.string().url().nullable().optional(),
   httpTimeoutMs: ProviderHttpTimeoutMsSchema.nullable().optional(),
+  thinkingLevel: ThinkingLevelSchema.nullable().optional(),
   fallbackProviderId: z.string().min(1).nullable().optional(),
   metadata: z.record(z.string(), z.unknown()).default({}),
   createdAt: z.string().datetime(),
@@ -479,6 +526,7 @@ export const CreateProviderAccountInputSchema = z.object({
   cliProfile: z.string().nullable().optional(),
   baseUrl: z.string().url().nullable().optional(),
   httpTimeoutMs: ProviderHttpTimeoutMsSchema.nullable().optional(),
+  thinkingLevel: ThinkingLevelSchema.nullable().optional(),
   fallbackProviderId: z.string().min(1).nullable().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
 });
@@ -625,6 +673,13 @@ export const SessionSchema = z.object({
   id: z.string().min(1),
   projectId: z.string().min(1).nullable().optional(),
   repoId: z.string().min(1).nullable().optional(),
+  /**
+   * Set when this session is an attached child of another session. `'pr_review'`
+   * child sessions are read-only reviewers spawned by the Ship lifecycle and are
+   * hidden from the top-level sidebar list (reachable via the parent's Ship tab).
+   */
+  sessionKind: SessionKindSchema.default('standard'),
+  parentSessionId: z.string().min(1).nullable().optional(),
   title: z.string().min(1),
   goal: z.string().default(''),
   mode: SessionModeSchema.default('interactive'),

@@ -87,6 +87,7 @@ import type {
   RunnerWorkloadMode,
   ScheduleWindow,
   SessionContextUsage,
+  SessionKind,
   SessionMode,
   SessionPhase,
   SessionStatus,
@@ -114,6 +115,7 @@ import type {
   StrataInstallJobStatus,
   StrataRequestRecord,
   StrataTelemetrySample,
+  ThinkingLevel,
   ToolEvent,
   TriggerBenchmarkCaptureInput,
   TriggerBenchmarkJudgeInput,
@@ -486,6 +488,8 @@ export interface ProviderAccountDto {
   maxConcurrentTurns?: number | null;
   contextWindowTokens?: number | null;
   httpTimeoutMs?: number | null;
+  /** Optional provider-scoped thinking / reasoning effort override. */
+  thinkingLevel?: ThinkingLevel | null;
   fallbackProviderId?: string | null;
   /** For `kind: 'strata'` providers: runner hosting the Strata instance. */
   strataRunnerId?: string | null;
@@ -516,6 +520,8 @@ export interface CreateProviderInput {
   maxConcurrentTurns?: number | null;
   contextWindowTokens?: number | null;
   httpTimeoutMs?: number | null;
+  /** Optional provider-scoped thinking / reasoning effort override. */
+  thinkingLevel?: ThinkingLevel | null;
   fallbackProviderId?: string | null;
   strataRunnerId?: string | null;
   strataInstanceId?: string | null;
@@ -537,6 +543,8 @@ export interface UpdateProviderInput {
   maxConcurrentTurns?: number | null;
   contextWindowTokens?: number | null;
   httpTimeoutMs?: number | null;
+  /** Optional provider-scoped thinking / reasoning effort override. */
+  thinkingLevel?: ThinkingLevel | null;
   fallbackProviderId?: string | null;
   strataRunnerId?: string | null;
   strataInstanceId?: string | null;
@@ -739,6 +747,8 @@ export interface RoutingTierTarget {
 export interface RoutingModeDefaults {
   plan: RoutingTier;
   chat: RoutingTier;
+  /** Dedicated tier for attached PR Review sessions spawned by the Ship loop. */
+  prReview: RoutingTier;
 }
 
 export interface FailoverConfig {
@@ -801,6 +811,8 @@ export interface SessionDto {
   projectId: string | null;
   repoId: string | null;
   parentSessionId: string | null;
+  /** Distinguishes user sessions from control-plane spawned child sessions. */
+  sessionKind?: SessionKind;
   title: string;
   mode: SessionMode;
   phase: SessionPhase;
@@ -901,6 +913,10 @@ export interface ShipRunDto {
   branchName: string;
   ciStatus: CiStatus;
   ciFixAttempts: number;
+  /** Attached read-only child session spawned to review the PR. */
+  reviewSessionId?: string | null;
+  /** Automated fix attempts dispatched after a request_changes review verdict. */
+  reviewFixAttempts?: number;
   mergedAt?: string | null;
   releaseTag?: string | null;
   releaseUrl?: string | null;

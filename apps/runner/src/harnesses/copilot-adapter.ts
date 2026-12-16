@@ -1,6 +1,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
+import {
+  copilotReasoningEffort,
+  isAutopilotMode,
+  type TurnUsageSummary,
+} from '@agentmesh/shared';
 import { resolveVaultAuthDir } from './auth-bundle.js';
 import { getPlanModeAllowedMcpServers } from './mcp-config.js';
 import {
@@ -296,6 +300,12 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
 
     if (request.model.trim()) {
       args.push('--model', request.model.trim());
+    }
+
+    // Copilot CLI accepts `none` for "no thinking"; every other level passes through.
+    const reasoningEffort = copilotReasoningEffort(request.thinkingLevel);
+    if (reasoningEffort) {
+      args.push('--reasoning-effort', reasoningEffort);
     }
 
     if (isAutopilotMode(request.mode)) {

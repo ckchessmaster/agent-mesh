@@ -11,6 +11,8 @@ export const ACTIVE_SHIP_RUN_STATUSES: readonly ShipRunStatus[] = [
   'pr_open',
   'ci_running',
   'ci_fixing',
+  'pr_reviewing',
+  'pr_review_fixing',
   'merging',
   'releasing',
 ] as const;
@@ -33,6 +35,10 @@ export interface ShipRunDto {
   branchName: string;
   ciStatus: CiStatus;
   ciFixAttempts: number;
+  /** Attached read-only child session spawned to review the PR. */
+  reviewSessionId: string | null;
+  /** Automated fix attempts dispatched after a request_changes review verdict. */
+  reviewFixAttempts: number;
   mergedAt: string | null;
   releaseTag: string | null;
   releaseUrl: string | null;
@@ -51,6 +57,8 @@ export interface CreateShipRunInput {
   prUrl?: string | null;
   ciStatus?: CiStatus;
   ciFixAttempts?: number;
+  reviewSessionId?: string | null;
+  reviewFixAttempts?: number;
   pipelineDetails?: ShipPipelineDetails | null;
   status?: ShipRunStatus;
   lastError?: string | null;
@@ -62,6 +70,8 @@ export interface UpdateShipRunInput {
   branchName?: string;
   ciStatus?: CiStatus;
   ciFixAttempts?: number;
+  reviewSessionId?: string | null;
+  reviewFixAttempts?: number;
   mergedAt?: Date | string | null;
   releaseTag?: string | null;
   releaseUrl?: string | null;
@@ -89,6 +99,8 @@ function rowToDto(row: ShipRunRow): ShipRunDto {
     branchName: row.branchName,
     ciStatus: row.ciStatus,
     ciFixAttempts: row.ciFixAttempts,
+    reviewSessionId: row.reviewSessionId ?? null,
+    reviewFixAttempts: row.reviewFixAttempts,
     mergedAt: row.mergedAt ? row.mergedAt.toISOString() : null,
     releaseTag: row.releaseTag ?? null,
     releaseUrl: row.releaseUrl ?? null,
@@ -122,6 +134,8 @@ export class DrizzleShipRunStore implements ShipRunStore {
         branchName: input.branchName,
         ciStatus: input.ciStatus ?? 'unknown',
         ciFixAttempts: input.ciFixAttempts ?? 0,
+        reviewSessionId: input.reviewSessionId ?? null,
+        reviewFixAttempts: input.reviewFixAttempts ?? 0,
         mergedAt: null,
         releaseTag: null,
         releaseUrl: null,
@@ -193,6 +207,8 @@ export class DrizzleShipRunStore implements ShipRunStore {
     if (input.branchName !== undefined) values.branchName = input.branchName;
     if (input.ciStatus !== undefined) values.ciStatus = input.ciStatus;
     if (input.ciFixAttempts !== undefined) values.ciFixAttempts = input.ciFixAttempts;
+    if (input.reviewSessionId !== undefined) values.reviewSessionId = input.reviewSessionId;
+    if (input.reviewFixAttempts !== undefined) values.reviewFixAttempts = input.reviewFixAttempts;
     if (input.mergedAt !== undefined) values.mergedAt = toDateOrNull(input.mergedAt);
     if (input.releaseTag !== undefined) values.releaseTag = input.releaseTag;
     if (input.releaseUrl !== undefined) values.releaseUrl = input.releaseUrl;
@@ -230,6 +246,8 @@ export class InMemoryShipRunStore implements ShipRunStore {
       branchName: input.branchName,
       ciStatus: input.ciStatus ?? 'unknown',
       ciFixAttempts: input.ciFixAttempts ?? 0,
+      reviewSessionId: input.reviewSessionId ?? null,
+      reviewFixAttempts: input.reviewFixAttempts ?? 0,
       mergedAt: null,
       releaseTag: null,
       releaseUrl: null,
@@ -298,6 +316,14 @@ export class InMemoryShipRunStore implements ShipRunStore {
       ciStatus: input.ciStatus !== undefined ? input.ciStatus : existing.ciStatus,
       ciFixAttempts:
         input.ciFixAttempts !== undefined ? input.ciFixAttempts : existing.ciFixAttempts,
+      reviewSessionId:
+        input.reviewSessionId !== undefined
+          ? input.reviewSessionId
+          : existing.reviewSessionId,
+      reviewFixAttempts:
+        input.reviewFixAttempts !== undefined
+          ? input.reviewFixAttempts
+          : existing.reviewFixAttempts,
       mergedAt:
         input.mergedAt !== undefined ? (toDateOrNull(input.mergedAt) ?? null) : existing.mergedAt,
       releaseTag: input.releaseTag !== undefined ? input.releaseTag : existing.releaseTag,
