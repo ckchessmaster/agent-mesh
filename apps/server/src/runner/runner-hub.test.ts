@@ -1751,6 +1751,68 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
       prevK8sSyncCount,
     );
   });
+
+  it('forwards POST /api/runners/:runnerId/clear-memory to runner and updates freeMemoryMb', async () => {
+    const { app, wsUrl } = await startHubApp();
+    const runner = await connectRawRunner(wsUrl, 'runner-mem-1');
+    await waitForRunnerRegistered(app, 'runner-mem-1');
+
+    // Unknown runner returns 404
+    const missingRes = await app.inject({
+      method: 'POST',
+      url: '/api/runners/nonexistent/clear-memory',
+      headers: { Authorization: 'Bearer web-admin-key' },
+      payload: { mode: 'safe' },
+    });
+    expect(missingRes.statusCode).toBe(404);
+
+    const reqPromise = app.inject({
+      method: 'POST',
+      url: '/api/runners/runner-mem-1/clear-memory',
+      headers: { Authorization: 'Bearer web-admin-key' },
+      payload: { mode: 'aggressive', unloadStrata: true },
+    });
+
+    await waitForReceived(runner, (m) => m.type === 'clear_memory');
+    const clearMsg = runner.received.find((m) => m.type === 'clear_memory') as Extract<
+      ServerToRunnerMessage,
+      { type: 'clear_memory' }
+    >;
+    expect(clearMsg.mode).toBe('aggressive');
+    expect(clearMsg.unloadStrata).toBe(true);
+
+    runner.send({
+      type: 'clear_memory_result',
+      requestId: clearMsg.requestId,
+      runnerId: 'runner-mem-1',
+      result: {
+        ok: true,
+        mode: 'aggressive',
+        beforeFreeMb: 4096,
+        afterFreeMb: 20480,
+        freedMb: 16384,
+        totalMemoryMb: 65536,
+        actions: ['Unloaded running Strata instance(s)', 'Trimmed working sets for 20 process(es)'],
+        closedProcesses: ['chrome', 'wsl'],
+        strataUnloaded: true,
+        warnings: [],
+        error: null,
+        durationMs: 120,
+      },
+    });
+
+    const res = await reqPromise;
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      ok: boolean;
+      result: { freedMb: number; afterFreeMb: number };
+      runner: { freeMemoryMb?: number; totalMemoryMb?: number };
+    };
+    expect(body.ok).toBe(true);
+    expect(body.result.freedMb).toBe(16384);
+    expect(body.runner.freeMemoryMb).toBe(20480);
+    expect(body.runner.totalMemoryMb).toBe(65536);
+  });
 });
 
 describe('RunnerHub stale socket guards and WebSocket ping/pong liveness', () => {

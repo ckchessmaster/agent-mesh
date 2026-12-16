@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  ClearMemoryResult,
   RunnerGpuInfo,
   RunnerStrataBindStatus,
   RunnerStrataState,
@@ -14,6 +15,7 @@ import type {
   StrataInstalledModel,
 } from '@agentmesh/shared';
 import type { RunnerConfig, StrataAccessMode } from '../config.js';
+import { clearRunnerMemory } from '../memory/ram-reclaim.js';
 import {
   execInProcessGroup,
   isProcessAlive,
@@ -103,6 +105,7 @@ export interface StrataManagerOptions {
   readDirImpl?: (dirPath: string) => Promise<string[]>;
   getNetworkInterfacesImpl?: () => ReturnType<typeof os.networkInterfaces>;
   getFreeMemBytesImpl?: () => number;
+  clearMemoryImpl?: (options?: { mode?: 'safe' | 'aggressive' }) => Promise<ClearMemoryResult>;
   onStatusChange?: (status: RunnerStrataStatus) => void;
   onJobProgress?: (instanceId: string, job: StrataInstallJobStatus) => void;
   logger?: StrataManagerLogger;
@@ -492,6 +495,7 @@ export class StrataManager {
   private readonly readDirImpl: (dirPath: string) => Promise<string[]>;
   private readonly getNetworkInterfacesImpl: () => ReturnType<typeof os.networkInterfaces>;
   private readonly getFreeMemBytesImpl: () => number;
+  private readonly clearMemoryImpl: (options?: { mode?: 'safe' | 'aggressive' }) => Promise<ClearMemoryResult>;
   private readonly onStatusChange?: (status: RunnerStrataStatus) => void;
   private readonly onJobProgress?: (instanceId: string, job: StrataInstallJobStatus) => void;
   private readonly logger: StrataManagerLogger;
@@ -540,6 +544,15 @@ export class StrataManager {
     this.readDirImpl = options.readDirImpl ?? defaultReadDir;
     this.getNetworkInterfacesImpl = options.getNetworkInterfacesImpl ?? os.networkInterfaces;
     this.getFreeMemBytesImpl = options.getFreeMemBytesImpl ?? os.freemem;
+    this.clearMemoryImpl =
+      options.clearMemoryImpl ??
+      ((opts) =>
+        clearRunnerMemory({
+          mode: opts?.mode ?? 'safe',
+          platform: this.platform,
+          execImpl: this.execImpl,
+          getFreeMemBytesImpl: this.getFreeMemBytesImpl,
+        }));
     this.onStatusChange = options.onStatusChange;
     this.onJobProgress = options.onJobProgress;
     this.logger = options.logger ?? defaultLogger;
@@ -1926,6 +1939,36 @@ export class StrataManager {
     }
   }
 
+  private async maybeAutoReclaimMemory(preStatus: RunnerStrataStatus): Promise<void> {
+    if (
+      this.config.strata.minFreeRamMb <= 0 ||
+      preStatus.freeMemoryMb === null ||
+      preStatus.freeMemoryMb >= this.config.strata.minFreeRamMb
+    ) {
+      return;
+    }
+    this.logger.info('Auto-reclaiming RAM before starting PolyStrata', {
+      instanceId: this.instanceId,
+      freeMemoryMb: preStatus.freeMemoryMb,
+      minFreeRamMb: this.config.strata.minFreeRamMb,
+    });
+    const res = await this.clearMemoryImpl({ mode: 'safe' }).catch((err) => {
+      this.logger.warn('Pre-start RAM auto-reclaim failed', {
+        instanceId: this.instanceId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    });
+    if (res) {
+      this.logger.info('Pre-start RAM auto-reclaim completed', {
+        instanceId: this.instanceId,
+        beforeFreeMb: res.beforeFreeMb,
+        afterFreeMb: res.afterFreeMb,
+        freedMb: res.freedMb,
+      });
+    }
+  }
+
   private async performStart(
     startedAt: number,
     reportedAction: 'start' | 'restart' = 'start',
@@ -1966,6 +2009,9 @@ export class StrataManager {
         durationMs: Date.now() - startedAt,
       };
     }
+
+    // Reclaim cached RAM automatically when free memory is below minFreeRamMb
+    await this.maybeAutoReclaimMemory(preStatus);
 
     // If server.py is already alive in unloaded state, load the model via HTTP instead of respawning
     if (preStatus.state === 'unloaded') {
@@ -2389,6 +2435,8 @@ export class StrataManager {
       lastError: null,
       checkedAt: new Date().toISOString(),
     });
+
+    await this.maybeAutoReclaimMemory(preStatus);
 
     let switchError: string | null = null;
     let needsRestartFallback = false;

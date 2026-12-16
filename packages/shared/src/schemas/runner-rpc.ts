@@ -525,6 +525,8 @@ export const RunnerHelloMessageSchema = z.object({
   authSyncEnabled: z.boolean().optional(),
   /** Map of `${scopeType}:${scopeKey}:${cliProfile}` -> SHA-256 contentHash currently applied locally. */
   authBundleHashes: z.record(z.string(), z.string()).optional(),
+  /** Total physical system RAM in MiB. */
+  totalMemoryMb: z.number().nonnegative().optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -554,6 +556,7 @@ export const RunnerInfoSchema = z.object({
   lastHeartbeatAt: z.string().datetime(),
   cpuLoad: z.number().nonnegative().optional(),
   freeMemoryMb: z.number().nonnegative().optional(),
+  totalMemoryMb: z.number().nonnegative().optional(),
   diskFreeMb: z.number().nonnegative().optional(),
   selfUpdateSupported: z.boolean().optional(),
   updateStatus: RunnerUpdateStatusSchema.nullable().optional(),
@@ -709,6 +712,7 @@ export const RunnerHeartbeatMessageSchema = z.object({
   capabilities: z.array(RunnerCapabilitySchema).optional(),
   cpuLoad: z.number().nonnegative().optional(),
   freeMemoryMb: z.number().nonnegative().optional(),
+  totalMemoryMb: z.number().nonnegative().optional(),
   diskFreeMb: z.number().nonnegative().optional(),
   desktopLocked: z.boolean().optional(),
   strata: RunnerStrataStatusSchema.nullable().optional(),
@@ -1103,6 +1107,48 @@ export const RunnerAuthVaultSyncAckMessageSchema = z.object({
 });
 export type RunnerAuthVaultSyncAckMessage = z.infer<typeof RunnerAuthVaultSyncAckMessageSchema>;
 
+export const ClearMemoryModeSchema = z.enum(['safe', 'aggressive']);
+export type ClearMemoryMode = z.infer<typeof ClearMemoryModeSchema>;
+
+export const ClearMemoryInputSchema = z.object({
+  mode: ClearMemoryModeSchema.default('safe'),
+  unloadStrata: z.boolean().optional(),
+});
+export type ClearMemoryInput = z.infer<typeof ClearMemoryInputSchema>;
+
+export const ClearMemoryResultSchema = z.object({
+  ok: z.boolean(),
+  mode: ClearMemoryModeSchema,
+  beforeFreeMb: z.number().nonnegative(),
+  afterFreeMb: z.number().nonnegative(),
+  freedMb: z.number(),
+  totalMemoryMb: z.number().nonnegative().nullable().optional(),
+  actions: z.array(z.string()).default([]),
+  closedProcesses: z.array(z.string()).default([]),
+  strataUnloaded: z.boolean().default(false),
+  warnings: z.array(z.string()).default([]),
+  error: z.string().nullable().optional(),
+  durationMs: z.number().int().nonnegative(),
+});
+export type ClearMemoryResult = z.infer<typeof ClearMemoryResultSchema>;
+
+export const ClearRunnerMemoryResponseSchema = z.object({
+  ok: z.boolean(),
+  result: ClearMemoryResultSchema,
+  runner: RunnerInfoSchema,
+});
+export type ClearRunnerMemoryResponse = z.infer<typeof ClearRunnerMemoryResponseSchema>;
+
+export const RunnerClearMemoryResultMessageSchema = z.object({
+  type: z.literal('clear_memory_result'),
+  requestId: z.string().min(1),
+  runnerId: z.string().min(1),
+  result: ClearMemoryResultSchema,
+});
+export type RunnerClearMemoryResultMessage = z.infer<
+  typeof RunnerClearMemoryResultMessageSchema
+>;
+
 export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHelloMessageSchema,
   RunnerHeartbeatMessageSchema,
@@ -1137,6 +1183,7 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerBenchmarkCaptureResultMessageSchema,
   RunnerAuthVaultUpdateMessageSchema,
   RunnerAuthVaultSyncAckMessageSchema,
+  RunnerClearMemoryResultMessageSchema,
 ]);
 
 export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
@@ -1629,6 +1676,14 @@ export type ServerAuthVaultCaptureRequestMessage = z.infer<
   typeof ServerAuthVaultCaptureRequestMessageSchema
 >;
 
+export const ServerClearMemoryMessageSchema = z.object({
+  type: z.literal('clear_memory'),
+  requestId: z.string().min(1),
+  mode: ClearMemoryModeSchema.default('safe'),
+  unloadStrata: z.boolean().optional(),
+});
+export type ServerClearMemoryMessage = z.infer<typeof ServerClearMemoryMessageSchema>;
+
 export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerDispatchTurnMessageSchema,
   ServerCancelTurnMessageSchema,
@@ -1665,6 +1720,7 @@ export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
   ServerBenchmarkCaptureMessageSchema,
   ServerAuthVaultSyncMessageSchema,
   ServerAuthVaultCaptureRequestMessageSchema,
+  ServerClearMemoryMessageSchema,
 ]);
 
 export type ServerToRunnerMessage = z.infer<typeof ServerToRunnerMessageSchema>;

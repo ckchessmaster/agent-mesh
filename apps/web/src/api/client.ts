@@ -19,6 +19,8 @@ import type {
   BenchmarkSuiteDto,
   CaptureAuthVaultResponse,
   CliAuthStatusResponse,
+  ClearMemoryInput,
+  ClearRunnerMemoryResponse,
   CliCompanionDto,
   CliLoginWsParams,
   CreateBenchmarkRunInput,
@@ -1150,6 +1152,19 @@ export class ApiClient {
   ): Promise<StrataControlResponse> {
     return this.request<StrataControlResponse>(
       `/api/runners/${encodeURIComponent(runnerId)}/strata/control`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  clearRunnerMemory(
+    runnerId: string,
+    input: ClearMemoryInput = { mode: 'safe' },
+  ): Promise<ClearRunnerMemoryResponse> {
+    return this.request<ClearRunnerMemoryResponse>(
+      `/api/runners/${encodeURIComponent(runnerId)}/clear-memory`,
       {
         method: 'POST',
         body: JSON.stringify(input),

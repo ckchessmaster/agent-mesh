@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Cpu } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type {
+  ClearMemoryMode,
+  ClearMemoryResult,
   CreateRunnerTokenResponse,
   RunnerDto,
   RunnerReleaseInfo,
@@ -32,6 +34,7 @@ export interface FleetViewProps {
     input: UpdateRunnerStrataConfigInput,
   ) => Promise<void>;
   onRefreshRunners?: () => Promise<void>;
+  onClearRunnerMemory?: (runnerId: string, mode: ClearMemoryMode) => Promise<ClearMemoryResult | void>;
   runnerTokens?: RunnerTokenDto[];
   onCreateRunnerToken?: (
     name: string,
@@ -238,6 +241,7 @@ export function FleetView({
   onControlRunnerStrata,
   onUpdateRunnerStrataConfig,
   onRefreshRunners,
+  onClearRunnerMemory,
   runnerTokens,
   onCreateRunnerToken,
   onUpdateRunnerToken,
@@ -307,6 +311,7 @@ export function FleetView({
             onUpdateConfig={handleUpdateInstanceConfig}
             onBack={() => setSelectedKey(null)}
             onRefresh={fleet.refresh}
+            onClearMemory={onClearRunnerMemory}
           />
         </div>
       </div>
@@ -336,6 +341,7 @@ export function FleetView({
               setSelectedKey(instanceKey(instance.runnerId, instance.instanceId))
             }
             onRefresh={fleet.refresh}
+            onClearMemory={onClearRunnerMemory}
           />
         </section>
       )}
@@ -347,6 +353,7 @@ export function FleetView({
         onToggleAccepting={onToggleRunnerAccepting}
         onTriggerRunnerUpdate={onTriggerRunnerUpdate}
         onRefresh={onRefreshRunners}
+        onClearMemory={onClearRunnerMemory}
         runnerTokens={runnerTokens}
         onCreateRunnerToken={onCreateRunnerToken}
         onUpdateRunnerToken={onUpdateRunnerToken}

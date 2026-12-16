@@ -1,7 +1,9 @@
 import { useState } from 'react';
-import { ArrowLeft, ArrowUpCircle, FileText, Loader2, RefreshCw, Trash2 } from 'lucide-react';
+import { ArrowLeft, ArrowUpCircle, FileText, Loader2, MemoryStick, RefreshCw, Trash2 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type {
+  ClearMemoryMode,
+  ClearMemoryResult,
   StrataControlAction,
   StrataInstallJobStatus,
   StrataInstanceDto,
@@ -32,6 +34,7 @@ export interface StrataMonitorDetailProps {
   ) => Promise<void>;
   onBack: () => void;
   onRefresh: () => Promise<void>;
+  onClearMemory?: (runnerId: string, mode: ClearMemoryMode) => Promise<ClearMemoryResult | void>;
 }
 
 function Sparkline({
@@ -175,6 +178,7 @@ export function StrataMonitorDetail({
   onUpdateConfig,
   onBack,
   onRefresh,
+  onClearMemory,
 }: StrataMonitorDetailProps) {
   const pill = formatStrataStatePill(instance);
   const latest = samples.length > 0 ? samples[samples.length - 1] : undefined;
@@ -184,6 +188,9 @@ export function StrataMonitorDetail({
     samples.slice(-90).map(pick);
 
   const [actionError, setActionError] = useState<string | null>(null);
+  const [clearingMemory, setClearingMemory] = useState(false);
+  const [confirmDeepClear, setConfirmDeepClear] = useState(false);
+  const [clearFeedback, setClearFeedback] = useState<string | null>(null);
   const [logsOpen, setLogsOpen] = useState(false);
   const [logsLoading, setLogsLoading] = useState(false);
   const [logsError, setLogsError] = useState<string | null>(null);
@@ -220,6 +227,36 @@ export function StrataMonitorDetail({
     }
   };
 
+  const runClearMemory = async (mode: ClearMemoryMode) => {
+    setClearingMemory(true);
+    setConfirmDeepClear(false);
+    setActionError(null);
+    setClearFeedback(null);
+    try {
+      const res = onClearMemory
+        ? await onClearMemory(instance.runnerId, mode)
+        : (await apiClient.clearRunnerMemory(instance.runnerId, { mode })).result;
+      if (res) {
+        const freedLabel =
+          res.freedMb >= 1024
+            ? `${(res.freedMb / 1024).toFixed(1)} GB`
+            : `${Math.max(0, Math.round(res.freedMb))} MB`;
+        const afterLabel =
+          res.afterFreeMb >= 1024
+            ? `${(res.afterFreeMb / 1024).toFixed(1)} GB`
+            : `${Math.round(res.afterFreeMb)} MB`;
+        setClearFeedback(
+          `Freed ${freedLabel} (${afterLabel} free)${res.warnings.length > 0 ? ` · ${res.warnings[0]}` : ''}`,
+        );
+      }
+      await onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setClearingMemory(false);
+    }
+  };
+
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -231,6 +268,29 @@ export function StrataMonitorDetail({
           <ArrowLeft className="h-3.5 w-3.5" /> Fleet Overview
         </button>
         <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)]">
+            <button
+              type="button"
+              disabled={clearingMemory}
+              onClick={() => void runClearMemory('safe')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] disabled:opacity-40"
+            >
+              {clearingMemory ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <MemoryStick className="h-3 w-3 text-cyan-600 dark:text-cyan-400" />
+              )}
+              Clear RAM
+            </button>
+            <button
+              type="button"
+              disabled={clearingMemory}
+              onClick={() => setConfirmDeepClear((prev) => !prev)}
+              className="border-l border-[var(--border-strong)] px-2 py-1 text-[10px] font-semibold text-amber-700 dark:text-amber-300 transition hover:bg-amber-500/10 disabled:opacity-40"
+            >
+              Deep
+            </button>
+          </div>
           <button
             type="button"
             onClick={() => void runAction('update')}
@@ -265,6 +325,36 @@ export function StrataMonitorDetail({
         </div>
       </div>
 
+      {confirmDeepClear && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-600/40 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300">
+          <span>
+            Deep clear will close idle apps (browsers, Discord, Slack, WSL) and unload running Strata instances, then purge standby RAM.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void runClearMemory('aggressive')}
+              className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-500"
+            >
+              Confirm Deep Clear
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmDeepClear(false)}
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)]"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {clearFeedback && (
+        <div className="rounded-xl border border-cyan-600/30 bg-cyan-500/10 px-3.5 py-2 text-xs text-cyan-800 dark:text-cyan-200">
+          {clearFeedback}
+        </div>
+      )}
+
       {/* State bar */}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-xs">
         <span
@@ -289,6 +379,15 @@ export function StrataMonitorDetail({
         </span>
         {instance.endpoints.length > 0 && (
           <span className="text-[var(--text-muted)]">{instance.endpoints[0]}</span>
+        )}
+        {instance.freeMemoryMb != null && (
+          <span className="font-mono text-[var(--text-secondary)]">
+            RAM:{' '}
+            {instance.freeMemoryMb >= 1024
+              ? `${(instance.freeMemoryMb / 1024).toFixed(1)} GB`
+              : `${Math.round(instance.freeMemoryMb)} MB`}{' '}
+            free
+          </span>
         )}
       </div>
 

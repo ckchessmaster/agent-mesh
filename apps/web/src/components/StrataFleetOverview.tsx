@@ -13,7 +13,10 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
+import { apiClient } from '../api/client';
 import type {
+  ClearMemoryMode,
+  ClearMemoryResult,
   RunnerStrataStatus,
   StrataControlAction,
   StrataInstanceDto,
@@ -119,6 +122,7 @@ export interface StrataFleetOverviewProps {
   ) => Promise<void>;
   onSelect: (instance: StrataInstanceDto) => void;
   onRefresh: () => Promise<void>;
+  onClearMemory?: (runnerId: string, mode: ClearMemoryMode) => Promise<ClearMemoryResult | void>;
 }
 
 function MetricBar({
@@ -158,9 +162,12 @@ export function StrataFleetOverview({
   onUpdateConfig,
   onSelect,
   onRefresh,
+  onClearMemory,
 }: StrataFleetOverviewProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [openSettingsKey, setOpenSettingsKey] = useState<string | null>(null);
+  const [confirmDeepKey, setConfirmDeepKey] = useState<string | null>(null);
+  const [clearFeedbackByInstance, setClearFeedbackByInstance] = useState<Record<string, string>>({});
   const [actionErrorByInstance, setActionErrorByInstance] = useState<Record<string, string>>({});
 
   const runAction = async (
@@ -212,6 +219,44 @@ export function StrataFleetOverview({
         idleStopMinutes: minutes,
       });
       await onRefresh();
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const runClearMemory = async (instance: StrataInstanceDto, mode: ClearMemoryMode) => {
+    const instKey = `${instance.runnerId}:${instance.instanceId}`;
+    const key = `${instKey}:clear_memory`;
+    setBusyKey(key);
+    setConfirmDeepKey(null);
+    setActionErrorByInstance((prev) => {
+      if (!(instKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[instKey];
+      return next;
+    });
+    try {
+      const res = onClearMemory
+        ? await onClearMemory(instance.runnerId, mode)
+        : (await apiClient.clearRunnerMemory(instance.runnerId, { mode })).result;
+      if (res) {
+        const freedLabel =
+          res.freedMb >= 1024
+            ? `${(res.freedMb / 1024).toFixed(1)} GB`
+            : `${Math.max(0, Math.round(res.freedMb))} MB`;
+        const afterLabel =
+          res.afterFreeMb >= 1024
+            ? `${(res.afterFreeMb / 1024).toFixed(1)} GB`
+            : `${Math.round(res.afterFreeMb)} MB`;
+        setClearFeedbackByInstance((prev) => ({
+          ...prev,
+          [instKey]: `Freed ${freedLabel} (${afterLabel} free)`,
+        }));
+      }
+      await onRefresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setActionErrorByInstance((prev) => ({ ...prev, [instKey]: msg }));
     } finally {
       setBusyKey(null);
     }
@@ -373,6 +418,12 @@ export function StrataFleetOverview({
                   <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
                     {instance.hostname} · port {instance.port}
                     {instance.runtimeVersion ? ` · ${instance.runtimeVersion}` : ''}
+                    {instance.freeMemoryMb != null &&
+                      ` · ${
+                        instance.freeMemoryMb >= 1024
+                          ? `${(instance.freeMemoryMb / 1024).toFixed(1)} GB`
+                          : `${Math.round(instance.freeMemoryMb)} MB`
+                      } RAM free`}
                   </div>
                 </div>
                 <div className="text-right">
@@ -554,6 +605,29 @@ export function StrataFleetOverview({
                 >
                   <ArrowUpCircle className="h-3 w-3" /> Update
                 </button>
+                <div className="inline-flex items-center overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)]">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void runClearMemory(instance, 'safe')}
+                    title="Trim process working sets and purge standby RAM"
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-40"
+                  >
+                    <MemoryStick className="h-3 w-3 text-cyan-600 dark:text-cyan-400" /> Clear RAM
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      const instKey = `${instance.runnerId}:${instance.instanceId}`;
+                      setConfirmDeepKey((prev) => (prev === instKey ? null : instKey));
+                    }}
+                    title="Deep clear: close idle apps/WSL and unload Strata before purging RAM"
+                    className="border-l border-[var(--border-strong)] px-1.5 py-1 text-[10px] font-semibold text-amber-700 dark:text-amber-300 transition hover:bg-amber-500/10 disabled:opacity-40"
+                  >
+                    Deep
+                  </button>
+                </div>
                 <button
                   type="button"
                   disabled={busy}
@@ -607,6 +681,38 @@ export function StrataFleetOverview({
                   Settings
                 </button>
               </div>
+
+              {confirmDeepKey === `${instance.runnerId}:${instance.instanceId}` && (
+                <div
+                  className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-600/40 bg-amber-500/10 px-2.5 py-1.5 text-[10px] text-amber-800 dark:text-amber-300"
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => e.stopPropagation()}
+                >
+                  <span>Close idle apps/WSL & unload Strata to maximize RAM?</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void runClearMemory(instance, 'aggressive')}
+                      className="rounded bg-amber-600 px-2 py-0.5 font-semibold text-white hover:bg-amber-500"
+                    >
+                      Confirm
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeepKey(null)}
+                      className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--text-secondary)]"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {clearFeedbackByInstance[`${instance.runnerId}:${instance.instanceId}`] && (
+                <div className="mt-2 rounded-lg border border-cyan-600/30 bg-cyan-500/10 px-2.5 py-1 text-[10px] text-cyan-800 dark:text-cyan-200">
+                  {clearFeedbackByInstance[`${instance.runnerId}:${instance.instanceId}`]}
+                </div>
+              )}
 
               {openSettingsKey === `${instance.runnerId}:${instance.instanceId}` && (
                 <StrataSettingsForm
