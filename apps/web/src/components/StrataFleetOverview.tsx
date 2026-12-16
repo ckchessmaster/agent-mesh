@@ -103,6 +103,10 @@ export function formatStrataStatePill(strata: RunnerStrataStatus): {
   }
 }
 
+export function isStrataBusyError(message: string): boolean {
+  return /busy|active inference|409/i.test(message);
+}
+
 export interface StrataFleetOverviewProps {
   instances: StrataInstanceDto[];
   loading: boolean;
@@ -113,7 +117,7 @@ export interface StrataFleetOverviewProps {
     runnerId: string,
     instanceId: string,
     action: StrataControlAction,
-    opts?: { model?: string },
+    opts?: { model?: string; force?: boolean },
   ) => Promise<void>;
   onUpdateConfig: (
     runnerId: string,
@@ -166,6 +170,7 @@ export function StrataFleetOverview({
 }: StrataFleetOverviewProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [openSettingsKey, setOpenSettingsKey] = useState<string | null>(null);
+  const [confirmForceStopKey, setConfirmForceStopKey] = useState<string | null>(null);
   const [clearResultByInstance, setClearResultByInstance] = useState<
     Record<string, ClearMemoryResult>
   >({});
@@ -174,11 +179,14 @@ export function StrataFleetOverview({
   const runAction = async (
     instance: StrataInstanceDto,
     action: StrataControlAction,
-    opts?: { model?: string },
+    opts?: { model?: string; force?: boolean },
   ) => {
     const instKey = `${instance.runnerId}:${instance.instanceId}`;
     const key = `${instKey}:${action}`;
     setBusyKey(key);
+    if (confirmForceStopKey === instKey) {
+      setConfirmForceStopKey(null);
+    }
     setActionErrorByInstance((prev) => {
       if (!(instKey in prev)) return prev;
       const next = { ...prev };
@@ -190,11 +198,31 @@ export function StrataFleetOverview({
       await onRefresh();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (action === 'stop' && !opts?.force && isStrataBusyError(msg)) {
+        setConfirmForceStopKey(instKey);
+      }
       setActionErrorByInstance((prev) => ({ ...prev, [instKey]: msg }));
       await onRefresh().catch(() => undefined);
     } finally {
       setBusyKey(null);
     }
+  };
+
+  const forceStopInstance = async (instance: StrataInstanceDto, disableAutoStart: boolean) => {
+    const instKey = `${instance.runnerId}:${instance.instanceId}`;
+    setConfirmForceStopKey(null);
+    if (disableAutoStart && instance.autoStartEnabled) {
+      setBusyKey(`${instKey}:autoStart`);
+      try {
+        await onUpdateConfig(instance.runnerId, instance.instanceId, {
+          instanceId: instance.instanceId,
+          autoStartEnabled: false,
+        });
+      } finally {
+        setBusyKey(null);
+      }
+    }
+    await runAction(instance, 'stop', { force: true });
   };
 
   const toggleAutoStart = async (instance: StrataInstanceDto) => {
@@ -679,6 +707,48 @@ export function StrataFleetOverview({
                       });
                     }}
                   />
+                </div>
+              )}
+
+              {confirmForceStopKey === `${instance.runnerId}:${instance.instanceId}` && (
+                <div
+                  className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-600/40 bg-rose-500/10 px-2.5 py-1.5 text-[10px] text-rose-800 dark:text-rose-200"
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => e.stopPropagation()}
+                >
+                  <span>
+                    PolyStrata is busy with an active inference request. Force Stop will immediately abort active request(s) and terminate the server.
+                    {instance.autoStartEnabled
+                      ? ' Auto-start is ON — new turns routed here may restart it.'
+                      : ''}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void forceStopInstance(instance, false)}
+                      className="rounded bg-rose-600 px-2 py-0.5 font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
+                    >
+                      Force Stop
+                    </button>
+                    {instance.autoStartEnabled && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void forceStopInstance(instance, true)}
+                        className="rounded border border-rose-600/50 bg-[var(--bg-surface)] px-2 py-0.5 font-semibold text-rose-700 dark:text-rose-200 hover:bg-rose-500/15 disabled:opacity-40"
+                      >
+                        Force Stop &amp; Turn Auto-start Off
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setConfirmForceStopKey(null)}
+                      className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--text-secondary)]"
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 </div>
               )}
 

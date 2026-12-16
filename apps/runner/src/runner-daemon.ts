@@ -310,6 +310,9 @@ interface ActiveTurnRecord {
   requestId: string;
   controller: AbortController;
   startedAt: number;
+  supersededOrTimedOut: boolean;
+  donePromise: Promise<void>;
+  resolveDone: () => void;
 }
 
 const HARNESS_BINARIES: Record<HarnessType, string> = {
@@ -506,6 +509,7 @@ export class RunnerDaemon {
    * instead of spawning a CLI process for an already-cancelled turn.
    */
   private readonly recentlyCancelledTurns = new Map<string, number>();
+  private readonly recentlyCancelledRequestIds = new Map<string, number>();
   private readonly activeShipControllers = new Map<string, AbortController>();
   private readonly installingCompanions = new Set<string>();
   private readonly executionLocks = new Map<string, Promise<void>>();
@@ -1299,6 +1303,7 @@ export class RunnerDaemon {
       preset: message.preset,
       model: message.model,
       reason: message.reason,
+      force: message.force,
     });
     this.wsClient.send({
       type: 'strata_control_result',
@@ -1850,6 +1855,20 @@ export class RunnerDaemon {
       return;
     }
 
+    if (this.recentlyCancelledRequestIds.has(message.requestId)) {
+      this.recentlyCancelledRequestIds.delete(message.requestId);
+      this.wsClient.send({
+        type: 'turn_result',
+        requestId: message.requestId,
+        sessionId: message.sessionId,
+        turnId: message.turnId,
+        status: 'cancelled',
+        errorCode: 'TURN_CANCELLED',
+        durationMs: 0,
+      });
+      return;
+    }
+
     if (this.drainingForUpdate) {
       this.wsClient.send({
         type: 'turn_result',
@@ -1864,18 +1883,65 @@ export class RunnerDaemon {
       return;
     }
 
-    if (this.activeTurns.has(message.turnId)) {
-      this.wsClient.send({
-        type: 'turn_result',
-        requestId: message.requestId,
-        sessionId: message.sessionId,
-        turnId: message.turnId,
-        status: 'failed',
-        error: `Turn "${message.turnId}" is already executing on runner "${this.config.runnerId}"`,
-        errorCode: 'DUPLICATE_TURN',
-        durationMs: 0,
-      });
-      return;
+    const existingActive = this.activeTurns.get(message.turnId);
+    if (existingActive) {
+      if (existingActive.requestId === message.requestId) {
+        this.wsClient.send({
+          type: 'turn_result',
+          requestId: message.requestId,
+          sessionId: message.sessionId,
+          turnId: message.turnId,
+          status: 'failed',
+          error: `Turn "${message.turnId}" is already executing on runner "${this.config.runnerId}"`,
+          errorCode: 'DUPLICATE_TURN',
+          durationMs: 0,
+        });
+        return;
+      }
+
+      // A newer dispatch attempt arrived for the same turnId (e.g. failover
+      // after server-side timeout). Abort the prior attempt if still running
+      // and wait up to a bounded grace window for its teardown to finish.
+      existingActive.supersededOrTimedOut = true;
+      if (!existingActive.controller.signal.aborted) {
+        existingActive.controller.abort('Superseded by new dispatch attempt');
+      }
+      await Promise.race([
+        existingActive.donePromise,
+        new Promise<void>((resolve) => setTimeout(resolve, RunnerDaemon.SUPERSEDE_GRACE_MS)),
+      ]);
+
+      if (this.activeTurns.has(message.turnId)) {
+        this.wsClient.send({
+          type: 'turn_result',
+          requestId: message.requestId,
+          sessionId: message.sessionId,
+          turnId: message.turnId,
+          status: 'failed',
+          error: `Turn "${message.turnId}" is already executing on runner "${this.config.runnerId}"`,
+          errorCode: 'DUPLICATE_TURN',
+          durationMs: 0,
+        });
+        return;
+      }
+
+      if (
+        this.recentlyCancelledTurns.has(message.turnId) ||
+        this.recentlyCancelledRequestIds.has(message.requestId)
+      ) {
+        this.recentlyCancelledTurns.delete(message.turnId);
+        this.recentlyCancelledRequestIds.delete(message.requestId);
+        this.wsClient.send({
+          type: 'turn_result',
+          requestId: message.requestId,
+          sessionId: message.sessionId,
+          turnId: message.turnId,
+          status: 'cancelled',
+          errorCode: 'TURN_CANCELLED',
+          durationMs: 0,
+        });
+        return;
+      }
     }
 
     if (this.activeTurns.size >= this.config.maxConcurrentTurns) {
@@ -1894,12 +1960,19 @@ export class RunnerDaemon {
 
     const controller = new AbortController();
     const startedAt = Date.now();
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((res) => {
+      resolveDone = res;
+    });
     const record: ActiveTurnRecord = {
       turnId: message.turnId,
       sessionId: message.sessionId,
       requestId: message.requestId,
       controller,
       startedAt,
+      supersededOrTimedOut: false,
+      donePromise,
+      resolveDone,
     };
     this.activeTurns.set(message.turnId, record);
 
@@ -2068,7 +2141,7 @@ export class RunnerDaemon {
         }
       }
 
-      if (finalStatus === 'cancelled' && !emittedCancelledEvent) {
+      if (finalStatus === 'cancelled' && !emittedCancelledEvent && !record.supersededOrTimedOut) {
         onEvent({
           type: 'turn_cancelled',
           sessionId: message.sessionId,
@@ -2108,7 +2181,7 @@ export class RunnerDaemon {
         this.getExtraStateDirs(),
       ).catch(() => undefined);
 
-      if (wasAborted && !emittedCancelledEvent) {
+      if (wasAborted && !emittedCancelledEvent && !record.supersededOrTimedOut) {
         onEvent({
           type: 'turn_cancelled',
           sessionId: message.sessionId,
@@ -2149,6 +2222,7 @@ export class RunnerDaemon {
       if (this.activeComputerUseTurnIds.delete(message.turnId)) {
         void this.reconcileKeepAwake();
       }
+      record.resolveDone();
     }
   }
 
@@ -2253,9 +2327,23 @@ export class RunnerDaemon {
   }
 
   private handleCancelTurn(message: ServerCancelTurnMessage): void {
+    if (message.targetRequestId) {
+      // Attempt-scoped cancel (e.g. server timeout): only abort if the active
+      // dispatch matches targetRequestId, and never poison future failover
+      // attempts that reuse the same turnId.
+      this.rememberCancelledEntry(this.recentlyCancelledRequestIds, message.targetRequestId);
+      const active = this.activeTurns.get(message.turnId);
+      if (!active || active.requestId !== message.targetRequestId) {
+        return;
+      }
+      active.supersededOrTimedOut = true;
+      active.controller.abort(message.reason ?? 'Cancelled by server');
+      return;
+    }
+
     // Remember the cancellation even when the turn has not been dispatched
     // (or not yet registered) so `handleDispatchTurn` can short-circuit it.
-    this.rememberCancelledTurn(message.turnId);
+    this.rememberCancelledEntry(this.recentlyCancelledTurns, message.turnId);
     const active = this.activeTurns.get(message.turnId);
     if (!active) {
       return;
@@ -2265,24 +2353,22 @@ export class RunnerDaemon {
 
   private static readonly CANCELLED_TURN_TTL_MS = 60_000;
   private static readonly MAX_RECENTLY_CANCELLED_TURNS = 200;
+  private static readonly SUPERSEDE_GRACE_MS = 10_000;
 
-  private rememberCancelledTurn(turnId: string): void {
+  private rememberCancelledEntry(map: Map<string, number>, key: string): void {
     const now = Date.now();
-    for (const [id, ts] of this.recentlyCancelledTurns.entries()) {
+    for (const [id, ts] of map.entries()) {
       if (now - ts > RunnerDaemon.CANCELLED_TURN_TTL_MS) {
-        this.recentlyCancelledTurns.delete(id);
+        map.delete(id);
       }
     }
-    if (
-      !this.recentlyCancelledTurns.has(turnId) &&
-      this.recentlyCancelledTurns.size >= RunnerDaemon.MAX_RECENTLY_CANCELLED_TURNS
-    ) {
-      const oldest = this.recentlyCancelledTurns.keys().next().value;
+    if (!map.has(key) && map.size >= RunnerDaemon.MAX_RECENTLY_CANCELLED_TURNS) {
+      const oldest = map.keys().next().value;
       if (oldest !== undefined) {
-        this.recentlyCancelledTurns.delete(oldest);
+        map.delete(oldest);
       }
     }
-    this.recentlyCancelledTurns.set(turnId, now);
+    map.set(key, now);
   }
 
   private async handleRequestDiff(message: ServerRequestDiffMessage): Promise<void> {

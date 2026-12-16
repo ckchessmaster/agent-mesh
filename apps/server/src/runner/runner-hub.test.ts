@@ -1449,7 +1449,11 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
   }
 
   /** Connects a runner that never auto-answers dispatch_turn. */
-  async function connectRawRunner(wsUrl: string, runnerId: string) {
+  async function connectRawRunner(
+    wsUrl: string,
+    runnerId: string,
+    opts?: { activeTurnIds?: string[] },
+  ) {
     const ws = new WebSocket(wsUrl, {
       headers: { Authorization: 'Bearer legacy-shared-secret' },
     });
@@ -1474,7 +1478,7 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
           { harness: 'claude', available: true },
           { harness: 'codex', available: true },
         ],
-        activeTurnIds: [],
+        activeTurnIds: opts?.activeTurnIds ?? [],
         timestamp: new Date().toISOString(),
       }),
     );
@@ -1812,6 +1816,139 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
     expect(body.result.freedMb).toBe(16384);
     expect(body.runner.freeMemoryMb).toBe(20480);
     expect(body.runner.totalMemoryMb).toBe(65536);
+  });
+
+  it('uses activity-aware inactivity timeout, sends attempt-scoped cancel_turn without poisoning failover, and cancels orphaned turns on runner_hello', async () => {
+    const { app, wsUrl } = await startHubApp();
+    const runner = await connectRawRunner(wsUrl, 'runner-timeout-1');
+    await waitForRunnerRegistered(app, 'runner-timeout-1');
+
+    // 1. Inactivity timer resets on turn_event, then times out after inactivity window
+    const attempt0Promise = app.ctx.runnerHub.dispatchTurn(
+      {
+        sessionId: 'sess-timeout',
+        turnId: 'turn-timeout-1',
+        worktreePath: '/wt/sess-timeout',
+        harness: 'claude',
+        accountId: 'acct-1',
+        model: 'claude-sonnet-4-5',
+        tier: 'high',
+        phase: 'implement',
+        mode: 'autopilot',
+        prompt: 'Long running turn',
+        attachmentPaths: [],
+        homelabContextEnabled: false,
+        homelabNamespaces: [],
+      },
+      {
+        inactivityTimeoutMs: 120,
+        timeoutMs: 500,
+      },
+    );
+
+    await waitForReceived(runner, (m) => m.type === 'dispatch_turn');
+    const dispatch0 = runner.received.find((m) => m.type === 'dispatch_turn') as Extract<
+      ServerToRunnerMessage,
+      { type: 'dispatch_turn' }
+    >;
+    expect(dispatch0.timeoutMs).toBe(500);
+
+    // Send a turn_event at 70ms to reset the 120ms inactivity timer
+    await new Promise((r) => setTimeout(r, 70));
+    runner.send({
+      type: 'turn_event',
+      runnerId: 'runner-timeout-1',
+      event: {
+        type: 'assistant_delta',
+        sessionId: 'sess-timeout',
+        turnId: 'turn-timeout-1',
+        delta: 'still working...',
+        timestamp: new Date().toISOString(),
+      },
+    });
+
+    // Should still be pending at 130ms (since reset at 70ms -> expires ~190ms)
+    let settledEarly = false;
+    void attempt0Promise.then(
+      () => {
+        settledEarly = true;
+      },
+      () => {
+        settledEarly = true;
+      },
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    expect(settledEarly).toBe(false);
+
+    // Wait for inactivity timeout to fire
+    await expect(attempt0Promise).rejects.toThrow(/timed out/i);
+
+    // Server must have sent cancel_turn with targetRequestId = dispatch0.requestId
+    await waitForReceived(runner, (m) => m.type === 'cancel_turn');
+    const cancel0 = runner.received.find((m) => m.type === 'cancel_turn') as Extract<
+      ServerToRunnerMessage,
+      { type: 'cancel_turn' }
+    >;
+    expect(cancel0.turnId).toBe('turn-timeout-1');
+    expect(cancel0.targetRequestId).toBe(dispatch0.requestId);
+
+    // 2. Failover attempt 1 reuses the same turnId and must NOT be poisoned
+    runner.received.length = 0;
+    const attempt1Promise = app.ctx.runnerHub.dispatchTurn({
+      sessionId: 'sess-timeout',
+      turnId: 'turn-timeout-1',
+      worktreePath: '/wt/sess-timeout',
+      harness: 'codex',
+      accountId: 'acct-2',
+      model: 'gpt-5',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'Long running turn',
+      attachmentPaths: [],
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+    });
+
+    await waitForReceived(runner, (m) => m.type === 'dispatch_turn');
+    const dispatch1 = runner.received.find((m) => m.type === 'dispatch_turn') as Extract<
+      ServerToRunnerMessage,
+      { type: 'dispatch_turn' }
+    >;
+    expect(dispatch1.requestId).not.toBe(dispatch0.requestId);
+
+    // Late turn_result from timed-out attempt 0 must be dropped
+    runner.send({
+      type: 'turn_result',
+      requestId: dispatch0.requestId,
+      sessionId: 'sess-timeout',
+      turnId: 'turn-timeout-1',
+      status: 'cancelled',
+      durationMs: 200,
+    });
+
+    // Attempt 1 completes normally
+    runner.send({
+      type: 'turn_result',
+      requestId: dispatch1.requestId,
+      sessionId: 'sess-timeout',
+      turnId: 'turn-timeout-1',
+      status: 'completed',
+      finalText: 'Failover succeeded',
+      durationMs: 20,
+    });
+    const res1 = await attempt1Promise;
+    expect(res1.status).toBe('completed');
+    expect(res1.finalText).toBe('Failover succeeded');
+
+    // 3. Reconnecting with an orphaned activeTurnId cancels it on runner_hello
+    const orphanRunner = await connectRawRunner(wsUrl, 'runner-orphan-1', {
+      activeTurnIds: ['orphan-turn-99'],
+    });
+    await waitForReceived(
+      orphanRunner,
+      (m) => m.type === 'cancel_turn' && m.turnId === 'orphan-turn-99',
+    );
   });
 });
 
