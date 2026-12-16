@@ -1,7 +1,9 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
+import path from 'node:path';
 import type { ClearMemoryMode, ClearMemoryResult } from '@agentmesh/shared';
 import { execInProcessGroup, type ExecInProcessGroupResult } from '../process/kill-tree.js';
+import { isRamHelperInstalled, triggerRamHelper } from './windows-ram-helper.js';
 
 export type RamReclaimExecFn = (
   command: string,
@@ -11,18 +13,33 @@ export type RamReclaimExecFn = (
 
 export interface ClearRunnerMemoryOptions {
   mode?: ClearMemoryMode;
-  /** Whether to unload/stop running Strata instances first (defaults to true in aggressive mode, false in safe mode). */
+  /**
+   * Whether to unload/stop running Strata instances first. Always defaults to
+   * `false`: Clear RAM must never kill or unload Strata, AgentMesh, or other
+   * required processes. Only explicit `true` (legacy control-plane request)
+   * unloads Strata.
+   */
   unloadStrata?: boolean;
-  /** Callback invoked to unload/stop Strata when unloadStrata is enabled. Returns true if anything was unloaded. */
+  /** Callback invoked to unload/stop Strata when unloadStrata is explicitly enabled. */
   onUnloadStrata?: () => Promise<boolean>;
-  /** Process IDs that must never be terminated or trimmed aggressively. */
+  /** Process IDs (and their full descendant process trees) that must never be trimmed or terminated. */
   protectedPids?: readonly number[];
+  /**
+   * Process IDs (such as `process.ppid`) that must themselves never be trimmed
+   * or terminated, without recursively protecting their unrelated sibling
+   * children (e.g. if the runner's parent is `systemd` or `explorer.exe`).
+   */
+  protectedSelfPids?: readonly number[];
   platform?: NodeJS.Platform;
   execImpl?: RamReclaimExecFn;
   getFreeMemBytesImpl?: () => number;
   getTotalMemBytesImpl?: () => number;
   writeFileImpl?: (filePath: string, content: string) => Promise<void>;
   nowImpl?: () => number;
+  /** Override for the Windows standby-purge helper install probe (tests). */
+  isRamHelperInstalledImpl?: () => Promise<boolean>;
+  /** Override for triggering the Windows standby-purge helper task (tests). */
+  triggerRamHelperImpl?: (options?: { timeoutMs?: number }) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const AGGRESSIVE_APP_NAMES_WIN32 = [
@@ -55,16 +72,130 @@ const AGGRESSIVE_APP_NAMES_POSIX = new Set([
   'ollama',
 ]);
 
+/**
+ * Process names that must never be trimmed or terminated by Clear RAM,
+ * regardless of mode: AgentMesh itself, PolyStrata and its inference workers,
+ * and critical Windows/POSIX system processes.
+ */
+const CRITICAL_PROCESS_NAME_PREFIXES_WIN32 = [
+  'agentmesh-runner',
+  'polystrata',
+  'strata',
+  'llama-server',
+  'llama',
+  'system',
+  'idle',
+  'registry',
+  'memory compression',
+  'csrss',
+  'lsass',
+  'services',
+  'smss',
+  'wininit',
+  'winlogon',
+  'dwm',
+  'svchost',
+  'explorer',
+  'conhost',
+  'nvcontainer',
+  'nvdisplay.container',
+  'powershell',
+  'pwsh',
+] as const;
+
+const CRITICAL_PROCESS_NAMES_POSIX = new Set([
+  'systemd',
+  'init',
+  'sshd',
+  'agentmesh-runner',
+  'agentmesh-runne',
+  'polystrata',
+  'strata',
+  'llama-server',
+  'dockerd',
+  'containerd',
+]);
+
+const STANDBY_PRIVILEGE_WARNING =
+  'Standby list purge was skipped: it requires SeProfileSingleProcessPrivilege (admin/SYSTEM) and no elevated purge helper is installed. Working sets were still trimmed. Run the runner executable once in an elevated PowerShell with --install-ram-helper to enable standby RAM purging.';
+
 function bytesToMb(bytes: number): number {
   if (!Number.isFinite(bytes) || bytes <= 0) return 0;
   return Math.floor(bytes / (1024 * 1024));
 }
 
-function buildWin32SafeReclaimScript(protectedPids: readonly number[]): string {
-  const pidList = protectedPids.filter((p) => Number.isInteger(p) && p > 0).join(',');
+function normalizePidList(protectedPids: readonly number[]): number[] {
+  return Array.from(
+    new Set(protectedPids.filter((p) => Number.isInteger(p) && p > 0)),
+  );
+}
+
+/**
+ * Shared PowerShell preamble that:
+ * - builds a `ParentProcessId -> [ChildProcessId]` map from Win32_Process,
+ * - expands `$protected` to the full descendant tree of every protected PID,
+ * - exposes `Test-ProtectedProcess` which also refuses critical/required
+ *   process names (AgentMesh, PolyStrata, llama-server, core Windows).
+ * Falls back to protecting only the explicit PID list if the CIM query fails.
+ */
+function buildWin32ProtectionPreamble(
+  protectedPids: readonly number[],
+  protectedSelfPids: readonly number[] = [],
+): string {
+  const pidList = normalizePidList(protectedPids).join(',');
+  const selfPidList = normalizePidList(protectedSelfPids).join(',');
+  const criticalNames = [...CRITICAL_PROCESS_NAME_PREFIXES_WIN32].map((n) => `'${n}'`).join(',');
+  return `
+$criticalNames = @(${criticalNames})
+$protected = @(${pidList})
+$protectedSelf = @(${selfPidList})
+$childMap = @{}
+try {
+  $allProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId, ParentProcessId, Name)
+  foreach ($p in $allProcs) {
+    $parent = [int]$p.ParentProcessId
+    if ($parent -gt 0) {
+      if (-not $childMap.ContainsKey($parent)) { $childMap[$parent] = New-Object System.Collections.Generic.List[int] }
+      $childMap[$parent].Add([int]$p.ProcessId) | Out-Null
+    }
+  }
+} catch {
+  $allProcs = @()
+  $childMap = @{}
+}
+$protectedSet = New-Object 'System.Collections.Generic.HashSet[int]'
+foreach ($seedPid in @($protected)) { [void]$protectedSet.Add([int]$seedPid) }
+foreach ($selfPid in @($protectedSelf)) { [void]$protectedSet.Add([int]$selfPid) }
+$queue = New-Object System.Collections.Generic.Queue[int]
+foreach ($seedPid in @($protected)) { $queue.Enqueue([int]$seedPid) }
+while ($queue.Count -gt 0) {
+  $cur = $queue.Dequeue()
+  if ($childMap.ContainsKey($cur)) {
+    foreach ($child in $childMap[$cur]) {
+      if ($protectedSet.Add([int]$child)) { $queue.Enqueue([int]$child) }
+    }
+  }
+}
+function Test-ProtectedProcess($proc) {
+  if ($protectedSet.Contains([int]$proc.Id)) { return $true }
+  $rawName = if ($proc.ProcessName) { $proc.ProcessName } else { $proc.Name }
+  $name = "$rawName".ToLowerInvariant()
+  foreach ($crit in $criticalNames) {
+    if ($name.StartsWith($crit)) { return $true }
+  }
+  return $false
+}
+`.trim();
+}
+
+function buildWin32SafeReclaimScript(
+  protectedPids: readonly number[],
+  protectedSelfPids: readonly number[] = [],
+): string {
+  const preamble = buildWin32ProtectionPreamble(protectedPids, protectedSelfPids);
   return `
 $ErrorActionPreference = 'SilentlyContinue'
-$protected = @(${pidList})
+${preamble}
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -120,7 +251,7 @@ public static class AgentMeshMemReclaim {
 $trimmed = 0
 foreach ($proc in [System.Diagnostics.Process]::GetProcesses()) {
   try {
-    if ($protected -contains $proc.Id) { continue }
+    if (Test-ProtectedProcess $proc) { continue }
     $h = [AgentMeshMemReclaim]::OpenProcess(0x1100, $false, $proc.Id)
     if ($h -ne [IntPtr]::Zero) {
       try {
@@ -151,45 +282,105 @@ if ($privOk) {
 `.trim();
 }
 
-function buildWin32CloseAppsScript(protectedPids: readonly number[]): string {
-  const pidList = protectedPids.filter((p) => Number.isInteger(p) && p > 0).join(',');
+function buildWin32CloseAppsScript(
+  protectedPids: readonly number[],
+  protectedSelfPids: readonly number[] = [],
+): string {
+  const preamble = buildWin32ProtectionPreamble(protectedPids, protectedSelfPids);
   const appNames = AGGRESSIVE_APP_NAMES_WIN32.map((n) => `'${n}'`).join(',');
   return `
 $ErrorActionPreference = 'SilentlyContinue'
-$protected = @(${pidList})
+${preamble}
 $targets = @(${appNames})
 $closed = New-Object System.Collections.Generic.List[string]
 foreach ($name in $targets) {
-  $procs = Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $protected -notcontains $_.Id }
-  if ($procs) {
-    foreach ($p in $procs) {
-      try {
-        Stop-Process -Id $p.Id -Force -ErrorAction Stop
-        if (-not $closed.Contains($name)) { $closed.Add($name) }
-      } catch {}
-    }
+  foreach ($p in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+    if (Test-ProtectedProcess $p) { continue }
+    try {
+      Stop-Process -Id $p.Id -Force -ErrorAction Stop
+      if (-not $closed.Contains($name)) { $closed.Add($name) }
+    } catch {}
   }
 }
 @{ closed = @($closed) } | ConvertTo-Json -Compress
 `.trim();
 }
 
+interface PosixProcessRow {
+  pid: number;
+  ppid: number;
+  comm: string;
+}
+
+function parsePsRows(stdout: string): PosixProcessRow[] {
+  const rows: PosixProcessRow[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const pid = Number.parseInt(match[1] ?? '', 10);
+    const ppid = Number.parseInt(match[2] ?? '', 10);
+    const comm = (match[3] ?? '').trim();
+    if (!Number.isFinite(pid) || pid <= 0 || !Number.isFinite(ppid)) continue;
+    rows.push({ pid, ppid, comm });
+  }
+  return rows;
+}
+
+/**
+ * Expands a set of protected PIDs to their full descendant trees and adds any
+ * process whose name matches the critical/required denylist.
+ */
+export function expandProtectedPids(
+  protectedPids: readonly number[],
+  rows: readonly PosixProcessRow[],
+  protectedSelfPids: readonly number[] = [],
+): Set<number> {
+  const protectedSet = new Set(normalizePidList(protectedPids));
+  const childrenByParent = new Map<number, number[]>();
+  for (const row of rows) {
+    const list = childrenByParent.get(row.ppid);
+    if (list) list.push(row.pid);
+    else childrenByParent.set(row.ppid, [row.pid]);
+  }
+  const queue = [...protectedSet];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const child of childrenByParent.get(cur) ?? []) {
+      if (!protectedSet.has(child)) {
+        protectedSet.add(child);
+        queue.push(child);
+      }
+    }
+  }
+  for (const selfPid of normalizePidList(protectedSelfPids)) {
+    protectedSet.add(selfPid);
+  }
+  for (const row of rows) {
+    const base = path.posix.basename(row.comm).replace(/\.(exe|bin)$/i, '').toLowerCase();
+    if (CRITICAL_PROCESS_NAMES_POSIX.has(base)) protectedSet.add(row.pid);
+  }
+  return protectedSet;
+}
+
 export async function clearRunnerMemory(
   options: ClearRunnerMemoryOptions = {},
 ): Promise<ClearMemoryResult> {
-  const mode: ClearMemoryMode = options.mode ?? 'safe';
-  const unloadStrata = options.unloadStrata ?? mode === 'aggressive';
+  const mode: ClearMemoryMode = options.mode ?? 'aggressive';
+  // Clear RAM never unloads Strata unless a legacy control plane explicitly
+  // requests it; `mode` no longer implies unloading.
+  const unloadStrata = options.unloadStrata ?? false;
   const platform = options.platform ?? process.platform;
   const execImpl: RamReclaimExecFn = options.execImpl ?? execInProcessGroup;
   const getFreeMemBytes = options.getFreeMemBytesImpl ?? (() => os.freemem());
   const getTotalMemBytes = options.getTotalMemBytesImpl ?? (() => os.totalmem());
   const writeFile = options.writeFileImpl ?? ((p, content) => fs.writeFile(p, content, 'utf8'));
   const now = options.nowImpl ?? (() => Date.now());
+  const isRamHelperInstalled = options.isRamHelperInstalledImpl ?? defaultIsRamHelperInstalled;
+  const triggerRamHelper = options.triggerRamHelperImpl ?? defaultTriggerRamHelper;
 
   const startedAt = now();
-  const protectedPids = Array.from(
-    new Set([process.pid, ...(options.protectedPids ?? [])].filter((p) => Number.isInteger(p) && p > 0)),
-  );
+  const protectedPids = normalizePidList([process.pid, ...(options.protectedPids ?? [])]);
+  const protectedSelfPids = normalizePidList(options.protectedSelfPids ?? []);
 
   const beforeFreeMb = bytesToMb(getFreeMemBytes());
   const totalMemoryMb = bytesToMb(getTotalMemBytes()) || null;
@@ -199,7 +390,8 @@ export async function clearRunnerMemory(
   let strataUnloaded = false;
 
   try {
-    // Step 1 (aggressive): unload Strata if requested
+    // Step 1 (legacy explicit opt-in only): unload Strata. Clear RAM never
+    // stops or unloads Strata by default.
     if (unloadStrata && options.onUnloadStrata) {
       try {
         const unloaded = await options.onUnloadStrata();
@@ -214,7 +406,8 @@ export async function clearRunnerMemory(
       }
     }
 
-    // Step 2 (aggressive): close known heavy/idle desktop apps & WSL
+    // Step 2 (aggressive): close known heavy/idle desktop apps & WSL.
+    // Strata, AgentMesh, and critical system processes are always protected.
     if (mode === 'aggressive') {
       if (platform === 'win32') {
         const closeRes = await execImpl(
@@ -225,7 +418,7 @@ export async function clearRunnerMemory(
             '-ExecutionPolicy',
             'Bypass',
             '-Command',
-            buildWin32CloseAppsScript(protectedPids),
+            buildWin32CloseAppsScript(protectedPids, protectedSelfPids),
           ],
           { timeoutMs: 20_000 },
         );
@@ -255,21 +448,19 @@ export async function clearRunnerMemory(
           actions.push('Shut down WSL2 VM (wsl --shutdown)');
         }
       } else {
-        const psRes = await execImpl('ps', ['-eo', 'pid=,comm='], { timeoutMs: 10_000 }).catch(
+        const psRes = await execImpl('ps', ['-eo', 'pid=,ppid=,comm='], { timeoutMs: 10_000 }).catch(
           () => null,
         );
         if (psRes && psRes.exitCode === 0) {
-          const protectedSet = new Set(protectedPids);
+          const rows = parsePsRows(psRes.stdout);
+          const protectedSet = expandProtectedPids(protectedPids, rows, protectedSelfPids);
           const killedNames = new Set<string>();
-          for (const line of psRes.stdout.split(/\r?\n/)) {
-            const match = /^\s*(\d+)\s+(.+?)\s*$/.exec(line);
-            if (!match) continue;
-            const pid = Number.parseInt(match[1] ?? '', 10);
-            const comm = (match[2] ?? '').trim().toLowerCase();
-            if (!Number.isFinite(pid) || protectedSet.has(pid)) continue;
+          for (const row of rows) {
+            if (protectedSet.has(row.pid)) continue;
+            const comm = path.posix.basename(row.comm).toLowerCase();
             if (!AGGRESSIVE_APP_NAMES_POSIX.has(comm)) continue;
             try {
-              process.kill(pid, 'SIGTERM');
+              process.kill(row.pid, 'SIGTERM');
               killedNames.add(comm);
             } catch {
               // ignore ESRCH / EPERM
@@ -294,7 +485,7 @@ export async function clearRunnerMemory(
           '-ExecutionPolicy',
           'Bypass',
           '-Command',
-          buildWin32SafeReclaimScript(protectedPids),
+          buildWin32SafeReclaimScript(protectedPids, protectedSelfPids),
         ],
         { timeoutMs: 25_000 },
       );
@@ -330,9 +521,26 @@ export async function clearRunnerMemory(
         if (standbyPurged) {
           actions.push('Purged Windows Standby Page List');
         } else if (!privilegeOk) {
-          warnings.push(
-            'Standby list purge requires SeProfileSingleProcessPrivilege (run elevated or as SYSTEM to purge standby RAM); working sets were trimmed.',
-          );
+          // Not privileged: fall back to the optional elevated SYSTEM helper
+          // task (if installed) to purge the standby list without UAC prompts.
+          let helperPurged = false;
+          const helperInstalled = await isRamHelperInstalled().catch(() => false);
+          if (helperInstalled) {
+            const helperOutcome = await triggerRamHelper({ timeoutMs: 20_000 }).catch(() => ({
+              ok: false,
+              error: 'helper trigger failed',
+            }));
+            helperPurged = helperOutcome.ok;
+            if (helperPurged) {
+              actions.push('Purged Windows Standby Page List via elevated helper task');
+            } else {
+              warnings.push(
+                `Elevated RAM purge helper ran but did not purge the standby list${helperOutcome.error ? ` (${helperOutcome.error})` : ''}. Working sets were still trimmed.`,
+              );
+            }
+          } else {
+            warnings.push(STANDBY_PRIVILEGE_WARNING);
+          }
         }
       }
     } else if (platform === 'linux') {
@@ -389,4 +597,13 @@ export async function clearRunnerMemory(
       durationMs: Math.max(0, now() - startedAt),
     };
   }
+}
+
+async function defaultIsRamHelperInstalled(): Promise<boolean> {
+  const status = await isRamHelperInstalled();
+  return status.installed;
+}
+
+async function defaultTriggerRamHelper(options?: { timeoutMs?: number }) {
+  return triggerRamHelper({ timeoutMs: options?.timeoutMs });
 }

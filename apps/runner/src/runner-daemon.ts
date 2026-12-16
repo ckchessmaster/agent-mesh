@@ -603,6 +603,10 @@ export class RunnerDaemon {
         onJobProgress: emitJobProgress,
         logger: options.logger,
       });
+    // Pre-start auto-reclaim must never trim another running Strata instance.
+    this.strataManager.setProtectedPidsProvider?.(() =>
+      this.strataFleetManager.getProtectedPids(),
+    );
     this.strataProxyHandler = new StrataProxyHandler({
       fleet: this.strataFleetManager,
       runnerId: this.config.runnerId,
@@ -1126,24 +1130,21 @@ export class RunnerDaemon {
   }
 
   private async handleClearMemory(message: ServerClearMemoryMessage): Promise<void> {
+    // Clear RAM never unloads or stops Strata (no onUnloadStrata is passed).
+    // Protect the runner itself, every Strata fleet instance, and live
+    // terminal shells from working-set trimming / app-closing.
+    const protectedPids = [
+      ...((await this.strataFleetManager.getProtectedPids?.().catch(() => [])) ?? []),
+      ...this.terminalManager.getChildPids(),
+    ];
+    const protectedSelfPids = process.ppid > 1 ? [process.ppid] : [];
     const result = await clearRunnerMemory({
       mode: message.mode,
+      // Legacy wire field: honored only when a caller explicitly requests it,
+      // but Clear RAM itself never stops Strata.
       unloadStrata: message.unloadStrata,
-      onUnloadStrata: async () => {
-        const statuses = await this.strataFleetManager.getStatuses({ maxAgeMs: 0 }).catch(() => []);
-        let unloadedAny = false;
-        for (const inst of statuses) {
-          if (inst.state === 'running' || inst.state === 'unloaded' || inst.state === 'starting') {
-            const outcome = await this.strataFleetManager
-              .control(inst.instanceId, 'stop', { reason: 'manual' })
-              .catch(() => null);
-            if (outcome?.ok) {
-              unloadedAny = true;
-            }
-          }
-        }
-        return unloadedAny;
-      },
+      protectedPids,
+      protectedSelfPids,
     });
     if (result.strataUnloaded) {
       await this.strataFleetManager.getStatuses({ maxAgeMs: 0 }).catch(() => []);

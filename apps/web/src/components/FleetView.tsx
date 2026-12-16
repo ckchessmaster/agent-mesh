@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Cpu } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type {
-  ClearMemoryMode,
   ClearMemoryResult,
   CreateRunnerTokenResponse,
   RunnerDto,
@@ -34,7 +33,7 @@ export interface FleetViewProps {
     input: UpdateRunnerStrataConfigInput,
   ) => Promise<void>;
   onRefreshRunners?: () => Promise<void>;
-  onClearRunnerMemory?: (runnerId: string, mode: ClearMemoryMode) => Promise<ClearMemoryResult | void>;
+  onClearRunnerMemory?: (runnerId: string) => Promise<ClearMemoryResult | void>;
   runnerTokens?: RunnerTokenDto[];
   onCreateRunnerToken?: (
     name: string,

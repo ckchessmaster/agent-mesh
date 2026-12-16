@@ -1114,10 +1114,15 @@ export const ClearMemoryModeSchema = z.enum(['safe', 'aggressive']);
 export type ClearMemoryMode = z.infer<typeof ClearMemoryModeSchema>;
 
 export const ClearMemoryInputSchema = z.object({
-  mode: ClearMemoryModeSchema.default('safe'),
-  unloadStrata: z.boolean().optional(),
+  // Unified Clear RAM performs a deep reclaim by default. `safe` remains
+  // available internally for automatic pre-start reclaims, and the field is
+  // kept on the wire so rolling runner/server upgrades stay compatible.
+  mode: ClearMemoryModeSchema.default('aggressive'),
+  // Clear RAM must never stop or unload Strata; explicit true is only honored
+  // for backward compatibility with older control planes.
+  unloadStrata: z.boolean().default(false),
 });
-export type ClearMemoryInput = z.infer<typeof ClearMemoryInputSchema>;
+export type ClearMemoryInput = z.input<typeof ClearMemoryInputSchema>;
 
 export const ClearMemoryResultSchema = z.object({
   ok: z.boolean(),
@@ -1691,8 +1696,8 @@ export type ServerAuthVaultCaptureRequestMessage = z.infer<
 export const ServerClearMemoryMessageSchema = z.object({
   type: z.literal('clear_memory'),
   requestId: z.string().min(1),
-  mode: ClearMemoryModeSchema.default('safe'),
-  unloadStrata: z.boolean().optional(),
+  mode: ClearMemoryModeSchema.default('aggressive'),
+  unloadStrata: z.boolean().default(false),
 });
 export type ServerClearMemoryMessage = z.infer<typeof ServerClearMemoryMessageSchema>;
 

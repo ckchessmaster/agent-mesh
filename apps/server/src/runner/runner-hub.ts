@@ -4124,8 +4124,9 @@ export class RunnerHub implements RunnerDispatcher {
         this.sendToRunner(runner, {
           type: 'clear_memory',
           requestId,
-          mode: params.mode ?? 'safe',
-          ...(params.unloadStrata !== undefined ? { unloadStrata: params.unloadStrata } : {}),
+          mode: params.mode ?? 'aggressive',
+          // Clear RAM must never unload/stop Strata by default.
+          unloadStrata: params.unloadStrata ?? false,
         });
       } catch (err) {
         clearTimeout(timer);
