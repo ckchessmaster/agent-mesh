@@ -369,6 +369,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       runnerTokenStore,
       cliAuthVaultStore,
       minFreeDiskMb: config.runnerMinFreeDiskMb,
+      turnInactivityTimeoutMs: config.turnInactivityTimeoutMs,
+      turnMaxWallClockMs: config.turnMaxWallClockMs,
       eventBus: sessionEventBus,
       quotaHealth,
       releaseResolver: runnerReleaseResolver,

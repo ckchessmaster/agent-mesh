@@ -584,6 +584,8 @@ export const StrataControlInputSchema = z.object({
   model: z.string().trim().min(1).max(256).optional(),
   /** Target a specific Strata instance (defaults to the legacy `default` instance). */
   instanceId: z.string().min(1).max(64).optional(),
+  /** When true, bypasses a 409 busy /unload response and terminates the Strata process directly. */
+  force: z.boolean().optional(),
 });
 export type StrataControlInput = z.infer<typeof StrataControlInputSchema>;
 
@@ -1310,6 +1312,8 @@ export const ServerCancelTurnMessageSchema = z.object({
   requestId: z.string().min(1),
   sessionId: z.string().min(1),
   turnId: z.string().min(1),
+  /** When set, only cancel the turn if the runner's active dispatch matches this requestId (prevents poisoning failover attempts). */
+  targetRequestId: z.string().min(1).optional(),
   reason: z.string().optional(),
 });
 
@@ -1480,6 +1484,7 @@ export const ServerStrataControlMessageSchema = z.object({
   model: z.string().trim().min(1).max(256).optional(),
   instanceId: z.string().min(1).max(64).optional(),
   reason: StrataControlReasonSchema.optional(),
+  force: z.boolean().optional(),
 });
 
 export const ServerStrataConfigUpdateMessageSchema = z.object({

@@ -210,7 +210,12 @@ export class StrataFleetManager {
   async control(
     instanceId: string | undefined,
     action: StrataControlAction,
-    options: { preset?: string; model?: string; reason?: 'manual' | 'auto_start' | 'idle_timeout' } = {},
+    options: {
+      preset?: string;
+      model?: string;
+      reason?: 'manual' | 'auto_start' | 'idle_timeout';
+      force?: boolean;
+    } = {},
   ): Promise<StrataControlOutcome> {
     const manager = this.getManager(instanceId);
     return manager.control(action, options);

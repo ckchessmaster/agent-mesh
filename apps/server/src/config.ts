@@ -62,6 +62,16 @@ export const EnvSchema = z.object({
     .int()
     .positive()
     .default(25 * 1024 * 1024),
+  TURN_INACTIVITY_TIMEOUT_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(20 * 60 * 1000),
+  TURN_MAX_WALL_CLOCK_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(2 * 60 * 60 * 1000),
 });
 
 export type RawEnv = z.infer<typeof EnvSchema>;
@@ -105,6 +115,8 @@ export interface AppConfig {
   defaultTimezone: string;
   corsOrigin?: string;
   maxAttachmentBytes: number;
+  turnInactivityTimeoutMs: number;
+  turnMaxWallClockMs: number;
 }
 
 export interface LoadConfigOptions {
@@ -194,5 +206,7 @@ export function loadConfig(
     defaultTimezone: parsed.DEFAULT_TIMEZONE,
     corsOrigin: parsed.CORS_ORIGIN,
     maxAttachmentBytes: parsed.MAX_ATTACHMENT_BYTES,
+    turnInactivityTimeoutMs: parsed.TURN_INACTIVITY_TIMEOUT_MS,
+    turnMaxWallClockMs: parsed.TURN_MAX_WALL_CLOCK_MS,
   };
 }

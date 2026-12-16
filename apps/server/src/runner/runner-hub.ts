@@ -193,6 +193,7 @@ export type TerminalEventListener = (event: TerminalStreamEvent) => void;
 
 export interface DispatchTurnOptions {
   timeoutMs?: number;
+  inactivityTimeoutMs?: number;
   onEvent?: (event: RunnerTurnEvent) => void | Promise<void>;
 }
 
@@ -290,6 +291,7 @@ export interface RunnerDispatcher {
     model?: string;
     instanceId?: string;
     reason?: StrataControlReason;
+    force?: boolean;
     timeoutMs?: number;
   }): Promise<StrataControlRpcResult>;
   updateStrataConfig?(params: {
@@ -539,6 +541,8 @@ interface PendingRpc<T> {
   resolve: (value: T) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
+  inactivityTimer?: NodeJS.Timeout;
+  resetInactivityTimer?: () => void;
   turnId?: string;
   sessionId?: string;
 }
@@ -591,6 +595,8 @@ export interface RunnerHubOptions {
   pingIntervalMs?: number;
   maxMissedPongs?: number;
   defaultTurnTimeoutMs?: number;
+  turnInactivityTimeoutMs?: number;
+  turnMaxWallClockMs?: number;
   defaultRpcTimeoutMs?: number;
   logger?: ServerStructuredLogger;
 }
@@ -752,12 +758,16 @@ export class RunnerHub implements RunnerDispatcher {
    */
   private readonly sessionRunnerMap = new Map<string, string>();
   /**
-   * Turn ids cancelled via `cancelTurn()`. Late `turn_event` frames for these
-   * turns are dropped, late `failed` `turn_result` frames are normalized to
-   * `cancelled`, and runner disconnects resolve them as `cancelled` so the
-   * orchestrator never fails over a manually cancelled turn.
+   * Turn ids cancelled via `cancelTurn()`. Late `turn_event` / `turn_result` frames
+   * are dropped/normalized, and runner disconnects resolve them as `cancelled`.
    */
   private readonly cancelledTurnIds = new Set<string>();
+  /**
+   * Dispatch attempt `requestId`s that timed out on the server. Late `turn_result`
+   * frames for these attempts are dropped without poisoning failover attempts
+   * that reuse the same `turnId`.
+   */
+  private readonly timedOutRequestIds = new Set<string>();
   private readonly terminalRunnerMap = new Map<string, string>();
   private readonly terminalListeners = new Map<string, Set<TerminalEventListener>>();
   /**
@@ -781,6 +791,8 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly onProviderHealthReports?: RunnerHubOptions['onProviderHealthReports'];
   private onRunnerConnected?: RunnerHubOptions['onRunnerConnected'];
   private readonly defaultTurnTimeoutMs: number;
+  private readonly turnInactivityTimeoutMs: number;
+  private readonly turnMaxWallClockMs: number;
   private readonly defaultRpcTimeoutMs: number;
   private readonly logger?: ServerStructuredLogger;
   private readonly lastLoggedProviderStates = new Map<string, string>();
@@ -812,7 +824,11 @@ export class RunnerHub implements RunnerDispatcher {
     this.onStrataTelemetrySample = options.onStrataTelemetrySample;
     this.onStrataRequestRecord = options.onStrataRequestRecord;
     this.onStrataJobProgress = options.onStrataJobProgress;
-    this.defaultTurnTimeoutMs = options.defaultTurnTimeoutMs ?? 30 * 60 * 1000;
+    this.turnInactivityTimeoutMs =
+      options.turnInactivityTimeoutMs ?? options.defaultTurnTimeoutMs ?? 20 * 60 * 1000;
+    this.turnMaxWallClockMs =
+      options.turnMaxWallClockMs ?? options.defaultTurnTimeoutMs ?? 2 * 60 * 60 * 1000;
+    this.defaultTurnTimeoutMs = this.turnMaxWallClockMs;
     this.defaultRpcTimeoutMs = options.defaultRpcTimeoutMs ?? 30_000;
     this.logger = options.logger;
 
@@ -1042,6 +1058,7 @@ export class RunnerHub implements RunnerDispatcher {
             model: parsed.model,
             instanceId: parsed.instanceId,
             reason: 'manual',
+            ...(parsed.force !== undefined ? { force: parsed.force } : {}),
           });
           return {
             ok: result.ok,
@@ -1528,6 +1545,41 @@ export class RunnerHub implements RunnerDispatcher {
           // ignore send errors on closing socket
         }
 
+        // Reconcile any active turns reported in `runner_hello` that the server
+        // is no longer awaiting (e.g., after a WebSocket reconnect).
+        if (message.activeTurnIds.length > 0) {
+          const awaitedTurnIds = new Set<string>();
+          for (const pending of this.pendingTurnResults.values()) {
+            if (pending.runnerId === message.runnerId && pending.turnId) {
+              awaitedTurnIds.add(pending.turnId);
+            }
+          }
+          for (const orphanTurnId of message.activeTurnIds) {
+            if (awaitedTurnIds.has(orphanTurnId)) continue;
+            this.logger?.warn(
+              {
+                event: 'runner_orphan_turn_cancelled',
+                runnerId: message.runnerId,
+                turnId: orphanTurnId,
+              },
+              'Cancelling orphaned turn reported in runner_hello',
+            );
+            connectedRunner.activeTurns.delete(orphanTurnId);
+            connectedRunner.info.activeTurnIds = Array.from(connectedRunner.activeTurns);
+            try {
+              this.sendToRunner(connectedRunner, {
+                type: 'cancel_turn',
+                requestId: randomUUID(),
+                sessionId: 'unknown',
+                turnId: orphanTurnId,
+                reason: 'Orphaned turn after runner reconnect',
+              });
+            } catch {
+              // ignore send errors on closing socket
+            }
+          }
+        }
+
         if (this.cliAuthVaultStore && message.authSyncEnabled !== false) {
           void this.syncRunnerAuthVaultOnHello(
             connectedRunner,
@@ -1702,6 +1754,11 @@ export class RunnerHub implements RunnerDispatcher {
           // event bus or the dispatch's onEvent listener.
           break;
         }
+        for (const pending of this.pendingTurnResults.values()) {
+          if (pending.turnId === message.event.turnId) {
+            pending.resetInactivityTimer?.();
+          }
+        }
         const listener = this.turnEventListeners.get(message.event.turnId);
         if (listener) {
           void Promise.resolve(listener(message.event));
@@ -1720,6 +1777,10 @@ export class RunnerHub implements RunnerDispatcher {
       }
 
       case 'turn_result': {
+        if (this.timedOutRequestIds.has(message.requestId)) {
+          this.timedOutRequestIds.delete(message.requestId);
+          break;
+        }
         const wasCancelled = this.cancelledTurnIds.has(message.turnId);
         this.cancelledTurnIds.delete(message.turnId);
         // Normalize late `failed` results for cancelled turns so they can
@@ -1735,6 +1796,7 @@ export class RunnerHub implements RunnerDispatcher {
         const pending = this.pendingTurnResults.get(message.requestId);
         if (pending) {
           clearTimeout(pending.timer);
+          if (pending.inactivityTimer) clearTimeout(pending.inactivityTimer);
           this.pendingTurnResults.delete(message.requestId);
           this.turnEventListeners.delete(message.turnId);
           this.turnRunnerMap.delete(message.turnId);
@@ -2136,6 +2198,7 @@ export class RunnerHub implements RunnerDispatcher {
       if (pending.runnerId !== runnerId || !pending.turnId) continue;
       if (!this.cancelledTurnIds.has(pending.turnId)) continue;
       clearTimeout(pending.timer);
+      if (pending.inactivityTimer) clearTimeout(pending.inactivityTimer);
       this.pendingTurnResults.delete(reqId);
       this.turnEventListeners.delete(pending.turnId);
       this.turnRunnerMap.delete(pending.turnId);
@@ -2155,6 +2218,7 @@ export class RunnerHub implements RunnerDispatcher {
       for (const [reqId, pending] of map.entries()) {
         if (pending.runnerId === runnerId) {
           clearTimeout(pending.timer);
+          if (pending.inactivityTimer) clearTimeout(pending.inactivityTimer);
           map.delete(reqId);
           if (pending.turnId) {
             this.turnEventListeners.delete(pending.turnId);
@@ -2825,7 +2889,11 @@ export class RunnerHub implements RunnerDispatcher {
     }
 
     const requestId = randomUUID();
-    const timeoutMs = options.timeoutMs ?? input.timeoutMs ?? this.defaultTurnTimeoutMs;
+    const wallClockTimeoutMs = options.timeoutMs ?? input.timeoutMs ?? this.turnMaxWallClockMs;
+    const inactivityTimeoutMs = Math.min(
+      wallClockTimeoutMs,
+      options.inactivityTimeoutMs ?? this.turnInactivityTimeoutMs,
+    );
 
     if (options.onEvent) {
       this.turnEventListeners.set(input.turnId, options.onEvent);
@@ -2836,32 +2904,82 @@ export class RunnerHub implements RunnerDispatcher {
     runner.info.activeTurnIds = Array.from(runner.activeTurns);
 
     return new Promise<RunnerTurnResultMessage>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      const pendingEntry: PendingRpc<RunnerTurnResultMessage> = {
+        runnerId: runner.info.runnerId,
+        sessionId: input.sessionId,
+        resolve,
+        reject,
+        timer: undefined as unknown as NodeJS.Timeout,
+        turnId: input.turnId,
+      };
+
+      const handleTimeout = (kind: 'inactivity' | 'wall_clock', effectiveMs: number) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(pendingEntry.timer);
+        if (pendingEntry.inactivityTimer) clearTimeout(pendingEntry.inactivityTimer);
         this.pendingTurnResults.delete(requestId);
         this.turnEventListeners.delete(input.turnId);
         this.turnRunnerMap.delete(input.turnId);
         runner.activeTurns.delete(input.turnId);
         runner.info.activeTurnIds = Array.from(runner.activeTurns);
-        reject(new RunnerRpcTimeoutError(`Turn ${input.turnId} timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
 
-      this.pendingTurnResults.set(requestId, {
-        runnerId: runner.info.runnerId,
-        sessionId: input.sessionId,
-        resolve,
-        reject,
-        timer,
-        turnId: input.turnId,
-      });
+        this.timedOutRequestIds.add(requestId);
+        this.pruneTimedOutRequestIds();
+
+        const reason =
+          kind === 'inactivity'
+            ? `Turn inactivity timeout after ${effectiveMs}ms`
+            : `Turn wall-clock timeout after ${effectiveMs}ms`;
+
+        if (runner.socket.readyState === WS_OPEN) {
+          try {
+            this.sendToRunner(runner, {
+              type: 'cancel_turn',
+              requestId: randomUUID(),
+              sessionId: input.sessionId,
+              turnId: input.turnId,
+              targetRequestId: requestId,
+              reason,
+            });
+          } catch {
+            // ignore send errors on closing socket
+          }
+        }
+
+        reject(new RunnerRpcTimeoutError(`Turn ${input.turnId} timed out after ${effectiveMs}ms (${kind})`));
+      };
+
+      const resetInactivityTimer = () => {
+        if (settled) return;
+        if (pendingEntry.inactivityTimer) {
+          clearTimeout(pendingEntry.inactivityTimer);
+        }
+        pendingEntry.inactivityTimer = setTimeout(() => {
+          handleTimeout('inactivity', inactivityTimeoutMs);
+        }, inactivityTimeoutMs);
+      };
+
+      pendingEntry.timer = setTimeout(() => {
+        handleTimeout('wall_clock', wallClockTimeoutMs);
+      }, wallClockTimeoutMs);
+      pendingEntry.resetInactivityTimer = resetInactivityTimer;
+      resetInactivityTimer();
+
+      this.pendingTurnResults.set(requestId, pendingEntry);
 
       try {
         this.sendToRunner(runner, {
           ...input,
           type: 'dispatch_turn',
           requestId,
+          timeoutMs: input.timeoutMs ?? wallClockTimeoutMs,
         });
       } catch (err) {
-        clearTimeout(timer);
+        settled = true;
+        clearTimeout(pendingEntry.timer);
+        if (pendingEntry.inactivityTimer) clearTimeout(pendingEntry.inactivityTimer);
         this.pendingTurnResults.delete(requestId);
         this.turnEventListeners.delete(input.turnId);
         this.turnRunnerMap.delete(input.turnId);
@@ -2953,6 +3071,17 @@ export class RunnerHub implements RunnerDispatcher {
     for (const turnId of this.cancelledTurnIds) {
       if (removed >= excess) break;
       this.cancelledTurnIds.delete(turnId);
+      removed += 1;
+    }
+  }
+
+  private pruneTimedOutRequestIds(maxEntries = 500): void {
+    if (this.timedOutRequestIds.size <= maxEntries) return;
+    const excess = this.timedOutRequestIds.size - maxEntries;
+    let removed = 0;
+    for (const reqId of this.timedOutRequestIds) {
+      if (removed >= excess) break;
+      this.timedOutRequestIds.delete(reqId);
       removed += 1;
     }
   }
@@ -3631,6 +3760,7 @@ export class RunnerHub implements RunnerDispatcher {
     model?: string;
     instanceId?: string;
     reason?: StrataControlReason;
+    force?: boolean;
     timeoutMs?: number;
   }): Promise<StrataControlRpcResult> {
     const runner = this.runners.get(params.runnerId);
@@ -3669,6 +3799,7 @@ export class RunnerHub implements RunnerDispatcher {
           ...(params.model !== undefined ? { model: params.model } : {}),
           ...(params.instanceId !== undefined ? { instanceId: params.instanceId } : {}),
           ...(params.reason !== undefined ? { reason: params.reason } : {}),
+          ...(params.force !== undefined ? { force: params.force } : {}),
         });
       } catch (err) {
         clearTimeout(timer);

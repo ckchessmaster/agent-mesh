@@ -1794,7 +1794,12 @@ export class StrataManager {
 
   async control(
     action: StrataControlAction,
-    options: { preset?: string; model?: string; reason?: 'manual' | 'auto_start' | 'idle_timeout' } = {},
+    options: {
+      preset?: string;
+      model?: string;
+      reason?: 'manual' | 'auto_start' | 'idle_timeout';
+      force?: boolean;
+    } = {},
   ): Promise<StrataControlOutcome> {
     if (action === 'status') {
       const startedAt = Date.now();
@@ -1835,7 +1840,12 @@ export class StrataManager {
 
   private async executeControl(
     action: Exclude<StrataControlAction, 'status'>,
-    options: { preset?: string; model?: string; reason?: 'manual' | 'auto_start' | 'idle_timeout' },
+    options: {
+      preset?: string;
+      model?: string;
+      reason?: 'manual' | 'auto_start' | 'idle_timeout';
+      force?: boolean;
+    },
   ): Promise<StrataControlOutcome> {
     const startedAt = Date.now();
     await this.ensurePersistedConfigLoaded();
@@ -1886,11 +1896,11 @@ export class StrataManager {
       return this.performUnload(startedAt);
     }
     if (action === 'stop') {
-      return this.performStop(startedAt, 'stop');
+      return this.performStop(startedAt, 'stop', options.force === true);
     }
 
     // restart: stop -> settle -> start
-    const stopOutcome = await this.performStop(startedAt, 'restart');
+    const stopOutcome = await this.performStop(startedAt, 'restart', options.force === true);
     if (!stopOutcome.ok) {
       return { ...stopOutcome, action: 'restart' };
     }
@@ -2237,6 +2247,7 @@ export class StrataManager {
   private async performStop(
     startedAt: number,
     reportedAction: 'stop' | 'restart' = 'stop',
+    force = false,
   ): Promise<StrataControlOutcome> {
     const preStatus = await this.probeStatus();
     const pidState = await this.readPidState();
@@ -2266,7 +2277,14 @@ export class StrataManager {
         const apiKey = await this.getApiKey();
         const unloadRes = await this.callUnloadEndpoint(preStatus.port, apiKey);
         if (!unloadRes.ok && unloadRes.status === 409) {
-          stopError = unloadRes.error ?? 'PolyStrata is busy; cannot stop while request is active';
+          if (force) {
+            this.logger.warn(
+              'Force-stopping PolyStrata despite active inference request (HTTP 409 on /unload)',
+              { instanceId: this.instanceId, port: preStatus.port },
+            );
+          } else {
+            stopError = unloadRes.error ?? 'PolyStrata is busy; cannot stop while request is active';
+          }
         }
       }
 
@@ -2275,9 +2293,10 @@ export class StrataManager {
           instanceId: this.instanceId,
           pid: pidState.pid,
           port: pidState.port,
+          force,
         });
         await this.killProcessTreeImpl(pidState.pid, {
-          graceMs: Math.min(this.stopPollTimeoutMs, 10_000),
+          graceMs: force ? 1_000 : Math.min(this.stopPollTimeoutMs, 10_000),
           pollIntervalMs: Math.min(this.stopPollIntervalMs, 250),
         }).catch(() => undefined);
 
@@ -2290,7 +2309,7 @@ export class StrataManager {
         }
         await this.rmFileImpl(this.pidStatePath).catch(() => undefined);
       } else if (!stopError && !pidState && preStatus.bindStatus !== 'not_listening') {
-        if (preStatus.state === 'error' || preStatus.state === 'misconfigured') {
+        if (force || preStatus.state === 'error' || preStatus.state === 'misconfigured') {
           const listeningPids = await this.findListeningPids(preStatus.port);
           for (const orphanPid of listeningPids) {
             if (orphanPid === process.pid) continue;

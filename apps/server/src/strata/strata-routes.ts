@@ -111,6 +111,7 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
           preset: parsed.preset,
           model: parsed.model,
           reason: 'manual',
+          ...(parsed.force !== undefined ? { force: parsed.force } : {}),
         });
         return {
           ok: result.ok,
