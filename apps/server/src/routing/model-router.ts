@@ -129,6 +129,11 @@ export function resolveModeDefaultTier(
   mode: SessionMode | undefined,
   phase: SessionPhase,
 ): RoutingTier {
+  // The PR Review phase is an explicit dedicated tier, so it wins over the
+  // session's plan/chat mode default.
+  if (phase === 'pr_review') {
+    return policy.modeDefaults.prReview;
+  }
   if (mode === 'grill_me' || phase === 'grill_me' || phase === 'triage') {
     return policy.modeDefaults.plan;
   }

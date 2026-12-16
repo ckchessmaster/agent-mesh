@@ -121,6 +121,24 @@ export interface MergePullRequestOptions {
   commitMessage?: string;
 }
 
+/** GitHub PR review events. `COMMENT` is the only one allowed on your own PR. */
+export type PullRequestReviewEvent = 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES';
+
+export interface CreatePullRequestReviewOptions {
+  body: string;
+  event?: PullRequestReviewEvent;
+}
+
+export interface CreatePullRequestReviewResult {
+  /** The event actually posted; differs from the request when self-review forced `COMMENT`. */
+  event: PullRequestReviewEvent;
+  /** Set when GitHub rejected the requested event and we fell back to `COMMENT`. */
+  downgraded: boolean;
+  reviewId: number | null;
+  htmlUrl: string | null;
+  state: string | null;
+}
+
 export interface GitHubClientOptions {
   pat: string;
   apiBaseUrl?: string;
@@ -450,6 +468,77 @@ export class GitHubClient {
     }
 
     return tailUtf8Bytes(text, maxBytes);
+  }
+
+  /**
+   * Posts a pull request review. GitHub rejects `APPROVE` / `REQUEST_CHANGES`
+   * with HTTP 422 when the authenticated user authored the PR (self-review), so
+   * we retry once with `COMMENT` and report the downgrade rather than failing
+   * the ship run over a cosmetic limitation.
+   */
+  async createPullRequestReview(
+    owner: string,
+    repo: string,
+    prNumber: number,
+    options: CreatePullRequestReviewOptions,
+  ): Promise<CreatePullRequestReviewResult> {
+    const requestedEvent = options.event ?? 'COMMENT';
+    const apiPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${prNumber}/reviews`;
+
+    const post = async (event: PullRequestReviewEvent) => {
+      const res = await this.fetchFn(`${this.apiBaseUrl}${apiPath}`, {
+        method: 'POST',
+        headers: this.buildHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ body: options.body, event }),
+      });
+      const text = await res.text();
+      let parsed: {
+        id?: number;
+        html_url?: string;
+        state?: string;
+        message?: string;
+      } = {};
+      if (text.length > 0) {
+        try {
+          parsed = JSON.parse(text) as typeof parsed;
+        } catch {
+          parsed = { message: text };
+        }
+      }
+      return { res, parsed };
+    };
+
+    const first = await post(requestedEvent);
+    if (first.res.ok) {
+      return {
+        event: requestedEvent,
+        downgraded: false,
+        reviewId: first.parsed.id ?? null,
+        htmlUrl: first.parsed.html_url ?? null,
+        state: first.parsed.state ?? null,
+      };
+    }
+
+    // Self-review on your own PR: retry as a plain comment.
+    if (first.res.status === 422 && requestedEvent !== 'COMMENT') {
+      const fallback = await post('COMMENT');
+      if (fallback.res.ok) {
+        return {
+          event: 'COMMENT',
+          downgraded: true,
+          reviewId: fallback.parsed.id ?? null,
+          htmlUrl: fallback.parsed.html_url ?? null,
+          state: fallback.parsed.state ?? null,
+        };
+      }
+    }
+
+    throw new GitHubApiError(
+      first.parsed.message ??
+        `GitHub API POST ${apiPath} failed with status ${first.res.status}`,
+      first.res.status,
+      '',
+    );
   }
 
   async mergePullRequest(

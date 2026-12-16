@@ -15,6 +15,7 @@ import {
   SessionPhaseSchema,
   ShipPolicySchema,
   SkillInfoSchema,
+  ThinkingLevelSchema,
 } from './domain.js';
 import { RunnerTurnEventSchema } from './events.js';
 import {
@@ -1281,6 +1282,12 @@ export const ServerDispatchTurnMessageSchema = z.object({
   cliProfile: z.string().nullable().optional(),
   commandPrefix: z.array(z.string().min(1)).max(8).optional(),
   maxAutopilotContinues: z.number().int().min(1).max(200).nullable().optional(),
+  /**
+   * Optional provider-scoped thinking / reasoning effort. Each adapter maps this
+   * to its native CLI flag; `off` is normalized per-adapter (Claude omits the
+   * flag, the others pass `none`).
+   */
+  thinkingLevel: ThinkingLevelSchema.nullable().optional(),
   baseUrl: z.string().url().nullable().optional(),
   healthCheckCommand: z.array(z.string().min(1)).max(16).optional(),
   githubPat: z.string().min(1).optional(),

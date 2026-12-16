@@ -445,7 +445,7 @@ describe('3-Tier (Provider + Model) ModelRouter & QuotaHealthTracker', () => {
         maxFailoverHops: 5,
       },
     });
-    expect(migrated.modeDefaults).toEqual({ plan: 'high', chat: 'medium' });
+    expect(migrated.modeDefaults).toEqual({ plan: 'high', chat: 'medium', prReview: 'high' });
     expect(migrated.failoverConfig).toEqual({ allowCrossTierFallback: true, maxFailoverHops: 5 });
     expect(migrated.tiers.low).toEqual([
       { providerId: 'spence-qwen' },

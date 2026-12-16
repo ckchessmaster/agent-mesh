@@ -11,4 +11,5 @@ export * from './activity.js';
 export * from './models/context-window.js';
 export * from './provider-url.js';
 export * from './strata-match.js';
+export * from './thinking-level.js';
 export * from './version.js';

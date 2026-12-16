@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
+import { codexReasoningEffort, isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
 import { isImageFilePath } from './attachments.js';
 import { resolveVaultAuthDir } from './auth-bundle.js';
 import {
@@ -79,6 +79,13 @@ export class CodexHarnessAdapter implements CliHarnessAdapter {
 
     if (request.model.trim()) {
       args.push('-m', request.model.trim());
+    }
+
+    // Codex expresses reasoning effort as a config override; `off` -> `none`
+    // and `max` collapses to `xhigh` (Codex has no `max` value).
+    const reasoningEffort = codexReasoningEffort(request.thinkingLevel);
+    if (reasoningEffort) {
+      args.push('-c', `model_reasoning_effort=${reasoningEffort}`);
     }
 
     // Containerized K8s runners (cri-containerd.apparmor.d) block bwrap mount namespaces

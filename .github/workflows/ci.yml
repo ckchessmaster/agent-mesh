@@ -77,13 +77,21 @@ jobs:
           PY
           rm -f .rendered-default.yaml .rendered-full.yaml
 
+      - name: Configure Docker Hub mirror
+        run: |
+          sudo mkdir -p /etc/docker
+          if [ -f /etc/docker/daemon.json ]; then
+            sudo jq '. + {"registry-mirrors": ["https://mirror.gcr.io"]}' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.tmp >/dev/null
+            sudo mv /etc/docker/daemon.json.tmp /etc/docker/daemon.json
+          else
+            echo '{"registry-mirrors": ["https://mirror.gcr.io"]}' | sudo tee /etc/docker/daemon.json >/dev/null
+          fi
+          sudo systemctl restart docker
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
         with:
-          driver-opts: network=host
-          buildkitd-config-inline: |
-            [dns]
-              nameservers = ["168.63.129.16", "8.8.8.8", "1.1.1.1"]
+          driver: docker
 
       - name: Build Server Docker Image
         uses: docker/build-push-action@v6

@@ -7,6 +7,7 @@ import type { ShipRunDto } from '../api/types';
 export const SHIP_STEP_ORDER = [
   'pr',
   'ci',
+  'review',
   'merged',
   'release_pipeline',
   'released',
@@ -21,6 +22,8 @@ const ACTIVE_SHIP_STATUSES = new Set<string>([
   'pr_open',
   'ci_running',
   'ci_fixing',
+  'pr_reviewing',
+  'pr_review_fixing',
   'merging',
   'releasing',
 ]);
@@ -64,7 +67,16 @@ export function computeShipStepState(
   if (step === 'pr') {
     if (
       run.prNumber ||
-      ['pr_open', 'ci_running', 'ci_fixing', 'merging', 'releasing', 'completed'].includes(s)
+      [
+        'pr_open',
+        'ci_running',
+        'ci_fixing',
+        'pr_reviewing',
+        'pr_review_fixing',
+        'merging',
+        'releasing',
+        'completed',
+      ].includes(s)
     ) {
       return 'done';
     }
@@ -73,11 +85,34 @@ export function computeShipStepState(
   }
 
   if (step === 'ci') {
-    if (run.ciStatus === 'passing' || ['merging', 'releasing', 'completed'].includes(s)) {
+    if (
+      run.ciStatus === 'passing' ||
+      ['pr_reviewing', 'pr_review_fixing', 'merging', 'releasing', 'completed'].includes(s)
+    ) {
       return 'done';
     }
     if (['pr_open', 'ci_running', 'ci_fixing'].includes(s)) return 'active';
     if (run.ciStatus === 'failing' || s === 'failed') return 'failed';
+    return 'idle';
+  }
+
+  if (step === 'review') {
+    if (s === 'pr_reviewing' || s === 'pr_review_fixing') return 'active';
+    const reviewVerdict = run.pipelineDetails?.reviewVerdict;
+    const reviewed = Boolean(
+      reviewVerdict || run.pipelineDetails?.reviewSessionId || run.reviewSessionId,
+    );
+    if (['merging', 'releasing', 'completed'].includes(s)) {
+      // A run that skipped review entirely (policy disabled) shows this step idle.
+      return reviewed ? 'done' : 'idle';
+    }
+    if (
+      s === 'failed' &&
+      reviewed &&
+      (reviewVerdict === 'request_changes' || reviewVerdict === 'comment')
+    ) {
+      return 'failed';
+    }
     return 'idle';
   }
 
@@ -170,6 +205,24 @@ export function summarizeShipStage(run: ShipRunDto): ShipStageSummary {
       return {
         badge: 'CI Fix',
         summary: `Fixing CI (${run.ciFixAttempts})`,
+        detail: run.prNumber ? `PR #${run.prNumber}` : null,
+        tone: 'amber',
+        spinning: true,
+      };
+
+    case 'pr_reviewing':
+      return {
+        badge: 'PR Review',
+        summary: run.prNumber ? `Reviewing PR #${run.prNumber}` : 'Reviewing PR',
+        detail: run.reviewSessionId ? 'Attached reviewer session' : null,
+        tone: 'indigo',
+        spinning: true,
+      };
+
+    case 'pr_review_fixing':
+      return {
+        badge: 'Review Fix',
+        summary: `Fixing review findings (${run.reviewFixAttempts ?? 0})`,
         detail: run.prNumber ? `PR #${run.prNumber}` : null,
         tone: 'amber',
         spinning: true,

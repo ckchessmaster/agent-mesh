@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
+  claudeEffortArg,
   isAutopilotMode,
   isOpenRouterBaseUrl,
   type TurnUsageSummary,
@@ -105,6 +106,14 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
 
     if (request.model.trim()) {
       args.push('--model', request.model.trim());
+    }
+
+    // Claude CLI's `--effort` only accepts low|medium|high|xhigh|max. `off` is
+    // expressed by omitting the flag; disabling thinking entirely for Strata
+    // providers is enforced server-side in the inference proxy.
+    const effortArg = claudeEffortArg(request.thinkingLevel);
+    if (effortArg) {
+      args.push('--effort', effortArg);
     }
 
     const autopilot = isAutopilotMode(request.mode);

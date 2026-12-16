@@ -168,6 +168,7 @@ const samplePolicy: RoutingPolicyDto = {
   modeDefaults: {
     plan: 'high',
     chat: 'medium',
+    prReview: 'high',
   },
   failoverConfig: {
     allowCrossTierFallback: true,

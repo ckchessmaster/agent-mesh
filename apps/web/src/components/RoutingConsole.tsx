@@ -9,6 +9,7 @@ import {
   MIN_PROVIDER_HTTP_TIMEOUT_MS,
   resolveProviderKind,
   RoutingTierSchema,
+  THINKING_LEVELS,
   type CliHarnessAuthStatus,
   type CompanionAuthStatus,
   type DiscoveredModel,
@@ -18,6 +19,7 @@ import {
   type RoutingTier,
   type RoutingTierTarget,
   type ScheduleWindow,
+  type ThinkingLevel,
 } from '@agentmesh/shared';
 import {
   Activity,
@@ -1500,6 +1502,7 @@ export function RoutingConsole({
                             {p.httpTimeoutMs != null
                               ? ` · timeout: ${Math.round(p.httpTimeoutMs / 1000)}s`
                               : ''}
+                            {p.thinkingLevel ? ` · thinking: ${p.thinkingLevel}` : ''}
                           </div>
                           {p.fallbackProviderId && (
                             <div className="mt-1">
@@ -1910,6 +1913,37 @@ export function RoutingConsole({
                           modeDefaults: {
                             ...policyDraft.modeDefaults,
                             chat: e.target.value as RoutingTier,
+                          },
+                        })
+                      }
+                      className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-primary)]"
+                    >
+                      {RoutingTierSchema.options.map((t) => (
+                        <option key={t} value={t}>
+                          {TIER_LABELS[t]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2.5">
+                    <div>
+                      <div className="text-xs font-medium text-[var(--text-primary)]">
+                        PR Review
+                      </div>
+                      <div className="text-[10px] text-[var(--text-muted)]">
+                        Attached reviewer session in the Ship loop
+                      </div>
+                    </div>
+                    <select
+                      aria-label="PR Review default tier"
+                      value={policyDraft.modeDefaults.prReview}
+                      onChange={(e) =>
+                        void persistPolicyDraft({
+                          ...policyDraft,
+                          modeDefaults: {
+                            ...policyDraft.modeDefaults,
+                            prReview: e.target.value as RoutingTier,
                           },
                         })
                       }
@@ -2483,6 +2517,9 @@ export function ProviderFormModal({
   const [httpTimeoutMs, setHttpTimeoutMs] = useState(
     provider?.httpTimeoutMs != null ? String(provider.httpTimeoutMs) : '',
   );
+  const [thinkingLevel, setThinkingLevel] = useState<'' | ThinkingLevel>(
+    provider?.thinkingLevel ?? '',
+  );
   const [fallbackProviderId, setFallbackProviderId] = useState(
     provider?.fallbackProviderId ?? '',
   );
@@ -2864,6 +2901,7 @@ export function ProviderFormModal({
           maxConcurrentTurns: parsedMaxConcurrentTurns,
           contextWindowTokens: parsedContextWindowTokens,
           httpTimeoutMs: parsedHttpTimeoutMs,
+          thinkingLevel: thinkingLevel || null,
           fallbackProviderId: effectiveFallbackProviderId,
           strataRunnerId: providerKind === 'strata' ? strataRunnerId : null,
           strataInstanceId: providerKind === 'strata' ? strataInstanceId : null,
@@ -2902,6 +2940,7 @@ export function ProviderFormModal({
             ? { contextWindowTokens: parsedContextWindowTokens }
             : {}),
           ...(parsedHttpTimeoutMs != null ? { httpTimeoutMs: parsedHttpTimeoutMs } : {}),
+          ...(thinkingLevel ? { thinkingLevel } : {}),
           ...(effectiveFallbackProviderId
             ? { fallbackProviderId: effectiveFallbackProviderId }
             : {}),
@@ -3429,6 +3468,35 @@ export function ProviderFormModal({
             <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
               Overrides the context-window limit used by the session context meter. Leave blank to
               resolve automatically from the model (or the value reported by the CLI harness).
+            </span>
+          </label>
+
+          <label className="block">
+            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+              Thinking / Reasoning Level (optional)
+            </span>
+            <select
+              value={thinkingLevel}
+              onChange={(e) => setThinkingLevel(e.target.value as '' | ThinkingLevel)}
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+            >
+              <option value="">Model default</option>
+              {THINKING_LEVELS.map((level) => (
+                <option key={level} value={level}>
+                  {level === 'xhigh'
+                    ? 'Extra high (xhigh)'
+                    : level === 'max'
+                      ? 'Max'
+                      : level.charAt(0).toUpperCase() + level.slice(1)}
+                </option>
+              ))}
+            </select>
+            <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+              Overrides the reasoning/thinking effort for turns on this provider. Claude maps this
+              to <code>--effort</code> (Off omits the flag), Codex to{' '}
+              <code>model_reasoning_effort</code>, Copilot to <code>--reasoning-effort</code>, and
+              Antigravity to <code>--effort</code>. Strata providers also normalize effort in the
+              inference proxy — Off disables thinking for local models.
             </span>
           </label>
 

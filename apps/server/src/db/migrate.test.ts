@@ -83,6 +83,7 @@ describe('Postgres SQL migration runner', () => {
       '0023_ship_pipeline_details.sql',
       '0024_cli_auth_vault.sql',
       '0025_runner_gpu_inference.sql',
+      '0026_thinking_level_and_pr_review.sql',
     ]);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "gpu_inference"'))).toBe(true);
     expect(fake.isReleased()).toBe(true);
@@ -240,6 +241,7 @@ describe('Postgres SQL migration runner', () => {
       '0023_ship_pipeline_details.sql',
       '0024_cli_auth_vault.sql',
       '0025_runner_gpu_inference.sql',
+      '0026_thinking_level_and_pr_review.sql',
     ]);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "gpu_inference"'))).toBe(true);
     expect(fake.isReleased()).toBe(true);

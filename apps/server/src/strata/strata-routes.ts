@@ -7,6 +7,7 @@ import {
 import { z } from 'zod';
 import type { RunnerHub } from '../runner/runner-hub.js';
 import { verifyStrataProxyToken } from './strata-proxy-token.js';
+import { normalizeThinkingLevelInBody } from './thinking-normalize.js';
 import type { StrataTelemetryStore } from './strata-telemetry-store.js';
 
 const InstallModelBodySchema = z.object({
@@ -518,9 +519,29 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
 
       const method = request.method.toUpperCase();
       const hasBody = method !== 'GET' && method !== 'HEAD' && request.body !== undefined;
+
+      // Apply the provider's configured thinking level to tunneled inference
+      // requests so local Strata models honor it even when the CLI cannot
+      // express it (e.g. Claude CLI has no `off` value). Non-inference paths,
+      // non-JSON bodies, and unset levels pass through byte-for-byte.
+      let forwardedBody: unknown = request.body;
+      if (hasBody && method === 'POST' && payload.thinkingLevel) {
+        const contentType = String(request.headers['content-type'] ?? '');
+        if (contentType.toLowerCase().includes('application/json')) {
+          const normalized = normalizeThinkingLevelInBody(
+            request.body,
+            `/${wildcard}`,
+            payload.thinkingLevel,
+          );
+          if (normalized) {
+            forwardedBody = normalized;
+          }
+        }
+      }
+
       const bodyBuffer = hasBody
         ? Buffer.from(
-            typeof request.body === 'string' ? request.body : JSON.stringify(request.body),
+            typeof forwardedBody === 'string' ? forwardedBody : JSON.stringify(forwardedBody),
             'utf8',
           )
         : undefined;

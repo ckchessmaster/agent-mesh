@@ -39,6 +39,7 @@ export const RoutingTiersMapSchema = z.object({
 export const RoutingModeDefaultsInputSchema = z.object({
   plan: RoutingTierInputSchema.default('high'),
   chat: RoutingTierInputSchema.default('medium'),
+  prReview: RoutingTierInputSchema.default('high'),
 });
 
 export const FailoverConfigInputSchema = FailoverConfigSchema;
@@ -78,6 +79,7 @@ export const DEFAULT_ROUTING_POLICY_CONFIG: RoutingPolicyConfig = {
   modeDefaults: {
     plan: 'high',
     chat: 'medium',
+    prReview: 'high',
   },
   failoverConfig: {
     allowCrossTierFallback: true,
@@ -167,6 +169,14 @@ export function normalizeRoutingPolicyConfig(raw: {
     const parsedChat = typeof rawChat === 'string' ? normalizeRoutingTier(rawChat) : null;
     if (parsedChat) {
       modeDefaults.chat = parsedChat;
+    }
+
+    // Backfilled for policies saved before the PR Review tier existed.
+    const rawPrReview = raw.phaseMapJson['prReview'] ?? raw.phaseMapJson['pr_review'];
+    const parsedPrReview =
+      typeof rawPrReview === 'string' ? normalizeRoutingTier(rawPrReview) : null;
+    if (parsedPrReview) {
+      modeDefaults.prReview = parsedPrReview;
     }
   }
 

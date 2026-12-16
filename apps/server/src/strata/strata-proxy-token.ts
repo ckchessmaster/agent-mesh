@@ -1,10 +1,18 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { THINKING_LEVELS } from '@agentmesh/shared';
+import type { ThinkingLevel } from '@agentmesh/shared';
 
 export interface StrataProxyTokenPayload {
   runnerId: string;
   instanceId: string;
   sessionId: string | null;
   turnId: string | null;
+  /**
+   * Provider-configured thinking / reasoning effort for this turn. The proxy
+   * injects or normalizes it on tunneled inference requests; absent means
+   * "leave the harness's own setting untouched".
+   */
+  thinkingLevel: ThinkingLevel | null;
   /** Expiration as epoch milliseconds. */
   exp: number;
 }
@@ -27,7 +35,10 @@ function sign(secret: string | Buffer, payloadB64: string): string {
  */
 export function createStrataProxyToken(
   secret: string | Buffer,
-  payload: Omit<StrataProxyTokenPayload, 'exp'> & { exp?: number },
+  payload: Omit<StrataProxyTokenPayload, 'exp' | 'thinkingLevel'> & {
+    exp?: number;
+    thinkingLevel?: ThinkingLevel | null;
+  },
   options: { nowMs?: number; ttlMs?: number } = {},
 ): string {
   const nowMs = options.nowMs ?? Date.now();
@@ -37,6 +48,7 @@ export function createStrataProxyToken(
     instanceId: payload.instanceId,
     sessionId: payload.sessionId,
     turnId: payload.turnId,
+    thinkingLevel: payload.thinkingLevel ?? null,
     exp: payload.exp ?? nowMs + ttlMs,
   };
   const payloadB64 = Buffer.from(JSON.stringify(full), 'utf8').toString('base64url');
@@ -78,7 +90,10 @@ export function verifyStrataProxyToken(
     typeof payload.instanceId !== 'string' ||
     typeof payload.exp !== 'number' ||
     (payload.sessionId !== null && payload.sessionId !== undefined && typeof payload.sessionId !== 'string') ||
-    (payload.turnId !== null && payload.turnId !== undefined && typeof payload.turnId !== 'string')
+    (payload.turnId !== null && payload.turnId !== undefined && typeof payload.turnId !== 'string') ||
+    (payload.thinkingLevel !== null &&
+      payload.thinkingLevel !== undefined &&
+      typeof payload.thinkingLevel !== 'string')
   ) {
     return null;
   }
@@ -91,6 +106,12 @@ export function verifyStrataProxyToken(
     instanceId: payload.instanceId,
     sessionId: payload.sessionId ?? null,
     turnId: payload.turnId ?? null,
+    // Legacy tokens issued before thinking-level support omit the claim.
+    thinkingLevel:
+      typeof payload.thinkingLevel === 'string' &&
+      (THINKING_LEVELS as readonly string[]).includes(payload.thinkingLevel)
+        ? (payload.thinkingLevel as ThinkingLevel)
+        : null,
     exp: payload.exp,
   };
 }
