@@ -262,6 +262,15 @@ export class TerminalManager {
     return this.terminals.size;
   }
 
+  /** PIDs of all live terminal child shells (for RAM-reclaim protection). */
+  getChildPids(): number[] {
+    const pids: number[] = [];
+    for (const entry of this.terminals.values()) {
+      if (entry.child.pid && entry.child.pid > 0) pids.push(entry.child.pid);
+    }
+    return pids;
+  }
+
   has(terminalId: string): boolean {
     return this.terminals.has(terminalId);
   }

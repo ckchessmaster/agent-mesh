@@ -20,6 +20,13 @@ import {
   uninstallWindowsAutostart,
 } from './autostart/index.js';
 import { loadEnvFileIfPresent, loadRunnerConfig, type RunnerConfig } from './config.js';
+import {
+  RAM_HELPER_PURGE_FLAG,
+  getRamHelperStatus,
+  installRamHelper,
+  runWindowsRamPurge,
+  uninstallRamHelper,
+} from './memory/windows-ram-helper.js';
 import { HarnessTurnExecutor } from './harnesses/index.js';
 import { CompanionMonitor } from './health/companion-monitor.js';
 import { hydrateProcessPathFromWindowsRegistry } from './process/path-resolver.js';
@@ -200,6 +207,15 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
     return;
   }
 
+  // Strictly-scoped standby purge invoked by the elevated AgentMeshRamPurgeHelper
+  // Task Scheduler task. Takes no user-controlled parameters.
+  if (argv.includes(RAM_HELPER_PURGE_FLAG)) {
+    const result = await runWindowsRamPurge();
+    console.log(JSON.stringify(result));
+    process.exit(result.ok ? 0 : 1);
+    return;
+  }
+
   if (argv.includes('--desktop-mcp-server')) {
     const mcpArgs = parseDesktopMcpCliArgs(argv.slice(2));
     await runDesktopMcpServerStdio({
@@ -271,6 +287,42 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
     const status = await getWindowsAutostartStatus({
       taskName: config.autoStartTaskName,
     });
+    console.log(JSON.stringify(status, null, 2));
+    process.exit(0);
+    return;
+  }
+
+  // Optional one-time elevated standby-purge helper (SYSTEM Task Scheduler
+  // task). Install must run once from an elevated PowerShell.
+  if (argv.includes('--install-ram-helper')) {
+    try {
+      const result = await installRamHelper({ exePath: process.execPath });
+      console.log(
+        `[runner] Installed elevated RAM purge helper task "${result.taskName}" (runs "${result.exePath}" ${RAM_HELPER_PURGE_FLAG} as SYSTEM on demand).`,
+      );
+      process.exit(0);
+    } catch (err) {
+      console.error(
+        `[runner] Failed to install RAM purge helper: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      process.exit(1);
+      return;
+    }
+  }
+
+  if (argv.includes('--uninstall-ram-helper')) {
+    const result = await uninstallRamHelper();
+    console.log(
+      result.removed
+        ? `[runner] Removed RAM purge helper task "${result.taskName}"`
+        : `[runner] RAM purge helper task "${result.taskName}" was not installed`,
+    );
+    process.exit(0);
+    return;
+  }
+
+  if (argv.includes('--ram-helper-status')) {
+    const status = await getRamHelperStatus();
     console.log(JSON.stringify(status, null, 2));
     process.exit(0);
     return;

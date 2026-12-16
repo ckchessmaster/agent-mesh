@@ -52,6 +52,7 @@ import {
 } from './RoutingConsole';
 import { RunnerSettingsFields } from './RunnerSettingsFields';
 import { RunnersPanel } from './RunnersPanel';
+import { ClearMemoryFeedback } from './ClearMemoryFeedback';
 import { SideDrawer } from './SideDrawer';
 import { Sidebar } from './Sidebar';
 import { SkillsView } from './SkillsView';
@@ -4171,7 +4172,7 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     expect(html).not.toContain('Copilot CLI (cli · copilot)');
   });
 
-  it('renders RAM readout and Clear RAM / Deep controls in RunnersPanel and StrataFleetOverview', () => {
+  it('renders RAM readout, unified Clear RAM controls, and ClearMemoryFeedback across panels', () => {
     const runnerWithRam: RunnerDto = {
       runnerId: 'chris-desktop',
       hostname: 'CHRIS-DESKTOP',
@@ -4197,6 +4198,95 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     const panelHtml = renderToStaticMarkup(<RunnersPanel runners={[runnerWithRam]} />);
     expect(panelHtml).toContain('RAM: 12.0 GB / 64.0 GB free');
     expect(panelHtml).toContain('Clear RAM');
-    expect(panelHtml).toContain('Deep');
+    expect(panelHtml).not.toContain('>Deep<');
+
+    const strataInstance: StrataInstanceDto = {
+      runnerId: 'chris-desktop',
+      hostname: 'CHRIS-DESKTOP',
+      instanceId: 'default',
+      installed: true,
+      managed: true,
+      gpuEligible: true,
+      installedModels: [],
+      state: 'running',
+      preset: 'qwen4-lan',
+      availablePresets: ['qwen4-lan', 'qwen4-local'],
+      expectedAccess: 'lan',
+      configuredAccess: 'lan',
+      port: 8080,
+      lanAddresses: ['192.168.1.50'],
+      endpoints: ['http://192.168.1.50:8080/v1'],
+      bindStatus: 'lan',
+      bindOk: true,
+      listenAddresses: ['0.0.0.0:8080'],
+      healthOk: true,
+      modelsOk: true,
+      modelId: 'qwen4-35b-a3b',
+      availableModels: ['qwen4-35b-a3b'],
+      contextTokens: 262144,
+      expectedContextTokens: 262144,
+      freeMemoryMb: 12288,
+      firewallRuleOk: true,
+      autoStartEnabled: true,
+      idleStopMinutes: 0,
+      warnings: [],
+      lastError: null,
+      checkedAt: '2026-12-16T00:00:00.000Z',
+    };
+
+    const overviewHtml = renderToStaticMarkup(
+      <StrataFleetOverview
+        instances={[strataInstance]}
+        loading={false}
+        error={null}
+        latestSampleFor={() => undefined}
+        latestRequestFor={() => undefined}
+        onControl={async () => undefined}
+        onUpdateConfig={async () => undefined}
+        onSelect={() => undefined}
+        onRefresh={async () => undefined}
+      />,
+    );
+    expect(overviewHtml).toContain('Clear RAM');
+    expect(overviewHtml).not.toContain('>Deep<');
+
+    const detailHtml = renderToStaticMarkup(
+      <StrataMonitorDetail
+        instance={strataInstance}
+        samples={[]}
+        requests={[]}
+        onControl={async () => undefined}
+        onUpdateConfig={async () => undefined}
+        onBack={() => undefined}
+        onRefresh={async () => undefined}
+      />,
+    );
+    expect(detailHtml).toContain('Clear RAM');
+    expect(detailHtml).not.toContain('>Deep<');
+
+    const feedbackHtml = renderToStaticMarkup(
+      <ClearMemoryFeedback
+        result={{
+          ok: true,
+          mode: 'aggressive',
+          beforeFreeMb: 8192,
+          afterFreeMb: 14336,
+          freedMb: 6144,
+          totalMemoryMb: 65536,
+          actions: ['Closed idle apps: chrome', 'Trimmed working sets for 20 process(es)'],
+          closedProcesses: ['chrome'],
+          strataUnloaded: false,
+          warnings: [
+            'Standby list purge was skipped: it requires SeProfileSingleProcessPrivilege (admin/SYSTEM)...',
+          ],
+          error: null,
+          durationMs: 250,
+        }}
+      />,
+    );
+    expect(feedbackHtml).toContain('6.0 GB freed');
+    expect(feedbackHtml).toContain('14.0 GB of 64 GB free');
+    expect(feedbackHtml).toContain('Closed idle apps: chrome');
+    expect(feedbackHtml).toContain('--install-ram-helper');
   });
 });

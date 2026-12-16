@@ -570,16 +570,13 @@ function WorkspaceShell() {
     [],
   );
 
-  const handleClearRunnerMemory = useCallback(
-    async (runnerId: string, mode: 'safe' | 'aggressive') => {
-      const res = await apiClient.clearRunnerMemory(runnerId, { mode });
-      setRunners((prev) =>
-        prev.map((r) => (r.runnerId === res.runner.runnerId ? res.runner : r)),
-      );
-      return res.result;
-    },
-    [],
-  );
+  const handleClearRunnerMemory = useCallback(async (runnerId: string) => {
+    const res = await apiClient.clearRunnerMemory(runnerId);
+    setRunners((prev) =>
+      prev.map((r) => (r.runnerId === res.runner.runnerId ? res.runner : r)),
+    );
+    return res.result;
+  }, []);
 
   const refreshGitHubPats = useCallback(async () => {
     const [patList, repoList] = await Promise.all([

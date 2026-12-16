@@ -167,3 +167,38 @@ When a session has **Computer Use** enabled:
 
 - **Desktop turn serialization**: Concurrent `computerUse` turns on the same local runner are serialized by an in-daemon desktop mutex so two sessions never fight over the mouse/keyboard/display simultaneously (even across different repositories). Non-`computerUse` turns continue running concurrently up to `MAX_CONCURRENT_TURNS`.
 - **Scope & risk**: An enabled `computerUse` turn can see the active display and interact with any open desktop window in your logged-in Windows session. No credential vaulting is provided; keep local runners paused when unattended and only enable Computer Use per session when needed.
+
+---
+
+## 8. Clear RAM & Optional Standby Purge Helper
+
+The **Clear RAM** button in the web UI (**Fleet** / **Runners** / **PolyStrata**) performs a deep memory reclaim on the runner machine:
+
+- Closes idle desktop apps (browsers, Discord, Slack, Spotify, Steam, Ollama, LM Studio) and shuts down idle WSL2 VMs (`wsl --shutdown`).
+- Trims process working sets (`EmptyWorkingSet`) for non-protected processes.
+- Purges the Windows Modified & Standby Page Lists (`NtSetSystemInformation`) when privileged.
+- **Never kills or trims PolyStrata, AgentMesh, or active turns/terminals**: `Clear RAM` collects all Strata fleet PIDs (from PID state files and listening ports), `process.pid`, and active terminal PIDs, expands them to full descendant process trees (`Win32_Process`), and excludes critical/protected process names (`agentmesh-runner*`, `polystrata*`, `strata*`, `llama-server*`, core Windows processes).
+
+### Optional One-Time Elevated Standby Purge Helper
+
+Because local Windows runners intentionally run with `LeastPrivilege` (so CLI logins and `computer-use` work), purging the Windows Standby Page List (`SeProfileSingleProcessPrivilege`) is skipped unless an elevated helper is installed. Working-set trimming and idle-app cleanup still run normally without it.
+
+To enable full standby-RAM purging without elevating the runner itself, run **`--install-ram-helper` once from an elevated (Administrator) PowerShell**:
+
+```powershell
+# Run once in an Administrator PowerShell:
+.\agentmesh-runner-win32-x64.exe --install-ram-helper
+
+# Check helper task status (works from a normal PowerShell):
+.\agentmesh-runner-win32-x64.exe --ram-helper-status
+
+# Remove the helper task later (from an Administrator PowerShell):
+.\agentmesh-runner-win32-x64.exe --uninstall-ram-helper
+```
+
+How it works:
+
+- Registers an on-demand Windows Task Scheduler task named **`AgentMeshRamPurgeHelper`** running as `NT AUTHORITY\SYSTEM` (`HighestAvailable`) with no triggers.
+- Strictly scoped: the task only executes `"<runner.exe>" --purge-standby-ram`, which accepts no user arguments and only enables `SeProfileSingleProcessPrivilege` to flush the Modified Page List and purge the Standby Page List.
+- Grants `Authenticated Users` Read+Execute permission on the task so the non-elevated runner can trigger it on demand during **Clear RAM** with no UAC prompts.
+- If the helper is not installed, **Clear RAM** succeeds and surfaces a concise warning pointing to `--install-ram-helper`.

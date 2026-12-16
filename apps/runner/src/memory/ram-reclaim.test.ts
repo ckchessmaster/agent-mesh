@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { clearRunnerMemory } from './ram-reclaim.js';
+import { clearRunnerMemory, expandProtectedPids } from './ram-reclaim.js';
 
 describe('clearRunnerMemory', () => {
   it('runs safe Windows working-set trim + standby purge and reports freed MB', async () => {
@@ -62,6 +62,7 @@ describe('clearRunnerMemory', () => {
       mode: 'safe',
       platform: 'win32',
       execImpl,
+      isRamHelperInstalledImpl: async () => false,
       getFreeMemBytesImpl: () => 8 * 1024 * 1024 * 1024,
       getTotalMemBytesImpl: () => 32 * 1024 * 1024 * 1024,
     });
@@ -70,9 +71,136 @@ describe('clearRunnerMemory', () => {
     expect(result.actions).toContain('Trimmed working sets for 15 process(es)');
     expect(result.warnings.length).toBe(1);
     expect(result.warnings[0]).toContain('SeProfileSingleProcessPrivilege');
+    expect(result.warnings[0]).toContain('--install-ram-helper');
   });
 
-  it('runs aggressive Windows reclaim: unloads Strata, closes idle apps, shuts down WSL, and trims', async () => {
+  it('triggers the elevated Windows standby-purge helper when unprivileged and helper is installed', async () => {
+    const execImpl = vi.fn(async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: JSON.stringify({
+        trimmedCount: 18,
+        privilegeOk: false,
+        modifiedFlushed: false,
+        standbyPurged: false,
+      }),
+      stderr: '',
+      timedOut: false,
+      aborted: false,
+    }));
+    const triggerRamHelperImpl = vi.fn(async () => ({ ok: true }));
+
+    const result = await clearRunnerMemory({
+      mode: 'safe',
+      platform: 'win32',
+      execImpl,
+      isRamHelperInstalledImpl: async () => true,
+      triggerRamHelperImpl,
+      getFreeMemBytesImpl: () => 12 * 1024 * 1024 * 1024,
+      getTotalMemBytesImpl: () => 64 * 1024 * 1024 * 1024,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(triggerRamHelperImpl).toHaveBeenCalledTimes(1);
+    expect(result.actions).toContain('Purged Windows Standby Page List via elevated helper task');
+    expect(result.warnings).toEqual([]);
+  });
+
+  it('warns cleanly when the installed Windows helper task fails to purge', async () => {
+    const execImpl = vi.fn(async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: JSON.stringify({
+        trimmedCount: 9,
+        privilegeOk: false,
+        modifiedFlushed: false,
+        standbyPurged: false,
+      }),
+      stderr: '',
+      timedOut: false,
+      aborted: false,
+    }));
+
+    const result = await clearRunnerMemory({
+      mode: 'safe',
+      platform: 'win32',
+      execImpl,
+      isRamHelperInstalledImpl: async () => true,
+      triggerRamHelperImpl: async () => ({ ok: false, error: 'access denied' }),
+      getFreeMemBytesImpl: () => 8 * 1024 * 1024 * 1024,
+      getTotalMemBytesImpl: () => 32 * 1024 * 1024 * 1024,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain('access denied');
+  });
+
+  it('never unloads Strata by default in aggressive mode and embeds protected PIDs + process trees', async () => {
+    let freeBytes = 6 * 1024 * 1024 * 1024;
+    const onUnloadStrata = vi.fn(async () => true);
+    const seenScripts: string[] = [];
+    const execImpl = vi.fn(async (cmd: string, args: readonly string[]) => {
+      if (cmd === 'wsl.exe') {
+        freeBytes += 4 * 1024 * 1024 * 1024;
+        return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+      }
+      const script = args[args.length - 1] ?? '';
+      seenScripts.push(script);
+      if (script.includes('Stop-Process')) {
+        freeBytes += 2 * 1024 * 1024 * 1024;
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: JSON.stringify({ closed: ['chrome', 'discord'] }),
+          stderr: '',
+          timedOut: false,
+          aborted: false,
+        };
+      }
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: JSON.stringify({
+          trimmedCount: 20,
+          privilegeOk: true,
+          modifiedFlushed: true,
+          standbyPurged: true,
+        }),
+        stderr: '',
+        timedOut: false,
+        aborted: false,
+      };
+    });
+
+    const result = await clearRunnerMemory({
+      platform: 'win32',
+      protectedPids: [4242, 9999],
+      protectedSelfPids: [1111],
+      onUnloadStrata,
+      execImpl,
+      getFreeMemBytesImpl: () => freeBytes,
+      getTotalMemBytesImpl: () => 64 * 1024 * 1024 * 1024,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.mode).toBe('aggressive');
+    expect(result.strataUnloaded).toBe(false);
+    expect(onUnloadStrata).not.toHaveBeenCalled();
+    expect(result.closedProcesses).toEqual(['chrome', 'discord', 'wsl']);
+    expect(result.freedMb).toBe(6144);
+    expect(seenScripts.length).toBe(2);
+    for (const script of seenScripts) {
+      expect(script).toContain('4242');
+      expect(script).toContain('9999');
+      expect(script).toContain('$protectedSelf = @(1111)');
+      expect(script).toContain("'polystrata'");
+      expect(script).toContain("'llama-server'");
+      expect(script).toContain("'agentmesh-runner'");
+    }
+  });
+
+  it('honors explicit legacy unloadStrata: true when callback is provided', async () => {
     let freeBytes = 6 * 1024 * 1024 * 1024;
     const onUnloadStrata = vi.fn(async () => {
       freeBytes += 8 * 1024 * 1024 * 1024;
@@ -112,6 +240,7 @@ describe('clearRunnerMemory', () => {
 
     const result = await clearRunnerMemory({
       mode: 'aggressive',
+      unloadStrata: true,
       platform: 'win32',
       onUnloadStrata,
       execImpl,
@@ -152,5 +281,29 @@ describe('clearRunnerMemory', () => {
     expect(result.ok).toBe(true);
     expect(result.actions).toContain('Flushed filesystem buffers (sync)');
     expect(result.warnings[0]).toContain('EACCES');
+  });
+
+  it('expands POSIX protected PIDs to full descendant trees and critical names without expanding self-only parent PIDs', () => {
+    const rows = [
+      { pid: 1, ppid: 0, comm: 'systemd' },
+      { pid: 50, ppid: 1, comm: 'chrome' },
+      { pid: 100, ppid: 1, comm: 'python3' }, // Strata server.py
+      { pid: 101, ppid: 100, comm: 'llama-server' }, // Strata child worker
+      { pid: 102, ppid: 101, comm: 'cuda-worker' }, // Grandchild worker
+      { pid: 200, ppid: 1, comm: '/usr/local/bin/agentmesh-runner' },
+      { pid: 201, ppid: 200, comm: 'copilot' }, // Active turn child
+      { pid: 300, ppid: 1, comm: 'discord' },
+    ];
+
+    const protectedSet = expandProtectedPids([100, 200], rows, [1]);
+    expect(protectedSet.has(1)).toBe(true); // protectedSelfPid
+    expect(protectedSet.has(100)).toBe(true);
+    expect(protectedSet.has(101)).toBe(true);
+    expect(protectedSet.has(102)).toBe(true); // grandchild of Strata
+    expect(protectedSet.has(200)).toBe(true);
+    expect(protectedSet.has(201)).toBe(true); // child of runner
+    // Unrelated siblings under PID 1 must NOT be protected just because PID 1 was in protectedSelfPids
+    expect(protectedSet.has(50)).toBe(false);
+    expect(protectedSet.has(300)).toBe(false);
   });
 });

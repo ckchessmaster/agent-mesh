@@ -105,7 +105,16 @@ export interface StrataManagerOptions {
   readDirImpl?: (dirPath: string) => Promise<string[]>;
   getNetworkInterfacesImpl?: () => ReturnType<typeof os.networkInterfaces>;
   getFreeMemBytesImpl?: () => number;
-  clearMemoryImpl?: (options?: { mode?: 'safe' | 'aggressive' }) => Promise<ClearMemoryResult>;
+  clearMemoryImpl?: (options?: {
+    mode?: 'safe' | 'aggressive';
+    protectedPids?: readonly number[];
+  }) => Promise<ClearMemoryResult>;
+  /**
+   * Optional provider of fleet-wide protected PIDs (all Strata instances on
+   * this machine). Passed into pre-start auto-reclaim so it never trims
+   * another running Strata instance.
+   */
+  protectedPidsProvider?: () => readonly number[] | Promise<readonly number[]>;
   onStatusChange?: (status: RunnerStrataStatus) => void;
   onJobProgress?: (instanceId: string, job: StrataInstallJobStatus) => void;
   logger?: StrataManagerLogger;
@@ -495,7 +504,16 @@ export class StrataManager {
   private readonly readDirImpl: (dirPath: string) => Promise<string[]>;
   private readonly getNetworkInterfacesImpl: () => ReturnType<typeof os.networkInterfaces>;
   private readonly getFreeMemBytesImpl: () => number;
-  private readonly clearMemoryImpl: (options?: { mode?: 'safe' | 'aggressive' }) => Promise<ClearMemoryResult>;
+  private readonly clearMemoryImpl: (options?: {
+    mode?: 'safe' | 'aggressive';
+    protectedPids?: readonly number[];
+  }) => Promise<ClearMemoryResult>;
+  /**
+   * Supplies fleet-wide protected PIDs so auto-reclaim never trims other
+   * Strata instances. Late-bindable via `setProtectedPidsProvider()` (the
+   * fleet manager is constructed after the primary manager it protects).
+   */
+  private protectedPidsProvider?: () => readonly number[] | Promise<readonly number[]>;
   private readonly onStatusChange?: (status: RunnerStrataStatus) => void;
   private readonly onJobProgress?: (instanceId: string, job: StrataInstallJobStatus) => void;
   private readonly logger: StrataManagerLogger;
@@ -546,13 +564,21 @@ export class StrataManager {
     this.getFreeMemBytesImpl = options.getFreeMemBytesImpl ?? os.freemem;
     this.clearMemoryImpl =
       options.clearMemoryImpl ??
-      ((opts) =>
+      (async (opts) =>
         clearRunnerMemory({
           mode: opts?.mode ?? 'safe',
+          // Always protect this instance (plus fleet-wide PIDs from the
+          // provider) from working-set trimming.
+          protectedPids: [
+            ...(await this.getProtectedPids()),
+            ...(opts?.protectedPids ?? []),
+            ...((await this.protectedPidsProvider?.()) ?? []),
+          ],
           platform: this.platform,
           execImpl: this.execImpl,
           getFreeMemBytesImpl: this.getFreeMemBytesImpl,
         }));
+    this.protectedPidsProvider = options.protectedPidsProvider;
     this.onStatusChange = options.onStatusChange;
     this.onJobProgress = options.onJobProgress;
     this.logger = options.logger ?? defaultLogger;
@@ -836,6 +862,41 @@ export class StrataManager {
 
   private async writePidState(state: PolyStrataPidState): Promise<void> {
     await this.writeFileImpl(this.pidStatePath, `${JSON.stringify(state, null, 2)}\n`);
+  }
+
+  /**
+   * Late-binds the fleet-wide protected-PID provider (the primary manager is
+   * constructed before the fleet manager that owns it).
+   */
+  setProtectedPidsProvider(provider: () => readonly number[] | Promise<readonly number[]>): void {
+    this.protectedPidsProvider = provider;
+  }
+
+  /**
+   * PIDs that must never be trimmed or terminated by RAM reclaim: the
+   * persisted server.py PID (when alive) plus any processes currently
+   * listening on this instance's port (covers respawned servers whose PID
+   * state is stale, e.g. llama-server workers re-binding the port).
+   */
+  async getProtectedPids(): Promise<number[]> {
+    const pids = new Set<number>();
+    const pidState = await this.readPidState().catch(() => null);
+    if (pidState) {
+      pids.add(pidState.pid);
+      const listening = await this.findListeningPids(pidState.port).catch(() => []);
+      for (const pid of listening) pids.add(pid);
+    } else {
+      // No live PID state, but a server may still hold the configured/default port.
+      const port =
+        this.config.strata.port ??
+        this.lastStatus?.port ??
+        (this.instanceId === 'default' ? DEFAULT_STRATA_PORT : undefined);
+      if (port) {
+        const listening = await this.findListeningPids(port).catch(() => []);
+        for (const pid of listening) pids.add(pid);
+      }
+    }
+    return Array.from(pids);
   }
 
   private async discoverInstalledConfigs(): Promise<

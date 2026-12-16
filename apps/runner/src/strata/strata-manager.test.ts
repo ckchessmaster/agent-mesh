@@ -707,4 +707,39 @@ describe('StrataManager (Managed PolyStrata)', () => {
     expect(outcomeHigh.ok).toBe(true);
     expect(clearMemoryHigh).not.toHaveBeenCalled();
   });
+
+  it('collects persisted + listening PIDs via getProtectedPids and passes fleet-wide protectedPids during auto-reclaim', async () => {
+    const alivePids = new Set<number>([4242]);
+    const fx = makeFixtures({
+      platform: 'win32',
+      freeMemBytes: 4 * 1024 * 1024 * 1024, // triggers pre-start auto-reclaim
+      netstatStdout: '  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       5150\r\n',
+      alivePids,
+      files: {
+        'C:\\AgentMesh\\.state\\polystrata-server-default.json': JSON.stringify({
+          pid: 4242,
+          port: 8080,
+          model: 'qwen3.6-35b-a3b-iq4_xs',
+          startedAt: '2026-12-16T00:00:00.000Z',
+          configPath: '',
+          overlayPath: '',
+        }),
+      },
+    });
+    fx.manager.setProtectedPidsProvider(() => [7777, 8888]);
+
+    const protectedPids = await fx.manager.getProtectedPids();
+    expect(protectedPids).toEqual(expect.arrayContaining([4242, 5150]));
+
+    await fx.manager.control('start');
+    const powershellReclaim = fx.execCalls.find(
+      (call) => call.command === 'powershell.exe' && call.args.at(-1)?.includes('EmptyWorkingSet'),
+    );
+    expect(powershellReclaim).toBeDefined();
+    const script = powershellReclaim?.args.at(-1) ?? '';
+    expect(script).toContain('4242');
+    expect(script).toContain('5150');
+    expect(script).toContain('7777');
+    expect(script).toContain('8888');
+  });
 });

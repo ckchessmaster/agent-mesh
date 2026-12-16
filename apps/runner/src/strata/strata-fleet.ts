@@ -156,6 +156,9 @@ export class StrataFleetManager {
               },
             },
             instanceId: instance.instanceId,
+            // Pre-start auto-reclaim must never trim another running Strata
+            // instance, so extra managers protect the whole fleet.
+            protectedPidsProvider: () => this.getProtectedPids(),
             ...(this.execImpl ? { execImpl: this.execImpl } : {}),
             ...(this.onJobProgress ? { onJobProgress: this.onJobProgress } : {}),
             ...(this.logger ? { logger: this.logger } : {}),
@@ -171,6 +174,21 @@ export class StrataFleetManager {
       }
     }
     return [this.primaryManager, ...Array.from(this.extraManagers.values())];
+  }
+
+  /**
+   * Union of protected PIDs across every fleet instance (persisted server.py
+   * PIDs + active listening-port PIDs). Used to keep RAM reclaim from
+   * trimming or killing any running Strata instance.
+   */
+  async getProtectedPids(): Promise<number[]> {
+    const managers = await this.listManagers().catch(() => []);
+    const pids = new Set<number>();
+    for (const manager of managers) {
+      const instancePids = await manager.getProtectedPids().catch(() => []);
+      for (const pid of instancePids) pids.add(pid);
+    }
+    return Array.from(pids);
   }
 
   getManager(instanceId: string | undefined): StrataManager {

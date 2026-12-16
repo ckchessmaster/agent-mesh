@@ -1161,7 +1161,8 @@ export class ApiClient {
 
   clearRunnerMemory(
     runnerId: string,
-    input: ClearMemoryInput = { mode: 'safe' },
+    // Omitted mode defaults to the unified deep Clear RAM reclaim server-side.
+    input: ClearMemoryInput = {},
   ): Promise<ClearRunnerMemoryResponse> {
     return this.request<ClearRunnerMemoryResponse>(
       `/api/runners/${encodeURIComponent(runnerId)}/clear-memory`,
