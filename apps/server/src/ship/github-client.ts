@@ -43,9 +43,31 @@ export type MergePullRequestResult =
       message: string;
     }
   | {
+      outcome: 'branch_behind';
+      status: number;
+      message: string;
+    }
+  | {
       outcome: 'checks_in_progress';
       status: number;
       message: string;
+    }
+  | {
+      outcome: 'merge_conflict';
+      status: number;
+      message: string;
+    }
+  | {
+      outcome: 'failed';
+      status: number;
+      message: string;
+    };
+
+export type UpdatePullRequestBranchResult =
+  | {
+      outcome: 'updated';
+      message: string;
+      url?: string;
     }
   | {
       outcome: 'merge_conflict';
@@ -211,8 +233,20 @@ function extractJobId(detailsUrl: string | null, rawId: unknown): number | undef
 function classifyMergeError(
   status: number,
   message: string,
-): 'checks_in_progress' | 'merge_conflict' | 'failed' {
+): 'branch_behind' | 'checks_in_progress' | 'merge_conflict' | 'failed' {
   const lower = message.toLowerCase();
+
+  if (
+    (status === 405 || status === 422) &&
+    (lower.includes('out of date') ||
+      lower.includes('out-of-date') ||
+      lower.includes('must be up to date') ||
+      lower.includes('not up to date') ||
+      lower.includes('branch is behind') ||
+      lower.includes('base branch was modified'))
+  ) {
+    return 'branch_behind';
+  }
 
   // Preserve v2 fix: GitHub returns HTTP 405 while required status checks are still running/pending
   if (
@@ -470,6 +504,66 @@ export class GitHubClient {
     const classification = classifyMergeError(res.status, message);
     return {
       outcome: classification,
+      status: res.status,
+      message,
+    };
+  }
+
+  async updatePullRequestBranch(
+    owner: string,
+    repo: string,
+    prNumber: number,
+    expectedHeadSha?: string,
+  ): Promise<UpdatePullRequestBranchResult> {
+    const body = expectedHeadSha ? { expected_head_sha: expectedHeadSha } : {};
+
+    const res = await this.fetchFn(
+      `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${prNumber}/update-branch`,
+      {
+        method: 'PUT',
+        headers: this.buildHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(body),
+      },
+    );
+
+    const text = await res.text();
+    let parsed: { message?: string; url?: string } = {};
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text) as { message?: string; url?: string };
+      } catch {
+        parsed = { message: text };
+      }
+    }
+
+    const message =
+      parsed.message ?? (res.ok ? 'Updating pull request branch.' : `HTTP ${res.status}`);
+
+    if (res.ok) {
+      return {
+        outcome: 'updated',
+        message,
+        ...(parsed.url ? { url: parsed.url } : {}),
+      };
+    }
+
+    const lower = message.toLowerCase();
+    if (
+      res.status === 409 ||
+      (res.status === 422 &&
+        (lower.includes('conflict') ||
+          lower.includes('cannot be merged') ||
+          lower.includes('unable to merge')))
+    ) {
+      return {
+        outcome: 'merge_conflict',
+        status: res.status,
+        message,
+      };
+    }
+
+    return {
+      outcome: 'failed',
       status: res.status,
       message,
     };

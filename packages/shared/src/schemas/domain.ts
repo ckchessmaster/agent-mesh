@@ -256,6 +256,10 @@ export const ShipPipelineDetailsSchema = z.object({
   releaseWorkflowRuns: z.array(ShipWorkflowRunSchema).default([]),
   releasePublished: z.boolean().default(false),
   releaseDraft: z.boolean().default(false),
+  branchUpdateAttempts: z.number().int().min(0).optional(),
+  branchUpdatedFromSha: z.string().nullable().optional(),
+  branchUpdatedAt: z.string().nullable().optional(),
+  mergeDeferredSince: z.string().nullable().optional(),
   updatedAt: z.string().nullable().optional(),
 });
 export type ShipPipelineDetails = z.infer<typeof ShipPipelineDetailsSchema>;
