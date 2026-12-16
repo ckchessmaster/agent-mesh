@@ -100,7 +100,13 @@ function extractChunkText(content: unknown): string {
   return asString(rec.text) ?? asString(rec.content) ?? '';
 }
 
-const READ_ONLY_ACP_TOOL_KINDS = new Set(['read', 'search', 'think', 'fetch']);
+const PLAN_MODE_ALLOWED_ACP_TOOL_KINDS = new Set([
+  'read',
+  'search',
+  'think',
+  'fetch',
+  'execute',
+]);
 const MAX_TOOL_ERROR_SUMMARY_CHARS = 500;
 
 function summarizeErrorText(raw: string): string | undefined {
@@ -160,7 +166,7 @@ export function selectPermissionOutcome(
 
   const toolCallRec = asRecord(params?.toolCall);
   const toolKind = asString(toolCallRec?.kind)?.trim().toLowerCase();
-  if (toolKind && READ_ONLY_ACP_TOOL_KINDS.has(toolKind)) {
+  if (toolKind && PLAN_MODE_ALLOWED_ACP_TOOL_KINDS.has(toolKind)) {
     const allowPreferred =
       parsedOptions.find((o) => o.kind === 'allow_once') ??
       parsedOptions.find((o) => o.kind === 'allow_always') ??
@@ -280,6 +286,57 @@ async function applyAcpModelConfig(
       value: trimmedModel,
     });
   }
+}
+
+export function resolveAcpModeId(sessionResult: JsonRecord | null, autopilot: boolean): string {
+  const modesRec = asRecord(sessionResult?.modes);
+  const availableModes = Array.isArray(modesRec?.availableModes)
+    ? modesRec.availableModes
+        .map((m) => {
+          const rec = asRecord(m);
+          return asNonEmptyString(rec?.id) ?? asNonEmptyString(rec?.modeId);
+        })
+        .filter((v): v is string => Boolean(v))
+    : [];
+
+  let advertisedModes = availableModes;
+  if (advertisedModes.length === 0) {
+    const configOptions = Array.isArray(sessionResult?.configOptions)
+      ? sessionResult.configOptions
+          .map((o) => asRecord(o))
+          .filter((o): o is JsonRecord => o !== null)
+      : [];
+    const modeConfig = configOptions.find((o) => o.id === 'mode');
+    if (Array.isArray(modeConfig?.options)) {
+      advertisedModes = modeConfig.options
+        .map((opt) => asNonEmptyString(asRecord(opt)?.value))
+        .filter((v): v is string => Boolean(v));
+    }
+  }
+
+  if (!autopilot) {
+    if (advertisedModes.length === 0 || advertisedModes.includes('plan')) {
+      return 'plan';
+    }
+    if (advertisedModes.includes('default')) {
+      return 'default';
+    }
+    return advertisedModes[0]!;
+  }
+
+  if (advertisedModes.length === 0) {
+    return 'accept-edits';
+  }
+  if (advertisedModes.includes('auto')) {
+    return 'auto';
+  }
+  if (advertisedModes.includes('accept-edits')) {
+    return 'accept-edits';
+  }
+  if (advertisedModes.includes('default')) {
+    return 'default';
+  }
+  return advertisedModes[0]!;
 }
 
 export async function executeAgyAcpTurn(
@@ -707,10 +764,28 @@ export async function executeAgyAcpTurn(
       throw new Error('agy acp did not return a sessionId');
     }
 
-    await sendRequest('session/set_mode', {
-      sessionId,
-      modeId: isAutopilotMode(request.mode) ? 'auto' : 'plan',
-    });
+    const autopilot = isAutopilotMode(request.mode);
+    const resolvedModeId = resolveAcpModeId(sessionRec, autopilot);
+    try {
+      await sendRequest('session/set_mode', {
+        sessionId,
+        modeId: resolvedModeId,
+      });
+    } catch (modeErr) {
+      const modeErrMsg = modeErr instanceof Error ? modeErr.message : String(modeErr);
+      if (
+        autopilot &&
+        resolvedModeId === 'auto' &&
+        /auto\s*mode|sandbox|not available/i.test(modeErrMsg)
+      ) {
+        await sendRequest('session/set_mode', {
+          sessionId,
+          modeId: 'accept-edits',
+        });
+      } else {
+        throw modeErr;
+      }
+    }
 
     await applyAcpModelConfig(sendRequest, sessionId, request.model, sessionRec);
 

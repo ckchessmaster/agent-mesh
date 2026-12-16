@@ -646,7 +646,7 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       baseEnv: {},
     });
     expect(autopilotInv.args).toContain('--mode');
-    expect(autopilotInv.args).toContain('auto');
+    expect(autopilotInv.args).toContain('accept-edits');
     expect(autopilotInv.args).toContain('--dangerously-skip-permissions');
 
     const stubAgy = await writeStubCli(
@@ -1253,6 +1253,18 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       expect(agyPlan.args).toContain('--dangerously-skip-permissions');
       expect(agyPlan.args).not.toContain('accept-edits');
     }
+
+    const agyAutopilot = await executor.getAdapter('agy').buildInvocation({
+      request: makeTurnRequest(worktreeDir, { harness: 'agy', mode: 'autopilot' }),
+      prompt: 'Implement',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+    expect(agyAutopilot.args).toContain('--mode');
+    expect(agyAutopilot.args).toContain('accept-edits');
+    expect(agyAutopilot.args).toContain('--dangerously-skip-permissions');
+    expect(agyAutopilot.args).not.toContain('auto');
 
     const codexAutopilotDefault = await executor.getAdapter('codex').buildInvocation({
       request: makeTurnRequest(worktreeDir, {
@@ -3308,8 +3320,13 @@ process.exit(1);
       });
       expect(longInv.stdin).toBe(longPrompt);
       expect(longInv.args).not.toContain(longPrompt);
-      if (harness === 'copilot' || harness === 'agy') {
+      if (harness === 'copilot') {
         expect(longInv.args).not.toContain('-p');
+      } else if (harness === 'agy') {
+        expect(longInv.args).not.toContain('-p');
+        expect(longInv.args).toContain('--print');
+        expect(longInv.args).toContain('--output-format');
+        expect(longInv.args).toContain('stream-json');
       } else if (harness === 'claude') {
         expect(longInv.args).toContain('-p');
       } else if (harness === 'codex') {
