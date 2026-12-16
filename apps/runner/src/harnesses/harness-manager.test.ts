@@ -355,4 +355,199 @@ describe('HarnessManager', () => {
     await manager.syncNow({ mode: 'update_all', force: false });
     expect(updated).toEqual(['agy:update', 'copilot:update', 'claude:update', 'codex:update']);
   });
+
+  it('acknowledges startSync immediately while installations run in background', async () => {
+    const stateRoot = await makeTempStateRoot();
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => {
+      releaseInstall = resolve;
+    });
+    const caps: RunnerCapability[] = [
+      { harness: 'agy', available: false },
+      { harness: 'copilot', available: true },
+      { harness: 'claude', available: true },
+      { harness: 'codex', available: true },
+    ];
+    const states: string[] = [];
+
+    const manager = new HarnessManager({
+      stateRoot,
+      enabled: true,
+      updateIntervalHours: 24,
+      startupDelayMs: 0,
+      syncTimeoutMs: 60_000,
+      agentExecution: true,
+      labels: [],
+      allowDbCompanions: false,
+      platform: 'linux',
+      homeDir: stateRoot,
+      getActiveTurnCount: () => 0,
+      getCapabilities: () => caps,
+      refreshCapabilities: async () => caps,
+      getSyncedCompanions: () => [],
+      isCompanionPermitted: () => true,
+      syncCliAuthStateImpl: async () => undefined,
+      onStatusChange: (status) => {
+        states.push(status.state);
+      },
+      installHarnessImpl: async () => {
+        await installGate;
+        return { ok: true, method: 'native', exitCode: 0, output: 'ok' };
+      },
+    });
+
+    const outcome = await manager.startSync({ mode: 'ensure_missing', force: false });
+    expect(outcome.ok).toBe(true);
+    expect(outcome.accepted).toBe(true);
+    expect(outcome.deferred).toBe(false);
+    expect(outcome.status.state).toBe('running');
+
+    releaseInstall();
+    await vi.waitFor(() => {
+      expect(manager.getStatus().state).toBe('idle');
+    });
+    expect(states).toContain('running');
+    expect(states.at(-1)).toBe('idle');
+  });
+
+  it('does not let ensure_missing lastCheckedAt suppress periodic update_all for pre-installed CLIs and awaits resetReachabilityBackoff before disk load', async () => {
+    const stateRoot = await makeTempStateRoot();
+    let nowMs = Date.parse('2026-12-16T00:00:00.000Z');
+    const preInstalledCaps: RunnerCapability[] = [
+      { harness: 'agy', available: true },
+      { harness: 'copilot', available: true },
+      { harness: 'claude', available: true },
+      { harness: 'codex', available: true },
+    ];
+    const companions: CompanionProbeSpec[] = [
+      {
+        id: 'comp-aip',
+        name: 'aip',
+        binary: 'aip',
+        installCommand: 'curl -fsSL https://aip.internal/install.sh | bash',
+        stateDirs: [],
+      },
+    ];
+    const updatedHarnesses: string[] = [];
+    let aipCalls = 0;
+
+    // Seed persisted unreachable backoff on disk
+    const initial = new HarnessManager({
+      stateRoot,
+      enabled: true,
+      updateIntervalHours: 24,
+      startupDelayMs: 0,
+      syncTimeoutMs: 60_000,
+      agentExecution: true,
+      labels: [],
+      allowDbCompanions: true,
+      platform: 'linux',
+      homeDir: stateRoot,
+      now: () => nowMs,
+      getActiveTurnCount: () => 0,
+      getCapabilities: () => preInstalledCaps,
+      refreshCapabilities: async () => preInstalledCaps,
+      getSyncedCompanions: () => companions,
+      isCompanionPermitted: () => true,
+      isCompanionBinaryAvailableImpl: async () => false,
+      installCompanionImpl: async () => {
+        aipCalls += 1;
+        return { ok: false, unreachable: true, exitCode: 6, output: '', error: 'DNS failed' };
+      },
+    });
+    await initial.syncNow({ mode: 'ensure_missing', force: false });
+    expect(aipCalls).toBe(1);
+
+    // Simulate reconnect on a fresh manager: ensure_missing runs first, then periodic check runs
+    nowMs += 10 * 60 * 1000;
+    const reconnected = new HarnessManager({
+      stateRoot,
+      enabled: true,
+      updateIntervalHours: 24,
+      startupDelayMs: 0,
+      syncTimeoutMs: 60_000,
+      agentExecution: true,
+      labels: [],
+      allowDbCompanions: true,
+      platform: 'linux',
+      homeDir: stateRoot,
+      now: () => nowMs,
+      getActiveTurnCount: () => 0,
+      getCapabilities: () => preInstalledCaps,
+      refreshCapabilities: async () => preInstalledCaps,
+      getSyncedCompanions: () => companions,
+      isCompanionPermitted: () => true,
+      isCompanionBinaryAvailableImpl: async () => false,
+      syncCliAuthStateImpl: async () => undefined,
+      installHarnessImpl: async (opts) => {
+        updatedHarnesses.push(opts.harness);
+        return { ok: true, method: 'npm', exitCode: 0, output: 'ok' };
+      },
+      installCompanionImpl: async () => {
+        aipCalls += 1;
+        return { ok: true, exitCode: 0, output: 'ok' };
+      },
+    });
+
+    // Call resetReachabilityBackoff BEFORE ensureStateLoaded has loaded disk state
+    const resetPromise = reconnected.resetReachabilityBackoff();
+    await reconnected.syncNow({ mode: 'ensure_missing', force: false });
+    await resetPromise;
+    // Persisted backoff was cleared so aip retried immediately!
+    expect(aipCalls).toBe(2);
+
+    // Even though ensure_missing just checked all 4 pre-installed CLIs, none have lastUpdatedAt yet,
+    // so update_all (non-forced) still updates them rather than resetting the 24h clock.
+    await reconnected.syncNow({ mode: 'update_all', force: false });
+    expect(updatedHarnesses).toEqual(['agy', 'copilot', 'claude', 'codex']);
+  });
+
+  it('isolates thrown installer errors (e.g. invalid version pin) without leaving runState stuck in running', async () => {
+    const stateRoot = await makeTempStateRoot();
+    const caps: RunnerCapability[] = [
+      { harness: 'agy', available: false },
+      { harness: 'copilot', available: true },
+      { harness: 'claude', available: false },
+      { harness: 'codex', available: true },
+    ];
+    const warnings: string[] = [];
+
+    const manager = new HarnessManager({
+      stateRoot,
+      enabled: true,
+      updateIntervalHours: 24,
+      startupDelayMs: 0,
+      syncTimeoutMs: 60_000,
+      versionPins: { claude: '^2.0.0' },
+      agentExecution: true,
+      labels: [],
+      allowDbCompanions: false,
+      platform: 'linux',
+      homeDir: stateRoot,
+      getActiveTurnCount: () => 0,
+      getCapabilities: () => caps,
+      refreshCapabilities: async () => caps,
+      getSyncedCompanions: () => [],
+      isCompanionPermitted: () => true,
+      syncCliAuthStateImpl: async () => undefined,
+      logger: { warn: (msg) => warnings.push(msg) },
+      installHarnessImpl: async (opts) => {
+        if (opts.versionPin && !/^[a-zA-Z0-9._+-]+$/.test(opts.versionPin)) {
+          throw new Error(`Invalid harness version pin "${opts.versionPin}"`);
+        }
+        return { ok: true, method: 'native', exitCode: 0, output: 'ok' };
+      },
+    });
+
+    const outcome = await manager.syncNow({ mode: 'ensure_missing', force: false });
+    expect(outcome.ok).toBe(false);
+    expect(outcome.status.state).toBe('idle');
+    expect(outcome.status.currentTarget).toBeNull();
+    expect(outcome.status.items.find((i) => i.id === 'agy')?.state).toBe('up_to_date');
+    expect(outcome.status.items.find((i) => i.id === 'claude')?.state).toBe('failed');
+    expect(outcome.status.items.find((i) => i.id === 'claude')?.detail).toContain(
+      'Invalid harness version pin',
+    );
+    expect(warnings).toEqual([]);
+  });
 });

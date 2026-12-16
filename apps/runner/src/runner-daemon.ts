@@ -686,7 +686,7 @@ export class RunnerDaemon {
       buildHeartbeat: () => this.buildHeartbeatMessage(),
       onMessage: (message) => this.handleServerMessage(message),
       onConnected: () => {
-        this.harnessManager.resetReachabilityBackoff();
+        void this.harnessManager.resetReachabilityBackoff().catch(() => undefined);
         this.harnessManager.scheduleStartupSync();
         options.onConnected?.();
       },
@@ -2685,7 +2685,7 @@ export class RunnerDaemon {
     message: ServerSyncHarnessesMessage,
   ): Promise<void> {
     try {
-      const outcome = await this.harnessManager.syncNow({
+      const outcome = await this.harnessManager.startSync({
         mode: message.mode,
         harnesses: message.harnesses,
         companionIds: message.companionIds,
@@ -2733,7 +2733,7 @@ export class RunnerDaemon {
     const companionIds = message.companions.map((c) => c.id);
     if (companionIds.length > 0) {
       void this.harnessManager
-        .syncNow({
+        .startSync({
           mode: 'ensure_missing',
           companionIds,
           force: false,

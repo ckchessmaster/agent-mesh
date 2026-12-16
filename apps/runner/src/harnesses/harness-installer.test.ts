@@ -71,6 +71,42 @@ describe('detectExistingInstallMethod', () => {
     );
     expect(detectExistingInstallMethod('agy', null, 'linux')).toBe('unknown');
   });
+
+  it('resolves POSIX symlinks pointing into node_modules as npm installs', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'symlink-detect-'));
+    tempDirs.push(tmpRoot);
+
+    const binDir = path.join(tmpRoot, 'bin');
+    const pkgDir = path.join(tmpRoot, 'lib', 'node_modules', '@anthropic-ai', 'claude-code');
+    await fs.mkdir(binDir, { recursive: true });
+    await fs.mkdir(pkgDir, { recursive: true });
+    const targetFile = path.join(pkgDir, 'cli.js');
+    await fs.writeFile(targetFile, '#!/usr/bin/env node\n', 'utf8');
+    const symlinkPath = path.join(binDir, 'claude');
+    await fs.symlink(path.relative(binDir, targetFile), symlinkPath);
+
+    expect(detectExistingInstallMethod('claude', symlinkPath, 'linux')).toBe('npm');
+
+    const calls: Array<{ cmd: string; args: readonly string[] }> = [];
+    const res = await installOrUpdateHarness({
+      harness: 'claude',
+      action: 'update',
+      existingBinaryPath: symlinkPath,
+      platform: 'linux',
+      homeDir: tmpRoot,
+      findExecutableImpl: async (bin) => (bin === 'npm' ? '/usr/local/bin/npm' : null),
+      checkWritableDirImpl: async () => true,
+      execFileImpl: async (cmd, args) => {
+        calls.push({ cmd, args });
+        return { exitCode: 0, stdout: 'updated', stderr: '' };
+      },
+    });
+    expect(res.ok).toBe(true);
+    expect(res.method).toBe('npm');
+    expect(calls).toEqual([
+      { cmd: '/usr/local/bin/npm', args: ['install', '-g', '@anthropic-ai/claude-code@latest'] },
+    ]);
+  });
 });
 
 describe('installOrUpdateHarness', () => {
@@ -316,5 +352,31 @@ describe('cross-platform installCompanion', () => {
 
     expect(res.ok).toBe(false);
     expect(res.unreachable).toBe(true);
+  });
+
+  it('falls back to PowerShell install.ps1 (not bash) when npm claude fails on Windows', async () => {
+    const calls: Array<{ cmd: string; args: readonly string[] }> = [];
+    const res = await installOrUpdateHarness({
+      harness: 'claude',
+      action: 'update',
+      existingBinaryPath: 'C:\\Users\\chris\\AppData\\Roaming\\npm\\claude.cmd',
+      platform: 'win32',
+      homeDir: 'C:\\Users\\chris',
+      findExecutableImpl: async (bin) =>
+        bin === 'npm' ? 'C:\\Program Files\\nodejs\\npm.cmd' : null,
+      execFileImpl: async (cmd, args) => {
+        calls.push({ cmd, args });
+        if (cmd.toLowerCase().includes('npm')) {
+          return { exitCode: 1, stdout: '', stderr: 'npm ERR! code EBUSY' };
+        }
+        return { exitCode: 0, stdout: 'installed via ps1', stderr: '' };
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.method).toBe('native');
+    expect(calls[0]!.cmd).toContain('npm.cmd');
+    expect(calls[1]!.cmd).toBe('powershell.exe');
+    expect(calls[1]!.args.at(-1)).toContain('https://claude.ai/install.ps1');
   });
 });

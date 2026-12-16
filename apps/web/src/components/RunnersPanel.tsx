@@ -583,6 +583,16 @@ export function RunnersPanel({
             ok: false,
             message: `${runner.hostname}: CLI sync failed${res.error ? ` — ${res.error}` : ''}`,
           });
+        } else if (!res.accepted) {
+          setCliSyncNotice({
+            ok: true,
+            message: `${runner.hostname}: ${res.error || 'CLI sync skipped on this runner.'}`,
+          });
+        } else if (res.status?.state === 'running') {
+          setCliSyncNotice({
+            ok: true,
+            message: `${runner.hostname}: CLI sync started in background…`,
+          });
         } else {
           setCliSyncNotice({
             ok: true,
@@ -612,18 +622,26 @@ export function RunnersPanel({
       if (res) {
         const total = res.results.length;
         const deferredCount = res.results.filter((r) => r.deferred).length;
+        const runningCount = res.results.filter(
+          (r) => r.ok && r.accepted && r.status?.state === 'running',
+        ).length;
         const failedCount = res.results.filter((r) => !r.ok).length;
         if (total === 0) {
           setCliSyncNotice({ ok: true, message: 'No agent-capable runners online to update.' });
         } else if (failedCount > 0) {
           setCliSyncNotice({
             ok: false,
-            message: `CLI update: ${total - failedCount}/${total} succeeded, ${failedCount} failed.`,
+            message: `CLI update: ${total - failedCount}/${total} accepted, ${failedCount} failed.`,
           });
-        } else if (deferredCount > 0) {
+        } else if (runningCount > 0 || deferredCount > 0) {
+          const parts: string[] = [];
+          if (runningCount > 0) parts.push(`${runningCount} syncing`);
+          if (deferredCount > 0) parts.push(`${deferredCount} queued (busy)`);
+          const completedCount = total - runningCount - deferredCount;
+          if (completedCount > 0) parts.push(`${completedCount} up to date`);
           setCliSyncNotice({
             ok: true,
-            message: `CLI update: ${total - deferredCount} synced, ${deferredCount} queued (busy).`,
+            message: `CLI update across ${total} runner${total === 1 ? '' : 's'}: ${parts.join(', ')}.`,
           });
         } else {
           setCliSyncNotice({

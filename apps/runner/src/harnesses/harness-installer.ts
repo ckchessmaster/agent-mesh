@@ -36,6 +36,7 @@ export interface InstallHarnessOptions {
   execFileImpl?: ExecFileFn;
   findExecutableImpl?: FindExecutableFn;
   checkWritableDirImpl?: (dir: string) => Promise<boolean>;
+  realpathSyncImpl?: (filePath: string) => string;
 }
 
 export interface InstallHarnessResult {
@@ -193,29 +194,48 @@ export function classifyInstallFailure(
 /**
  * Infers how an existing CLI binary was installed so updates target the same
  * package manager / location instead of creating shadowed duplicates.
+ * Resolves symlinks (e.g. `/usr/local/bin/claude -> ../lib/node_modules/...`)
+ * so npm-installed global CLIs are recognized on POSIX.
  */
 export function detectExistingInstallMethod(
   _harness: HarnessType,
   existingBinaryPath?: string | null,
   platform: NodeJS.Platform = process.platform,
+  realpathSyncImpl: (filePath: string) => string = fsSync.realpathSync,
 ): HarnessInstallMethod {
   const raw = existingBinaryPath?.trim();
   if (!raw) return 'unknown';
 
-  const normalized = raw.replace(/\\/g, '/').toLowerCase();
-  if (
-    normalized.includes('/node_modules/') ||
-    normalized.includes('/appdata/roaming/npm/') ||
-    normalized.includes('/.npm-global/')
-  ) {
-    return 'npm';
+  const candidates = [raw];
+  try {
+    const resolved = realpathSyncImpl(raw);
+    if (resolved && resolved !== raw) {
+      candidates.push(resolved);
+    }
+  } catch {
+    // Path may not exist on disk (e.g. synthetic test paths); inspect raw path.
   }
-  if (
-    platform === 'win32' &&
-    (normalized.includes('/microsoft/winget/') || normalized.includes('/windowsapps/'))
-  ) {
-    return 'winget';
+
+  for (const candidate of candidates) {
+    const normalized = candidate.replace(/\\/g, '/').toLowerCase();
+    if (
+      normalized.includes('/node_modules/') ||
+      normalized.includes('/appdata/roaming/npm/') ||
+      normalized.includes('/.npm-global/')
+    ) {
+      return 'npm';
+    }
   }
+
+  if (platform === 'win32') {
+    for (const candidate of candidates) {
+      const normalized = candidate.replace(/\\/g, '/').toLowerCase();
+      if (normalized.includes('/microsoft/winget/') || normalized.includes('/windowsapps/')) {
+        return 'winget';
+      }
+    }
+  }
+
   return 'native';
 }
 
@@ -345,6 +365,30 @@ async function runBashCommand(
   return buildFailureResult(method, res, `Installer exited with code ${res.exitCode}`);
 }
 
+async function runNativeClaudeInstaller(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  execFileImpl: ExecFileFn,
+): Promise<InstallHarnessResult> {
+  if (platform === 'win32') {
+    return runPowerShellCommand(
+      'irm https://claude.ai/install.ps1 | iex',
+      env,
+      timeoutMs,
+      execFileImpl,
+      'native',
+    );
+  }
+  return runBashCommand(
+    'curl -fsSL https://claude.ai/install.sh | bash',
+    env,
+    timeoutMs,
+    execFileImpl,
+    'native',
+  );
+}
+
 async function runWingetCopilot(
   action: 'install' | 'update',
   wingetPath: string,
@@ -405,6 +449,7 @@ export async function installOrUpdateHarness(
     options.harness,
     options.existingBinaryPath,
     platform,
+    options.realpathSyncImpl,
   );
 
   const resolveNpmIfUsable = async (): Promise<string | null> => {
@@ -496,24 +541,12 @@ export async function installOrUpdateHarness(
           result = npmRes;
           break;
         }
-        result = await runBashCommand(
-          'curl -fsSL https://claude.ai/install.sh | bash',
-          env,
-          timeoutMs,
-          execFileImpl,
-          'native',
-        );
+        result = await runNativeClaudeInstaller(platform, env, timeoutMs, execFileImpl);
         break;
       }
 
       if (platform === 'win32') {
-        const nativeRes = await runPowerShellCommand(
-          'irm https://claude.ai/install.ps1 | iex',
-          env,
-          timeoutMs,
-          execFileImpl,
-          'native',
-        );
+        const nativeRes = await runNativeClaudeInstaller(platform, env, timeoutMs, execFileImpl);
         if (!nativeRes.ok && !nativeRes.unreachable && npmPath) {
           result = await runNpmGlobalInstall(
             `@anthropic-ai/claude-code@${versionPin ?? 'latest'}`,
@@ -526,13 +559,7 @@ export async function installOrUpdateHarness(
           result = nativeRes;
         }
       } else {
-        result = await runBashCommand(
-          'curl -fsSL https://claude.ai/install.sh | bash',
-          env,
-          timeoutMs,
-          execFileImpl,
-          'native',
-        );
+        result = await runNativeClaudeInstaller(platform, env, timeoutMs, execFileImpl);
       }
       break;
     }

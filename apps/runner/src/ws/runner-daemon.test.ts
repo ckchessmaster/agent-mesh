@@ -2145,6 +2145,10 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
 
     const installed = new Set<string>();
     const installCalls: Array<{ harness: string; action: string }> = [];
+    let releaseCopilotUpdate!: () => void;
+    const copilotUpdateGate = new Promise<void>((resolve) => {
+      releaseCopilotUpdate = resolve;
+    });
 
     daemon = new RunnerDaemon({
       config,
@@ -2160,6 +2164,9 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       ],
       installHarnessImpl: async (opts) => {
         installCalls.push({ harness: opts.harness, action: opts.action });
+        if (opts.harness === 'copilot' && opts.action === 'update') {
+          await copilotUpdateGate;
+        }
         installed.add(opts.harness);
         return { ok: true, method: 'npm', exitCode: 0, output: 'ok' };
       },
@@ -2169,18 +2176,20 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     const hello = await server.waitForMessage('runner_hello');
     expect(hello.harnessSyncStatus?.enabled).toBe(true);
 
-    // Startup sync automatically installs missing `claude` and publishes capabilities
+    // Startup sync automatically installs missing `claude` and publishes capabilities + idle state
     await vi.waitFor(() => {
       expect(installCalls).toContainEqual({ harness: 'claude', action: 'install' });
       const statusMsg = server.messages.find(
         (m) =>
           m.type === 'harness_sync_status' &&
+          m.status.state === 'idle' &&
           m.capabilities?.some((c) => c.harness === 'claude' && c.available),
       );
       expect(statusMsg).toBeDefined();
     });
 
-    // Server triggers sync_harnesses update_all
+    // Server triggers sync_harnesses update_all: daemon must acknowledge immediately
+    // with accepted: true while copilot update is still blocked on copilotUpdateGate.
     server.sendToLatest({
       type: 'sync_harnesses',
       requestId: 'sync-req-1',
@@ -2194,7 +2203,19 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     );
     expect(syncRes.ok).toBe(true);
     expect(syncRes.accepted).toBe(true);
-    expect(installCalls).toContainEqual({ harness: 'copilot', action: 'update' });
+    expect(syncRes.status.state).toBe('running');
+
+    releaseCopilotUpdate();
+    await vi.waitFor(() => {
+      expect(installCalls).toContainEqual({ harness: 'copilot', action: 'update' });
+      const doneMsg = server.messages.find(
+        (m) =>
+          m.type === 'harness_sync_status' &&
+          m.requestId === 'sync-req-1' &&
+          m.status.state === 'idle',
+      );
+      expect(doneMsg).toBeDefined();
+    });
 
     // Server flips agentExecution to false -> disabled
     server.sendToLatest({

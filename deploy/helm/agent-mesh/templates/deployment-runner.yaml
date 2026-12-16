@@ -76,7 +76,7 @@ spec:
             - name: RUNNER_AUTO_MANAGE_HARNESSES
               value: {{ if eq (toString .Values.runner.harnessManagement.enabled) "false" }}"false"{{ else }}"true"{{ end }}
             - name: RUNNER_HARNESS_UPDATE_INTERVAL_HOURS
-              value: {{ .Values.runner.harnessManagement.updateIntervalHours | default 24 | quote }}
+              value: {{ if kindIs "invalid" .Values.runner.harnessManagement.updateIntervalHours }}"24"{{ else }}{{ .Values.runner.harnessManagement.updateIntervalHours | quote }}{{ end }}
             {{- if .Values.runner.allowedWrapperBinaries }}
             - name: ALLOWED_WRAPPER_BINARIES
               value: {{ .Values.runner.allowedWrapperBinaries | quote }}
