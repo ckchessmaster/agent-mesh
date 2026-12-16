@@ -40,6 +40,7 @@ async function connectTestRunner(
     diskFreeMb?: number;
     selfUpdateSupported?: boolean;
     desktopLocked?: boolean;
+    agentExecution?: boolean;
   },
 ): Promise<ConnectedTestRunner> {
   const ws = new WebSocket(wsUrl, {
@@ -113,6 +114,7 @@ async function connectTestRunner(
         ? { selfUpdateSupported: options.selfUpdateSupported }
         : {}),
       ...(options.desktopLocked !== undefined ? { desktopLocked: options.desktopLocked } : {}),
+      ...(options.agentExecution !== undefined ? { agentExecution: options.agentExecution } : {}),
       timestamp: new Date().toISOString(),
     }),
   );
@@ -2516,5 +2518,165 @@ describe('RunnerHub heartbeat capability refresh and missing_harness diagnostics
     });
     expect(linux.received.some((m) => m.type === 'terminal_open')).toBe(false);
     loginWs.close();
+  });
+
+  it('tracks harness_sync_status capability updates, handles sync_harnesses routes, and propagates agentExecution/labels via sync_runner_state', async () => {
+    const { app, wsUrl } = await startHubApp();
+    const tokenRes = await app.inject({
+      method: 'POST',
+      url: '/api/runner-tokens',
+      headers: { authorization: 'Bearer web-admin-key' },
+      payload: {
+        name: 'sync-test-token',
+        labels: ['tailscale'],
+        agentExecution: true,
+      },
+    });
+    expect(tokenRes.statusCode).toBe(201);
+    const createdToken = tokenRes.json().runnerToken;
+    const rawToken = tokenRes.json().token as string;
+
+    const agentRunner = await connectTestRunner(wsUrl, {
+      secret: rawToken,
+      runnerId: 'agent-runner-1',
+      role: 'pooled',
+      capabilities: [{ harness: 'claude', available: true }],
+    });
+    const gpuOnlyRunner = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'gpu-runner-1',
+      role: 'local',
+      agentExecution: false,
+      capabilities: [],
+    });
+    cleanups.push(() => agentRunner.close(), () => gpuOnlyRunner.close());
+
+    await vi.waitFor(() => {
+      const helloState = agentRunner.received.find((m) => m.type === 'sync_runner_state');
+      expect(helloState).toMatchObject({
+        type: 'sync_runner_state',
+        acceptingWork: true,
+        agentExecution: true,
+        labels: ['tailscale'],
+      });
+    });
+
+    // Live harness_sync_status updates runner capabilities immediately
+    agentRunner.ws.send(
+      JSON.stringify({
+        type: 'harness_sync_status',
+        runnerId: 'agent-runner-1',
+        status: {
+          state: 'running',
+          enabled: true,
+          currentTarget: 'codex',
+          items: [
+            { kind: 'harness', id: 'codex', name: 'codex', state: 'installing' },
+          ],
+        },
+        capabilities: [
+          { harness: 'claude', available: true },
+          { harness: 'codex', available: true, version: '0.20.0' },
+        ],
+        timestamp: new Date().toISOString(),
+      }),
+    );
+
+    await vi.waitFor(async () => {
+      const listRes = await app.inject({
+        method: 'GET',
+        url: '/api/runners',
+        headers: { authorization: 'Bearer web-admin-key' },
+      });
+      const r = listRes.json().runners.find((x: { runnerId: string }) => x.runnerId === 'agent-runner-1');
+      expect(r?.harnessSyncStatus?.currentTarget).toBe('codex');
+      expect(r?.capabilities.some((c: { harness: string; available: boolean }) => c.harness === 'codex' && c.available)).toBe(true);
+    });
+
+    // Wire sync_harnesses responder on agentRunner
+    agentRunner.ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as ServerToRunnerMessage;
+      if (msg.type === 'sync_harnesses') {
+        agentRunner.ws.send(
+          JSON.stringify({
+            type: 'sync_harnesses_result',
+            requestId: msg.requestId,
+            runnerId: 'agent-runner-1',
+            ok: true,
+            accepted: true,
+            deferred: false,
+            status: {
+              state: 'idle',
+              enabled: true,
+              items: [
+                { kind: 'harness', id: 'codex', name: 'codex', state: 'up_to_date', version: '0.20.0' },
+              ],
+            },
+            capabilities: [
+              { harness: 'claude', available: true },
+              { harness: 'codex', available: true, version: '0.20.0' },
+            ],
+          }),
+        );
+      }
+    });
+
+    // Offline 404
+    const missingSync = await app.inject({
+      method: 'POST',
+      url: '/api/runners/offline-runner/harnesses/sync',
+      headers: { authorization: 'Bearer web-admin-key' },
+      payload: { mode: 'update_all' },
+    });
+    expect(missingSync.statusCode).toBe(404);
+
+    // Single-runner sync
+    const singleSync = await app.inject({
+      method: 'POST',
+      url: '/api/runners/agent-runner-1/harnesses/sync',
+      headers: { authorization: 'Bearer web-admin-key' },
+      payload: { mode: 'update_all', force: true },
+    });
+    expect(singleSync.statusCode).toBe(200);
+    expect(singleSync.json()).toMatchObject({
+      ok: true,
+      accepted: true,
+      deferred: false,
+      status: { state: 'idle' },
+    });
+
+    // Fleet sync skips gpu-only runner
+    const fleetSync = await app.inject({
+      method: 'POST',
+      url: '/api/runners/harnesses/sync-all',
+      headers: { authorization: 'Bearer web-admin-key' },
+      payload: { mode: 'update_all' },
+    });
+    expect(fleetSync.statusCode).toBe(200);
+    expect(fleetSync.json().results).toHaveLength(1);
+    expect(fleetSync.json().results[0].runnerId).toBe('agent-runner-1');
+    expect(gpuOnlyRunner.received.some((m) => m.type === 'sync_harnesses')).toBe(false);
+
+    // Token override update pushes updated agentExecution & labels via sync_runner_state
+    const patchTok = await app.inject({
+      method: 'PATCH',
+      url: `/api/runner-tokens/${createdToken.id}`,
+      headers: { authorization: 'Bearer web-admin-key' },
+      payload: {
+        agentExecution: false,
+        labels: ['gpu-host'],
+      },
+    });
+    expect(patchTok.statusCode).toBe(200);
+
+    await vi.waitFor(() => {
+      const states = agentRunner.received.filter((m) => m.type === 'sync_runner_state');
+      const last = states.at(-1);
+      expect(last).toMatchObject({
+        type: 'sync_runner_state',
+        agentExecution: false,
+        labels: ['gpu-host'],
+      });
+    });
   });
 });

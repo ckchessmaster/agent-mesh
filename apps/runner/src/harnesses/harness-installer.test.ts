@@ -1,0 +1,320 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { installCompanion } from './cli-discovery.js';
+import {
+  classifyInstallFailure,
+  detectExistingInstallMethod,
+  installOrUpdateHarness,
+} from './harness-installer.js';
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
+});
+
+describe('classifyInstallFailure', () => {
+  it('classifies DNS, connection, timeout, and TLS errors as unreachable', () => {
+    expect(classifyInstallFailure(1, '', 'getaddrinfo ENOTFOUND internal.corp').unreachable).toBe(
+      true,
+    );
+    expect(
+      classifyInstallFailure(1, '', 'Invoke-RestMethod: The remote name could not be resolved')
+        .unreachable,
+    ).toBe(true);
+    expect(
+      classifyInstallFailure(6, '', 'curl: (6) Could not resolve host: registry.internal')
+        .unreachable,
+    ).toBe(true);
+    expect(
+      classifyInstallFailure(60, '', 'curl: (60) SSL certificate problem: self-signed certificate')
+        .unreachable,
+    ).toBe(true);
+    expect(classifyInstallFailure(1, '', 'ETIMEDOUT', 'ETIMEDOUT').unreachable).toBe(true);
+  });
+
+  it('does not misclassify ordinary script errors as unreachable', () => {
+    expect(classifyInstallFailure(1, '', 'SyntaxError: unexpected token').unreachable).toBe(
+      false,
+    );
+    expect(classifyInstallFailure(2, 'invalid flag --bad', '').unreachable).toBe(false);
+  });
+});
+
+describe('detectExistingInstallMethod', () => {
+  it('identifies npm, winget, and native install paths across platforms', () => {
+    expect(
+      detectExistingInstallMethod(
+        'codex',
+        '/usr/local/lib/node_modules/@openai/codex/bin/codex.js',
+        'linux',
+      ),
+    ).toBe('npm');
+    expect(
+      detectExistingInstallMethod(
+        'copilot',
+        'C:\\Users\\chris\\AppData\\Roaming\\npm\\copilot.cmd',
+        'win32',
+      ),
+    ).toBe('npm');
+    expect(
+      detectExistingInstallMethod(
+        'copilot',
+        'C:\\Users\\chris\\AppData\\Local\\Microsoft\\WinGet\\Links\\copilot.exe',
+        'win32',
+      ),
+    ).toBe('winget');
+    expect(detectExistingInstallMethod('claude', '/home/user/.local/bin/claude', 'linux')).toBe(
+      'native',
+    );
+    expect(detectExistingInstallMethod('agy', null, 'linux')).toBe('unknown');
+  });
+});
+
+describe('installOrUpdateHarness', () => {
+  it('installs agy to ~/.local/bin on Linux with optional version pin', async () => {
+    const tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-home-'));
+    tempDirs.push(tmpHome);
+
+    const calls: Array<{ cmd: string; args: readonly string[]; env?: NodeJS.ProcessEnv }> = [];
+    const res = await installOrUpdateHarness({
+      harness: 'agy',
+      action: 'install',
+      platform: 'linux',
+      homeDir: tmpHome,
+      versionPin: '1.2.3',
+      execFileImpl: async (cmd, args, opts) => {
+        calls.push({ cmd, args, env: opts.env });
+        return { exitCode: 0, stdout: 'installed agy 1.2.3', stderr: '' };
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.method).toBe('native');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.cmd).toBe('bash');
+    expect(calls[0]!.args[1]).toContain('https://antigravity.google/cli/install.sh');
+    expect(calls[0]!.args[1]).toContain('--dir "$ANTIGRAVITY_INSTALL_DIR"');
+    expect(calls[0]!.args[1]).toContain('--version 1.2.3');
+    expect(calls[0]!.env?.ANTIGRAVITY_INSTALL_DIR).toBe(path.posix.join(tmpHome, '.local', 'bin'));
+  });
+
+  it('installs agy via PowerShell on Windows', async () => {
+    const calls: Array<{ cmd: string; args: readonly string[] }> = [];
+    const res = await installOrUpdateHarness({
+      harness: 'agy',
+      action: 'install',
+      platform: 'win32',
+      homeDir: 'C:\\Users\\chris',
+      execFileImpl: async (cmd, args) => {
+        calls.push({ cmd, args });
+        return { exitCode: 0, stdout: 'ok', stderr: '' };
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(calls[0]!.cmd).toBe('powershell.exe');
+    expect(calls[0]!.args.at(-1)).toContain('https://antigravity.google/cli/install.ps1');
+  });
+
+  it('updates existing native claude via `claude update` and falls back to install.sh only on non-network failure', async () => {
+    const calls: Array<{ cmd: string; args: readonly string[] }> = [];
+    const okRes = await installOrUpdateHarness({
+      harness: 'claude',
+      action: 'update',
+      existingBinaryPath: '/home/dev/.local/bin/claude',
+      platform: 'linux',
+      homeDir: '/home/dev',
+      execFileImpl: async (cmd, args) => {
+        calls.push({ cmd, args });
+        return { exitCode: 0, stdout: 'Claude Code is already up to date', stderr: '' };
+      },
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.upToDate).toBe(true);
+    expect(calls).toEqual([{ cmd: '/home/dev/.local/bin/claude', args: ['update'] }]);
+
+    // Network error does NOT fall back
+    const netCalls: string[] = [];
+    const netRes = await installOrUpdateHarness({
+      harness: 'claude',
+      action: 'update',
+      existingBinaryPath: '/home/dev/.local/bin/claude',
+      platform: 'linux',
+      homeDir: '/home/dev',
+      execFileImpl: async (cmd) => {
+        netCalls.push(cmd);
+        return { exitCode: 1, stdout: '', stderr: 'ENOTFOUND claude.ai' };
+      },
+    });
+    expect(netRes.ok).toBe(false);
+    expect(netRes.unreachable).toBe(true);
+    expect(netCalls).toEqual(['/home/dev/.local/bin/claude']);
+
+    // Non-network failure falls back to native installer
+    const fallbackCalls: string[] = [];
+    const fallbackRes = await installOrUpdateHarness({
+      harness: 'claude',
+      action: 'update',
+      existingBinaryPath: '/home/dev/.local/bin/claude',
+      platform: 'linux',
+      homeDir: '/home/dev',
+      findExecutableImpl: async () => null,
+      execFileImpl: async (cmd) => {
+        fallbackCalls.push(cmd);
+        if (cmd === '/home/dev/.local/bin/claude') {
+          return { exitCode: 1, stdout: '', stderr: 'self-update disabled' };
+        }
+        return { exitCode: 0, stdout: 'reinstalled', stderr: '' };
+      },
+    });
+    expect(fallbackRes.ok).toBe(true);
+    expect(fallbackCalls).toEqual(['/home/dev/.local/bin/claude', 'bash']);
+  });
+
+  it('installs codex via npm when writable and falls back to PowerShell on Windows without npm', async () => {
+    const npmCalls: Array<{ cmd: string; args: readonly string[] }> = [];
+    const npmRes = await installOrUpdateHarness({
+      harness: 'codex',
+      action: 'install',
+      platform: 'linux',
+      versionPin: '0.45.0',
+      findExecutableImpl: async (bin) => (bin === 'npm' ? '/usr/local/bin/npm' : null),
+      checkWritableDirImpl: async () => true,
+      execFileImpl: async (cmd, args) => {
+        npmCalls.push({ cmd, args });
+        return { exitCode: 0, stdout: 'added @openai/codex', stderr: '' };
+      },
+    });
+    expect(npmRes.ok).toBe(true);
+    expect(npmRes.method).toBe('npm');
+    expect(npmCalls[0]).toEqual({
+      cmd: '/usr/local/bin/npm',
+      args: ['install', '-g', '@openai/codex@0.45.0'],
+    });
+
+    const winCalls: Array<{ cmd: string; args: readonly string[] }> = [];
+    const winRes = await installOrUpdateHarness({
+      harness: 'codex',
+      action: 'install',
+      platform: 'win32',
+      findExecutableImpl: async () => null,
+      execFileImpl: async (cmd, args) => {
+        winCalls.push({ cmd, args });
+        return { exitCode: 0, stdout: 'installed codex', stderr: '' };
+      },
+    });
+    expect(winRes.ok).toBe(true);
+    expect(winRes.method).toBe('native');
+    expect(winCalls[0]!.cmd).toBe('powershell.exe');
+    expect(winCalls[0]!.args.at(-1)).toContain('https://chatgpt.com/codex/install.ps1');
+  });
+
+  it('unpins copilot to latest via npm and treats winget no-upgrade as upToDate', async () => {
+    const npmArgs: string[] = [];
+    const npmRes = await installOrUpdateHarness({
+      harness: 'copilot',
+      action: 'update',
+      platform: 'win32',
+      findExecutableImpl: async (bin) =>
+        bin === 'npm' ? 'C:\\Program Files\\nodejs\\npm.cmd' : null,
+      execFileImpl: async (_cmd, args) => {
+        npmArgs.push(...args);
+        return { exitCode: 0, stdout: 'updated', stderr: '' };
+      },
+    });
+    expect(npmRes.ok).toBe(true);
+    expect(npmArgs).toEqual(['install', '-g', '@github/copilot@latest']);
+
+    const wingetRes = await installOrUpdateHarness({
+      harness: 'copilot',
+      action: 'update',
+      existingBinaryPath: 'C:\\Users\\chris\\AppData\\Local\\Microsoft\\WinGet\\Links\\copilot.exe',
+      platform: 'win32',
+      findExecutableImpl: async (bin) =>
+        bin === 'winget' ? 'C:\\Users\\chris\\AppData\\Local\\Microsoft\\WindowsApps\\winget.exe' : null,
+      execFileImpl: async () => ({
+        exitCode: -1978335189,
+        stdout: 'No available upgrade found.',
+        stderr: '',
+      }),
+    });
+    expect(wingetRes.ok).toBe(true);
+    expect(wingetRes.upToDate).toBe(true);
+    expect(wingetRes.method).toBe('winget');
+  });
+});
+
+describe('cross-platform installCompanion', () => {
+  it('runs PowerShell on Windows when installCommandWindows is provided and skips when missing', async () => {
+    const tmpState = await fs.mkdtemp(path.join(os.tmpdir(), 'comp-state-'));
+    tempDirs.push(tmpState);
+
+    const calls: Array<{ cmd: string; args: readonly string[] }> = [];
+    const winRes = await installCompanion({
+      name: 'aip',
+      binary: 'aip',
+      installCommand: 'curl -fsSL https://corp.internal/aip.sh | bash',
+      installCommandWindows: 'irm https://corp.internal/aip.ps1 | iex',
+      stateRoot: tmpState,
+      platform: 'win32',
+      homeDir: 'C:\\Users\\chris',
+      execFileImpl: async (cmd, args) => {
+        calls.push({ cmd, args });
+        return { exitCode: 0, stdout: 'aip installed', stderr: '' };
+      },
+    });
+    expect(winRes.ok).toBe(true);
+    expect(calls[0]!.cmd).toBe('powershell.exe');
+    expect(calls[0]!.args.at(-1)).toBe('irm https://corp.internal/aip.ps1 | iex');
+
+    const skippedWin = await installCompanion({
+      name: 'posix-only',
+      binary: 'posixtool',
+      installCommand: 'curl -fsSL https://example.com/install.sh | bash',
+      stateRoot: tmpState,
+      platform: 'win32',
+      homeDir: 'C:\\Users\\chris',
+      findExecutableImpl: async () => null,
+      execFileImpl: vi.fn(),
+    });
+    expect(skippedWin.ok).toBe(false);
+    expect(skippedWin.skipped).toBe(true);
+
+    const skippedPosix = await installCompanion({
+      name: 'win-only',
+      binary: 'wintool',
+      installCommandWindows: 'irm https://example.com/install.ps1 | iex',
+      stateRoot: tmpState,
+      platform: 'linux',
+      homeDir: '/tmp',
+      execFileImpl: vi.fn(),
+    });
+    expect(skippedPosix.ok).toBe(false);
+    expect(skippedPosix.skipped).toBe(true);
+  });
+
+  it('classifies DNS/VPN failure in installCompanion as unreachable', async () => {
+    const tmpState = await fs.mkdtemp(path.join(os.tmpdir(), 'comp-net-'));
+    tempDirs.push(tmpState);
+
+    const res = await installCompanion({
+      name: 'aip',
+      binary: 'aip',
+      installCommand: 'curl -fsSL https://aip.internal/install.sh | bash',
+      stateRoot: tmpState,
+      platform: 'linux',
+      homeDir: tmpState,
+      execFileImpl: async () => ({
+        exitCode: 6,
+        stdout: '',
+        stderr: 'curl: (6) Could not resolve host: aip.internal',
+      }),
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.unreachable).toBe(true);
+  });
+});

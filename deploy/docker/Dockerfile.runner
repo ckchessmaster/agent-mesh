@@ -75,7 +75,7 @@ RUN printf 'Acquire::ForceIPv4 "true";\nAcquire::Retries "5";\nAcquire::http::Ti
     && chmod 0755 /usr/local/bin/kubectl \
     && npm install -g \
         @anthropic-ai/claude-code \
-        @github/copilot@1.0.112 \
+        @github/copilot \
         @openai/codex \
     && npm cache clean --force \
     && curl -4fsSL --retry 5 --retry-all-errors https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin \

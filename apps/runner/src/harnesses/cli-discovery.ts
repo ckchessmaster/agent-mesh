@@ -15,10 +15,13 @@ import {
 import { isValidCommandToken } from '../config.js';
 import { execInProcessGroup } from '../process/kill-tree.js';
 import {
+  clearWindowsRegistryPathCache,
   findExecutableInPath,
+  hydrateProcessPathFromWindowsRegistry,
   isBinaryInAllowSet,
   stripWindowsExecutableExtension,
 } from '../process/path-resolver.js';
+import { classifyInstallFailure, type FindExecutableFn } from './harness-installer.js';
 import { buildCompanionVaultEnv, resolveVaultAuthDir } from './auth-bundle.js';
 import {
   isSupportedCopilotToken,
@@ -988,17 +991,22 @@ export interface CheckCompanionAuthStatusOptions {
 export interface InstallCompanionOptions {
   name: string;
   binary: string;
-  installCommand: string;
+  installCommand?: string | null;
+  installCommandWindows?: string | null;
   stateRoot: string;
   stateDirs?: readonly string[];
   baseEnv?: NodeJS.ProcessEnv;
   homeDir?: string;
+  platform?: NodeJS.Platform;
   timeoutMs?: number;
   execFileImpl?: ExecFileFn;
+  findExecutableImpl?: FindExecutableFn;
 }
 
 export interface InstallCompanionResult {
   ok: boolean;
+  skipped?: boolean;
+  unreachable?: boolean;
   exitCode: number;
   output: string;
   error?: string;
@@ -1021,43 +1029,108 @@ function formatCompanionDetail(stdout: string, stderr: string): string | undefin
 
 /**
  * Installs or updates a DB-managed CLI companion binary using its configured
- * shell install command, then persists `/root/.local/bin` and configured dotdirs
- * into `stateRoot`.
+ * platform install command (PowerShell on Windows, bash on POSIX), then persists
+ * `~/.local/bin` and configured dotdirs into `stateRoot` (or refreshes Windows
+ * registry PATH).
  */
 export async function installCompanion(
   options: InstallCompanionOptions,
 ): Promise<InstallCompanionResult> {
-  const homeDir = options.homeDir ?? options.baseEnv?.HOME ?? '/root';
-  const localBin = path.join(homeDir, '.local', 'bin');
-  const existingPath = options.baseEnv?.PATH ?? process.env.PATH ?? '';
+  const platform = options.platform ?? process.platform;
+  const homeDir =
+    options.homeDir ??
+    options.baseEnv?.HOME ??
+    options.baseEnv?.USERPROFILE ??
+    os.homedir();
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+  const localBin = pathImpl.join(homeDir, '.local', 'bin');
+  const existingPath = options.baseEnv?.PATH ?? options.baseEnv?.Path ?? process.env.PATH ?? '';
   const mergedPath = existingPath.split(path.delimiter).includes(localBin)
     ? existingPath
     : `${localBin}${path.delimiter}${existingPath}`;
 
   const env: NodeJS.ProcessEnv = {
     ...(options.baseEnv ?? process.env),
-    HOME: homeDir,
+    ...(platform === 'win32' ? { USERPROFILE: homeDir } : { HOME: homeDir }),
     PATH: mergedPath,
   };
 
   const execFileImpl = options.execFileImpl ?? defaultExecFile;
-  const res = await execFileImpl('bash', ['-lc', options.installCommand], {
-    env,
-    timeoutMs: options.timeoutMs ?? 90_000,
-  });
+  const findExecutableImpl = options.findExecutableImpl ?? findExecutableInPath;
+  const timeoutMs = options.timeoutMs ?? 90_000;
+  const posixCmd = options.installCommand?.trim() || null;
+  const winCmd = options.installCommandWindows?.trim() || null;
+
+  let res: ExecFileResult;
+  if (platform === 'win32') {
+    if (winCmd) {
+      res = await execFileImpl(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', winCmd],
+        { env, timeoutMs },
+      );
+    } else if (posixCmd) {
+      const bashPath = await findExecutableImpl('bash', { baseEnv: env, platform });
+      if (!bashPath) {
+        return {
+          ok: false,
+          skipped: true,
+          exitCode: 0,
+          output: '',
+          error: 'No Windows install command configured and bash was not found on PATH',
+        };
+      }
+      res = await execFileImpl(bashPath, ['-lc', posixCmd], { env, timeoutMs });
+    } else {
+      return {
+        ok: false,
+        skipped: true,
+        exitCode: 0,
+        output: '',
+        error: 'No install command configured',
+      };
+    }
+  } else {
+    if (!posixCmd) {
+      return {
+        ok: false,
+        skipped: true,
+        exitCode: 0,
+        output: '',
+        error: 'No Linux/macOS install command configured for this companion',
+      };
+    }
+    res = await execFileImpl('bash', ['-lc', posixCmd], { env, timeoutMs });
+  }
 
   const output = stripAnsi(`${res.stdout}${res.stderr ? `\n${res.stderr}` : ''}`).trim();
   const ok = res.exitCode === 0;
 
   if (ok) {
-    await syncCliAuthState(options.stateRoot, homeDir, options.stateDirs).catch(() => undefined);
+    if (platform !== 'win32') {
+      await syncCliAuthState(options.stateRoot, homeDir, options.stateDirs).catch(() => undefined);
+    } else if (!options.execFileImpl) {
+      clearWindowsRegistryPathCache();
+      await hydrateProcessPathFromWindowsRegistry(process.env).catch(() => undefined);
+    }
   }
+
+  const classification = ok
+    ? { unreachable: false }
+    : classifyInstallFailure(res.exitCode, res.stdout, res.stderr, res.errorCode);
 
   return {
     ok,
+    ...(classification.unreachable ? { unreachable: true } : {}),
     exitCode: res.exitCode,
     output: output.length > 4000 ? output.slice(output.length - 4000) : output,
-    ...(ok ? {} : { error: `Install exited with code ${res.exitCode}` }),
+    ...(ok
+      ? {}
+      : {
+          error: classification.unreachable
+            ? `${classification.reason ?? 'Host unreachable'} (exit ${res.exitCode})`
+            : `Install exited with code ${res.exitCode}`,
+        }),
   };
 }
 
@@ -1220,7 +1293,9 @@ export async function checkCompanionsAuthStatus(options: {
           id: spec.id,
           source: 'db',
           binary: spec.binary,
-          installConfigured: Boolean(spec.installCommand?.trim()),
+          installConfigured: Boolean(
+            spec.installCommand?.trim() || spec.installCommandWindows?.trim(),
+          ),
           companionName: spec.name,
           loginCommand: spec.loginCommand,
           authCheckCommand: spec.authCheckCommand,

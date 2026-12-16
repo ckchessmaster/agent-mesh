@@ -1,0 +1,946 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  HarnessTypeSchema,
+  type CompanionProbeSpec,
+  type HarnessSyncItemStatus,
+  type HarnessSyncMode,
+  type HarnessType,
+  type RunnerCapability,
+  type RunnerHarnessSyncStatus,
+} from '@agentmesh/shared';
+import {
+  isCompanionBinaryAvailable,
+  installCompanion,
+  syncCliAuthState,
+  type InstallCompanionOptions,
+  type InstallCompanionResult,
+} from './cli-discovery.js';
+import {
+  installOrUpdateHarness,
+  type InstallHarnessOptions,
+  type InstallHarnessResult,
+} from './harness-installer.js';
+
+const UNREACHABLE_BACKOFF_HOURS = [1, 4, 12, 24] as const;
+const PERIODIC_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+const STATE_FILENAME = 'harness-sync-state.json';
+
+interface PersistedItemRecord {
+  lastCheckedAt?: string;
+  lastUpdatedAt?: string;
+  consecutiveUnreachable?: number;
+  nextRetryAt?: string | null;
+  lastState?: HarnessSyncItemStatus['state'];
+  lastDetail?: string | null;
+  lastMethod?: string | null;
+  lastVersion?: string | null;
+}
+
+interface PersistedHarnessSyncState {
+  version: 1;
+  lastRunAt?: string | null;
+  lastCompletedAt?: string | null;
+  items: Record<string, PersistedItemRecord>;
+}
+
+export interface HarnessManagerSyncRequest {
+  mode?: HarnessSyncMode;
+  harnesses?: readonly HarnessType[];
+  companionIds?: readonly string[];
+  force?: boolean;
+  requestId?: string;
+}
+
+export interface HarnessManagerSyncOutcome {
+  ok: boolean;
+  accepted: boolean;
+  deferred: boolean;
+  status: RunnerHarnessSyncStatus;
+  capabilities?: RunnerCapability[];
+  error?: string | null;
+}
+
+export interface HarnessManagerOptions {
+  stateRoot: string;
+  enabled: boolean;
+  updateIntervalHours: number;
+  startupDelayMs: number;
+  syncTimeoutMs: number;
+  versionPins?: Partial<Record<HarnessType, string>>;
+  agentExecution: boolean;
+  labels: readonly string[];
+  allowDbCompanions: boolean;
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  now?: () => number;
+  getActiveTurnCount: () => number;
+  getCapabilities: () => RunnerCapability[] | null;
+  refreshCapabilities: (force: boolean) => Promise<RunnerCapability[] | null>;
+  getSyncedCompanions: () => readonly CompanionProbeSpec[];
+  isCompanionPermitted: (binary: string) => boolean;
+  onStatusChange?: (
+    status: RunnerHarnessSyncStatus,
+    capabilities?: RunnerCapability[],
+    requestId?: string,
+  ) => void;
+  installHarnessImpl?: (opts: InstallHarnessOptions) => Promise<InstallHarnessResult>;
+  installCompanionImpl?: (opts: InstallCompanionOptions) => Promise<InstallCompanionResult>;
+  isCompanionBinaryAvailableImpl?: (binary: string, baseEnv?: NodeJS.ProcessEnv) => Promise<boolean>;
+  syncCliAuthStateImpl?: (
+    stateRoot: string,
+    sourceHome?: string,
+    extraStateDirs?: readonly string[],
+  ) => Promise<void>;
+  periodicCheckIntervalMs?: number;
+  logger?: {
+    info?: (msg: string) => void;
+    warn?: (msg: string) => void;
+  };
+}
+
+function harnessItemKey(harness: HarnessType): string {
+  return `harness:${harness}`;
+}
+
+function companionItemKey(companionId: string): string {
+  return `companion:${companionId}`;
+}
+
+function runnerMatchesRequiredLabels(
+  runnerLabels: readonly string[],
+  requiredLabels: readonly string[] | undefined,
+): { matched: boolean; missing: string[] } {
+  if (!requiredLabels || requiredLabels.length === 0) {
+    return { matched: true, missing: [] };
+  }
+  const normalized = new Set(runnerLabels.map((l) => l.trim().toLowerCase()).filter(Boolean));
+  const missing = requiredLabels.filter((req) => !normalized.has(req.trim().toLowerCase()));
+  return { matched: missing.length === 0, missing };
+}
+
+function computeBackoffMs(consecutiveUnreachable: number): number {
+  const idx = Math.min(Math.max(0, consecutiveUnreachable - 1), UNREACHABLE_BACKOFF_HOURS.length - 1);
+  return (UNREACHABLE_BACKOFF_HOURS[idx] ?? 24) * 60 * 60 * 1000;
+}
+
+/**
+ * Coordinates background installation and periodic updates for the 4 built-in
+ * CLI harnesses (`claude`, `codex`, `copilot`, `agy`) and DB-configured CLI
+ * companions (`aip`, etc.) with active-turn deferral and soft network backoff.
+ */
+export class HarnessManager {
+  private readonly stateFilePath: string;
+  private readonly platform: NodeJS.Platform;
+  private readonly homeDir: string;
+  private readonly now: () => number;
+  private readonly periodicIntervalMs: number;
+  private readonly installHarnessImpl: (opts: InstallHarnessOptions) => Promise<InstallHarnessResult>;
+  private readonly installCompanionImpl: (
+    opts: InstallCompanionOptions,
+  ) => Promise<InstallCompanionResult>;
+  private readonly isCompanionBinaryAvailableImpl: (
+    binary: string,
+    baseEnv?: NodeJS.ProcessEnv,
+  ) => Promise<boolean>;
+  private readonly syncCliAuthStateImpl: (
+    stateRoot: string,
+    sourceHome?: string,
+    extraStateDirs?: readonly string[],
+  ) => Promise<void>;
+
+  private effectiveAgentExecution: boolean;
+  private effectiveLabels: string[];
+  private stateLoaded = false;
+  private persisted: PersistedHarnessSyncState = { version: 1, items: {} };
+  private itemStates = new Map<string, HarnessSyncItemStatus>();
+  private runState: RunnerHarnessSyncStatus['state'] = 'idle';
+  private runReason: string | null = null;
+  private currentTarget: string | null = null;
+  private activeRun: Promise<HarnessManagerSyncOutcome> | null = null;
+  private queuedDeferredRequest: HarnessManagerSyncRequest | null = null;
+  private startupTimer: ReturnType<typeof setTimeout> | null = null;
+  private periodicTimer: ReturnType<typeof setInterval> | null = null;
+  private disposed = false;
+
+  constructor(private readonly options: HarnessManagerOptions) {
+    this.stateFilePath = path.join(options.stateRoot, STATE_FILENAME);
+    this.platform = options.platform ?? process.platform;
+    this.homeDir =
+      options.homeDir ??
+      (this.platform === 'win32'
+        ? process.env.USERPROFILE ?? process.env.HOME ?? os.homedir()
+        : process.env.HOME ?? os.homedir());
+    this.now = options.now ?? (() => Date.now());
+    this.periodicIntervalMs = options.periodicCheckIntervalMs ?? PERIODIC_CHECK_INTERVAL_MS;
+    this.installHarnessImpl = options.installHarnessImpl ?? installOrUpdateHarness;
+    this.installCompanionImpl = options.installCompanionImpl ?? installCompanion;
+    this.isCompanionBinaryAvailableImpl =
+      options.isCompanionBinaryAvailableImpl ?? isCompanionBinaryAvailable;
+    this.syncCliAuthStateImpl = options.syncCliAuthStateImpl ?? syncCliAuthState;
+    this.effectiveAgentExecution = options.agentExecution;
+    this.effectiveLabels = [...options.labels];
+  }
+
+  private isEnabled(): boolean {
+    return this.options.enabled && this.effectiveAgentExecution;
+  }
+
+  private getDisabledReason(): string {
+    if (!this.options.enabled) return 'auto_manage_disabled';
+    return 'gpu_only';
+  }
+
+  private async ensureStateLoaded(): Promise<void> {
+    if (this.stateLoaded) return;
+    this.stateLoaded = true;
+    try {
+      const raw = await fs.readFile(this.stateFilePath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<PersistedHarnessSyncState>;
+      if (parsed && typeof parsed === 'object' && parsed.items && typeof parsed.items === 'object') {
+        this.persisted = {
+          version: 1,
+          lastRunAt: parsed.lastRunAt ?? null,
+          lastCompletedAt: parsed.lastCompletedAt ?? null,
+          items: { ...parsed.items },
+        };
+        for (const harness of HarnessTypeSchema.options) {
+          const rec = this.persisted.items[harnessItemKey(harness)];
+          if (rec) {
+            this.itemStates.set(harnessItemKey(harness), {
+              kind: 'harness',
+              id: harness,
+              name: harness,
+              state: rec.lastState ?? 'idle',
+              version: rec.lastVersion ?? null,
+              method: rec.lastMethod ?? null,
+              detail: rec.lastDetail ?? null,
+              lastCheckedAt: rec.lastCheckedAt ?? null,
+              lastUpdatedAt: rec.lastUpdatedAt ?? null,
+              nextRetryAt: rec.nextRetryAt ?? null,
+            });
+          }
+        }
+      }
+    } catch {
+      // Fresh state file on first run
+    }
+  }
+
+  private async saveState(): Promise<void> {
+    try {
+      await fs.mkdir(this.options.stateRoot, { recursive: true });
+      await fs.writeFile(this.stateFilePath, JSON.stringify(this.persisted, null, 2), 'utf8');
+    } catch {
+      // Best-effort persistence
+    }
+  }
+
+  private buildOrderedItems(): HarnessSyncItemStatus[] {
+    const capabilities = this.options.getCapabilities() ?? [];
+    const capByHarness = new Map(capabilities.map((c) => [c.harness, c]));
+    const items: HarnessSyncItemStatus[] = [];
+
+    for (const harness of HarnessTypeSchema.options) {
+      const key = harnessItemKey(harness);
+      const tracked = this.itemStates.get(key);
+      const cap = capByHarness.get(harness);
+      const persisted = this.persisted.items[key];
+      const baseState: HarnessSyncItemStatus['state'] =
+        tracked?.state ??
+        persisted?.lastState ??
+        (cap?.available ? 'up_to_date' : 'idle');
+      items.push({
+        kind: 'harness',
+        id: harness,
+        name: harness,
+        state: baseState,
+        version: cap?.version ?? tracked?.version ?? persisted?.lastVersion ?? null,
+        method: tracked?.method ?? persisted?.lastMethod ?? null,
+        detail: tracked?.detail ?? persisted?.lastDetail ?? null,
+        lastCheckedAt: tracked?.lastCheckedAt ?? persisted?.lastCheckedAt ?? null,
+        lastUpdatedAt: tracked?.lastUpdatedAt ?? persisted?.lastUpdatedAt ?? null,
+        nextRetryAt: tracked?.nextRetryAt ?? persisted?.nextRetryAt ?? null,
+      });
+    }
+
+    if (this.options.allowDbCompanions) {
+      for (const companion of this.options.getSyncedCompanions()) {
+        const key = companionItemKey(companion.id);
+        const tracked = this.itemStates.get(key);
+        const persisted = this.persisted.items[key];
+        items.push({
+          kind: 'companion',
+          id: companion.id,
+          name: companion.name,
+          state: tracked?.state ?? persisted?.lastState ?? 'idle',
+          version: tracked?.version ?? persisted?.lastVersion ?? null,
+          method: tracked?.method ?? persisted?.lastMethod ?? null,
+          detail: tracked?.detail ?? persisted?.lastDetail ?? null,
+          lastCheckedAt: tracked?.lastCheckedAt ?? persisted?.lastCheckedAt ?? null,
+          lastUpdatedAt: tracked?.lastUpdatedAt ?? persisted?.lastUpdatedAt ?? null,
+          nextRetryAt: tracked?.nextRetryAt ?? persisted?.nextRetryAt ?? null,
+        });
+      }
+    }
+
+    return items;
+  }
+
+  getStatus(): RunnerHarnessSyncStatus {
+    const enabled = this.isEnabled();
+    const intervalMs = this.options.updateIntervalHours * 60 * 60 * 1000;
+    const lastCompletedMs = this.persisted.lastCompletedAt
+      ? Date.parse(this.persisted.lastCompletedAt)
+      : Number.NaN;
+    const nextScheduledAt =
+      enabled && intervalMs > 0
+        ? Number.isFinite(lastCompletedMs)
+          ? new Date(lastCompletedMs + intervalMs).toISOString()
+          : new Date(this.now() + intervalMs).toISOString()
+        : null;
+
+    return {
+      state: enabled ? this.runState : 'disabled',
+      enabled,
+      reason: enabled ? this.runReason : this.getDisabledReason(),
+      currentTarget: enabled ? this.currentTarget : null,
+      lastRunAt: this.persisted.lastRunAt ?? null,
+      lastCompletedAt: this.persisted.lastCompletedAt ?? null,
+      nextScheduledAt,
+      items: this.buildOrderedItems(),
+    };
+  }
+
+  private emitStatus(capabilities?: RunnerCapability[], requestId?: string): void {
+    this.options.onStatusChange?.(this.getStatus(), capabilities, requestId);
+  }
+
+  setRunnerState(next: { agentExecution?: boolean; labels?: readonly string[] }): void {
+    const prevEnabled = this.isEnabled();
+    if (next.agentExecution !== undefined) {
+      this.effectiveAgentExecution = next.agentExecution;
+    }
+    if (next.labels !== undefined) {
+      this.effectiveLabels = [...next.labels];
+    }
+    const nowEnabled = this.isEnabled();
+    if (!prevEnabled && nowEnabled && !this.disposed) {
+      void this.syncNow({ mode: 'ensure_missing', force: false });
+    } else if (prevEnabled !== nowEnabled) {
+      this.emitStatus();
+    }
+  }
+
+  resetReachabilityBackoff(): void {
+    for (const key of Object.keys(this.persisted.items)) {
+      const rec = this.persisted.items[key];
+      if (rec && (rec.consecutiveUnreachable || rec.nextRetryAt)) {
+        rec.consecutiveUnreachable = 0;
+        rec.nextRetryAt = null;
+      }
+    }
+    for (const [key, item] of this.itemStates.entries()) {
+      if (item.state === 'unreachable' || item.nextRetryAt) {
+        this.itemStates.set(key, { ...item, state: 'idle', nextRetryAt: null });
+      }
+    }
+  }
+
+  start(): void {
+    this.disposed = false;
+    if (this.periodicIntervalMs > 0 && !this.periodicTimer) {
+      this.periodicTimer = setInterval(() => {
+        if (this.disposed || !this.isEnabled()) return;
+        void this.maybeRunPeriodicSync();
+      }, this.periodicIntervalMs);
+      this.periodicTimer.unref?.();
+    }
+  }
+
+  scheduleStartupSync(): void {
+    if (this.disposed || !this.isEnabled()) return;
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer);
+      this.startupTimer = null;
+    }
+    const delay = this.options.startupDelayMs;
+    if (delay <= 0) {
+      void this.syncNow({ mode: 'ensure_missing', force: false });
+      return;
+    }
+    this.startupTimer = setTimeout(() => {
+      this.startupTimer = null;
+      if (!this.disposed && this.isEnabled()) {
+        void this.syncNow({ mode: 'ensure_missing', force: false });
+      }
+    }, delay);
+    this.startupTimer.unref?.();
+  }
+
+  async stop(): Promise<void> {
+    this.disposed = true;
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer);
+      this.startupTimer = null;
+    }
+    if (this.periodicTimer) {
+      clearInterval(this.periodicTimer);
+      this.periodicTimer = null;
+    }
+    if (this.activeRun) {
+      await this.activeRun.catch(() => undefined);
+    }
+  }
+
+  notifyIdle(): void {
+    if (this.disposed || !this.isEnabled()) return;
+    if (this.options.getActiveTurnCount() > 0) return;
+    if (this.queuedDeferredRequest && !this.activeRun) {
+      const req = this.queuedDeferredRequest;
+      this.queuedDeferredRequest = null;
+      void this.syncNow(req);
+    }
+  }
+
+  private isDueForPeriodicUpdate(key: string): boolean {
+    const intervalHours = this.options.updateIntervalHours;
+    if (intervalHours <= 0) return false;
+    const intervalMs = intervalHours * 60 * 60 * 1000;
+    const rec = this.persisted.items[key];
+    if (rec?.nextRetryAt) {
+      const retryMs = Date.parse(rec.nextRetryAt);
+      if (Number.isFinite(retryMs) && this.now() < retryMs) {
+        return false;
+      }
+    }
+    const lastMs = rec?.lastUpdatedAt
+      ? Date.parse(rec.lastUpdatedAt)
+      : rec?.lastCheckedAt
+        ? Date.parse(rec.lastCheckedAt)
+        : Number.NaN;
+    if (!Number.isFinite(lastMs)) return true;
+    return this.now() - lastMs >= intervalMs;
+  }
+
+  private async maybeRunPeriodicSync(): Promise<void> {
+    await this.ensureStateLoaded();
+    if (this.activeRun || this.options.getActiveTurnCount() > 0) return;
+
+    const caps = (await this.options.refreshCapabilities(false)) ?? [];
+    const hasMissingHarness = HarnessTypeSchema.options.some(
+      (h) => !caps.find((c) => c.harness === h)?.available,
+    );
+    const hasDueHarness = HarnessTypeSchema.options.some((h) =>
+      this.isDueForPeriodicUpdate(harnessItemKey(h)),
+    );
+    const hasDueCompanion =
+      this.options.allowDbCompanions &&
+      this.options.getSyncedCompanions().some((c) => {
+        if (!c.installCommand?.trim() && !c.installCommandWindows?.trim()) return false;
+        if (!this.options.isCompanionPermitted(c.binary)) return false;
+        if (!runnerMatchesRequiredLabels(this.effectiveLabels, c.requiredRunnerLabels).matched) {
+          return false;
+        }
+        return this.isDueForPeriodicUpdate(companionItemKey(c.id));
+      });
+
+    if (hasMissingHarness || hasDueHarness || hasDueCompanion) {
+      const mode: HarnessSyncMode =
+        hasDueHarness || hasDueCompanion ? 'update_all' : 'ensure_missing';
+      await this.syncNow({ mode, force: false });
+    }
+  }
+
+  async syncNow(request: HarnessManagerSyncRequest = {}): Promise<HarnessManagerSyncOutcome> {
+    await this.ensureStateLoaded();
+
+    if (!this.isEnabled()) {
+      const status = this.getStatus();
+      return {
+        ok: true,
+        accepted: false,
+        deferred: false,
+        status,
+        error:
+          !this.options.enabled
+            ? 'Automatic harness management is disabled (RUNNER_AUTO_MANAGE_HARNESSES=false)'
+            : 'Agent execution is disabled on this runner (GPU-only)',
+      };
+    }
+
+    if (this.options.getActiveTurnCount() > 0) {
+      this.queuedDeferredRequest = {
+        mode: request.mode ?? this.queuedDeferredRequest?.mode ?? 'ensure_missing',
+        harnesses: request.harnesses ?? this.queuedDeferredRequest?.harnesses,
+        companionIds: request.companionIds ?? this.queuedDeferredRequest?.companionIds,
+        force: Boolean(request.force || this.queuedDeferredRequest?.force),
+      };
+      this.runState = 'deferred';
+      this.runReason = 'active_turns';
+      this.currentTarget = null;
+      this.emitStatus(undefined, request.requestId);
+      return {
+        ok: true,
+        accepted: true,
+        deferred: true,
+        status: this.getStatus(),
+        error: null,
+      };
+    }
+
+    if (this.activeRun) {
+      if (request.force || request.mode === 'update_all') {
+        this.queuedDeferredRequest = {
+          mode: request.mode ?? 'update_all',
+          harnesses: request.harnesses,
+          companionIds: request.companionIds,
+          force: Boolean(request.force),
+        };
+      }
+      return this.activeRun;
+    }
+
+    const runPromise = this.executeSyncBatch(request).finally(() => {
+      if (this.activeRun === runPromise) {
+        this.activeRun = null;
+      }
+      if (!this.disposed && this.queuedDeferredRequest && this.options.getActiveTurnCount() === 0) {
+        const nextReq = this.queuedDeferredRequest;
+        this.queuedDeferredRequest = null;
+        void this.syncNow(nextReq);
+      }
+    });
+    this.activeRun = runPromise;
+    return runPromise;
+  }
+
+  private setItemStatus(key: string, next: HarnessSyncItemStatus): void {
+    this.itemStates.set(key, next);
+    const prev = this.persisted.items[key] ?? {};
+    this.persisted.items[key] = {
+      ...prev,
+      lastState: next.state,
+      lastDetail: next.detail ?? null,
+      lastMethod: next.method ?? null,
+      lastVersion: next.version ?? null,
+      ...(next.lastCheckedAt !== undefined ? { lastCheckedAt: next.lastCheckedAt ?? undefined } : {}),
+      ...(next.lastUpdatedAt !== undefined ? { lastUpdatedAt: next.lastUpdatedAt ?? undefined } : {}),
+      ...(next.nextRetryAt !== undefined ? { nextRetryAt: next.nextRetryAt } : {}),
+    };
+  }
+
+  private async executeSyncBatch(
+    request: HarnessManagerSyncRequest,
+  ): Promise<HarnessManagerSyncOutcome> {
+    const mode: HarnessSyncMode = request.mode ?? 'ensure_missing';
+    const force = Boolean(request.force);
+    const startedAtIso = new Date(this.now()).toISOString();
+    this.persisted.lastRunAt = startedAtIso;
+    this.runState = 'running';
+    this.runReason = null;
+    this.currentTarget = null;
+    this.emitStatus(undefined, request.requestId);
+
+    const targetHarnesses: readonly HarnessType[] =
+      request.harnesses && request.harnesses.length > 0
+        ? request.harnesses
+        : request.companionIds && request.companionIds.length > 0
+          ? []
+          : HarnessTypeSchema.options;
+
+    let latestCaps = (await this.options.refreshCapabilities(false)) ?? [];
+    let deferredMidBatch = false;
+    let hadHardFailure = false;
+    let firstFailureMessage: string | null = null;
+
+    // 1. Built-in CLI harnesses
+    for (const harness of targetHarnesses) {
+      if (this.disposed) break;
+      if (this.options.getActiveTurnCount() > 0) {
+        deferredMidBatch = true;
+        this.queuedDeferredRequest = {
+          mode,
+          harnesses: targetHarnesses.slice(targetHarnesses.indexOf(harness)),
+          companionIds: request.companionIds,
+          force,
+        };
+        break;
+      }
+
+      const key = harnessItemKey(harness);
+      const cap = latestCaps.find((c) => c.harness === harness);
+      const isInstalled = Boolean(cap?.available);
+      const existingRec = this.persisted.items[key];
+
+      if (!force && existingRec?.nextRetryAt) {
+        const retryMs = Date.parse(existingRec.nextRetryAt);
+        if (Number.isFinite(retryMs) && this.now() < retryMs) {
+          this.setItemStatus(key, {
+            kind: 'harness',
+            id: harness,
+            name: harness,
+            state: 'unreachable',
+            version: cap?.version ?? null,
+            method: existingRec.lastMethod ?? null,
+            detail: existingRec.lastDetail ?? 'Waiting for retry backoff',
+            lastCheckedAt: existingRec.lastCheckedAt ?? null,
+            lastUpdatedAt: existingRec.lastUpdatedAt ?? null,
+            nextRetryAt: existingRec.nextRetryAt,
+          });
+          continue;
+        }
+      }
+
+      if (isInstalled && mode === 'ensure_missing' && !force) {
+        this.setItemStatus(key, {
+          kind: 'harness',
+          id: harness,
+          name: harness,
+          state: 'up_to_date',
+          version: cap?.version ?? null,
+          method: existingRec?.lastMethod ?? null,
+          detail: 'Installed',
+          lastCheckedAt: new Date(this.now()).toISOString(),
+          lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+          nextRetryAt: null,
+        });
+        continue;
+      }
+
+      if (isInstalled && mode === 'update_all' && !force && !this.isDueForPeriodicUpdate(key)) {
+        this.setItemStatus(key, {
+          kind: 'harness',
+          id: harness,
+          name: harness,
+          state: 'up_to_date',
+          version: cap?.version ?? null,
+          method: existingRec?.lastMethod ?? null,
+          detail: 'Recently updated',
+          lastCheckedAt: new Date(this.now()).toISOString(),
+          lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+          nextRetryAt: null,
+        });
+        continue;
+      }
+
+      const action: 'install' | 'update' = isInstalled ? 'update' : 'install';
+      this.currentTarget = harness;
+      this.setItemStatus(key, {
+        kind: 'harness',
+        id: harness,
+        name: harness,
+        state: action === 'install' ? 'installing' : 'updating',
+        version: cap?.version ?? null,
+        detail: action === 'install' ? `Installing ${harness}…` : `Updating ${harness}…`,
+        lastCheckedAt: new Date(this.now()).toISOString(),
+        lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+        nextRetryAt: null,
+      });
+      this.emitStatus(undefined, request.requestId);
+
+      const res = await this.installHarnessImpl({
+        harness,
+        action,
+        existingBinaryPath: cap?.binaryPath ?? null,
+        versionPin: this.options.versionPins?.[harness] ?? null,
+        platform: this.platform,
+        homeDir: this.homeDir,
+        timeoutMs: this.options.syncTimeoutMs,
+      });
+
+      const checkedIso = new Date(this.now()).toISOString();
+      if (res.ok) {
+        if (this.platform !== 'win32') {
+          await this.syncCliAuthStateImpl(this.options.stateRoot, this.homeDir).catch(
+            () => undefined,
+          );
+        }
+        latestCaps = (await this.options.refreshCapabilities(true)) ?? latestCaps;
+        const updatedCap = latestCaps.find((c) => c.harness === harness);
+        if (this.persisted.items[key]) {
+          this.persisted.items[key]!.consecutiveUnreachable = 0;
+        }
+        this.setItemStatus(key, {
+          kind: 'harness',
+          id: harness,
+          name: harness,
+          state: 'up_to_date',
+          version: updatedCap?.version ?? null,
+          method: res.method,
+          detail: res.upToDate ? 'Already up to date' : action === 'install' ? 'Installed' : 'Updated',
+          lastCheckedAt: checkedIso,
+          lastUpdatedAt: checkedIso,
+          nextRetryAt: null,
+        });
+        this.emitStatus(latestCaps, request.requestId);
+      } else if (res.unreachable) {
+        const failures = (this.persisted.items[key]?.consecutiveUnreachable ?? 0) + 1;
+        const nextRetryIso = new Date(this.now() + computeBackoffMs(failures)).toISOString();
+        this.persisted.items[key] = {
+          ...(this.persisted.items[key] ?? {}),
+          consecutiveUnreachable: failures,
+        };
+        this.setItemStatus(key, {
+          kind: 'harness',
+          id: harness,
+          name: harness,
+          state: 'unreachable',
+          version: cap?.version ?? null,
+          method: res.method,
+          detail: res.error ?? 'Network unreachable',
+          lastCheckedAt: checkedIso,
+          lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+          nextRetryAt: nextRetryIso,
+        });
+        this.emitStatus(undefined, request.requestId);
+      } else {
+        hadHardFailure = true;
+        firstFailureMessage = firstFailureMessage ?? res.error ?? `${harness} ${action} failed`;
+        this.setItemStatus(key, {
+          kind: 'harness',
+          id: harness,
+          name: harness,
+          state: 'failed',
+          version: cap?.version ?? null,
+          method: res.method,
+          detail: res.error ?? `${action} failed (exit ${res.exitCode})`,
+          lastCheckedAt: checkedIso,
+          lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+          nextRetryAt: null,
+        });
+        this.emitStatus(undefined, request.requestId);
+      }
+    }
+
+    // 2. DB-configured CLI companions (e.g. aip)
+    if (!deferredMidBatch && !this.disposed && this.options.allowDbCompanions) {
+      const allCompanions = this.options.getSyncedCompanions();
+      const targetCompanions =
+        request.companionIds && request.companionIds.length > 0
+          ? allCompanions.filter((c) => request.companionIds!.includes(c.id))
+          : request.harnesses && request.harnesses.length > 0 && !request.companionIds
+            ? []
+            : allCompanions;
+
+      for (const companion of targetCompanions) {
+        if (this.disposed) break;
+        if (this.options.getActiveTurnCount() > 0) {
+          deferredMidBatch = true;
+          this.queuedDeferredRequest = {
+            mode,
+            companionIds: targetCompanions.slice(targetCompanions.indexOf(companion)).map((c) => c.id),
+            force,
+          };
+          break;
+        }
+
+        const key = companionItemKey(companion.id);
+        const existingRec = this.persisted.items[key];
+        const hasAnyScript = Boolean(
+          companion.installCommand?.trim() || companion.installCommandWindows?.trim(),
+        );
+        if (!hasAnyScript) continue;
+
+        if (!this.options.isCompanionPermitted(companion.binary)) {
+          this.setItemStatus(key, {
+            kind: 'companion',
+            id: companion.id,
+            name: companion.name,
+            state: 'skipped',
+            detail: `Binary "${companion.binary}" not permitted by ALLOWED_WRAPPER_BINARIES`,
+            lastCheckedAt: new Date(this.now()).toISOString(),
+            lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+            nextRetryAt: null,
+          });
+          continue;
+        }
+
+        const labelCheck = runnerMatchesRequiredLabels(
+          this.effectiveLabels,
+          companion.requiredRunnerLabels,
+        );
+        if (!labelCheck.matched) {
+          this.setItemStatus(key, {
+            kind: 'companion',
+            id: companion.id,
+            name: companion.name,
+            state: 'skipped',
+            detail: `Runner missing required labels: ${labelCheck.missing.join(', ')}`,
+            lastCheckedAt: new Date(this.now()).toISOString(),
+            lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+            nextRetryAt: null,
+          });
+          continue;
+        }
+
+        if (!force && existingRec?.nextRetryAt) {
+          const retryMs = Date.parse(existingRec.nextRetryAt);
+          if (Number.isFinite(retryMs) && this.now() < retryMs) {
+            this.setItemStatus(key, {
+              kind: 'companion',
+              id: companion.id,
+              name: companion.name,
+              state: 'unreachable',
+              method: existingRec.lastMethod ?? null,
+              detail: existingRec.lastDetail ?? 'Waiting for retry backoff',
+              lastCheckedAt: existingRec.lastCheckedAt ?? null,
+              lastUpdatedAt: existingRec.lastUpdatedAt ?? null,
+              nextRetryAt: existingRec.nextRetryAt,
+            });
+            continue;
+          }
+        }
+
+        const available = await this.isCompanionBinaryAvailableImpl(companion.binary, process.env);
+        if (available && mode === 'ensure_missing' && !force) {
+          this.setItemStatus(key, {
+            kind: 'companion',
+            id: companion.id,
+            name: companion.name,
+            state: 'up_to_date',
+            detail: 'Installed',
+            lastCheckedAt: new Date(this.now()).toISOString(),
+            lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+            nextRetryAt: null,
+          });
+          continue;
+        }
+
+        if (available && mode === 'update_all' && !force && !this.isDueForPeriodicUpdate(key)) {
+          this.setItemStatus(key, {
+            kind: 'companion',
+            id: companion.id,
+            name: companion.name,
+            state: 'up_to_date',
+            detail: 'Recently updated',
+            lastCheckedAt: new Date(this.now()).toISOString(),
+            lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+            nextRetryAt: null,
+          });
+          continue;
+        }
+
+        const action = available ? 'updating' : 'installing';
+        this.currentTarget = companion.name;
+        this.setItemStatus(key, {
+          kind: 'companion',
+          id: companion.id,
+          name: companion.name,
+          state: action,
+          method: this.platform === 'win32' ? 'powershell' : 'bash',
+          detail: available
+            ? `Updating ${companion.name}…`
+            : `Installing ${companion.name}…`,
+          lastCheckedAt: new Date(this.now()).toISOString(),
+          lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+          nextRetryAt: null,
+        });
+        this.emitStatus(undefined, request.requestId);
+
+        const res = await this.installCompanionImpl({
+          name: companion.name,
+          binary: companion.binary,
+          installCommand: companion.installCommand,
+          installCommandWindows: companion.installCommandWindows,
+          stateRoot: this.options.stateRoot,
+          stateDirs: companion.stateDirs,
+          baseEnv: process.env,
+          homeDir: this.homeDir,
+          platform: this.platform,
+          timeoutMs: this.options.syncTimeoutMs,
+        });
+
+        const checkedIso = new Date(this.now()).toISOString();
+        if (res.ok) {
+          if (this.persisted.items[key]) {
+            this.persisted.items[key]!.consecutiveUnreachable = 0;
+          }
+          this.setItemStatus(key, {
+            kind: 'companion',
+            id: companion.id,
+            name: companion.name,
+            state: 'up_to_date',
+            method: this.platform === 'win32' ? 'powershell' : 'bash',
+            detail: available ? 'Updated' : 'Installed',
+            lastCheckedAt: checkedIso,
+            lastUpdatedAt: checkedIso,
+            nextRetryAt: null,
+          });
+        } else if (res.skipped) {
+          this.setItemStatus(key, {
+            kind: 'companion',
+            id: companion.id,
+            name: companion.name,
+            state: 'skipped',
+            detail: res.error ?? 'No install script for this platform',
+            lastCheckedAt: checkedIso,
+            lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+            nextRetryAt: null,
+          });
+        } else if (res.unreachable) {
+          const failures = (this.persisted.items[key]?.consecutiveUnreachable ?? 0) + 1;
+          const nextRetryIso = new Date(this.now() + computeBackoffMs(failures)).toISOString();
+          this.persisted.items[key] = {
+            ...(this.persisted.items[key] ?? {}),
+            consecutiveUnreachable: failures,
+          };
+          this.setItemStatus(key, {
+            kind: 'companion',
+            id: companion.id,
+            name: companion.name,
+            state: 'unreachable',
+            method: this.platform === 'win32' ? 'powershell' : 'bash',
+            detail: res.error ?? 'Network unreachable',
+            lastCheckedAt: checkedIso,
+            lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+            nextRetryAt: nextRetryIso,
+          });
+          this.options.logger?.info?.(
+            `[harness-manager] Companion "${companion.name}" unreachable (${res.error ?? 'network'}); retrying after ${nextRetryIso}`,
+          );
+        } else {
+          hadHardFailure = true;
+          firstFailureMessage =
+            firstFailureMessage ?? res.error ?? `${companion.name} install failed`;
+          this.setItemStatus(key, {
+            kind: 'companion',
+            id: companion.id,
+            name: companion.name,
+            state: 'failed',
+            method: this.platform === 'win32' ? 'powershell' : 'bash',
+            detail: res.error ?? `Install exited with code ${res.exitCode}`,
+            lastCheckedAt: checkedIso,
+            lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+            nextRetryAt: null,
+          });
+        }
+        this.emitStatus(undefined, request.requestId);
+      }
+    }
+
+    this.currentTarget = null;
+    if (deferredMidBatch) {
+      this.runState = 'deferred';
+      this.runReason = 'active_turns';
+    } else {
+      this.runState = 'idle';
+      this.runReason = null;
+      this.persisted.lastCompletedAt = new Date(this.now()).toISOString();
+    }
+
+    await this.saveState();
+    const finalStatus = this.getStatus();
+    this.emitStatus(latestCaps, request.requestId);
+
+    return {
+      ok: !hadHardFailure,
+      accepted: true,
+      deferred: deferredMidBatch,
+      status: finalStatus,
+      capabilities: latestCaps,
+      error: firstFailureMessage,
+    };
+  }
+}

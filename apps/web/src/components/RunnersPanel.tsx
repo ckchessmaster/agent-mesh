@@ -4,13 +4,20 @@ import {
   DEFAULT_POOLED_RUNNER_PRIORITY,
   isNewerVersion,
 } from '@agentmesh/shared';
-import type { HarnessType, RunnerCapability, RunnerWorkloadMode } from '@agentmesh/shared';
+import type {
+  HarnessSyncItemStatus,
+  HarnessType,
+  RunnerCapability,
+  RunnerHarnessSyncStatus,
+  RunnerWorkloadMode,
+} from '@agentmesh/shared';
 import {
   AlertTriangle,
   ArrowUpCircle,
   Check,
   Copy,
   Cpu,
+  Download,
   HardDrive,
   KeyRound,
   Laptop,
@@ -30,12 +37,15 @@ import { ClearMemoryFeedback } from './ClearMemoryFeedback';
 import type {
   ClearMemoryResult,
   CreateRunnerTokenResponse,
+  FleetHarnessSyncResponse,
   RunnerDto,
   RunnerReleaseInfo,
   RunnerStartupStage,
   RunnerStartupStatus,
   RunnerTokenDto,
   RunnerUpdateStatus,
+  TriggerHarnessSyncInput,
+  TriggerHarnessSyncResponse,
   TriggerRunnerUpdateInput,
 } from '../api/types';
 import { formatRelativeTime } from '../utils/format';
@@ -85,6 +95,13 @@ export interface RunnersPanelProps {
   onClearMemory?: (runnerId: string) => Promise<ClearMemoryResult | void>;
   latestRelease?: RunnerReleaseInfo | null;
   onTriggerRunnerUpdate?: (runnerId: string, opts?: TriggerRunnerUpdateInput) => Promise<void>;
+  onSyncRunnerHarnesses?: (
+    runnerId: string,
+    input?: TriggerHarnessSyncInput,
+  ) => Promise<TriggerHarnessSyncResponse | void>;
+  onSyncAllRunnersHarnesses?: (
+    input?: TriggerHarnessSyncInput,
+  ) => Promise<FleetHarnessSyncResponse | void>;
   runnerTokens?: RunnerTokenDto[];
   onCreateRunnerToken?: (
     name: string,
@@ -125,12 +142,20 @@ function formatElapsedSince(isoTimestamp: string, nowMs: number): string {
  */
 function RunnerCapabilityBadges({
   capabilities,
+  syncStatus = null,
 }: {
   capabilities: readonly RunnerCapability[];
+  syncStatus?: RunnerHarnessSyncStatus | null;
 }) {
   const available = new Map<HarnessType, RunnerCapability>();
   for (const cap of capabilities) {
     if (cap.available) available.set(cap.harness, cap);
+  }
+  const syncItemByHarness = new Map<string, HarnessSyncItemStatus>();
+  for (const item of syncStatus?.items ?? []) {
+    if (item.kind === 'harness') {
+      syncItemByHarness.set(item.id, item);
+    }
   }
   return (
     <span
@@ -139,18 +164,71 @@ function RunnerCapabilityBadges({
     >
       {HARNESS_BADGE_ORDER.map((harness) => {
         const cap = available.get(harness);
-        return cap ? (
-          <span
-            key={harness}
-            className="rounded-md border border-emerald-600/35 dark:border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300"
-            title={
-              [cap.version, cap.binaryPath].filter(Boolean).join(' — ') ||
-              `${harness} CLI available`
-            }
-          >
-            {harness}
-          </span>
-        ) : (
+        const syncItem = syncItemByHarness.get(harness);
+        if (syncItem?.state === 'installing' || syncItem?.state === 'updating') {
+          return (
+            <span
+              key={harness}
+              className="inline-flex items-center gap-1 rounded-md border border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
+              title={
+                syncItem.detail ||
+                `${syncItem.state === 'installing' ? 'Installing' : 'Updating'} ${harness}…`
+              }
+            >
+              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+              {harness}
+            </span>
+          );
+        }
+        if (cap) {
+          const updatedLabel = syncItem?.lastUpdatedAt
+            ? `Updated ${formatRelativeTime(syncItem.lastUpdatedAt)}`
+            : null;
+          const failureHint =
+            syncItem?.state === 'failed' || syncItem?.state === 'unreachable'
+              ? syncItem.detail || `Sync ${syncItem.state}`
+              : null;
+          const tooltip =
+            [cap.version, cap.binaryPath, updatedLabel, failureHint]
+              .filter(Boolean)
+              .join(' — ') || `${harness} CLI available`;
+          return (
+            <span
+              key={harness}
+              className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] ${
+                syncItem?.state === 'failed'
+                  ? 'border-amber-600/45 dark:border-amber-500/45 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-emerald-600/35 dark:border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              }`}
+              title={tooltip}
+            >
+              {harness}
+            </span>
+          );
+        }
+        if (syncItem?.state === 'failed') {
+          return (
+            <span
+              key={harness}
+              className="rounded-md border border-rose-600/40 dark:border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] text-rose-700 dark:text-rose-400"
+              title={syncItem.detail || `${harness} install failed`}
+            >
+              {harness}
+            </span>
+          );
+        }
+        if (syncItem?.state === 'unreachable') {
+          return (
+            <span
+              key={harness}
+              className="rounded-md border border-amber-600/35 dark:border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-800 dark:text-amber-300"
+              title={syncItem.detail || `${harness} installer unreachable (network)`}
+            >
+              {harness}
+            </span>
+          );
+        }
+        return (
           <span
             key={harness}
             className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] opacity-60"
@@ -284,6 +362,8 @@ export function RunnersPanel({
   onClearMemory,
   latestRelease = null,
   onTriggerRunnerUpdate,
+  onSyncRunnerHarnesses,
+  onSyncAllRunnersHarnesses,
   runnerTokens = [],
   onCreateRunnerToken,
   onUpdateRunnerToken,
@@ -292,6 +372,11 @@ export function RunnersPanel({
 }: RunnersPanelProps) {
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [syncingCliId, setSyncingCliId] = useState<string | null>(null);
+  const [syncingAllClis, setSyncingAllClis] = useState(false);
+  const [cliSyncNotice, setCliSyncNotice] = useState<{ ok: boolean; message: string } | null>(
+    null,
+  );
   const [clearingMemoryId, setClearingMemoryId] = useState<string | null>(null);
   const [clearResultById, setClearResultById] = useState<Record<string, ClearMemoryResult>>({});
   const [refreshing, setRefreshing] = useState(false);
@@ -321,6 +406,19 @@ export function RunnersPanel({
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [bootingRunners.length]);
+
+  const hasActiveCliSync = runners.some(
+    (r) =>
+      r.harnessSyncStatus?.state === 'running' || r.harnessSyncStatus?.state === 'deferred',
+  );
+
+  useEffect(() => {
+    if (!hasActiveCliSync || !onRefresh) return;
+    const timer = window.setInterval(() => {
+      void onRefresh();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveCliSync, onRefresh]);
 
   const startEditingLabels = (tok: RunnerTokenDto) => {
     setEditingTokenId(tok.id);
@@ -466,6 +564,82 @@ export function RunnersPanel({
     }
   };
 
+  const handleSyncRunnerClis = async (runner: RunnerDto) => {
+    setSyncingCliId(runner.runnerId);
+    setError(null);
+    setCliSyncNotice(null);
+    try {
+      const res = onSyncRunnerHarnesses
+        ? await onSyncRunnerHarnesses(runner.runnerId, { mode: 'update_all', force: true })
+        : await apiClient.syncRunnerHarnesses(runner.runnerId, { mode: 'update_all', force: true });
+      if (res) {
+        if (res.deferred) {
+          setCliSyncNotice({
+            ok: true,
+            message: `${runner.hostname}: CLI update queued while turns finish.`,
+          });
+        } else if (!res.ok) {
+          setCliSyncNotice({
+            ok: false,
+            message: `${runner.hostname}: CLI sync failed${res.error ? ` — ${res.error}` : ''}`,
+          });
+        } else {
+          setCliSyncNotice({
+            ok: true,
+            message: `${runner.hostname}: CLIs synced and up to date.`,
+          });
+        }
+      }
+      await onRefresh?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to sync runner CLIs');
+      if (isRunnerDisconnectError(err)) {
+        void onRefresh?.();
+      }
+    } finally {
+      setSyncingCliId(null);
+    }
+  };
+
+  const handleSyncAllClis = async () => {
+    setSyncingAllClis(true);
+    setError(null);
+    setCliSyncNotice(null);
+    try {
+      const res = onSyncAllRunnersHarnesses
+        ? await onSyncAllRunnersHarnesses({ mode: 'update_all', force: true })
+        : await apiClient.syncAllRunnersHarnesses({ mode: 'update_all', force: true });
+      if (res) {
+        const total = res.results.length;
+        const deferredCount = res.results.filter((r) => r.deferred).length;
+        const failedCount = res.results.filter((r) => !r.ok).length;
+        if (total === 0) {
+          setCliSyncNotice({ ok: true, message: 'No agent-capable runners online to update.' });
+        } else if (failedCount > 0) {
+          setCliSyncNotice({
+            ok: false,
+            message: `CLI update: ${total - failedCount}/${total} succeeded, ${failedCount} failed.`,
+          });
+        } else if (deferredCount > 0) {
+          setCliSyncNotice({
+            ok: true,
+            message: `CLI update: ${total - deferredCount} synced, ${deferredCount} queued (busy).`,
+          });
+        } else {
+          setCliSyncNotice({
+            ok: true,
+            message: `Updated CLIs across ${total} runner${total === 1 ? '' : 's'}.`,
+          });
+        }
+      }
+      await onRefresh?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update CLIs across runners');
+    } finally {
+      setSyncingAllClis(false);
+    }
+  };
+
   const handleCreateToken = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!onCreateRunnerToken) return;
@@ -542,18 +716,55 @@ export function RunnersPanel({
               Pooled cluster and local workstation runners. Local runners start paused until enabled.
             </p>
           </div>
-          {onRefresh && (
+          <div className="flex flex-wrap items-center gap-2">
+            {runners.some((r) => r.agentExecution !== false) && (
+              <button
+                type="button"
+                disabled={syncingAllClis}
+                onClick={() => void handleSyncAllClis()}
+                title="Install missing CLIs and update harnesses & companions across all online agent runners"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/10 px-2.5 py-1.5 text-xs font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-50"
+              >
+                {syncingAllClis ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Download className="h-3 w-3" />
+                )}
+                Update All CLIs
+              </button>
+            )}
+            {onRefresh && (
+              <button
+                type="button"
+                disabled={refreshing}
+                onClick={() => void handleRefresh()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)] disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            )}
+          </div>
+        </div>
+
+        {cliSyncNotice && (
+          <div
+            className={`mb-3 flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+              cliSyncNotice.ok
+                ? 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                : 'border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-400'
+            }`}
+          >
+            <span>{cliSyncNotice.message}</span>
             <button
               type="button"
-              disabled={refreshing}
-              onClick={() => void handleRefresh()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)] disabled:opacity-50"
+              onClick={() => setCliSyncNotice(null)}
+              className="rounded p-0.5 opacity-75 hover:opacity-100"
             >
-              <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
-              Refresh
+              <X className="h-3.5 w-3.5" />
             </button>
-          )}
-        </div>
+          </div>
+        )}
 
         {error && (
           <div className="mb-3 flex items-center gap-2 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-400">
@@ -789,7 +1000,65 @@ export function RunnersPanel({
                         </span>
                       )}
                       {runner.agentExecution !== false && (
-                        <RunnerCapabilityBadges capabilities={runner.capabilities ?? []} />
+                        <>
+                          <RunnerCapabilityBadges
+                            capabilities={runner.capabilities ?? []}
+                            syncStatus={runner.harnessSyncStatus ?? null}
+                          />
+                          {runner.harnessSyncStatus?.state === 'running' && (
+                            <span className="inline-flex items-center gap-1 rounded-md border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              Syncing {runner.harnessSyncStatus.currentTarget ?? 'CLIs'}…
+                            </span>
+                          )}
+                          {runner.harnessSyncStatus?.state === 'deferred' && (
+                            <span
+                              className="inline-flex items-center gap-1 rounded-md border border-amber-600/35 dark:border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300"
+                              title={
+                                runner.harnessSyncStatus.reason === 'active_turns'
+                                  ? 'Waiting for active turns to finish before installing/updating CLIs'
+                                  : 'CLI update queued'
+                              }
+                            >
+                              CLI update queued
+                            </span>
+                          )}
+                          {(runner.harnessSyncStatus?.items ?? [])
+                            .filter(
+                              (item) =>
+                                item.kind === 'companion' &&
+                                (item.state === 'installing' || item.state === 'updating'),
+                            )
+                            .map((item) => (
+                              <span
+                                key={`comp-sync-${item.id}`}
+                                className="inline-flex items-center gap-1 rounded-md border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] text-indigo-700 dark:text-indigo-300"
+                              >
+                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                {item.state === 'installing' ? 'Installing' : 'Updating'} {item.name}…
+                              </span>
+                            ))}
+                          {(runner.harnessSyncStatus?.items ?? [])
+                            .filter((item) => item.kind === 'companion' && item.state === 'unreachable')
+                            .map((item) => (
+                              <span
+                                key={`comp-unreach-${item.id}`}
+                                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]"
+                                title={
+                                  [
+                                    item.detail,
+                                    item.nextRetryAt
+                                      ? `Next retry ${formatRelativeTime(item.nextRetryAt)}`
+                                      : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ') || 'Companion endpoint unreachable from this runner'
+                                }
+                              >
+                                {item.name} unreachable (network)
+                              </span>
+                            ))}
+                        </>
                       )}
                     </div>
 
@@ -804,6 +1073,22 @@ export function RunnersPanel({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    {runner.agentExecution !== false && (
+                      <button
+                        type="button"
+                        disabled={syncingCliId === runner.runnerId}
+                        onClick={() => void handleSyncRunnerClis(runner)}
+                        title="Install missing harnesses and update CLIs & companions on this runner"
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                      >
+                        {syncingCliId === runner.runnerId ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Download className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+                        )}
+                        <span>Sync CLIs</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={clearingMemoryId === runner.runnerId}

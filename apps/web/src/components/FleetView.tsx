@@ -4,6 +4,7 @@ import { apiClient } from '../api/client';
 import type {
   ClearMemoryResult,
   CreateRunnerTokenResponse,
+  FleetHarnessSyncResponse,
   RunnerDto,
   RunnerReleaseInfo,
   RunnerStartupStatus,
@@ -14,6 +15,8 @@ import type {
   StrataInstanceDto,
   StrataRequestRecord,
   StrataTelemetrySample,
+  TriggerHarnessSyncInput,
+  TriggerHarnessSyncResponse,
   TriggerRunnerUpdateInput,
   UpdateRunnerStrataConfigInput,
 } from '../api/types';
@@ -34,6 +37,13 @@ export interface FleetViewProps {
   ) => Promise<void>;
   onRefreshRunners?: () => Promise<void>;
   onClearRunnerMemory?: (runnerId: string) => Promise<ClearMemoryResult | void>;
+  onSyncRunnerHarnesses?: (
+    runnerId: string,
+    input?: TriggerHarnessSyncInput,
+  ) => Promise<TriggerHarnessSyncResponse | void>;
+  onSyncAllRunnersHarnesses?: (
+    input?: TriggerHarnessSyncInput,
+  ) => Promise<FleetHarnessSyncResponse | void>;
   runnerTokens?: RunnerTokenDto[];
   onCreateRunnerToken?: (
     name: string,
@@ -241,6 +251,8 @@ export function FleetView({
   onUpdateRunnerStrataConfig,
   onRefreshRunners,
   onClearRunnerMemory,
+  onSyncRunnerHarnesses,
+  onSyncAllRunnersHarnesses,
   runnerTokens,
   onCreateRunnerToken,
   onUpdateRunnerToken,
@@ -354,6 +366,8 @@ export function FleetView({
         onTriggerRunnerUpdate={onTriggerRunnerUpdate}
         onRefresh={onRefreshRunners}
         onClearMemory={onClearRunnerMemory}
+        onSyncRunnerHarnesses={onSyncRunnerHarnesses}
+        onSyncAllRunnersHarnesses={onSyncAllRunnersHarnesses}
         runnerTokens={runnerTokens}
         onCreateRunnerToken={onCreateRunnerToken}
         onUpdateRunnerToken={onUpdateRunnerToken}

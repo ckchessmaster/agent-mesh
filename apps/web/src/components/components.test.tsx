@@ -2134,6 +2134,7 @@ describe('UI component render checks', () => {
       name: 'AIP',
       binary: 'aip',
       installCommand: null,
+      requiredRunnerLabels: [],
       loginCommand: 'aip login',
       authCheckCommand: 'aip status',
       modelsCommand: 'aip models',
@@ -4297,5 +4298,168 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     ).toBe(true);
     expect(isStrataBusyError('HTTP 409 Conflict')).toBe(true);
     expect(isStrataBusyError('Runner disconnected')).toBe(false);
+  });
+
+  it('renders RunnersPanel harness sync progress, deferred state, unreachable companion badge, Sync CLIs/Update All CLIs buttons, and CompanionFormModal cross-platform fields', () => {
+    const runners: RunnerDto[] = [
+      {
+        runnerId: 'runner-syncing',
+        hostname: 'SYNC-BOX',
+        platform: 'linux',
+        version: '3.23.5',
+        role: 'pooled',
+        labels: ['linux'],
+        priority: 100,
+        dedicated: false,
+        agentExecution: true,
+        acceptingWork: true,
+        capabilities: [{ harness: 'claude', available: true, version: '2.1.0' }],
+        activeTurnIds: [],
+        connectedAt: '2026-12-16T00:00:00.000Z',
+        lastHeartbeatAt: '2026-12-16T00:00:00.000Z',
+        gpuInference: false,
+        gpus: [],
+        strataInstances: [],
+        harnessSyncStatus: {
+          state: 'running',
+          enabled: true,
+          currentTarget: 'codex',
+          items: [
+            { kind: 'harness', id: 'claude', name: 'claude', state: 'up_to_date', version: '2.1.0' },
+            { kind: 'harness', id: 'codex', name: 'codex', state: 'installing', detail: 'Installing codex…' },
+            {
+              kind: 'companion',
+              id: 'comp-aip',
+              name: 'aip',
+              state: 'unreachable',
+              detail: 'DNS lookup failed',
+              nextRetryAt: '2026-12-16T01:00:00.000Z',
+            },
+          ],
+        },
+      },
+      {
+        runnerId: 'runner-deferred',
+        hostname: 'BUSY-BOX',
+        platform: 'win32',
+        version: '3.23.5',
+        role: 'local',
+        labels: ['windows'],
+        priority: 10,
+        dedicated: false,
+        agentExecution: true,
+        acceptingWork: true,
+        capabilities: [{ harness: 'claude', available: true }],
+        activeTurnIds: ['turn-1'],
+        connectedAt: '2026-12-16T00:00:00.000Z',
+        lastHeartbeatAt: '2026-12-16T00:00:00.000Z',
+        gpuInference: false,
+        gpus: [],
+        strataInstances: [],
+        harnessSyncStatus: {
+          state: 'deferred',
+          enabled: true,
+          reason: 'active_turns',
+          items: [],
+        },
+      },
+      {
+        runnerId: 'runner-gpu-only',
+        hostname: 'GPU-BOX',
+        platform: 'win32',
+        version: '3.23.5',
+        role: 'local',
+        labels: ['gpu'],
+        priority: 10,
+        dedicated: false,
+        agentExecution: false,
+        acceptingWork: true,
+        capabilities: [],
+        activeTurnIds: [],
+        connectedAt: '2026-12-16T00:00:00.000Z',
+        lastHeartbeatAt: '2026-12-16T00:00:00.000Z',
+        gpuInference: true,
+        gpus: [],
+        strataInstances: [],
+      },
+    ];
+
+    const panelHtml = renderToStaticMarkup(<RunnersPanel runners={runners} />);
+    expect(panelHtml).toContain('Update All CLIs');
+    expect(panelHtml).toContain('Sync CLIs');
+    expect(panelHtml).toContain('Syncing codex…');
+    expect(panelHtml).toContain('CLI update queued');
+    expect(panelHtml).toContain('aip unreachable (network)');
+    const gpuOnlySection = panelHtml.split('GPU-BOX')[1] ?? '';
+    expect(gpuOnlySection).not.toContain('Sync CLIs');
+
+    const modalHtml = renderToStaticMarkup(
+      <CompanionFormModal
+        companion={{
+          id: 'comp-aip',
+          name: 'AIP',
+          binary: 'aip',
+          installCommand: 'curl -fsSL https://corp.internal/aip.sh | bash',
+          installCommandWindows: 'irm https://corp.internal/aip.ps1 | iex',
+          requiredRunnerLabels: ['tailscale', 'corp-vpn'],
+          stateDirs: ['.aip'],
+          enabled: true,
+          createdAt: '2026-12-16T00:00:00.000Z',
+          updatedAt: '2026-12-16T00:00:00.000Z',
+        }}
+        onClose={vi.fn()}
+        onSaved={vi.fn(async () => {})}
+      />,
+    );
+    expect(modalHtml).toContain('Linux / macOS Install / Update Command (bash, optional)');
+    expect(modalHtml).toContain('Windows Install / Update Command (PowerShell, optional)');
+    expect(modalHtml).toContain('irm https://corp.internal/aip.ps1 | iex');
+    expect(modalHtml).toContain('Required Runner Labels (optional)');
+    expect(modalHtml).toContain('tailscale');
+    expect(modalHtml).toContain('corp-vpn');
+
+    const consoleHtml = renderToStaticMarkup(
+      <RoutingConsole
+        providerStatuses={[sampleProviderStatus]}
+        policy={samplePolicy}
+        workHoursOverride="auto"
+        onRefreshAll={vi.fn(async () => {})}
+        onChangeWorkHours={vi.fn(async () => {})}
+        initialCompanions={[
+          {
+            id: 'comp-win',
+            name: 'WinAIP',
+            binary: 'aip',
+            installCommand: null,
+            installCommandWindows: 'irm https://corp.internal/aip.ps1 | iex',
+            requiredRunnerLabels: ['tailscale'],
+            stateDirs: ['.aip'],
+            enabled: true,
+            createdAt: '2026-12-16T00:00:00.000Z',
+            updatedAt: '2026-12-16T00:00:00.000Z',
+          },
+        ]}
+        initialCliAuthStatus={{
+          runnerOnline: true,
+          statuses: [],
+          companions: [
+            {
+              id: 'comp-win',
+              configured: true,
+              name: 'WinAIP',
+              binary: 'aip',
+              source: 'db',
+              installConfigured: true,
+              available: false,
+              authenticated: null,
+              detail: 'aip binary not found in PATH',
+            },
+          ],
+          error: null,
+        }}
+      />,
+    );
+    expect(consoleHtml).toContain('Install / Update All');
+    expect(consoleHtml).toContain('tailscale');
   });
 });

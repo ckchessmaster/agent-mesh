@@ -47,10 +47,17 @@ import type {
   CustomSkillModeHint,
   CustomSkillTriggerMode,
   DiscoveredModel,
+  FleetHarnessSyncResponse,
+  FleetHarnessSyncRunnerResult,
   GitFileChange,
+  HarnessSyncItemState,
+  HarnessSyncItemStatus,
+  HarnessSyncMode,
   HarnessType,
   InferenceConfig,
   InferencePrompt,
+  InstallCompanionInput,
+  InstallCompanionRunnerResult,
   JudgeConfig,
   MemoryCategory,
   MemoryDto,
@@ -70,6 +77,8 @@ import type {
   ReleaseBump,
   RoutingTier,
   RunnerGpuInfo,
+  RunnerHarnessSyncState,
+  RunnerHarnessSyncStatus,
   RunnerInfo,
   RunnerLatestReleaseResponse,
   RunnerReleaseAsset,
@@ -119,6 +128,8 @@ import type {
   ToolEvent,
   TriggerBenchmarkCaptureInput,
   TriggerBenchmarkJudgeInput,
+  TriggerHarnessSyncInput,
+  TriggerHarnessSyncResponse,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
   UpdateBenchmarkReviewInput,
@@ -181,7 +192,14 @@ export type {
   CustomSkillModeHint,
   CustomSkillTriggerMode,
   DiscoveredModel,
+  FleetHarnessSyncResponse,
+  FleetHarnessSyncRunnerResult,
+  HarnessSyncItemState,
+  HarnessSyncItemStatus,
+  HarnessSyncMode,
   HarnessType,
+  InstallCompanionInput,
+  InstallCompanionRunnerResult,
   MemoryCategory,
   MemoryDto,
   MemoryScope,
@@ -191,6 +209,8 @@ export type {
   ProjectLink,
   ProviderKind,
   RunnerGpuInfo,
+  RunnerHarnessSyncState,
+  RunnerHarnessSyncStatus,
   RunnerInfo,
   RunnerLatestReleaseResponse,
   RunnerReleaseAsset,
@@ -228,6 +248,8 @@ export type {
   StrataInstallJobStatus,
   StrataRequestRecord,
   StrataTelemetrySample,
+  TriggerHarnessSyncInput,
+  TriggerHarnessSyncResponse,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
   UpdateCustomSkillInput,
@@ -564,6 +586,8 @@ export interface CreateCliCompanionInput {
   name: string;
   binary: string;
   installCommand?: string | null;
+  installCommandWindows?: string | null;
+  requiredRunnerLabels?: string[];
   loginCommand?: string | null;
   authCheckCommand?: string | null;
   modelsCommand?: string | null;
@@ -580,6 +604,8 @@ export interface UpdateCliCompanionInput {
   name?: string;
   binary?: string;
   installCommand?: string | null;
+  installCommandWindows?: string | null;
+  requiredRunnerLabels?: string[];
   loginCommand?: string | null;
   authCheckCommand?: string | null;
   modelsCommand?: string | null;
@@ -595,9 +621,12 @@ export interface UpdateCliCompanionInput {
 export interface InstallCompanionResult {
   companionId: string;
   ok: boolean;
+  skipped?: boolean;
+  unreachable?: boolean;
   exitCode: number;
   output: string;
   error?: string | null;
+  results?: InstallCompanionRunnerResult[];
 }
 
 export interface ProviderUsageStats {

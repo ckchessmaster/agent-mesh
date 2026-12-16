@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   ProviderQuotaUnitSchema,
+  RunnerLabelSchema,
   type CompanionProbeSpec,
   type ProviderQuotaUnit,
 } from '@agentmesh/shared';
@@ -130,6 +131,8 @@ export const CreateCliCompanionBodySchema = z.object({
   name: z.string().trim().min(1).max(120),
   binary: BinarySchema,
   installCommand: optionalTrimmedString,
+  installCommandWindows: optionalTrimmedString,
+  requiredRunnerLabels: z.array(RunnerLabelSchema).max(32).default([]),
   loginCommand: optionalSafeCommandSchema,
   authCheckCommand: optionalSafeCommandSchema,
   modelsCommand: optionalSafeCommandSchema,
@@ -150,6 +153,8 @@ export const UpdateCliCompanionBodySchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   binary: BinarySchema.optional(),
   installCommand: optionalTrimmedString,
+  installCommandWindows: optionalTrimmedString,
+  requiredRunnerLabels: z.array(RunnerLabelSchema).max(32).optional(),
   loginCommand: optionalSafeCommandSchema,
   authCheckCommand: optionalSafeCommandSchema,
   modelsCommand: optionalSafeCommandSchema,
@@ -171,6 +176,8 @@ export interface CliCompanionDto {
   name: string;
   binary: string;
   installCommand: string | null;
+  installCommandWindows: string | null;
+  requiredRunnerLabels: string[];
   loginCommand: string | null;
   authCheckCommand: string | null;
   modelsCommand: string | null;
@@ -211,6 +218,10 @@ export function companionDtoToProbeSpec(companion: CliCompanionDto): CompanionPr
     name: companion.name,
     binary: companion.binary,
     ...(companion.installCommand ? { installCommand: companion.installCommand } : {}),
+    ...(companion.installCommandWindows
+      ? { installCommandWindows: companion.installCommandWindows }
+      : {}),
+    requiredRunnerLabels: companion.requiredRunnerLabels ?? [],
     ...(loginTokens ? { loginCommand: loginTokens } : {}),
     ...(authCheckTokens ? { authCheckCommand: authCheckTokens } : {}),
     ...(modelsTokens ? { modelsCommand: modelsTokens } : {}),
@@ -246,6 +257,10 @@ function rowToDto(row: CliCompanionRow): CliCompanionDto {
     name: row.name,
     binary: row.binary,
     installCommand: row.installCommand ?? null,
+    installCommandWindows: row.installCommandWindows ?? null,
+    requiredRunnerLabels: Array.isArray(row.requiredRunnerLabels)
+      ? dedupeRunnerLabels(row.requiredRunnerLabels)
+      : [],
     loginCommand: row.loginCommand ?? null,
     authCheckCommand: row.authCheckCommand ?? null,
     modelsCommand: row.modelsCommand ?? null,
@@ -269,6 +284,20 @@ function isPgUniqueViolation(err: unknown): boolean {
 
 function dedupeStateDirs(dirs: string[]): string[] {
   return Array.from(new Set(dirs.map((d) => d.trim()).filter(Boolean)));
+}
+
+function dedupeRunnerLabels(labels: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const label of labels) {
+    const trimmed = label.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
 }
 
 export class DrizzleCliCompanionStore implements CliCompanionStore {
@@ -302,6 +331,8 @@ export class DrizzleCliCompanionStore implements CliCompanionStore {
           name: input.name,
           binary: input.binary,
           installCommand: input.installCommand ?? null,
+          installCommandWindows: input.installCommandWindows ?? null,
+          requiredRunnerLabels: dedupeRunnerLabels(input.requiredRunnerLabels ?? []),
           loginCommand: input.loginCommand ?? null,
           authCheckCommand: input.authCheckCommand ?? null,
           modelsCommand: input.modelsCommand ?? null,
@@ -336,6 +367,12 @@ export class DrizzleCliCompanionStore implements CliCompanionStore {
     if (input.name !== undefined) patch.name = input.name;
     if (input.binary !== undefined) patch.binary = input.binary;
     if (input.installCommand !== undefined) patch.installCommand = input.installCommand;
+    if (input.installCommandWindows !== undefined) {
+      patch.installCommandWindows = input.installCommandWindows;
+    }
+    if (input.requiredRunnerLabels !== undefined) {
+      patch.requiredRunnerLabels = dedupeRunnerLabels(input.requiredRunnerLabels);
+    }
     if (input.loginCommand !== undefined) patch.loginCommand = input.loginCommand;
     if (input.authCheckCommand !== undefined) patch.authCheckCommand = input.authCheckCommand;
     if (input.modelsCommand !== undefined) patch.modelsCommand = input.modelsCommand;
@@ -403,6 +440,8 @@ export class InMemoryCliCompanionStore implements CliCompanionStore {
       name: input.name,
       binary: input.binary,
       installCommand: input.installCommand ?? null,
+      installCommandWindows: input.installCommandWindows ?? null,
+      requiredRunnerLabels: dedupeRunnerLabels(input.requiredRunnerLabels ?? []),
       loginCommand: input.loginCommand ?? null,
       authCheckCommand: input.authCheckCommand ?? null,
       modelsCommand: input.modelsCommand ?? null,
@@ -436,6 +475,14 @@ export class InMemoryCliCompanionStore implements CliCompanionStore {
       binary: input.binary ?? existing.binary,
       installCommand:
         input.installCommand !== undefined ? input.installCommand : existing.installCommand,
+      installCommandWindows:
+        input.installCommandWindows !== undefined
+          ? input.installCommandWindows
+          : existing.installCommandWindows,
+      requiredRunnerLabels:
+        input.requiredRunnerLabels !== undefined
+          ? dedupeRunnerLabels(input.requiredRunnerLabels)
+          : existing.requiredRunnerLabels,
       loginCommand: input.loginCommand !== undefined ? input.loginCommand : existing.loginCommand,
       authCheckCommand:
         input.authCheckCommand !== undefined ? input.authCheckCommand : existing.authCheckCommand,

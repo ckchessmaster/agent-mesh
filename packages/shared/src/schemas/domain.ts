@@ -377,6 +377,8 @@ export const CliCompanionSchema = z.object({
   name: z.string().min(1),
   binary: z.string().min(1),
   installCommand: z.string().nullable().optional(),
+  installCommandWindows: z.string().nullable().optional(),
+  requiredRunnerLabels: z.array(RunnerLabelSchema).max(32).default([]),
   loginCommand: z.string().nullable().optional(),
   authCheckCommand: z.string().nullable().optional(),
   modelsCommand: z.string().nullable().optional(),

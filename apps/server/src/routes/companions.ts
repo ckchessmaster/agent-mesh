@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { InstallCompanionInputSchema } from '@agentmesh/shared';
 import {
   CompanionConflictError,
   CreateCliCompanionBodySchema,
@@ -100,17 +101,31 @@ export function registerCompanionRoutes(
 
   app.post('/api/companions/:id/install', async (request, reply) => {
     const { id } = request.params as { id: string };
+    const body = InstallCompanionInputSchema.parse(request.body ?? {});
     const companion = await deps.companionStore.getById(id);
     if (!companion) {
       return reply.code(404).send({ error: `CLI companion "${id}" not found` });
     }
-    if (!companion.installCommand) {
+    if (!companion.installCommand && !companion.installCommandWindows) {
       return reply.code(400).send({
-        error: `CLI companion "${companion.name}" does not have an installCommand configured`,
+        error: `CLI companion "${companion.name}" does not have an installCommand or installCommandWindows configured`,
       });
     }
     if (!deps.runnerHub || !deps.runnerHub.hasOnlineRunner()) {
       return reply.code(503).send({ error: 'No online runner connected' });
+    }
+
+    if (body.allRunners && deps.runnerHub.installCompanionAcrossRunners) {
+      const result = await deps.runnerHub.installCompanionAcrossRunners({
+        companionId: companion.id,
+        name: companion.name,
+        binary: companion.binary,
+        installCommand: companion.installCommand,
+        installCommandWindows: companion.installCommandWindows,
+        requiredRunnerLabels: companion.requiredRunnerLabels,
+        stateDirs: companion.stateDirs,
+      });
+      return result;
     }
 
     const result = await deps.runnerHub.installCompanion({
@@ -118,7 +133,10 @@ export function registerCompanionRoutes(
       name: companion.name,
       binary: companion.binary,
       installCommand: companion.installCommand,
+      installCommandWindows: companion.installCommandWindows,
+      requiredRunnerLabels: companion.requiredRunnerLabels,
       stateDirs: companion.stateDirs,
+      ...(body.runnerId ? { runnerId: body.runnerId } : {}),
     });
     return result;
   });
