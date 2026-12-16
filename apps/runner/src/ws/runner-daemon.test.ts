@@ -2019,4 +2019,117 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
 
     await daemon.stop();
   });
+
+  it('honors attempt-scoped cancel_turn.targetRequestId without poisoning failover and gracefully supersedes duplicate turnId', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-supersede-1',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    let releaseAttempt0!: () => void;
+    const attempt0Gate = new Promise<void>((resolve) => {
+      releaseAttempt0 = resolve;
+    });
+    let markAttempt0Started!: () => void;
+    const attempt0Started = new Promise<void>((resolve) => {
+      markAttempt0Started = resolve;
+    });
+
+    const turnExecutor: TurnExecutor = {
+      async executeTurn(req, _onEvent, signal) {
+        if (req.prompt === 'attempt-0') {
+          markAttempt0Started();
+          await Promise.race([
+            attempt0Gate,
+            new Promise<void>((resolve) => {
+              signal.addEventListener('abort', () => resolve(), { once: true });
+            }),
+          ]);
+          return { status: 'cancelled', errorCode: 'TURN_CANCELLED' };
+        }
+        return { status: 'completed', finalText: `ok:${req.prompt}` };
+      },
+    };
+
+    daemon = new RunnerDaemon({
+      config,
+      turnExecutor,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    // Start attempt 0
+    server.sendToLatest({
+      type: 'dispatch_turn',
+      requestId: 'req-sup-0',
+      sessionId: 'sess-sup',
+      turnId: 'turn-sup-1',
+      worktreePath: path.join(testWorkspaceRoot, 'sup'),
+      harness: 'claude',
+      accountId: 'acct-1',
+      model: 'claude-sonnet-4-5',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'attempt-0',
+      attachmentPaths: [],
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+    });
+    await attempt0Started;
+
+    // Attempt-scoped cancel with mismatched targetRequestId must NOT abort attempt 0
+    server.sendToLatest({
+      type: 'cancel_turn',
+      requestId: 'cancel-mismatch',
+      sessionId: 'sess-sup',
+      turnId: 'turn-sup-1',
+      targetRequestId: 'req-other',
+      reason: 'Stale cancel',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Dispatch attempt 1 with the SAME turnId while attempt 0 is still active ->
+    // daemon should abort attempt 0, await teardown, and execute attempt 1 (no DUPLICATE_TURN)
+    server.sendToLatest({
+      type: 'dispatch_turn',
+      requestId: 'req-sup-1',
+      sessionId: 'sess-sup',
+      turnId: 'turn-sup-1',
+      worktreePath: path.join(testWorkspaceRoot, 'sup'),
+      harness: 'copilot',
+      accountId: 'acct-2',
+      model: 'gpt-5',
+      tier: 'high',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'attempt-1',
+      attachmentPaths: [],
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+    });
+
+    const res0 = await server.waitForMessage(
+      'turn_result',
+      (m) => m.requestId === 'req-sup-0',
+    );
+    expect(res0.status).toBe('cancelled');
+
+    const res1 = await server.waitForMessage(
+      'turn_result',
+      (m) => m.requestId === 'req-sup-1',
+    );
+    expect(res1.status).toBe('completed');
+    expect(res1.finalText).toBe('ok:attempt-1');
+
+    releaseAttempt0();
+    await daemon.stop();
+  });
 });

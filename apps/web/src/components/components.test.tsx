@@ -55,7 +55,7 @@ import { RunnersPanel } from './RunnersPanel';
 import { SideDrawer } from './SideDrawer';
 import { Sidebar } from './Sidebar';
 import { SkillsView } from './SkillsView';
-import { StrataFleetOverview } from './StrataFleetOverview';
+import { StrataFleetOverview, isStrataBusyError } from './StrataFleetOverview';
 import { StrataMonitorDetail } from './StrataMonitorDetail';
 import { TopBar } from './TopBar';
 import { ArtifactPreviewFrame } from './benchmarks/ArtifactPreviewFrame';
@@ -4198,5 +4198,13 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     expect(panelHtml).toContain('RAM: 12.0 GB / 64.0 GB free');
     expect(panelHtml).toContain('Clear RAM');
     expect(panelHtml).toContain('Deep');
+  });
+
+  it('detects PolyStrata busy 409 errors for inline Force Stop confirmation', () => {
+    expect(
+      isStrataBusyError('PolyStrata is busy with an active inference request; cannot unload right now.'),
+    ).toBe(true);
+    expect(isStrataBusyError('HTTP 409 Conflict')).toBe(true);
+    expect(isStrataBusyError('Runner disconnected')).toBe(false);
   });
 });

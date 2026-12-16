@@ -11,7 +11,7 @@ import type {
   StrataTelemetrySample,
   UpdateRunnerStrataConfigInput,
 } from '../api/types';
-import { formatStrataStatePill } from './StrataFleetOverview';
+import { formatStrataStatePill, isStrataBusyError } from './StrataFleetOverview';
 import { StrataModelsPanel } from './StrataModelsPanel';
 import { StrataSettingsForm } from './StrataSettingsForm';
 
@@ -25,7 +25,7 @@ export interface StrataMonitorDetailProps {
     runnerId: string,
     instanceId: string,
     action: StrataControlAction,
-    opts?: { model?: string },
+    opts?: { model?: string; force?: boolean },
   ) => Promise<void>;
   onUpdateConfig: (
     runnerId: string,
@@ -190,6 +190,7 @@ export function StrataMonitorDetail({
   const [actionError, setActionError] = useState<string | null>(null);
   const [clearingMemory, setClearingMemory] = useState(false);
   const [confirmDeepClear, setConfirmDeepClear] = useState(false);
+  const [confirmForceStop, setConfirmForceStop] = useState(false);
   const [clearFeedback, setClearFeedback] = useState<string | null>(null);
   const [logsOpen, setLogsOpen] = useState(false);
   const [logsLoading, setLogsLoading] = useState(false);
@@ -216,15 +217,34 @@ export function StrataMonitorDetail({
     }
   };
 
-  const runAction = async (action: StrataControlAction, opts?: { model?: string }) => {
+  const runAction = async (
+    action: StrataControlAction,
+    opts?: { model?: string; force?: boolean },
+  ) => {
     setActionError(null);
+    setConfirmForceStop(false);
     try {
       await onControl(instance.runnerId, instance.instanceId, action, opts);
       await onRefresh();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (action === 'stop' && !opts?.force && isStrataBusyError(msg)) {
+        setConfirmForceStop(true);
+      }
+      setActionError(msg);
       await onRefresh().catch(() => undefined);
     }
+  };
+
+  const forceStop = async (disableAutoStart: boolean) => {
+    setConfirmForceStop(false);
+    if (disableAutoStart && instance.autoStartEnabled) {
+      await onUpdateConfig(instance.runnerId, instance.instanceId, {
+        instanceId: instance.instanceId,
+        autoStartEnabled: false,
+      });
+    }
+    await runAction('stop', { force: true });
   };
 
   const runClearMemory = async (mode: ClearMemoryMode) => {
@@ -341,6 +361,42 @@ export function StrataMonitorDetail({
             <button
               type="button"
               onClick={() => setConfirmDeepClear(false)}
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)]"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {confirmForceStop && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-600/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-800 dark:text-rose-200">
+          <span>
+            PolyStrata is busy with an active inference request. Force Stop will immediately abort active request(s) and terminate the server.
+            {instance.autoStartEnabled
+              ? ' Auto-start is ON — new turns routed here may restart it.'
+              : ''}
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void forceStop(false)}
+              className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
+            >
+              Force Stop
+            </button>
+            {instance.autoStartEnabled && (
+              <button
+                type="button"
+                onClick={() => void forceStop(true)}
+                className="rounded-lg border border-rose-600/50 bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-semibold text-rose-700 dark:text-rose-200 hover:bg-rose-500/15"
+              >
+                Force Stop &amp; Turn Auto-start Off
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setConfirmForceStop(false)}
               className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)]"
             >
               Cancel

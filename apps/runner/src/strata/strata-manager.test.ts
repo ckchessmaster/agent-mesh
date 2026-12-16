@@ -707,4 +707,23 @@ describe('StrataManager (Managed PolyStrata)', () => {
     expect(outcomeHigh.ok).toBe(true);
     expect(clearMemoryHigh).not.toHaveBeenCalled();
   });
+
+  it('bypasses HTTP 409 busy /unload and kills process when control("stop", { force: true }) is used', async () => {
+    const fx = makeFixtures();
+    await fx.manager.control('bootstrap');
+    await fx.manager.control('start', { reason: 'manual' });
+
+    fx.setUnloadBusy(true);
+
+    // Normal stop fails with 409 busy error and leaves process running
+    const normalStop = await fx.manager.control('stop');
+    expect(normalStop.ok).toBe(false);
+    expect(normalStop.error).toMatch(/busy/i);
+    expect(normalStop.status.state).toBe('running');
+
+    // Force stop terminates the server despite 409
+    const forceStop = await fx.manager.control('stop', { force: true });
+    expect(forceStop.ok).toBe(true);
+    expect(forceStop.status.state).toBe('stopped');
+  });
 });

@@ -273,13 +273,14 @@ export function FleetView({
       runnerId: string,
       instanceId: string,
       action: StrataControlAction,
-      opts?: { model?: string },
+      opts?: { model?: string; force?: boolean },
     ) => {
       if (!onControlRunnerStrata) return;
       await onControlRunnerStrata(runnerId, {
         action,
         instanceId,
         ...(opts?.model ? { model: opts.model } : {}),
+        ...(opts?.force !== undefined ? { force: opts.force } : {}),
       });
     },
     [onControlRunnerStrata],
