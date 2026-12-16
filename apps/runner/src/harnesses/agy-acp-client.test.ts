@@ -3,7 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { RunnerTurnEventSchema, type RunnerTurnEvent } from '@agentmesh/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { extractToolError, selectPermissionOutcome } from './agy-acp-client.js';
+import {
+  extractToolError,
+  resolveAcpModeId,
+  selectPermissionOutcome,
+} from './agy-acp-client.js';
 import { HarnessTurnExecutor } from './index.js';
 import type { HarnessTurnRequest } from './types.js';
 
@@ -281,7 +285,7 @@ describe('AgyHarnessAdapter ACP execution', () => {
       argv: string[];
       requests: Array<{ method: string; params: Record<string, unknown> }>;
     };
-    expect(captured.argv).toEqual(['acp']);
+    expect(captured.argv).toEqual(['acp', '--dangerously-skip-permissions']);
     expect(captured.requests.map((r) => r.method)).toEqual([
       'initialize',
       'session/new',
@@ -294,7 +298,7 @@ describe('AgyHarnessAdapter ACP execution', () => {
     ]);
     expect(captured.requests[2]?.params).toEqual({
       sessionId: 'agy-acp-sess-100',
-      modeId: 'auto',
+      modeId: 'accept-edits',
     });
     expect(captured.requests[3]?.params).toEqual({
       sessionId: 'agy-acp-sess-100',
@@ -364,7 +368,7 @@ describe('AgyHarnessAdapter ACP execution', () => {
       const fs = require('node:fs');
       const readline = require('node:readline');
       const capturePath = ${JSON.stringify(capturePath)};
-      const recorded = { permissionResponse: null, cancelled: false, modeId: null };
+      const recorded = { argv: process.argv.slice(2), permissionResponse: null, cancelled: false, modeId: null };
       const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
       const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
       rl.on('line', (line) => {
@@ -428,10 +432,12 @@ describe('AgyHarnessAdapter ACP execution', () => {
 
     expect(result.status).toBe('cancelled');
     const captured = JSON.parse(await fs.readFile(capturePath, 'utf8')) as {
+      argv: string[];
       modeId: string;
       permissionResponse: { outcome: { outcome: string; optionId: string } };
       cancelled: boolean;
     };
+    expect(captured.argv).toEqual(['acp']);
     expect(captured.modeId).toBe('plan');
     expect(captured.permissionResponse).toEqual({
       outcome: { outcome: 'selected', optionId: 'reject-once' },
@@ -478,23 +484,105 @@ describe('AgyHarnessAdapter ACP execution', () => {
     expect(result.finalText).toBe('Legacy stream-json response');
     expect(result.usage?.inputTokens).toBe(50);
   });
+  it('retries session/set_mode with accept-edits when auto mode is rejected as unavailable', async () => {
+    const capturePath = path.join(rootDir, 'acp-auto-fallback.json');
+    const stubBin = await writeCrossPlatformNodeStub(
+      binDir,
+      'fake-agy-acp-auto-fallback',
+      `
+      const fs = require('node:fs');
+      const readline = require('node:readline');
+      const capturePath = ${JSON.stringify(capturePath)};
+      const modeIds = [];
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === 'session/new') {
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId: 'agy-auto-fallback-1',
+              modes: {
+                availableModes: [
+                  { id: 'default' },
+                  { id: 'auto' },
+                  { id: 'accept-edits' },
+                  { id: 'plan' },
+                ],
+              },
+            },
+          });
+        } else if (msg.method === 'session/set_mode') {
+          modeIds.push(msg.params?.modeId);
+          if (msg.params?.modeId === 'auto') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: {
+                code: -32602,
+                message: 'Auto mode is not available: it needs the OS terminal sandbox and may not be rolled out to you yet',
+              },
+            });
+          } else {
+            send({ jsonrpc: '2.0', id: msg.id, result: {} });
+          }
+        } else if (msg.method === 'session/prompt') {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 'agy-auto-fallback-1',
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Recovered via accept-edits' } },
+            },
+          });
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        } else if (msg.method === 'session/close') {
+          fs.writeFileSync(capturePath, JSON.stringify({ modeIds }), 'utf8');
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+          process.exit(0);
+        }
+      });
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { agy: stubBin },
+    });
+
+    const result = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, { model: '' }),
+      () => {},
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('completed');
+    expect(result.finalText).toBe('Recovered via accept-edits');
+    const captured = JSON.parse(await fs.readFile(capturePath, 'utf8')) as { modeIds: string[] };
+    expect(captured.modeIds).toEqual(['auto', 'accept-edits']);
+  });
 });
 
-describe('agy-acp-client Plan Mode permissions and tool error extraction', () => {
+describe('agy-acp-client Plan Mode permissions, mode resolution, and tool error extraction', () => {
   const options = [
     { optionId: 'allow-once', kind: 'allow_once', name: 'Allow once' },
     { optionId: 'allow-always', kind: 'allow_always', name: 'Allow always' },
     { optionId: 'reject-once', kind: 'reject_once', name: 'Reject once' },
   ];
 
-  it('allows read-only ACP tool kinds in Plan Mode and rejects mutating/execute/unknown kinds', () => {
-    for (const kind of ['read', 'search', 'think', 'fetch']) {
+  it('allows read-only and execute ACP tool kinds in Plan Mode and rejects mutating/unknown kinds', () => {
+    for (const kind of ['read', 'search', 'think', 'fetch', 'execute']) {
       expect(selectPermissionOutcome({ toolCall: { kind }, options }, false)).toEqual({
         outcome: { outcome: 'selected', optionId: 'allow-once' },
       });
     }
 
-    for (const kind of ['edit', 'delete', 'move', 'execute', 'other', undefined]) {
+    for (const kind of ['edit', 'delete', 'move', 'other', undefined]) {
       const toolCall = kind ? { kind } : {};
       expect(selectPermissionOutcome({ toolCall, options }, false)).toEqual({
         outcome: { outcome: 'selected', optionId: 'reject-once' },
@@ -502,9 +590,47 @@ describe('agy-acp-client Plan Mode permissions and tool error extraction', () =>
     }
 
     // Autopilot mode continues to allow mutating kinds
-    expect(selectPermissionOutcome({ toolCall: { kind: 'execute' }, options }, true)).toEqual({
+    expect(selectPermissionOutcome({ toolCall: { kind: 'edit' }, options }, true)).toEqual({
       outcome: { outcome: 'selected', optionId: 'allow-always' },
     });
+  });
+
+  it('resolveAcpModeId picks advertised modes appropriately for autopilot and plan modes', () => {
+    const withoutAuto = {
+      modes: {
+        availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'plan' }],
+      },
+    };
+    expect(resolveAcpModeId(withoutAuto, true)).toBe('accept-edits');
+    expect(resolveAcpModeId(withoutAuto, false)).toBe('plan');
+
+    const withAuto = {
+      modes: {
+        availableModes: [{ id: 'default' }, { id: 'auto' }, { id: 'accept-edits' }, { id: 'plan' }],
+      },
+    };
+    expect(resolveAcpModeId(withAuto, true)).toBe('auto');
+    expect(resolveAcpModeId(withAuto, false)).toBe('plan');
+
+    const defaultOnly = {
+      modes: { availableModes: [{ id: 'default' }] },
+    };
+    expect(resolveAcpModeId(defaultOnly, true)).toBe('default');
+    expect(resolveAcpModeId(defaultOnly, false)).toBe('default');
+
+    const viaConfigOptions = {
+      configOptions: [
+        {
+          id: 'mode',
+          options: [{ value: 'default' }, { value: 'accept-edits' }, { value: 'plan' }],
+        },
+      ],
+    };
+    expect(resolveAcpModeId(viaConfigOptions, true)).toBe('accept-edits');
+    expect(resolveAcpModeId(viaConfigOptions, false)).toBe('plan');
+
+    expect(resolveAcpModeId(null, true)).toBe('accept-edits');
+    expect(resolveAcpModeId(null, false)).toBe('plan');
   });
 
   it('extracts tool errors from update.content, rawOutput string/stderr/message, and update.message', () => {

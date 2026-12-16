@@ -69,14 +69,14 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
     }
 
     if (isAutopilotMode(request.mode)) {
-      args.push('--mode', 'auto', '--dangerously-skip-permissions');
+      args.push('--mode', 'accept-edits', '--dangerously-skip-permissions');
     } else {
       args.push('--mode', 'plan', '--dangerously-skip-permissions');
     }
 
     const useStdin = prompt.length > STDIN_PROMPT_THRESHOLD_CHARS;
     if (useStdin) {
-      args.push('--output-format', 'stream-json');
+      args.push('--print', '--output-format', 'stream-json');
     } else {
       args.push('--output-format', 'stream-json', '-p', prompt);
     }
@@ -710,7 +710,11 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
 
     if (transport !== 'stream-json') {
       const prefixLen = Math.max(0, ctx.invocation.args.length - ctx.rawInvocation.args.length);
-      const acpArgs = [...ctx.invocation.args.slice(0, prefixLen), 'acp'];
+      const acpArgs = [
+        ...ctx.invocation.args.slice(0, prefixLen),
+        'acp',
+        ...(isAutopilotMode(ctx.request.mode) ? ['--dangerously-skip-permissions'] : []),
+      ];
       try {
         return await executeAgyAcpTurn({
           command: ctx.invocation.command,
