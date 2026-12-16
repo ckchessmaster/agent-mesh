@@ -19,6 +19,7 @@ function makeFixtures(overrides: {
   modelId?: string;
   firewallOut?: string;
   freeMemBytes?: number;
+  clearMemoryImpl?: (options?: { mode?: 'safe' | 'aggressive' }) => Promise<import('@agentmesh/shared').ClearMemoryResult>;
   alivePids?: Set<number>;
   envOverrides?: Record<string, string>;
   loadStatus?: number;
@@ -328,6 +329,7 @@ function makeFixtures(overrides: {
       warn: (msg, meta) => logMessages.push(`WARN ${msg} ${JSON.stringify(meta ?? {})}`),
       error: (msg, meta) => logMessages.push(`ERROR ${msg} ${JSON.stringify(meta ?? {})}`),
     },
+    ...(overrides.clearMemoryImpl ? { clearMemoryImpl: overrides.clearMemoryImpl } : {}),
   });
 
   return {
@@ -669,5 +671,40 @@ describe('StrataManager (Managed PolyStrata)', () => {
     expect(startOutcome.ok).toBe(false);
     expect(startOutcome.error).toContain('qwen4-00002-of-00002.gguf');
     expect(fx.spawnCalls).toHaveLength(0);
+  });
+
+  it('auto-reclaims RAM in safe mode before starting when freeMemoryMb is below minFreeRamMb', async () => {
+    const clearMemoryImpl = vi.fn(async () => ({
+      ok: true,
+      mode: 'safe' as const,
+      beforeFreeMb: 4096,
+      afterFreeMb: 16384,
+      freedMb: 12288,
+      totalMemoryMb: 65536,
+      actions: ['Trimmed working sets for 10 process(es)'],
+      closedProcesses: [],
+      strataUnloaded: false,
+      warnings: [],
+      error: null,
+      durationMs: 25,
+    }));
+
+    const fxLow = makeFixtures({
+      freeMemBytes: 4 * 1024 * 1024 * 1024, // 4 GiB < 12 GiB minFreeRamMb
+      clearMemoryImpl,
+    });
+    const outcomeLow = await fxLow.manager.control('start');
+    expect(outcomeLow.ok).toBe(true);
+    expect(clearMemoryImpl).toHaveBeenCalledTimes(1);
+    expect(clearMemoryImpl).toHaveBeenCalledWith({ mode: 'safe' });
+
+    const clearMemoryHigh = vi.fn(clearMemoryImpl);
+    const fxHigh = makeFixtures({
+      freeMemBytes: 24 * 1024 * 1024 * 1024, // 24 GiB >= 12 GiB minFreeRamMb
+      clearMemoryImpl: clearMemoryHigh,
+    });
+    const outcomeHigh = await fxHigh.manager.control('start');
+    expect(outcomeHigh.ok).toBe(true);
+    expect(clearMemoryHigh).not.toHaveBeenCalled();
   });
 });

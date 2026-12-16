@@ -16,6 +16,7 @@ import {
   Laptop,
   Loader2,
   Lock,
+  MemoryStick,
   Plus,
   RefreshCw,
   Server,
@@ -24,7 +25,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { apiClient } from '../api/client';
 import type {
+  ClearMemoryMode,
+  ClearMemoryResult,
   CreateRunnerTokenResponse,
   RunnerDto,
   RunnerReleaseInfo,
@@ -78,6 +82,7 @@ export interface RunnersPanelProps {
   bootingRunners?: RunnerStartupStatus[];
   onToggleAccepting?: (runnerId: string, acceptingWork: boolean) => Promise<void>;
   onRefresh?: () => Promise<void>;
+  onClearMemory?: (runnerId: string, mode: ClearMemoryMode) => Promise<ClearMemoryResult | void>;
   latestRelease?: RunnerReleaseInfo | null;
   onTriggerRunnerUpdate?: (runnerId: string, opts?: TriggerRunnerUpdateInput) => Promise<void>;
   runnerTokens?: RunnerTokenDto[];
@@ -225,6 +230,24 @@ export function formatDiskFreeMb(diskFreeMb?: number): string {
   return `${Math.round(diskFreeMb)} MB free`;
 }
 
+export function formatRamFreeMb(freeMemoryMb?: number, totalMemoryMb?: number): string {
+  if (freeMemoryMb === undefined || !Number.isFinite(freeMemoryMb)) {
+    return '—';
+  }
+  const freeText =
+    freeMemoryMb >= 1024
+      ? `${(freeMemoryMb / 1024).toFixed(1)} GB`
+      : `${Math.round(freeMemoryMb)} MB`;
+  if (totalMemoryMb !== undefined && Number.isFinite(totalMemoryMb) && totalMemoryMb > 0) {
+    const totalText =
+      totalMemoryMb >= 1024
+        ? `${(totalMemoryMb / 1024).toFixed(1)} GB`
+        : `${Math.round(totalMemoryMb)} MB`;
+    return `${freeText} / ${totalText} free`;
+  }
+  return `${freeText} free`;
+}
+
 export function buildRunnerEnvSnippet(params: {
   name: string;
   token: string;
@@ -258,6 +281,7 @@ export function RunnersPanel({
   bootingRunners = [],
   onToggleAccepting,
   onRefresh,
+  onClearMemory,
   latestRelease = null,
   onTriggerRunnerUpdate,
   runnerTokens = [],
@@ -268,6 +292,9 @@ export function RunnersPanel({
 }: RunnersPanelProps) {
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [clearingMemoryId, setClearingMemoryId] = useState<string | null>(null);
+  const [confirmAggressiveId, setConfirmAggressiveId] = useState<string | null>(null);
+  const [clearResultById, setClearResultById] = useState<Record<string, ClearMemoryResult>>({});
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -403,6 +430,28 @@ export function RunnersPanel({
       }
     } finally {
       setUpdatingId(null);
+    }
+  };
+
+  const handleClearMemory = async (runner: RunnerDto, mode: ClearMemoryMode) => {
+    setClearingMemoryId(runner.runnerId);
+    setConfirmAggressiveId(null);
+    setError(null);
+    try {
+      const result = onClearMemory
+        ? await onClearMemory(runner.runnerId, mode)
+        : (await apiClient.clearRunnerMemory(runner.runnerId, { mode })).result;
+      if (result) {
+        setClearResultById((prev) => ({ ...prev, [runner.runnerId]: result }));
+      }
+      await onRefresh?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to clear runner memory');
+      if (isRunnerDisconnectError(err)) {
+        void onRefresh?.();
+      }
+    } finally {
+      setClearingMemoryId(null);
     }
   };
 
@@ -716,6 +765,13 @@ export function RunnersPanel({
                         <HardDrive className="h-3 w-3 text-[var(--text-muted)]" />
                         {formatDiskFreeMb(runner.diskFreeMb)}
                       </span>
+                      <span
+                        className="inline-flex items-center gap-1"
+                        title="System RAM available on this runner"
+                      >
+                        <MemoryStick className="h-3 w-3 text-[var(--text-muted)]" />
+                        RAM: {formatRamFreeMb(runner.freeMemoryMb, runner.totalMemoryMb)}
+                      </span>
                       {runner.labels.length > 0 && (
                         <span className="inline-flex flex-wrap items-center gap-1">
                           <Tag className="h-3 w-3 text-[var(--text-muted)]" />
@@ -750,6 +806,35 @@ export function RunnersPanel({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex items-center overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)]">
+                      <button
+                        type="button"
+                        disabled={clearingMemoryId === runner.runnerId}
+                        onClick={() => void handleClearMemory(runner, 'safe')}
+                        title="Trim process working sets and purge standby RAM without closing apps"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                      >
+                        {clearingMemoryId === runner.runnerId ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <MemoryStick className="h-3 w-3 text-cyan-600 dark:text-cyan-400" />
+                        )}
+                        <span>Clear RAM</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={clearingMemoryId === runner.runnerId}
+                        onClick={() =>
+                          setConfirmAggressiveId((prev) =>
+                            prev === runner.runnerId ? null : runner.runnerId,
+                          )
+                        }
+                        title="Aggressive clear: close idle apps/WSL and unload Strata before purging RAM"
+                        className="border-l border-[var(--border-strong)] px-2 py-1.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300 transition hover:bg-amber-500/10 disabled:opacity-50"
+                      >
+                        Deep
+                      </button>
+                    </div>
                     {updateStatus && ACTIVE_UPDATE_STATES.has(updateStatus.state) ? (
                       <span className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
                         <Loader2 className="h-3 w-3 animate-spin" />
@@ -801,6 +886,55 @@ export function RunnersPanel({
                     )}
                     </div>
                   </div>
+                  {confirmAggressiveId === runner.runnerId && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-600/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+                      <span>
+                        Deep clear will close idle desktop apps (browsers, Discord, Slack, WSL) and unload running Strata instances, then purge standby RAM.
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleClearMemory(runner, 'aggressive')}
+                          className="rounded-lg bg-amber-600 px-2.5 py-1 text-[10px] font-semibold text-white transition hover:bg-amber-500"
+                        >
+                          Confirm Deep Clear
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmAggressiveId(null)}
+                          className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[10px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {clearResultById[runner.runnerId] && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-600/30 bg-cyan-500/10 px-3 py-1.5 text-[11px] text-cyan-800 dark:text-cyan-200">
+                      <span>
+                        {clearResultById[runner.runnerId]!.freedMb >= 1024
+                          ? `Freed ${(clearResultById[runner.runnerId]!.freedMb / 1024).toFixed(1)} GB`
+                          : `Freed ${Math.max(0, Math.round(clearResultById[runner.runnerId]!.freedMb))} MB`}{' '}
+                        ({formatRamFreeMb(clearResultById[runner.runnerId]!.afterFreeMb, clearResultById[runner.runnerId]!.totalMemoryMb ?? runner.totalMemoryMb)})
+                        {clearResultById[runner.runnerId]!.warnings.length > 0 &&
+                          ` · ${clearResultById[runner.runnerId]!.warnings[0]}`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setClearResultById((prev) => {
+                            const next = { ...prev };
+                            delete next[runner.runnerId];
+                            return next;
+                          })
+                        }
+                        aria-label="Dismiss memory clear result"
+                        className="rounded p-0.5 hover:bg-cyan-500/20"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })}

@@ -14,11 +14,13 @@ import {
   type RunnerStrataStatus,
   type RunnerToServerMessage,
   type RunnerTurnEvent,
+  type ServerClearMemoryMessage,
   type ServerToRunnerMessage,
   type StrataInstallJobStatus,
   type TurnUsageSummary,
 } from '@agentmesh/shared';
 import type { RunnerConfig } from './config.js';
+import { clearRunnerMemory } from './memory/ram-reclaim.js';
 import {
   Win32SessionMonitor,
   computeShouldKeepAwake,
@@ -867,6 +869,7 @@ export class RunnerDaemon {
     const authBundleHashes = this.config.authSyncEnabled
       ? await readAuthVaultHashes(this.config.stateRoot).catch(() => ({}))
       : {};
+    const totalMemoryMb = Math.max(0, Math.floor(os.totalmem() / (1024 * 1024)));
     return {
       type: 'runner_hello',
       agentExecution: this.config.agentExecution,
@@ -890,6 +893,7 @@ export class RunnerDaemon {
       visualCaptureAvailable: detectVisualCaptureAvailable(),
       authSyncEnabled: this.config.authSyncEnabled,
       authBundleHashes,
+      totalMemoryMb,
       timestamp: new Date().toISOString(),
     };
   }
@@ -945,6 +949,7 @@ export class RunnerDaemon {
   > {
     const load1m = os.loadavg()[0] ?? 0;
     const freeMemoryMb = Math.floor(os.freemem() / (1024 * 1024));
+    const totalMemoryMb = Math.max(0, Math.floor(os.totalmem() / (1024 * 1024)));
     const [diskFreeMb, desktopLocked, strataInstances, gpus] = await Promise.all([
       this.getDiskFreeMbImpl(this.config.workspacesRoot),
       this.sessionMonitor.isSupported
@@ -981,6 +986,7 @@ export class RunnerDaemon {
       ...(refreshedCapabilities ? { capabilities: refreshedCapabilities } : {}),
       cpuLoad: Math.max(0, Number(load1m.toFixed(2))),
       freeMemoryMb: Math.max(0, freeMemoryMb),
+      totalMemoryMb,
       ...(diskFreeMb !== undefined ? { diskFreeMb } : {}),
       ...(desktopLocked !== undefined ? { desktopLocked } : {}),
       gpuInference,
@@ -1109,7 +1115,41 @@ export class RunnerDaemon {
       case 'auth_vault_capture_request':
         void this.handleAuthVaultCaptureRequest(message);
         break;
+      case 'clear_memory':
+        void this.handleClearMemory(message);
+        break;
     }
+  }
+
+  private async handleClearMemory(message: ServerClearMemoryMessage): Promise<void> {
+    const result = await clearRunnerMemory({
+      mode: message.mode,
+      unloadStrata: message.unloadStrata,
+      onUnloadStrata: async () => {
+        const statuses = await this.strataFleetManager.getStatuses({ maxAgeMs: 0 }).catch(() => []);
+        let unloadedAny = false;
+        for (const inst of statuses) {
+          if (inst.state === 'running' || inst.state === 'unloaded' || inst.state === 'starting') {
+            const outcome = await this.strataFleetManager
+              .control(inst.instanceId, 'stop', { reason: 'manual' })
+              .catch(() => null);
+            if (outcome?.ok) {
+              unloadedAny = true;
+            }
+          }
+        }
+        return unloadedAny;
+      },
+    });
+    if (result.strataUnloaded) {
+      await this.strataFleetManager.getStatuses({ maxAgeMs: 0 }).catch(() => []);
+    }
+    this.wsClient.send({
+      type: 'clear_memory_result',
+      requestId: message.requestId,
+      runnerId: this.config.runnerId,
+      result,
+    });
   }
 
   sendStrataStatus(strata: RunnerStrataStatus): void {

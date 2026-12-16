@@ -4170,4 +4170,33 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     // CLI provider must not be selected as an Inference target
     expect(html).not.toContain('Copilot CLI (cli · copilot)');
   });
+
+  it('renders RAM readout and Clear RAM / Deep controls in RunnersPanel and StrataFleetOverview', () => {
+    const runnerWithRam: RunnerDto = {
+      runnerId: 'chris-desktop',
+      hostname: 'CHRIS-DESKTOP',
+      platform: 'win32',
+      version: '3.18.4',
+      role: 'local',
+      labels: ['windows'],
+      priority: 10,
+      dedicated: false,
+      agentExecution: true,
+      acceptingWork: true,
+      capabilities: [{ harness: 'copilot', available: true }],
+      activeTurnIds: [],
+      connectedAt: '2026-12-15T00:00:00.000Z',
+      lastHeartbeatAt: '2026-12-15T00:00:00.000Z',
+      freeMemoryMb: 12288,
+      totalMemoryMb: 65536,
+      diskFreeMb: 102400,
+      gpuInference: true,
+      gpus: [],
+      strataInstances: [],
+    };
+    const panelHtml = renderToStaticMarkup(<RunnersPanel runners={[runnerWithRam]} />);
+    expect(panelHtml).toContain('RAM: 12.0 GB / 64.0 GB free');
+    expect(panelHtml).toContain('Clear RAM');
+    expect(panelHtml).toContain('Deep');
+  });
 });

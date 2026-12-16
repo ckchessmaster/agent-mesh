@@ -4,6 +4,8 @@ import type {
   AuthVaultBundleScopeRef,
   AuthVaultCaptureTarget,
   CliHarnessAuthStatus,
+  ClearMemoryMode,
+  ClearMemoryResult,
   CompanionAuthStatus,
   CompanionProbeSpec,
   DiscoveredModel,
@@ -30,6 +32,7 @@ import type {
   StrataControlReason,
 } from '@agentmesh/shared';
 import {
+  ClearMemoryInputSchema,
   compareSemver,
   DEFAULT_LOCAL_RUNNER_PRIORITY,
   DEFAULT_POOLED_RUNNER_PRIORITY,
@@ -75,6 +78,10 @@ export type RunnerAuthVaultUpdateMessage = Extract<
 export type RunnerAuthVaultSyncAckMessage = Extract<
   RunnerToServerMessage,
   { type: 'auth_vault_sync_ack' }
+>;
+export type RunnerClearMemoryResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'clear_memory_result' }
 >;
 export type RunnerTerminalOutputMessage = Extract<
   RunnerToServerMessage,
@@ -697,6 +704,10 @@ export class RunnerHub implements RunnerDispatcher {
     string,
     PendingRpc<RunnerStrataModelExportPreparedMessage>
   >();
+  private readonly pendingClearMemory = new Map<
+    string,
+    PendingRpc<RunnerClearMemoryResultMessage>
+  >();
   private readonly activePullExports = new Map<
     string,
     { sourceRunnerId: string; sourceInstanceId: string; exportId: string }
@@ -1096,6 +1107,41 @@ export class RunnerHub implements RunnerDispatcher {
         }
       },
     );
+
+    app.post<{ Params: { runnerId: string } }>(
+      '/api/runners/:runnerId/clear-memory',
+      async (request, reply) => {
+        const parsed = ClearMemoryInputSchema.parse(request.body ?? {});
+        const runner = this.runners.get(request.params.runnerId);
+        if (!runner) {
+          return reply.code(404).send({
+            error: 'not_found',
+            message: `Runner "${request.params.runnerId}" is not connected`,
+          });
+        }
+        try {
+          const outcome = await this.clearRunnerMemory({
+            runnerId: request.params.runnerId,
+            mode: parsed.mode,
+            unloadStrata: parsed.unloadStrata,
+          });
+          return {
+            ok: outcome.result.ok,
+            result: outcome.result,
+            runner: outcome.runner,
+          };
+        } catch (err) {
+          const statusCode =
+            typeof (err as { httpStatus?: unknown }).httpStatus === 'number'
+              ? (err as { httpStatus: number }).httpStatus
+              : 500;
+          return reply.code(statusCode).send({
+            error: (err as { code?: string }).code ?? 'clear_memory_failed',
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      },
+    );
   }
 
   /**
@@ -1464,6 +1510,7 @@ export class RunnerHub implements RunnerDispatcher {
               : {}),
             authSyncEnabled: message.authSyncEnabled ?? true,
             authBundleHashes: message.authBundleHashes ?? {},
+            ...(message.totalMemoryMb !== undefined ? { totalMemoryMb: message.totalMemoryMb } : {}),
           },
         };
         this.runners.set(message.runnerId, connectedRunner);
@@ -1541,6 +1588,9 @@ export class RunnerHub implements RunnerDispatcher {
         runner.info.lastHeartbeatAt = new Date().toISOString();
         runner.info.cpuLoad = message.cpuLoad;
         runner.info.freeMemoryMb = message.freeMemoryMb;
+        if (message.totalMemoryMb !== undefined) {
+          runner.info.totalMemoryMb = message.totalMemoryMb;
+        }
         runner.info.diskFreeMb = message.diskFreeMb;
         if (message.capabilities !== undefined) {
           // Refreshed capability snapshot (CLIs installed after startup, etc.)
@@ -2000,6 +2050,23 @@ export class RunnerHub implements RunnerDispatcher {
         break;
       }
 
+      case 'clear_memory_result': {
+        const pending = this.pendingClearMemory.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingClearMemory.delete(message.requestId);
+          const runner = this.runners.get(message.runnerId);
+          if (runner) {
+            runner.info.freeMemoryMb = message.result.afterFreeMb;
+            if (message.result.totalMemoryMb != null) {
+              runner.info.totalMemoryMb = message.result.totalMemoryMb;
+            }
+          }
+          pending.resolve(message);
+        }
+        break;
+      }
+
       case 'strata_job_progress': {
         const runner = this.runners.get(message.runnerId);
         if (runner) {
@@ -2117,6 +2184,7 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingStrataLogs);
     rejectMap(this.pendingStrataJobActions);
     rejectMap(this.pendingStrataModelExports);
+    rejectMap(this.pendingClearMemory);
 
     for (const [terminalId, mappedRunnerId] of this.terminalRunnerMap.entries()) {
       if (mappedRunnerId === runnerId) {
@@ -3898,6 +3966,48 @@ export class RunnerHub implements RunnerDispatcher {
     });
   }
 
+  async clearRunnerMemory(params: {
+    runnerId: string;
+    mode?: ClearMemoryMode;
+    unloadStrata?: boolean;
+    timeoutMs?: number;
+  }): Promise<{ result: ClearMemoryResult; runner: RunnerConnectionInfo }> {
+    const runner = this.runners.get(params.runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
+      throw new RunnerUnavailableError(`Runner "${params.runnerId}" is not connected`);
+    }
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? 60_000;
+    const msg = await new Promise<RunnerClearMemoryResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingClearMemory.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`Clear memory timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pendingClearMemory.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+      try {
+        this.sendToRunner(runner, {
+          type: 'clear_memory',
+          requestId,
+          mode: params.mode ?? 'safe',
+          ...(params.unloadStrata !== undefined ? { unloadStrata: params.unloadStrata } : {}),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingClearMemory.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+    return {
+      result: msg.result,
+      runner: { ...runner.info, activeTurnIds: Array.from(runner.activeTurns) },
+    };
+  }
+
   async prepareStrataModelExport(params: {
     runnerId: string;
     instanceId?: string;
@@ -4715,6 +4825,7 @@ export class RunnerHub implements RunnerDispatcher {
     clearPending(this.pendingBranchPrepared);
     clearPending(this.pendingInstallCompanion);
     clearPending(this.pendingStrataControls);
+    clearPending(this.pendingClearMemory);
     if (this.strataIdleTimer) {
       clearInterval(this.strataIdleTimer);
     }
