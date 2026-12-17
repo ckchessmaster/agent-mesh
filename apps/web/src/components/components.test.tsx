@@ -278,6 +278,8 @@ describe('UI component render checks', () => {
       />,
     );
     expect(failedHtml).toContain('Turn failed on medium');
+    expect(failedHtml).toContain('Retry');
+    expect(failedHtml).toContain('Compact &amp; Retry');
     expect(failedHtml).toContain('Retry on High');
 
     expect(html).toContain('Auto-switched spence-qwen → openrouter-deepseek (503)');

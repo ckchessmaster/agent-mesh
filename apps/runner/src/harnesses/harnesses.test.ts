@@ -1604,6 +1604,84 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(nonResumingCorrupt.errorCode).toBe('process_error');
   });
 
+  it('classifies VRAM/KV-cache exhaustion and context-overflow 400 errors as retryable vram_exhausted / context_overflow', () => {
+    const strataVram = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: '',
+      stdout: '',
+      parsedError:
+        'API Error: 400 not enough VRAM to grow the attention cache to 180224 rows (550 MiB more needed; free VRAM: 210 MiB)',
+    });
+    expect(strataVram.errorCode).toBe('vram_exhausted');
+    expect(strataVram.httpStatus).toBe(400);
+    expect(strataVram.retryable).toBe(true);
+
+    const cudaOom = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: 'RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB',
+      stdout: '',
+    });
+    expect(cudaOom.errorCode).toBe('vram_exhausted');
+    expect(cudaOom.retryable).toBe(true);
+
+    const kvCacheFull = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: 'llama_cache: kv cache is full and cannot grow further',
+      stdout: '',
+    });
+    expect(kvCacheFull.errorCode).toBe('vram_exhausted');
+
+    const anthropicOverflow = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: '',
+      stdout: '',
+      parsedError:
+        'API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 213992 tokens > 200000 maximum"}}',
+    });
+    expect(anthropicOverflow.errorCode).toBe('context_overflow');
+    expect(anthropicOverflow.httpStatus).toBe(400);
+    expect(anthropicOverflow.retryable).toBe(true);
+
+    const openaiOverflow = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr:
+        "This model's maximum context length is 128000 tokens. However, your messages resulted in 152204 tokens.",
+      stdout: '',
+    });
+    expect(openaiOverflow.errorCode).toBe('context_overflow');
+    expect(openaiOverflow.retryable).toBe(true);
+
+    const contextLengthExceeded = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: 'upstream returned code: context_length_exceeded',
+      stdout: '',
+    });
+    expect(contextLengthExceeded.errorCode).toBe('context_overflow');
+
+    // A generic HTTP 400 (bad request, invalid tool schema, etc.) is NOT misclassified
+    const generic400 = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: 'API Error: 400 invalid_request_error: tools[3].input_schema is malformed',
+      stdout: '',
+    });
+    expect(generic400.errorCode).toBe('process_error');
+    expect(generic400.httpStatus).toBeNull();
+  });
+
   it('classifies Codex SQLite corruption as corrupt_state and quarantines corrupt DBs + sidecars', async () => {
     const sampleStderr = [
       '2026-12-10T21:49:19.783038Z ERROR codex_state::sqlite: SQLite quick check detected corruption database=/root/.codex/thread_history_1.sqlite',

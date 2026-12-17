@@ -94,6 +94,7 @@ const RetryTurnBodySchema = z
   .object({
     tier: RoutingTierInputSchema.optional(),
     routingOverride: z.string().min(1).nullable().optional(),
+    compact: z.boolean().optional(),
   })
   .default({});
 

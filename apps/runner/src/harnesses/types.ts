@@ -21,6 +21,8 @@ export type HarnessErrorCode =
   | 'corrupt_state'
   | 'desktop_error'
   | 'model_unavailable'
+  | 'vram_exhausted'
+  | 'context_overflow'
   | 'cancelled'
   | 'process_error';
 

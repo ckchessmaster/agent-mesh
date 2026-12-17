@@ -815,7 +815,12 @@ export class ApiClient {
 
   retryLastTurn(
     id: string,
-    input: { tier?: RoutingTier; routingOverride?: string | null } = {},
+    input: {
+      tier?: RoutingTier;
+      routingOverride?: string | null;
+      /** Manually compact the native CLI session and retry from a compact handoff brief. */
+      compact?: boolean;
+    } = {},
   ): Promise<{ session: SessionDto; turnId: string | null; queued: boolean }> {
     return this.request<{ session: SessionDto; turnId: string | null; queued: boolean }>(
       `/api/sessions/${encodeURIComponent(id)}/retry`,

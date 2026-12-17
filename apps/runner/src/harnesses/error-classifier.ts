@@ -44,6 +44,39 @@ export function isCorruptStateErrorText(text: string | null | undefined): boolea
   return CORRUPT_STATE_PATTERNS.some((pattern) => pattern.test(text));
 }
 
+const VRAM_EXHAUSTED_PATTERNS: readonly RegExp[] = [
+  // Strata / llama.cpp dynamic attention cache growth failures (HTTP 400),
+  // e.g. "not enough VRAM to grow the attention cache to 180224 rows ..."
+  /\bnot\s+enough\s+(?:vram|video\s+memory)\b/i,
+  /\bgrow\s+the\s+attention\s+cache\b/i,
+  /\bvram\b[^\n]{0,80}?(?:exhausted|out\s+of|insufficient|allocation\s+failed|failed\s+to\s+allocate)/i,
+  /\bkv[\s_-]?cache\b[^\n]{0,60}?(?:full|exhausted|overflow|out\s+of\s+memory|allocation\s+failed)/i,
+  /\bcuda\s+out\s+of\s+memory\b/i,
+  /\bout\s+of\s+(?:video\s+memory|vram)\b/i,
+  /\bfailed\s+to\s+(?:allocate|reserve)\b[^\n]{0,60}?\b(?:vram|kv[\s_-]?cache|attention\s+cache)\b/i,
+];
+
+export function isVramExhaustedText(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return VRAM_EXHAUSTED_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+const CONTEXT_OVERFLOW_PATTERNS: readonly RegExp[] = [
+  /\bprompt\s+is\s+too\s+long\b/i,
+  /\bcontext[_\s]+length[_\s]+exceeded\b/i,
+  /\bmaximum\s+context\s+length\b/i,
+  /\bexceeds?[^\n]{0,60}?\bcontext\s+(?:window|limit|length)\b/i,
+  /\bcontext\s+(?:window|length)\s+(?:is\s+)?exceed(?:ed|s)\b/i,
+  /\btoo\s+many\s+tokens\b/i,
+  /\binput\s+is\s+too\s+long\b/i,
+  /\brequest\s+(?:is\s+)?too\s+large\b[^\n]{0,80}?\bcontext\b/i,
+];
+
+export function isContextOverflowText(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return CONTEXT_OVERFLOW_PATTERNS.some((pattern) => pattern.test(text));
+}
+
 const CORRUPT_DB_PATH_RE =
   /\bdatabase=(?:"([^"\r\n]+\.(?:sqlite3?|db))"|'([^'\r\n]+\.(?:sqlite3?|db))'|([^\s"'`]+\.(?:sqlite3?|db)))/gi;
 
@@ -297,6 +330,28 @@ export function classifyHarnessError(
     return {
       errorCode: 'model_unavailable',
       httpStatus: 400,
+      retryable: true,
+      message,
+    };
+  }
+
+  // 5e. Local inference VRAM / KV-cache exhaustion (Strata / llama.cpp / vLLM / CUDA OOM).
+  // Session-size dependent, not a host outage: retryable so the server can compact the
+  // native session or fail over without a global provider cooldown.
+  if (isVramExhaustedText(combined)) {
+    return {
+      errorCode: 'vram_exhausted',
+      httpStatus: detectedStatus ?? 400,
+      retryable: true,
+      message,
+    };
+  }
+
+  // 5f. Context-length overflow (provider context window exceeded, e.g. "prompt is too long")
+  if (isContextOverflowText(combined)) {
+    return {
+      errorCode: 'context_overflow',
+      httpStatus: detectedStatus ?? 400,
       retryable: true,
       message,
     };
