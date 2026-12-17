@@ -76,6 +76,8 @@ interface HarnessContext {
     deleteBranch: ReturnType<typeof vi.fn<() => Promise<boolean>>>;
     createGitHubRelease: ReturnType<typeof vi.fn<() => Promise<GitHubReleaseResult>>>;
     getReleaseByTag: ReturnType<typeof vi.fn<() => Promise<GitHubReleaseResult | null>>>;
+    deleteGitHubRelease: ReturnType<typeof vi.fn<(owner: string, repo: string, releaseId: number) => Promise<void>>>;
+    rerunFailedWorkflowJobs: ReturnType<typeof vi.fn<(owner: string, repo: string, runId: number) => Promise<void>>>;
     getCommitWorkflowJobs: ReturnType<typeof vi.fn<() => Promise<CommitWorkflowJobsLookup>>>;
     getReleaseWorkflowStatus: ReturnType<typeof vi.fn>;
     createPullRequestReview: ReturnType<
@@ -346,6 +348,8 @@ async function createTestHarness(options?: {
         prerelease: false,
       }),
     ),
+    deleteGitHubRelease: vi.fn(async (): Promise<void> => undefined),
+    rerunFailedWorkflowJobs: vi.fn(async (): Promise<void> => undefined),
     getCommitWorkflowJobs: vi.fn(
       async (): Promise<CommitWorkflowJobsLookup> => ({
         byJobId: new Map(),
@@ -2389,5 +2393,282 @@ describe('ShipRunner durable state machine', () => {
     const messages = await h.sessionStore.listMessages(h.sessionId);
     expect(messages.at(-1)?.content).toContain('Ship failed for PR #42');
     expect(messages.at(-1)?.content).toContain('mergeable_state=blocked');
+  });
+
+  it('recovers a failed release via rerun_release_jobs with discovery grace window', async () => {
+    let nowMs = Date.parse('2026-12-17T12:00:00.000Z');
+    const h = await createTestHarness({
+      now: () => new Date(nowMs),
+      releaseWorkflowDiscoveryGraceMs: 60_000,
+    });
+    h.githubMock.getReleaseWorkflowStatus
+      .mockResolvedValueOnce({
+        status: 'failure',
+        runs: [
+          {
+            id: 701,
+            name: 'release',
+            status: 'completed',
+            conclusion: 'failure',
+            htmlUrl: 'https://github.com/ckingdon/agent-mesh/actions/runs/701',
+            updatedAt: '2026-12-17T12:00:10.000Z',
+            jobs: [
+              {
+                id: 801,
+                name: 'publish',
+                status: 'completed',
+                conclusion: 'failure',
+                htmlUrl: null,
+                steps: [],
+              },
+            ],
+          },
+        ],
+      })
+      // Still showing stale pre-rerun failure right after rerun request
+      .mockResolvedValueOnce({
+        status: 'failure',
+        runs: [
+          {
+            id: 701,
+            name: 'release',
+            status: 'completed',
+            conclusion: 'failure',
+            htmlUrl: 'https://github.com/ckingdon/agent-mesh/actions/runs/701',
+            updatedAt: '2026-12-17T12:00:10.000Z',
+            jobs: [],
+          },
+        ],
+      })
+      // Transitions to in_progress, then success
+      .mockResolvedValueOnce({
+        status: 'pending',
+        runs: [
+          {
+            id: 701,
+            name: 'release',
+            status: 'in_progress',
+            conclusion: null,
+            htmlUrl: 'https://github.com/ckingdon/agent-mesh/actions/runs/701',
+            updatedAt: '2026-12-17T12:01:05.000Z',
+            jobs: [],
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        status: 'success',
+        runs: [
+          {
+            id: 701,
+            name: 'release',
+            status: 'completed',
+            conclusion: 'success',
+            htmlUrl: 'https://github.com/ckingdon/agent-mesh/actions/runs/701',
+            updatedAt: '2026-12-17T12:02:00.000Z',
+            jobs: [],
+          },
+        ],
+      });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'merge_and_release' });
+    const merging = await h.shipRunner.tickRun(started);
+    const releasing = await h.shipRunner.tickRun(merging);
+    const tagged = await h.shipRunner.tickRun(releasing);
+    expect(tagged.releaseTag).toBe('v1.2.4');
+
+    const failed = await h.shipRunner.tickRun(tagged);
+    expect(failed.status).toBe('failed');
+    expect(failed.pipelineDetails?.releaseWorkflowStatus).toBe('failing');
+
+    // Advance clock before requesting rerun
+    nowMs = Date.parse('2026-12-17T12:01:00.000Z');
+    const rerunResumed = await h.shipRunner.retryShip(h.sessionId, {
+      action: 'rerun_release_jobs',
+    });
+    expect(h.githubMock.rerunFailedWorkflowJobs).toHaveBeenCalledWith('ckingdon', 'agent-mesh', 701);
+    // Stale pre-rerun failure within grace window keeps run in releasing/discovering
+    expect(rerunResumed.status).toBe('releasing');
+    expect(rerunResumed.pipelineDetails?.releaseWorkflowStatus).toBe('discovering');
+
+    nowMs += 10_000;
+    const running = await h.shipRunner.tickRun(rerunResumed);
+    expect(running.status).toBe('releasing');
+    expect(running.pipelineDetails?.releaseWorkflowStatus).toBe('running');
+    expect(running.pipelineDetails?.releaseRerunRequestedAt).toBeNull();
+
+    nowMs += 30_000;
+    const completed = await h.shipRunner.tickRun(running);
+    expect(completed.status).toBe('completed');
+    expect(completed.releaseTag).toBe('v1.2.4');
+  });
+
+  it('retag_release deletes draft release and reuses tag, or falls back to bump if published', async () => {
+    const h = await createTestHarness();
+    h.githubMock.getReleaseWorkflowStatus
+      .mockResolvedValueOnce({
+        status: 'failure',
+        runs: [
+          {
+            id: 702,
+            name: 'release',
+            status: 'completed',
+            conclusion: 'failure',
+            htmlUrl: null,
+            jobs: [],
+          },
+        ],
+      })
+      .mockResolvedValue({ status: 'success', runs: [] });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'merge_and_release' });
+    const merging = await h.shipRunner.tickRun(started);
+    const releasing = await h.shipRunner.tickRun(merging);
+    const tagged = await h.shipRunner.tickRun(releasing);
+    const failed = await h.shipRunner.tickRun(tagged);
+    expect(failed.status).toBe('failed');
+
+    // Case 1: Draft release exists -> deleted, re-cut with releaseVersion + replaceExistingTag: true
+    h.githubMock.getReleaseByTag.mockResolvedValue({
+      id: 555,
+      tagName: 'v1.2.4',
+      htmlUrl: 'https://github.com/ckingdon/agent-mesh/releases/tag/v1.2.4',
+      name: 'v1.2.4',
+      draft: true,
+      prerelease: false,
+    });
+
+    const retagged = await h.shipRunner.retryShip(h.sessionId, {
+      action: 'retag_release',
+      releaseTagStrategy: 'reuse',
+    });
+    expect(h.githubMock.deleteGitHubRelease).toHaveBeenCalledWith('ckingdon', 'agent-mesh', 555);
+    expect(retagged.status).toBe('releasing');
+    expect(retagged.releaseTag).toBe('v1.2.4');
+    const lastCreateRelease = h.shipActions.filter((a) => a.action === 'create_release').at(-1);
+    expect(lastCreateRelease?.releaseVersion).toBe('v1.2.4');
+    expect(lastCreateRelease?.replaceExistingTag).toBe(true);
+
+    // Case 2: Published non-draft release exists -> falls back to bump without deleting
+    h.githubMock.getReleaseWorkflowStatus.mockResolvedValueOnce({
+      status: 'failure',
+      runs: [
+        {
+          id: 703,
+          name: 'release',
+          status: 'completed',
+          conclusion: 'failure',
+          htmlUrl: null,
+          jobs: [],
+        },
+      ],
+    });
+    const failedAgain = await h.shipRunner.tickRun(retagged);
+    expect(failedAgain.status).toBe('failed');
+
+    h.githubMock.deleteGitHubRelease.mockClear();
+    h.githubMock.getReleaseByTag.mockResolvedValue({
+      id: 556,
+      tagName: 'v1.2.4',
+      htmlUrl: 'https://github.com/ckingdon/agent-mesh/releases/tag/v1.2.4',
+      name: 'v1.2.4',
+      draft: false,
+      prerelease: false,
+    });
+
+    const bumped = await h.shipRunner.retryShip(h.sessionId, {
+      action: 'retag_release',
+      releaseTagStrategy: 'reuse',
+    });
+    expect(h.githubMock.deleteGitHubRelease).not.toHaveBeenCalled();
+    expect(bumped.status).toBe('releasing');
+    const bumpCreateRelease = h.shipActions.filter((a) => a.action === 'create_release').at(-1);
+    expect(bumpCreateRelease?.releaseVersion).toBeUndefined();
+    expect(bumpCreateRelease?.replaceExistingTag).toBeUndefined();
+  });
+
+  it('fix_release rolls onto follow-up patch branch, dispatches fix turn with logs, and carries forward reuse tag', async () => {
+    const h = await createTestHarness();
+    h.githubMock.getReleaseWorkflowStatus.mockResolvedValueOnce({
+      status: 'failure',
+      runs: [
+        {
+          id: 704,
+          name: 'release',
+          status: 'completed',
+          conclusion: 'failure',
+          htmlUrl: 'https://github.com/ckingdon/agent-mesh/actions/runs/704',
+          jobs: [
+            {
+              id: 804,
+              name: 'release-job',
+              status: 'completed',
+              conclusion: 'failure',
+              htmlUrl: null,
+              steps: [],
+            },
+          ],
+        },
+      ],
+    });
+    h.githubMock.getFailedJobLogs.mockResolvedValue('Error: changelog missing entry for v1.2.4');
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'merge_and_release' });
+    const merging = await h.shipRunner.tickRun(started);
+    const releasing = await h.shipRunner.tickRun(merging);
+    const tagged = await h.shipRunner.tickRun(releasing);
+    const failed = await h.shipRunner.tickRun(tagged);
+    expect(failed.status).toBe('failed');
+
+    const updated = await h.shipRunner.retryShip(h.sessionId, { action: 'fix_release' });
+    expect(updated.pipelineDetails?.releaseRecoveryTag).toBe('v1.2.4');
+    expect(updated.pipelineDetails?.releaseTagStrategy).toBe('reuse');
+
+    await h.orchestrator.waitForSessionIdle(h.sessionId);
+    const sessionAfter = await h.sessionStore.getById(h.sessionId);
+    expect(sessionAfter?.branchName).not.toBe('agentmesh/ship-loop');
+    expect(h.dispatchedTurns).toHaveLength(1);
+    expect(h.dispatchedTurns[0]?.prompt).toContain('v1.2.4');
+    expect(h.dispatchedTurns[0]?.prompt).toContain('changelog missing entry for v1.2.4');
+
+    // Follow-up Ship automatically carries forward releaseRecoveryTag
+    const followUpShip = await h.shipRunner.startShip(h.sessionId, { mode: 'merge_and_release' });
+    expect(followUpShip.pipelineDetails?.releaseRecoveryTag).toBe('v1.2.4');
+    expect(followUpShip.pipelineDetails?.releaseTagStrategy).toBe('reuse');
+  });
+
+  it('skip_release marks failed release run completed as merged-only', async () => {
+    const h = await createTestHarness();
+    h.githubMock.getReleaseWorkflowStatus.mockResolvedValueOnce({
+      status: 'failure',
+      runs: [
+        {
+          id: 705,
+          name: 'release',
+          status: 'completed',
+          conclusion: 'failure',
+          htmlUrl: null,
+          jobs: [],
+        },
+      ],
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'merge_and_release' });
+    const merging = await h.shipRunner.tickRun(started);
+    const releasing = await h.shipRunner.tickRun(merging);
+    const tagged = await h.shipRunner.tickRun(releasing);
+    const failed = await h.shipRunner.tickRun(tagged);
+    expect(failed.status).toBe('failed');
+
+    const completed = await h.shipRunner.retryShip(h.sessionId, { action: 'skip_release' });
+    expect(completed.status).toBe('completed');
+    expect(completed.pipelineDetails?.releaseSkipped).toBe(true);
+    expect(completed.lastError).toBeNull();
+
+    const sessionAfter = await h.sessionStore.getById(h.sessionId);
+    expect(sessionAfter?.status).toBe('idle');
+    expect(sessionAfter?.phase).toBe('qa');
+
+    const messages = await h.sessionStore.listMessages(h.sessionId);
+    expect(messages.at(-1)?.content).toContain('merged-only');
   });
 });

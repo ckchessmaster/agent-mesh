@@ -1515,6 +1515,7 @@ export const ServerRequestShipActionMessageSchema = z.object({
   prNumber: z.number().int().positive().optional(),
   releaseVersion: z.string().optional(),
   releaseNotes: z.string().optional(),
+  replaceExistingTag: z.boolean().optional(),
 });
 
 export const ServerTerminalOpenMessageSchema = z.object({

@@ -944,6 +944,41 @@ export class GitHubClient {
 
     return { status: 'success', runs };
   }
+
+  /**
+   * Re-runs failed jobs in a GitHub Actions workflow run, falling back to a full
+   * workflow rerun when failed-only rerun is rejected (400/403/422).
+   */
+  async rerunFailedWorkflowJobs(owner: string, repo: string, runId: number): Promise<void> {
+    const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${runId}`;
+    try {
+      await this.requestJson<unknown>('POST', `${base}/rerun-failed-jobs`, {});
+    } catch (err) {
+      if (err instanceof GitHubApiError && (err.status === 400 || err.status === 403 || err.status === 422)) {
+        await this.requestJson<unknown>('POST', `${base}/rerun`, {});
+        return;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Deletes a GitHub Release by ID. Callers must ensure this is only invoked
+   * for draft releases (never published releases).
+   */
+  async deleteGitHubRelease(owner: string, repo: string, releaseId: number): Promise<void> {
+    try {
+      await this.requestJson<unknown>(
+        'DELETE',
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/${releaseId}`,
+      );
+    } catch (err) {
+      if (err instanceof GitHubApiError && err.status === 404) {
+        return;
+      }
+      throw err;
+    }
+  }
 }
 
 export function createGitHubClient(options: GitHubClientOptions): GitHubClient {

@@ -183,6 +183,7 @@ export function SideDrawer({
   // Ship tab state
   const [shipMode, setShipMode] = useState<ShipPolicyMode>('pr_only');
   const [releaseBump, setReleaseBump] = useState<ReleaseBump>('patch');
+  const [releaseTagStrategy, setReleaseTagStrategy] = useState<'reuse' | 'bump'>('reuse');
   const [enablePrReviewOnStart, setEnablePrReviewOnStart] = useState<boolean>(true);
   const [prTitle, setPrTitle] = useState('');
   const [startingShip, setStartingShip] = useState(false);
@@ -235,6 +236,10 @@ export function SideDrawer({
     Boolean(activeRun?.mergedAt) &&
     Boolean(session.branchName) &&
     session.branchName === activeRun?.branchName;
+  const failedReleaseTag =
+    activeRun?.status === 'failed'
+      ? activeRun.pipelineDetails?.releaseRecoveryTag ?? activeRun.releaseTag ?? null
+      : null;
 
   const handleSaveArtifact = async () => {
     const name = activeArtifact?.name ?? selectedArtifactName;
@@ -268,6 +273,12 @@ export function SideDrawer({
       await onStartShip({
         mode: shipMode,
         releaseBump: shipMode === 'merge_and_release' ? releaseBump : undefined,
+        ...(shipMode === 'merge_and_release' && failedReleaseTag
+          ? {
+              releaseTagStrategy,
+              ...(releaseTagStrategy === 'reuse' ? { releaseVersion: failedReleaseTag } : {}),
+            }
+          : {}),
         enablePrReview: enablePrReviewOnStart,
         title: prTitle.trim() || undefined,
       });
@@ -1067,6 +1078,132 @@ export function SideDrawer({
                 {(activeRun.status === 'failed' || activeRun.status === 'cancelled') &&
                   onRetryShip &&
                   (() => {
+                    const isReleaseFailure =
+                      Boolean(activeRun.releaseTag) ||
+                      (Boolean(activeRun.mergedAt) &&
+                        (session.shipPolicy?.mode ?? shipMode) === 'merge_and_release');
+
+                    if (isReleaseFailure) {
+                      const recoveryTag =
+                        activeRun.releaseTag ??
+                        activeRun.pipelineDetails?.releaseRecoveryTag ??
+                        null;
+                      return (
+                        <div className="mt-3 space-y-2">
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              disabled={retryingShip || skippingReview || !activeRun.releaseTag}
+                              onClick={async () => {
+                                setRetryingShip(true);
+                                try {
+                                  await onRetryShip({ action: 'rerun_release_jobs' });
+                                } finally {
+                                  setRetryingShip(false);
+                                }
+                              }}
+                              className="flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-2.5 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                            >
+                              {retryingShip ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <RefreshCw className="h-3.5 w-3.5" />
+                              )}
+                              <span>Re-run Failed Jobs</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={retryingShip || skippingReview}
+                              onClick={async () => {
+                                setRetryingShip(true);
+                                try {
+                                  await onRetryShip({
+                                    action: 'fix_release',
+                                    ...(recoveryTag ? { releaseTagStrategy } : {}),
+                                  });
+                                } finally {
+                                  setRetryingShip(false);
+                                }
+                              }}
+                              className="flex items-center justify-center gap-1.5 rounded-xl border border-indigo-500/50 bg-indigo-500/15 px-2.5 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-300 transition hover:bg-indigo-500/25 disabled:opacity-50"
+                            >
+                              <Rocket className="h-3.5 w-3.5" />
+                              <span>Fix Release with Agent</span>
+                            </button>
+                          </div>
+
+                          {recoveryTag && (
+                            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5">
+                              <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                                Tag on re-release:
+                              </span>
+                              <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setReleaseTagStrategy('reuse')}
+                                  className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                                    releaseTagStrategy === 'reuse'
+                                      ? 'bg-indigo-600 text-white'
+                                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                  }`}
+                                >
+                                  Reuse {recoveryTag}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setReleaseTagStrategy('bump')}
+                                  className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                                    releaseTagStrategy === 'bump'
+                                      ? 'bg-indigo-600 text-white'
+                                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                  }`}
+                                >
+                                  Bump next
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              disabled={retryingShip || skippingReview}
+                              onClick={async () => {
+                                setRetryingShip(true);
+                                try {
+                                  await onRetryShip({
+                                    action: 'retag_release',
+                                    ...(recoveryTag ? { releaseTagStrategy } : {}),
+                                  });
+                                } finally {
+                                  setRetryingShip(false);
+                                }
+                              }}
+                              className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                            >
+                              <Tag className="h-3 w-3" />
+                              <span>Re-tag from main</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={retryingShip || skippingReview}
+                              onClick={async () => {
+                                setRetryingShip(true);
+                                try {
+                                  await onRetryShip({ action: 'skip_release' });
+                                } finally {
+                                  setRetryingShip(false);
+                                }
+                              }}
+                              className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl border border-amber-600/40 dark:border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 transition hover:bg-amber-500/20 disabled:opacity-50"
+                            >
+                              <span>Skip Release</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
+
                     const blockedOnPrReview =
                       activeRun.pipelineDetails?.reviewVerdict === 'request_changes' &&
                       Boolean(activeRun.prNumber) &&
@@ -1263,24 +1400,57 @@ export function SideDrawer({
                 </div>
 
                 {shipMode === 'merge_and_release' && (
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                      Bump:
-                    </span>
-                    {(['patch', 'minor', 'major'] as const).map((bump) => (
-                      <button
-                        key={bump}
-                        type="button"
-                        onClick={() => setReleaseBump(bump)}
-                        className={`rounded-lg px-2.5 py-1 text-[11px] font-medium capitalize ${
-                          releaseBump === bump
-                            ? 'bg-indigo-600 text-white'
-                            : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]'
-                        }`}
-                      >
-                        {bump}
-                      </button>
-                    ))}
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                        Bump:
+                      </span>
+                      {(['patch', 'minor', 'major'] as const).map((bump) => (
+                        <button
+                          key={bump}
+                          type="button"
+                          onClick={() => setReleaseBump(bump)}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-medium capitalize ${
+                            releaseBump === bump
+                              ? 'bg-indigo-600 text-white'
+                              : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {bump}
+                        </button>
+                      ))}
+                    </div>
+                    {failedReleaseTag && (
+                      <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5">
+                        <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                          Release tag:
+                        </span>
+                        <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setReleaseTagStrategy('reuse')}
+                            className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                              releaseTagStrategy === 'reuse'
+                                ? 'bg-indigo-600 text-white'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            Reuse {failedReleaseTag}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setReleaseTagStrategy('bump')}
+                            className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                              releaseTagStrategy === 'bump'
+                                ? 'bg-indigo-600 text-white'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            Bump next
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 

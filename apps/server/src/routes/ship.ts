@@ -1,5 +1,6 @@
 import {
   ReleaseBumpSchema,
+  ReleaseTagStrategySchema,
   RetryShipInputSchema,
   ShipPolicyModeSchema,
 } from '@agentmesh/shared';
@@ -7,6 +8,8 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { RunnerRpcTimeoutError, RunnerUnavailableError } from '../runner/runner-hub.js';
 import {
+  BranchRolloverError,
+  DirtyWorktreeError,
   RepoNotFoundError,
   SessionNotFoundError,
 } from '../sessions/session-orchestrator.js';
@@ -33,6 +36,8 @@ export const StartShipBodySchema = z
     tagPrefix: z.string().optional(),
     createGithubRelease: z.boolean().optional(),
     releaseBranch: z.string().min(1).optional(),
+    releaseVersion: z.string().min(1).max(120).optional(),
+    releaseTagStrategy: ReleaseTagStrategySchema.optional(),
     prTitle: z.string().min(1).max(300).optional(),
     prBody: z.string().max(20_000).optional(),
     title: z.string().min(1).max(300).optional(),
@@ -136,6 +141,18 @@ export function registerShipRoutes(app: FastifyInstance, deps: ShipRoutesDeps): 
             shipRunId: err.shipRunId,
           });
         }
+        if (err instanceof DirtyWorktreeError || err instanceof BranchRolloverError) {
+          return reply.code(409).send({
+            error: 'branch_rollover_conflict',
+            message: err.message,
+          });
+        }
+        if (err instanceof RunnerUnavailableError) {
+          return reply.code(503).send({ error: 'runner_unavailable', message: err.message });
+        }
+        if (err instanceof RunnerRpcTimeoutError) {
+          return reply.code(504).send({ error: 'runner_timeout', message: err.message });
+        }
         throw err;
       }
     },
@@ -166,6 +183,18 @@ export function registerShipRoutes(app: FastifyInstance, deps: ShipRoutesDeps): 
             message: err.message,
             shipRunId: err.shipRunId,
           });
+        }
+        if (err instanceof DirtyWorktreeError || err instanceof BranchRolloverError) {
+          return reply.code(409).send({
+            error: 'branch_rollover_conflict',
+            message: err.message,
+          });
+        }
+        if (err instanceof RunnerUnavailableError) {
+          return reply.code(503).send({ error: 'runner_unavailable', message: err.message });
+        }
+        if (err instanceof RunnerRpcTimeoutError) {
+          return reply.code(504).send({ error: 'runner_timeout', message: err.message });
         }
         throw err;
       }

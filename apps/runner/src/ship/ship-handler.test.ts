@@ -525,4 +525,86 @@ describe('createRunnerShipHandler', () => {
     });
     expect(listCount).toBe(2);
   });
+
+  it('deletes remote and local tag before re-creating annotated tag when replaceExistingTag is true', async () => {
+    const gitCalls: string[][] = [];
+    const execCommand: ShipCommandRunner = async (cmd, args) => {
+      if (cmd !== 'git') {
+        throw new Error(`Unexpected command: ${cmd}`);
+      }
+      gitCalls.push([...args]);
+      if (args.includes('get-url')) {
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: 'https://github.com/ckingdon/agent-mesh.git\n',
+          stderr: '',
+          timedOut: false,
+          aborted: false,
+        };
+      }
+      if (args.includes('--list')) {
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: 'v1.8.1\nv1.8.2\n',
+          stderr: '',
+          timedOut: false,
+          aborted: false,
+        };
+      }
+      if (args.includes('rev-parse')) {
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: 'deadbeef12345678\n',
+          stderr: '',
+          timedOut: false,
+          aborted: false,
+        };
+      }
+      if (args.includes(':refs/tags/v1.8.2')) {
+        return {
+          exitCode: 1,
+          signal: null,
+          stdout: '',
+          stderr: "error: unable to delete 'refs/tags/v1.8.2': remote ref does not exist",
+          timedOut: false,
+          aborted: false,
+        };
+      }
+      return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+    };
+
+    const handler = createRunnerShipHandler({ execCommand });
+    const outcome = await handler(
+      makeShipRequest({
+        action: 'create_release',
+        releaseVersion: 'v1.8.2',
+        replaceExistingTag: true,
+        policy: ShipPolicySchema.parse({ mode: 'merge_and_release', releaseBump: 'patch' }),
+      }),
+      makeMockWorktreeManager(),
+      new AbortController().signal,
+    );
+
+    expect(outcome.exitCode).toBe(0);
+    expect(JSON.parse(outcome.stdout)).toEqual({
+      releaseTag: 'v1.8.2',
+      releaseUrl: null,
+      targetCommitish: 'deadbeef12345678',
+      previousTag: 'v1.8.2',
+      ghReleaseCreated: false,
+    });
+
+    const deleteRemoteIdx = gitCalls.findIndex((a) => a.includes(':refs/tags/v1.8.2'));
+    const deleteLocalIdx = gitCalls.findIndex((a) => a.includes('-d') && a.includes('v1.8.2'));
+    const createTagIdx = gitCalls.findIndex((a) => a.includes('-a') && a.includes('v1.8.2'));
+    const pushTagIdx = gitCalls.findIndex((a) => a.includes('refs/tags/v1.8.2'));
+
+    expect(deleteRemoteIdx).toBeGreaterThan(-1);
+    expect(deleteLocalIdx).toBeGreaterThan(deleteRemoteIdx);
+    expect(createTagIdx).toBeGreaterThan(deleteLocalIdx);
+    expect(pushTagIdx).toBeGreaterThan(createTagIdx);
+  });
 });

@@ -171,4 +171,34 @@ describe('ship UI helpers', () => {
       formatPipelineDuration('2026-12-11T03:00:00.000Z', '2026-12-11T03:00:12.000Z'),
     ).toBe('12s');
   });
+
+  it('handles releaseSkipped on completed merged-only ship runs', () => {
+    const skippedRun = makeRun({
+      status: 'completed',
+      prNumber: 201,
+      mergedAt: '2026-12-17T00:02:00.000Z',
+      releaseTag: 'v1.8.2',
+      pipelineDetails: {
+        prHeadSha: null,
+        prChecks: [],
+        releaseTargetSha: null,
+        releaseTaggedAt: null,
+        releaseWorkflowStatus: 'failing',
+        releaseWorkflowRuns: [],
+        releasePublished: false,
+        releaseDraft: false,
+        releaseSkipped: true,
+        updatedAt: '2026-12-17T00:03:00.000Z',
+      },
+    });
+
+    expect(computeShipStepState(skippedRun, 'merged')).toBe('done');
+    expect(computeShipStepState(skippedRun, 'release_pipeline')).toBe('idle');
+    expect(computeShipStepState(skippedRun, 'released')).toBe('idle');
+
+    const summary = summarizeShipStage(skippedRun);
+    expect(summary.summary).toBe('Merged #201 (release skipped)');
+    expect(summary.detail).toBe('Skipped v1.8.2');
+    expect(summary.tone).toBe('emerald');
+  });
 });

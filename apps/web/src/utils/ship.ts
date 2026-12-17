@@ -126,6 +126,9 @@ export function computeShipStepState(
   if (step === 'release_pipeline') {
     const wfStatus = run.pipelineDetails?.releaseWorkflowStatus;
     if (s === 'releasing') return 'active';
+    if (s === 'completed' && run.pipelineDetails?.releaseSkipped) {
+      return 'idle';
+    }
     if (s === 'completed' && (wfStatus === 'passing' || Boolean(run.releaseTag))) {
       return 'done';
     }
@@ -136,7 +139,9 @@ export function computeShipStepState(
   }
 
   if (step === 'released') {
-    if (s === 'completed' && Boolean(run.releaseTag)) return 'done';
+    if (s === 'completed' && Boolean(run.releaseTag) && !run.pipelineDetails?.releaseSkipped) {
+      return 'done';
+    }
     if (s === 'releasing') return 'active';
     if (s === 'failed' && Boolean(run.releaseTag)) return 'failed';
     return 'idle';
@@ -289,7 +294,18 @@ export function summarizeShipStage(run: ShipRunDto): ShipStageSummary {
         spinning: false,
       };
 
-    case 'completed':
+    case 'completed': {
+      if (run.pipelineDetails?.releaseSkipped) {
+        return {
+          badge: 'Done',
+          summary: run.mergedAt
+            ? `Merged${run.prNumber ? ` #${run.prNumber}` : ''} (release skipped)`
+            : 'Release skipped',
+          detail: run.releaseTag ? `Skipped ${run.releaseTag}` : null,
+          tone: 'emerald',
+          spinning: false,
+        };
+      }
       return {
         badge: 'Done',
         summary: run.releaseTag
@@ -301,6 +317,7 @@ export function summarizeShipStage(run: ShipRunDto): ShipStageSummary {
         tone: 'emerald',
         spinning: false,
       };
+    }
 
     case 'cancelled':
       return {

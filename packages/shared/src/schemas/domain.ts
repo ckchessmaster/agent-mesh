@@ -282,6 +282,9 @@ export type ShipReleaseWorkflowState = z.infer<typeof ShipReleaseWorkflowStateSc
 export const ShipReviewVerdictSchema = z.enum(['approve', 'request_changes', 'comment']);
 export type ShipReviewVerdict = z.infer<typeof ShipReviewVerdictSchema>;
 
+export const ReleaseTagStrategySchema = z.enum(['reuse', 'bump']);
+export type ReleaseTagStrategy = z.infer<typeof ReleaseTagStrategySchema>;
+
 export const ShipPipelineDetailsSchema = z.object({
   prHeadSha: z.string().nullable().optional(),
   prChecks: z.array(ShipPipelineJobSchema).default([]),
@@ -291,6 +294,14 @@ export const ShipPipelineDetailsSchema = z.object({
   releaseWorkflowRuns: z.array(ShipWorkflowRunSchema).default([]),
   releasePublished: z.boolean().default(false),
   releaseDraft: z.boolean().default(false),
+  /** Target tag (e.g. "v1.8.2") carried forward to reuse on the next create_release step. */
+  releaseRecoveryTag: z.string().nullable().optional(),
+  /** Tag strategy chosen for release recovery ('reuse' | 'bump'). */
+  releaseTagStrategy: ReleaseTagStrategySchema.nullable().optional(),
+  /** Timestamp when a GitHub Actions rerun was requested, used for discovery grace window. */
+  releaseRerunRequestedAt: z.string().nullable().optional(),
+  /** True when the user explicitly skipped release after PR merge (merged-only completion). */
+  releaseSkipped: z.boolean().optional(),
   branchUpdateAttempts: z.number().int().min(0).optional(),
   branchUpdatedFromSha: z.string().nullable().optional(),
   branchUpdatedAt: z.string().nullable().optional(),
@@ -315,6 +326,10 @@ export const RetryShipActionSchema = z.enum([
   'fix_review',
   'rerun_review',
   'skip_review',
+  'rerun_release_jobs',
+  'fix_release',
+  'retag_release',
+  'skip_release',
 ]);
 export type RetryShipAction = z.infer<typeof RetryShipActionSchema>;
 
@@ -322,6 +337,7 @@ export const RetryShipInputSchema = z
   .object({
     action: RetryShipActionSchema.optional(),
     skipPrReview: z.boolean().optional(),
+    releaseTagStrategy: ReleaseTagStrategySchema.optional(),
   })
   .default({});
 export type RetryShipInput = z.infer<typeof RetryShipInputSchema>;

@@ -1773,6 +1773,54 @@ describe('UI component render checks', () => {
     );
     expect(drawerFailedShipHtml).toContain('Continue / Retry Ship (+3 CI retries)');
 
+    const drawerFailedReleaseHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="ship"
+        onChangeTab={vi.fn()}
+        session={sampleSession}
+        artifacts={[]}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        shipStatus={{
+          shipRun: {
+            id: 'ship-failed-release',
+            sessionId: projectSession.id,
+            branchName: 'agentmesh/test',
+            prNumber: 99,
+            prUrl: 'https://github.com/o/r/pull/99',
+            ciStatus: 'passing',
+            ciFixAttempts: 0,
+            status: 'failed',
+            lastError: 'Release workflow failed for v1.8.2',
+            mergedAt: '2026-12-01T00:03:00.000Z',
+            releaseTag: 'v1.8.2',
+            releaseUrl: null,
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-01T00:05:00.000Z',
+          },
+          history: [],
+        }}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+        onRetryShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(drawerFailedReleaseHtml).toContain('Re-run Failed Jobs');
+    expect(drawerFailedReleaseHtml).toContain('Fix Release with Agent');
+    expect(drawerFailedReleaseHtml).toContain('Re-tag from main');
+    expect(drawerFailedReleaseHtml).toContain('Reuse v1.8.2');
+    expect(drawerFailedReleaseHtml).toContain('Bump next');
+    expect(drawerFailedReleaseHtml).toContain('Skip Release');
+
     const skillsHtml = renderToStaticMarkup(
       <SkillsView
         initialData={{
