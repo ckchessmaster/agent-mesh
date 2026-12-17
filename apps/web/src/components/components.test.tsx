@@ -4085,6 +4085,19 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
       /^<div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain">/,
     );
 
+    const embeddedMemoriesHtml = renderToStaticMarkup(
+      <MemoriesView
+        projects={[]}
+        projectId="proj-1"
+        hideScopeFilter
+        defaultScope="project"
+        embedded
+      />,
+    );
+    expect(embeddedMemoriesHtml).toMatch(/^<div class="min-w-0 space-y-4">/);
+    expect(embeddedMemoriesHtml).not.toContain('overflow-y-auto');
+    expect(embeddedMemoriesHtml).not.toContain('overscroll-contain');
+
     const routingHtml = renderToStaticMarkup(
       <RoutingConsole
         providerStatuses={[sampleProviderStatus]}
