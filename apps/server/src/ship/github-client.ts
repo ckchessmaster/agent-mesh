@@ -102,6 +102,7 @@ export interface ReleaseWorkflowRunSummary {
 
 export interface ReleaseWorkflowStatusOptions {
   headSha?: string;
+  since?: string;
   includeJobs?: boolean;
 }
 
@@ -887,6 +888,7 @@ export class GitHubClient {
       conclusion?: string | null;
       html_url?: string | null;
       head_branch?: string | null;
+      head_sha?: string | null;
       created_at?: string | null;
       updated_at?: string | null;
     };
@@ -908,6 +910,23 @@ export class GitHubClient {
       );
       rawRuns = (fallback.data.workflow_runs ?? []).filter((r) => r.head_branch === tagName);
     }
+
+    const sinceMs = options.since ? Date.parse(options.since) : NaN;
+    const hasSinceFilter = Number.isFinite(sinceMs);
+
+    rawRuns = rawRuns.filter((r) => {
+      if (options.headSha && r.head_sha && r.head_sha !== options.headSha) {
+        return false;
+      }
+      if (hasSinceFilter && r.created_at) {
+        const createdMs = Date.parse(r.created_at);
+        // Allow 5s clock-skew tolerance between server timestamp and GitHub created_at
+        if (Number.isFinite(createdMs) && createdMs < sinceMs - 5_000) {
+          return false;
+        }
+      }
+      return true;
+    });
 
     const runs: ReleaseWorkflowRunSummary[] = rawRuns.map((r) => ({
       id: r.id,
@@ -943,6 +962,41 @@ export class GitHubClient {
     }
 
     return { status: 'success', runs };
+  }
+
+  /**
+   * Re-runs failed jobs in a GitHub Actions workflow run, falling back to a full
+   * workflow rerun when failed-only rerun is rejected (400/403/422).
+   */
+  async rerunFailedWorkflowJobs(owner: string, repo: string, runId: number): Promise<void> {
+    const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${runId}`;
+    try {
+      await this.requestJson<unknown>('POST', `${base}/rerun-failed-jobs`, {});
+    } catch (err) {
+      if (err instanceof GitHubApiError && (err.status === 400 || err.status === 403 || err.status === 422)) {
+        await this.requestJson<unknown>('POST', `${base}/rerun`, {});
+        return;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Deletes a GitHub Release by ID. Callers must ensure this is only invoked
+   * for draft releases (never published releases).
+   */
+  async deleteGitHubRelease(owner: string, repo: string, releaseId: number): Promise<void> {
+    try {
+      await this.requestJson<unknown>(
+        'DELETE',
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/${releaseId}`,
+      );
+    } catch (err) {
+      if (err instanceof GitHubApiError && err.status === 404) {
+        return;
+      }
+      throw err;
+    }
   }
 }
 

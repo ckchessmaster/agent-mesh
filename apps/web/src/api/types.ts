@@ -968,6 +968,8 @@ export interface ShipStatusResponse {
 export interface StartShipInput {
   mode?: ShipPolicyMode;
   releaseBump?: ReleaseBump;
+  releaseVersion?: string;
+  releaseTagStrategy?: 'reuse' | 'bump';
   enablePrReview?: boolean;
   maxReviewFixAttempts?: number;
   title?: string;

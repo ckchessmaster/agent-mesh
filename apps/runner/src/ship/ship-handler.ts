@@ -616,6 +616,41 @@ async function handleCutRelease(ctx: ActionContext): Promise<ShipActionOutcome> 
     };
   }
 
+  // 3b. When reusing a failed release tag, delete the existing remote + local tag first
+  // so pushing the new annotated tag triggers a fresh `on: push: tags:` workflow run.
+  if (req.replaceExistingTag === true && req.releaseVersion?.trim()) {
+    const deleteRemoteRes = await execCommand(
+      'git',
+      ['-C', worktreePath, 'push', 'origin', `:refs/tags/${nextTag}`],
+      {
+        cwd: worktreePath,
+        env: gitEnv,
+        timeoutMs,
+        signal,
+      },
+    );
+    if (deleteRemoteRes.exitCode !== 0) {
+      const errText = `${deleteRemoteRes.stderr}\n${deleteRemoteRes.stdout}`.toLowerCase();
+      const isMissingRef =
+        errText.includes('remote ref does not exist') || errText.includes('does not exist');
+      if (!isMissingRef) {
+        return {
+          exitCode: deleteRemoteRes.exitCode,
+          stdout: deleteRemoteRes.stdout,
+          stderr: deleteRemoteRes.stderr,
+          error: `Failed to delete existing remote tag ${nextTag}: ${deleteRemoteRes.stderr.trim() || deleteRemoteRes.stdout.trim()}`,
+        };
+      }
+    }
+
+    await execCommand('git', ['-C', worktreePath, 'tag', '-d', nextTag], {
+      cwd: worktreePath,
+      env: gitEnv,
+      timeoutMs,
+      signal,
+    });
+  }
+
   // 4. Create annotated tag and push it to origin
   const tagMessage = req.releaseNotes?.trim() || `Release ${nextTag}`;
   const createTagRes = await execCommand(
