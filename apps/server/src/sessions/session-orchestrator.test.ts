@@ -2190,9 +2190,11 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     const repo = await seedStandardRepoAndProviders(app, headers);
 
     // 1. Resumed session: compact once (Stage 1), then zero-cooldown failover (Stage 2)
+    // NOTE: title deliberately avoids the words "failover"/"claude -> codex" so the
+    // brief assertions below cannot pass coincidentally via the embedded session title.
     const resumingSession = await app.ctx.sessionStore.create({
       repoId: repo.id,
-      title: 'VRAM overflow -> failover',
+      title: 'VRAM overflow escalation path',
       mode: 'interactive',
       phase: 'chat',
     });
@@ -2219,10 +2221,14 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
       'spence-qwen',
       'openrouter-deepseek',
     ]);
+    // Stage 1: same-provider compact retry uses the compaction-specific reason
     expect(mockRunner.dispatches[1]!.input.externalSessionId).toBeNull();
     expect(mockRunner.dispatches[1]!.input.handoffBrief).toContain('Cross-Harness Handoff Brief');
-    // Cross-provider failover dispatch got its own handoff brief
-    expect(mockRunner.dispatches[2]!.input.handoffBrief).toContain('failover');
+    expect(mockRunner.dispatches[1]!.input.handoffBrief).toContain('vram_context_overflow_compacted');
+    // Stage 2: after the compacted retry fails, the sticky recovery flag must NOT
+    // shadow the cross-provider failover brief (from claude harness -> codex harness)
+    expect(mockRunner.dispatches[2]!.input.handoffBrief).toContain('claude -> codex');
+    expect(mockRunner.dispatches[2]!.input.handoffBrief).toContain('failover:');
     expect(events.find((e) => e.type === 'session_notice')).toMatchObject({
       kind: 'session_recovered',
     });
@@ -2230,6 +2236,14 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     expect(failoverEvt).toBeDefined();
     if (failoverEvt && failoverEvt.type === 'failover_notice') {
       expect(failoverEvt.cooldownSeconds).toBe(0);
+    }
+    // The cross-provider switch must still emit model_switched
+    const modelSwitchEvt = events.find((e) => e.type === 'model_switched');
+    expect(modelSwitchEvt).toBeDefined();
+    if (modelSwitchEvt && modelSwitchEvt.type === 'model_switched') {
+      expect(modelSwitchEvt.fromAccountId).toBe('spence-qwen');
+      expect(modelSwitchEvt.toAccountId).toBe('openrouter-deepseek');
+      expect(modelSwitchEvt.reason).toContain('failover:');
     }
 
     // Strata was never put into cooldown: smaller sessions keep routing to it
@@ -2399,6 +2413,9 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     expect(mockRunner.dispatches[2]!.input.accountId).toBe('spence-qwen');
     expect(mockRunner.dispatches[2]!.input.externalSessionId).toBeNull();
     expect(mockRunner.dispatches[2]!.input.handoffBrief).toContain('Cross-Harness Handoff Brief');
+    // Manual compact request forces the compaction brief even when the native map
+    // was re-seeded (flag must be consumed exactly once, on this attempt)
+    expect(mockRunner.dispatches[2]!.input.handoffBrief).toContain('user_requested_compact_retry');
     expect(retryEvents.some((e) => e.type === 'session_notice' && e.kind === 'session_recovered')).toBe(
       true,
     );

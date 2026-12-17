@@ -2343,6 +2343,11 @@ export class SessionOrchestrator {
           provider.harnessType,
           recoveryHandoffReason,
         );
+        // The recovery handoff is consumed by this attempt: clear the sticky flag so
+        // a later Stage 2 failover to a DIFFERENT provider still takes the
+        // cross-provider branch (correct from->to harness pair, `failover: ...`
+        // reason, and model_switched SSE event).
+        forceRecoveryHandoff = false;
       } else if (
         !previousProvider &&
         !existingNativeId &&
