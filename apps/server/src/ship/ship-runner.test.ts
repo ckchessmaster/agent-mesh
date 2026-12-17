@@ -711,6 +711,61 @@ describe('GitHubClient & URL parsing', () => {
     });
   });
 
+  it('filters historical failed release workflow runs by headSha and since timestamp', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          workflow_runs: [
+            {
+              id: 100,
+              name: 'release',
+              status: 'completed',
+              conclusion: 'failure',
+              head_branch: 'v1.8.2',
+              head_sha: 'old-sha',
+              created_at: '2026-12-17T10:00:00.000Z',
+              updated_at: '2026-12-17T10:02:00.000Z',
+            },
+            {
+              id: 101,
+              name: 'release',
+              status: 'completed',
+              conclusion: 'failure',
+              head_branch: 'v1.8.2',
+              head_sha: 'new-sha',
+              created_at: '2026-12-17T10:05:00.000Z',
+              updated_at: '2026-12-17T10:06:00.000Z',
+            },
+            {
+              id: 102,
+              name: 'release',
+              status: 'in_progress',
+              conclusion: null,
+              head_branch: 'v1.8.2',
+              head_sha: 'new-sha',
+              created_at: '2026-12-17T11:00:00.000Z',
+              updated_at: '2026-12-17T11:00:05.000Z',
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const client = createGitHubClient({
+      pat: 'ghp_test',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    const status = await client.getReleaseWorkflowStatus('o', 'r', 'v1.8.2', {
+      headSha: 'new-sha',
+      since: '2026-12-17T11:00:00.000Z',
+    });
+
+    expect(status.status).toBe('pending');
+    expect(status.runs.map((r) => r.id)).toEqual([102]);
+  });
+
   it('parses /ship slash command args cleanly', () => {
     expect(parseShipSlashArgs('')).toEqual({});
     expect(parseShipSlashArgs('pr')).toEqual({ mode: 'pr_only' });

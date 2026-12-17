@@ -1821,6 +1821,65 @@ describe('UI component render checks', () => {
     expect(drawerFailedReleaseHtml).toContain('Bump next');
     expect(drawerFailedReleaseHtml).toContain('Skip Release');
 
+    const drawerBumpedReleaseHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="ship"
+        onChangeTab={vi.fn()}
+        session={sampleSession}
+        artifacts={[]}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        shipStatus={{
+          shipRun: {
+            id: 'ship-failed-release-bump',
+            sessionId: projectSession.id,
+            branchName: 'agentmesh/test',
+            prNumber: 99,
+            prUrl: 'https://github.com/o/r/pull/99',
+            ciStatus: 'passing',
+            ciFixAttempts: 0,
+            status: 'failed',
+            lastError: 'Release workflow failed for v1.8.2',
+            mergedAt: '2026-12-01T00:03:00.000Z',
+            releaseTag: 'v1.8.2',
+            releaseUrl: null,
+            pipelineDetails: {
+              prHeadSha: null,
+              prChecks: [],
+              releaseTargetSha: null,
+              releaseTaggedAt: null,
+              releaseWorkflowStatus: 'failing',
+              releaseWorkflowRuns: [],
+              releasePublished: false,
+              releaseDraft: false,
+              releaseRecoveryTag: null,
+              releaseTagStrategy: 'bump',
+              releaseRerunRequestedAt: null,
+              updatedAt: '2026-12-01T00:05:00.000Z',
+            },
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-01T00:05:00.000Z',
+          },
+          history: [],
+        }}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+        onRetryShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(drawerBumpedReleaseHtml).toMatch(
+      /class="[^"]*bg-indigo-600 text-white[^"]*">Bump next<\/button>/,
+    );
+
     const skillsHtml = renderToStaticMarkup(
       <SkillsView
         initialData={{

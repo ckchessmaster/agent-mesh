@@ -1721,7 +1721,6 @@ export class ShipRunner {
         releaseWorkflowStatus: 'discovering',
         releaseWorkflowRuns: [],
         releaseRerunRequestedAt: nowIso,
-        releaseTaggedAt: nowIso,
         releaseSkipped: false,
         updatedAt: nowIso,
       };
@@ -3152,6 +3151,9 @@ export class ShipRunner {
     const { owner, repo: repoName } = parseGitHubOwnerRepo(repo.cloneUrl);
     const wf = await github.getReleaseWorkflowStatus(owner, repoName, run.releaseTag, {
       ...(details.releaseTargetSha ? { headSha: details.releaseTargetSha } : {}),
+      ...(!details.releaseRerunRequestedAt && details.releaseTaggedAt
+        ? { since: details.releaseTaggedAt }
+        : {}),
       includeJobs: true,
     });
     const mappedRuns = mapWorkflowRuns(wf.runs);

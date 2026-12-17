@@ -183,7 +183,9 @@ export function SideDrawer({
   // Ship tab state
   const [shipMode, setShipMode] = useState<ShipPolicyMode>('pr_only');
   const [releaseBump, setReleaseBump] = useState<ReleaseBump>('patch');
-  const [releaseTagStrategy, setReleaseTagStrategy] = useState<'reuse' | 'bump'>('reuse');
+  const [releaseTagStrategy, setReleaseTagStrategy] = useState<'reuse' | 'bump'>(() =>
+    shipStatus?.shipRun?.pipelineDetails?.releaseTagStrategy === 'bump' ? 'bump' : 'reuse',
+  );
   const [enablePrReviewOnStart, setEnablePrReviewOnStart] = useState<boolean>(true);
   const [prTitle, setPrTitle] = useState('');
   const [startingShip, setStartingShip] = useState(false);
@@ -223,23 +225,32 @@ export function SideDrawer({
     session?.shipPolicy?.enablePrReview,
   ]);
 
+  const activeRun = shipStatus?.shipRun ?? null;
+  const isShipActive = activeRun !== null && isActiveShipRunStatus(activeRun.status);
+  const isMergedOnCurrentBranch =
+    Boolean(activeRun?.mergedAt) &&
+    Boolean(session?.branchName) &&
+    session?.branchName === activeRun?.branchName;
+  const failedReleaseTag =
+    activeRun?.status === 'failed'
+      ? activeRun.pipelineDetails?.releaseRecoveryTag ?? activeRun.releaseTag ?? null
+      : null;
+
+  useEffect(() => {
+    const persistedStrategy = activeRun?.pipelineDetails?.releaseTagStrategy;
+    if (persistedStrategy === 'reuse' || persistedStrategy === 'bump') {
+      setReleaseTagStrategy(persistedStrategy);
+    } else {
+      setReleaseTagStrategy('reuse');
+    }
+  }, [session?.id, activeRun?.id, activeRun?.pipelineDetails?.releaseTagStrategy]);
+
   if (!open || !session) return null;
 
   const parsedDiffFiles = parseUnifiedDiff(diff?.patch ?? '');
   const displayedDiffFiles = selectedDiffFile
     ? parsedDiffFiles.filter((f) => f.path === selectedDiffFile)
     : parsedDiffFiles;
-
-  const activeRun = shipStatus?.shipRun ?? null;
-  const isShipActive = activeRun !== null && isActiveShipRunStatus(activeRun.status);
-  const isMergedOnCurrentBranch =
-    Boolean(activeRun?.mergedAt) &&
-    Boolean(session.branchName) &&
-    session.branchName === activeRun?.branchName;
-  const failedReleaseTag =
-    activeRun?.status === 'failed'
-      ? activeRun.pipelineDetails?.releaseRecoveryTag ?? activeRun.releaseTag ?? null
-      : null;
 
   const handleSaveArtifact = async () => {
     const name = activeArtifact?.name ?? selectedArtifactName;

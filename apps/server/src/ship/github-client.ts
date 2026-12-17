@@ -102,6 +102,7 @@ export interface ReleaseWorkflowRunSummary {
 
 export interface ReleaseWorkflowStatusOptions {
   headSha?: string;
+  since?: string;
   includeJobs?: boolean;
 }
 
@@ -887,6 +888,7 @@ export class GitHubClient {
       conclusion?: string | null;
       html_url?: string | null;
       head_branch?: string | null;
+      head_sha?: string | null;
       created_at?: string | null;
       updated_at?: string | null;
     };
@@ -908,6 +910,23 @@ export class GitHubClient {
       );
       rawRuns = (fallback.data.workflow_runs ?? []).filter((r) => r.head_branch === tagName);
     }
+
+    const sinceMs = options.since ? Date.parse(options.since) : NaN;
+    const hasSinceFilter = Number.isFinite(sinceMs);
+
+    rawRuns = rawRuns.filter((r) => {
+      if (options.headSha && r.head_sha && r.head_sha !== options.headSha) {
+        return false;
+      }
+      if (hasSinceFilter && r.created_at) {
+        const createdMs = Date.parse(r.created_at);
+        // Allow 5s clock-skew tolerance between server timestamp and GitHub created_at
+        if (Number.isFinite(createdMs) && createdMs < sinceMs - 5_000) {
+          return false;
+        }
+      }
+      return true;
+    });
 
     const runs: ReleaseWorkflowRunSummary[] = rawRuns.map((r) => ({
       id: r.id,
