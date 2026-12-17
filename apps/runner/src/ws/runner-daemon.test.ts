@@ -2132,4 +2132,105 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     releaseAttempt0();
     await daemon.stop();
   });
+
+  it('auto-installs missing harnesses on connect, responds to sync_harnesses, and honors sync_runner_state overrides', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-auto-harness',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      HEARTBEAT_INTERVAL_MS: '60000',
+      RUNNER_HARNESS_UPDATE_STARTUP_DELAY_MS: '0',
+    });
+
+    const installed = new Set<string>();
+    const installCalls: Array<{ harness: string; action: string }> = [];
+    let releaseCopilotUpdate!: () => void;
+    const copilotUpdateGate = new Promise<void>((resolve) => {
+      releaseCopilotUpdate = resolve;
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      autoManageHarnesses: true,
+      logger: silentLogger,
+      syncCliAuthStateImpl: skipCliAuthSync,
+      detectCapabilities: async () => [
+        { harness: 'agy', available: true, version: '1.0.0' },
+        { harness: 'copilot', available: true, version: '1.5.0' },
+        { harness: 'claude', available: installed.has('claude'), ...(installed.has('claude') ? { version: '2.0.0' } : {}) },
+        { harness: 'codex', available: true, version: '0.30.0' },
+      ],
+      installHarnessImpl: async (opts) => {
+        installCalls.push({ harness: opts.harness, action: opts.action });
+        if (opts.harness === 'copilot' && opts.action === 'update') {
+          await copilotUpdateGate;
+        }
+        installed.add(opts.harness);
+        return { ok: true, method: 'npm', exitCode: 0, output: 'ok' };
+      },
+    });
+
+    daemon.start();
+    const hello = await server.waitForMessage('runner_hello');
+    expect(hello.harnessSyncStatus?.enabled).toBe(true);
+
+    // Startup sync automatically installs missing `claude` and publishes capabilities + idle state
+    await vi.waitFor(() => {
+      expect(installCalls).toContainEqual({ harness: 'claude', action: 'install' });
+      const statusMsg = server.messages.find(
+        (m) =>
+          m.type === 'harness_sync_status' &&
+          m.status.state === 'idle' &&
+          m.capabilities?.some((c) => c.harness === 'claude' && c.available),
+      );
+      expect(statusMsg).toBeDefined();
+    });
+
+    // Server triggers sync_harnesses update_all: daemon must acknowledge immediately
+    // with accepted: true while copilot update is still blocked on copilotUpdateGate.
+    server.sendToLatest({
+      type: 'sync_harnesses',
+      requestId: 'sync-req-1',
+      mode: 'update_all',
+      harnesses: ['copilot'],
+      force: true,
+    });
+    const syncRes = await server.waitForMessage(
+      'sync_harnesses_result',
+      (m) => m.requestId === 'sync-req-1',
+    );
+    expect(syncRes.ok).toBe(true);
+    expect(syncRes.accepted).toBe(true);
+    expect(syncRes.status.state).toBe('running');
+
+    releaseCopilotUpdate();
+    await vi.waitFor(() => {
+      expect(installCalls).toContainEqual({ harness: 'copilot', action: 'update' });
+      const doneMsg = server.messages.find(
+        (m) =>
+          m.type === 'harness_sync_status' &&
+          m.requestId === 'sync-req-1' &&
+          m.status.state === 'idle',
+      );
+      expect(doneMsg).toBeDefined();
+    });
+
+    // Server flips agentExecution to false -> disabled
+    server.sendToLatest({
+      type: 'sync_runner_state',
+      acceptingWork: true,
+      agentExecution: false,
+      labels: ['gpu-only'],
+    });
+    await vi.waitFor(() => {
+      const disabledMsg = server.messages.find(
+        (m) => m.type === 'harness_sync_status' && m.status.state === 'disabled',
+      );
+      expect(disabledMsg).toBeDefined();
+    });
+
+    await daemon.stop();
+  });
 });

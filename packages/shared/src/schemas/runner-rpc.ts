@@ -121,6 +121,8 @@ export const CompanionProbeSpecSchema = z.object({
   name: z.string().min(1),
   binary: z.string().min(1),
   installCommand: z.string().min(1).nullable().optional(),
+  installCommandWindows: z.string().min(1).nullable().optional(),
+  requiredRunnerLabels: z.array(RunnerLabelSchema).default([]),
   loginCommand: z.array(z.string().min(1)).optional(),
   authCheckCommand: z.array(z.string().min(1)).optional(),
   modelsCommand: z.array(z.string().min(1)).optional(),
@@ -128,6 +130,55 @@ export const CompanionProbeSpecSchema = z.object({
   stateDirs: z.array(z.string().min(1)).default([]),
 });
 export type CompanionProbeSpec = z.infer<typeof CompanionProbeSpecSchema>;
+
+export const HarnessSyncItemStateSchema = z.enum([
+  'idle',
+  'installing',
+  'updating',
+  'deferred',
+  'up_to_date',
+  'unreachable',
+  'skipped',
+  'failed',
+]);
+export type HarnessSyncItemState = z.infer<typeof HarnessSyncItemStateSchema>;
+
+export const HarnessSyncItemKindSchema = z.enum(['harness', 'companion']);
+export type HarnessSyncItemKind = z.infer<typeof HarnessSyncItemKindSchema>;
+
+export const HarnessSyncItemStatusSchema = z.object({
+  kind: HarnessSyncItemKindSchema,
+  id: z.string().min(1),
+  name: z.string().min(1),
+  state: HarnessSyncItemStateSchema,
+  version: z.string().nullable().optional(),
+  method: z.string().nullable().optional(),
+  detail: z.string().nullable().optional(),
+  lastCheckedAt: z.string().datetime().nullable().optional(),
+  lastUpdatedAt: z.string().datetime().nullable().optional(),
+  nextRetryAt: z.string().datetime().nullable().optional(),
+});
+export type HarnessSyncItemStatus = z.infer<typeof HarnessSyncItemStatusSchema>;
+
+export const RunnerHarnessSyncStateSchema = z.enum([
+  'idle',
+  'running',
+  'deferred',
+  'disabled',
+]);
+export type RunnerHarnessSyncState = z.infer<typeof RunnerHarnessSyncStateSchema>;
+
+export const RunnerHarnessSyncStatusSchema = z.object({
+  state: RunnerHarnessSyncStateSchema,
+  enabled: z.boolean(),
+  reason: z.string().nullable().optional(),
+  currentTarget: z.string().nullable().optional(),
+  lastRunAt: z.string().datetime().nullable().optional(),
+  lastCompletedAt: z.string().datetime().nullable().optional(),
+  nextScheduledAt: z.string().datetime().nullable().optional(),
+  items: z.array(HarnessSyncItemStatusSchema).default([]),
+});
+export type RunnerHarnessSyncStatus = z.infer<typeof RunnerHarnessSyncStatusSchema>;
 
 export const DiscoveredModelSchema = z.object({
   id: z.string().min(1),
@@ -528,6 +579,7 @@ export const RunnerHelloMessageSchema = z.object({
   authBundleHashes: z.record(z.string(), z.string()).optional(),
   /** Total physical system RAM in MiB. */
   totalMemoryMb: z.number().nonnegative().optional(),
+  harnessSyncStatus: RunnerHarnessSyncStatusSchema.nullable().optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -576,8 +628,66 @@ export const RunnerInfoSchema = z.object({
   visualCaptureAvailable: z.boolean().optional(),
   authSyncEnabled: z.boolean().optional(),
   authBundleHashes: z.record(z.string(), z.string()).optional(),
+  harnessSyncStatus: RunnerHarnessSyncStatusSchema.nullable().optional(),
 });
 export type RunnerInfo = z.infer<typeof RunnerInfoSchema>;
+
+export const HarnessSyncModeSchema = z.enum(['ensure_missing', 'update_all']);
+export type HarnessSyncMode = z.infer<typeof HarnessSyncModeSchema>;
+
+export const TriggerHarnessSyncInputSchema = z.object({
+  mode: HarnessSyncModeSchema.default('update_all'),
+  harnesses: z.array(HarnessTypeSchema).optional(),
+  companionIds: z.array(z.string().min(1)).optional(),
+  force: z.boolean().default(true),
+});
+export type TriggerHarnessSyncInput = z.input<typeof TriggerHarnessSyncInputSchema>;
+
+export const TriggerHarnessSyncResponseSchema = z.object({
+  ok: z.boolean(),
+  accepted: z.boolean(),
+  deferred: z.boolean().default(false),
+  runner: RunnerInfoSchema,
+  status: RunnerHarnessSyncStatusSchema.nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+export type TriggerHarnessSyncResponse = z.infer<typeof TriggerHarnessSyncResponseSchema>;
+
+export const FleetHarnessSyncRunnerResultSchema = z.object({
+  runnerId: z.string().min(1),
+  hostname: z.string().min(1),
+  ok: z.boolean(),
+  accepted: z.boolean(),
+  deferred: z.boolean().default(false),
+  status: RunnerHarnessSyncStatusSchema.nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+export type FleetHarnessSyncRunnerResult = z.infer<typeof FleetHarnessSyncRunnerResultSchema>;
+
+export const FleetHarnessSyncResponseSchema = z.object({
+  ok: z.boolean(),
+  results: z.array(FleetHarnessSyncRunnerResultSchema).default([]),
+});
+export type FleetHarnessSyncResponse = z.infer<typeof FleetHarnessSyncResponseSchema>;
+
+export const InstallCompanionInputSchema = z.object({
+  runnerId: z.string().min(1).optional(),
+  allRunners: z.boolean().optional(),
+});
+export type InstallCompanionInput = z.infer<typeof InstallCompanionInputSchema>;
+
+export const InstallCompanionRunnerResultSchema = z.object({
+  runnerId: z.string().min(1),
+  hostname: z.string().min(1),
+  platform: z.string().min(1),
+  ok: z.boolean(),
+  skipped: z.boolean().default(false),
+  unreachable: z.boolean().default(false),
+  exitCode: z.number().int(),
+  output: z.string().default(''),
+  error: z.string().nullable().optional(),
+});
+export type InstallCompanionRunnerResult = z.infer<typeof InstallCompanionRunnerResultSchema>;
 
 export const StrataControlInputSchema = z.object({
   action: StrataControlActionSchema,
@@ -724,6 +834,7 @@ export const RunnerHeartbeatMessageSchema = z.object({
   gpus: z.array(RunnerGpuInfoSchema).optional(),
   strataInstances: z.array(RunnerStrataInstanceStatusSchema).optional(),
   visualCaptureAvailable: z.boolean().optional(),
+  harnessSyncStatus: RunnerHarnessSyncStatusSchema.nullable().optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -820,8 +931,11 @@ export const RunnerCliAuthStatusResultMessageSchema = z.object({
 export const RunnerInstallCompanionResultMessageSchema = z.object({
   type: z.literal('install_companion_result'),
   requestId: z.string().min(1),
+  runnerId: z.string().min(1).optional(),
   companionId: z.string().min(1),
   ok: z.boolean(),
+  skipped: z.boolean().optional(),
+  unreachable: z.boolean().optional(),
   exitCode: z.number().int(),
   output: z.string().default(''),
   error: z.string().nullable().optional(),
@@ -1157,6 +1271,33 @@ export type RunnerClearMemoryResultMessage = z.infer<
   typeof RunnerClearMemoryResultMessageSchema
 >;
 
+export const RunnerHarnessSyncStatusMessageSchema = z.object({
+  type: z.literal('harness_sync_status'),
+  runnerId: z.string().min(1),
+  requestId: z.string().min(1).optional(),
+  status: RunnerHarnessSyncStatusSchema,
+  capabilities: z.array(RunnerCapabilitySchema).optional(),
+  timestamp: z.string().datetime(),
+});
+export type RunnerHarnessSyncStatusMessage = z.infer<
+  typeof RunnerHarnessSyncStatusMessageSchema
+>;
+
+export const RunnerSyncHarnessesResultMessageSchema = z.object({
+  type: z.literal('sync_harnesses_result'),
+  requestId: z.string().min(1),
+  runnerId: z.string().min(1),
+  ok: z.boolean(),
+  accepted: z.boolean(),
+  deferred: z.boolean().default(false),
+  status: RunnerHarnessSyncStatusSchema,
+  capabilities: z.array(RunnerCapabilitySchema).optional(),
+  error: z.string().nullable().optional(),
+});
+export type RunnerSyncHarnessesResultMessage = z.infer<
+  typeof RunnerSyncHarnessesResultMessageSchema
+>;
+
 export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHelloMessageSchema,
   RunnerHeartbeatMessageSchema,
@@ -1192,6 +1333,8 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerAuthVaultUpdateMessageSchema,
   RunnerAuthVaultSyncAckMessageSchema,
   RunnerClearMemoryResultMessageSchema,
+  RunnerHarnessSyncStatusMessageSchema,
+  RunnerSyncHarnessesResultMessageSchema,
 ]);
 
 export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
@@ -1426,15 +1569,22 @@ export const ServerSyncProviderProbesMessageSchema = z.object({
   forceProbe: z.boolean().optional(),
 });
 
-export const ServerInstallCompanionMessageSchema = z.object({
+const ServerInstallCompanionMessageBaseSchema = z.object({
   type: z.literal('install_companion'),
   requestId: z.string().min(1),
   companionId: z.string().min(1),
   name: z.string().min(1),
   binary: z.string().min(1),
-  installCommand: z.string().min(1),
+  installCommand: z.string().min(1).nullable().optional(),
+  installCommandWindows: z.string().min(1).nullable().optional(),
+  requiredRunnerLabels: z.array(RunnerLabelSchema).default([]),
   stateDirs: z.array(z.string().min(1)).default([]),
 });
+
+export const ServerInstallCompanionMessageSchema = ServerInstallCompanionMessageBaseSchema.refine(
+  (m) => Boolean(m.installCommand?.trim()) || Boolean(m.installCommandWindows?.trim()),
+  { message: 'install_companion requires installCommand or installCommandWindows' },
+);
 
 export const ServerDiscoverModelsRequestMessageSchema = z.object({
   type: z.literal('discover_models_request'),
@@ -1486,6 +1636,8 @@ export const ServerUpdateRunnerMessageSchema = z.object({
 export const ServerSyncRunnerStateMessageSchema = z.object({
   type: z.literal('sync_runner_state'),
   acceptingWork: z.boolean(),
+  agentExecution: z.boolean().optional(),
+  labels: z.array(RunnerLabelSchema).optional(),
 });
 
 export const ServerStrataControlMessageSchema = z.object({
@@ -1701,44 +1853,68 @@ export const ServerClearMemoryMessageSchema = z.object({
 });
 export type ServerClearMemoryMessage = z.infer<typeof ServerClearMemoryMessageSchema>;
 
-export const ServerToRunnerMessageSchema = z.discriminatedUnion('type', [
-  ServerDispatchTurnMessageSchema,
-  ServerCancelTurnMessageSchema,
-  ServerRequestDiffMessageSchema,
-  ServerRequestWorktreeCleanupMessageSchema,
-  ServerRequestShipActionMessageSchema,
-  ServerTerminalOpenMessageSchema,
-  ServerTerminalInputMessageSchema,
-  ServerTerminalCloseMessageSchema,
-  ServerCliAuthStatusRequestMessageSchema,
-  ServerSyncCompanionsMessageSchema,
-  ServerSyncProviderProbesMessageSchema,
-  ServerInstallCompanionMessageSchema,
-  ServerDiscoverModelsRequestMessageSchema,
-  ServerProviderQuotaRequestMessageSchema,
-  ServerListSkillsRequestMessageSchema,
-  ServerPrepareBranchMessageSchema,
-  ServerUpdateRunnerMessageSchema,
-  ServerSyncRunnerStateMessageSchema,
-  ServerStrataControlMessageSchema,
-  ServerStrataConfigUpdateMessageSchema,
-  ServerStrataCatalogRequestMessageSchema,
-  ServerStrataLogsRequestMessageSchema,
-  ServerStrataInstallModelMessageSchema,
-  ServerStrataRemoveModelMessageSchema,
-  ServerStrataCancelJobMessageSchema,
-  ServerStrataPrepareModelExportMessageSchema,
-  ServerStrataCloseModelExportMessageSchema,
-  ServerStrataPullModelMessageSchema,
-  ServerStrataHttpRequestMessageSchema,
-  ServerStrataHttpAbortMessageSchema,
-  ServerStrataTelemetrySubscribeMessageSchema,
-  ServerBenchmarkVerifyMessageSchema,
-  ServerBenchmarkCaptureMessageSchema,
-  ServerAuthVaultSyncMessageSchema,
-  ServerAuthVaultCaptureRequestMessageSchema,
-  ServerClearMemoryMessageSchema,
-]);
+export const ServerSyncHarnessesMessageSchema = z.object({
+  type: z.literal('sync_harnesses'),
+  requestId: z.string().min(1),
+  mode: HarnessSyncModeSchema.default('update_all'),
+  harnesses: z.array(HarnessTypeSchema).optional(),
+  companionIds: z.array(z.string().min(1)).optional(),
+  force: z.boolean().default(false),
+});
+export type ServerSyncHarnessesMessage = z.infer<typeof ServerSyncHarnessesMessageSchema>;
+
+export const ServerToRunnerMessageSchema = z
+  .discriminatedUnion('type', [
+    ServerDispatchTurnMessageSchema,
+    ServerCancelTurnMessageSchema,
+    ServerRequestDiffMessageSchema,
+    ServerRequestWorktreeCleanupMessageSchema,
+    ServerRequestShipActionMessageSchema,
+    ServerTerminalOpenMessageSchema,
+    ServerTerminalInputMessageSchema,
+    ServerTerminalCloseMessageSchema,
+    ServerCliAuthStatusRequestMessageSchema,
+    ServerSyncCompanionsMessageSchema,
+    ServerSyncProviderProbesMessageSchema,
+    ServerInstallCompanionMessageBaseSchema,
+    ServerDiscoverModelsRequestMessageSchema,
+    ServerProviderQuotaRequestMessageSchema,
+    ServerListSkillsRequestMessageSchema,
+    ServerPrepareBranchMessageSchema,
+    ServerUpdateRunnerMessageSchema,
+    ServerSyncRunnerStateMessageSchema,
+    ServerStrataControlMessageSchema,
+    ServerStrataConfigUpdateMessageSchema,
+    ServerStrataCatalogRequestMessageSchema,
+    ServerStrataLogsRequestMessageSchema,
+    ServerStrataInstallModelMessageSchema,
+    ServerStrataRemoveModelMessageSchema,
+    ServerStrataCancelJobMessageSchema,
+    ServerStrataPrepareModelExportMessageSchema,
+    ServerStrataCloseModelExportMessageSchema,
+    ServerStrataPullModelMessageSchema,
+    ServerStrataHttpRequestMessageSchema,
+    ServerStrataHttpAbortMessageSchema,
+    ServerStrataTelemetrySubscribeMessageSchema,
+    ServerBenchmarkVerifyMessageSchema,
+    ServerBenchmarkCaptureMessageSchema,
+    ServerAuthVaultSyncMessageSchema,
+    ServerAuthVaultCaptureRequestMessageSchema,
+    ServerClearMemoryMessageSchema,
+    ServerSyncHarnessesMessageSchema,
+  ])
+  .superRefine((msg, ctx) => {
+    if (
+      msg.type === 'install_companion' &&
+      !msg.installCommand?.trim() &&
+      !msg.installCommandWindows?.trim()
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'install_companion requires installCommand or installCommandWindows',
+      });
+    }
+  });
 
 export type ServerToRunnerMessage = z.infer<typeof ServerToRunnerMessageSchema>;
 export type ServerToRunnerMessageType = ServerToRunnerMessage['type'];

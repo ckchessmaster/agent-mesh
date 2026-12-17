@@ -461,18 +461,54 @@ export function RoutingConsole({
     }
   };
 
-  const handleInstallCompanion = async (companion: CliCompanionDto) => {
+  const handleInstallCompanion = async (
+    companion: CliCompanionDto,
+    opts: { allRunners?: boolean } = {},
+  ) => {
     setInstallingCompanionId(companion.id);
     setCompanionInstallNotice(null);
     setError(null);
     try {
-      const res = await apiClient.installCompanion(companion.id);
-      setCompanionInstallNotice({
-        ok: res.ok,
-        message: res.ok
-          ? `Installed ${companion.name}${res.output ? `: ${res.output.trim().split('\n').slice(-1)[0]}` : ''}`
-          : `Install failed for ${companion.name}: ${res.error || res.output || `exit code ${res.exitCode}`}`,
-      });
+      const targetRunnerId =
+        opts.allRunners ? undefined : (selectedAuthRunnerId ?? cliAuthStatus?.runnerId ?? undefined);
+      const res = await apiClient.installCompanion(
+        companion.id,
+        opts.allRunners
+          ? { allRunners: true }
+          : targetRunnerId
+            ? { runnerId: targetRunnerId }
+            : {},
+      );
+      if (res.results && res.results.length > 0) {
+        const installedCount = res.results.filter((r) => r.ok).length;
+        const skippedCount = res.results.filter((r) => r.skipped).length;
+        const unreachableCount = res.results.filter((r) => r.unreachable).length;
+        const failed = res.results.filter((r) => !r.ok && !r.skipped && !r.unreachable);
+        const parts: string[] = [];
+        if (installedCount > 0) parts.push(`${installedCount} installed/updated`);
+        if (skippedCount > 0) parts.push(`${skippedCount} skipped`);
+        if (unreachableCount > 0) parts.push(`${unreachableCount} unreachable (network)`);
+        if (failed.length > 0) {
+          parts.push(
+            `${failed.length} failed (${failed.map((f) => `${f.hostname}: ${f.error ?? `exit ${f.exitCode}`}`).join('; ')})`,
+          );
+        }
+        setCompanionInstallNotice({
+          ok: failed.length === 0,
+          message: `${companion.name} across ${res.results.length} runner(s): ${parts.join(', ') || 'completed'}`,
+        });
+      } else {
+        setCompanionInstallNotice({
+          ok: res.ok,
+          message: res.ok
+            ? `Installed ${companion.name}${res.output ? `: ${res.output.trim().split('\n').slice(-1)[0]}` : ''}`
+            : res.skipped
+              ? `Skipped ${companion.name}: ${res.error || 'No compatible install script or labels'}`
+              : res.unreachable
+                ? `${companion.name} unreachable (network): ${res.error || 'Check VPN/Tailscale connectivity'}`
+                : `Install failed for ${companion.name}: ${res.error || res.output || `exit code ${res.exitCode}`}`,
+        });
+      }
       await loadCliAuthStatus();
     } catch (err) {
       setCompanionInstallNotice({
@@ -1151,10 +1187,15 @@ export function RoutingConsole({
                 const runnerOnline = Boolean(cliAuthStatus?.runnerOnline);
                 const available = st?.available ?? false;
                 const isDb = Boolean(db);
-                const hasInstall = Boolean(db?.installCommand?.trim() || st?.installConfigured);
+                const hasInstall = Boolean(
+                  db?.installCommand?.trim() ||
+                    db?.installCommandWindows?.trim() ||
+                    st?.installConfigured,
+                );
                 const hasLogin = Boolean(
                   db ? db.loginCommand?.trim() : st?.configured,
                 );
+                const requiredLabels = db?.requiredRunnerLabels ?? [];
                 const isInstalling = Boolean(db && installingCompanionId === db.id);
                 const isDeleting = Boolean(db && deletingCompanionId === db.id);
 
@@ -1195,6 +1236,15 @@ export function RoutingConsole({
                               helm
                             </span>
                           )}
+                          {requiredLabels.map((label) => (
+                            <span
+                              key={label}
+                              className="rounded border border-sky-600/30 dark:border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[9px] text-sky-700 dark:text-sky-300"
+                              title={`Restricted to runners with label "${label}"`}
+                            >
+                              {label}
+                            </span>
+                          ))}
                         </div>
                         {st?.detail && (
                           <div
@@ -1238,20 +1288,35 @@ export function RoutingConsole({
                       )}
 
                       {isDb && db && hasInstall && (
-                        <button
-                          type="button"
-                          disabled={!runnerOnline || isInstalling}
-                          onClick={() => void handleInstallCompanion(db)}
-                          title={available ? `Update ${displayName}` : `Install ${displayName}`}
-                          className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
-                        >
-                          {isInstalling ? (
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                          ) : (
-                            <Download className="h-3 w-3" />
-                          )}
-                          {available ? 'Update' : 'Install'}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            disabled={!runnerOnline || isInstalling}
+                            onClick={() => void handleInstallCompanion(db)}
+                            title={
+                              available
+                                ? `Update ${displayName} on selected runner`
+                                : `Install ${displayName} on selected runner`
+                            }
+                            className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            {isInstalling ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Download className="h-3 w-3" />
+                            )}
+                            {available ? 'Update' : 'Install'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!runnerOnline || isInstalling}
+                            onClick={() => void handleInstallCompanion(db, { allRunners: true })}
+                            title={`Install or update ${displayName} across all eligible online runners`}
+                            className="inline-flex items-center justify-center gap-1 rounded-lg border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/10 px-2 py-1.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 transition hover:bg-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            Install / Update All
+                          </button>
+                        </>
                       )}
 
                       {isDb && db && (
@@ -4058,6 +4123,13 @@ export function CompanionFormModal({
   const [name, setName] = useState(companion?.name ?? '');
   const [binary, setBinary] = useState(companion?.binary ?? '');
   const [installCommand, setInstallCommand] = useState(companion?.installCommand ?? '');
+  const [installCommandWindows, setInstallCommandWindows] = useState(
+    companion?.installCommandWindows ?? '',
+  );
+  const [requiredRunnerLabels, setRequiredRunnerLabels] = useState<string[]>(
+    companion?.requiredRunnerLabels ?? [],
+  );
+  const [labelInput, setLabelInput] = useState('');
   const [loginCommand, setLoginCommand] = useState(companion?.loginCommand ?? '');
   const [authCheckCommand, setAuthCheckCommand] = useState(companion?.authCheckCommand ?? '');
   const [modelsCommand, setModelsCommand] = useState(companion?.modelsCommand ?? '');
@@ -4079,6 +4151,11 @@ export function CompanionFormModal({
       .split(/[,\s]+/)
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
+    const pendingLabels = labelInput
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const mergedLabels = Array.from(new Set([...requiredRunnerLabels, ...pendingLabels]));
 
     try {
       if (isEdit && companion) {
@@ -4086,6 +4163,8 @@ export function CompanionFormModal({
           name: name.trim(),
           binary: binary.trim(),
           installCommand: installCommand.trim() || null,
+          installCommandWindows: installCommandWindows.trim() || null,
+          requiredRunnerLabels: mergedLabels,
           loginCommand: loginCommand.trim() || null,
           authCheckCommand: authCheckCommand.trim() || null,
           modelsCommand: modelsCommand.trim() || null,
@@ -4102,6 +4181,8 @@ export function CompanionFormModal({
           name: name.trim(),
           binary: binary.trim(),
           installCommand: installCommand.trim() || null,
+          installCommandWindows: installCommandWindows.trim() || null,
+          requiredRunnerLabels: mergedLabels,
           loginCommand: loginCommand.trim() || null,
           authCheckCommand: authCheckCommand.trim() || null,
           modelsCommand: modelsCommand.trim() || null,
@@ -4175,7 +4256,7 @@ export function CompanionFormModal({
 
           <label className="block">
             <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-              Install / Update Shell Command (optional)
+              Linux / macOS Install / Update Command (bash, optional)
             </span>
             <input
               type="text"
@@ -4185,9 +4266,94 @@ export function CompanionFormModal({
               className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
             />
             <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
-              Auto-runs when the binary is missing on the runner, or on-demand via Install / Update.
+              Auto-runs when the binary is missing on POSIX runners, or on-demand via Install / Update.
             </span>
           </label>
+
+          <label className="block">
+            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+              Windows Install / Update Command (PowerShell, optional)
+            </span>
+            <input
+              type="text"
+              value={installCommandWindows}
+              onChange={(e) => setInstallCommandWindows(e.target.value)}
+              placeholder="e.g. irm https://.../install.ps1 | iex"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+            />
+            <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+              Runs via PowerShell on Windows runners. Leave blank if this companion only runs on Linux/macOS.
+            </span>
+          </label>
+
+          <div className="block">
+            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+              Required Runner Labels (optional)
+            </span>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={labelInput}
+                onChange={(e) => setLabelInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ',') {
+                    e.preventDefault();
+                    const parts = labelInput
+                      .split(',')
+                      .map((s) => s.trim())
+                      .filter(Boolean);
+                    if (parts.length > 0) {
+                      setRequiredRunnerLabels((prev) => Array.from(new Set([...prev, ...parts])));
+                      setLabelInput('');
+                    }
+                  }
+                }}
+                placeholder="e.g. tailscale, corp-vpn (comma-separated)"
+                className="flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-base text-[var(--text-primary)] sm:text-xs"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const parts = labelInput
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  if (parts.length > 0) {
+                    setRequiredRunnerLabels((prev) => Array.from(new Set([...prev, ...parts])));
+                    setLabelInput('');
+                  }
+                }}
+                className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
+              >
+                Add
+              </button>
+            </div>
+            {requiredRunnerLabels.length > 0 && (
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {requiredRunnerLabels.map((label) => (
+                  <span
+                    key={label}
+                    className="inline-flex items-center gap-1 rounded-md border border-sky-600/35 dark:border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] text-sky-700 dark:text-sky-300"
+                  >
+                    {label}
+                    <button
+                      type="button"
+                      aria-label={`Remove label ${label}`}
+                      onClick={() =>
+                        setRequiredRunnerLabels((prev) => prev.filter((l) => l !== label))
+                      }
+                      className="opacity-75 hover:opacity-100"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            <span className="mt-1 block text-[11px] text-[var(--text-muted)]">
+              Only install/update on runners carrying all specified labels (e.g. for private-network tools).
+            </span>
+          </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="block">

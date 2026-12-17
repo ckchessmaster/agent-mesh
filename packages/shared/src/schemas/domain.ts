@@ -300,11 +300,31 @@ export const ShipPipelineDetailsSchema = z.object({
   reviewVerdict: ShipReviewVerdictSchema.nullable().optional(),
   reviewSummary: z.string().nullable().optional(),
   reviewCommentUrl: z.string().nullable().optional(),
+  /** Blocking issues extracted from the latest PR review, for UI display and review-fix retries. */
+  reviewBlockingIssues: z.array(z.string()).optional(),
+  /** True when the user explicitly skipped PR review for this ship run. */
+  skipPrReview: z.boolean().optional(),
   /** Head SHA the current review verdict applies to; a newer head re-triggers review. */
   reviewedHeadSha: z.string().nullable().optional(),
   updatedAt: z.string().nullable().optional(),
 });
 export type ShipPipelineDetails = z.infer<typeof ShipPipelineDetailsSchema>;
+
+export const RetryShipActionSchema = z.enum([
+  'auto',
+  'fix_review',
+  'rerun_review',
+  'skip_review',
+]);
+export type RetryShipAction = z.infer<typeof RetryShipActionSchema>;
+
+export const RetryShipInputSchema = z
+  .object({
+    action: RetryShipActionSchema.optional(),
+    skipPrReview: z.boolean().optional(),
+  })
+  .default({});
+export type RetryShipInput = z.infer<typeof RetryShipInputSchema>;
 
 // ---------------------------------------------------------------------------
 // Scheduling, Quotas, & Ship Policy
@@ -377,6 +397,8 @@ export const CliCompanionSchema = z.object({
   name: z.string().min(1),
   binary: z.string().min(1),
   installCommand: z.string().nullable().optional(),
+  installCommandWindows: z.string().nullable().optional(),
+  requiredRunnerLabels: z.array(RunnerLabelSchema).max(32).default([]),
   loginCommand: z.string().nullable().optional(),
   authCheckCommand: z.string().nullable().optional(),
   modelsCommand: z.string().nullable().optional(),

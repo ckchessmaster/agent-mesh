@@ -7,6 +7,7 @@ import {
   RunnerLabelSchema,
   RunnerRoleSchema,
   RunnerWorkloadModeSchema,
+  type HarnessType,
   type RunnerRole,
   type RunnerWorkloadMode,
 } from '@agentmesh/shared';
@@ -173,6 +174,23 @@ export const RunnerEnvSchema = z.object({
   ),
   RUNNER_STRATA_EXPECTED_CONTEXT: optionalPositiveInt,
   RUNNER_STRATA_PUBLIC_HOSTS: optionalNonEmptyString,
+  RUNNER_AUTO_MANAGE_HARNESSES: optionalBooleanTrueDefault,
+  RUNNER_HARNESS_UPDATE_INTERVAL_HOURS: z.preprocess(
+    (value) => (value === undefined || value === null || value === '' ? 24 : value),
+    z.coerce.number().nonnegative().max(720).default(24),
+  ),
+  RUNNER_HARNESS_UPDATE_STARTUP_DELAY_MS: z.preprocess(
+    (value) => (value === undefined || value === null || value === '' ? 5_000 : value),
+    z.coerce.number().int().nonnegative().max(3_600_000).default(5_000),
+  ),
+  RUNNER_HARNESS_SYNC_TIMEOUT_MS: z.preprocess(
+    (value) => (value === undefined || value === null || value === '' ? 300_000 : value),
+    z.coerce.number().int().positive().max(1_800_000).default(300_000),
+  ),
+  RUNNER_CLAUDE_VERSION: optionalNonEmptyString,
+  RUNNER_CODEX_VERSION: optionalNonEmptyString,
+  RUNNER_COPILOT_VERSION: optionalNonEmptyString,
+  RUNNER_AGY_VERSION: optionalNonEmptyString,
 });
 
 export type RunnerEnv = z.infer<typeof RunnerEnvSchema>;
@@ -229,6 +247,13 @@ export interface RunnerConfig {
     minFreeRamMb: number;
     expectedContextTokens?: number;
     publicHosts: string[];
+  };
+  harnessManagement: {
+    enabled: boolean;
+    updateIntervalHours: number;
+    startupDelayMs: number;
+    syncTimeoutMs: number;
+    versionPins: Partial<Record<HarnessType, string>>;
   };
 }
 
@@ -433,6 +458,18 @@ export function loadRunnerConfig(
         ? { expectedContextTokens: parsed.RUNNER_STRATA_EXPECTED_CONTEXT }
         : {}),
       publicHosts: strataPublicHosts,
+    },
+    harnessManagement: {
+      enabled: parsed.RUNNER_AUTO_MANAGE_HARNESSES,
+      updateIntervalHours: parsed.RUNNER_HARNESS_UPDATE_INTERVAL_HOURS,
+      startupDelayMs: parsed.RUNNER_HARNESS_UPDATE_STARTUP_DELAY_MS,
+      syncTimeoutMs: parsed.RUNNER_HARNESS_SYNC_TIMEOUT_MS,
+      versionPins: {
+        ...(parsed.RUNNER_CLAUDE_VERSION ? { claude: parsed.RUNNER_CLAUDE_VERSION } : {}),
+        ...(parsed.RUNNER_CODEX_VERSION ? { codex: parsed.RUNNER_CODEX_VERSION } : {}),
+        ...(parsed.RUNNER_COPILOT_VERSION ? { copilot: parsed.RUNNER_COPILOT_VERSION } : {}),
+        ...(parsed.RUNNER_AGY_VERSION ? { agy: parsed.RUNNER_AGY_VERSION } : {}),
+      },
     },
   };
 }

@@ -106,6 +106,10 @@ runner:
   # Allow DB-managed CLI companions (configured in Routing Console) to install, login, probe quota,
   # and wrap harnesses on this runner. Set to false to disable DB-managed companions.
   allowDbCompanions: true
+  # Automatic background installation & idle-safe periodic updates for CLI harnesses and companions.
+  harnessManagement:
+    enabled: true
+    updateIntervalHours: 24
   # Optional comma-separated allowlist of wrapper binaries permitted in provider commandPrefix (e.g. "aip").
   # When set, acts as an explicit restriction even for DB companions.
   allowedWrapperBinaries: ""

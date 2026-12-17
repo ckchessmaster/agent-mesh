@@ -41,6 +41,7 @@ import {
 } from './harnesses/auth-bundle.js';
 import {
   HarnessTurnExecutor,
+  HarnessManager,
   buildCliLoginLaunchSpec,
   buildCompanionLoginLaunchSpec,
   checkCliAuthStatus,
@@ -54,6 +55,8 @@ import {
   discoverRunnerSkills,
   syncCliAuthState,
   tightenSensitiveDirPermissions,
+  type InstallHarnessOptions,
+  type InstallHarnessResult,
 } from './harnesses/index.js';
 import { execInProcessGroup } from './process/kill-tree.js';
 import {
@@ -153,6 +156,10 @@ export type ServerUpdateRunnerMessage = Extract<
 export type ServerSyncRunnerStateMessage = Extract<
   ServerToRunnerMessage,
   { type: 'sync_runner_state' }
+>;
+export type ServerSyncHarnessesMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'sync_harnesses' }
 >;
 export type ServerStrataControlMessage = Extract<
   ServerToRunnerMessage,
@@ -289,6 +296,9 @@ export interface RunnerDaemonOptions {
   detectGpusImpl?: () => Promise<RunnerGpuInfo[]>;
   getDiskFreeMbImpl?: (targetPath: string) => Promise<number | undefined>;
   onStrataActionCompleted?: (outcome: StrataControlOutcome) => void;
+  harnessManager?: HarnessManager;
+  installHarnessImpl?: (opts: InstallHarnessOptions) => Promise<InstallHarnessResult>;
+  autoManageHarnesses?: boolean;
   logger?: RunnerWsClientLogger;
 }
 
@@ -517,6 +527,9 @@ export class RunnerDaemon {
   private cachedCapabilities: RunnerCapability[] | null = null;
   private capabilitiesCachedAt = 0;
   private serverAcceptingWork: boolean;
+  private effectiveAgentExecution: boolean;
+  private effectiveLabels: string[];
+  readonly harnessManager: HarnessManager;
   private drainingForUpdate = false;
   private updateInProgress = false;
   private worktreeGcTimer: ReturnType<typeof setInterval> | null = null;
@@ -573,6 +586,8 @@ export class RunnerDaemon {
       options.spawnDetachedApplyHelperImpl ?? spawnDetachedApplyHelper;
     this.exitProcessImpl = options.exitProcessImpl ?? ((code: number) => process.exit(code));
     this.serverAcceptingWork = this.config.role !== 'local';
+    this.effectiveAgentExecution = this.config.agentExecution;
+    this.effectiveLabels = [...this.config.labels];
     this.onSyncProviderProbes = options.onSyncProviderProbes;
     this.onStrataActionCompleted = options.onStrataActionCompleted;
     this.detectGpusImpl = options.detectGpusImpl ?? (() => detectHostGpus());
@@ -623,6 +638,53 @@ export class RunnerDaemon {
       logger: options.logger,
     });
 
+    const autoManageEnabled =
+      options.autoManageHarnesses ??
+      ((this.config.harnessManagement?.enabled ?? true) && !process.env.VITEST);
+
+    this.harnessManager =
+      options.harnessManager ??
+      new HarnessManager({
+        stateRoot: this.config.stateRoot,
+        enabled: autoManageEnabled,
+        updateIntervalHours: this.config.harnessManagement?.updateIntervalHours ?? 24,
+        startupDelayMs: this.config.harnessManagement?.startupDelayMs ?? 5_000,
+        syncTimeoutMs: this.config.harnessManagement?.syncTimeoutMs ?? 300_000,
+        versionPins: this.config.harnessManagement?.versionPins ?? {},
+        agentExecution: this.effectiveAgentExecution,
+        labels: this.effectiveLabels,
+        allowDbCompanions: this.config.allowDbCompanions,
+        getActiveTurnCount: () => this.activeTurns.size,
+        getCapabilities: () => this.cachedCapabilities,
+        refreshCapabilities: (force) => this.refreshCapabilities(force),
+        getSyncedCompanions: () => this.syncedCompanions,
+        isCompanionPermitted: (binary) => this.isBinaryPermittedForCompanion(binary),
+        installHarnessImpl: options.installHarnessImpl,
+        installCompanionImpl: this.installCompanionImpl,
+        isCompanionBinaryAvailableImpl: this.isCompanionBinaryAvailableImpl,
+        syncCliAuthStateImpl: this.syncCliAuthStateImpl,
+        acquireCompanionLock: (companionId) => {
+          if (this.installingCompanions.has(companionId)) return false;
+          this.installingCompanions.add(companionId);
+          return true;
+        },
+        releaseCompanionLock: (companionId) => {
+          this.installingCompanions.delete(companionId);
+        },
+        onStatusChange: (status, capabilities, requestId) => {
+          if (!this.wsClient.isConnected) return;
+          this.wsClient.send({
+            type: 'harness_sync_status',
+            runnerId: this.config.runnerId,
+            ...(requestId ? { requestId } : {}),
+            status,
+            ...(capabilities ? { capabilities } : {}),
+            timestamp: new Date().toISOString(),
+          });
+        },
+        logger: options.logger,
+      });
+
     this.wsClient = new RunnerWsClient({
       serverWsUrl: this.config.serverWsUrl,
       sharedSecret: this.config.runnerToken ?? this.config.runnerSharedSecret,
@@ -631,7 +693,11 @@ export class RunnerDaemon {
       buildHello: () => this.buildHelloMessage(),
       buildHeartbeat: () => this.buildHeartbeatMessage(),
       onMessage: (message) => this.handleServerMessage(message),
-      onConnected: options.onConnected,
+      onConnected: () => {
+        void this.harnessManager.resetReachabilityBackoff().catch(() => undefined);
+        this.harnessManager.scheduleStartupSync();
+        options.onConnected?.();
+      },
       onDisconnected: options.onDisconnected,
       logger: options.logger,
       ...options.wsReconnectOptions,
@@ -736,6 +802,7 @@ export class RunnerDaemon {
 
   start(): void {
     this.wsClient.start();
+    this.harnessManager.start();
     void this.reconcileKeepAwake();
     void this.runAutoWorktreeGc('startup');
     if (this.config.worktreeGcIntervalMs > 0 && !this.worktreeGcTimer) {
@@ -754,6 +821,7 @@ export class RunnerDaemon {
     if (this.gcInFlight) {
       await this.gcInFlight.catch(() => undefined);
     }
+    await this.harnessManager.stop();
     for (const record of this.activeTurns.values()) {
       record.controller.abort('Runner shutting down');
     }
@@ -902,6 +970,7 @@ export class RunnerDaemon {
       authSyncEnabled: this.config.authSyncEnabled,
       authBundleHashes,
       totalMemoryMb,
+      harnessSyncStatus: this.harnessManager.getStatus(),
       timestamp: new Date().toISOString(),
     };
   }
@@ -1002,6 +1071,7 @@ export class RunnerDaemon {
       ...(strata !== null ? { strata } : {}),
       ...(strataInstances.length > 0 ? { strataInstances } : {}),
       visualCaptureAvailable: detectVisualCaptureAvailable(),
+      harnessSyncStatus: this.harnessManager.getStatus(),
       timestamp: new Date().toISOString(),
     };
   }
@@ -1063,7 +1133,20 @@ export class RunnerDaemon {
         break;
       case 'sync_runner_state':
         this.serverAcceptingWork = message.acceptingWork;
+        if (message.agentExecution !== undefined) {
+          this.effectiveAgentExecution = message.agentExecution;
+        }
+        if (message.labels !== undefined) {
+          this.effectiveLabels = [...message.labels];
+        }
+        this.harnessManager.setRunnerState({
+          agentExecution: message.agentExecution,
+          labels: message.labels,
+        });
         void this.reconcileKeepAwake();
+        break;
+      case 'sync_harnesses':
+        void this.handleSyncHarnesses(message);
         break;
       case 'update_runner':
         void this.handleUpdateRunner(message);
@@ -2223,6 +2306,9 @@ export class RunnerDaemon {
         void this.reconcileKeepAwake();
       }
       record.resolveDone();
+      if (this.activeTurns.size === 0) {
+        this.harnessManager.notifyIdle();
+      }
     }
   }
 
@@ -2603,6 +2689,42 @@ export class RunnerDaemon {
     }
   }
 
+  private async handleSyncHarnesses(
+    message: ServerSyncHarnessesMessage,
+  ): Promise<void> {
+    try {
+      const outcome = await this.harnessManager.startSync({
+        mode: message.mode,
+        harnesses: message.harnesses,
+        companionIds: message.companionIds,
+        force: message.force,
+        requestId: message.requestId,
+      });
+      this.wsClient.send({
+        type: 'sync_harnesses_result',
+        requestId: message.requestId,
+        runnerId: this.config.runnerId,
+        ok: outcome.ok,
+        accepted: outcome.accepted,
+        deferred: outcome.deferred,
+        status: outcome.status,
+        ...(outcome.capabilities ? { capabilities: outcome.capabilities } : {}),
+        ...(outcome.error ? { error: outcome.error } : {}),
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'sync_harnesses_result',
+        requestId: message.requestId,
+        runnerId: this.config.runnerId,
+        ok: false,
+        accepted: false,
+        deferred: false,
+        status: this.harnessManager.getStatus(),
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   private async handleSyncCompanions(
     message: ServerSyncCompanionsMessage,
   ): Promise<void> {
@@ -2616,30 +2738,16 @@ export class RunnerDaemon {
       await this.restoreExtraStateDirsImpl(this.config.stateRoot, extraDirs).catch(() => undefined);
     }
 
-    // Auto-install missing binaries sequentially (guarded against concurrent duplicate installs)
-    for (const companion of message.companions) {
-      if (!companion.installCommand?.trim()) continue;
-      if (!this.isBinaryPermittedForCompanion(companion.binary)) continue;
-      if (this.installingCompanions.has(companion.id)) continue;
-
-      const available = await this.isCompanionBinaryAvailableImpl(companion.binary, process.env);
-      if (available) continue;
-
-      this.installingCompanions.add(companion.id);
-      try {
-        await this.installCompanionImpl({
-          name: companion.name,
-          binary: companion.binary,
-          installCommand: companion.installCommand,
-          stateRoot: this.config.stateRoot,
-          stateDirs: companion.stateDirs,
-          baseEnv: process.env,
-        });
-      } catch {
-        // Best-effort auto-install on sync; user can inspect/retry via explicit Install button
-      } finally {
-        this.installingCompanions.delete(companion.id);
-      }
+    const companionIds = message.companions.map((c) => c.id);
+    if (companionIds.length > 0) {
+      this.harnessManager.resetCompanionSkippedStates(companionIds);
+      void this.harnessManager
+        .startSync({
+          mode: 'ensure_missing',
+          companionIds,
+          force: false,
+        })
+        .catch(() => undefined);
     }
   }
 
@@ -2650,6 +2758,7 @@ export class RunnerDaemon {
       this.wsClient.send({
         type: 'install_companion_result',
         requestId: message.requestId,
+        runnerId: this.config.runnerId,
         companionId: message.companionId,
         ok: false,
         exitCode: 1,
@@ -2663,6 +2772,7 @@ export class RunnerDaemon {
       this.wsClient.send({
         type: 'install_companion_result',
         requestId: message.requestId,
+        runnerId: this.config.runnerId,
         companionId: message.companionId,
         ok: false,
         exitCode: 1,
@@ -2672,10 +2782,31 @@ export class RunnerDaemon {
       return;
     }
 
+    const requiredLabels = (message.requiredRunnerLabels ?? []).map((l) => l.trim()).filter(Boolean);
+    if (requiredLabels.length > 0) {
+      const labelSet = new Set(this.effectiveLabels.map((l) => l.trim().toLowerCase()).filter(Boolean));
+      const missing = requiredLabels.filter((req) => !labelSet.has(req.toLowerCase()));
+      if (missing.length > 0) {
+        this.wsClient.send({
+          type: 'install_companion_result',
+          requestId: message.requestId,
+          runnerId: this.config.runnerId,
+          companionId: message.companionId,
+          ok: false,
+          skipped: true,
+          exitCode: 0,
+          output: '',
+          error: `Skipped: runner missing required labels (${missing.join(', ')})`,
+        });
+        return;
+      }
+    }
+
     if (this.installingCompanions.has(message.companionId)) {
       this.wsClient.send({
         type: 'install_companion_result',
         requestId: message.requestId,
+        runnerId: this.config.runnerId,
         companionId: message.companionId,
         ok: false,
         exitCode: 1,
@@ -2687,19 +2818,37 @@ export class RunnerDaemon {
 
     this.installingCompanions.add(message.companionId);
     try {
+      const wasAvailable = await this.isCompanionBinaryAvailableImpl(
+        message.binary,
+        process.env,
+      ).catch(() => false);
       const res = await this.installCompanionImpl({
         name: message.name,
         binary: message.binary,
         installCommand: message.installCommand,
+        installCommandWindows: message.installCommandWindows,
         stateRoot: this.config.stateRoot,
         stateDirs: message.stateDirs,
         baseEnv: process.env,
       });
+      if (res.ok) {
+        await this.refreshCapabilities(true).catch(() => undefined);
+      }
+      await this.harnessManager
+        .recordManualCompanionOutcome(
+          { id: message.companionId, name: message.name },
+          res,
+          wasAvailable,
+        )
+        .catch(() => undefined);
       this.wsClient.send({
         type: 'install_companion_result',
         requestId: message.requestId,
+        runnerId: this.config.runnerId,
         companionId: message.companionId,
         ok: res.ok,
+        ...(res.skipped !== undefined ? { skipped: res.skipped } : {}),
+        ...(res.unreachable !== undefined ? { unreachable: res.unreachable } : {}),
         exitCode: res.exitCode,
         output: res.output,
         ...(res.error ? { error: res.error } : {}),
@@ -2708,6 +2857,7 @@ export class RunnerDaemon {
       this.wsClient.send({
         type: 'install_companion_result',
         requestId: message.requestId,
+        runnerId: this.config.runnerId,
         companionId: message.companionId,
         ok: false,
         exitCode: 1,

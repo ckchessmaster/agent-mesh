@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ShipPolicySchema } from '@agentmesh/shared';
 import type {
   CiStatus,
+  RetryShipAction,
   ShipPipelineDetails,
   ShipPipelineJob,
   ShipPolicy,
@@ -45,6 +46,12 @@ export interface StartShipOptions extends Partial<ShipPolicy> {
   prBody?: string;
   commitMessage?: string;
   /** When true, return the newly persisted `pushing` ShipRun immediately and execute push/PR creation asynchronously. */
+  asyncDispatch?: boolean;
+}
+
+export interface RetryShipOptions {
+  action?: RetryShipAction;
+  skipPrReview?: boolean;
   asyncDispatch?: boolean;
 }
 
@@ -189,6 +196,12 @@ function resolveEffectiveShipPolicy(
     ...(overrides.autoFixCi !== undefined ? { autoFixCi: overrides.autoFixCi } : {}),
     ...(overrides.maxCiFixAttempts !== undefined
       ? { maxCiFixAttempts: overrides.maxCiFixAttempts }
+      : {}),
+    ...(overrides.enablePrReview !== undefined
+      ? { enablePrReview: overrides.enablePrReview }
+      : {}),
+    ...(overrides.maxReviewFixAttempts !== undefined
+      ? { maxReviewFixAttempts: overrides.maxReviewFixAttempts }
       : {}),
     ...(overrides.squashMerge !== undefined ? { squashMerge: overrides.squashMerge } : {}),
     ...(overrides.deleteBranchOnMerge !== undefined
@@ -615,6 +628,10 @@ function normalizePipelineDetails(
     reviewVerdict: existing?.reviewVerdict ?? null,
     reviewSummary: existing?.reviewSummary ?? null,
     reviewCommentUrl: existing?.reviewCommentUrl ?? null,
+    ...(existing?.reviewBlockingIssues !== undefined
+      ? { reviewBlockingIssues: existing.reviewBlockingIssues }
+      : {}),
+    ...(existing?.skipPrReview !== undefined ? { skipPrReview: existing.skipPrReview } : {}),
     reviewedHeadSha: existing?.reviewedHeadSha ?? null,
     updatedAt: existing?.updatedAt ?? null,
   };
@@ -1043,9 +1060,14 @@ export class ShipRunner {
       return latest;
     }
 
-    if (latest.status === 'ci_fixing') {
+    if (latest.status === 'ci_fixing' || latest.status === 'pr_review_fixing') {
       await this.deps.sessionOrchestrator
         .cancelActiveTurn(sessionId, 'Ship run cancelled by user')
+        .catch(() => undefined);
+    }
+    if (latest.status === 'pr_reviewing' && latest.reviewSessionId) {
+      await this.deps.sessionOrchestrator
+        .cancelActiveTurn(latest.reviewSessionId, 'Ship run cancelled by user')
         .catch(() => undefined);
     }
 
@@ -1065,12 +1087,104 @@ export class ShipRunner {
   }
 
   /**
+   * Skips the automated PR review stage for the current ship run — either
+   * advancing an active `pr_reviewing` / `pr_review_fixing` run immediately
+   * or continuing a failed/cancelled run without running PR review.
+   */
+  async skipPrReview(
+    sessionId: string,
+    opts: { asyncDispatch?: boolean } = {},
+  ): Promise<ShipRunDto> {
+    const latest = await this.deps.shipStore.getLatestBySession(sessionId);
+    if (!latest) {
+      throw new ShipRunNotFoundError(sessionId);
+    }
+
+    if (!isActiveShipRunStatus(latest.status)) {
+      if (latest.status === 'completed') {
+        throw new ShipValidationError('Ship run is already completed');
+      }
+      return this.retryShip(sessionId, { ...opts, skipPrReview: true });
+    }
+
+    const session = await this.deps.sessionStore.getById(sessionId);
+    if (!session) {
+      throw new SessionNotFoundError(sessionId);
+    }
+    if (!session.repoId) {
+      throw new ShipValidationError('Cannot skip PR review without an associated repository');
+    }
+    const repo = await this.deps.repoStore.getById(session.repoId);
+    if (!repo) {
+      throw new RepoNotFoundError(session.repoId);
+    }
+
+    const policy = resolveEffectiveShipPolicy(repo, session);
+    const details = normalizePipelineDetails(latest.pipelineDetails);
+    const nextDetails: ShipPipelineDetails = {
+      ...details,
+      skipPrReview: true,
+      updatedAt: this.getNow().toISOString(),
+    };
+
+    if (latest.status === 'pr_review_fixing') {
+      await this.deps.sessionOrchestrator
+        .cancelActiveTurn(session.id, 'PR review skipped by user')
+        .catch(() => undefined);
+    }
+    if (latest.status === 'pr_reviewing' && latest.reviewSessionId) {
+      await this.deps.sessionOrchestrator
+        .cancelActiveTurn(latest.reviewSessionId, 'PR review skipped by user')
+        .catch(() => undefined);
+    }
+
+    if (latest.status === 'pr_reviewing' || latest.status === 'pr_review_fixing') {
+      await this.deps.sessionStore.update(session.id, { phase: 'ship', status: 'shipping' });
+      const prepared =
+        (await this.deps.shipStore.update(latest.id, {
+          reviewSessionId: null,
+          pipelineDetails: nextDetails,
+          lastError: null,
+        })) ?? latest;
+
+      await this.postChatSummary(
+        session.id,
+        `Skipped automated PR review for ${prepared.prNumber ? `PR #${prepared.prNumber}` : `branch \`${prepared.branchName}\``}.`,
+      );
+      const advanced = await this.advanceAfterReview(prepared, session, policy, nextDetails);
+      if (isActiveShipRunStatus(advanced.status)) {
+        if (opts.asyncDispatch) {
+          void this.tickRun(advanced).catch((err) => {
+            this.deps.logger?.error?.('Async ship tick after skip-review failed', {
+              shipRunId: advanced.id,
+              sessionId: session.id,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+          return advanced;
+        }
+        return this.tickRun(advanced);
+      }
+      return advanced;
+    }
+
+    const updated =
+      (await this.deps.shipStore.update(latest.id, {
+        pipelineDetails: nextDetails,
+      })) ?? latest;
+    this.emitShipUpdated(updated, 'Automated PR review will be skipped for this ship run.');
+    return updated;
+  }
+
+  /**
    * Resumes a failed or cancelled ship run from the furthest completed stage,
-   * resetting `ciFixAttempts` to 0 so the user can continue after exhausting retries.
+   * resetting `ciFixAttempts` and `reviewFixAttempts` so the user can continue
+   * after exhausting retries, dispatch a targeted fix for blocking PR review
+   * findings on the unchanged head, re-run review, or skip review.
    */
   async retryShip(
     sessionId: string,
-    opts: { asyncDispatch?: boolean } = {},
+    opts: RetryShipOptions = {},
   ): Promise<ShipRunDto> {
     const latest = await this.deps.shipStore.getLatestBySession(sessionId);
     if (!latest) {
@@ -1098,26 +1212,124 @@ export class ShipRunner {
     }
 
     const policy = resolveEffectiveShipPolicy(repo, session);
+    const wantsSkipReview = Boolean(opts.skipPrReview || opts.action === 'skip_review');
+    const existingDetails = normalizePipelineDetails(latest.pipelineDetails);
+
+    // If the PR is still open on the same commit that just got `request_changes`,
+    // continuing should fix those blocking issues rather than blindly re-running review.
+    if (
+      !wantsSkipReview &&
+      opts.action !== 'rerun_review' &&
+      latest.prNumber &&
+      latest.releaseTag === null &&
+      latest.mergedAt === null &&
+      existingDetails.reviewVerdict === 'request_changes' &&
+      this.shouldRunPrReview(policy, existingDetails) &&
+      (policy.maxReviewFixAttempts > 0 || opts.action === 'fix_review')
+    ) {
+      let headMatchesReviewed = true;
+      if (existingDetails.prHeadSha) {
+        try {
+          const github = await this.getGitHubClient(repo);
+          const { owner, repo: repoName } = parseGitHubOwnerRepo(repo.cloneUrl);
+          const pr = await github.getPullRequestStatus(owner, repoName, latest.prNumber);
+          if (pr.merged) {
+            return this.handleAlreadyMerged(latest, session, repo, policy);
+          }
+          if (pr.headSha && pr.headSha !== existingDetails.prHeadSha) {
+            headMatchesReviewed = false;
+          }
+        } catch {
+          // Fallback: treat as still on reviewed head if GitHub lookup is transient.
+        }
+      }
+
+      if (headMatchesReviewed && policy.maxReviewFixAttempts > 0) {
+        const blockingIssues = await this.resolveReviewBlockingIssues(
+          latest,
+          existingDetails,
+        );
+        const resetDetails: ShipPipelineDetails = {
+          ...existingDetails,
+          branchUpdateAttempts: 0,
+          branchUpdatedFromSha: null,
+          branchUpdatedAt: null,
+          mergeDeferredSince: null,
+          reviewBlockingIssues: blockingIssues,
+          updatedAt: this.getNow().toISOString(),
+        };
+        const resetRun =
+          (await this.deps.shipStore.update(latest.id, {
+            ciFixAttempts: 0,
+            reviewFixAttempts: 0,
+            pipelineDetails: resetDetails,
+            lastError: null,
+          })) ?? latest;
+
+        const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
+        return this.dispatchPrReviewFixTurn(resetRun, session, policy, {
+          baseBranch,
+          details: resetDetails,
+          summary:
+            existingDetails.reviewSummary ??
+            'PR review requested changes before merge.',
+          blockingIssues,
+        });
+      }
+    }
 
     let resumeStatus: ShipRunStatus;
     let resumeCiStatus: CiStatus = latest.ciStatus;
     if (latest.releaseTag || latest.mergedAt !== null) {
       resumeStatus = policy.mode === 'merge_and_release' ? 'releasing' : 'completed';
     } else if (latest.prNumber) {
-      resumeStatus = policy.requireCiPass ? 'ci_running' : 'merging';
-      resumeCiStatus = policy.requireCiPass ? 'pending' : latest.ciStatus;
+      if (wantsSkipReview) {
+        const ciSatisfied = !policy.requireCiPass || latest.ciStatus === 'passing';
+        if (!ciSatisfied) {
+          resumeStatus = 'ci_running';
+          resumeCiStatus = 'pending';
+        } else {
+          resumeStatus = policy.mode === 'pr_only' ? 'completed' : 'merging';
+        }
+      } else {
+        resumeStatus = policy.requireCiPass ? 'ci_running' : this.resolveAfterCiStatus(policy, existingDetails);
+        resumeCiStatus = policy.requireCiPass ? 'pending' : latest.ciStatus;
+      }
     } else {
       resumeStatus = 'pushing';
       resumeCiStatus = 'unknown';
     }
 
     if (resumeStatus === 'completed') {
+      const nextDetails: ShipPipelineDetails | null =
+        latest.pipelineDetails || wantsSkipReview
+          ? {
+              ...existingDetails,
+              branchUpdateAttempts: 0,
+              branchUpdatedFromSha: null,
+              branchUpdatedAt: null,
+              mergeDeferredSince: null,
+              ...(wantsSkipReview ? { skipPrReview: true } : {}),
+              updatedAt: this.getNow().toISOString(),
+            }
+          : null;
       const completed =
         (await this.deps.shipStore.update(latest.id, {
           status: 'completed',
+          ciFixAttempts: 0,
+          reviewFixAttempts: 0,
+          reviewSessionId: null,
+          ...(nextDetails !== null ? { pipelineDetails: nextDetails } : {}),
           lastError: null,
         })) ?? latest;
-      this.emitShipUpdated(completed, 'Ship run completed.');
+      await this.deps.sessionStore.update(session.id, { status: 'idle', phase: 'qa' });
+      const msg = wantsSkipReview
+        ? `PR #${completed.prNumber ?? ''} review skipped; ready.`
+        : 'Ship run completed.';
+      this.emitShipUpdated(completed, msg);
+      if (wantsSkipReview && completed.prNumber) {
+        await this.postChatSummary(session.id, formatPrReadyMessage(completed));
+      }
       return completed;
     }
 
@@ -1126,27 +1338,37 @@ export class ShipRunner {
       status: 'shipping',
     });
 
-    const resetDetails: ShipPipelineDetails | null = latest.pipelineDetails
-      ? {
-          ...normalizePipelineDetails(latest.pipelineDetails),
-          branchUpdateAttempts: 0,
-          branchUpdatedFromSha: null,
-          branchUpdatedAt: null,
-          mergeDeferredSince: null,
-          updatedAt: this.getNow().toISOString(),
-        }
-      : null;
+    const resetDetails: ShipPipelineDetails | null =
+      latest.pipelineDetails || wantsSkipReview
+        ? {
+            ...existingDetails,
+            branchUpdateAttempts: 0,
+            branchUpdatedFromSha: null,
+            branchUpdatedAt: null,
+            mergeDeferredSince: null,
+            ...(wantsSkipReview ? { skipPrReview: true } : {}),
+            updatedAt: this.getNow().toISOString(),
+          }
+        : null;
 
     const resumed =
       (await this.deps.shipStore.update(latest.id, {
         status: resumeStatus,
         ciStatus: resumeCiStatus,
         ciFixAttempts: 0,
+        reviewFixAttempts: 0,
+        // Clear any prior review session reference so retrying cleanly re-runs review rather than re-reading an old verdict/error.
+        reviewSessionId: null,
         ...(resetDetails !== null ? { pipelineDetails: resetDetails } : {}),
         lastError: null,
       })) ?? latest;
 
-    this.emitShipUpdated(resumed, 'Continuing ship run...');
+    this.emitShipUpdated(
+      resumed,
+      wantsSkipReview
+        ? 'Skipping PR review and continuing ship run...'
+        : 'Continuing ship run...',
+    );
 
     if (opts.asyncDispatch) {
       void this.tickRun(resumed).catch((err) => {
@@ -1281,7 +1503,7 @@ export class ShipRunner {
 
       const nextStatus: ShipRunStatus = policy.requireCiPass
         ? 'ci_running'
-        : this.resolveAfterCiStatus(policy);
+        : this.resolveAfterCiStatus(policy, run.pipelineDetails);
       const nextCiStatus: CiStatus = policy.requireCiPass ? 'pending' : 'unknown';
 
       const updated =
@@ -1322,6 +1544,13 @@ export class ShipRunner {
     return null;
   }
 
+  private shouldRunPrReview(
+    policy: ShipPolicy,
+    details?: ShipPipelineDetails | null,
+  ): boolean {
+    return policy.enablePrReview && !details?.skipPrReview;
+  }
+
   /**
    * Resolves the status to enter once CI is satisfied (or not required): the
    * attached PR review stage when enabled, else `completed` for a `pr_only` run
@@ -1329,9 +1558,10 @@ export class ShipRunner {
    */
   private resolveAfterCiStatus(
     policy: ShipPolicy,
+    details?: ShipPipelineDetails | null,
     opts: { prOnlyWithoutCi?: boolean } = {},
   ): ShipRunStatus {
-    if (policy.enablePrReview) return 'pr_reviewing';
+    if (this.shouldRunPrReview(policy, details)) return 'pr_reviewing';
     if (opts.prOnlyWithoutCi) return 'completed';
     return 'merging';
   }
@@ -1356,7 +1586,7 @@ export class ShipRunner {
 
     const nextStatus: ShipRunStatus = policy.requireCiPass
       ? 'ci_running'
-      : this.resolveAfterCiStatus(policy);
+      : this.resolveAfterCiStatus(policy, run.pipelineDetails);
     const updated =
       (await this.deps.shipStore.update(run.id, {
         status: nextStatus,
@@ -1466,7 +1696,7 @@ export class ShipRunner {
     if (rollupRes.rollup === 'success') {
       // CI green: run the attached PR review stage first when enabled, so a
       // review verdict gates merge (and the pr_only "ready" handoff).
-      if (policy.enablePrReview) {
+      if (this.shouldRunPrReview(policy, nextPipelineDetails)) {
         const reviewing =
           (await this.deps.shipStore.update(run.id, {
             ciStatus: 'passing',
@@ -1733,6 +1963,9 @@ export class ShipRunner {
     }
 
     const details = normalizePipelineDetails(run.pipelineDetails);
+    if (!this.shouldRunPrReview(policy, details)) {
+      return this.advanceAfterReview(run, session, policy, details);
+    }
     const headSha = pr.headSha || null;
     const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
 
@@ -1801,9 +2034,11 @@ export class ShipRunner {
 
     const reviewedDetails: ShipPipelineDetails = {
       ...details,
+      prHeadSha: headSha ?? details.prHeadSha ?? null,
       reviewSessionId: reviewSession.id,
       reviewVerdict: verdict.verdict,
       reviewSummary: verdict.summary,
+      reviewBlockingIssues: verdict.blockingIssues,
       reviewCommentUrl: commentUrl,
       // Only stamp the head when we are clearing it to merge; blocking verdicts
       // leave it unset so the post-fix head gets re-reviewed.
@@ -1843,12 +2078,54 @@ export class ShipRunner {
       return this.failRun(run, session, reason, run.ciStatus, reviewedDetails);
     }
 
+    return this.dispatchPrReviewFixTurn(run, session, policy, {
+      baseBranch,
+      details: reviewedDetails,
+      summary: verdict.summary,
+      blockingIssues: verdict.blockingIssues,
+    });
+  }
+
+  private async resolveReviewBlockingIssues(
+    run: ShipRunDto,
+    details: ShipPipelineDetails,
+  ): Promise<string[]> {
+    if (details.reviewBlockingIssues && details.reviewBlockingIssues.length > 0) {
+      return details.reviewBlockingIssues;
+    }
+    const reviewSessionId = run.reviewSessionId ?? details.reviewSessionId ?? null;
+    if (reviewSessionId) {
+      const messages = await this.deps.sessionStore.listMessages(reviewSessionId);
+      const lastAssistant = [...messages]
+        .reverse()
+        .find((m) => m.role === 'assistant' && m.content.trim().length > 0);
+      if (lastAssistant) {
+        const parsed = parsePrReviewVerdict(lastAssistant.content);
+        if (parsed.blockingIssues.length > 0) {
+          return parsed.blockingIssues;
+        }
+      }
+    }
+    return [details.reviewSummary || 'Address the blocking issues raised in PR review.'];
+  }
+
+  private async dispatchPrReviewFixTurn(
+    run: ShipRunDto,
+    session: SessionDto,
+    policy: ShipPolicy,
+    params: {
+      baseBranch: string;
+      details: ShipPipelineDetails;
+      summary: string;
+      blockingIssues: string[];
+    },
+  ): Promise<ShipRunDto> {
     const nextAttempts = run.reviewFixAttempts + 1;
     const fixing =
       (await this.deps.shipStore.update(run.id, {
         status: 'pr_review_fixing',
         reviewFixAttempts: nextAttempts,
-        pipelineDetails: reviewedDetails,
+        pipelineDetails: params.details,
         lastError: `PR review requested changes; dispatching fix attempt ${nextAttempts}/${policy.maxReviewFixAttempts}`,
       })) ?? run;
 
@@ -1864,22 +2141,24 @@ export class ShipRunner {
     });
 
     const fixPrompt = formatPrReviewFixPrompt({
-      prNumber: run.prNumber,
+      prNumber: run.prNumber!,
       branchName: run.branchName,
-      baseBranch,
+      baseBranch: params.baseBranch,
       attempt: nextAttempts,
       maxAttempts: policy.maxReviewFixAttempts,
-      summary: verdict.summary,
-      blockingIssues: verdict.blockingIssues,
+      summary: params.summary,
+      blockingIssues: params.blockingIssues,
     });
 
     try {
       await this.deps.sessionOrchestrator.sendMessage(session.id, { content: fixPrompt });
     } catch (err) {
       return this.failRun(
-        run,
+        fixing,
         session,
         `Could not dispatch PR review fix turn: ${err instanceof Error ? err.message : String(err)}`,
+        fixing.ciStatus,
+        params.details,
       );
     }
 
@@ -1946,10 +2225,17 @@ export class ShipRunner {
           `PR review fix attempt ${run.reviewFixAttempts}/${policy.maxReviewFixAttempts} failed`,
         );
       }
-      const resumed =
-        (await this.deps.shipStore.update(run.id, { status: 'pr_reviewing' })) ?? run;
-      this.emitShipUpdated(resumed, 'Review fix turn failed; re-running PR review.');
-      return resumed;
+      // Retry the fix turn directly from the existing review findings without
+      // returning to pr_reviewing on stale reviewSessionId (which would post a duplicate GitHub review).
+      const details = normalizePipelineDetails(run.pipelineDetails);
+      const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
+      const blockingIssues = await this.resolveReviewBlockingIssues(run, details);
+      return this.dispatchPrReviewFixTurn(run, session, policy, {
+        baseBranch,
+        details,
+        summary: details.reviewSummary ?? 'PR review requested changes.',
+        blockingIssues,
+      });
     }
 
     const baseBranch = policy.defaultBaseBranch || repo.defaultBranch || 'main';
@@ -1989,7 +2275,9 @@ export class ShipRunner {
 
     const watching =
       (await this.deps.shipStore.update(run.id, {
-        status: policy.requireCiPass ? 'ci_running' : 'pr_reviewing',
+        status: policy.requireCiPass
+          ? 'ci_running'
+          : this.resolveAfterCiStatus(policy, reReviewDetails),
         ...(policy.requireCiPass ? { ciStatus: 'pending' as CiStatus } : {}),
         reviewSessionId: null,
         pipelineDetails: reReviewDetails,

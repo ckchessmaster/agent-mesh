@@ -114,6 +114,8 @@ export const cliCompanions = pgTable(
     name: text('name').notNull(),
     binary: text('binary').notNull(),
     installCommand: text('install_command'),
+    installCommandWindows: text('install_command_windows'),
+    requiredRunnerLabels: jsonb('required_runner_labels').$type<string[]>().notNull().default([]),
     loginCommand: text('login_command'),
     authCheckCommand: text('auth_check_command'),
     modelsCommand: text('models_command'),

@@ -1212,6 +1212,80 @@ describe('Config & Fastify App Factory', () => {
     });
     expect(delRes.statusCode).toBe(204);
 
+    // Multi-runner + Windows command + requiredRunnerLabels companion install
+    const vpnWinRunner = new MockRunnerSocket((msg, sock) => {
+      if (msg.type === 'install_companion') {
+        sock.emitFromRunner({
+          type: 'install_companion_result',
+          requestId: msg.requestId,
+          runnerId: 'runner-win-vpn',
+          companionId: msg.companionId,
+          ok: true,
+          exitCode: 0,
+          output: `ps installed ${msg.binary}`,
+        });
+      }
+    });
+    const plainLinuxRunner = new MockRunnerSocket();
+    app.ctx.runnerHub.attachSocket(vpnWinRunner as unknown as WebSocket);
+    app.ctx.runnerHub.attachSocket(plainLinuxRunner as unknown as WebSocket);
+    vpnWinRunner.emitFromRunner({
+      type: 'runner_hello',
+      runnerId: 'runner-win-vpn',
+      hostname: 'win-vpn',
+      platform: 'win32',
+      version: '3.23.5',
+      labels: ['tailscale'],
+      capabilities: [],
+      activeTurnIds: [],
+      timestamp: new Date().toISOString(),
+    });
+    plainLinuxRunner.emitFromRunner({
+      type: 'runner_hello',
+      runnerId: 'runner-linux-plain',
+      hostname: 'linux-plain',
+      platform: 'linux',
+      version: '3.23.5',
+      labels: [],
+      capabilities: [],
+      activeTurnIds: [],
+      timestamp: new Date().toISOString(),
+    });
+
+    const winCompRes = await app.inject({
+      method: 'POST',
+      url: '/api/companions',
+      headers,
+      payload: {
+        name: 'WinAIP',
+        binary: 'aip',
+        installCommandWindows: 'irm https://internal.corp/aip/install.ps1 | iex',
+        requiredRunnerLabels: ['tailscale'],
+      },
+    });
+    expect(winCompRes.statusCode).toBe(201);
+    const winComp = winCompRes.json().companion;
+    expect(winComp.installCommandWindows).toContain('install.ps1');
+    expect(winComp.requiredRunnerLabels).toEqual(['tailscale']);
+
+    const fleetInstallRes = await app.inject({
+      method: 'POST',
+      url: `/api/companions/${winComp.id}/install`,
+      headers,
+      payload: { allRunners: true },
+    });
+    expect(fleetInstallRes.statusCode).toBe(200);
+    const fleetBody = fleetInstallRes.json();
+    expect(fleetBody.ok).toBe(true);
+    expect(fleetBody.results).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ runnerId: 'runner-win-vpn', ok: true, skipped: false }),
+        expect.objectContaining({ runnerId: 'runner-comp-1', ok: false, skipped: true }),
+        expect.objectContaining({ runnerId: 'runner-linux-plain', ok: false, skipped: true }),
+      ]),
+    );
+    expect(plainLinuxRunner.sent.some((m) => m.type === 'install_companion')).toBe(false);
+
     await app.close();
   });
 

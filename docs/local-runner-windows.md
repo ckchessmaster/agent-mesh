@@ -39,7 +39,10 @@ Notes:
 - `RUNNER_SERVER_URL` (alias for `SERVER_WS_URL`) must use `ws://` or `wss://`.
 - `RUNNER_TOKEN` is sent as `Authorization: Bearer <token>` and tied to that machine in the **Runners** panel (`token:win-godot-pc`). Clicking **Revoke** in **Local Runner Tokens** immediately disconnects that runner and invalidates its token.
 - For headless/cluster setups, `RUNNER_TOKENS="id:secret"` env var and `RUNNER_SHARED_SECRET` are also supported.
-- Ensure `git` and your coding CLI harnesses (`claude`, `codex`, `copilot`, `agy`) are installed and already authenticated in your Windows user profile. No container or WSL boundary exists, so existing CLI logins work directly.
+- **Automatic CLI harness management**: Agent-capable runners automatically install any missing built-in CLIs (`claude`, `codex`, `copilot`, `agy`) in the background after connecting and keep them (plus eligible DB-configured companions) up to date every 24 hours whenever no turns are active. You can still pre-authenticate your CLIs in your Windows user profile, or control updates with:
+  - `RUNNER_AUTO_MANAGE_HARNESSES=false` to disable automatic installs/updates
+  - `RUNNER_HARNESS_UPDATE_INTERVAL_HOURS=0` to install missing CLIs only (no periodic updates; default `24`)
+  - `RUNNER_CLAUDE_VERSION`, `RUNNER_CODEX_VERSION`, `RUNNER_COPILOT_VERSION`, `RUNNER_AGY_VERSION` to pin specific versions instead of `latest`
 
 ---
 

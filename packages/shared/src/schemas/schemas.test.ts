@@ -5,6 +5,16 @@ import {
   AuthVaultBundleMetadataSchema,
   AuthVaultBundlePayloadSchema,
   BenchmarkPresetSchema,
+  CliCompanionSchema,
+  CompanionProbeSpecSchema,
+  FleetHarnessSyncResponseSchema,
+  InstallCompanionInputSchema,
+  InstallCompanionRunnerResultSchema,
+  RunnerHarnessSyncStatusSchema,
+  ServerInstallCompanionMessageSchema,
+  ServerSyncRunnerStateMessageSchema,
+  TriggerHarnessSyncInputSchema,
+  TriggerHarnessSyncResponseSchema,
   formatAuthVaultBundleKey,
   BUILTIN_BENCHMARK_PRESETS,
   extractRenderableArtifact,
@@ -2084,5 +2094,172 @@ describe('Visual benchmark presets, artifact extractor, and capture RPC schemas'
       model: 'gemma-4-26b-a4b',
     });
     expect(ctrlInput.action).toBe('switch_model');
+  });
+
+  it('parses harness sync status, sync_harnesses RPC, and cross-platform companion schemas', () => {
+    const now = new Date().toISOString();
+
+    const companion = CliCompanionSchema.parse({
+      id: 'comp_aip',
+      name: 'aip',
+      binary: 'aip',
+      installCommand: 'curl -fsSL https://internal.corp/aip/install.sh | bash',
+      installCommandWindows: 'irm https://internal.corp/aip/install.ps1 | iex',
+      requiredRunnerLabels: ['tailscale', 'corp-vpn'],
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(companion.installCommandWindows).toContain('install.ps1');
+    expect(companion.requiredRunnerLabels).toEqual(['tailscale', 'corp-vpn']);
+
+    const probeSpec = CompanionProbeSpecSchema.parse({
+      id: 'comp_aip',
+      name: 'aip',
+      binary: 'aip',
+      installCommandWindows: 'irm https://internal.corp/aip/install.ps1 | iex',
+      requiredRunnerLabels: ['tailscale'],
+    });
+    expect(probeSpec.requiredRunnerLabels).toEqual(['tailscale']);
+
+    const winInstall = ServerInstallCompanionMessageSchema.parse({
+      type: 'install_companion',
+      requestId: 'req_inst_comp_1',
+      companionId: 'comp_aip',
+      name: 'aip',
+      binary: 'aip',
+      installCommandWindows: 'irm https://internal.corp/aip/install.ps1 | iex',
+      requiredRunnerLabels: ['tailscale'],
+    });
+    expect(winInstall.type).toBe('install_companion');
+
+    expect(() =>
+      ServerInstallCompanionMessageSchema.parse({
+        type: 'install_companion',
+        requestId: 'req_inst_comp_bad',
+        companionId: 'comp_aip',
+        name: 'aip',
+        binary: 'aip',
+      }),
+    ).toThrow();
+
+    const syncStatus = RunnerHarnessSyncStatusSchema.parse({
+      state: 'running',
+      enabled: true,
+      currentTarget: 'claude',
+      lastRunAt: now,
+      items: [
+        {
+          kind: 'harness',
+          id: 'claude',
+          name: 'claude',
+          state: 'updating',
+          method: 'npm',
+        },
+        {
+          kind: 'companion',
+          id: 'comp_aip',
+          name: 'aip',
+          state: 'unreachable',
+          detail: 'DNS lookup failed',
+          nextRetryAt: now,
+        },
+      ],
+    });
+    expect(syncStatus.items).toHaveLength(2);
+
+    const runnerInfo = RunnerInfoSchema.parse({
+      runnerId: 'win-1',
+      hostname: 'DESKTOP',
+      platform: 'win32',
+      version: '3.23.5',
+      role: 'local',
+      acceptingWork: true,
+      capabilities: [],
+      connectedAt: now,
+      lastHeartbeatAt: now,
+      harnessSyncStatus: syncStatus,
+    });
+    expect(runnerInfo.harnessSyncStatus?.state).toBe('running');
+
+    const syncReq = ServerToRunnerMessageSchema.parse({
+      type: 'sync_harnesses',
+      requestId: 'req_sync_1',
+      mode: 'update_all',
+      harnesses: ['claude', 'copilot'],
+      force: true,
+    });
+    expect(syncReq.type).toBe('sync_harnesses');
+
+    const syncRes = RunnerToServerMessageSchema.parse({
+      type: 'sync_harnesses_result',
+      requestId: 'req_sync_1',
+      runnerId: 'win-1',
+      ok: true,
+      accepted: true,
+      deferred: false,
+      status: syncStatus,
+      capabilities: [{ harness: 'claude', available: true, version: '2.0.0' }],
+    });
+    expect(syncRes.type).toBe('sync_harnesses_result');
+
+    const statusPush = RunnerToServerMessageSchema.parse({
+      type: 'harness_sync_status',
+      runnerId: 'win-1',
+      status: syncStatus,
+      timestamp: now,
+    });
+    expect(statusPush.type).toBe('harness_sync_status');
+
+    const stateMsg = ServerSyncRunnerStateMessageSchema.parse({
+      type: 'sync_runner_state',
+      acceptingWork: true,
+      agentExecution: false,
+      labels: ['gpu-host'],
+    });
+    expect(stateMsg.agentExecution).toBe(false);
+    expect(stateMsg.labels).toEqual(['gpu-host']);
+
+    const triggerInput = TriggerHarnessSyncInputSchema.parse({});
+    expect(triggerInput.mode).toBe('update_all');
+    expect(triggerInput.force).toBe(true);
+
+    const triggerRes = TriggerHarnessSyncResponseSchema.parse({
+      ok: true,
+      accepted: true,
+      deferred: false,
+      runner: runnerInfo,
+      status: syncStatus,
+    });
+    expect(triggerRes.ok).toBe(true);
+
+    const fleetRes = FleetHarnessSyncResponseSchema.parse({
+      ok: true,
+      results: [
+        {
+          runnerId: 'win-1',
+          hostname: 'DESKTOP',
+          ok: true,
+          accepted: true,
+          deferred: false,
+        },
+      ],
+    });
+    expect(fleetRes.results).toHaveLength(1);
+
+    const installInput = InstallCompanionInputSchema.parse({ allRunners: true });
+    expect(installInput.allRunners).toBe(true);
+
+    const installRunnerRes = InstallCompanionRunnerResultSchema.parse({
+      runnerId: 'win-1',
+      hostname: 'DESKTOP',
+      platform: 'win32',
+      ok: false,
+      skipped: false,
+      unreachable: true,
+      exitCode: 1,
+      output: '',
+      error: 'Unreachable',
+    });
+    expect(installRunnerRes.unreachable).toBe(true);
   });
 });

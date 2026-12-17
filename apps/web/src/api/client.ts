@@ -38,11 +38,13 @@ import type {
   DiffResultDto,
   DiscoverModelsInput,
   DiscoverModelsResponse,
+  FleetHarnessSyncResponse,
   SyncAuthVaultResponse,
   ForkSessionInput,
   ForkSessionResponse,
   GitHubPatDto,
   HealthResponse,
+  InstallCompanionInput,
   InstallCompanionResult,
   MemoryDto,
   MemoryFilters,
@@ -56,6 +58,7 @@ import type {
   ProviderStatusResponse,
   PublicAuthConfig,
   RepoDto,
+  RetryShipInput,
   RoutingPolicyDto,
   RunnerDto,
   RunnerLatestReleaseResponse,
@@ -81,6 +84,8 @@ import type {
   StrataTelemetrySnapshot,
   TriggerBenchmarkCaptureInput,
   TriggerBenchmarkJudgeInput,
+  TriggerHarnessSyncInput,
+  TriggerHarnessSyncResponse,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
   UpdateBenchmarkReviewInput,
@@ -644,12 +649,12 @@ export class ApiClient {
     });
   }
 
-  installCompanion(id: string): Promise<InstallCompanionResult> {
+  installCompanion(id: string, input: InstallCompanionInput = {}): Promise<InstallCompanionResult> {
     return this.request<InstallCompanionResult>(
       `/api/companions/${encodeURIComponent(id)}/install`,
       {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify(input),
       },
     );
   }
@@ -1062,9 +1067,20 @@ export class ApiClient {
     );
   }
 
-  async retryShip(id: string): Promise<ShipRunDto> {
+  async retryShip(id: string, input: RetryShipInput = {}): Promise<ShipRunDto> {
     const res = await this.request<{ shipRun: ShipRunDto }>(
       `/api/sessions/${encodeURIComponent(id)}/ship/retry`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.shipRun;
+  }
+
+  async skipShipReview(id: string): Promise<ShipRunDto> {
+    const res = await this.request<{ shipRun: ShipRunDto }>(
+      `/api/sessions/${encodeURIComponent(id)}/ship/skip-review`,
       {
         method: 'POST',
         body: JSON.stringify({}),
@@ -1133,6 +1149,28 @@ export class ApiClient {
         body: JSON.stringify(input),
       },
     );
+  }
+
+  syncRunnerHarnesses(
+    runnerId: string,
+    input: TriggerHarnessSyncInput = {},
+  ): Promise<TriggerHarnessSyncResponse> {
+    return this.request<TriggerHarnessSyncResponse>(
+      `/api/runners/${encodeURIComponent(runnerId)}/harnesses/sync`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  syncAllRunnersHarnesses(
+    input: TriggerHarnessSyncInput = {},
+  ): Promise<FleetHarnessSyncResponse> {
+    return this.request<FleetHarnessSyncResponse>('/api/runners/harnesses/sync-all', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
   }
 
   async setRunnerAccepting(runnerId: string, acceptingWork: boolean): Promise<RunnerDto> {

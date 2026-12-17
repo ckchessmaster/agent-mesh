@@ -942,6 +942,97 @@ describe('ShipRunner durable state machine', () => {
     expect(failed.reviewFixAttempts).toBe(0);
   });
 
+  it('dispatches a targeted review fix on retryShip when head SHA is unchanged, and supports skipPrReview + enablePrReview=false', async () => {
+    const h = await createTestHarness();
+    await h.sessionStore.update(h.sessionId, {
+      shipPolicy: { enablePrReview: true, maxReviewFixAttempts: 1 },
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'auto_merge' });
+    const reviewing = await h.shipRunner.tickRun(started);
+    const dispatched = await h.shipRunner.tickRun(reviewing);
+    const reviewSession = await h.sessionStore.getById(dispatched.reviewSessionId!);
+    await h.orchestrator.waitForSessionIdle(reviewSession!.id);
+    await h.sessionStore.appendMessage({
+      sessionId: reviewSession!.id,
+      role: 'assistant',
+      content:
+        '```json\n{"verdict":"request_changes","summary":"Queue bug","blockingIssues":["fix queue merge"]}\n```',
+    });
+
+    // Attempt 1 runs and fails turn -> retries fix directly without duplicate GitHub review
+    const fixing1 = await h.shipRunner.tickRun(dispatched);
+    expect(fixing1.status).toBe('pr_review_fixing');
+    expect(fixing1.reviewFixAttempts).toBe(1);
+    await h.orchestrator.waitForSessionIdle(h.sessionId);
+    await h.sessionStore.update(h.sessionId, { status: 'error' });
+
+    const failedAfterTurnError = await h.shipRunner.tickRun(fixing1);
+    expect(failedAfterTurnError.status).toBe('failed');
+    expect(h.githubMock.createPullRequestReview).toHaveBeenCalledTimes(1);
+
+    // Retry Ship on unchanged head SHA resets reviewFixAttempts and dispatches fix turn directly (instead of redoing review)
+    const retriedFix = await h.shipRunner.retryShip(h.sessionId);
+    expect(retriedFix.status).toBe('pr_review_fixing');
+    expect(retriedFix.reviewFixAttempts).toBe(1);
+    expect(h.dispatchedTurns.at(-1)?.prompt).toContain('fix queue merge');
+    await h.orchestrator.waitForSessionIdle(h.sessionId);
+
+    // Skip Review while active pr_review_fixing advances straight to merging/completed!
+    const skippedAndMerged = await h.shipRunner.skipPrReview(h.sessionId);
+    expect(skippedAndMerged.status).toBe('completed');
+    expect(skippedAndMerged.pipelineDetails?.skipPrReview).toBe(true);
+  });
+
+  it('honors enablePrReview=false override in POST /api/sessions/:id/ship and /ship/skip-review', async () => {
+    const h = await createTestHarness();
+    const { registerShipRoutes } = await import('../routes/ship.js');
+    const Fastify = (await import('fastify')).default;
+    const app = Fastify();
+    registerShipRoutes(app, { shipRunner: h.shipRunner, shipStore: h.shipStore });
+
+    // Start ship with explicit enablePrReview: false overriding default true
+    const shipRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${h.sessionId}/ship`,
+      payload: { mode: 'auto_merge', enablePrReview: false },
+    });
+    expect(shipRes.statusCode).toBe(201);
+    const updatedSession = await h.sessionStore.getById(h.sessionId);
+    expect(updatedSession?.shipPolicy?.enablePrReview).toBe(false);
+
+    // Wait for async startShip push/PR completion then cancel to test /ship/skip-review on inactive run
+    await vi.waitFor(async () => {
+      const latest = await h.shipStore.getLatestBySession(h.sessionId);
+      expect(latest?.prNumber).toBe(42);
+    });
+    await h.sessionStore.update(h.sessionId, { shipPolicy: { enablePrReview: true } });
+    const latest = await h.shipStore.getLatestBySession(h.sessionId);
+    await h.shipStore.update(latest!.id, {
+      status: 'failed',
+      ciStatus: 'passing',
+      pipelineDetails: {
+        prChecks: [],
+        releaseWorkflowStatus: 'none',
+        releaseWorkflowRuns: [],
+        releasePublished: false,
+        releaseDraft: false,
+        reviewVerdict: 'request_changes',
+      },
+    });
+
+    const skipRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${h.sessionId}/ship/skip-review`,
+      payload: {},
+    });
+    expect(skipRes.statusCode).toBe(200);
+    const skipBody = skipRes.json() as { shipRun: { status: string; pipelineDetails?: { skipPrReview?: boolean } } };
+    expect(skipBody.shipRun.pipelineDetails?.skipPrReview).toBe(true);
+    expect(['merging', 'completed']).toContain(skipBody.shipRun.status);
+    await app.close();
+  });
+
   it('triggers ci_fix turn on failure (local-fast first, heavy escalation on repeat failure) and recovers to green -> merge', async () => {
     const h = await createTestHarness();
 

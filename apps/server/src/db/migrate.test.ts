@@ -84,7 +84,10 @@ describe('Postgres SQL migration runner', () => {
       '0024_cli_auth_vault.sql',
       '0025_runner_gpu_inference.sql',
       '0026_thinking_level_and_pr_review.sql',
+      '0027_companion_windows_and_labels.sql',
     ]);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "install_command_windows"'))).toBe(true);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "required_runner_labels"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "gpu_inference"'))).toBe(true);
     expect(fake.isReleased()).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('pg_advisory_lock'))).toBe(true);
@@ -242,7 +245,10 @@ describe('Postgres SQL migration runner', () => {
       '0024_cli_auth_vault.sql',
       '0025_runner_gpu_inference.sql',
       '0026_thinking_level_and_pr_review.sql',
+      '0027_companion_windows_and_labels.sql',
     ]);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "install_command_windows"'))).toBe(true);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "required_runner_labels"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "gpu_inference"'))).toBe(true);
     expect(fake.isReleased()).toBe(true);
   });
