@@ -676,6 +676,7 @@ describe('probeProviderQuotas', () => {
         },
       ],
       stateRoot: stateDir,
+      baseEnv: {},
       allowedWrapperBinaries: ['aip'],
       execFileImpl: execMock,
       now: () => fixedNow,
@@ -705,5 +706,56 @@ describe('probeProviderQuotas', () => {
       windows: [],
     });
     expect(blockedSnap?.error).toContain('not allowed');
+  });
+
+  it('uses resolveCompanionVaultKeys to inject XDG_CONFIG_HOME for companion quotaCommand', async () => {
+    const { applyAuthVaultBundle, computeAuthBundleHash, getAuthVaultScopeDir } = await import(
+      './auth-bundle.js'
+    );
+    const companionUuid = '44444444-5555-4666-8777-888888888888';
+    const files = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from('{"access":"uuid_quota_token"}').toString('base64'),
+      },
+    ];
+    await applyAuthVaultBundle(stateDir, {
+      scopeType: 'companion',
+      scopeKey: companionUuid,
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(files),
+      version: 1,
+      files,
+    });
+
+    let seenEnv: NodeJS.ProcessEnv | undefined;
+    const [snap] = await probeProviderQuotas({
+      targets: [
+        {
+          providerId: 'aip-codex',
+          harness: 'codex',
+          quotaCommand: ['aip', 'status'],
+        },
+      ],
+      stateRoot: stateDir,
+      baseEnv: {},
+      allowedWrapperBinaries: ['aip'],
+      resolveCompanionVaultKeys: (binary) =>
+        binary === 'aip' ? [companionUuid, 'SpenceAI', 'aip'] : [binary],
+      execFileImpl: async (_cmd, _args, opts) => {
+        seenEnv = opts?.env;
+        return {
+          exitCode: 0,
+          stdout: 'signed in as tester\ntokens used today: 10 of 100\n',
+          stderr: '',
+        };
+      },
+      now: () => fixedNow,
+    });
+
+    expect(snap?.supported).toBe(true);
+    expect(seenEnv?.XDG_CONFIG_HOME).toBe(
+      path.join(getAuthVaultScopeDir(stateDir, 'companion', companionUuid, ''), '.config'),
+    );
   });
 });

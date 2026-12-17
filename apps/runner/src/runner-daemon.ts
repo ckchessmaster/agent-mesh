@@ -63,6 +63,7 @@ import {
   expandWindowsEnvVars,
   findExecutableInPath,
   isBinaryInAllowSet,
+  stripWindowsExecutableExtension,
 } from './process/path-resolver.js';
 import {
   detectVisualCaptureAvailable,
@@ -555,6 +556,7 @@ export class RunnerDaemon {
         allowedWrapperBinaries: this.config.allowedWrapperBinaries,
         getAllowedWrapperBinaries: () => this.getEffectiveAllowedWrapperBinaries(),
         getBinaryOverride: (harness) => this.getHarnessBinaryPath(harness) ?? undefined,
+        resolveCompanionVaultKeys: (binary) => this.resolveCompanionVaultKeys(binary),
       });
     this.shipActionHandler = options.shipActionHandler ?? defaultShipActionHandler;
     this.detectCapabilities = options.detectCapabilities ?? detectRunnerCapabilities;
@@ -764,6 +766,69 @@ export class RunnerDaemon {
       if (dir.trim()) dirs.add(dir.trim());
     }
     return Array.from(dirs);
+  }
+
+  private getEffectiveCompanionStateDirs(
+    stateDirs?: readonly string[],
+    binary?: string,
+  ): string[] {
+    const dirs = new Set<string>();
+    for (const dir of stateDirs ?? []) {
+      const trimmed = dir.trim();
+      if (trimmed) dirs.add(trimmed);
+    }
+    const normalizedBinary = binary
+      ? stripWindowsExecutableExtension(path.basename(binary.trim())).toLowerCase()
+      : '';
+    if (normalizedBinary === 'aip') {
+      dirs.add('.aip');
+    }
+    return Array.from(dirs);
+  }
+
+  resolveCompanionVaultKeys(binaryOrName: string): string[] {
+    const raw = binaryOrName.trim();
+    if (!raw) return [];
+    const baseName = stripWindowsExecutableExtension(path.basename(raw));
+    const normalized = baseName.toLowerCase();
+    const rawLower = raw.toLowerCase();
+
+    const matchedIds: string[] = [];
+    const matchedNames: string[] = [];
+    const matchedBinaries: string[] = [];
+
+    for (const c of this.syncedCompanions) {
+      const candidates = [
+        c.id,
+        c.binary,
+        c.name,
+        c.loginCommand?.[0],
+        c.authCheckCommand?.[0],
+        c.modelsCommand?.[0],
+        c.healthCheckCommand?.[0],
+      ];
+      const matches = candidates.some((cand) => {
+        const trimmed = cand?.trim();
+        if (!trimmed) return false;
+        if (trimmed.toLowerCase() === rawLower) return true;
+        const candNorm = stripWindowsExecutableExtension(path.basename(trimmed)).toLowerCase();
+        return candNorm === normalized;
+      });
+      if (!matches) continue;
+      if (c.id?.trim()) matchedIds.push(c.id.trim());
+      if (c.name?.trim()) matchedNames.push(c.name.trim());
+      if (c.binary?.trim()) {
+        matchedBinaries.push(stripWindowsExecutableExtension(path.basename(c.binary.trim())));
+      }
+    }
+
+    const keys = new Set<string>([
+      ...matchedIds,
+      ...matchedNames,
+      ...matchedBinaries,
+      baseName,
+    ]);
+    return Array.from(keys).filter(Boolean);
   }
 
   private isBinaryPermittedForCompanion(binary: string): boolean {
@@ -2916,6 +2981,11 @@ export class RunnerDaemon {
     message: ServerDiscoverModelsRequestMessage,
   ): Promise<void> {
     try {
+      const modelsCmdBin =
+        message.modelsCommand?.[0]?.trim() || message.companionName?.trim();
+      const companionVaultKeys = modelsCmdBin
+        ? this.resolveCompanionVaultKeys(modelsCmdBin)
+        : undefined;
       const result = await this.discoverCliModelsImpl({
         harness: message.harness,
         cliProfile: message.cliProfile,
@@ -2924,6 +2994,7 @@ export class RunnerDaemon {
         modelsCommand: message.modelsCommand,
         companionName: message.companionName,
         companionLinked: message.companionLinked,
+        companionVaultKeys,
         allowedWrapperBinaries: this.getEffectiveAllowedWrapperBinaries(),
         stateRoot: this.config.stateRoot,
         binaryOverrides: this.getHarnessBinaryOverrides(),
@@ -2956,6 +3027,7 @@ export class RunnerDaemon {
         targets: message.targets,
         stateRoot: this.config.stateRoot,
         allowedWrapperBinaries: this.getEffectiveAllowedWrapperBinaries(),
+        resolveCompanionVaultKeys: (binary) => this.resolveCompanionVaultKeys(binary),
       });
       this.wsClient.send({
         type: 'provider_quota_result',
@@ -3098,7 +3170,17 @@ export class RunnerDaemon {
           resolvedBinary: resolvedLoginBin,
           baseEnv: process.env,
         });
-        const extraStateDirs = this.getExtraStateDirs(message.companionStateDirs);
+        const matchedCompanion =
+          (message.cliLoginCompanionId
+            ? this.syncedCompanions.find((c) => c.id === message.cliLoginCompanionId)
+            : undefined) ??
+          this.syncedCompanions.find((c) => c.binary === loginBin || c.name === loginBin);
+        const companionBinary = matchedCompanion?.binary ?? loginBin;
+        const loginCompanionStateDirs = this.getEffectiveCompanionStateDirs(
+          message.companionStateDirs ?? matchedCompanion?.stateDirs,
+          companionBinary,
+        );
+        const extraStateDirs = this.getExtraStateDirs(loginCompanionStateDirs);
         await this.terminalManager.open(
           {
             terminalId: message.terminalId,
@@ -3122,14 +3204,15 @@ export class RunnerDaemon {
                 if (
                   this.config.authSyncEnabled &&
                   message.cliLoginCompanionId &&
-                  extraStateDirs.length > 0
+                  loginCompanionStateDirs.length > 0
                 ) {
                   await this.captureAndEmitLoginBundle(
                     'companion',
                     message.cliLoginCompanionId,
                     '',
                     launchSpec.env,
-                    extraStateDirs,
+                    loginCompanionStateDirs,
+                    companionBinary,
                   );
                 }
               }
@@ -3318,12 +3401,16 @@ export class RunnerDaemon {
           const companion = this.syncedCompanions.find(
             (c) => c.id === target.scopeKey || c.name === target.scopeKey,
           );
-          const stateDirs = target.stateDirs ?? companion?.stateDirs ?? [];
+          const stateDirs = this.getEffectiveCompanionStateDirs(
+            target.stateDirs ?? companion?.stateDirs,
+            companion?.binary,
+          );
           if (stateDirs.length === 0) continue;
           const res = await extractCompanionAuthBundle({
             scopeKey: target.scopeKey,
             stateDirs,
             stateRoot: this.config.stateRoot,
+            binary: companion?.binary,
           });
           if (res.ok) {
             await applyAuthVaultBundle(this.config.stateRoot, res.bundle).catch(() => undefined);
@@ -3385,12 +3472,16 @@ export class RunnerDaemon {
     }
 
     for (const companion of this.syncedCompanions) {
-      if (companion.stateDirs && companion.stateDirs.length > 0) {
+      const stateDirs = this.getEffectiveCompanionStateDirs(
+        companion.stateDirs,
+        companion.binary,
+      );
+      if (stateDirs.length > 0) {
         targets.push({
           scopeType: 'companion',
           scopeKey: companion.id,
           cliProfile: '',
-          stateDirs: companion.stateDirs,
+          stateDirs,
         });
       }
     }
@@ -3404,6 +3495,7 @@ export class RunnerDaemon {
     cliProfile: string | null | undefined,
     loginEnv: NodeJS.ProcessEnv,
     companionStateDirs?: readonly string[],
+    companionBinary?: string,
   ): Promise<void> {
     try {
       const res =
@@ -3418,6 +3510,8 @@ export class RunnerDaemon {
               scopeKey,
               stateDirs: companionStateDirs ?? [],
               stateRoot: this.config.stateRoot,
+              binary: companionBinary,
+              sourceDir: loginEnv.HOME || os.homedir(),
             });
 
       if (res.ok) {

@@ -277,6 +277,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
   private readonly getBinaryOverride?: (harness: HarnessType) => string | undefined;
   private readonly allowedWrapperBinaries: readonly string[];
   private readonly getAllowedWrapperBinaries?: () => readonly string[];
+  private readonly resolveCompanionVaultKeys?: (binary: string) => readonly string[];
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly killGraceMs: number;
   private readonly artifactFiles: readonly ArtifactWatchEntry[];
@@ -303,6 +304,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
     this.getBinaryOverride = options.getBinaryOverride;
     this.allowedWrapperBinaries = options.allowedWrapperBinaries ?? [];
     this.getAllowedWrapperBinaries = options.getAllowedWrapperBinaries;
+    this.resolveCompanionVaultKeys = options.resolveCompanionVaultKeys;
     this.baseEnv = options.baseEnv ?? process.env;
     this.killGraceMs = options.killGraceMs ?? 1_500;
     this.artifactFiles = options.artifactFiles ?? DEFAULT_WATCHED_ARTIFACTS;
@@ -568,7 +570,11 @@ export class HarnessTurnExecutor implements TurnExecutor {
         : this.baseEnv;
       const healthEnv =
         healthKey && !req.env?.XDG_CONFIG_HOME
-          ? await buildCompanionVaultEnv(this.stateRoot, [healthKey], baseHealthEnv)
+          ? await buildCompanionVaultEnv(
+              this.stateRoot,
+              this.resolveCompanionVaultKeys?.(healthKey) ?? [healthKey],
+              baseHealthEnv,
+            )
           : baseHealthEnv;
       const probe = await probeCompanionHealthCommand(req.healthCheckCommand, {
         timeoutMs: Math.max(this.preflightTimeoutMs, 4_000),
@@ -876,7 +882,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
             ...invocation,
             env: await buildCompanionVaultEnv(
               this.stateRoot,
-              [wrapperKey],
+              this.resolveCompanionVaultKeys?.(wrapperKey) ?? [wrapperKey],
               invocation.env,
             ),
           };

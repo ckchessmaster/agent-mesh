@@ -2233,4 +2233,131 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
 
     await daemon.stop();
   });
+
+  it('resolveCompanionVaultKeys resolves UUID, name, and normalized binary, and companion re-login captures fresh $HOME credentials', async () => {
+    const { applyAuthVaultBundle, computeAuthBundleHash } = await import(
+      '../harnesses/auth-bundle.js'
+    );
+    const companionUuid = '66666666-7777-4888-8999-aaaaaaaaaaaa';
+    const stateDir = await fs.mkdtemp(path.join(testWorkspaceRoot, 'state-'));
+    const homeDir = await fs.mkdtemp(path.join(stateDir, 'fake-home-'));
+    await fs.mkdir(path.join(homeDir, '.config', 'aip'), { recursive: true });
+    await fs.writeFile(
+      path.join(homeDir, '.config', 'aip', 'session.json'),
+      '{"access":"fresh_daemon_token"}',
+    );
+
+    // Seed an expired bundle under the companion UUID so we verify re-login does not shadow $HOME
+    const staleFiles = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from('{"access":"stale_daemon_token"}').toString('base64'),
+      },
+    ];
+    await applyAuthVaultBundle(stateDir, {
+      scopeType: 'companion',
+      scopeKey: companionUuid,
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(staleFiles),
+      version: 1,
+      files: staleFiles,
+    });
+
+    const config = loadRunnerConfig({
+      ...process.env,
+      RUNNER_ID: 'runner-companion-vault',
+      RUNNER_SHARED_SECRET: 'secret',
+      SERVER_WS_URL: server.url,
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      STATE_ROOT: stateDir,
+      RUNNER_AUTH_SYNC: 'true',
+      RUNNER_ALLOW_DB_COMPANIONS: 'true',
+    });
+
+    let capturedOnExit: (() => Promise<void>) | undefined;
+    const daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      autoManageHarnesses: false,
+      logger: silentLogger,
+      terminalManager: {
+        open: async (opts) => {
+          capturedOnExit = opts.onAfterExit;
+        },
+        write: () => {},
+        resize: () => {},
+        close: () => {},
+        closeAll: () => {},
+      } as unknown as import('../process/terminal-manager.js').TerminalManager,
+      buildCompanionLoginLaunchSpecImpl: ({ loginCommand }) => ({
+        command: loginCommand[0]!,
+        args: loginCommand.slice(1),
+        env: { ...process.env, HOME: homeDir },
+      }),
+      syncCliAuthStateImpl: async () => {},
+    });
+
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest({
+      type: 'sync_companions',
+      companions: [
+        {
+          id: companionUuid,
+          name: 'SpenceAI',
+          binary: 'aip',
+          installMethod: 'script',
+          loginCommand: ['aip', 'login'],
+          authCheckCommand: ['aip', 'status'],
+          modelsCommand: ['aip', 'models'],
+          stateDirs: [],
+        },
+      ],
+    });
+
+    await vi.waitFor(() => {
+      expect(daemon.resolveCompanionVaultKeys('aip')).toEqual([
+        companionUuid,
+        'SpenceAI',
+        'aip',
+      ]);
+    });
+
+    expect(daemon.resolveCompanionVaultKeys('/root/.local/bin/aip.exe')).toEqual([
+      companionUuid,
+      'SpenceAI',
+      'aip',
+    ]);
+
+    server.sendToLatest({
+      type: 'terminal_open',
+      requestId: 'req-term-aip-login',
+      terminalId: 'term-aip-login',
+      sessionId: 'sess-aip-login',
+      cols: 120,
+      rows: 32,
+      cliLoginCompanion: true,
+      cliLoginCompanionId: companionUuid,
+      cliLoginCommand: ['aip', 'login'],
+    });
+
+    await vi.waitFor(() => {
+      expect(capturedOnExit).toBeDefined();
+    });
+
+    await capturedOnExit!();
+
+    const vaultUpdate = await server.waitForMessage(
+      'auth_vault_update',
+      (m) => m.reason === 'login' && m.bundles.some((b) => b.scopeKey === companionUuid),
+    );
+    const bundle = vaultUpdate.bundles.find((b) => b.scopeKey === companionUuid)!;
+    const sessionFile = bundle.files.find((f) => f.relativePath === '.config/aip/session.json')!;
+    expect(Buffer.from(sessionFile.contentBase64, 'base64').toString('utf8')).toContain(
+      'fresh_daemon_token',
+    );
+
+    await daemon.stop();
+  });
 });

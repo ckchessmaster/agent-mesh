@@ -49,6 +49,7 @@ RUN printf 'Acquire::ForceIPv4 "true";\nAcquire::Retries "5";\nAcquire::http::Ti
         bash \
         ca-certificates \
         curl \
+        dnsmasq-base \
         dnsutils \
         git \
         gnupg \

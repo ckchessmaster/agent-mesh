@@ -10,6 +10,7 @@ import {
   type AuthVaultScopeType,
   type HarnessType,
 } from '@agentmesh/shared';
+import { stripWindowsExecutableExtension } from '../process/path-resolver.js';
 import { isSupportedCopilotToken, readCopilotActiveAccount } from './copilot-adapter.js';
 import { sanitizeProfileSegment } from './types.js';
 
@@ -724,6 +725,7 @@ export interface ExtractCompanionAuthBundleOptions {
   scopeKey: string;
   stateDirs: readonly string[];
   stateRoot: string;
+  binary?: string;
   homeDir?: string;
   sourceDir?: string;
 }
@@ -782,7 +784,14 @@ export async function extractCompanionAuthBundle(
       dirs.add(trimmed);
     }
   }
-  if (dirs.has('.aip') || options.scopeKey.toLowerCase() === 'aip') {
+  const normalizedBinary = options.binary
+    ? stripWindowsExecutableExtension(path.basename(options.binary.trim())).toLowerCase()
+    : '';
+  if (
+    dirs.has('.aip') ||
+    options.scopeKey.toLowerCase() === 'aip' ||
+    normalizedBinary === 'aip'
+  ) {
     dirs.add('.config/aip');
   }
 

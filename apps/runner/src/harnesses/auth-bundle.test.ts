@@ -256,4 +256,51 @@ describe('auth-bundle extraction, isolation, and rehash', () => {
     const vaultEnv = await buildCompanionVaultEnv(stateRoot, ['aip'], {});
     expect(vaultEnv.XDG_CONFIG_HOME).toBe(path.join(applied.dir, '.config'));
   });
+
+  it('auto-includes .config/aip for UUID scopeKey when binary is aip and prefers sourceDir over stale vault on re-login', async () => {
+    const root = await makeTempDir('am-auth-aip-relogin-');
+    const homeDir = path.join(root, 'home');
+    const stateRoot = path.join(root, 'state');
+    const companionUuid = '11111111-2222-4333-8444-555555555555';
+
+    // 1. Seed a stale/expired vault bundle under the companion UUID
+    const staleFiles = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from('{"access":"stale_expired_token"}').toString('base64'),
+      },
+    ];
+    await applyAuthVaultBundle(stateRoot, {
+      scopeType: 'companion',
+      scopeKey: companionUuid,
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(staleFiles),
+      version: 1,
+      files: staleFiles,
+    });
+
+    // 2. Fresh login writes new credentials to $HOME/.config/aip/session.json
+    await fs.mkdir(path.join(homeDir, '.config', 'aip'), { recursive: true });
+    await fs.writeFile(
+      path.join(homeDir, '.config', 'aip', 'session.json'),
+      '{"access":"fresh_login_token"}',
+    );
+
+    // 3. Extract with binary: 'aip', empty stateDirs, and sourceDir: homeDir
+    const extracted = await extractCompanionAuthBundle({
+      scopeKey: companionUuid,
+      stateDirs: [],
+      stateRoot,
+      binary: 'aip',
+      sourceDir: homeDir,
+    });
+    expect(extracted.ok).toBe(true);
+    if (!extracted.ok) return;
+    expect(extracted.bundle.files.map((f) => f.relativePath)).toEqual(['.config/aip/session.json']);
+    const capturedJson = Buffer.from(extracted.bundle.files[0]!.contentBase64, 'base64').toString(
+      'utf8',
+    );
+    expect(capturedJson).toContain('fresh_login_token');
+    expect(capturedJson).not.toContain('stale_expired_token');
+  });
 });

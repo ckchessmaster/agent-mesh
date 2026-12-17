@@ -3438,4 +3438,81 @@ process.exit(1);
     });
     expect(withJsonRpcError.message).toBe('Backend overloaded');
   });
+
+  it('uses resolveCompanionVaultKeys to inject XDG_CONFIG_HOME for companion preflight and wrapped commandPrefix', async () => {
+    const { applyAuthVaultBundle, computeAuthBundleHash, getAuthVaultScopeDir } = await import(
+      './auth-bundle.js'
+    );
+    const companionUuid = '55555555-6666-4777-8888-999999999999';
+    const files = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from('{"access":"uuid_turn_token"}').toString('base64'),
+      },
+    ];
+    await applyAuthVaultBundle(stateDir, {
+      scopeType: 'companion',
+      scopeKey: companionUuid,
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(files),
+      version: 1,
+      files,
+    });
+
+    const expectedXdg = path.join(
+      getAuthVaultScopeDir(stateDir, 'companion', companionUuid, ''),
+      '.config',
+    );
+    let preflightEnv: NodeJS.ProcessEnv | undefined;
+    const seenXdgFile = path.join(stateDir, 'seen-wrapper-xdg.txt');
+
+    const wrapperStub = await writeStubCli(
+      binDir,
+      'aip',
+      `
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(seenXdgFile)}, process.env.XDG_CONFIG_HOME || 'missing');
+process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }) + '\\n');
+`,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      baseEnv: { PATH: process.env.PATH },
+      enableBaseUrlPreflight: true,
+      allowedWrapperBinaries: [wrapperStub, 'aip'],
+      resolveCompanionVaultKeys: (binary) =>
+        binary === 'aip' || binary === path.basename(wrapperStub)
+          ? [companionUuid, 'SpenceAI', 'aip']
+          : [binary],
+      preflightExecImpl: async (_cmd, _args, opts) => {
+        preflightEnv = opts?.env;
+        return {
+          exitCode: 0,
+          stdout: 'ok',
+          stderr: '',
+          timedOut: false,
+          aborted: false,
+        };
+      },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'codex',
+        commandPrefix: [wrapperStub, 'run', '--'],
+        healthCheckCommand: ['aip', 'status'],
+      }),
+      (ev) => {
+        events.push(ev);
+      },
+      new AbortController().signal,
+    );
+
+    const seenWrapperXdg = await fs.readFile(seenXdgFile, 'utf8');
+    expect(preflightEnv?.XDG_CONFIG_HOME).toBe(expectedXdg);
+    expect(seenWrapperXdg).toBe(expectedXdg);
+    expect(events.some((e) => e.type === 'turn_completed')).toBe(true);
+  });
 });

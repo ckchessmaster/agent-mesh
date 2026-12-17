@@ -1211,4 +1211,47 @@ Configuration options:
     });
     expect(optedOutClaude.CLAUDE_CONFIG_DIR).toBeUndefined();
   });
+
+  it('injects XDG_CONFIG_HOME from UUID-keyed companion vault bundle during discoverCliModels', async () => {
+    const companionUuid = '33333333-4444-4555-8666-777777777777';
+    const files = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from('{"access":"uuid_models_token"}').toString('base64'),
+      },
+    ];
+    await applyAuthVaultBundle(stateDir, {
+      scopeType: 'companion',
+      scopeKey: companionUuid,
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(files),
+      version: 1,
+      files,
+    });
+
+    let seenEnv: NodeJS.ProcessEnv | undefined;
+    const res = await discoverCliModels({
+      harness: 'codex',
+      modelsCommand: ['aip', 'models', '--json'],
+      companionName: 'SpenceAI',
+      companionVaultKeys: [companionUuid, 'SpenceAI', 'aip'],
+      allowedWrapperBinaries: ['aip'],
+      stateRoot: stateDir,
+      baseEnv: { HOME: fakeHomeDir },
+      execFileImpl: async (_cmd, _args, opts) => {
+        seenEnv = opts?.env;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([{ id: 'spence-model-1', name: 'Spence Model 1' }]),
+          stderr: '',
+        };
+      },
+    });
+
+    expect(res.requiresAuth).toBe(false);
+    expect(res.models.map((m) => m.id)).toEqual(['spence-model-1']);
+    expect(seenEnv?.XDG_CONFIG_HOME).toBe(
+      path.join(getAuthVaultScopeDir(stateDir, 'companion', companionUuid, ''), '.config'),
+    );
+  });
 });
