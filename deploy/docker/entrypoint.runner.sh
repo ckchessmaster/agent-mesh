@@ -695,7 +695,26 @@ ensure_tailscale_dns() {
         done
 
         rm -f "$err_file" 2>/dev/null || true
-        if dnsmasq "${dnsmasq_args[@]}" 2>"$err_file"; then
+        # Launch dnsmasq in the background so the entrypoint can never be blocked
+        # by a foreground dnsmasq (some builds block without --daemon, and --daemon
+        # is not a valid option on all builds). Poll the pid file / process liveness
+        # to confirm the forwarder actually came up, instead of trusting the exit
+        # code of the launch command.
+        ( dnsmasq "${dnsmasq_args[@]}" 2>>"$err_file" ) &
+        local dnsmasq_launched=1
+        local _i
+        for _i in 1 2 3 4 5 6 7 8 9 10; do
+            if [[ -s "$pid_file" ]]; then
+                local _pid
+                _pid="$(tr -d '[:space:]' < "$pid_file" 2>/dev/null || true)"
+                if [[ "$_pid" =~ ^[0-9]+$ ]] && kill -0 "$_pid" 2>/dev/null; then
+                    dnsmasq_launched=0
+                    break
+                fi
+            fi
+            sleep 0.2
+        done
+        if (( dnsmasq_launched == 0 )); then
             {
                 if [[ -n "$non_ns" ]]; then
                     printf '%s\n' "$non_ns"
