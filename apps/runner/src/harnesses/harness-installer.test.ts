@@ -379,4 +379,39 @@ describe('cross-platform installCompanion', () => {
     expect(calls[1]!.cmd).toBe('powershell.exe');
     expect(calls[1]!.args.at(-1)).toContain('https://claude.ai/install.ps1');
   });
+
+  it('honors RUNNER_CLAUDE_VERSION on Windows via npm even when claude is not yet installed, rejects leading-dash pins, and preserves Windows Path casing', async () => {
+    const calls: Array<{ cmd: string; args: readonly string[]; envKeys: string[] }> = [];
+    const pinnedWin = await installOrUpdateHarness({
+      harness: 'claude',
+      action: 'install',
+      platform: 'win32',
+      versionPin: '2.1.0',
+      homeDir: 'C:\\Users\\chris',
+      baseEnv: { Path: 'C:\\Windows\\System32' },
+      findExecutableImpl: async (bin) =>
+        bin === 'npm' ? 'C:\\Program Files\\nodejs\\npm.cmd' : null,
+      checkWritableDirImpl: async () => true,
+      execFileImpl: async (cmd, args, opts) => {
+        calls.push({ cmd, args, envKeys: Object.keys(opts.env ?? {}) });
+        return { exitCode: 0, stdout: 'added @anthropic-ai/claude-code@2.1.0', stderr: '' };
+      },
+    });
+
+    expect(pinnedWin.ok).toBe(true);
+    expect(pinnedWin.method).toBe('npm');
+    expect(calls[0]!.args).toEqual(['install', '-g', '@anthropic-ai/claude-code@2.1.0']);
+    // Must update existing `Path` rather than adding duplicate `PATH`
+    expect(calls[0]!.envKeys.filter((k) => k.toUpperCase() === 'PATH')).toEqual(['Path']);
+
+    await expect(
+      installOrUpdateHarness({
+        harness: 'codex',
+        action: 'install',
+        platform: 'linux',
+        versionPin: '--malicious-flag',
+        execFileImpl: vi.fn(),
+      }),
+    ).rejects.toThrow('Invalid harness version pin');
+  });
 });

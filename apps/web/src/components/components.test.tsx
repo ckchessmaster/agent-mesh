@@ -4462,4 +4462,91 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     expect(consoleHtml).toContain('Install / Update All');
     expect(consoleHtml).toContain('tailscale');
   });
+
+  it('renders PR review session navigation, fix/rerun/skip actions, and Trigger Ship review toggle', () => {
+    const failedReviewStatus: ShipStatusResponse = {
+      shipRun: {
+        id: 'ship-rev-1',
+        sessionId: 'sess-1',
+        branchName: 'agentmesh/v3-pwa',
+        prNumber: 216,
+        prUrl: 'https://github.com/ckingdon/agent-mesh/pull/216',
+        ciStatus: 'passing',
+        ciFixAttempts: 0,
+        reviewSessionId: '0ff10b35-acf9-4c8f-bcac-ee608c0f08ba',
+        reviewFixAttempts: 2,
+        status: 'failed',
+        lastError: 'PR review requested changes on PR #216 after exhausting 2 automated fix attempt(s)',
+        pipelineDetails: {
+          prChecks: [],
+          releaseWorkflowStatus: 'none',
+          releaseWorkflowRuns: [],
+          releasePublished: false,
+          releaseDraft: false,
+          reviewSessionId: '0ff10b35-acf9-4c8f-bcac-ee608c0f08ba',
+          reviewVerdict: 'request_changes',
+        },
+        updatedAt: '2026-12-16T00:00:00.000Z',
+      },
+      history: [],
+    };
+
+    const drawerHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="ship"
+        onChangeTab={vi.fn()}
+        session={sampleSession}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={failedReviewStatus}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+        onRetryShip={vi.fn(async () => {})}
+        onSkipPrReview={vi.fn(async () => {})}
+        onSelectSession={vi.fn()}
+      />,
+    );
+
+    expect(drawerHtml).toContain('View review session (0ff10b35)');
+    expect(drawerHtml).toContain('Fix Review Issues &amp; Continue');
+    expect(drawerHtml).toContain('Re-run Review');
+    expect(drawerHtml).toContain('Skip Review &amp; Finish');
+    expect(drawerHtml).toContain('Run automated PR review');
+
+    const reviewChatHtml = renderToStaticMarkup(
+      <ChatView
+        session={{
+          ...sampleSession,
+          id: '0ff10b35-acf9-4c8f-bcac-ee608c0f08ba',
+          sessionKind: 'pr_review',
+          parentSessionId: 'sess-1',
+          phase: 'pr_review',
+          mode: 'interactive',
+          title: 'PR Review: Test',
+        }}
+        repo={sampleRepo}
+        reposCount={1}
+        messages={[]}
+        streamState={createInitialStreamState()}
+        loading={false}
+        onQuickPrompt={vi.fn()}
+        onSelectSession={vi.fn()}
+        onOpenNewSession={vi.fn()}
+        onOpenNewRepo={vi.fn()}
+      />,
+    );
+
+    expect(reviewChatHtml).toContain('Read-only automated PR review session');
+    expect(reviewChatHtml).toContain('← Back to parent session');
+  });
 });

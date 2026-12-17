@@ -1043,16 +1043,21 @@ export async function installCompanion(
     options.baseEnv?.USERPROFILE ??
     os.homedir();
   const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+  const delim = platform === 'win32' ? ';' : ':';
   const localBin = pathImpl.join(homeDir, '.local', 'bin');
-  const existingPath = options.baseEnv?.PATH ?? options.baseEnv?.Path ?? process.env.PATH ?? '';
-  const mergedPath = existingPath.split(path.delimiter).includes(localBin)
-    ? existingPath
-    : `${localBin}${path.delimiter}${existingPath}`;
+  const sourceEnv = options.baseEnv ?? process.env;
+  const pathKey = Object.keys(sourceEnv).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
+  const existingPath = sourceEnv[pathKey] ?? '';
+  const parts = existingPath.split(delim).filter(Boolean);
+  const hasLocalBin = parts.some((p) =>
+    platform === 'win32' ? p.toLowerCase() === localBin.toLowerCase() : p === localBin,
+  );
+  const mergedPath = hasLocalBin ? existingPath : [localBin, ...parts].join(delim);
 
   const env: NodeJS.ProcessEnv = {
-    ...(options.baseEnv ?? process.env),
+    ...sourceEnv,
     ...(platform === 'win32' ? { USERPROFILE: homeDir } : { HOME: homeDir }),
-    PATH: mergedPath,
+    [pathKey]: mergedPath,
   };
 
   const execFileImpl = options.execFileImpl ?? defaultExecFile;

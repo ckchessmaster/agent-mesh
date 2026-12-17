@@ -50,7 +50,7 @@ export interface InstallHarnessResult {
 }
 
 const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
-const SAFE_VERSION_PIN_RE = /^[a-zA-Z0-9._+-]+$/;
+const SAFE_VERSION_PIN_RE = /^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/;
 const MAX_OUTPUT_CHARS = 4000;
 
 const NETWORK_ERROR_CODES = new Set([
@@ -239,6 +239,13 @@ export function detectExistingInstallMethod(
   return 'native';
 }
 
+function findPathKey(env: NodeJS.ProcessEnv): string {
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'PATH') return key;
+  }
+  return 'PATH';
+}
+
 function buildInstallerEnv(
   baseEnv: NodeJS.ProcessEnv | undefined,
   homeDir: string,
@@ -247,16 +254,18 @@ function buildInstallerEnv(
   const pathImpl = platform === 'win32' ? path.win32 : path.posix;
   const delim = platform === 'win32' ? ';' : ':';
   const localBin = pathImpl.join(homeDir, '.local', 'bin');
-  const currentPath = baseEnv?.PATH ?? baseEnv?.Path ?? process.env.PATH ?? '';
+  const sourceEnv = baseEnv ?? process.env;
+  const pathKey = findPathKey(sourceEnv);
+  const currentPath = sourceEnv[pathKey] ?? '';
   const parts = currentPath.split(delim).filter(Boolean);
   const hasLocalBin = parts.some((p) =>
     platform === 'win32' ? p.toLowerCase() === localBin.toLowerCase() : p === localBin,
   );
   const mergedPath = hasLocalBin ? currentPath : [localBin, ...parts].join(delim);
   return {
-    ...(baseEnv ?? process.env),
+    ...sourceEnv,
     ...(platform === 'win32' ? { USERPROFILE: homeDir } : { HOME: homeDir }),
-    PATH: mergedPath,
+    [pathKey]: mergedPath,
   };
 }
 
@@ -532,7 +541,8 @@ export async function installOrUpdateHarness(
       const shouldPreferNpm =
         Boolean(npmPath) &&
         (existingMethod === 'npm' ||
-          (platform !== 'win32' && (existingMethod !== 'native' || Boolean(versionPin))));
+          Boolean(versionPin) ||
+          (platform !== 'win32' && existingMethod !== 'native'));
 
       if (shouldPreferNpm && npmPath) {
         const pkgSpec = `@anthropic-ai/claude-code@${versionPin ?? 'latest'}`;

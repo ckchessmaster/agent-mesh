@@ -625,20 +625,23 @@ export function RunnersPanel({
         const runningCount = res.results.filter(
           (r) => r.ok && r.accepted && r.status?.state === 'running',
         ).length;
+        const skippedCount = res.results.filter((r) => r.ok && !r.accepted).length;
         const failedCount = res.results.filter((r) => !r.ok).length;
+        const completedCount =
+          total - runningCount - deferredCount - skippedCount - failedCount;
         if (total === 0) {
           setCliSyncNotice({ ok: true, message: 'No agent-capable runners online to update.' });
         } else if (failedCount > 0) {
           setCliSyncNotice({
             ok: false,
-            message: `CLI update: ${total - failedCount}/${total} accepted, ${failedCount} failed.`,
+            message: `CLI update: ${total - failedCount - skippedCount}/${total} accepted, ${failedCount} failed.`,
           });
-        } else if (runningCount > 0 || deferredCount > 0) {
+        } else if (runningCount > 0 || deferredCount > 0 || skippedCount > 0) {
           const parts: string[] = [];
           if (runningCount > 0) parts.push(`${runningCount} syncing`);
           if (deferredCount > 0) parts.push(`${deferredCount} queued (busy)`);
-          const completedCount = total - runningCount - deferredCount;
           if (completedCount > 0) parts.push(`${completedCount} up to date`);
+          if (skippedCount > 0) parts.push(`${skippedCount} skipped (auto-manage disabled)`);
           setCliSyncNotice({
             ok: true,
             message: `CLI update across ${total} runner${total === 1 ? '' : 's'}: ${parts.join(', ')}.`,

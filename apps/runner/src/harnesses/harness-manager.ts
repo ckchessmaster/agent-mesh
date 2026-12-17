@@ -54,6 +54,73 @@ export interface HarnessManagerSyncRequest {
   requestId?: string;
 }
 
+interface NormalizedSyncRequest {
+  mode: HarnessSyncMode;
+  harnesses: HarnessType[] | 'all';
+  companions: string[] | 'all';
+  force: boolean;
+  requestId?: string;
+}
+
+function normalizeSyncRequest(req: HarnessManagerSyncRequest): NormalizedSyncRequest {
+  const hasHarnesses = req.harnesses !== undefined;
+  const hasCompanions = req.companionIds !== undefined;
+  const harnesses: HarnessType[] | 'all' =
+    !hasHarnesses && !hasCompanions
+      ? 'all'
+      : hasHarnesses
+        ? Array.from(new Set(req.harnesses))
+        : [];
+  const companions: string[] | 'all' =
+    !hasHarnesses && !hasCompanions
+      ? 'all'
+      : hasCompanions
+        ? Array.from(new Set(req.companionIds))
+        : [];
+  return {
+    mode: req.mode ?? 'ensure_missing',
+    harnesses,
+    companions,
+    force: Boolean(req.force),
+    requestId: req.requestId,
+  };
+}
+
+function mergeNormalizedRequests(
+  base: NormalizedSyncRequest | null,
+  incoming: NormalizedSyncRequest,
+): NormalizedSyncRequest {
+  if (!base) return incoming;
+  const harnesses: HarnessType[] | 'all' =
+    base.harnesses === 'all' || incoming.harnesses === 'all'
+      ? 'all'
+      : Array.from(new Set([...base.harnesses, ...incoming.harnesses]));
+  const companions: string[] | 'all' =
+    base.companions === 'all' || incoming.companions === 'all'
+      ? 'all'
+      : Array.from(new Set([...base.companions, ...incoming.companions]));
+  return {
+    mode: base.mode === 'update_all' || incoming.mode === 'update_all' ? 'update_all' : 'ensure_missing',
+    harnesses,
+    companions,
+    force: base.force || incoming.force,
+    requestId: incoming.requestId ?? base.requestId,
+  };
+}
+
+function isCompanionApplicableForPlatform(
+  platform: NodeJS.Platform,
+  companion: Pick<CompanionProbeSpec, 'installCommand' | 'installCommandWindows'>,
+): boolean {
+  const hasPosix = Boolean(companion.installCommand?.trim());
+  const hasWin = Boolean(companion.installCommandWindows?.trim());
+  if (platform === 'win32') {
+    // On Windows we run PowerShell for installCommandWindows, or fall back to bash for installCommand.
+    return hasWin || hasPosix;
+  }
+  return hasPosix;
+}
+
 export interface HarnessManagerSyncOutcome {
   ok: boolean;
   accepted: boolean;
@@ -94,6 +161,9 @@ export interface HarnessManagerOptions {
     sourceHome?: string,
     extraStateDirs?: readonly string[],
   ) => Promise<void>;
+  /** Shared per-companion lock callbacks so manual RPC installs cannot collide with background syncs. */
+  acquireCompanionLock?: (companionId: string) => boolean;
+  releaseCompanionLock?: (companionId: string) => void;
   periodicCheckIntervalMs?: number;
   logger?: {
     info?: (msg: string) => void;
@@ -162,7 +232,7 @@ export class HarnessManager {
   private runReason: string | null = null;
   private currentTarget: string | null = null;
   private activeRun: Promise<HarnessManagerSyncOutcome> | null = null;
-  private queuedDeferredRequest: HarnessManagerSyncRequest | null = null;
+  private queuedDeferredRequest: NormalizedSyncRequest | null = null;
   private startupTimer: ReturnType<typeof setTimeout> | null = null;
   private periodicTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
@@ -344,6 +414,110 @@ export class HarnessManager {
     });
   }
 
+  private runBackgroundSyncNormalized(normalized: NormalizedSyncRequest, context: string): void {
+    void this.syncNormalized(normalized).catch((err) => {
+      this.options.logger?.warn?.(
+        `[harness-manager] ${context} failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+  }
+
+  private mergeQueuedRequest(incoming: NormalizedSyncRequest): void {
+    this.queuedDeferredRequest = mergeNormalizedRequests(this.queuedDeferredRequest, incoming);
+  }
+
+  /**
+   * Clears `'skipped'` status on companions so updated DB specs or changed runner labels can re-evaluate.
+   */
+  resetCompanionSkippedStates(companionIds?: readonly string[]): void {
+    for (const [key, item] of this.itemStates.entries()) {
+      if (item.kind !== 'companion' || item.state !== 'skipped') continue;
+      if (companionIds && !companionIds.includes(item.id)) continue;
+      this.itemStates.set(key, { ...item, state: 'idle' });
+    }
+    for (const [key, rec] of Object.entries(this.persisted.items)) {
+      if (!key.startsWith('companion:') || rec?.lastState !== 'skipped') continue;
+      const id = key.slice('companion:'.length);
+      if (companionIds && !companionIds.includes(id)) continue;
+      rec.lastState = 'idle';
+    }
+  }
+
+  /**
+   * Records the outcome of a manual `install_companion` RPC so UI sync status reflects it accurately.
+   */
+  async recordManualCompanionOutcome(
+    companion: { id: string; name: string },
+    res: InstallCompanionResult,
+    wasAlreadyAvailable = false,
+  ): Promise<void> {
+    await this.ensureStateLoaded();
+    const key = companionItemKey(companion.id);
+    const existingRec = this.persisted.items[key];
+    const checkedIso = new Date(this.now()).toISOString();
+    const method = this.platform === 'win32' ? 'powershell' : 'bash';
+
+    if (res.ok) {
+      if (this.persisted.items[key]) {
+        this.persisted.items[key]!.consecutiveUnreachable = 0;
+      }
+      this.setItemStatus(key, {
+        kind: 'companion',
+        id: companion.id,
+        name: companion.name,
+        state: 'up_to_date',
+        method,
+        detail: wasAlreadyAvailable ? 'Updated' : 'Installed',
+        lastCheckedAt: checkedIso,
+        lastUpdatedAt: checkedIso,
+        nextRetryAt: null,
+      });
+    } else if (res.skipped) {
+      this.setItemStatus(key, {
+        kind: 'companion',
+        id: companion.id,
+        name: companion.name,
+        state: 'skipped',
+        detail: res.error ?? 'No install script for this platform',
+        lastCheckedAt: checkedIso,
+        lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+        nextRetryAt: null,
+      });
+    } else if (res.unreachable) {
+      const failures = (this.persisted.items[key]?.consecutiveUnreachable ?? 0) + 1;
+      const nextRetryIso = new Date(this.now() + computeBackoffMs(failures)).toISOString();
+      this.persisted.items[key] = {
+        ...(this.persisted.items[key] ?? {}),
+        consecutiveUnreachable: failures,
+      };
+      this.setItemStatus(key, {
+        kind: 'companion',
+        id: companion.id,
+        name: companion.name,
+        state: 'unreachable',
+        method,
+        detail: res.error ?? 'Network unreachable',
+        lastCheckedAt: checkedIso,
+        lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+        nextRetryAt: nextRetryIso,
+      });
+    } else {
+      this.setItemStatus(key, {
+        kind: 'companion',
+        id: companion.id,
+        name: companion.name,
+        state: 'failed',
+        method,
+        detail: res.error ?? `Install exited with code ${res.exitCode}`,
+        lastCheckedAt: checkedIso,
+        lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+        nextRetryAt: null,
+      });
+    }
+    await this.saveState();
+    this.emitStatus(this.options.getCapabilities() ?? undefined);
+  }
+
   setRunnerState(next: { agentExecution?: boolean; labels?: readonly string[] }): void {
     const prevEnabled = this.isEnabled();
     if (next.agentExecution !== undefined) {
@@ -351,6 +525,7 @@ export class HarnessManager {
     }
     if (next.labels !== undefined) {
       this.effectiveLabels = [...next.labels];
+      this.resetCompanionSkippedStates();
     }
     const nowEnabled = this.isEnabled();
     if (!prevEnabled && nowEnabled && !this.disposed) {
@@ -451,7 +626,7 @@ export class HarnessManager {
     if (this.queuedDeferredRequest && !this.activeRun) {
       const req = this.queuedDeferredRequest;
       this.queuedDeferredRequest = null;
-      this.runBackgroundSync(req, 'idle_resume');
+      this.runBackgroundSyncNormalized(req, 'idle_resume');
     }
   }
 
@@ -460,6 +635,9 @@ export class HarnessManager {
     if (intervalHours <= 0) return false;
     const intervalMs = intervalHours * 60 * 60 * 1000;
     const rec = this.persisted.items[key];
+    if (rec?.lastState === 'skipped') {
+      return false;
+    }
     if (rec?.nextRetryAt) {
       const retryMs = Date.parse(rec.nextRetryAt);
       if (Number.isFinite(retryMs) && this.now() < retryMs) {
@@ -490,7 +668,7 @@ export class HarnessManager {
     const hasDueCompanion =
       this.options.allowDbCompanions &&
       this.options.getSyncedCompanions().some((c) => {
-        if (!c.installCommand?.trim() && !c.installCommandWindows?.trim()) return false;
+        if (!isCompanionApplicableForPlatform(this.platform, c)) return false;
         if (!this.options.isCompanionPermitted(c.binary)) return false;
         if (!runnerMatchesRequiredLabels(this.effectiveLabels, c.requiredRunnerLabels).matched) {
           return false;
@@ -506,10 +684,10 @@ export class HarnessManager {
   }
 
   private async prepareSyncRun(
-    request: HarnessManagerSyncRequest,
+    normalized: NormalizedSyncRequest,
   ): Promise<
     | { action: 'done'; outcome: HarnessManagerSyncOutcome }
-    | { action: 'start' }
+    | { action: 'start'; normalized: NormalizedSyncRequest }
   > {
     await this.ensureStateLoaded();
     if (this.pendingBackoffReset) {
@@ -532,16 +710,11 @@ export class HarnessManager {
     }
 
     if (this.options.getActiveTurnCount() > 0) {
-      this.queuedDeferredRequest = {
-        mode: request.mode ?? this.queuedDeferredRequest?.mode ?? 'ensure_missing',
-        harnesses: request.harnesses ?? this.queuedDeferredRequest?.harnesses,
-        companionIds: request.companionIds ?? this.queuedDeferredRequest?.companionIds,
-        force: Boolean(request.force || this.queuedDeferredRequest?.force),
-      };
+      this.mergeQueuedRequest(normalized);
       this.runState = 'deferred';
       this.runReason = 'active_turns';
       this.currentTarget = null;
-      this.emitStatus(undefined, request.requestId);
+      this.emitStatus(undefined, normalized.requestId);
       return {
         action: 'done',
         outcome: {
@@ -555,13 +728,15 @@ export class HarnessManager {
     }
 
     if (this.activeRun) {
-      if (request.force || request.mode === 'update_all') {
-        this.queuedDeferredRequest = {
-          mode: request.mode ?? 'update_all',
-          harnesses: request.harnesses,
-          companionIds: request.companionIds,
-          force: Boolean(request.force),
-        };
+      // Queue whenever a follow-up adds force/update_all or explicit targets (such as sync_companions),
+      // so concurrent companion updates are never silently dropped while an initial harness run is in flight.
+      if (
+        normalized.force ||
+        normalized.mode === 'update_all' ||
+        normalized.companions !== 'all' ||
+        normalized.harnesses !== 'all'
+      ) {
+        this.mergeQueuedRequest(normalized);
       }
       return {
         action: 'done',
@@ -575,24 +750,24 @@ export class HarnessManager {
       };
     }
 
-    return { action: 'start' };
+    return { action: 'start', normalized };
   }
 
-  private launchSyncBatch(request: HarnessManagerSyncRequest): Promise<HarnessManagerSyncOutcome> {
+  private launchSyncBatch(normalized: NormalizedSyncRequest): Promise<HarnessManagerSyncOutcome> {
     this.persisted.lastRunAt = new Date(this.now()).toISOString();
     this.runState = 'running';
     this.runReason = null;
     this.currentTarget = null;
-    this.emitStatus(undefined, request.requestId);
+    this.emitStatus(undefined, normalized.requestId);
 
-    const runPromise = this.executeSyncBatch(request).finally(() => {
+    const runPromise = this.executeSyncBatch(normalized).finally(() => {
       if (this.activeRun === runPromise) {
         this.activeRun = null;
       }
       if (!this.disposed && this.queuedDeferredRequest && this.options.getActiveTurnCount() === 0) {
         const nextReq = this.queuedDeferredRequest;
         this.queuedDeferredRequest = null;
-        this.runBackgroundSync(nextReq, 'queued_followup');
+        this.runBackgroundSyncNormalized(nextReq, 'queued_followup');
       }
     });
     this.activeRun = runPromise;
@@ -605,11 +780,11 @@ export class HarnessManager {
    * `'disabled'`) while installations stream live via `harness_sync_status`.
    */
   async startSync(request: HarnessManagerSyncRequest = {}): Promise<HarnessManagerSyncOutcome> {
-    const prep = await this.prepareSyncRun(request);
+    const prep = await this.prepareSyncRun(normalizeSyncRequest(request));
     if (prep.action === 'done') {
       return prep.outcome;
     }
-    const runPromise = this.launchSyncBatch(request);
+    const runPromise = this.launchSyncBatch(prep.normalized);
     void runPromise.catch((err) => {
       this.options.logger?.warn?.(
         `[harness-manager] background sync failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -624,15 +799,21 @@ export class HarnessManager {
     };
   }
 
-  async syncNow(request: HarnessManagerSyncRequest = {}): Promise<HarnessManagerSyncOutcome> {
-    const prep = await this.prepareSyncRun(request);
+  private async syncNormalized(
+    normalized: NormalizedSyncRequest,
+  ): Promise<HarnessManagerSyncOutcome> {
+    const prep = await this.prepareSyncRun(normalized);
     if (prep.action === 'done') {
       if (this.activeRun && prep.outcome.accepted && !prep.outcome.deferred) {
         return this.activeRun;
       }
       return prep.outcome;
     }
-    return this.launchSyncBatch(request);
+    return this.launchSyncBatch(prep.normalized);
+  }
+
+  async syncNow(request: HarnessManagerSyncRequest = {}): Promise<HarnessManagerSyncOutcome> {
+    return this.syncNormalized(normalizeSyncRequest(request));
   }
 
   private setItemStatus(key: string, next: HarnessSyncItemStatus): void {
@@ -651,17 +832,13 @@ export class HarnessManager {
   }
 
   private async executeSyncBatch(
-    request: HarnessManagerSyncRequest,
+    request: NormalizedSyncRequest,
   ): Promise<HarnessManagerSyncOutcome> {
-    const mode: HarnessSyncMode = request.mode ?? 'ensure_missing';
-    const force = Boolean(request.force);
+    const mode: HarnessSyncMode = request.mode;
+    const force = request.force;
 
     const targetHarnesses: readonly HarnessType[] =
-      request.harnesses && request.harnesses.length > 0
-        ? request.harnesses
-        : request.companionIds && request.companionIds.length > 0
-          ? []
-          : HarnessTypeSchema.options;
+      request.harnesses === 'all' ? HarnessTypeSchema.options : request.harnesses;
 
     let latestCaps: RunnerCapability[] = this.options.getCapabilities() ?? [];
     let deferredMidBatch = false;
@@ -677,12 +854,12 @@ export class HarnessManager {
         if (this.disposed) break;
         if (this.options.getActiveTurnCount() > 0) {
           deferredMidBatch = true;
-          this.queuedDeferredRequest = {
+          this.mergeQueuedRequest({
             mode,
             harnesses: targetHarnesses.slice(targetHarnesses.indexOf(harness)),
-            companionIds: request.companionIds,
+            companions: request.companions,
             force,
-          };
+          });
           break;
         }
 
@@ -849,26 +1026,27 @@ export class HarnessManager {
       }
 
       // 2. DB-configured CLI companions (e.g. aip)
-      if (!deferredMidBatch && !this.disposed && this.options.allowDbCompanions) {
+      const wantsCompanions =
+        request.companions === 'all' || request.companions.length > 0;
+      if (!deferredMidBatch && !this.disposed && this.options.allowDbCompanions && wantsCompanions) {
         const allCompanions = this.options.getSyncedCompanions();
         const targetCompanions =
-          request.companionIds && request.companionIds.length > 0
-            ? allCompanions.filter((c) => request.companionIds!.includes(c.id))
-            : request.harnesses && request.harnesses.length > 0 && !request.companionIds
-              ? []
-              : allCompanions;
+          request.companions === 'all'
+            ? allCompanions
+            : allCompanions.filter((c) => request.companions.includes(c.id));
 
         for (const companion of targetCompanions) {
           if (this.disposed) break;
           if (this.options.getActiveTurnCount() > 0) {
             deferredMidBatch = true;
-            this.queuedDeferredRequest = {
+            this.mergeQueuedRequest({
               mode,
-              companionIds: targetCompanions
+              harnesses: [],
+              companions: targetCompanions
                 .slice(targetCompanions.indexOf(companion))
                 .map((c) => c.id),
               force,
-            };
+            });
             break;
           }
 
@@ -878,6 +1056,23 @@ export class HarnessManager {
             companion.installCommand?.trim() || companion.installCommandWindows?.trim(),
           );
           if (!hasAnyScript) continue;
+
+          if (!isCompanionApplicableForPlatform(this.platform, companion)) {
+            this.setItemStatus(key, {
+              kind: 'companion',
+              id: companion.id,
+              name: companion.name,
+              state: 'skipped',
+              detail:
+                this.platform === 'win32'
+                  ? 'No Windows install command configured'
+                  : 'No POSIX install command configured for this platform',
+              lastCheckedAt: new Date(this.now()).toISOString(),
+              lastUpdatedAt: existingRec?.lastUpdatedAt ?? null,
+              nextRetryAt: null,
+            });
+            continue;
+          }
 
           if (!this.options.isCompanionPermitted(companion.binary)) {
             this.setItemStatus(key, {
@@ -964,6 +1159,14 @@ export class HarnessManager {
             continue;
           }
 
+          const locked = this.options.acquireCompanionLock
+            ? this.options.acquireCompanionLock(companion.id)
+            : true;
+          if (!locked) {
+            // A manual install_companion RPC already holds this companion's lock.
+            continue;
+          }
+
           const action = available ? 'updating' : 'installing';
           this.currentTarget = companion.name;
           this.setItemStatus(key, {
@@ -1003,6 +1206,8 @@ export class HarnessManager {
               output: '',
               error: msg,
             };
+          } finally {
+            this.options.releaseCompanionLock?.(companion.id);
           }
 
           const checkedIso = new Date(this.now()).toISOString();

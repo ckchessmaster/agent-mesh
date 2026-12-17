@@ -25,6 +25,7 @@ import type {
   RunnerReleaseInfo,
   RunnerStartupStatus,
   RunnerTokenDto,
+  RetryShipInput,
   SessionArtifactDto,
   SessionDto,
   ShipStatusResponse,
@@ -156,6 +157,7 @@ function WorkspaceShell() {
   const [githubPats, setGithubPats] = useState<GitHubPatDto[]>([]);
   const [sessions, setSessions] = useState<SessionDto[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(initialUrl.sessionId);
+  const [activeChildSession, setActiveChildSession] = useState<SessionDto | null>(null);
 
   // Active session detail
   const [messages, setMessages] = useState<MessageDto[]>([]);
@@ -723,9 +725,17 @@ function WorkspaceShell() {
         // The hydrated snapshot now includes every recorded turn, so restart
         // the live SSE accumulator to avoid double-counting totals.
         resetLiveContextUsageRef.current?.();
-        setSessions((prev) =>
-          prev.map((s) => (s.id === detail.session.id ? detail.session : s)),
-        );
+        setSessions((prev) => {
+          const exists = prev.some((s) => s.id === detail.session.id);
+          if (exists) {
+            setActiveChildSession(null);
+            return prev.map((s) => (s.id === detail.session.id ? detail.session : s));
+          }
+          // Child sessions (e.g. `pr_review`) are omitted from GET /api/sessions so they
+          // stay out of the sidebar list; track them separately while inspected.
+          setActiveChildSession(detail.session);
+          return prev;
+        });
         if (detail.session.repoId) {
           void refreshShip(sessionId);
         } else {
@@ -899,7 +909,9 @@ function WorkspaceShell() {
     [hydratedContextUsage, streamState.contextUsage],
   );
 
-  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const activeSession =
+    sessions.find((s) => s.id === activeSessionId) ??
+    (activeChildSession?.id === activeSessionId ? activeChildSession : null);
 
   // Resync session detail & status when mobile tabs wake from background or reconnect online
   useEffect(() => {
@@ -1286,17 +1298,31 @@ function WorkspaceShell() {
     }
   };
 
-  const handleRetryShip = async () => {
+  const handleRetryShip = async (input?: RetryShipInput) => {
     if (!activeSession) return;
     setShipError(null);
     try {
-      const run = await apiClient.retryShip(activeSession.id);
+      const run = await apiClient.retryShip(activeSession.id, input);
       setShipStatus((prev) => ({
         shipRun: run,
         history: [run, ...(prev?.history.filter((h) => h.id !== run.id) ?? [])],
       }));
     } catch (err) {
       setShipError(err instanceof Error ? err.message : 'Failed to retry ship');
+    }
+  };
+
+  const handleSkipPrReview = async () => {
+    if (!activeSession) return;
+    setShipError(null);
+    try {
+      const run = await apiClient.skipShipReview(activeSession.id);
+      setShipStatus((prev) => ({
+        shipRun: run,
+        history: [run, ...(prev?.history.filter((h) => h.id !== run.id) ?? [])],
+      }));
+    } catch (err) {
+      setShipError(err instanceof Error ? err.message : 'Failed to skip PR review');
     }
   };
 
@@ -1593,6 +1619,10 @@ function WorkspaceShell() {
                 onRetryTurn={handleRetryLastTurn}
                 onSendQueuedPromptNow={handleSendQueuedPromptNow}
                 onRemoveQueuedPrompt={handleRemoveQueuedPrompt}
+                onSelectSession={(id) => {
+                  setActiveSessionId(id);
+                  setActiveView('chat');
+                }}
                 onOpenNewSession={() =>
                   setNewSessionState({ open: true, defaultProjectId: activeSession?.projectId ?? null })
                 }
@@ -1671,6 +1701,11 @@ function WorkspaceShell() {
               onStartShip={handleStartShip}
               onCancelShip={handleCancelShip}
               onRetryShip={handleRetryShip}
+              onSkipPrReview={handleSkipPrReview}
+              onSelectSession={(id) => {
+                setActiveSessionId(id);
+                setActiveView('chat');
+              }}
               onStartFollowUpPatch={handleStartFollowUpPatch}
               onForkSession={handleForkSession}
             />

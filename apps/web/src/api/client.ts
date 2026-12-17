@@ -58,6 +58,7 @@ import type {
   ProviderStatusResponse,
   PublicAuthConfig,
   RepoDto,
+  RetryShipInput,
   RoutingPolicyDto,
   RunnerDto,
   RunnerLatestReleaseResponse,
@@ -1066,9 +1067,20 @@ export class ApiClient {
     );
   }
 
-  async retryShip(id: string): Promise<ShipRunDto> {
+  async retryShip(id: string, input: RetryShipInput = {}): Promise<ShipRunDto> {
     const res = await this.request<{ shipRun: ShipRunDto }>(
       `/api/sessions/${encodeURIComponent(id)}/ship/retry`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.shipRun;
+  }
+
+  async skipShipReview(id: string): Promise<ShipRunDto> {
+    const res = await this.request<{ shipRun: ShipRunDto }>(
+      `/api/sessions/${encodeURIComponent(id)}/ship/skip-review`,
       {
         method: 'POST',
         body: JSON.stringify({}),

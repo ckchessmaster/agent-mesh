@@ -663,6 +663,14 @@ export class RunnerDaemon {
         installCompanionImpl: this.installCompanionImpl,
         isCompanionBinaryAvailableImpl: this.isCompanionBinaryAvailableImpl,
         syncCliAuthStateImpl: this.syncCliAuthStateImpl,
+        acquireCompanionLock: (companionId) => {
+          if (this.installingCompanions.has(companionId)) return false;
+          this.installingCompanions.add(companionId);
+          return true;
+        },
+        releaseCompanionLock: (companionId) => {
+          this.installingCompanions.delete(companionId);
+        },
         onStatusChange: (status, capabilities, requestId) => {
           if (!this.wsClient.isConnected) return;
           this.wsClient.send({
@@ -2732,6 +2740,7 @@ export class RunnerDaemon {
 
     const companionIds = message.companions.map((c) => c.id);
     if (companionIds.length > 0) {
+      this.harnessManager.resetCompanionSkippedStates(companionIds);
       void this.harnessManager
         .startSync({
           mode: 'ensure_missing',
@@ -2809,6 +2818,10 @@ export class RunnerDaemon {
 
     this.installingCompanions.add(message.companionId);
     try {
+      const wasAvailable = await this.isCompanionBinaryAvailableImpl(
+        message.binary,
+        process.env,
+      ).catch(() => false);
       const res = await this.installCompanionImpl({
         name: message.name,
         binary: message.binary,
@@ -2821,6 +2834,13 @@ export class RunnerDaemon {
       if (res.ok) {
         await this.refreshCapabilities(true).catch(() => undefined);
       }
+      await this.harnessManager
+        .recordManualCompanionOutcome(
+          { id: message.companionId, name: message.name },
+          res,
+          wasAvailable,
+        )
+        .catch(() => undefined);
       this.wsClient.send({
         type: 'install_companion_result',
         requestId: message.requestId,

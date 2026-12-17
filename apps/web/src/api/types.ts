@@ -75,6 +75,7 @@ import type {
   ProviderQuotaWindow,
   QuotaConfig,
   ReleaseBump,
+  RetryShipInput,
   RoutingTier,
   RunnerGpuInfo,
   RunnerHarnessSyncState,
@@ -208,6 +209,7 @@ export type {
   ProjectContextSelection,
   ProjectLink,
   ProviderKind,
+  RetryShipInput,
   RunnerGpuInfo,
   RunnerHarnessSyncState,
   RunnerHarnessSyncStatus,
@@ -966,6 +968,8 @@ export interface ShipStatusResponse {
 export interface StartShipInput {
   mode?: ShipPolicyMode;
   releaseBump?: ReleaseBump;
+  enablePrReview?: boolean;
+  maxReviewFixAttempts?: number;
   title?: string;
   body?: string;
 }

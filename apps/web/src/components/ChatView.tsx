@@ -66,6 +66,7 @@ export interface ChatViewProps {
   onSendQueuedPromptNow?: (promptId: string) => Promise<void>;
   /** Discards a single queued prompt (remaining items keep FIFO order). */
   onRemoveQueuedPrompt?: (promptId: string) => Promise<void>;
+  onSelectSession?: (sessionId: string) => void;
   onOpenNewSession: () => void;
   onOpenNewRepo: () => void;
 }
@@ -748,6 +749,7 @@ export function ChatView({
   onRetryTurn,
   onSendQueuedPromptNow,
   onRemoveQueuedPrompt,
+  onSelectSession,
   onOpenNewSession,
   onOpenNewRepo,
 }: ChatViewProps) {
@@ -858,6 +860,26 @@ export function ChatView({
       className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-6"
     >
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
+        {session.sessionKind === 'pr_review' && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-3.5 py-2 text-xs text-indigo-700 dark:text-indigo-300">
+            <div className="flex items-center gap-2">
+              <Eye className="h-4 w-4 shrink-0" />
+              <span>
+                Read-only automated PR review session
+              </span>
+            </div>
+            {session.parentSessionId && onSelectSession && (
+              <button
+                type="button"
+                onClick={() => onSelectSession(session.parentSessionId!)}
+                className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 transition hover:bg-[var(--bg-elevated)]"
+              >
+                ← Back to parent session
+              </button>
+            )}
+          </div>
+        )}
+
         {loading && messages.length === 0 && (
           <div className="flex items-center justify-center py-12 text-sm text-[var(--text-muted)]">
             <Loader2 className="mr-2 h-4 w-4 animate-spin" />

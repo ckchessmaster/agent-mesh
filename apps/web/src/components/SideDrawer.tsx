@@ -36,6 +36,7 @@ import type {
   DiffResultDto,
   ProjectContextSelection,
   ProjectDetailResponse,
+  RetryShipInput,
   SessionArtifactDto,
   SessionDto,
   ShipRunDto,
@@ -94,7 +95,9 @@ export interface SideDrawerProps {
   onRefreshShip: () => Promise<void>;
   onStartShip: (input: StartShipInput) => Promise<void>;
   onCancelShip: () => Promise<void>;
-  onRetryShip?: () => Promise<void>;
+  onRetryShip?: (input?: RetryShipInput) => Promise<void>;
+  onSkipPrReview?: () => Promise<void>;
+  onSelectSession?: (sessionId: string) => void;
   onStartFollowUpPatch?: () => Promise<void>;
   onForkSession?: () => Promise<void>;
 }
@@ -152,6 +155,8 @@ export function SideDrawer({
   onStartShip,
   onCancelShip,
   onRetryShip,
+  onSkipPrReview,
+  onSelectSession,
   onStartFollowUpPatch,
   onForkSession,
 }: SideDrawerProps) {
@@ -178,10 +183,12 @@ export function SideDrawer({
   // Ship tab state
   const [shipMode, setShipMode] = useState<ShipPolicyMode>('pr_only');
   const [releaseBump, setReleaseBump] = useState<ReleaseBump>('patch');
+  const [enablePrReviewOnStart, setEnablePrReviewOnStart] = useState<boolean>(true);
   const [prTitle, setPrTitle] = useState('');
   const [startingShip, setStartingShip] = useState(false);
   const [cancellingShip, setCancellingShip] = useState(false);
   const [retryingShip, setRetryingShip] = useState(false);
+  const [skippingReview, setSkippingReview] = useState(false);
   const [startingPatch, setStartingPatch] = useState(false);
   const [forkingSession, setForkingSession] = useState(false);
 
@@ -207,7 +214,13 @@ export function SideDrawer({
     if (session?.shipPolicy?.releaseBump) {
       setReleaseBump(session.shipPolicy.releaseBump);
     }
-  }, [session?.id, session?.shipPolicy?.mode, session?.shipPolicy?.releaseBump]);
+    setEnablePrReviewOnStart(session?.shipPolicy?.enablePrReview ?? true);
+  }, [
+    session?.id,
+    session?.shipPolicy?.mode,
+    session?.shipPolicy?.releaseBump,
+    session?.shipPolicy?.enablePrReview,
+  ]);
 
   if (!open || !session) return null;
 
@@ -255,6 +268,7 @@ export function SideDrawer({
       await onStartShip({
         mode: shipMode,
         releaseBump: shipMode === 'merge_and_release' ? releaseBump : undefined,
+        enablePrReview: enablePrReviewOnStart,
         title: prTitle.trim() || undefined,
       });
       setPrTitle('');
@@ -735,23 +749,49 @@ export function SideDrawer({
                   <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/15 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-indigo-700 dark:text-indigo-400">
                     {activeRun.status.replace(/_/g, ' ')}
                   </span>
-                  {isShipActive && (
-                    <button
-                      type="button"
-                      disabled={cancellingShip}
-                      onClick={async () => {
-                        setCancellingShip(true);
-                        try {
-                          await onCancelShip();
-                        } finally {
-                          setCancellingShip(false);
-                        }
-                      }}
-                      className="rounded-lg border border-rose-600/40 dark:border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-400 hover:bg-rose-500/20 disabled:opacity-50"
-                    >
-                      {cancellingShip ? 'Cancelling…' : 'Cancel Ship'}
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isShipActive &&
+                      (activeRun.status === 'pr_reviewing' ||
+                        activeRun.status === 'pr_review_fixing') &&
+                      onSkipPrReview && (
+                        <button
+                          type="button"
+                          disabled={skippingReview}
+                          onClick={async () => {
+                            setSkippingReview(true);
+                            try {
+                              await onSkipPrReview();
+                            } finally {
+                              setSkippingReview(false);
+                            }
+                          }}
+                          className="rounded-lg border border-amber-600/40 dark:border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                        >
+                          {skippingReview
+                            ? 'Skipping…'
+                            : shipMode === 'pr_only'
+                              ? 'Skip Review & Finish'
+                              : 'Skip Review & Merge'}
+                        </button>
+                      )}
+                    {isShipActive && (
+                      <button
+                        type="button"
+                        disabled={cancellingShip}
+                        onClick={async () => {
+                          setCancellingShip(true);
+                          try {
+                            await onCancelShip();
+                          } finally {
+                            setCancellingShip(false);
+                          }
+                        }}
+                        className="rounded-lg border border-rose-600/40 dark:border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-400 hover:bg-rose-500/20 disabled:opacity-50"
+                      >
+                        {cancellingShip ? 'Cancelling…' : 'Cancel Ship'}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <ol className="space-y-2.5">
@@ -765,18 +805,21 @@ export function SideDrawer({
                       activeRun.pipelineDetails?.reviewSessionId ??
                       null;
                     const reviewFixAttempts = activeRun.reviewFixAttempts ?? 0;
+                    const reviewSkipped = Boolean(activeRun.pipelineDetails?.skipPrReview);
                     const reviewStepDetail =
-                      activeRun.status === 'pr_reviewing'
-                        ? 'Reviewer session analyzing the PR diff…'
-                        : activeRun.status === 'pr_review_fixing'
-                          ? `Fixing review findings (attempt ${reviewFixAttempts})…`
-                          : reviewVerdict === 'approve'
-                            ? 'Approved by automated reviewer'
-                            : reviewVerdict === 'request_changes'
-                              ? 'Changes requested by automated reviewer'
-                              : reviewVerdict === 'comment'
-                                ? 'Reviewer left non-blocking comments'
-                                : 'Pending CI';
+                      reviewSkipped && !reviewVerdict
+                        ? 'Skipped by user'
+                        : activeRun.status === 'pr_reviewing'
+                          ? 'Reviewer session analyzing the PR diff…'
+                          : activeRun.status === 'pr_review_fixing'
+                            ? `Fixing review findings (attempt ${reviewFixAttempts})…`
+                            : reviewVerdict === 'approve'
+                              ? 'Approved by automated reviewer'
+                              : reviewVerdict === 'request_changes'
+                                ? 'Changes requested by automated reviewer'
+                                : reviewVerdict === 'comment'
+                                  ? 'Reviewer left non-blocking comments'
+                                  : 'Pending CI';
                     const releaseWorkflowStatus =
                       activeRun.pipelineDetails?.releaseWorkflowStatus ?? 'none';
                     const releaseWorkflowRuns =
@@ -900,9 +943,21 @@ export function SideDrawer({
                         ),
                         extra: reviewSessionId ? (
                           <div className="mt-1">
-                            <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                              {`review session: ${reviewSessionId}`}
-                            </span>
+                            {onSelectSession ? (
+                              <button
+                                type="button"
+                                onClick={() => onSelectSession(reviewSessionId)}
+                                className="inline-flex items-center gap-1 rounded-md border border-indigo-500/35 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300 transition hover:bg-indigo-500/20"
+                                title={reviewSessionId}
+                              >
+                                <Eye className="h-3 w-3 shrink-0" />
+                                <span>{`View review session (${reviewSessionId.slice(0, 8)})`}</span>
+                              </button>
+                            ) : (
+                              <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                                {`review session: ${reviewSessionId}`}
+                              </span>
+                            )}
                           </div>
                         ) : null,
                       },
@@ -1010,32 +1065,100 @@ export function SideDrawer({
                 )}
 
                 {(activeRun.status === 'failed' || activeRun.status === 'cancelled') &&
-                  onRetryShip && (
-                    <button
-                      type="button"
-                      disabled={retryingShip}
-                      onClick={async () => {
-                        setRetryingShip(true);
-                        try {
-                          await onRetryShip();
-                        } finally {
-                          setRetryingShip(false);
-                        }
-                      }}
-                      className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
-                    >
-                      {retryingShip ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <RefreshCw className="h-3.5 w-3.5" />
-                      )}
-                      <span>
-                        {activeRun.ciFixAttempts > 0
-                          ? 'Continue / Retry Ship (+3 CI retries)'
-                          : 'Continue / Retry Ship'}
-                      </span>
-                    </button>
-                  )}
+                  onRetryShip &&
+                  (() => {
+                    const blockedOnPrReview =
+                      activeRun.pipelineDetails?.reviewVerdict === 'request_changes' &&
+                      Boolean(activeRun.prNumber) &&
+                      !activeRun.mergedAt &&
+                      !activeRun.releaseTag;
+                    const canAutoFixReview =
+                      blockedOnPrReview && (session.shipPolicy?.maxReviewFixAttempts ?? 2) > 0;
+                    const skipActionLabel =
+                      shipMode === 'pr_only' ? 'Skip Review & Finish' : 'Skip Review & Merge';
+
+                    return (
+                      <div className="mt-3 space-y-2">
+                        <button
+                          type="button"
+                          disabled={retryingShip || skippingReview}
+                          onClick={async () => {
+                            setRetryingShip(true);
+                            try {
+                              await onRetryShip(
+                                canAutoFixReview ? { action: 'fix_review' } : undefined,
+                              );
+                            } finally {
+                              setRetryingShip(false);
+                            }
+                          }}
+                          className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                        >
+                          {retryingShip ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {canAutoFixReview
+                              ? 'Fix Review Issues & Continue'
+                              : activeRun.ciFixAttempts > 0
+                                ? 'Continue / Retry Ship (+3 CI retries)'
+                                : 'Continue / Retry Ship'}
+                          </span>
+                        </button>
+
+                        {(blockedOnPrReview ||
+                          (Boolean(activeRun.prNumber) &&
+                            !activeRun.mergedAt &&
+                            !activeRun.pipelineDetails?.skipPrReview &&
+                            (session.shipPolicy?.enablePrReview ?? true))) && (
+                          <div className="flex flex-wrap gap-2">
+                            {blockedOnPrReview && (
+                              <button
+                                type="button"
+                                disabled={retryingShip || skippingReview}
+                                onClick={async () => {
+                                  setRetryingShip(true);
+                                  try {
+                                    await onRetryShip({ action: 'rerun_review' });
+                                  } finally {
+                                    setRetryingShip(false);
+                                  }
+                                }}
+                                className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                              >
+                                <Eye className="h-3 w-3" />
+                                <span>Re-run Review</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={retryingShip || skippingReview}
+                              onClick={async () => {
+                                setSkippingReview(true);
+                                try {
+                                  if (onSkipPrReview) {
+                                    await onSkipPrReview();
+                                  } else {
+                                    await onRetryShip({
+                                      action: 'skip_review',
+                                      skipPrReview: true,
+                                    });
+                                  }
+                                } finally {
+                                  setSkippingReview(false);
+                                }
+                              }}
+                              className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl border border-amber-600/40 dark:border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 transition hover:bg-amber-500/20 disabled:opacity-50"
+                            >
+                              {skipActionLabel}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
               </div>
             )}
 
@@ -1168,6 +1291,16 @@ export function SideDrawer({
                   placeholder="Optional PR title override…"
                   className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-indigo-500 focus:outline-none"
                 />
+
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+                  <span>Run automated PR review</span>
+                  <input
+                    type="checkbox"
+                    checked={enablePrReviewOnStart}
+                    onChange={(e) => setEnablePrReviewOnStart(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-indigo-600"
+                  />
+                </label>
 
                 <button
                   type="button"
