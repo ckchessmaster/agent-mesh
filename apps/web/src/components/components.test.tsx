@@ -2359,16 +2359,118 @@ describe('UI component render checks', () => {
     expect(panelHtml).toContain('windows');
     expect(panelHtml).toContain('12.0 GB free');
     expect(panelHtml).toContain('800 MB free');
+    // No matching token row for this runner, so the raw token name badge remains
     expect(panelHtml).toContain('token:desktop-win');
     expect(panelHtml).toContain('role="switch"');
     expect(panelHtml).toContain('Paused');
     expect(panelHtml).toContain('Accepting work');
-    expect(panelHtml).toContain('Local Runner Tokens');
+    // Unified list: the standalone "Local Runner Tokens" section is gone; the
+    // unconnected token renders as an offline runner card in the same list.
+    expect(panelHtml).not.toContain('Local Runner Tokens');
+    expect(panelHtml).toContain('Create Runner');
+    expect(panelHtml).toContain('1 offline');
     expect(panelHtml).toContain('win-godot-pc');
     expect(panelHtml).toContain('amr_abcdefgh…');
+    expect(panelHtml).toContain('Offline');
+    expect(panelHtml).toContain('Last used');
     expect(panelHtml).toContain('Revoke');
+    // initialRevealedToken opens the Create Runner modal in the revealed state
+    expect(panelHtml).toContain('role="dialog"');
     expect(panelHtml).toContain('amr_one_time_secret');
     expect(panelHtml).toContain('RUNNER_TOKEN=amr_one_time_secret');
+  });
+
+  it('merges local runner tokens into the unified Runners list with token-prefixed cards, inline Edit/Revoke, and offline rows', () => {
+    const onlineRunner: RunnerDto = {
+      runnerId: 'laptop-01',
+      hostname: 'CHRIS-LAPTOP',
+      platform: 'win32',
+      version: '3.24.0',
+      role: 'local',
+      labels: ['windows'],
+      priority: 10,
+      dedicated: false,
+      agentExecution: true,
+      acceptingWork: true,
+      authTokenId: 'laptop-token',
+      capabilities: [{ harness: 'claude', available: true }],
+      activeTurnIds: [],
+      connectedAt: '2026-12-16T00:00:00.000Z',
+      lastHeartbeatAt: '2026-12-16T00:00:00.000Z',
+      gpuInference: false,
+      gpus: [],
+      strataInstances: [],
+    };
+    const pooledRunner: RunnerDto = {
+      ...onlineRunner,
+      runnerId: 'homelab-runner-1',
+      hostname: 'homelab-runner-1',
+      platform: 'linux',
+      role: 'pooled',
+      authTokenId: undefined,
+    };
+    const html = renderToStaticMarkup(
+      <RunnersPanel
+        runners={[onlineRunner, pooledRunner]}
+        runnerTokens={[
+          {
+            id: 'rtok_laptop',
+            name: 'laptop-token',
+            tokenPrefix: 'amr_lap…',
+            lastUsedAt: '2026-12-16T00:00:00.000Z',
+            lastRunnerId: 'laptop-01',
+            labels: ['windows', 'godot'],
+            priority: 40,
+            createdAt: '2026-12-16T00:00:00.000Z',
+          },
+          {
+            id: 'rtok_desk',
+            name: 'desktop-pc',
+            tokenPrefix: 'amr_desk2…',
+            createdAt: '2026-12-16T00:00:00.000Z',
+          },
+        ]}
+        onCreateRunnerToken={vi.fn(async () => ({
+          runnerToken: {
+            id: 'rtok_new',
+            name: 'new-box',
+            tokenPrefix: 'amr_new…',
+            createdAt: '2026-12-16T00:00:00.000Z',
+          },
+          token: 'amr_new_secret',
+        }))}
+        onUpdateRunnerToken={vi.fn(async () => ({
+          id: 'rtok_laptop',
+          name: 'laptop-token',
+          tokenPrefix: 'amr_lap…',
+          labels: ['windows'],
+          createdAt: '2026-12-16T00:00:00.000Z',
+        }))}
+        onDeleteRunnerToken={vi.fn(async () => {})}
+      />,
+    );
+
+    // Header: Create Runner action + online/offline count badges
+    expect(html).toContain('Create Runner');
+    expect(html).toContain('2 online');
+    expect(html).toContain('1 offline');
+    // The standalone token section is gone
+    expect(html).not.toContain('Local Runner Tokens');
+
+    // Online local runner matched to its token: prefix badge + inline Edit/Revoke
+    expect(html).toContain('amr_lap…');
+    expect(html).toContain('Local runner token laptop-token');
+    expect(html).toContain('>Edit<');
+    expect(html).toContain('>Revoke');
+
+    // Unconnected token renders as a muted offline runner card in the same list
+    const offlineSection = html.split('desktop-pc')[1] ?? '';
+    expect(offlineSection).toContain('Never connected');
+    expect(offlineSection).toContain('Never used');
+    expect(offlineSection).toContain('Uses runner .env labels');
+    expect(offlineSection).toContain('amr_desk2…');
+    expect(offlineSection).toContain('>Edit<');
+    expect(offlineSection).toContain('>Revoke');
   });
 
   it('renders project runner label input, advertised label suggestions, and useWorktrees toggle with helper text', () => {
@@ -2519,7 +2621,10 @@ describe('UI component render checks', () => {
       />,
     );
     expect(runnersHtml).toContain('token override');
-    expect(runnersHtml).toContain('Edit overrides');
+    // The matched online runner card carries the token prefix badge + inline Edit action
+    expect(runnersHtml).toContain('amr_cu…');
+    expect(runnersHtml).toContain('Local runner token win-cu-pc');
+    expect(runnersHtml).toContain('>Edit<');
     expect(runnersHtml).toContain('computer-use');
 
     const cuSession: SessionDto = {
@@ -2681,8 +2786,10 @@ describe('UI component render checks', () => {
     expect(html).toContain('Dedicated (label-only)');
     // Pooled runner shows its role default priority without an override marker
     expect(html).toContain('Priority 100');
-    // Token row surfaces the stored overrides
-    expect(html).toContain('Edit overrides');
+    // The matched local runner card surfaces its token + inline Edit action
+    expect(html).toContain('Local runner token desktop-token');
+    expect(html).toContain('amr_desk…');
+    expect(html).toContain('>Edit<');
     expect(html).toContain('desktop-token');
   });
 
@@ -3479,7 +3586,9 @@ describe('UI component render checks', () => {
     expect(gpuRunnerHtml).toContain('NVIDIA GeForce RTX 3060 Ti');
     expect(gpuRunnerHtml).toContain('RUNNER_WORKLOAD_MODE=both');
     expect(gpuRunnerHtml).toContain('RUNNER_STRATA_DATA_DIR=E:\\AI\\LLM\\PolyStrata-data');
-    expect(gpuRunnerHtml).toContain('New runner workload mode');
+    // initialRevealedToken opens the Create Runner modal directly in the revealed-token view
+    expect(gpuRunnerHtml).toContain('copy it now (shown once)');
+    expect(gpuRunnerHtml).toContain('Copy .env');
   });
 });
 
