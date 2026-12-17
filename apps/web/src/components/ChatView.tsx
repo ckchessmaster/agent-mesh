@@ -21,6 +21,7 @@ import {
   GitBranch,
   Globe,
   Loader2,
+  Minimize2,
   MessageSquarePlus,
   Pencil,
   RotateCcw,
@@ -61,7 +62,7 @@ export interface ChatViewProps {
   isRunning?: boolean;
   providerNameById?: Record<string, string>;
   onQuickPrompt: (prompt: string, mode?: SessionMode) => void;
-  onRetryTurn?: (tier?: RoutingTier) => Promise<void>;
+  onRetryTurn?: (tier?: RoutingTier, compact?: boolean) => Promise<void>;
   /** Interrupts the active turn and immediately runs the given queued prompt. */
   onSendQueuedPromptNow?: (promptId: string) => Promise<void>;
   /** Discards a single queued prompt (remaining items keep FIFO order). */
@@ -1204,6 +1205,25 @@ export function ChatView({
                       className={`h-3 w-3 ${retryingTier === 'default' ? 'animate-spin' : ''}`}
                     />
                     Retry
+                  </button>
+                  <button
+                    type="button"
+                    disabled={retryingTier !== null}
+                    onClick={async () => {
+                      setRetryingTier('compact');
+                      try {
+                        await onRetryTurn(undefined, true);
+                      } finally {
+                        setRetryingTier(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-600/40 dark:border-rose-500/40 bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                    title="Drop the oversized native session and retry from a compact handoff brief"
+                  >
+                    <Minimize2
+                      className={`h-3 w-3 ${retryingTier === 'compact' ? 'animate-spin' : ''}`}
+                    />
+                    Compact &amp; Retry
                   </button>
                   <button
                     type="button"

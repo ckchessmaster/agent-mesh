@@ -1153,14 +1153,14 @@ function WorkspaceShell() {
     }
   };
 
-  const handleRetryLastTurn = async (tier?: RoutingTier) => {
+  const handleRetryLastTurn = async (tier?: RoutingTier, compact?: boolean) => {
     if (!activeSession) return;
     setBannerError(null);
     try {
-      const res = await apiClient.retryLastTurn(
-        activeSession.id,
-        tier ? { tier } : undefined,
-      );
+      const res = await apiClient.retryLastTurn(activeSession.id, {
+        ...(tier ? { tier } : {}),
+        ...(compact ? { compact: true } : {}),
+      });
       setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
       await loadSessionDetail(activeSession.id);
     } catch (err) {

@@ -2064,6 +2064,358 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     await app.close();
   });
 
+  it('auto-compacts oversized native sessions on VRAM exhaustion and retries once on the same provider', async () => {
+    let attemptCount = 0;
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      attemptCount += 1;
+      if (attemptCount === 1) {
+        return {
+          type: 'turn_result',
+          requestId: 'req-vram-1',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'failed',
+          error:
+            'API Error: 400 not enough VRAM to grow the attention cache to 180224 rows (550 MiB more needed)',
+          errorCode: 'vram_exhausted',
+          durationMs: 40,
+        };
+      }
+      return {
+        type: 'turn_result',
+        requestId: 'req-vram-2',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'Recovered after compacting the oversized native session.',
+        externalSessionId: 'compact-retry-sess-2',
+        durationMs: 110,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+      now: () => new Date('2026-07-15T14:00:00Z'),
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+    const session = await app.ctx.sessionStore.create({
+      repoId: repo.id,
+      title: 'Oversized Strata session',
+      mode: 'interactive',
+      phase: 'chat',
+      routingOverride: 'spence-qwen',
+    });
+    await app.ctx.sessionStore.update(session.id, {
+      activeProviderId: 'spence-qwen',
+      nativeSessionMap: { 'spence-qwen': 'bloated-session-1' },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const unsub = app.ctx.sessionEventBus.subscribe(session.id, (env) => events.push(env.event));
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/messages`,
+      headers,
+      payload: { content: 'Keep going with the refactor' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(session.id);
+    unsub();
+
+    // Stage 1: retried automatically on the SAME provider with cleared externalSessionId
+    // and a compact handoff brief
+    expect(mockRunner.dispatches).toHaveLength(2);
+    expect(mockRunner.dispatches[0]!.input.externalSessionId).toBe('bloated-session-1');
+    expect(mockRunner.dispatches[1]!.input.accountId).toBe('spence-qwen');
+    expect(mockRunner.dispatches[1]!.input.externalSessionId).toBeNull();
+    expect(mockRunner.dispatches[1]!.input.handoffBrief).toContain('Cross-Harness Handoff Brief');
+
+    // Recovery notice emitted, no turn_failed, provider never penalized
+    expect(events.filter((e) => e.type === 'turn_failed')).toHaveLength(0);
+    expect(events.filter((e) => e.type === 'failover_notice')).toHaveLength(0);
+    expect(events.find((e) => e.type === 'session_notice')).toMatchObject({
+      type: 'session_notice',
+      kind: 'session_recovered',
+    });
+
+    const updated = await app.ctx.sessionStore.getById(session.id);
+    expect(updated?.status).toBe('idle');
+    expect(updated?.nativeSessionMap['spence-qwen']).toBe('compact-retry-sess-2');
+
+    // VRAM exhaustion is session-size dependent: Strata must NOT be in cooldown
+    const spence = await app.ctx.providerStore.getById('spence-qwen');
+    expect(spence?.healthState).toBe('healthy');
+    expect(spence?.cooldownUntil).toBeNull();
+
+    await app.close();
+  });
+
+  it('fails over with zero provider cooldown when the compacted retry still hits VRAM exhaustion, and on fresh context-overflow turns', async () => {
+    let attemptCount = 0;
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      attemptCount += 1;
+      if (input.accountId === 'spence-qwen') {
+        return {
+          type: 'turn_result',
+          requestId: `req-vram-${attemptCount}`,
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'failed',
+          error:
+            'API Error: 400 not enough VRAM to grow the attention cache to 180224 rows (550 MiB more needed)',
+          errorCode: 'vram_exhausted',
+          durationMs: 40,
+        };
+      }
+      return {
+        type: 'turn_result',
+        requestId: `req-ok-${attemptCount}`,
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'Finished on DeepSeek after zero-cooldown failover.',
+        externalSessionId: `deepseek-sess-${attemptCount}`,
+        durationMs: 90,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+      now: () => new Date('2026-07-15T14:00:00Z'),
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    // 1. Resumed session: compact once (Stage 1), then zero-cooldown failover (Stage 2)
+    const resumingSession = await app.ctx.sessionStore.create({
+      repoId: repo.id,
+      title: 'VRAM overflow -> failover',
+      mode: 'interactive',
+      phase: 'chat',
+    });
+    await app.ctx.sessionStore.update(resumingSession.id, {
+      activeProviderId: 'spence-qwen',
+      nativeSessionMap: { 'spence-qwen': 'bloated-session-2' },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const unsub = app.ctx.sessionEventBus.subscribe(resumingSession.id, (env) =>
+      events.push(env.event),
+    );
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${resumingSession.id}/messages`,
+      headers,
+      payload: { content: 'Continue the migration' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(resumingSession.id);
+    unsub();
+
+    expect(mockRunner.dispatches.map((d) => d.input.accountId)).toEqual([
+      'spence-qwen',
+      'spence-qwen',
+      'openrouter-deepseek',
+    ]);
+    expect(mockRunner.dispatches[1]!.input.externalSessionId).toBeNull();
+    expect(mockRunner.dispatches[1]!.input.handoffBrief).toContain('Cross-Harness Handoff Brief');
+    // Cross-provider failover dispatch got its own handoff brief
+    expect(mockRunner.dispatches[2]!.input.handoffBrief).toContain('failover');
+    expect(events.find((e) => e.type === 'session_notice')).toMatchObject({
+      kind: 'session_recovered',
+    });
+    const failoverEvt = events.find((e) => e.type === 'failover_notice');
+    expect(failoverEvt).toBeDefined();
+    if (failoverEvt && failoverEvt.type === 'failover_notice') {
+      expect(failoverEvt.cooldownSeconds).toBe(0);
+    }
+
+    // Strata was never put into cooldown: smaller sessions keep routing to it
+    const spence = await app.ctx.providerStore.getById('spence-qwen');
+    expect(spence?.healthState).toBe('healthy');
+    expect(spence?.cooldownUntil).toBeNull();
+
+    // 2. Fresh (non-resuming) turn hits a context-overflow 400 reported as generic
+    // process_error -> server-side message matcher still fails over instantly at 0s cooldown
+    attemptCount = 0;
+    const overflowMock = new MockRunnerDispatcher(async (input) => {
+      attemptCount += 1;
+      if (input.accountId === 'spence-qwen') {
+        return {
+          type: 'turn_result',
+          requestId: `req-overflow-${attemptCount}`,
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'failed',
+          error: 'API Error: 400 prompt is too long: 213992 tokens > 200000 maximum',
+          errorCode: 'process_error',
+          durationMs: 30,
+        };
+      }
+      return {
+        type: 'turn_result',
+        requestId: `req-overflow-ok-${attemptCount}`,
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'Recovered on DeepSeek from context overflow.',
+        externalSessionId: `deepseek-overflow-${attemptCount}`,
+        durationMs: 80,
+      };
+    });
+    const overflowApp = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: overflowMock,
+      now: () => new Date('2026-07-15T14:00:00Z'),
+    });
+    const overflowRepo = await seedStandardRepoAndProviders(overflowApp, headers);
+    const freshSession = await overflowApp.ctx.sessionStore.create({
+      repoId: overflowRepo.id,
+      title: 'Fresh context overflow',
+      mode: 'interactive',
+      phase: 'chat',
+    });
+
+    const overflowEvents: RunnerTurnEvent[] = [];
+    const unsub2 = overflowApp.ctx.sessionEventBus.subscribe(freshSession.id, (env) =>
+      overflowEvents.push(env.event),
+    );
+    await overflowApp.inject({
+      method: 'POST',
+      url: `/api/sessions/${freshSession.id}/messages`,
+      headers,
+      payload: { content: 'Summarize the whole repo' },
+    });
+    await overflowApp.ctx.sessionOrchestrator.waitForSessionIdle(freshSession.id);
+    unsub2();
+
+    expect(overflowMock.dispatches.map((d) => d.input.accountId)).toEqual([
+      'spence-qwen',
+      'openrouter-deepseek',
+    ]);
+    const overflowFailover = overflowEvents.find((e) => e.type === 'failover_notice');
+    expect(overflowFailover).toBeDefined();
+    if (overflowFailover && overflowFailover.type === 'failover_notice') {
+      expect(overflowFailover.cooldownSeconds).toBe(0);
+    }
+    const overflowSpence = await overflowApp.ctx.providerStore.getById('spence-qwen');
+    expect(overflowSpence?.healthState).toBe('healthy');
+
+    await app.close();
+    await overflowApp.close();
+  });
+
+  it('supports manual Compact & Retry and surfaces an actionable VRAM/context message when pinned with no fallback', async () => {
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      return {
+        type: 'turn_result',
+        requestId: `req-pinned-vram-${input.turnId}`,
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'failed',
+        error:
+          'API Error: 400 not enough VRAM to grow the attention cache to 180224 rows (550 MiB more needed)',
+        errorCode: 'vram_exhausted',
+        durationMs: 35,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+      now: () => new Date('2026-07-15T14:00:00Z'),
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+    const session = await app.ctx.sessionStore.create({
+      repoId: repo.id,
+      title: 'Pinned Strata VRAM wall',
+      mode: 'interactive',
+      phase: 'chat',
+      routingOverride: 'spence-qwen',
+    });
+    await app.ctx.sessionStore.update(session.id, {
+      activeProviderId: 'spence-qwen',
+      nativeSessionMap: { 'spence-qwen': 'bloated-pinned-1' },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const unsub = app.ctx.sessionEventBus.subscribe(session.id, (env) => events.push(env.event));
+
+    // Original turn: Stage 1 auto-compacts, compacted retry still fails -> pinned,
+    // no fallback -> actionable error recommending Compact & Retry
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/messages`,
+      headers,
+      payload: { content: 'Refactor the billing module' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(session.id);
+
+    expect(mockRunner.dispatches).toHaveLength(2);
+    expect(mockRunner.dispatches[0]!.input.externalSessionId).toBe('bloated-pinned-1');
+    expect(mockRunner.dispatches[1]!.input.externalSessionId).toBeNull();
+    expect(mockRunner.dispatches[1]!.input.handoffBrief).toContain('Cross-Harness Handoff Brief');
+
+    const failedDetail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}`,
+      headers,
+    });
+    expect(failedDetail.json().session.status).toBe('error');
+    const systemMessages = failedDetail
+      .json()
+      .messages.filter((m: { role: string }) => m.role === 'system');
+    expect(
+      systemMessages.some(
+        (m: { content: string }) =>
+          m.content.includes('Compact & Retry') && m.content.includes('VRAM/context limits'),
+      ),
+    ).toBe(true);
+
+    // Manual Compact & Retry: replays from a compact handoff brief even though the
+    // native session id would otherwise be reused (map was already cleared by Stage 1)
+    unsub();
+    await app.ctx.sessionStore.update(session.id, {
+      nativeSessionMap: { 'spence-qwen': 'bloated-pinned-1' },
+    });
+    const retryEvents: RunnerTurnEvent[] = [];
+    const unsub2 = app.ctx.sessionEventBus.subscribe(session.id, (env) =>
+      retryEvents.push(env.event),
+    );
+    const retryRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/retry`,
+      headers,
+      payload: { compact: true },
+    });
+    expect(retryRes.statusCode).toBe(202);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(session.id);
+    unsub2();
+
+    expect(mockRunner.dispatches).toHaveLength(3);
+    expect(mockRunner.dispatches[2]!.input.accountId).toBe('spence-qwen');
+    expect(mockRunner.dispatches[2]!.input.externalSessionId).toBeNull();
+    expect(mockRunner.dispatches[2]!.input.handoffBrief).toContain('Cross-Harness Handoff Brief');
+    expect(retryEvents.some((e) => e.type === 'session_notice' && e.kind === 'session_recovered')).toBe(
+      true,
+    );
+    // User message was NOT duplicated by the compact retry
+    const retriedDetail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}`,
+      headers,
+    });
+    const userMsgs = retriedDetail
+      .json()
+      .messages.filter((m: { role: string }) => m.role === 'user');
+    expect(userMsgs).toHaveLength(1);
+
+    await app.close();
+  });
+
   it('lazily rolls over merged branches on post-ship Chat edits, preserves branch on read-only Plan/QA, and supports follow-up-patch + fork routes', async () => {
     const mockRunner = new MockRunnerDispatcher();
     const app = await buildApp({

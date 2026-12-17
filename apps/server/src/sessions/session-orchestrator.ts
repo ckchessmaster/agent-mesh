@@ -259,6 +259,8 @@ interface TurnWorkItem {
   prompt: string;
   attachments: Attachment[];
   invokedCustomSkillId?: string | null;
+  /** Manual "Compact & Retry": force a fresh handoff brief instead of resuming the native CLI session. */
+  compactNativeSession?: boolean;
 }
 
 interface QueuedSlot {
@@ -288,6 +290,34 @@ const CORRUPT_STATE_ERROR_RE =
 
 function isCorruptStateErrorMessage(error: string | null | undefined): boolean {
   return Boolean(error && CORRUPT_STATE_ERROR_RE.test(error));
+}
+
+// Defense-in-depth matchers for older runners that still report VRAM/KV-cache
+// exhaustion or context-length overflow as a generic process_error 400.
+const VRAM_EXHAUSTED_ERROR_RE =
+  /\bnot\s+enough\s+(?:vram|video\s+memory)\b|\bgrow\s+the\s+attention\s+cache\b|\bvram\b[^\n]{0,80}?(?:exhausted|out\s+of|insufficient|allocation\s+failed|failed\s+to\s+allocate)|\bkv[\s_-]?cache\b[^\n]{0,60}?(?:full|exhausted|overflow|out\s+of\s+memory|allocation\s+failed)|\bcuda\s+out\s+of\s+memory\b|\bout\s+of\s+(?:video\s+memory|vram)\b|\bfailed\s+to\s+(?:allocate|reserve)\b[^\n]{0,60}?\b(?:vram|kv[\s_-]?cache|attention\s+cache)\b/i;
+
+function isVramExhaustedErrorMessage(error: string | null | undefined): boolean {
+  return Boolean(error && VRAM_EXHAUSTED_ERROR_RE.test(error));
+}
+
+const CONTEXT_OVERFLOW_ERROR_RE =
+  /\bprompt\s+is\s+too\s+long\b|\bcontext[_\s]+length[_\s]+exceeded\b|\bmaximum\s+context\s+length\b|\bexceeds?[^\n]{0,60}?\bcontext\s+(?:window|limit|length)\b|\bcontext\s+(?:window|length)\s+(?:is\s+)?exceed(?:ed|s)\b|\btoo\s+many\s+tokens\b|\binput\s+is\s+too\s+long\b|\brequest\s+(?:is\s+)?too\s+large\b[^\n]{0,80}?\bcontext\b/i;
+
+function isContextOverflowErrorMessage(error: string | null | undefined): boolean {
+  return Boolean(error && CONTEXT_OVERFLOW_ERROR_RE.test(error));
+}
+
+function isVramOrContextOverflowFailure(
+  errorCode: string | null | undefined,
+  errorMessage: string | null | undefined,
+): boolean {
+  return (
+    errorCode === 'vram_exhausted' ||
+    errorCode === 'context_overflow' ||
+    isVramExhaustedErrorMessage(errorMessage) ||
+    isContextOverflowErrorMessage(errorMessage)
+  );
 }
 
 export function computeNextPatchBranchName(
@@ -1167,7 +1197,12 @@ export class SessionOrchestrator {
    */
   async retryLastTurn(
     sessionId: string,
-    input: { tier?: RoutingTier; routingOverride?: string | null } = {},
+    input: {
+      tier?: RoutingTier;
+      routingOverride?: string | null;
+      /** Manually compact: drop native CLI session state and retry from a compact handoff brief. */
+      compact?: boolean;
+    } = {},
   ): Promise<{ session: SessionDto; turnId: string | null; queued: boolean }> {
     const cancelSeqAtStart = this.cancelSeq.get(sessionId) ?? 0;
     const existing = await this.deps.sessionStore.getById(sessionId);
@@ -1206,12 +1241,28 @@ export class SessionOrchestrator {
             }
           : {};
 
+    const compactRequested = input.compact === true;
     const updated =
       (await this.deps.sessionStore.update(sessionId, {
         routingOverride: nextOverride,
         consecutiveFailures: 0,
+        ...(compactRequested && Object.keys(existing.nativeSessionMap).length > 0
+          ? { nativeSessionMap: {} }
+          : {}),
         ...modePatch,
       })) ?? existing;
+
+    if (compactRequested) {
+      this.deps.eventBus.publish(sessionId, {
+        type: 'session_notice',
+        sessionId,
+        turnId: `retry-${randomUUID().slice(0, 8)}`,
+        timestamp: this.getNow().toISOString(),
+        kind: 'session_recovered',
+        summary:
+          'Compacted native session state; retrying from a compact handoff brief instead of the oversized CLI session.',
+      });
+    }
 
     await this.settleCancelledRunIfNeeded(sessionId);
     const latestSession = (await this.deps.sessionStore.getById(sessionId)) ?? updated;
@@ -1254,6 +1305,7 @@ export class SessionOrchestrator {
       prompt: effectivePrompt,
       attachments,
       invokedCustomSkillId: matchedCustomSkill?.id ?? null,
+      ...(compactRequested ? { compactNativeSession: true } : {}),
     });
 
     return {
@@ -1776,7 +1828,12 @@ export class SessionOrchestrator {
     let lastAttemptModel: string | null = null;
     let lastFailoverReason: string | null = null;
     let recoveredStaleResume = false;
-    let forceRecoveryHandoff = false;
+    let recoveredContextOverflow = false;
+    // Manual "Compact & Retry": start the first attempt from a compact handoff brief
+    let forceRecoveryHandoff = work.compactNativeSession === true;
+    let recoveryHandoffReason = work.compactNativeSession
+      ? 'user_requested_compact_retry'
+      : 'runner_session_missing_recovered';
 
     const policy = await this.deps.policyStore.getDefault();
     const maxFailoverHops = policy.failoverConfig.maxFailoverHops ?? 3;
@@ -2284,7 +2341,7 @@ export class SessionOrchestrator {
           repo?.defaultBranch ?? 'main',
           provider.harnessType,
           provider.harnessType,
-          'runner_session_missing_recovered',
+          recoveryHandoffReason,
         );
       } else if (
         !previousProvider &&
@@ -3059,6 +3116,44 @@ export class SessionOrchestrator {
         continue;
       }
 
+      // VRAM / KV-cache exhaustion or context-length overflow recovery (Stage 1):
+      // The bloated native CLI session can no longer fit in the provider's
+      // attention cache / context window. Compact it once: clear the stale native
+      // ID for this provider+model and immediately retry on the SAME provider with
+      // a compact handoff brief rebuilt from spec/plan + recent turns.
+      const isContextOverflowFailure = isVramOrContextOverflowFailure(
+        result.errorCode,
+        result.error,
+      );
+      if (isContextOverflowFailure && externalSessionId && !recoveredContextOverflow) {
+        recoveredContextOverflow = true;
+        forceRecoveryHandoff = true;
+        recoveryHandoffReason = 'vram_context_overflow_compacted';
+
+        const clearedNativeMap = { ...session.nativeSessionMap };
+        delete clearedNativeMap[targetNativeKey];
+        if (isDefaultProviderModel) {
+          delete clearedNativeMap[provider.id];
+        }
+        await this.deps.sessionStore.update(session.id, {
+          nativeSessionMap: clearedNativeMap,
+        });
+
+        this.deps.eventBus.publish(sessionId, {
+          type: 'session_notice',
+          sessionId: session.id,
+          turnId: work.turnId,
+          timestamp: this.getNow().toISOString(),
+          kind: 'session_recovered',
+          summary: isVramExhaustedErrorMessage(result.error) || result.errorCode === 'vram_exhausted'
+            ? 'Native session exceeded the provider GPU VRAM/KV-cache limit; compacting to a handoff brief and retrying on the same provider.'
+            : 'Native session exceeded the provider context window; compacting to a handoff brief and retrying on the same provider.',
+          ...(result.error ? { detail: result.error } : {}),
+        });
+
+        continue;
+      }
+
       // Failed turn -> classify for automatic 503/429 failover (or runner-scoped model_unavailable)
       const failureTime = this.getNow();
       const failureInput = {
@@ -3068,7 +3163,11 @@ export class SessionOrchestrator {
       };
       const failureKind = classifyProviderFailure(failureInput);
       const isRunnerModelUnavailable = result.errorCode === 'model_unavailable';
-      const recorded = isRunnerModelUnavailable
+      // VRAM/context overflow is session-size dependent, not a host outage: fail over
+      // this turn with ZERO provider cooldown so small sessions keep routing to the
+      // local provider (mirrors model_unavailable).
+      const bypassProviderCooldown = isRunnerModelUnavailable || isContextOverflowFailure;
+      const recorded = bypassProviderCooldown
         ? {
             kind: failureKind,
             failoverEligible: true,
@@ -3216,7 +3315,9 @@ export class SessionOrchestrator {
       }
       const failureDetail = result.error || result.errorCode || 'connection failed';
       const finalError =
-        result.errorCode === 'preflight_unreachable' && !hasConfiguredFallback
+        isContextOverflowFailure && (selection.pinnedProvider || exhaustedFallbackChain)
+          ? `Provider "${provider.name}" hit VRAM/context limits (${failureDetail}). Use "Compact & Retry" to rebuild this session from a compact handoff brief, or switch to a larger-context model.`
+          : result.errorCode === 'preflight_unreachable' && !hasConfiguredFallback
           ? `Provider "${provider.name}" failed pre-flight readiness check (${failureDetail}) and has no fallbackProviderId configured.`
           : exhaustedFallbackChain
             ? `Provider "${provider.name}" is unavailable (${failureDetail}) and its fallback provider chain is exhausted or unavailable.`
