@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,13 +14,12 @@ const scriptPath = path.resolve(
 );
 
 /**
- * Extract the `ensure_tailscale_dns` shell function from the real runner
+ * Extract a top-level shell function (`name() { ... }`) from the real runner
  * entrypoint so tests exercise the shipped script rather than a copy.
  */
-async function extractEnsureTailscaleDns(): Promise<string> {
-  const source = await fs.readFile(scriptPath, 'utf8');
-  const startIdx = source.indexOf('ensure_tailscale_dns() {');
-  expect(startIdx, 'ensure_tailscale_dns function must exist in entrypoint').toBeGreaterThan(-1);
+function extractShellFunction(source: string, name: string): string {
+  const startIdx = source.indexOf(`${name}() {`);
+  expect(startIdx, `${name} function must exist in entrypoint`).toBeGreaterThan(-1);
   const bodyStart = source.indexOf('{', startIdx);
   let depth = 0;
   let endIdx = -1;
@@ -35,8 +34,27 @@ async function extractEnsureTailscaleDns(): Promise<string> {
       }
     }
   }
-  expect(endIdx, 'ensure_tailscale_dns function must be closed').toBeGreaterThan(-1);
+  expect(endIdx, `${name} function must be closed`).toBeGreaterThan(-1);
   return source.slice(startIdx, endIdx);
+}
+
+/**
+ * Build a standalone bash runner that sources the extracted DNS functions and
+ * then calls ensure_tailscale_dns, so we can assert the entrypoint is never
+ * blocked by the DNS helper.
+ */
+async function buildRunner(dir: string): Promise<string> {
+  const source = await fs.readFile(scriptPath, 'utf8');
+  const functions = ['proc_is_alive', 'ensure_tailscale_dns']
+    .map((name) => extractShellFunction(source, name))
+    .join('\n');
+  const runnerPath = path.join(dir, 'runner.sh');
+  await fs.writeFile(
+    runnerPath,
+    `#!/usr/bin/env bash\nset -euo pipefail\n${functions}\nensure_tailscale_dns\necho ENTRYPOINT_CONTINUED\n`,
+    { encoding: 'utf8', mode: 0o755 },
+  );
+  return runnerPath;
 }
 
 const tempDirs: string[] = [];
@@ -48,43 +66,57 @@ async function makeTempDir(): Promise<string> {
   return dir;
 }
 
-/**
- * Kill any leftover split-DNS daemons from previous runs/tests. The helper is
- * idempotent and early-returns when a live pid file + 127.0.0.1 resolv.conf
- * already exist, so a stale daemon would otherwise make later tests observe
- * the wrong state.
- */
-async function cleanupLeftoverDaemons(): Promise<void> {
-  try {
-    const { stdout } = await execFileAsync('bash', ['-c', 'pgrep -f "pid-file=.*dnsmasq-tailscale.pid" || true']);
-    for (const line of stdout.split('\n')) {
-      const pid = Number(line.trim());
-      if (Number.isInteger(pid) && pid > 0) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          // already gone
-        }
-      }
-    }
-  } catch {
-    // pgrep unavailable or failed; best-effort cleanup only
-  }
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
- * Build a standalone bash runner that sources the extracted function and then
- * calls it, so we can assert the entrypoint is never blocked by the DNS helper.
+ * Kill leftover processes from THIS test run only.
+ *
+ * Safety invariant: never match the live container's forwarder
+ * (`dnsmasq --pid-file=/tmp/dnsmasq-tailscale.pid ...`). An earlier version of
+ * this cleanup did `pgrep -f "pid-file=.*dnsmasq-tailscale.pid"`, which killed
+ * the production split-DNS daemon whenever `npm test` ran on a runner pod —
+ * breaking every `*.ts.net` lookup (`aip: credential identity request
+ * unavailable`). Cleanup must be strictly scoped to this test's own temp
+ * directories (`agentmesh-tailscale-dns-*`) and explicitly tracked pids.
  */
-async function buildRunner(dir: string): Promise<string> {
-  const fnSource = await extractEnsureTailscaleDns();
-  const runnerPath = path.join(dir, 'runner.sh');
-  await fs.writeFile(
-    runnerPath,
-    `#!/usr/bin/env bash\nset -euo pipefail\n${fnSource}\nensure_tailscale_dns\necho ENTRYPOINT_CONTINUED\n`,
-    { encoding: 'utf8', mode: 0o755 },
-  );
-  return runnerPath;
+async function cleanupLeftoverDaemons(): Promise<void> {
+  const killPid = (pid: number): void => {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // already gone
+    }
+  };
+
+  // 1. Pids explicitly tracked by this test process.
+  for (const pid of spawnedPids) killPid(pid);
+  spawnedPids.length = 0;
+
+  // 2. Pids recorded in this run's own dnsmasq pid files (test temp dirs only).
+  for (const dir of tempDirs) {
+    const pid = await readPidFile(dir);
+    if (pid !== null) killPid(pid);
+  }
+
+  // 3. Stragglers whose command line references this run's temp dirs (e.g. a
+  //    leftover runner.sh or mock dnsmasq that never wrote a pid file). The
+  //    production pid file lives outside these dirs, so it can never match.
+  if (tempDirs.length > 0) {
+    const pattern = tempDirs.map(escapeRegExp).join('|');
+    try {
+      const { stdout } = await execFileAsync('pgrep', ['-f', pattern]);
+      for (const line of stdout.split('\n')) {
+        const pid = Number(line.trim());
+        if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+          killPid(pid);
+        }
+      }
+    } catch {
+      // pgrep unavailable or no matches (exit 1); best-effort cleanup only
+    }
+  }
 }
 
 async function writeResolvConf(dir: string, contents: string): Promise<string> {
@@ -118,14 +150,34 @@ async function pidAlive(pid: number | null): Promise<boolean> {
   if (pid === null) return false;
   try {
     process.kill(pid, 0);
-    return true;
   } catch {
     return false;
+  }
+  // Zombie-awareness: on runner pods PID 1 is node and does not reap orphans,
+  // so a killed process can linger as a zombie forever and `kill -0` keeps
+  // succeeding. Treat zombie state (Z) as dead, mirroring proc_is_alive in
+  // the entrypoint.
+  try {
+    await fs.access(`/proc/${pid}`);
+  } catch {
+    return false;
+  }
+  try {
+    const stat = await fs.readFile(`/proc/${pid}/stat`, 'utf8');
+    const afterComm = stat.slice(stat.lastIndexOf(')') + 1).trim();
+    const state = afterComm.split(/\s+/)[0];
+    return state !== 'Z';
+  } catch {
+    // /proc unreadable (non-Linux): trust the successful signal-0 probe.
+    return true;
   }
 }
 
 async function killTracked(): Promise<void> {
   for (const pid of spawnedPids) {
+    // Guard against signal targets <= 0 (process.kill(-1) would signal every
+    // process the user can reach).
+    if (!Number.isInteger(pid) || pid <= 0) continue;
     try {
       process.kill(pid, 'SIGKILL');
     } catch {
@@ -149,28 +201,37 @@ afterAll(async () => {
 });
 
 describe('entrypoint ensure_tailscale_dns (split-DNS helper)', () => {
+  // Mock dnsmasq that daemonizes (forks and exits 0) and writes a live pid
+  // file, matching real dnsmasq behavior. The --pid-file flag is passed by the
+  // real function, so the mock reads it from its own argv instead of hardcoding.
+  const DAEMONIZING_MOCK_BODY = [
+    'PID_FILE=""',
+    'for arg in "$@"; do',
+    '  case "$arg" in --pid-file=*) PID_FILE="${arg#--pid-file=}" ;; esac',
+    'done',
+    'echo "mock dnsmasq starting" >&2',
+    // Detach stdio so the backgrounded child does not hold the parent's
+    // stdout/stderr pipes open (execFile waits for pipe EOF).
+    '( sleep 30 ) >&- 2>&- &',
+    'echo $! > "$PID_FILE"',
+    'exit 0',
+  ].join('\n');
+
+  async function pidDies(pid: number, timeoutMs = 3_000): Promise<boolean> {
+    for (let i = 0; i < timeoutMs / 50; i += 1) {
+      if (!(await pidAlive(pid))) return true;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return false;
+  }
+
   it('starts a backgrounded split-DNS forwarder and does not block the entrypoint', async () => {
     const dir = await makeTempDir();
     const resolvConf = await writeResolvConf(
       dir,
       'search agent-mesh.svc.cluster.local svc.cluster.local cluster.local\nnameserver 10.96.0.10\noptions ndots:5\n',
     );
-    // Mock dnsmasq that daemonizes (forks and exits 0) and writes a live pid file,
-    // matching real dnsmasq behavior. The --pid-file flag is passed by the real
-    // function, so the mock reads it from its own argv instead of hardcoding.
-    const mockBody = [
-      'PID_FILE=""',
-      'for arg in "$@"; do',
-      '  case "$arg" in --pid-file=*) PID_FILE="${arg#--pid-file=}" ;; esac',
-      'done',
-      'echo "mock dnsmasq starting" >&2',
-      // Detach stdio so the backgrounded child does not hold the parent's
-      // stdout/stderr pipes open (execFile waits for pipe EOF).
-      '( sleep 30 ) >&- 2>&- &',
-      'echo $! > "$PID_FILE"',
-      'exit 0',
-    ].join('\n');
-    const mockDir = await writeMockDnsmasq(dir, mockBody);
+    const mockDir = await writeMockDnsmasq(dir, DAEMONIZING_MOCK_BODY);
     const runner = await buildRunner(dir);
 
     const env = {
@@ -295,5 +356,141 @@ describe('entrypoint ensure_tailscale_dns (split-DNS helper)', () => {
     const resolv = await fs.readFile(resolvConf, 'utf8');
     expect(resolv).toContain('nameserver 100.100.100.100');
     expect(resolv).toContain('nameserver 10.96.0.10');
+  });
+
+  it('restarts the forwarder when the recorded dnsmasq pid dies', async () => {
+    const dir = await makeTempDir();
+    const resolvConf = await writeResolvConf(dir, 'nameserver 10.96.0.10\n');
+    const mockDir = await writeMockDnsmasq(dir, DAEMONIZING_MOCK_BODY);
+    const runner = await buildRunner(dir);
+
+    const env = {
+      ...process.env,
+      PATH: `${mockDir}:${process.env.PATH ?? ''}`,
+      SIDECAR_ENABLED: 'true',
+      TAILSCALE_DNS_ASSUME_INTERFACE: 'true',
+      TAILSCALE_RESOLV_CONF: resolvConf,
+      TAILSCALE_DNS_STATE_DIR: dir,
+    };
+
+    await execFileAsync('bash', [runner], { env, timeout: 20_000 });
+    const firstPid = await readPidFile(dir);
+    expect(firstPid).not.toBeNull();
+    if (firstPid !== null) {
+      expect(await pidAlive(firstPid)).toBe(true);
+      try {
+        process.kill(firstPid, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+      expect(await pidDies(firstPid)).toBe(true);
+    }
+
+    // A subsequent invocation (what the watchdog does) must notice the dead
+    // pid, restart the forwarder, and restore a live pid file.
+    const { stdout } = await execFileAsync('bash', [runner], { env, timeout: 20_000 });
+    expect(stdout).toContain('Started Tailscale split-DNS forwarder');
+    const secondPid = await readPidFile(dir);
+    expect(secondPid).not.toBeNull();
+    expect(secondPid).not.toBe(firstPid);
+    expect(await pidAlive(secondPid)).toBe(true);
+    if (secondPid !== null) spawnedPids.push(secondPid);
+  });
+
+  it('background watchdog restarts a killed forwarder without a pod restart', async () => {
+    const dir = await makeTempDir();
+    const resolvConf = await writeResolvConf(dir, 'nameserver 10.96.0.10\n');
+    const mockDir = await writeMockDnsmasq(dir, DAEMONIZING_MOCK_BODY);
+    const source = await fs.readFile(scriptPath, 'utf8');
+
+    // The shipped entrypoint must wire the watchdog into the sidecar startup path.
+    expect(source).toContain('tailscale_dns_watchdog &');
+
+    const procFn = extractShellFunction(source, 'proc_is_alive');
+    const dnsFn = extractShellFunction(source, 'ensure_tailscale_dns');
+    const watchdogFn = extractShellFunction(source, 'tailscale_dns_watchdog');
+    const pidFilePath = path.join(dir, 'dnsmasq-tailscale.pid');
+    const runnerPath = path.join(dir, 'watchdog-runner.sh');
+    await fs.writeFile(
+      runnerPath,
+      [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        procFn,
+        dnsFn,
+        watchdogFn,
+        'export TAILSCALE_DNS_WATCHDOG_INTERVAL=1',
+        'ensure_tailscale_dns',
+        `FIRST_PID="$(tr -d '[:space:]' < '${pidFilePath}')"`,
+        'kill -9 "$FIRST_PID"',
+        'tailscale_dns_watchdog &',
+        'WD_PID=$!',
+        'sleep 5',
+        `SECOND_PID="$(tr -d '[:space:]' < '${pidFilePath}' 2>/dev/null || echo none)"`,
+        'if [[ "$SECOND_PID" != "none" && "$FIRST_PID" != "$SECOND_PID" ]] && kill -0 "$SECOND_PID" 2>/dev/null; then',
+        '  echo WATCHDOG_RESTARTED',
+        'else',
+        '  echo "WATCHDOG_FAILED first=$FIRST_PID second=$SECOND_PID"',
+        'fi',
+        'kill "$WD_PID" 2>/dev/null || true',
+      ].join('\n'),
+      { encoding: 'utf8', mode: 0o755 },
+    );
+
+    const env = {
+      ...process.env,
+      PATH: `${mockDir}:${process.env.PATH ?? ''}`,
+      SIDECAR_ENABLED: 'true',
+      TAILSCALE_DNS_ASSUME_INTERFACE: 'true',
+      TAILSCALE_RESOLV_CONF: resolvConf,
+      TAILSCALE_DNS_STATE_DIR: dir,
+    };
+
+    const { stdout } = await execFileAsync('bash', [runnerPath], { env, timeout: 30_000 });
+    expect(stdout).toContain('WATCHDOG_RESTARTED');
+    const secondPid = await readPidFile(dir);
+    expect(secondPid).not.toBeNull();
+    if (secondPid !== null) {
+      spawnedPids.push(secondPid);
+      expect(await pidAlive(secondPid)).toBe(true);
+    }
+  }, 30_000);
+
+  it('cleanup only targets this run\'s temp dirs, never the production pid file', async () => {
+    const dir = await makeTempDir();
+
+    // NB: the `-c` script must not be a single simple command, or bash
+    // exec-optimizes into `sleep` and the temp dir disappears from the cmdline.
+    // Straggler whose command line references this test's temp dir (like a
+    // leftover runner.sh or mock dnsmasq). Cleanup must kill it.
+    const straggler: ChildProcessWithoutNullStreams = execFile(
+      'bash',
+      ['-c', 'd="$1"; sleep 30; exit 0', 'straggler', dir],
+      () => {},
+    );
+    // Decoy mimicking the live container's forwarder command line. The original
+    // bug was `pgrep -f "pid-file=.*dnsmasq-tailscale.pid"`, which matched (and
+    // SIGKILLed) exactly this process on a runner pod. Cleanup must NOT touch it.
+    const decoy: ChildProcessWithoutNullStreams = execFile(
+      'bash',
+      ['-c', 'd="$1"; sleep 30; exit 0', 'decoy', '--pid-file=/tmp/dnsmasq-tailscale.pid'],
+      () => {},
+    );
+
+    for (let i = 0; i < 50 && (!(await pidAlive(straggler.pid)) || !(await pidAlive(decoy.pid))); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(await pidAlive(straggler.pid)).toBe(true);
+    expect(await pidAlive(decoy.pid)).toBe(true);
+
+    await cleanupLeftoverDaemons();
+
+    expect(await pidDies(straggler.pid ?? -1)).toBe(true);
+    // Give the decoy every chance to be (incorrectly) killed, then assert it survived.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(await pidAlive(decoy.pid)).toBe(true);
+    // Only track the decoy for afterEach reaping now — tracking it earlier
+    // would make cleanupLeftoverDaemons kill it via its own spawnedPids pass.
+    if (decoy.pid !== undefined) spawnedPids.push(decoy.pid);
   });
 });

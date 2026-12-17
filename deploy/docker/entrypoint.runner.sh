@@ -584,6 +584,21 @@ PY
 }
 
 # 7. Tailscale connectivity sidecar readiness & split-DNS helper
+# Zombie-aware liveness probe: in the runner container PID 1 is node, which
+# does not reap orphaned children, so a killed dnsmasq can linger as a zombie
+# forever. Zombies still pass `kill -0`, which would make the watchdog believe
+# a dead forwarder is alive; treat zombie state (Z) as dead.
+proc_is_alive() {
+    local pid="$1"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    local stat state
+    stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || return 1
+    state="${stat##*) }"
+    state="${state%% *}"
+    [[ "$state" != "Z" ]]
+}
+
 ensure_tailscale_dns() {
     if [[ "${SIDECAR_ENABLED:-false}" != "true" ]]; then
         return 0
@@ -603,7 +618,7 @@ ensure_tailscale_dns() {
     if [[ -s "$pid_file" ]]; then
         local existing_pid
         existing_pid="$(tr -d '[:space:]' < "$pid_file" 2>/dev/null || true)"
-        if [[ "$existing_pid" =~ ^[0-9]+$ ]] && kill -0 "$existing_pid" 2>/dev/null \
+        if proc_is_alive "$existing_pid" \
             && grep -qE '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.1([[:space:]]|$)' "$resolv_conf" 2>/dev/null; then
             return 0
         fi
@@ -649,10 +664,10 @@ ensure_tailscale_dns() {
         if [[ -s "$pid_file" ]]; then
             local stale_pid
             stale_pid="$(tr -d '[:space:]' < "$pid_file" 2>/dev/null || true)"
-            if [[ "$stale_pid" =~ ^[0-9]+$ ]] && kill -0 "$stale_pid" 2>/dev/null; then
+            if proc_is_alive "$stale_pid"; then
                 kill "$stale_pid" 2>/dev/null || true
                 sleep 0.1
-                if kill -0 "$stale_pid" 2>/dev/null; then
+                if proc_is_alive "$stale_pid"; then
                     kill -9 "$stale_pid" 2>/dev/null || true
                 fi
             fi
@@ -707,7 +722,7 @@ ensure_tailscale_dns() {
             if [[ -s "$pid_file" ]]; then
                 local _pid
                 _pid="$(tr -d '[:space:]' < "$pid_file" 2>/dev/null || true)"
-                if [[ "$_pid" =~ ^[0-9]+$ ]] && kill -0 "$_pid" 2>/dev/null; then
+                if proc_is_alive "$_pid"; then
                     dnsmasq_launched=0
                     break
                 fi
@@ -752,6 +767,19 @@ ensure_tailscale_dns() {
     fi
 }
 
+# Self-healing split-DNS watchdog. ensure_tailscale_dns is idempotent: it
+# early-returns when the recorded pid is alive and resolv.conf still points at
+# 127.0.0.1, so periodic re-invocation is cheap in steady state. If dnsmasq
+# ever exits or is killed (OOM, accidental cleanup by a test suite, etc.) the
+# next tick restarts the forwarder — or falls back to 100.100.100.100 if
+# dnsmasq cannot bind — without requiring a pod restart.
+tailscale_dns_watchdog() {
+    while true; do
+        sleep "${TAILSCALE_DNS_WATCHDOG_INTERVAL:-30}"
+        ensure_tailscale_dns || true
+    done
+}
+
 if [[ "${SIDECAR_ENABLED:-false}" = "true" ]]; then
     log_step "Tailscale sidecar enabled; waiting for network readiness..."
     report_startup_stage "waiting_tailscale" "Waiting for Tailscale sidecar network" 70
@@ -771,6 +799,10 @@ if [[ "${SIDECAR_ENABLED:-false}" = "true" ]]; then
         echo "[entrypoint] Warning: tailscale0 not detected within 30s; continuing..."
     fi
     ensure_tailscale_dns
+
+    # Background watchdog subshell. It survives the `exec node` below and keeps
+    # the split-DNS forwarder alive for the container lifetime.
+    tailscale_dns_watchdog &
 fi
 
 # 8. Configure interactive ~/.bashrc for safe `kubectl exec` logins (e.g. `copilot login`)
