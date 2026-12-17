@@ -101,7 +101,33 @@ function summarizeErrorMessage(input: ClassifyHarnessErrorInput): string {
   const stdoutTrimmed = input.stdout.trim();
   if (stdoutTrimmed) {
     const lines = stdoutTrimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    return lines.slice(-4).join('\n').slice(0, 600);
+    const filteredLines: string[] = [];
+    for (const line of lines) {
+      const trimmedLine = line.trim();
+      if (trimmedLine.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmedLine) as Record<string, unknown> | null;
+          if (parsed && typeof parsed === 'object' && parsed.jsonrpc === '2.0') {
+            const errField = parsed.error;
+            if (errField && typeof errField === 'object' && !Array.isArray(errField)) {
+              const errMsg = (errField as Record<string, unknown>).message;
+              if (typeof errMsg === 'string' && errMsg.trim().length > 0) {
+                filteredLines.push(errMsg.trim());
+              }
+            } else if (typeof errField === 'string' && errField.trim().length > 0) {
+              filteredLines.push(errField.trim());
+            }
+            continue;
+          }
+        } catch {
+          // Not valid JSON; treat as plain stdout line
+        }
+      }
+      filteredLines.push(line);
+    }
+    if (filteredLines.length > 0) {
+      return filteredLines.slice(-4).join('\n').slice(0, 600);
+    }
   }
   if (input.signal) {
     return `Process terminated by signal ${input.signal}`;

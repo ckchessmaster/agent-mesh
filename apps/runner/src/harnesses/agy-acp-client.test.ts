@@ -566,6 +566,128 @@ describe('AgyHarnessAdapter ACP execution', () => {
     const captured = JSON.parse(await fs.readFile(capturePath, 'utf8')) as { modeIds: string[] };
     expect(captured.modeIds).toEqual(['auto', 'accept-edits']);
   });
+
+  it('completes cleanly when agy acp ignores session/close and must be killed during post-prompt teardown, and parses cachedReadTokens + /usage markdown context fallback', async () => {
+    const stubBin = await writeCrossPlatformNodeStub(
+      binDir,
+      'fake-agy-acp-lingering',
+      `
+      const readline = require('node:readline');
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+      // Keep process alive even after stdin closes so killProcessTree must terminate it
+      const keepAlive = setInterval(() => {}, 10000);
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === 'session/new') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-linger-1' } });
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 'agy-linger-1',
+              update: {
+                sessionUpdate: 'available_commands_update',
+                availableCommands: [{ name: 'usage', description: 'Show usage' }],
+              },
+            },
+          });
+        } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_config_option') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        } else if (msg.method === 'session/prompt') {
+          const text = msg.params?.prompt?.[0]?.text ?? '';
+          if (text === '/usage') {
+            // Emit only markdown agent_message_chunk (no usage_update)
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: 'agy-linger-1',
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  content: {
+                    type: 'text',
+                    text: '### Session\\n- Context: 112004 / 1048576 tokens (11%)\\n### Quota\\n- 95% remaining',
+                  },
+                },
+              },
+            });
+            send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+            return;
+          }
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 'agy-linger-1',
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: 'Done!' },
+              },
+            },
+          });
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              stopReason: 'end_turn',
+              usage: {
+                inputTokens: 1500,
+                outputTokens: 90,
+                cachedReadTokens: 1100,
+                cachedWriteTokens: 200,
+              },
+            },
+          });
+        } else if (msg.method === 'session/close') {
+          // Intentionally ignore session/close and stay alive
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        }
+      });
+      rl.on('close', () => {
+        // Intentionally stay alive after stdin EOF to exercise killProcessTree teardown
+      });
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { agy: stubBin },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const result = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, { model: '' }),
+      (ev) => {
+        RunnerTurnEventSchema.parse(ev);
+        events.push(ev);
+      },
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('completed');
+    expect(result.finalText).toBe('Done!');
+    expect(result.finalText).not.toContain('112004');
+    expect(result.usage).toMatchObject({
+      inputTokens: 1500,
+      outputTokens: 90,
+      cacheReadTokens: 1100,
+      cacheWriteTokens: 200,
+      contextTokens: 112004,
+      contextWindowTokens: 1048576,
+    });
+    const usageEvent = events.find((e) => e.type === 'usage_recorded');
+    expect(usageEvent).toMatchObject({
+      type: 'usage_recorded',
+      cacheReadTokens: 1100,
+      cacheWriteTokens: 200,
+      contextTokens: 112004,
+      contextWindowTokens: 1048576,
+    });
+  });
 });
 
 describe('agy-acp-client Plan Mode permissions, mode resolution, and tool error extraction', () => {
