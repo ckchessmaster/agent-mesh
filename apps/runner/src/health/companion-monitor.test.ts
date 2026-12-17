@@ -1,6 +1,6 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RunnerToServerMessageSchema } from '@agentmesh/shared';
 import {
   buildModelsProbeUrl,
@@ -548,6 +548,81 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
         }),
       });
       expect(exeAllowed.healthState).toBe('healthy');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses resolveCompanionVaultKeys to inject XDG_CONFIG_HOME from UUID-keyed companion vault bundle', async () => {
+    const fs = await import('node:fs/promises');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { applyAuthVaultBundle, computeAuthBundleHash, getAuthVaultScopeDir } = await import(
+      '../harnesses/auth-bundle.js'
+    );
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-monitor-vault-'));
+    try {
+      const companionUuid = '22222222-3333-4444-8555-666666666666';
+      const files = [
+        {
+          relativePath: '.config/aip/session.json',
+          contentBase64: Buffer.from('{"access":"uuid_vault_token"}').toString('base64'),
+        },
+      ];
+      await applyAuthVaultBundle(tmpDir, {
+        scopeType: 'companion',
+        scopeKey: companionUuid,
+        cliProfile: '',
+        contentHash: computeAuthBundleHash(files),
+        version: 1,
+        files,
+      });
+
+      let seenEnv: NodeJS.ProcessEnv | undefined;
+      const sent: ProviderHealthReportMessage[] = [];
+      const monitor = new CompanionMonitor({
+        runnerId: 'runner-1',
+        stateRoot: tmpDir,
+        baseEnv: {},
+        probeOnStart: false,
+        detectCapabilities: async () => [],
+        getAllowedWrapperBinaries: () => ['aip'],
+        resolveCompanionVaultKeys: (binary) =>
+          binary === 'aip' ? [companionUuid, 'SpenceAI', 'aip'] : [binary],
+        execImpl: async (_cmd, _args, opts) => {
+          seenEnv = opts?.env;
+          return {
+            exitCode: 0,
+            stdout: 'ok',
+            stderr: '',
+            timedOut: false,
+            aborted: false,
+          };
+        },
+        sendReport: (msg) => {
+          sent.push(msg);
+        },
+      });
+
+      try {
+        monitor.start();
+        monitor.setProviderTargets([
+          {
+            accountId: 'prov-aip',
+            harness: 'codex',
+            healthCheckCommand: ['aip', 'status'],
+          },
+        ]);
+        await vi.waitFor(() => {
+          expect(sent.length).toBeGreaterThan(0);
+        });
+        expect(seenEnv?.XDG_CONFIG_HOME).toBe(
+          path.join(getAuthVaultScopeDir(tmpDir, 'companion', companionUuid, ''), '.config'),
+        );
+        expect(sent.at(-1)?.reports[0]?.healthState).toBe('healthy');
+      } finally {
+        monitor.stop();
+      }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

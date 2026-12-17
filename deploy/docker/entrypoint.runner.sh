@@ -583,22 +583,153 @@ PY
     chmod 700 "$STATE_ROOT" 2>/dev/null || true
 }
 
-# 7. Tailscale connectivity sidecar readiness & MagicDNS helper
+# 7. Tailscale connectivity sidecar readiness & split-DNS helper
 ensure_tailscale_dns() {
-    if [[ "${SIDECAR_ENABLED:-false}" = "true" ]] && \
-       ( [[ -d /sys/class/net/tailscale0 ]] || grep -q "tailscale0:" /proc/net/dev 2>/dev/null || (command -v ip >/dev/null 2>&1 && ip addr show tailscale0 >/dev/null 2>&1) ); then
-        if ! grep -q "100.100.100.100" /etc/resolv.conf 2>/dev/null; then
-            # Append MagicDNS *after* cluster CoreDNS so normal K8s & public lookups
-            # hit CoreDNS first instead of triggering SERVFAIL storms on Tailscale
-            # when no Tailscale upstream resolvers are configured.
-            local current_resolv
-            current_resolv="$(cat /etc/resolv.conf 2>/dev/null || true)"
-            {
-                echo "$current_resolv"
-                echo "nameserver 100.100.100.100"
-            } > /etc/resolv.conf 2>/dev/null || true
-            echo "[entrypoint] Appended Tailscale MagicDNS (100.100.100.100) after cluster DNS in /etc/resolv.conf"
+    if [[ "${SIDECAR_ENABLED:-false}" != "true" ]]; then
+        return 0
+    fi
+    if ! ( [[ -d /sys/class/net/tailscale0 ]] || grep -q "tailscale0:" /proc/net/dev 2>/dev/null || (command -v ip >/dev/null 2>&1 && ip addr show tailscale0 >/dev/null 2>&1) || [[ "${TAILSCALE_DNS_ASSUME_INTERFACE:-false}" = "true" ]] ); then
+        return 0
+    fi
+
+    local resolv_conf="${TAILSCALE_RESOLV_CONF:-/etc/resolv.conf}"
+    local state_dir="${TAILSCALE_DNS_STATE_DIR:-/tmp}"
+    local pid_file="${state_dir}/dnsmasq-tailscale.pid"
+    local err_file="${state_dir}/dnsmasq-tailscale.err"
+    local orig_resolv="${state_dir}/resolv.conf.orig"
+    local upstreams_file="${state_dir}/resolv.conf.upstreams"
+
+    # Idempotent early-return if dnsmasq is already alive and resolv.conf points to 127.0.0.1
+    if [[ -s "$pid_file" ]]; then
+        local existing_pid
+        existing_pid="$(tr -d '[:space:]' < "$pid_file" 2>/dev/null || true)"
+        if [[ "$existing_pid" =~ ^[0-9]+$ ]] && kill -0 "$existing_pid" 2>/dev/null \
+            && grep -qE '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.1([[:space:]]|$)' "$resolv_conf" 2>/dev/null; then
+            return 0
         fi
+    fi
+
+    # Snapshot original /etc/resolv.conf once so repeated invocations never lose cluster CoreDNS IPs
+    if [[ ! -f "$orig_resolv" ]] && [[ -f "$resolv_conf" ]]; then
+        cp "$resolv_conf" "$orig_resolv" 2>/dev/null || true
+    fi
+
+    local source_resolv="$orig_resolv"
+    if [[ ! -f "$source_resolv" ]]; then
+        source_resolv="$resolv_conf"
+    fi
+
+    local -a upstreams=()
+    if [[ -s "$upstreams_file" ]]; then
+        while IFS= read -r ns; do
+            [[ -n "$ns" ]] && upstreams+=("$ns")
+        done < "$upstreams_file"
+    elif [[ -f "$source_resolv" ]]; then
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^[[:space:]]*nameserver[[:space:]]+([^[:space:]#]+) ]]; then
+                local ns="${BASH_REMATCH[1]}"
+                if [[ "$ns" != "127."* ]] && [[ "$ns" != "::1" ]] && [[ "$ns" != "100.100.100.100" ]]; then
+                    upstreams+=("$ns")
+                fi
+            fi
+        done < "$source_resolv"
+        if (( ${#upstreams[@]} > 0 )); then
+            printf '%s\n' "${upstreams[@]}" > "$upstreams_file" 2>/dev/null || true
+        fi
+    fi
+
+    local non_ns=""
+    if [[ -f "$source_resolv" ]]; then
+        non_ns="$(grep -vE '^[[:space:]]*(nameserver([[:space:]]|$)|#|$)' "$source_resolv" 2>/dev/null || true)"
+    fi
+
+    local dnsmasq_err=""
+    if command -v dnsmasq >/dev/null 2>&1 && (( ${#upstreams[@]} > 0 )); then
+        # Terminate any stale dnsmasq process from a previous run
+        if [[ -s "$pid_file" ]]; then
+            local stale_pid
+            stale_pid="$(tr -d '[:space:]' < "$pid_file" 2>/dev/null || true)"
+            if [[ "$stale_pid" =~ ^[0-9]+$ ]] && kill -0 "$stale_pid" 2>/dev/null; then
+                kill "$stale_pid" 2>/dev/null || true
+                sleep 0.1
+                if kill -0 "$stale_pid" 2>/dev/null; then
+                    kill -9 "$stale_pid" 2>/dev/null || true
+                fi
+            fi
+            rm -f "$pid_file" 2>/dev/null || true
+        fi
+
+        local -a dnsmasq_args=(
+            --user=root
+            "--pid-file=${pid_file}"
+            --port=53
+            --listen-address=127.0.0.1
+            --bind-interfaces
+            --no-resolv
+            --no-poll
+            --cache-size=256
+            --neg-ttl=5
+            --dns-forward-max=150
+            --server=/ts.net/100.100.100.100
+            --server=/beta.tailscale.net/100.100.100.100
+        )
+
+        if [[ -n "${TAILSCALE_DNS_DOMAINS:-}" ]]; then
+            local -a extra_domains=()
+            IFS=',' read -ra extra_domains <<< "${TAILSCALE_DNS_DOMAINS}"
+            local dom
+            for dom in "${extra_domains[@]}"; do
+                dom="${dom#"${dom%%[![:space:]]*}"}"
+                dom="${dom%"${dom##*[![:space:]]}"}"
+                if [[ "$dom" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$ ]]; then
+                    dnsmasq_args+=("--server=/${dom}/100.100.100.100")
+                elif [[ -n "$dom" ]]; then
+                    echo "[entrypoint] Warning: ignoring invalid TAILSCALE_DNS_DOMAINS entry: ${dom}"
+                fi
+            done
+        fi
+
+        local ns
+        for ns in "${upstreams[@]}"; do
+            dnsmasq_args+=("--server=${ns}")
+        done
+
+        rm -f "$err_file" 2>/dev/null || true
+        if dnsmasq "${dnsmasq_args[@]}" 2>"$err_file"; then
+            {
+                if [[ -n "$non_ns" ]]; then
+                    printf '%s\n' "$non_ns"
+                fi
+                echo "nameserver 127.0.0.1"
+                for ns in "${upstreams[@]}"; do
+                    echo "nameserver ${ns}"
+                done
+            } > "$resolv_conf" 2>/dev/null || true
+            local upstream_summary
+            upstream_summary="$(IFS=','; echo "${upstreams[*]}")"
+            echo "[entrypoint] Started Tailscale split-DNS forwarder (127.0.0.1:53; *.ts.net -> 100.100.100.100, default -> ${upstream_summary})"
+            return 0
+        fi
+        dnsmasq_err="$(tr '\n' ' ' < "$err_file" 2>/dev/null || true)"
+    fi
+
+    # Fallback: place MagicDNS ahead of upstreams if dnsmasq is missing or failed to bind
+    if [[ -n "$dnsmasq_err" ]]; then
+        echo "[entrypoint] Warning: dnsmasq split-DNS failed (${dnsmasq_err}); falling back to 100.100.100.100 ahead of cluster DNS"
+    elif ! command -v dnsmasq >/dev/null 2>&1; then
+        echo "[entrypoint] Warning: dnsmasq not installed; falling back to 100.100.100.100 ahead of cluster DNS"
+    fi
+    if ! grep -qE '^[[:space:]]*nameserver[[:space:]]+100\.100\.100\.100([[:space:]]|$)' "$resolv_conf" 2>/dev/null; then
+        {
+            if [[ -n "$non_ns" ]]; then
+                printf '%s\n' "$non_ns"
+            fi
+            echo "nameserver 100.100.100.100"
+            local ns
+            for ns in "${upstreams[@]}"; do
+                echo "nameserver ${ns}"
+            done
+        } > "$resolv_conf" 2>/dev/null || true
     fi
 }
 

@@ -80,6 +80,8 @@ export function createRunnerRuntime(
             daemonRef?.getEffectiveAllowedWrapperBinaries() ?? config.allowedWrapperBinaries,
           getBinaryOverride: (harness) =>
             daemonRef?.getHarnessBinaryPath(harness) ?? undefined,
+          resolveCompanionVaultKeys: (binary) =>
+            daemonRef?.resolveCompanionVaultKeys(binary) ?? [binary],
           enableBaseUrlPreflight: true,
           playwrightHeadless: config.playwrightHeadless,
           playwrightMcpCommand: config.playwrightMcpCommand,
@@ -91,6 +93,8 @@ export function createRunnerRuntime(
     detectCapabilities: options.detectCapabilities,
     getAllowedWrapperBinaries: () =>
       daemonRef?.getEffectiveAllowedWrapperBinaries() ?? config.allowedWrapperBinaries,
+    resolveCompanionVaultKeys: (binary) =>
+      daemonRef?.resolveCompanionVaultKeys(binary) ?? [binary],
     probeOnStart: false,
     sendReport: (message) => {
       return daemonRef?.wsClient.send(message) ?? false;

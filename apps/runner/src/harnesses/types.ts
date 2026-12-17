@@ -157,6 +157,7 @@ export interface HarnessExecutorOptions {
   binaryOverrides?: Partial<Record<HarnessType, string>>;
   allowedWrapperBinaries?: readonly string[];
   getAllowedWrapperBinaries?: () => readonly string[];
+  resolveCompanionVaultKeys?: (binary: string) => readonly string[];
   adapters?: Partial<Record<HarnessType, CliHarnessAdapter>>;
   baseEnv?: NodeJS.ProcessEnv;
   killGraceMs?: number;

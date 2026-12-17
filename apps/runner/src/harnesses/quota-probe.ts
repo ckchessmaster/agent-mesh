@@ -11,7 +11,9 @@ import { isValidCommandToken } from '../config.js';
 import {
   findExecutableInPath,
   isBinaryInAllowSet,
+  stripWindowsExecutableExtension,
 } from '../process/path-resolver.js';
+import { buildCompanionVaultEnv } from './auth-bundle.js';
 import {
   buildHarnessAuthEnv,
   defaultExecFile,
@@ -32,6 +34,7 @@ export interface ProbeProviderQuotasOptions {
   targets: readonly ProviderQuotaProbeTarget[];
   stateRoot: string;
   allowedWrapperBinaries?: readonly string[];
+  resolveCompanionVaultKeys?: (binary: string) => readonly string[];
   baseEnv?: NodeJS.ProcessEnv;
   homeDir?: string;
   fetchImpl?: typeof fetch;
@@ -1311,9 +1314,18 @@ export async function probeProviderQuotas(
         const companionKey = `companion:${target.quotaCommand.join(' ')}:${target.quotaRegex ?? ''}:${target.quotaLabel ?? ''}:${target.quotaUnit ?? ''}`;
         let pending = genericCache.get(companionKey);
         if (!pending) {
+          const cmdBin = target.quotaCommand[0]?.trim();
+          const binaryKey = cmdBin ? stripWindowsExecutableExtension(path.basename(cmdBin)) : '';
+          const vaultKeys = binaryKey
+            ? (options.resolveCompanionVaultKeys?.(binaryKey) ?? [binaryKey])
+            : [];
+          const companionEnv =
+            vaultKeys.length > 0 && !baseEnv.XDG_CONFIG_HOME
+              ? await buildCompanionVaultEnv(options.stateRoot, vaultKeys, baseEnv)
+              : baseEnv;
           pending = probeCompanionQuotaRaw(
             target,
-            baseEnv,
+            companionEnv,
             execFileImpl,
             timeoutMs,
             now,

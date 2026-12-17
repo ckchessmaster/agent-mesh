@@ -69,6 +69,8 @@ export interface CompanionMonitorOptions {
   fetchImpl?: typeof fetch;
   /** Optional dynamic allowlist of companion binaries for command health probes. */
   getAllowedWrapperBinaries?: () => readonly string[];
+  /** Optional resolver mapping a companion binary name to auth-vault lookup keys (e.g. companion ID, name, binary). */
+  resolveCompanionVaultKeys?: (binary: string) => readonly string[];
   /** Injectable command runner for testing command health probes. */
   execImpl?: typeof execInProcessGroup;
   /** Runner state root for companion auth vault env resolution. */
@@ -219,6 +221,7 @@ export class CompanionMonitor {
   private readonly detectCapabilities: CapabilityDetector;
   private readonly fetchImpl?: typeof fetch;
   private readonly getAllowedWrapperBinaries?: () => readonly string[];
+  private readonly resolveCompanionVaultKeys?: (binary: string) => readonly string[];
   private readonly execImpl?: typeof execInProcessGroup;
   private readonly stateRoot?: string;
   private readonly baseEnv: NodeJS.ProcessEnv;
@@ -245,6 +248,7 @@ export class CompanionMonitor {
     this.detectCapabilities = options.detectCapabilities ?? detectRunnerCapabilities;
     this.fetchImpl = options.fetchImpl;
     this.getAllowedWrapperBinaries = options.getAllowedWrapperBinaries;
+    this.resolveCompanionVaultKeys = options.resolveCompanionVaultKeys;
     this.execImpl = options.execImpl;
     this.stateRoot = options.stateRoot;
     this.baseEnv = options.baseEnv ?? process.env;
@@ -473,7 +477,11 @@ export class CompanionMonitor {
               : '';
             const cmdEnv =
               this.stateRoot && companionKey
-                ? await buildCompanionVaultEnv(this.stateRoot, [companionKey], this.baseEnv)
+                ? await buildCompanionVaultEnv(
+                    this.stateRoot,
+                    this.resolveCompanionVaultKeys?.(companionKey) ?? [companionKey],
+                    this.baseEnv,
+                  )
                 : this.baseEnv;
             const result = await probeCompanionHealthCommand(command, {
               timeoutMs: Math.max(this.probeTimeoutMs, 4_000),

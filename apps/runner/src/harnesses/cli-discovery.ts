@@ -76,6 +76,7 @@ export interface DiscoverCliModelsOptions {
   modelsCommand?: readonly string[];
   companionName?: string | null;
   companionLinked?: boolean;
+  companionVaultKeys?: readonly string[];
   allowedWrapperBinaries?: readonly string[];
   stateRoot: string;
   baseEnv?: NodeJS.ProcessEnv;
@@ -2145,11 +2146,23 @@ async function discoverCliModelsUncached(
   }
 
   if (options.modelsCommand && options.modelsCommand.length > 0) {
+    const cmdBin = options.modelsCommand[0]?.trim();
+    const binaryKey = cmdBin ? stripWindowsExecutableExtension(path.basename(cmdBin)) : '';
+    const vaultKeys =
+      options.companionVaultKeys && options.companionVaultKeys.length > 0
+        ? options.companionVaultKeys
+        : binaryKey
+          ? [binaryKey]
+          : [];
+    const companionEnv =
+      vaultKeys.length > 0 && !baseEnv.XDG_CONFIG_HOME
+        ? await buildCompanionVaultEnv(options.stateRoot, vaultKeys, baseEnv)
+        : baseEnv;
     return discoverModelsFromCompanionCommand(
       options.modelsCommand,
       options.companionName?.trim() || 'CLI companion',
       options.allowedWrapperBinaries,
-      baseEnv,
+      companionEnv,
       execFileImpl,
       fetchImpl,
     );
