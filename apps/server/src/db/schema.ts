@@ -466,6 +466,12 @@ export const runnerTokens = pgTable(
   (table) => [index('idx_runner_tokens_token_hash').on(table.tokenHash)],
 );
 
+export const runnerSettings = pgTable('runner_settings', {
+  runnerId: text('runner_id').primaryKey(),
+  maxConcurrentTurns: integer('max_concurrent_turns'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const customSkills = pgTable(
   'custom_skills',
   {
@@ -625,6 +631,7 @@ export const cliAuthBundles = pgTable(
 export const schema = {
   githubPats,
   runnerTokens,
+  runnerSettings,
   cliAuthBundles,
   customSkills,
   memories,
@@ -682,6 +689,8 @@ export type PushSubscriptionRow = typeof pushSubscriptions.$inferSelect;
 export type NewPushSubscriptionRow = typeof pushSubscriptions.$inferInsert;
 export type RunnerTokenRow = typeof runnerTokens.$inferSelect;
 export type NewRunnerTokenRow = typeof runnerTokens.$inferInsert;
+export type RunnerSettingsRow = typeof runnerSettings.$inferSelect;
+export type NewRunnerSettingsRow = typeof runnerSettings.$inferInsert;
 export type CustomSkillRow = typeof customSkills.$inferSelect;
 export type NewCustomSkillRow = typeof customSkills.$inferInsert;
 export type MemoryRow = typeof memories.$inferSelect;

@@ -302,6 +302,16 @@ function WorkspaceShell() {
     [],
   );
 
+  const handleUpdateRunnerConcurrency = useCallback(
+    async (runnerId: string, maxConcurrentTurns: number | null) => {
+      const updated = await apiClient.setRunnerConcurrency(runnerId, maxConcurrentTurns);
+      setRunners((prev) =>
+        prev.map((r) => (r.runnerId === updated.runnerId ? updated : r)),
+      );
+    },
+    [],
+  );
+
   const handleTriggerRunnerUpdate = useCallback(
     async (runnerId: string, opts?: TriggerRunnerUpdateInput) => {
       const res = await apiClient.triggerRunnerUpdate(runnerId, opts);
@@ -1465,6 +1475,7 @@ function WorkspaceShell() {
             bootingRunners={bootingRunners}
             latestRunnerRelease={latestRunnerRelease}
             onToggleRunnerAccepting={handleToggleRunnerAccepting}
+            onUpdateRunnerConcurrency={handleUpdateRunnerConcurrency}
             onTriggerRunnerUpdate={handleTriggerRunnerUpdate}
             onControlRunnerStrata={handleControlRunnerStrata}
             onUpdateRunnerStrataConfig={handleUpdateRunnerStrataConfig}

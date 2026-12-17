@@ -492,6 +492,10 @@ describe('ApiClient', () => {
         expect(init.body).toBe(JSON.stringify({ acceptingWork: true }));
         return mockJsonResponse({ runner: sampleRunner });
       }
+      if (url.endsWith('/api/runners/win-godot-1/concurrency') && init?.method === 'PUT') {
+        expect(init.body).toBe(JSON.stringify({ maxConcurrentTurns: 12 }));
+        return mockJsonResponse({ runner: { ...sampleRunner, maxConcurrentTurns: 12 } });
+      }
       return mockJsonResponse({ error: 'unexpected' }, 404);
     });
 
@@ -502,6 +506,9 @@ describe('ApiClient', () => {
 
     const toggled = await client.setRunnerAccepting('win-godot-1', true);
     expect(toggled.acceptingWork).toBe(true);
+
+    const updatedConcurrency = await client.setRunnerConcurrency('win-godot-1', 12);
+    expect(updatedConcurrency.maxConcurrentTurns).toBe(12);
   });
 
   it('calls listRunnerTokens, createRunnerToken, and deleteRunnerToken endpoints', async () => {

@@ -90,6 +90,11 @@ import {
   InMemoryRunnerTokenStore,
   type RunnerTokenStore,
 } from './runner/runner-token-store.js';
+import {
+  DrizzleRunnerSettingsStore,
+  InMemoryRunnerSettingsStore,
+  type RunnerSettingsStore,
+} from './runner/runner-settings-store.js';
 import { createAuthVerifier, registerAuthHook, DEFAULT_PUBLIC_PATHS } from './security/auth.js';
 import {
   RUNNER_STRATA_PROXY_PUBLIC_PATH,
@@ -150,6 +155,7 @@ export interface AppContext {
   openRouterPoller: OpenRouterBalancePoller;
   providerQuotaService: ProviderQuotaService;
   runnerTokenStore: RunnerTokenStore;
+  runnerSettingsStore: RunnerSettingsStore;
   cliAuthVaultStore: CliAuthVaultStore;
   runnerHub: RunnerHub;
   sessionStore: SessionStore;
@@ -187,6 +193,7 @@ export interface AppDependencies {
   openRouterPoller?: OpenRouterBalancePoller;
   providerQuotaService?: ProviderQuotaService;
   runnerTokenStore?: RunnerTokenStore;
+  runnerSettingsStore?: RunnerSettingsStore;
   runnerReleaseResolver?: RunnerReleaseResolver;
   runnerHub?: RunnerHub;
   runnerDispatcher?: RunnerDispatcher;
@@ -344,6 +351,12 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       ? new DrizzleRunnerTokenStore(deps.db)
       : new InMemoryRunnerTokenStore());
 
+  const runnerSettingsStore =
+    deps.runnerSettingsStore ??
+    (deps.db
+      ? new DrizzleRunnerSettingsStore(deps.db)
+      : new InMemoryRunnerSettingsStore());
+
   const cliAuthVaultStore =
     (deps as { cliAuthVaultStore?: CliAuthVaultStore }).cliAuthVaultStore ??
     (deps.db
@@ -367,6 +380,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       runnerSharedSecret: config.runnerSharedSecret,
       runnerTokens: config.runnerTokens,
       runnerTokenStore,
+      runnerSettingsStore,
       cliAuthVaultStore,
       minFreeDiskMb: config.runnerMinFreeDiskMb,
       turnInactivityTimeoutMs: config.turnInactivityTimeoutMs,
@@ -548,6 +562,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     openRouterPoller,
     providerQuotaService,
     runnerTokenStore,
+    runnerSettingsStore,
     cliAuthVaultStore,
     runnerHub,
     sessionStore,

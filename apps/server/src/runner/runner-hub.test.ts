@@ -41,6 +41,7 @@ async function connectTestRunner(
     selfUpdateSupported?: boolean;
     desktopLocked?: boolean;
     agentExecution?: boolean;
+    maxConcurrentTurns?: number;
   },
 ): Promise<ConnectedTestRunner> {
   const ws = new WebSocket(wsUrl, {
@@ -110,6 +111,9 @@ async function connectTestRunner(
         { harness: 'codex', available: true },
       ],
       activeTurnIds: [],
+      ...(options.maxConcurrentTurns !== undefined
+        ? { maxConcurrentTurns: options.maxConcurrentTurns }
+        : {}),
       ...(options.selfUpdateSupported !== undefined
         ? { selfUpdateSupported: options.selfUpdateSupported }
         : {}),
@@ -2678,5 +2682,198 @@ describe('RunnerHub heartbeat capability refresh and missing_harness diagnostics
         labels: ['gpu-host'],
       });
     });
+  });
+
+  it('spills over to lower-priority eligible runners when pinned/preferred runner is full, and queues FIFO when all are full', async () => {
+    const { app, wsUrl } = await startHubApp();
+
+    const primary = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'homelab-runner-1',
+      role: 'pooled',
+      priority: 200,
+      maxConcurrentTurns: 1,
+      capabilities: [{ harness: 'claude', available: true }],
+    });
+    const spillover = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'windows-pc-1',
+      role: 'pooled',
+      priority: 100,
+      maxConcurrentTurns: 1,
+      capabilities: [{ harness: 'claude', available: true }],
+    });
+    cleanups.push(() => primary.close(), () => spillover.close());
+
+    await vi.waitFor(() => {
+      expect(app.ctx.runnerHub.listRunners()).toHaveLength(2);
+    });
+
+    // Slot 1 goes to highest-priority primary
+    const lease1 = await app.ctx.runnerHub.acquireRunnerSlot({
+      sessionId: 'sess-spill',
+      turnId: 'turn-1',
+      harness: 'claude',
+    });
+    expect(lease1.runnerId).toBe('homelab-runner-1');
+
+    // Slot 2 for the SAME pinned session spills over to windows-pc-1 because primary is full
+    const lease2 = await app.ctx.runnerHub.acquireRunnerSlot({
+      sessionId: 'sess-spill',
+      turnId: 'turn-2',
+      harness: 'claude',
+    });
+    expect(lease2.runnerId).toBe('windows-pc-1');
+
+    // Slot 3 and Slot 4 queue FIFO when all eligible runners are at capacity
+    const queuedNotices: Array<{ position: number; activeTurns: number; maxConcurrentTurns: number }> = [];
+    const order: string[] = [];
+    const wait3 = app.ctx.runnerHub
+      .acquireRunnerSlot({
+        sessionId: 'sess-3',
+        turnId: 'turn-3',
+        harness: 'claude',
+        onQueued: (info) => {
+          queuedNotices.push(info);
+        },
+      })
+      .then((lease) => {
+        order.push('turn-3');
+        return lease;
+      });
+    const wait4 = app.ctx.runnerHub
+      .acquireRunnerSlot({
+        sessionId: 'sess-4',
+        turnId: 'turn-4',
+        harness: 'claude',
+      })
+      .then((lease) => {
+        order.push('turn-4');
+        return lease;
+      });
+
+    expect(queuedNotices).toEqual([
+      { position: 1, activeTurns: 2, maxConcurrentTurns: 2 },
+    ]);
+    const listWhileQueued = app.ctx.runnerHub.listRunners();
+    expect(listWhileQueued.find((r) => r.runnerId === 'homelab-runner-1')?.queuedTurns).toBe(2);
+
+    // Release lease1 -> turn-3 wakes first (FIFO)
+    lease1.release();
+    const lease3 = await wait3;
+    expect(lease3.runnerId).toBe('homelab-runner-1');
+    expect(order).toEqual(['turn-3']);
+
+    // Release lease2 -> turn-4 wakes second
+    lease2.release();
+    const lease4 = await wait4;
+    expect(lease4.runnerId).toBe('windows-pc-1');
+    expect(order).toEqual(['turn-3', 'turn-4']);
+
+    lease3.release();
+    lease4.release();
+
+    // Missing harness fails fast without queueing
+    await expect(
+      app.ctx.runnerHub.acquireRunnerSlot({
+        sessionId: 'sess-missing',
+        turnId: 'turn-missing',
+        harness: 'codex',
+      }),
+    ).rejects.toThrow();
+  });
+
+  it('persists PUT /api/runners/:runnerId/concurrency, pushes update_runner_config, and pumps queued waiters', async () => {
+    const { app, wsUrl } = await startHubApp();
+
+    let runner1 = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'homelab-runner-1',
+      role: 'pooled',
+      maxConcurrentTurns: 1,
+      capabilities: [{ harness: 'claude', available: true }],
+    });
+    cleanups.push(() => runner1.close());
+
+    await vi.waitFor(() => {
+      expect(app.ctx.runnerHub.listRunners()).toHaveLength(1);
+    });
+
+    const lease1 = await app.ctx.runnerHub.acquireRunnerSlot({
+      sessionId: 'sess-1',
+      turnId: 'turn-1',
+      harness: 'claude',
+    });
+
+    let waiterResolved = false;
+    const wait2 = app.ctx.runnerHub
+      .acquireRunnerSlot({
+        sessionId: 'sess-2',
+        turnId: 'turn-2',
+        harness: 'claude',
+      })
+      .then((lease) => {
+        waiterResolved = true;
+        return lease;
+      });
+
+    expect(waiterResolved).toBe(false);
+
+    // Raise concurrency from 1 to 2 via REST API -> pushes update_runner_config & wakes turn-2
+    const updateRes = await app.inject({
+      method: 'PUT',
+      url: '/api/runners/homelab-runner-1/concurrency',
+      headers: { authorization: 'Bearer web-admin-key' },
+      payload: { maxConcurrentTurns: 2 },
+    });
+    expect(updateRes.statusCode).toBe(200);
+    expect(updateRes.json().runner.maxConcurrentTurns).toBe(2);
+    expect(updateRes.json().runner.reportedMaxConcurrentTurns).toBe(1);
+    expect(updateRes.json().runner.maxConcurrentTurnsSource).toBe('server');
+
+    const lease2 = await wait2;
+    expect(waiterResolved).toBe(true);
+    expect(lease2.runnerId).toBe('homelab-runner-1');
+
+    await vi.waitFor(() => {
+      expect(runner1.received).toContainEqual({
+        type: 'update_runner_config',
+        maxConcurrentTurns: 2,
+      });
+    });
+
+    lease1.release();
+    lease2.release();
+
+    // Reconnecting runner receives persisted override automatically
+    await runner1.close();
+    runner1 = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'homelab-runner-1',
+      role: 'pooled',
+      maxConcurrentTurns: 1,
+      capabilities: [{ harness: 'claude', available: true }],
+    });
+
+    await vi.waitFor(() => {
+      expect(runner1.received).toContainEqual({
+        type: 'update_runner_config',
+        maxConcurrentTurns: 2,
+      });
+      const r = app.ctx.runnerHub.listRunners().find((x) => x.runnerId === 'homelab-runner-1');
+      expect(r?.maxConcurrentTurns).toBe(2);
+      expect(r?.maxConcurrentTurnsSource).toBe('server');
+    });
+
+    // Resetting to null restores reported default (1) and pushes update_runner_config
+    const resetRes = await app.inject({
+      method: 'PUT',
+      url: '/api/runners/homelab-runner-1/concurrency',
+      headers: { authorization: 'Bearer web-admin-key' },
+      payload: { maxConcurrentTurns: null },
+    });
+    expect(resetRes.statusCode).toBe(200);
+    expect(resetRes.json().runner.maxConcurrentTurns).toBe(1);
+    expect(resetRes.json().runner.maxConcurrentTurnsSource).toBe('runner');
   });
 });

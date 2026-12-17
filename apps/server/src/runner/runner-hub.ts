@@ -45,6 +45,7 @@ import {
   RunnerStartupStatusInputSchema,
   RunnerToServerMessageSchema,
   SetRunnerAcceptingInputSchema,
+  SetRunnerConcurrencyInputSchema,
   StrataControlInputSchema,
   TriggerHarnessSyncInputSchema,
   TriggerRunnerUpdateInputSchema,
@@ -60,6 +61,9 @@ import { verifyRunnerAuth, type RunnerTokenConfig } from '../security/auth.js';
 import type { SessionEventBus } from '../sessions/event-bus.js';
 import { RunnerReleaseError, type RunnerReleaseResolver } from './release-resolver.js';
 import type { RunnerTokenStore } from './runner-token-store.js';
+import type { RunnerSettingsStore } from './runner-settings-store.js';
+
+export const DEFAULT_RUNNER_MAX_CONCURRENT_TURNS = 8;
 
 export type RunnerTurnResultMessage = Extract<RunnerToServerMessage, { type: 'turn_result' }>;
 export type RunnerDiffResultMessage = Extract<RunnerToServerMessage, { type: 'diff_result' }>;
@@ -204,6 +208,27 @@ export interface DispatchTurnOptions {
   timeoutMs?: number;
   inactivityTimeoutMs?: number;
   onEvent?: (event: RunnerTurnEvent) => void | Promise<void>;
+  /** Optional runnerId pre-selected by `acquireRunnerSlot`. */
+  runnerId?: string;
+}
+
+export interface RunnerSlotLease {
+  runnerId: string;
+  release: () => void;
+}
+
+export interface AcquireRunnerSlotOptions {
+  sessionId?: string;
+  turnId: string;
+  harness?: HarnessType;
+  requiredLabels?: readonly string[];
+  minFreeDiskMb?: number;
+  abortSignal?: AbortSignal;
+  onQueued?: (info: {
+    position: number;
+    activeTurns: number;
+    maxConcurrentTurns: number;
+  }) => void | Promise<void>;
 }
 
 export interface RunnerDispatcher {
@@ -217,6 +242,7 @@ export interface RunnerDispatcher {
    */
   getAvailableHarnesses?(requiredLabels?: readonly string[]): ReadonlySet<HarnessType> | null;
   setRunnerAcceptingWork?(runnerId: string, acceptingWork: boolean): RunnerConnectionInfo | null;
+  acquireRunnerSlot?(options: AcquireRunnerSlotOptions): Promise<RunnerSlotLease>;
   dispatchTurn(
     input: ServerDispatchTurnInput,
     options?: DispatchTurnOptions,
@@ -457,10 +483,12 @@ interface ConnectedRunner {
   info: RunnerConnectionInfo;
   socket: WebSocket;
   activeTurns: Set<string>;
+  reservedTurns: Set<string>;
   missedPongs: number;
   authTokenDbId?: string | null;
   reportedLabels: string[];
   tokenLabelsOverride: string[] | null;
+  reportedMaxConcurrentTurns?: number;
   reportedPriority?: number;
   reportedDedicated?: boolean;
   reportedAgentExecution?: boolean;
@@ -618,6 +646,7 @@ export interface RunnerHubOptions {
   runnerSharedSecret?: string;
   runnerTokens?: RunnerTokenConfig[];
   runnerTokenStore?: RunnerTokenStore;
+  runnerSettingsStore?: RunnerSettingsStore;
   cliAuthVaultStore?: CliAuthVaultStore;
   minFreeDiskMb?: number;
   directMinFreeDiskMb?: number;
@@ -853,6 +882,16 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly runnerSharedSecret?: string;
   private readonly runnerTokens: RunnerTokenConfig[];
   private readonly runnerTokenStore?: RunnerTokenStore;
+  private readonly runnerSettingsStore?: RunnerSettingsStore;
+  private readonly runnerConcurrencyOverrides = new Map<string, number>();
+  private readonly runnerSlotWaiters: Array<{
+    turnId: string;
+    sessionId?: string;
+    selectOpts: SelectRunnerOptions;
+    resolve: (lease: RunnerSlotLease) => void;
+    reject: (err: Error) => void;
+    cleanup: () => void;
+  }> = [];
   private cliAuthVaultStore?: CliAuthVaultStore;
   private readonly minFreeDiskMb: number;
   private readonly directMinFreeDiskMb: number;
@@ -883,6 +922,7 @@ export class RunnerHub implements RunnerDispatcher {
     this.runnerSharedSecret = options.runnerSharedSecret;
     this.runnerTokens = options.runnerTokens ?? [];
     this.runnerTokenStore = options.runnerTokenStore;
+    this.runnerSettingsStore = options.runnerSettingsStore;
     this.cliAuthVaultStore = options.cliAuthVaultStore;
     this.minFreeDiskMb = options.minFreeDiskMb ?? 2048;
     this.directMinFreeDiskMb = options.directMinFreeDiskMb ?? 512;
@@ -1103,6 +1143,24 @@ export class RunnerHub implements RunnerDispatcher {
       async (request, reply) => {
         const parsed = SetRunnerAcceptingInputSchema.parse(request.body);
         const updated = this.setRunnerAcceptingWork(request.params.runnerId, parsed.acceptingWork);
+        if (!updated) {
+          return reply.code(404).send({
+            error: 'not_found',
+            message: `Runner "${request.params.runnerId}" is not connected`,
+          });
+        }
+        return { runner: updated };
+      },
+    );
+
+    app.put<{ Params: { runnerId: string } }>(
+      '/api/runners/:runnerId/concurrency',
+      async (request, reply) => {
+        const parsed = SetRunnerConcurrencyInputSchema.parse(request.body);
+        const updated = await this.setRunnerConcurrency(
+          request.params.runnerId,
+          parsed.maxConcurrentTurns,
+        );
         if (!updated) {
           return reply.code(404).send({
             error: 'not_found',
@@ -1589,14 +1647,25 @@ export class RunnerHub implements RunnerDispatcher {
         this.acceptingWorkMap.set(message.runnerId, acceptingWork);
 
         const activeTurns = new Set(message.activeTurnIds);
+        const reportedMaxConcurrentTurns = message.maxConcurrentTurns;
+        const cachedConcurrencyOverride = this.runnerConcurrencyOverrides.get(message.runnerId);
+        const effectiveMaxConcurrentTurns =
+          cachedConcurrencyOverride ??
+          reportedMaxConcurrentTurns ??
+          DEFAULT_RUNNER_MAX_CONCURRENT_TURNS;
+        const maxConcurrentTurnsSource: 'runner' | 'server' =
+          cachedConcurrencyOverride !== undefined ? 'server' : 'runner';
+
         const connectedRunner: ConnectedRunner = {
           socket,
           activeTurns,
+          reservedTurns: new Set(),
           missedPongs: 0,
           authTokenDbId,
           reportedLabels,
           tokenLabelsOverride:
             tokenLabelsOverride === null ? null : normalizeLabelList(tokenLabelsOverride),
+          reportedMaxConcurrentTurns,
           reportedPriority,
           reportedDedicated,
           reportedAgentExecution,
@@ -1648,6 +1717,12 @@ export class RunnerHub implements RunnerDispatcher {
             authSyncEnabled: message.authSyncEnabled ?? true,
             authBundleHashes: message.authBundleHashes ?? {},
             ...(message.totalMemoryMb !== undefined ? { totalMemoryMb: message.totalMemoryMb } : {}),
+            maxConcurrentTurns: effectiveMaxConcurrentTurns,
+            ...(reportedMaxConcurrentTurns !== undefined
+              ? { reportedMaxConcurrentTurns }
+              : {}),
+            maxConcurrentTurnsSource,
+            queuedTurns: 0,
             ...(message.harnessSyncStatus !== undefined
               ? { harnessSyncStatus: message.harnessSyncStatus }
               : {}),
@@ -1660,6 +1735,18 @@ export class RunnerHub implements RunnerDispatcher {
         }
 
         this.sendSyncRunnerState(connectedRunner);
+        if (
+          cachedConcurrencyOverride !== undefined &&
+          reportedMaxConcurrentTurns !== cachedConcurrencyOverride &&
+          socket.readyState === WS_OPEN
+        ) {
+          this.sendToRunner(connectedRunner, {
+            type: 'update_runner_config',
+            maxConcurrentTurns: cachedConcurrencyOverride,
+          });
+        }
+        void this.syncRunnerConcurrencyFromStore(message.runnerId, connectedRunner);
+        this.pumpRunnerWaiters();
 
         // Reconcile any active turns reported in `runner_hello` that the server
         // is no longer awaiting (e.g., after a WebSocket reconnect).
@@ -1751,8 +1838,12 @@ export class RunnerHub implements RunnerDispatcher {
         const runner = this.runners.get(message.runnerId);
         if (!runner) return;
         runner.missedPongs = 0;
+        const prevActiveSize = runner.activeTurns.size;
         runner.activeTurns = new Set(message.activeTurnIds);
         runner.info.activeTurnIds = Array.from(runner.activeTurns);
+        if (runner.activeTurns.size < prevActiveSize) {
+          this.pumpRunnerWaiters();
+        }
         runner.info.lastHeartbeatAt = new Date().toISOString();
         runner.info.cpuLoad = message.cpuLoad;
         runner.info.freeMemoryMb = message.freeMemoryMb;
@@ -1915,9 +2006,11 @@ export class RunnerHub implements RunnerDispatcher {
           const runner = this.runners.get(pending.runnerId);
           if (runner) {
             runner.activeTurns.delete(message.turnId);
+            runner.reservedTurns.delete(message.turnId);
             runner.info.activeTurnIds = Array.from(runner.activeTurns);
           }
           pending.resolve(normalized);
+          this.pumpRunnerWaiters();
         }
         break;
       }
@@ -2304,6 +2397,7 @@ export class RunnerHub implements RunnerDispatcher {
     if (!existing || existing.socket !== socket) return;
 
     this.runners.delete(runnerId);
+    this.pumpRunnerWaiters();
     const removedReports = this.runnerHealthReports.get(runnerId);
     this.runnerHealthReports.delete(runnerId);
     if (this.quotaHealth && removedReports && removedReports.size > 0) {
@@ -2407,10 +2501,15 @@ export class RunnerHub implements RunnerDispatcher {
   listRunners(): RunnerConnectionInfo[] {
     return Array.from(this.runners.values())
       .filter((r) => r.socket.readyState === WS_OPEN)
-      .map((r) => ({
-        ...r.info,
-        activeTurnIds: Array.from(r.activeTurns),
-      }));
+      .map((r) => this.buildRunnerInfoSnapshot(r));
+  }
+
+  private buildRunnerInfoSnapshot(runner: ConnectedRunner): RunnerConnectionInfo {
+    return {
+      ...runner.info,
+      activeTurnIds: Array.from(runner.activeTurns),
+      queuedTurns: this.getRunnerQueuedTurnsCount(runner),
+    };
   }
 
   private upsertBootingRunner(input: {
@@ -2560,10 +2659,75 @@ export class RunnerHub implements RunnerDispatcher {
         onlyIfRemaining: !acceptingWork,
       });
     }
-    return {
-      ...runner.info,
-      activeTurnIds: Array.from(runner.activeTurns),
-    };
+    if (acceptingWork) {
+      this.pumpRunnerWaiters();
+    }
+    return this.buildRunnerInfoSnapshot(runner);
+  }
+
+  async setRunnerConcurrency(
+    runnerId: string,
+    maxConcurrentTurns: number | null,
+  ): Promise<RunnerConnectionInfo | null> {
+    if (maxConcurrentTurns !== null) {
+      this.runnerConcurrencyOverrides.set(runnerId, maxConcurrentTurns);
+    } else {
+      this.runnerConcurrencyOverrides.delete(runnerId);
+    }
+    await this.runnerSettingsStore?.setMaxConcurrentTurns(runnerId, maxConcurrentTurns);
+
+    const runner = this.runners.get(runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
+      return null;
+    }
+
+    const effective =
+      maxConcurrentTurns ??
+      runner.reportedMaxConcurrentTurns ??
+      DEFAULT_RUNNER_MAX_CONCURRENT_TURNS;
+    runner.info.maxConcurrentTurns = effective;
+    runner.info.maxConcurrentTurnsSource = maxConcurrentTurns !== null ? 'server' : 'runner';
+
+    this.sendToRunner(runner, {
+      type: 'update_runner_config',
+      maxConcurrentTurns: effective,
+    });
+    this.pumpRunnerWaiters();
+    return this.buildRunnerInfoSnapshot(runner);
+  }
+
+  private async syncRunnerConcurrencyFromStore(
+    runnerId: string,
+    expectedRunner: ConnectedRunner,
+  ): Promise<void> {
+    if (!this.runnerSettingsStore) return;
+    try {
+      const settings = await this.runnerSettingsStore.get(runnerId);
+      const current = this.runners.get(runnerId);
+      if (!current || current !== expectedRunner || current.socket.readyState !== WS_OPEN) {
+        return;
+      }
+      const override = settings?.maxConcurrentTurns ?? null;
+      if (override !== null) {
+        this.runnerConcurrencyOverrides.set(runnerId, override);
+        current.info.maxConcurrentTurns = override;
+        current.info.maxConcurrentTurnsSource = 'server';
+        if (current.reportedMaxConcurrentTurns !== override) {
+          this.sendToRunner(current, {
+            type: 'update_runner_config',
+            maxConcurrentTurns: override,
+          });
+        }
+        this.pumpRunnerWaiters();
+      } else {
+        this.runnerConcurrencyOverrides.delete(runnerId);
+      }
+    } catch (err) {
+      this.logger?.warn(
+        { runnerId, err: err instanceof Error ? err.message : String(err) },
+        'Failed to load runner concurrency settings from store',
+      );
+    }
   }
 
   private sendDesktopLockPushAlert(
@@ -2824,34 +2988,73 @@ export class RunnerHub implements RunnerDispatcher {
     return runner.info.diskFreeMb >= minFreeDiskMb;
   }
 
+  private getEffectiveMaxConcurrentTurns(runner: ConnectedRunner): number {
+    return runner.info.maxConcurrentTurns ?? DEFAULT_RUNNER_MAX_CONCURRENT_TURNS;
+  }
+
+  private getUsedSlots(runner: ConnectedRunner): number {
+    let reservedOnly = 0;
+    for (const turnId of runner.reservedTurns) {
+      if (!runner.activeTurns.has(turnId)) {
+        reservedOnly += 1;
+      }
+    }
+    return runner.activeTurns.size + reservedOnly;
+  }
+
+  private hasFreeSlot(runner: ConnectedRunner): boolean {
+    return this.getUsedSlots(runner) < this.getEffectiveMaxConcurrentTurns(runner);
+  }
+
+  private isRunnerEligibleForOptions(
+    runner: ConnectedRunner,
+    opts: SelectRunnerOptions,
+  ): boolean {
+    if (runner.socket.readyState !== WS_OPEN) return false;
+    if (runner.info.agentExecution === false) return false;
+    const requireAcceptingWork = opts.requireAcceptingWork ?? true;
+    if (requireAcceptingWork && !runner.info.acceptingWork) return false;
+    const requiredLabels = (opts.requiredLabels ?? []).map((l) => l.trim()).filter(Boolean);
+    if (runner.info.dedicated && requiredLabels.length === 0) return false;
+    if (!this.runnerHasLabels(runner, requiredLabels)) return false;
+    if (!this.runnerHasHarness(runner, opts.harness)) return false;
+    if (!this.runnerHasDiskSpace(runner, opts.minFreeDiskMb)) return false;
+    return true;
+  }
+
+  private getRunnerQueuedTurnsCount(runner: ConnectedRunner): number {
+    if (this.runnerSlotWaiters.length === 0) return 0;
+    let count = 0;
+    for (const waiter of this.runnerSlotWaiters) {
+      if (this.isRunnerEligibleForOptions(runner, waiter.selectOpts)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   selectLeastLoadedRunner(
     harnessOrOptions?: HarnessType | SelectRunnerOptions,
+    extraOpts?: { requireFreeSlot?: boolean },
   ): ConnectedRunner | null {
     const opts = this.normalizeSelectOptions(harnessOrOptions);
-    const requiredLabels = (opts.requiredLabels ?? []).map((l) => l.trim()).filter(Boolean);
-    const requireAcceptingWork = opts.requireAcceptingWork ?? true;
     const candidates: ConnectedRunner[] = [];
 
     for (const runner of this.runners.values()) {
-      if (runner.socket.readyState !== WS_OPEN) continue;
-      // Strata-only inference hosts never receive agent turns.
-      if (runner.info.agentExecution === false) continue;
-      if (requireAcceptingWork && !runner.info.acceptingWork) continue;
-      // Dedicated (label-only) runners are never eligible for untagged dispatches.
-      if (runner.info.dedicated && requiredLabels.length === 0) continue;
-      if (!this.runnerHasLabels(runner, requiredLabels)) continue;
-      if (!this.runnerHasHarness(runner, opts.harness)) continue;
-      if (!this.runnerHasDiskSpace(runner, opts.minFreeDiskMb)) continue;
-
+      if (!this.isRunnerEligibleForOptions(runner, opts)) continue;
+      if (extraOpts?.requireFreeSlot && !this.hasFreeSlot(runner)) continue;
       candidates.push(runner);
     }
 
     if (candidates.length === 0) return null;
 
     candidates.sort((a, b) => {
+      const freeA = this.hasFreeSlot(a) ? 1 : 0;
+      const freeB = this.hasFreeSlot(b) ? 1 : 0;
+      if (freeA !== freeB) return freeB - freeA;
       const priorityDiff = b.info.priority - a.info.priority;
       if (priorityDiff !== 0) return priorityDiff;
-      const turnDiff = a.activeTurns.size - b.activeTurns.size;
+      const turnDiff = this.getUsedSlots(a) - this.getUsedSlots(b);
       if (turnDiff !== 0) return turnDiff;
       const cpuA = a.info.cpuLoad ?? 0;
       const cpuB = b.info.cpuLoad ?? 0;
@@ -3005,10 +3208,24 @@ export class RunnerHub implements RunnerDispatcher {
         input.useWorktrees,
       ),
     };
-    const { runner: pinnedOrLeast } = this.selectSessionPinnedRunner(input.sessionId, selectOpts, {
-      requireEligibleForNewTurn: true,
-    });
-    const runner = pinnedOrLeast;
+    let runner: ConnectedRunner | null = null;
+    if (options.runnerId) {
+      const preselected = this.runners.get(options.runnerId);
+      if (preselected && this.isRunnerEligibleForOptions(preselected, selectOpts)) {
+        runner = preselected;
+      }
+    }
+    if (!runner) {
+      runner =
+        this.selectSessionPinnedRunner(input.sessionId, selectOpts, {
+          requireEligibleForNewTurn: true,
+          requireFreeSlot: true,
+        }).runner ??
+        this.selectSessionPinnedRunner(input.sessionId, selectOpts, {
+          requireEligibleForNewTurn: true,
+          requireFreeSlot: false,
+        }).runner;
+    }
     if (!runner) {
       throw this.buildSelectionUnavailableError(
         selectOpts,
@@ -3035,6 +3252,7 @@ export class RunnerHub implements RunnerDispatcher {
     }
     this.turnRunnerMap.set(input.turnId, runner.info.runnerId);
     this.rememberSessionRunner(input.sessionId, runner.info.runnerId);
+    runner.reservedTurns.delete(input.turnId);
     runner.activeTurns.add(input.turnId);
     runner.info.activeTurnIds = Array.from(runner.activeTurns);
 
@@ -3058,7 +3276,9 @@ export class RunnerHub implements RunnerDispatcher {
         this.turnEventListeners.delete(input.turnId);
         this.turnRunnerMap.delete(input.turnId);
         runner.activeTurns.delete(input.turnId);
+        runner.reservedTurns.delete(input.turnId);
         runner.info.activeTurnIds = Array.from(runner.activeTurns);
+        this.pumpRunnerWaiters();
 
         this.timedOutRequestIds.add(requestId);
         this.pruneTimedOutRequestIds();
@@ -3119,7 +3339,9 @@ export class RunnerHub implements RunnerDispatcher {
         this.turnEventListeners.delete(input.turnId);
         this.turnRunnerMap.delete(input.turnId);
         runner.activeTurns.delete(input.turnId);
+        runner.reservedTurns.delete(input.turnId);
         runner.info.activeTurnIds = Array.from(runner.activeTurns);
+        this.pumpRunnerWaiters();
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -3140,10 +3362,167 @@ export class RunnerHub implements RunnerDispatcher {
     return this.sessionRunnerMap.get(sessionId);
   }
 
+  private tryReserveRunnerSlot(
+    sessionId: string | undefined,
+    turnId: string,
+    selectOpts: SelectRunnerOptions,
+  ): RunnerSlotLease | null {
+    const { runner } = this.selectSessionPinnedRunner(sessionId, selectOpts, {
+      requireEligibleForNewTurn: true,
+      requireFreeSlot: true,
+    });
+    if (!runner) return null;
+
+    runner.reservedTurns.add(turnId);
+    let released = false;
+    const runnerId = runner.info.runnerId;
+    return {
+      runnerId,
+      release: () => {
+        if (released) return;
+        released = true;
+        this.releaseRunnerSlot(runnerId, turnId);
+      },
+    };
+  }
+
+  private releaseRunnerSlot(runnerId: string, turnId: string): void {
+    const runner = this.runners.get(runnerId);
+    if (runner) {
+      runner.reservedTurns.delete(turnId);
+    }
+    this.pumpRunnerWaiters();
+  }
+
+  private getEligibleCapacitySummary(selectOpts: SelectRunnerOptions): {
+    activeTurns: number;
+    maxConcurrentTurns: number;
+  } {
+    let activeTurns = 0;
+    let maxConcurrentTurns = 0;
+    for (const runner of this.runners.values()) {
+      if (!this.isRunnerEligibleForOptions(runner, selectOpts)) continue;
+      activeTurns += this.getUsedSlots(runner);
+      maxConcurrentTurns += this.getEffectiveMaxConcurrentTurns(runner);
+    }
+    return { activeTurns, maxConcurrentTurns };
+  }
+
+  async acquireRunnerSlot(options: AcquireRunnerSlotOptions): Promise<RunnerSlotLease> {
+    if (options.abortSignal?.aborted) {
+      throw new Error('Aborted while waiting for runner slot');
+    }
+
+    const selectOpts: SelectRunnerOptions = {
+      harness: options.harness,
+      requiredLabels: options.requiredLabels,
+      requireAcceptingWork: true,
+      minFreeDiskMb: options.minFreeDiskMb,
+    };
+
+    const immediate = this.tryReserveRunnerSlot(options.sessionId, options.turnId, selectOpts);
+    if (immediate) {
+      return immediate;
+    }
+
+    // Fail fast if no eligible runner exists at all (offline, missing labels, etc.).
+    if (!this.selectLeastLoadedRunner(selectOpts)) {
+      throw this.buildSelectionUnavailableError(
+        selectOpts,
+        options.harness
+          ? `No online runner supports harness "${options.harness}"`
+          : 'No online runner available',
+      );
+    }
+
+    const summary = this.getEligibleCapacitySummary(selectOpts);
+    const position = this.runnerSlotWaiters.length + 1;
+
+    const promise = new Promise<RunnerSlotLease>((resolve, reject) => {
+      const waiter: (typeof this.runnerSlotWaiters)[number] = {
+        turnId: options.turnId,
+        sessionId: options.sessionId,
+        selectOpts,
+        resolve,
+        reject,
+        cleanup: () => {
+          if (options.abortSignal && onAbort) {
+            options.abortSignal.removeEventListener('abort', onAbort);
+          }
+        },
+      };
+
+      const onAbort = () => {
+        const idx = this.runnerSlotWaiters.indexOf(waiter);
+        if (idx !== -1) {
+          this.runnerSlotWaiters.splice(idx, 1);
+        }
+        waiter.cleanup();
+        reject(new Error('Aborted while waiting for runner slot'));
+      };
+
+      if (options.abortSignal) {
+        options.abortSignal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      this.runnerSlotWaiters.push(waiter);
+    });
+
+    if (options.onQueued) {
+      void Promise.resolve(
+        options.onQueued({
+          position,
+          activeTurns: summary.activeTurns,
+          maxConcurrentTurns: summary.maxConcurrentTurns,
+        }),
+      ).catch(() => {
+        // Ignore callback errors; queueing continues
+      });
+    }
+
+    return promise;
+  }
+
+  private pumpRunnerWaiters(): void {
+    if (this.runnerSlotWaiters.length === 0) return;
+
+    let i = 0;
+    while (i < this.runnerSlotWaiters.length) {
+      const waiter = this.runnerSlotWaiters[i]!;
+      const lease = this.tryReserveRunnerSlot(
+        waiter.sessionId,
+        waiter.turnId,
+        waiter.selectOpts,
+      );
+      if (lease) {
+        this.runnerSlotWaiters.splice(i, 1);
+        waiter.cleanup();
+        waiter.resolve(lease);
+        continue;
+      }
+
+      if (!this.selectLeastLoadedRunner(waiter.selectOpts)) {
+        this.runnerSlotWaiters.splice(i, 1);
+        waiter.cleanup();
+        waiter.reject(
+          this.buildSelectionUnavailableError(
+            waiter.selectOpts,
+            waiter.selectOpts.harness
+              ? `No online runner supports harness "${waiter.selectOpts.harness}"`
+              : 'No online runner available',
+          ),
+        );
+        continue;
+      }
+
+      i += 1;
+    }
+  }
+
   private selectSessionPinnedRunner(
     sessionId: string | undefined,
     selectOpts: SelectRunnerOptions,
-    opts: { requireEligibleForNewTurn?: boolean } = {},
+    opts: { requireEligibleForNewTurn?: boolean; requireFreeSlot?: boolean } = {},
   ): { runner: ConnectedRunner | null; pinnedRunnerId: string | null } {
     const pinnedRunnerId = sessionId ? (this.sessionRunnerMap.get(sessionId) ?? null) : null;
     if (pinnedRunnerId) {
@@ -3163,12 +3542,18 @@ export class RunnerHub implements RunnerDispatcher {
         const dedicatedOk = !pinned.info.dedicated || requiredLabels.length > 0;
         const harnessOk = this.runnerHasHarness(pinned, selectOpts.harness);
         const diskOk = this.runnerHasDiskSpace(pinned, selectOpts.minFreeDiskMb);
-        if (acceptOk && dedicatedOk && harnessOk && diskOk) {
+        const slotOk = !opts.requireFreeSlot || this.hasFreeSlot(pinned);
+        if (acceptOk && dedicatedOk && harnessOk && diskOk && slotOk) {
           return { runner: pinned, pinnedRunnerId };
         }
       }
     }
-    return { runner: this.selectLeastLoadedRunner(selectOpts), pinnedRunnerId };
+    return {
+      runner: this.selectLeastLoadedRunner(selectOpts, {
+        requireFreeSlot: opts.requireFreeSlot,
+      }),
+      pinnedRunnerId,
+    };
   }
 
   async cancelTurn(params: {
@@ -5355,6 +5740,11 @@ export class RunnerHub implements RunnerDispatcher {
       }
       map.clear();
     };
+
+    for (const waiter of this.runnerSlotWaiters.splice(0)) {
+      waiter.cleanup();
+      waiter.reject(shutdownErr);
+    }
 
     clearPending(this.pendingTurnResults);
     clearPending(this.pendingDiffResults);

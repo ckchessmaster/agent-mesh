@@ -545,6 +545,9 @@ export const RunnerLatestReleaseResponseSchema = z.object({
 });
 export type RunnerLatestReleaseResponse = z.infer<typeof RunnerLatestReleaseResponseSchema>;
 
+export const RunnerMaxConcurrentTurnsSchema = z.number().int().min(1).max(64);
+export type RunnerMaxConcurrentTurns = z.infer<typeof RunnerMaxConcurrentTurnsSchema>;
+
 export const RunnerHelloMessageSchema = z.object({
   type: z.literal('runner_hello'),
   runnerId: z.string().min(1),
@@ -579,6 +582,8 @@ export const RunnerHelloMessageSchema = z.object({
   authBundleHashes: z.record(z.string(), z.string()).optional(),
   /** Total physical system RAM in MiB. */
   totalMemoryMb: z.number().nonnegative().optional(),
+  /** Maximum concurrent agent turns supported by this runner. */
+  maxConcurrentTurns: RunnerMaxConcurrentTurnsSchema.optional(),
   harnessSyncStatus: RunnerHarnessSyncStatusSchema.nullable().optional(),
   timestamp: z.string().datetime(),
 });
@@ -628,6 +633,13 @@ export const RunnerInfoSchema = z.object({
   visualCaptureAvailable: z.boolean().optional(),
   authSyncEnabled: z.boolean().optional(),
   authBundleHashes: z.record(z.string(), z.string()).optional(),
+  /** Effective maximum concurrent agent turns (server override > runner-reported). */
+  maxConcurrentTurns: RunnerMaxConcurrentTurnsSchema.optional(),
+  /** Concurrency limit reported by the runner in runner_hello. */
+  reportedMaxConcurrentTurns: RunnerMaxConcurrentTurnsSchema.optional(),
+  maxConcurrentTurnsSource: z.enum(['runner', 'server']).optional(),
+  /** Number of turns currently queued waiting for a runner slot. */
+  queuedTurns: z.number().int().nonnegative().optional(),
   harnessSyncStatus: RunnerHarnessSyncStatusSchema.nullable().optional(),
 });
 export type RunnerInfo = z.infer<typeof RunnerInfoSchema>;
@@ -753,6 +765,16 @@ export const SetRunnerAcceptingResponseSchema = z.object({
   runner: RunnerInfoSchema,
 });
 export type SetRunnerAcceptingResponse = z.infer<typeof SetRunnerAcceptingResponseSchema>;
+
+export const SetRunnerConcurrencyInputSchema = z.object({
+  maxConcurrentTurns: RunnerMaxConcurrentTurnsSchema.nullable(),
+});
+export type SetRunnerConcurrencyInput = z.infer<typeof SetRunnerConcurrencyInputSchema>;
+
+export const SetRunnerConcurrencyResponseSchema = z.object({
+  runner: RunnerInfoSchema,
+});
+export type SetRunnerConcurrencyResponse = z.infer<typeof SetRunnerConcurrencyResponseSchema>;
 
 export const RunnerTokenSchema = z.object({
   id: z.string().min(1),
@@ -1640,6 +1662,14 @@ export const ServerSyncRunnerStateMessageSchema = z.object({
   labels: z.array(RunnerLabelSchema).optional(),
 });
 
+export const ServerUpdateRunnerConfigMessageSchema = z.object({
+  type: z.literal('update_runner_config'),
+  maxConcurrentTurns: RunnerMaxConcurrentTurnsSchema,
+});
+export type ServerUpdateRunnerConfigMessage = z.infer<
+  typeof ServerUpdateRunnerConfigMessageSchema
+>;
+
 export const ServerStrataControlMessageSchema = z.object({
   type: z.literal('strata_control'),
   requestId: z.string().min(1),
@@ -1883,6 +1913,7 @@ export const ServerToRunnerMessageSchema = z
     ServerPrepareBranchMessageSchema,
     ServerUpdateRunnerMessageSchema,
     ServerSyncRunnerStateMessageSchema,
+    ServerUpdateRunnerConfigMessageSchema,
     ServerStrataControlMessageSchema,
     ServerStrataConfigUpdateMessageSchema,
     ServerStrataCatalogRequestMessageSchema,

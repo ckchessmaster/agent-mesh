@@ -2358,6 +2358,25 @@ describe('UI component render checks', () => {
     expect(panelHtml).toContain('godot');
     expect(panelHtml).toContain('windows');
     expect(panelHtml).toContain('12.0 GB free');
+
+    const concurrencyHtml = renderToStaticMarkup(
+      <RunnersPanel
+        runners={[
+          {
+            ...runners[0]!,
+            maxConcurrentTurns: 12,
+            reportedMaxConcurrentTurns: 8,
+            maxConcurrentTurnsSource: 'server',
+            queuedTurns: 3,
+          },
+        ]}
+        onUpdateConcurrency={vi.fn(async () => {})}
+      />,
+    );
+    expect(concurrencyHtml).toContain('1 / 12');
+    expect(concurrencyHtml).toContain('3 queued');
+    expect(concurrencyHtml).toContain('server override');
+    expect(concurrencyHtml).toContain('Edit concurrency for');
     expect(panelHtml).toContain('800 MB free');
     // No matching token row for this runner, so the raw token name badge remains
     expect(panelHtml).toContain('token:desktop-win');

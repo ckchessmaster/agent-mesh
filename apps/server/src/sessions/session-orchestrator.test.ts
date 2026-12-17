@@ -5768,4 +5768,166 @@ describe('Manual cancel lifecycle (no failover, queue clearing, send-now)', () =
 
     await app.close();
   });
+
+  it('releases provider concurrency slot while waiting in runner queue and resumes cleanly once runner slot opens', async () => {
+    const slotGate = createGate();
+    let queuedNoticeSeen = false;
+    let providerActiveWhileRunnerQueued = -1;
+    let appRef: Awaited<ReturnType<typeof buildApp>> | null = null;
+
+    const mockRunner = new MockRunnerDispatcher((input) => ({
+      type: 'turn_result',
+      requestId: `req-${input.turnId}`,
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      status: 'completed',
+      finalText: 'Completed after runner queue',
+      durationMs: 10,
+    }));
+    mockRunner.acquireRunnerSlot = async (options) => {
+      await options.onQueued?.({
+        position: 1,
+        activeTurns: 4,
+        maxConcurrentTurns: 4,
+      });
+      // Give onQueued a tick to release the provider slot
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      providerActiveWhileRunnerQueued =
+        appRef?.ctx.providerConcurrency.getActiveCounts().get('antigravity') ?? 0;
+      await slotGate.promise;
+      return {
+        runnerId: 'homelab-runner-1',
+        release: () => {},
+      };
+    };
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    appRef = app;
+    await seedStandardRepoAndProviders(app, headers);
+    await app.inject({
+      method: 'PATCH',
+      url: '/api/providers/antigravity',
+      headers,
+      payload: { maxConcurrentTurns: 1 },
+    });
+
+    const repoRes = await app.inject({ method: 'GET', url: '/api/repos', headers });
+    const repoId = repoRes.json().repos[0].id as string;
+
+    const publishSpy = vi.spyOn(app.ctx.sessionEventBus, 'publish');
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId,
+        title: 'Runner queue test',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'antigravity',
+        initialMessage: 'Hello runner queue',
+      },
+    });
+    const sessionId = sessRes.json().session.id as string;
+
+    await vi.waitFor(async () => {
+      const detail = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${sessionId}`,
+        headers,
+      });
+      expect(detail.json().session.status).toBe('queued');
+      expect(providerActiveWhileRunnerQueued).toBe(0);
+    });
+
+    slotGate.release();
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    queuedNoticeSeen = publishSpy.mock.calls.some(
+      ([sid, evt]) =>
+        sid === sessionId &&
+        (evt as { type?: string; summary?: string }).type === 'session_notice' &&
+        (evt as { summary?: string }).summary?.includes('Waiting for runner slot'),
+    );
+    publishSpy.mockRestore();
+    expect(queuedNoticeSeen).toBe(true);
+    expect(mockRunner.dispatches).toHaveLength(1);
+    const finalDetail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    expect(finalDetail.json().session.status).toBe('idle');
+
+    await app.close();
+  });
+
+  it('never fails over or penalizes provider health on RUNNER_AT_CAPACITY and retries on the same provider', async () => {
+    let attempts = 0;
+    const mockRunner = new MockRunnerDispatcher((input) => {
+      attempts += 1;
+      if (attempts === 1) {
+        return {
+          type: 'turn_result',
+          requestId: `req-${input.turnId}`,
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'failed',
+          error: 'Runner "homelab-runner-1" at concurrency capacity (4)',
+          errorCode: 'RUNNER_AT_CAPACITY',
+          durationMs: 5,
+        };
+      }
+      return {
+        type: 'turn_result',
+        requestId: `req-${input.turnId}`,
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'Succeeded on retry',
+        durationMs: 10,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        repoId: repo.id,
+        title: 'RUNNER_AT_CAPACITY safety',
+        mode: 'interactive',
+        phase: 'chat',
+        routingOverride: 'antigravity',
+        initialMessage: 'Test capacity retry',
+      },
+    });
+    const sessionId = sessRes.json().session.id as string;
+
+    const events: Array<{ type: string }> = [];
+    const unsub = app.ctx.sessionEventBus.subscribe(sessionId, (env) => {
+      events.push(env.event as { type: string });
+    });
+
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+    unsub();
+
+    expect(attempts).toBe(2);
+    expect(mockRunner.dispatches.map((d) => d.input.accountId)).toEqual(['antigravity', 'antigravity']);
+    expect(events.some((e) => e.type === 'failover_notice')).toBe(false);
+    const provider = await app.ctx.providerStore.getById('antigravity');
+    expect(provider?.healthState).toBe('healthy');
+
+    await app.close();
+  });
 });
