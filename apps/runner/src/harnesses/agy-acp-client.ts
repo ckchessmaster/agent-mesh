@@ -383,6 +383,8 @@ export async function executeAgyAcpTurn(
   let contextWindowTokens: number | null = null;
   let promptUsage: TurnUsageSummary | undefined;
   let errorMessage: string | null = null;
+  let promptCompleted = false;
+  let usageProbeText = '';
 
   const commitCurrentStep = () => {
     if (currentStepChunks.length > 0) {
@@ -550,8 +552,26 @@ export async function executeAgyAcpTurn(
     }
 
     if (updateType === 'agent_message_chunk') {
-      if (suppressAssistantOutput) return;
       const text = extractChunkText(update.content);
+      if (suppressAssistantOutput) {
+        if (text) {
+          usageProbeText += text;
+          const ctxMatch = /-\s*Context:\s*([\d,]+)\s*\/\s*([\d,]+)\s*tokens\b/i.exec(
+            usageProbeText,
+          );
+          if (ctxMatch) {
+            const parsedUsed = Number.parseInt(ctxMatch[1]!.replace(/,/g, ''), 10);
+            const parsedSize = Number.parseInt(ctxMatch[2]!.replace(/,/g, ''), 10);
+            if (contextTokens === null && Number.isFinite(parsedUsed) && parsedUsed >= 0) {
+              contextTokens = parsedUsed;
+            }
+            if (contextWindowTokens === null && Number.isFinite(parsedSize) && parsedSize > 0) {
+              contextWindowTokens = parsedSize;
+            }
+          }
+        }
+        return;
+      }
       if (text) {
         emitTextDelta(text);
       }
@@ -807,10 +827,19 @@ export async function executeAgyAcpTurn(
         inputTokens: Math.floor(asNumber(usageRec.input_tokens ?? usageRec.inputTokens)),
         outputTokens: Math.floor(asNumber(usageRec.output_tokens ?? usageRec.outputTokens)),
         cacheReadTokens: Math.floor(
-          asNumber(usageRec.cache_read_tokens ?? usageRec.cached_tokens ?? usageRec.cacheReadTokens),
+          asNumber(
+            usageRec.cache_read_tokens ??
+              usageRec.cached_tokens ??
+              usageRec.cacheReadTokens ??
+              usageRec.cachedReadTokens,
+          ),
         ),
         cacheWriteTokens: Math.floor(
-          asNumber(usageRec.cache_write_tokens ?? usageRec.cacheWriteTokens),
+          asNumber(
+            usageRec.cache_write_tokens ??
+              usageRec.cacheWriteTokens ??
+              usageRec.cachedWriteTokens,
+          ),
         ),
         estimatedCostUsd: asNumber(usageRec.estimated_cost_usd ?? usageRec.cost_usd ?? usageRec.cost),
       };
@@ -824,11 +853,14 @@ export async function executeAgyAcpTurn(
         'Agy ACP prompt error';
     } else if (asString(promptRec?.stopReason)?.toLowerCase() === 'refusal') {
       errorMessage = 'Agy refused the prompt';
+    } else {
+      promptCompleted = true;
     }
 
     // Best-effort zero-LLM-cost /usage refresh on the same ACP process to get
     // authoritative live contextTokens (used) & contextWindowTokens (size).
     if (hasUsageCommand && !signal.aborted && !errorMessage) {
+      usageProbeText = '';
       suppressAssistantOutput = true;
       await sendRequest(
         'session/prompt',
@@ -904,10 +936,17 @@ export async function executeAgyAcpTurn(
     emittedUsage: false,
   };
 
+  const normalizedAfterPrompt =
+    promptCompleted && !errorMessage && !signal.aborted && !spawnError;
+
   return {
     summary,
-    exitCode: errorMessage && (exitCode === null || exitCode === 0) ? 1 : exitCode,
-    exitSignal,
+    exitCode: normalizedAfterPrompt
+      ? 0
+      : errorMessage && (exitCode === null || exitCode === 0)
+        ? 1
+        : exitCode,
+    exitSignal: normalizedAfterPrompt ? null : exitSignal,
     spawnError,
     stdout: capturedStdout,
     stderr: capturedStderr,

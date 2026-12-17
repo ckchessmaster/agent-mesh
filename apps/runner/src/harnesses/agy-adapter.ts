@@ -310,10 +310,19 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
         inputTokens: Math.floor(asNumber(rec.input_tokens ?? rec.inputTokens)),
         outputTokens: Math.floor(asNumber(rec.output_tokens ?? rec.outputTokens)),
         cacheReadTokens: Math.floor(
-          asNumber(rec.cache_read_tokens ?? rec.cached_tokens ?? rec.cacheReadTokens),
+          asNumber(
+            rec.cache_read_tokens ??
+              rec.cached_tokens ??
+              rec.cacheReadTokens ??
+              rec.cachedReadTokens,
+          ),
         ),
         cacheWriteTokens: Math.floor(
-          asNumber(rec.cache_write_tokens ?? rec.cacheWriteTokens),
+          asNumber(
+            rec.cache_write_tokens ??
+              rec.cacheWriteTokens ??
+              rec.cachedWriteTokens,
+          ),
         ),
         estimatedCostUsd: asNumber(rec.estimated_cost_usd ?? rec.cost_usd ?? rec.cost),
       };

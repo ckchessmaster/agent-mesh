@@ -3407,4 +3407,35 @@ process.exit(1);
     expect((await build('agy', 'high')).args).toEqual(expect.arrayContaining(['--effort', 'high']));
     expect((await build('agy', 'max')).args).toEqual(expect.arrayContaining(['--effort', 'max']));
   });
+
+  it('classifyHarnessError filters non-error JSON-RPC 2.0 stdout frames and extracts JSON-RPC error messages', () => {
+    const onlyProtocolFrames = classifyHarnessError({
+      exitCode: null,
+      signal: 'SIGTERM',
+      aborted: false,
+      stderr: '',
+      stdout: [
+        JSON.stringify({ jsonrpc: '2.0', id: 5, result: { stopReason: 'end_turn' } }),
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '### Session' } } },
+        }),
+      ].join('\n'),
+    });
+    expect(onlyProtocolFrames.message).toBe('Process terminated by signal SIGTERM');
+    expect(onlyProtocolFrames.message).not.toContain('jsonrpc');
+
+    const withJsonRpcError = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: '',
+      stdout: [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, error: { code: -32000, message: 'Backend overloaded' } }),
+      ].join('\n'),
+    });
+    expect(withJsonRpcError.message).toBe('Backend overloaded');
+  });
 });
