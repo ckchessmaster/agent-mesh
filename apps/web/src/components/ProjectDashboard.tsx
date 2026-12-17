@@ -1550,6 +1550,7 @@ export function ProjectDashboard({
             projectId={project.id}
             hideScopeFilter
             defaultScope="project"
+            embedded
           />
         )}
 

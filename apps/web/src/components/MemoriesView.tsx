@@ -35,6 +35,11 @@ export interface MemoriesViewProps {
   hideScopeFilter?: boolean;
   /** Default scope when creating a memory (project embedding defaults to `project`). */
   defaultScope?: MemoryScope;
+  /**
+   * When true, omit the dedicated scroll container and outer page padding so an ancestor
+   * scroll container (e.g. ProjectDashboard) owns scrolling.
+   */
+  embedded?: boolean;
   onMemoriesChanged?: () => void;
   onOpenProject?: (projectId: string) => void;
   onOpenSession?: (sessionId: string) => void;
@@ -83,6 +88,7 @@ export function MemoriesView({
   projectId = null,
   hideScopeFilter = false,
   defaultScope = 'global',
+  embedded = false,
   onMemoriesChanged,
   onOpenProject,
   onOpenSession,
@@ -248,9 +254,8 @@ export function MemoriesView({
     setTagFilter(null);
   };
 
-  return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain">
-      <div className="mx-auto w-full max-w-4xl space-y-4 p-4 sm:p-6">
+  const content = (
+    <>
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
@@ -665,23 +670,40 @@ export function MemoriesView({
             Showing {memories.length} of {total} memories
           </p>
         )}
-      </div>
+    </>
+  );
 
-      {modalState.open && (
-        <MemoryModal
-          projects={projects}
-          memory={modalState.memory}
-          lockedProjectId={projectId}
-          defaultScope={projectId ? 'project' : defaultScope}
-          defaultProjectId={projectId}
-          onClose={() => setModalState({ open: false, memory: null })}
-          onSaved={() => {
-            setModalState({ open: false, memory: null });
-            void load();
-            onMemoriesChanged?.();
-          }}
-        />
-      )}
+  const modal = modalState.open ? (
+    <MemoryModal
+      projects={projects}
+      memory={modalState.memory}
+      lockedProjectId={projectId}
+      defaultScope={projectId ? 'project' : defaultScope}
+      defaultProjectId={projectId}
+      onClose={() => setModalState({ open: false, memory: null })}
+      onSaved={() => {
+        setModalState({ open: false, memory: null });
+        void load();
+        onMemoriesChanged?.();
+      }}
+    />
+  ) : null;
+
+  if (embedded) {
+    return (
+      <div className="min-w-0 space-y-4">
+        {content}
+        {modal}
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain">
+      <div className="mx-auto w-full max-w-4xl space-y-4 p-4 sm:p-6">
+        {content}
+      </div>
+      {modal}
     </div>
   );
 }
