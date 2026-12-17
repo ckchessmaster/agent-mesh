@@ -18,6 +18,7 @@ describe('windows-ram-helper', () => {
       exePath: 'C:\\AgentMesh\\runner\\agentmesh-runner-win32-x64.exe',
     });
 
+    expect(xml).toContain('<?xml version="1.0" encoding="UTF-16"?>');
     expect(xml).toContain('<UserId>S-1-5-18</UserId>');
     expect(xml).toContain('<RunLevel>HighestAvailable</RunLevel>');
     expect(xml).toContain('<AllowStartOnDemand>true</AllowStartOnDemand>');
@@ -78,12 +79,18 @@ describe('windows-ram-helper', () => {
     ).rejects.toThrow(/Administrator/i);
 
     const calls: Array<{ file: string; args: readonly string[] }> = [];
+    let capturedXmlBytes: Buffer | undefined;
+    const fsPromises = await import('node:fs/promises');
     const result = await installRamHelper({
       platform: 'win32',
       exePath: 'C:\\Runner\\runner.exe',
       tempDir: os.tmpdir(),
       execFileImpl: async (file, args) => {
         calls.push({ file, args });
+        if (file === 'schtasks.exe') {
+          const xmlFlagIdx = args.indexOf('/XML');
+          capturedXmlBytes = await fsPromises.readFile(args[xmlFlagIdx + 1]!);
+        }
         return { stdout: '', stderr: '' };
       },
     });
@@ -101,6 +108,10 @@ describe('windows-ram-helper', () => {
       DEFAULT_WINDOWS_RAM_HELPER_TASK_NAME,
       '/XML',
     ]);
+    expect(capturedXmlBytes?.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xfe]));
+    const decodedXml = capturedXmlBytes!.subarray(2).toString('utf16le');
+    expect(decodedXml).toContain('<?xml version="1.0" encoding="UTF-16"?>');
+    expect(decodedXml).toContain('<Command>C:\\Runner\\runner.exe</Command>');
     expect(calls[2]?.file).toBe('powershell.exe');
     expect(calls[2]?.args.at(-1)).toContain('Schedule.Service');
   });

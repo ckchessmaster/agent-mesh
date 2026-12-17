@@ -40,6 +40,7 @@ describe('windows-autostart', () => {
       background: true,
     });
 
+    expect(xml).toContain('<?xml version="1.0" encoding="UTF-16"?>');
     expect(xml).toContain('<LogonTrigger>');
     expect(xml).toContain('<LogonType>InteractiveToken</LogonType>');
     expect(xml).toContain('<RunLevel>LeastPrivilege</RunLevel>');
@@ -74,12 +75,12 @@ describe('windows-autostart', () => {
 
   it('installs via schtasks.exe /Create and cleans up temp XML file', async () => {
     const dir = await makeTempDir();
-    let capturedXml = '';
+    let capturedXmlBytes: Buffer | undefined;
     let capturedXmlPath = '';
     const execSpy = vi.fn<ExecFileLike>(async (_file, args) => {
       const xmlFlagIdx = args.indexOf('/XML');
       capturedXmlPath = args[xmlFlagIdx + 1]!;
-      capturedXml = await fs.readFile(capturedXmlPath, 'utf8');
+      capturedXmlBytes = await fs.readFile(capturedXmlPath);
       return { stdout: 'SUCCESS', stderr: '' };
     });
 
@@ -99,6 +100,9 @@ describe('windows-autostart', () => {
       ['/Create', '/TN', DEFAULT_WINDOWS_AUTOSTART_TASK_NAME, '/XML', capturedXmlPath, '/F'],
       expect.objectContaining({ windowsHide: true }),
     );
+    expect(capturedXmlBytes?.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xfe]));
+    const capturedXml = capturedXmlBytes!.subarray(2).toString('utf16le');
+    expect(capturedXml).toContain('<?xml version="1.0" encoding="UTF-16"?>');
     expect(capturedXml).toContain('agentmesh-runner-win32-x64.exe');
     await expect(fs.stat(capturedXmlPath)).rejects.toThrow();
   });

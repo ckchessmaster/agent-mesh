@@ -155,7 +155,7 @@ export function buildWindowsTaskXml(opts: BuildWindowsTaskXmlOptions): string {
     : '';
 
   return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<?xml version="1.0" encoding="UTF-16"?>',
     '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
     '  <RegistrationInfo>',
     `    <Description>${escapeXml(description)}</Description>`,
@@ -321,7 +321,10 @@ export async function installWindowsAutostart(
   const execFn = opts.execFileImpl ?? defaultExecFile;
 
   await fs.promises.mkdir(tempDir, { recursive: true });
-  await fs.promises.writeFile(xmlPath, xml, 'utf8');
+  await fs.promises.writeFile(
+    xmlPath,
+    Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(xml, 'utf16le')]),
+  );
   try {
     await execFn('schtasks.exe', ['/Create', '/TN', taskName, '/XML', xmlPath, '/F'], {
       windowsHide: true,
