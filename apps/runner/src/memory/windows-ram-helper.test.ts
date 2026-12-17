@@ -5,6 +5,7 @@ import {
   RAM_HELPER_PURGE_FLAG,
   buildRamHelperAclScript,
   buildWindowsRamHelperTaskXml,
+  buildWindowsRamPurgeScript,
   getRamHelperStatus,
   installRamHelper,
   runWindowsRamPurge,
@@ -28,14 +29,32 @@ describe('windows-ram-helper', () => {
     expect(xml).toContain('<WorkingDirectory>C:\\AgentMesh\\runner</WorkingDirectory>');
   });
 
-  it('builds ACL script using Schedule.Service COM API and AuthenticatedUserSid', () => {
+  it('builds canonicalizing ACL script using RawSecurityDescriptor, RawAcl, and AuthenticatedUserSid', () => {
     const script = buildRamHelperAclScript("AgentMesh'Helper");
     expect(script).toContain('New-Object -ComObject Schedule.Service');
     expect(script).toContain("GetTask('AgentMesh''Helper')");
     expect(script).toContain('GetSecurityDescriptor(4)');
+    expect(script).toContain('RawSecurityDescriptor');
+    expect(script).toContain('RawAcl');
+    expect(script).toContain('CommonAce');
     expect(script).toContain('AuthenticatedUserSid');
     expect(script).toContain('0x1200A9');
+    expect(script).toContain('Inherited');
+    expect(script).toContain('AccessDenied');
+    expect(script).toContain('InsertAce');
     expect(script).toContain('SetSecurityDescriptor');
+    expect(script).not.toContain('CommonSecurityDescriptor');
+    expect(script).not.toContain('DiscretionaryAcl.SetAccess');
+  });
+
+  it('builds standby purge script with 4-byte-aligned LUID and TOKEN_PRIVILEGES structs', () => {
+    const script = buildWindowsRamPurgeScript();
+    expect(script).toContain('public struct LUID');
+    expect(script).toContain('public uint LowPart;');
+    expect(script).toContain('public int HighPart;');
+    expect(script).toContain('public LUID Luid;');
+    expect(script).toContain('out LUID lpLuid');
+    expect(script).not.toContain('public long Luid;');
   });
 
   it('reports unsupported on non-win32 and parses installed/missing status on win32', async () => {
@@ -116,6 +135,32 @@ describe('windows-ram-helper', () => {
     expect(calls[2]?.args.at(-1)).toContain('Schedule.Service');
   });
 
+  it('throws and cleans up task if granting non-elevated execute ACL fails', async () => {
+    const calls: Array<{ file: string; args: readonly string[] }> = [];
+    await expect(
+      installRamHelper({
+        platform: 'win32',
+        exePath: 'C:\\Runner\\runner.exe',
+        tempDir: os.tmpdir(),
+        execFileImpl: async (file, args) => {
+          calls.push({ file, args });
+          if (file === 'powershell.exe') {
+            throw new Error('This access control list is not in canonical form');
+          }
+          return { stdout: '', stderr: '' };
+        },
+      }),
+    ).rejects.toThrow(/failed to grant non-elevated execute ACL/i);
+
+    expect(calls.map((c) => [c.file, c.args[0]])).toEqual([
+      ['net.exe', 'session'],
+      ['schtasks.exe', '/Create'],
+      ['powershell.exe', '-NoProfile'],
+      ['schtasks.exe', '/Delete'],
+    ]);
+    expect(calls[3]?.args).toEqual(['/Delete', '/TN', DEFAULT_WINDOWS_RAM_HELPER_TASK_NAME, '/F']);
+  });
+
   it('uninstalls helper task gracefully whether present or absent', async () => {
     const removed = await uninstallRamHelper({
       platform: 'win32',
@@ -138,7 +183,7 @@ describe('windows-ram-helper', () => {
     });
   });
 
-  it('triggers helper task and polls until Ready with Last Result 0', async () => {
+  it('triggers helper task and polls across Running and Queued states until Ready with Last Result 0', async () => {
     let queryCount = 0;
     const execFileImpl = vi.fn(async (_file: string, args: readonly string[]) => {
       if (args[0] === '/Run') {
@@ -146,7 +191,13 @@ describe('windows-ram-helper', () => {
       }
       queryCount += 1;
       if (queryCount === 1) {
+        return { stdout: 'Status: Queued\nLast Result: 267045\n', stderr: '' };
+      }
+      if (queryCount === 2) {
         return { stdout: 'Status: Running\nLast Result: 267009\n', stderr: '' };
+      }
+      if (queryCount === 3) {
+        return { stdout: 'Status: Ready\nLast Result: 0x41325\n', stderr: '' };
       }
       return { stdout: 'Status: Ready\nLast Result: 0\n', stderr: '' };
     });
@@ -158,6 +209,7 @@ describe('windows-ram-helper', () => {
       execFileImpl,
     });
     expect(ok).toEqual({ ok: true });
+    expect(queryCount).toBe(4);
 
     const failed = await triggerRamHelper({
       platform: 'win32',

@@ -172,7 +172,7 @@ public static class AgentMeshRamPurge {
   public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
 
   [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-  public static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out long lpLuid);
+  public static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out LUID lpLuid);
 
   [DllImport("advapi32.dll", SetLastError = true)]
   public static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, int BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
@@ -181,17 +181,23 @@ public static class AgentMeshRamPurge {
   public static extern IntPtr GetCurrentProcess();
 
   [StructLayout(LayoutKind.Sequential)]
+  public struct LUID {
+    public uint LowPart;
+    public int HighPart;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
   public struct TOKEN_PRIVILEGES {
-    public int PrivilegeCount;
-    public long Luid;
-    public int Attributes;
+    public uint PrivilegeCount;
+    public LUID Luid;
+    public uint Attributes;
   }
 
   public static bool EnableProfilePrivilege() {
     IntPtr token;
     if (!OpenProcessToken(GetCurrentProcess(), 0x0028, out token)) return false;
     try {
-      long luid;
+      LUID luid;
       if (!LookupPrivilegeValue(null, "SeProfileSingleProcessPrivilege", out luid)) return false;
       var tp = new TOKEN_PRIVILEGES { PrivilegeCount = 1, Luid = luid, Attributes = 0x00000002 };
       if (!AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) return false;
@@ -381,8 +387,12 @@ export async function installRamHelper(
         { windowsHide: true, timeout: 15_000 },
       );
     } catch (aclErr) {
-      console.warn(
-        `[runner] Warning: created task "${taskName}" but failed to grant non-elevated execute ACL: ${aclErr instanceof Error ? aclErr.message : String(aclErr)}`,
+      await execFn('schtasks.exe', ['/Delete', '/TN', taskName, '/F'], {
+        windowsHide: true,
+        timeout: 15_000,
+      }).catch(() => {});
+      throw new Error(
+        `Created task "${taskName}" but failed to grant non-elevated execute ACL: ${aclErr instanceof Error ? aclErr.message : String(aclErr)}`,
       );
     }
   } finally {
@@ -429,16 +439,71 @@ $svc = New-Object -ComObject Schedule.Service
 $svc.Connect()
 $task = $svc.GetFolder('\\').GetTask('${safeName}')
 $sddl = $task.GetSecurityDescriptor(4)
-$sd = New-Object System.Security.AccessControl.CommonSecurityDescriptor($false, $false, $sddl)
+$rawSd = New-Object System.Security.AccessControl.RawSecurityDescriptor($sddl)
 $sid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::AuthenticatedUserSid, $null)
-$sd.DiscretionaryAcl.SetAccess(
-  [System.Security.AccessControl.AccessControlType]::Allow,
+$auMask = [int]0x1200A9
+
+$explicitDeny = New-Object 'System.Collections.Generic.List[System.Security.AccessControl.GenericAce]'
+$explicitDenyObj = New-Object 'System.Collections.Generic.List[System.Security.AccessControl.GenericAce]'
+$explicitAllow = New-Object 'System.Collections.Generic.List[System.Security.AccessControl.GenericAce]'
+$explicitAllowObj = New-Object 'System.Collections.Generic.List[System.Security.AccessControl.GenericAce]'
+$inherited = New-Object 'System.Collections.Generic.List[System.Security.AccessControl.GenericAce]'
+
+$revision = if ($rawSd.DiscretionaryAcl) { $rawSd.DiscretionaryAcl.Revision } else { [System.Security.AccessControl.GenericAcl]::AclRevision }
+if ($rawSd.DiscretionaryAcl) {
+  foreach ($ace in $rawSd.DiscretionaryAcl) {
+    if (([int]$ace.AceFlags -band [int][System.Security.AccessControl.AceFlags]::Inherited) -ne 0) {
+      $inherited.Add($ace)
+    } elseif (
+      $ace.AceType -eq [System.Security.AccessControl.AceType]::AccessDenied -or
+      $ace.AceType -eq [System.Security.AccessControl.AceType]::AccessDeniedCallback
+    ) {
+      $explicitDeny.Add($ace)
+    } elseif (
+      $ace.AceType -eq [System.Security.AccessControl.AceType]::AccessDeniedObject -or
+      $ace.AceType -eq [System.Security.AccessControl.AceType]::AccessDeniedCallbackObject
+    ) {
+      $explicitDenyObj.Add($ace)
+    } elseif (
+      $ace.AceType -eq [System.Security.AccessControl.AceType]::AccessAllowedObject -or
+      $ace.AceType -eq [System.Security.AccessControl.AceType]::AccessAllowedCallbackObject
+    ) {
+      $explicitAllowObj.Add($ace)
+    } else {
+      if (
+        ($ace -is [System.Security.AccessControl.CommonAce]) -and
+        (-not $ace.IsCallback) -and
+        ($ace.AceQualifier -eq [System.Security.AccessControl.AceQualifier]::AccessAllowed) -and
+        ($ace.SecurityIdentifier -eq $sid)
+      ) {
+        $auMask = $auMask -bor [int]$ace.AccessMask
+      } else {
+        $explicitAllow.Add($ace)
+      }
+    }
+  }
+}
+
+$auAce = New-Object System.Security.AccessControl.CommonAce(
+  [System.Security.AccessControl.AceFlags]::None,
+  [System.Security.AccessControl.AceQualifier]::AccessAllowed,
+  [int]$auMask,
   $sid,
-  0x1200A9,
-  [System.Security.AccessControl.InheritanceFlags]::None,
-  [System.Security.AccessControl.PropagationFlags]::None
+  $false,
+  [byte[]]$null
 )
-$newSddl = $sd.GetSddlForm([System.Security.AccessControl.AccessControlSections]::Access)
+$explicitAllow.Add($auAce)
+
+$total = $explicitDeny.Count + $explicitDenyObj.Count + $explicitAllow.Count + $explicitAllowObj.Count + $inherited.Count
+$canonDacl = New-Object System.Security.AccessControl.RawAcl($revision, $total)
+foreach ($a in $explicitDeny) { $canonDacl.InsertAce($canonDacl.Count, $a.Copy()) }
+foreach ($a in $explicitDenyObj) { $canonDacl.InsertAce($canonDacl.Count, $a.Copy()) }
+foreach ($a in $explicitAllow) { $canonDacl.InsertAce($canonDacl.Count, $a.Copy()) }
+foreach ($a in $explicitAllowObj) { $canonDacl.InsertAce($canonDacl.Count, $a.Copy()) }
+foreach ($a in $inherited) { $canonDacl.InsertAce($canonDacl.Count, $a.Copy()) }
+
+$rawSd.DiscretionaryAcl = $canonDacl
+$newSddl = $rawSd.GetSddlForm([System.Security.AccessControl.AccessControlSections]::Access)
 $task.SetSecurityDescriptor($newSddl, 0)
 `.trim();
 }
@@ -486,7 +551,9 @@ export async function triggerRamHelper(
       const resultMatch = /^Last Result:\s*(.+)$/im.exec(stdout);
       const status = (statusMatch?.[1] ?? '').trim();
       const lastResult = (resultMatch?.[1] ?? '').trim();
-      if (status && !/running/i.test(status)) {
+      const isInProgressStatus = /running|queued/i.test(status);
+      const isInProgressResult = /^(267009|0x0*41301|267045|0x0*41325)$/i.test(lastResult);
+      if (status && !isInProgressStatus && !isInProgressResult) {
         if (lastResult === '0' || lastResult === '0x0') {
           return { ok: true };
         }

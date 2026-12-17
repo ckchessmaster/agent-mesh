@@ -217,7 +217,7 @@ public static class AgentMeshMemReclaim {
   public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
 
   [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-  public static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out long lpLuid);
+  public static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out LUID lpLuid);
 
   [DllImport("advapi32.dll", SetLastError = true)]
   public static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, int BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
@@ -226,17 +226,23 @@ public static class AgentMeshMemReclaim {
   public static extern IntPtr GetCurrentProcess();
 
   [StructLayout(LayoutKind.Sequential)]
+  public struct LUID {
+    public uint LowPart;
+    public int HighPart;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
   public struct TOKEN_PRIVILEGES {
-    public int PrivilegeCount;
-    public long Luid;
-    public int Attributes;
+    public uint PrivilegeCount;
+    public LUID Luid;
+    public uint Attributes;
   }
 
   public static bool EnableProfilePrivilege() {
     IntPtr token;
     if (!OpenProcessToken(GetCurrentProcess(), 0x0028, out token)) return false;
     try {
-      long luid;
+      LUID luid;
       if (!LookupPrivilegeValue(null, "SeProfileSingleProcessPrivilege", out luid)) return false;
       var tp = new TOKEN_PRIVILEGES { PrivilegeCount = 1, Luid = luid, Attributes = 0x00000002 };
       if (!AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) return false;

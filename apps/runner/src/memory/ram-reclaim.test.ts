@@ -41,6 +41,13 @@ describe('clearRunnerMemory', () => {
     expect(result.actions).toContain('Trimmed working sets for 42 process(es)');
     expect(result.actions).toContain('Purged Windows Standby Page List');
     expect(execImpl).toHaveBeenCalledTimes(1);
+    const script = (execImpl.mock.calls[0] as unknown as [string, readonly string[]])[1].at(-1) ?? '';
+    expect(script).toContain('public struct LUID');
+    expect(script).toContain('public uint LowPart;');
+    expect(script).toContain('public int HighPart;');
+    expect(script).toContain('public LUID Luid;');
+    expect(script).toContain('out LUID lpLuid');
+    expect(script).not.toContain('public long Luid;');
   });
 
   it('records a warning when Windows standby purge lacks privilege', async () => {
