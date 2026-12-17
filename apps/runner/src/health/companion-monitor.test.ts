@@ -499,6 +499,20 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
     }
   });
 
+  it('classifies "aip: credential unsafe or unavailable storage" as degraded (401), not cooldown', async () => {
+    const res = await probeCompanionHealthCommand(['aip', 'status'], {
+      allowedBinaries: ['aip'],
+      execImpl: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'aip: credential unsafe or unavailable storage',
+        timedOut: false,
+        aborted: false,
+      }),
+    });
+    expect(res).toMatchObject({ reachable: true, healthState: 'degraded', httpStatus: 401 });
+  });
+
   it('probeCompanionHealthCommand resolves binary from env PATH, forwards env, and normalizes Windows .exe allowlist', async () => {
     const fs = await import('node:fs/promises');
     const os = await import('node:os');

@@ -20,6 +20,11 @@ const MISSING_SESSION_PATTERNS: readonly RegExp[] = [
   /\bcould\s+not\s+find\s+(?:session|conversation|thread)\b/i,
   /\bno\s+rollout\s+found\s+for\s+thread\b/i,
   /\bfailed\s+to\s+read\s+session\b/i,
+  // Copilot CLI reports wiped/unreadable session state as
+  // "Session '<id>' was found but could not be loaded. Error: Session file is
+  // corrupted or incompatible" — the resume target is unusable either way.
+  /\b(?:session|conversation|thread)\b[^\n]{0,80}?\b(?:was\s+found\s+but\s+could\s+not\s+be\s+loaded|could\s+not\s+be\s+loaded|failed\s+to\s+load)\b/i,
+  /\b(?:session|conversation|thread)\b[^\n]{0,80}?\b(?:corrupted|incompatible)\b/i,
 ];
 
 export function isMissingNativeSessionText(text: string | null | undefined): boolean {

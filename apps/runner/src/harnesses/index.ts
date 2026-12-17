@@ -56,7 +56,7 @@ import { ClaudeHarnessAdapter } from './claude-adapter.js';
 import {
   getDiscoveredModelContextWindow,
   resolveAipModelContextWindows,
-  tightenSensitiveDirPermissions,
+  tightenAipCredentialDirs,
 } from './cli-discovery.js';
 import { CodexHarnessAdapter } from './codex-adapter.js';
 import {
@@ -887,10 +887,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
             ),
           };
           if (wrapperKey.toLowerCase() === 'aip') {
-            const homeDir = invocation.env.HOME || os.homedir();
-            await tightenSensitiveDirPermissions(path.join(homeDir, '.config')).catch(
-              () => undefined,
-            );
+            await tightenAipCredentialDirs(invocation.env);
           }
         }
       }

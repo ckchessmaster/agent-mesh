@@ -24,6 +24,8 @@ import {
   resolveAipModelContextWindows,
   restoreExtraStateDirs,
   syncCliAuthState,
+  tightenAipCredentialDirs,
+  tightenSensitiveDirPermissions,
   type ExecFileFn,
 } from './cli-discovery.js';
 
@@ -1253,5 +1255,101 @@ Configuration options:
     expect(seenEnv?.XDG_CONFIG_HOME).toBe(
       path.join(getAuthVaultScopeDir(stateDir, 'companion', companionUuid, ''), '.config'),
     );
+  });
+});
+
+describe('tightenSensitiveDirPermissions Windows ACL hardening', () => {
+  let rootDir: string;
+
+  beforeEach(async () => {
+    rootDir = path.resolve(
+      process.cwd(),
+      `.test-tmp-acl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    );
+    await fs.mkdir(path.join(rootDir, 'appdata', 'aip'), { recursive: true });
+    await fs.mkdir(path.join(rootDir, 'home', '.config', 'aip'), { recursive: true });
+    await fs.mkdir(path.join(rootDir, 'home', '.aip'), { recursive: true });
+  });
+
+  afterEach(async () => {
+    await fs.rm(rootDir, { recursive: true, force: true });
+  });
+
+  it('invokes icacls with /inheritance:r and a current-user grant on win32', async () => {
+    const calls: Array<{ command: string; args: string[] }> = [];
+    await tightenSensitiveDirPermissions(path.join(rootDir, 'appdata', 'aip'), {
+      platform: 'win32',
+      env: { USERNAME: 'chloe', USERDOMAIN: 'CHLOES-LAPTOP' },
+      execFn: async (command, args) => {
+        calls.push({ command, args: [...args] });
+        return { exitCode: 0 };
+      },
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.command).toBe('icacls');
+    expect(calls[0]!.args[0]).toBe(path.join(rootDir, 'appdata', 'aip'));
+    expect(calls[0]!.args).toContain('/inheritance:r');
+    expect(calls[0]!.args).toContain('/grant:r');
+    expect(calls[0]!.args.at(-1)).toBe('CHLOES-LAPTOP\\chloe:(OI)(CI)F');
+  });
+
+  it('also tightens the aip subdirectory of the target dir on win32', async () => {
+    const calls: string[][] = [];
+    await tightenSensitiveDirPermissions(path.join(rootDir, 'appdata'), {
+      platform: 'win32',
+      env: { USERNAME: 'chloe', USERDOMAIN: 'CHLOES-LAPTOP' },
+      execFn: async (_command, args) => {
+        calls.push([...args]);
+        return { exitCode: 0 };
+      },
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]![0]).toBe(path.join(rootDir, 'appdata'));
+    expect(calls[1]![0]).toBe(path.join(rootDir, 'appdata', 'aip'));
+  });
+
+  it('skips cleanly when the directory does not exist', async () => {
+    let callCount = 0;
+    await tightenSensitiveDirPermissions(path.join(rootDir, 'missing'), {
+      platform: 'win32',
+      env: { USERNAME: 'chloe', USERDOMAIN: 'CHLOES-LAPTOP' },
+      execFn: async () => {
+        callCount += 1;
+        return { exitCode: 0 };
+      },
+    });
+    expect(callCount).toBe(0);
+  });
+
+  it('tightenAipCredentialDirs covers ~/.config, ~/.aip, and %APPDATA%\\aip', async () => {
+    const calls: string[][] = [];
+    await tightenAipCredentialDirs(
+      {
+        HOME: path.join(rootDir, 'home'),
+        APPDATA: path.join(rootDir, 'appdata'),
+        USERNAME: 'chloe',
+        USERDOMAIN: 'CHLOES-LAPTOP',
+      } as NodeJS.ProcessEnv,
+      {
+        platform: 'win32',
+        execFn: async (_command, args) => {
+          calls.push([...args]);
+          return { exitCode: 0 };
+        },
+      },
+    );
+
+    expect(calls.map((args) => args[0])).toEqual([
+      path.join(rootDir, 'home', '.config'),
+      path.join(rootDir, 'home', '.config', 'aip'),
+      path.join(rootDir, 'home', '.aip'),
+      path.join(rootDir, 'appdata', 'aip'),
+    ]);
+    for (const args of calls) {
+      expect(args).toContain('/inheritance:r');
+      expect(args).toContain('CHLOES-LAPTOP\\chloe:(OI)(CI)F');
+    }
   });
 });

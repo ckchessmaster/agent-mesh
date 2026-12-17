@@ -276,7 +276,7 @@ interface ParsedSlashCommand {
 const CUSTOM_SLASH_PREFIX_RE = /^\/([a-z0-9][a-z0-9_-]{0,62})(?:[\s\r\n]+([\s\S]*))?$/i;
 
 const MISSING_NATIVE_SESSION_RE =
-  /\b(?:conversation\s+(?:"[^"]+"\s+|'[^']+'\s+)?not\s+found|no\s+conversation\s+found\s+with\s+(?:session\s+)?id|(?:session|thread|conversation)\s+(?:"[^"]+"\s+|'[^']+'\s+|id\s+[^\s]+\s+)?(?:not\s+found|does\s+not\s+exist|missing)|could\s+not\s+find\s+(?:session|conversation|thread)|no\s+rollout\s+found\s+for\s+thread)\b/i;
+  /\b(?:conversation\s+(?:"[^"]+"\s+|'[^']+'\s+)?not\s+found|no\s+conversation\s+found\s+with\s+(?:session\s+)?id|(?:session|thread|conversation)\s+(?:"[^"]+"\s+|'[^']+'\s+|id\s+[^\s]+\s+)?(?:not\s+found|does\s+not\s+exist|missing)|could\s+not\s+find\s+(?:session|conversation|thread)|no\s+rollout\s+found\s+for\s+thread|(?:session|conversation|thread)[^\n]{0,80}?(?:was\s+found\s+but\s+could\s+not\s+be\s+loaded|could\s+not\s+be\s+loaded|failed\s+to\s+load|corrupted|incompatible))\b/i;
 
 function isMissingNativeSessionErrorMessage(error: string | null | undefined): boolean {
   return Boolean(error && MISSING_NATIVE_SESSION_RE.test(error));
@@ -2937,7 +2937,7 @@ export class SessionOrchestrator {
           ? externalSessionId
             ? 'Corrupt runner SQLite state was quarantined; resumed from session history.'
             : 'Corrupt runner SQLite state was quarantined; retrying turn cleanly.'
-          : 'Previous runner conversation was missing; resumed from session history.';
+          : 'Previous runner conversation was missing or corrupted; resumed from session history.';
 
         this.deps.eventBus.publish(sessionId, {
           type: 'session_notice',
