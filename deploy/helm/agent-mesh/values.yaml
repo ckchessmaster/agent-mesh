@@ -83,7 +83,7 @@ runner:
     tag: ""
     pullPolicy: IfNotPresent
   runnerId: "homelab-runner-1"
-  maxConcurrentTurns: 4
+  maxConcurrentTurns: 8
   worktreeTtlHours: 72
   heartbeatIntervalMs: 15000
   gitAuthorName: "AgentMesh Bot"

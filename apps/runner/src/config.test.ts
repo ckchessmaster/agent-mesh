@@ -12,7 +12,7 @@ describe('loadRunnerConfig', () => {
     expect(config.runnerId).toBe(os.hostname() || 'runner-local');
     expect(config.workspacesRoot).toBe('/workspaces');
     expect(config.stateRoot).toBe('/workspaces/.state');
-    expect(config.maxConcurrentTurns).toBe(4);
+    expect(config.maxConcurrentTurns).toBe(8);
     expect(config.worktreeTtlHours).toBe(72);
     expect(config.worktreeGcIntervalMs).toBe(900_000);
     expect(config.worktreeMinFreeDiskMb).toBe(4096);

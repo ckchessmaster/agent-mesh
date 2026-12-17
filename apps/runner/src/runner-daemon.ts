@@ -1035,6 +1035,7 @@ export class RunnerDaemon {
       authSyncEnabled: this.config.authSyncEnabled,
       authBundleHashes,
       totalMemoryMb,
+      maxConcurrentTurns: this.config.maxConcurrentTurns,
       harnessSyncStatus: this.harnessManager.getStatus(),
       timestamp: new Date().toISOString(),
     };
@@ -1212,6 +1213,12 @@ export class RunnerDaemon {
         break;
       case 'sync_harnesses':
         void this.handleSyncHarnesses(message);
+        break;
+      case 'update_runner_config':
+        this.config.maxConcurrentTurns = message.maxConcurrentTurns;
+        this.logger?.info?.(
+          `[runner] Updated maxConcurrentTurns to ${message.maxConcurrentTurns}`,
+        );
         break;
       case 'update_runner':
         void this.handleUpdateRunner(message);

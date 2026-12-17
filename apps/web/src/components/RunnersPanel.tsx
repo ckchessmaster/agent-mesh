@@ -91,6 +91,10 @@ export interface RunnersPanelProps {
   runners: RunnerDto[];
   bootingRunners?: RunnerStartupStatus[];
   onToggleAccepting?: (runnerId: string, acceptingWork: boolean) => Promise<void>;
+  onUpdateConcurrency?: (
+    runnerId: string,
+    maxConcurrentTurns: number | null,
+  ) => Promise<void>;
   onRefresh?: () => Promise<void>;
   onClearMemory?: (runnerId: string) => Promise<ClearMemoryResult | void>;
   latestRelease?: RunnerReleaseInfo | null;
@@ -358,6 +362,7 @@ export function RunnersPanel({
   runners,
   bootingRunners = [],
   onToggleAccepting,
+  onUpdateConcurrency,
   onRefresh,
   onClearMemory,
   latestRelease = null,
@@ -395,6 +400,9 @@ export function RunnersPanel({
   const [draftWorkloadMode, setDraftWorkloadMode] = useState<RunnerWorkloadMode>('auto');
   const [labelInput, setLabelInput] = useState('');
   const [savingLabelsId, setSavingLabelsId] = useState<string | null>(null);
+  const [editingConcurrencyId, setEditingConcurrencyId] = useState<string | null>(null);
+  const [draftConcurrency, setDraftConcurrency] = useState<string>('');
+  const [savingConcurrencyId, setSavingConcurrencyId] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<{
     name: string;
     token: string;
@@ -532,6 +540,45 @@ export function RunnersPanel({
       }
     } finally {
       setTogglingId(null);
+    }
+  };
+
+  const handleSaveConcurrency = async (runner: RunnerDto) => {
+    if (!onUpdateConcurrency) return;
+    const parsed = Number.parseInt(draftConcurrency.trim(), 10);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 64) {
+      setError('Max concurrent turns must be an integer between 1 and 64');
+      return;
+    }
+    setSavingConcurrencyId(runner.runnerId);
+    setError(null);
+    try {
+      await onUpdateConcurrency(runner.runnerId, parsed);
+      setEditingConcurrencyId(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update runner concurrency');
+      if (isRunnerDisconnectError(err)) {
+        void onRefresh?.();
+      }
+    } finally {
+      setSavingConcurrencyId(null);
+    }
+  };
+
+  const handleResetConcurrency = async (runner: RunnerDto) => {
+    if (!onUpdateConcurrency) return;
+    setSavingConcurrencyId(runner.runnerId);
+    setError(null);
+    try {
+      await onUpdateConcurrency(runner.runnerId, null);
+      setEditingConcurrencyId(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reset runner concurrency');
+      if (isRunnerDisconnectError(err)) {
+        void onRefresh?.();
+      }
+    } finally {
+      setSavingConcurrencyId(null);
     }
   };
 
@@ -1536,8 +1583,86 @@ export function RunnersPanel({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)]">
-                      <span>
-                        Active turns: <strong className="text-[var(--text-primary)]">{runner.activeTurnIds.length}</strong>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span>
+                          Active turns:{' '}
+                          <strong className="text-[var(--text-primary)]">
+                            {runner.activeTurnIds.length}
+                            {runner.maxConcurrentTurns != null ? ` / ${runner.maxConcurrentTurns}` : ''}
+                          </strong>
+                        </span>
+                        {(runner.queuedTurns ?? 0) > 0 && (
+                          <span className="rounded-md border border-amber-600/35 dark:border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
+                            {runner.queuedTurns} queued
+                          </span>
+                        )}
+                        {runner.maxConcurrentTurnsSource === 'server' && (
+                          <span
+                            className="rounded-md border border-sky-600/35 dark:border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-300"
+                            title={
+                              runner.reportedMaxConcurrentTurns != null
+                                ? `Server override (runner default: ${runner.reportedMaxConcurrentTurns})`
+                                : 'Server concurrency override'
+                            }
+                          >
+                            server override
+                          </span>
+                        )}
+                        {onUpdateConcurrency && runner.agentExecution !== false && (
+                          editingConcurrencyId === runner.runnerId ? (
+                            <span className="inline-flex items-center gap-1">
+                              <input
+                                type="number"
+                                min={1}
+                                max={64}
+                                aria-label={`Max concurrent turns for ${runner.hostname}`}
+                                value={draftConcurrency}
+                                onChange={(e) => setDraftConcurrency(e.target.value)}
+                                className="w-14 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)]"
+                              />
+                              <button
+                                type="button"
+                                disabled={savingConcurrencyId === runner.runnerId}
+                                onClick={() => void handleSaveConcurrency(runner)}
+                                className="rounded-lg border border-emerald-600/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
+                              >
+                                Save
+                              </button>
+                              {runner.maxConcurrentTurnsSource === 'server' && (
+                                <button
+                                  type="button"
+                                  disabled={savingConcurrencyId === runner.runnerId}
+                                  onClick={() => void handleResetConcurrency(runner)}
+                                  className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                                >
+                                  Reset
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={savingConcurrencyId === runner.runnerId}
+                                onClick={() => setEditingConcurrencyId(null)}
+                                className="rounded-lg px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                              >
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              aria-label={`Edit concurrency for ${runner.hostname}`}
+                              onClick={() => {
+                                setEditingConcurrencyId(runner.runnerId);
+                                setDraftConcurrency(
+                                  String(runner.maxConcurrentTurns ?? 8),
+                                );
+                              }}
+                              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                            >
+                              Limit
+                            </button>
+                          )
+                        )}
                       </span>
                       <span className="inline-flex items-center gap-1">
                         <HardDrive className="h-3 w-3 text-[var(--text-muted)]" />

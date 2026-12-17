@@ -1184,6 +1184,20 @@ export class ApiClient {
     return res.runner;
   }
 
+  async setRunnerConcurrency(
+    runnerId: string,
+    maxConcurrentTurns: number | null,
+  ): Promise<RunnerDto> {
+    const res = await this.request<{ runner: RunnerDto }>(
+      `/api/runners/${encodeURIComponent(runnerId)}/concurrency`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ maxConcurrentTurns }),
+      },
+    );
+    return res.runner;
+  }
+
   controlRunnerStrata(
     runnerId: string,
     input: StrataControlInput,

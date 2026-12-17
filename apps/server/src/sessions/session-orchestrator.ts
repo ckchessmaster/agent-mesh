@@ -73,6 +73,7 @@ import {
 import type {
   RunnerDiffResultMessage,
   RunnerDispatcher,
+  RunnerSlotLease,
   RunnerTurnResultMessage,
   ServerStructuredLogger,
 } from '../runner/runner-hub.js';
@@ -1839,6 +1840,7 @@ export class SessionOrchestrator {
       let effectiveModel = '';
       let effectiveTier: RoutingTier = selection.tier;
       let slotRelease: (() => void) | null = null;
+      let runnerLease: RunnerSlotLease | null = null;
 
       const queueOnCandidates = async (
         candidates: AtCapacityCandidate[],
@@ -2597,6 +2599,86 @@ export class SessionOrchestrator {
         );
       }
       try {
+        if (this.deps.runnerDispatcher.acquireRunnerSlot) {
+          let queuedOnRunner = false;
+          let onQueuedDone: Promise<void> = Promise.resolve();
+          const acquireRunnerAndEnsureProviderSlot = async (): Promise<
+            RunnerSlotLease | null
+          > => {
+            while (true) {
+              if (isCancelled()) return null;
+              const acquired = await this.deps.runnerDispatcher.acquireRunnerSlot!({
+                sessionId: session.id,
+                turnId: work.turnId,
+                harness: provider!.harnessType,
+                requiredLabels: effectiveRequiredLabels,
+                abortSignal: runAbort.signal,
+                onQueued: (info) => {
+                  queuedOnRunner = true;
+                  // Never hold a provider concurrency slot while waiting in the runner queue.
+                  slotRelease?.();
+                  slotRelease = null;
+                  onQueuedDone = (async () => {
+                    await this.deps.sessionStore.update(session.id, { status: 'queued' });
+                    this.deps.eventBus.publish(session.id, {
+                      type: 'session_notice',
+                      sessionId: session.id,
+                      turnId: work.turnId,
+                      timestamp: this.getNow().toISOString(),
+                      kind: 'info',
+                      summary: `Waiting for runner slot (${info.activeTurns}/${info.maxConcurrentTurns} active, #${info.position} in queue)`,
+                    });
+                  })();
+                },
+              });
+              await onQueuedDone;
+              if (isCancelled()) {
+                acquired.release();
+                return null;
+              }
+              if (slotRelease) {
+                if (queuedOnRunner) {
+                  await this.deps.sessionStore.update(session.id, { status: 'running' });
+                }
+                return acquired;
+              }
+              // Re-acquire provider concurrency slot after waiting in the runner queue.
+              const reacquired = this.providerConcurrency.tryAcquire(
+                provider!.id,
+                provider!.maxConcurrentTurns ?? null,
+                work.turnId,
+              );
+              if (reacquired) {
+                slotRelease = reacquired.release;
+                if (queuedOnRunner) {
+                  await this.deps.sessionStore.update(session.id, { status: 'running' });
+                }
+                return acquired;
+              }
+              // Provider filled up while we waited for a runner: release runner slot first,
+              // wait in provider queue, then re-acquire a runner slot.
+              acquired.release();
+              const queued = await queueOnCandidates([
+                {
+                  provider: provider!,
+                  modelId: effectiveModel,
+                  tier: effectiveTier,
+                },
+              ]);
+              if (!queued) return null;
+              provider = queued.provider;
+              effectiveModel = queued.modelId;
+              effectiveTier = queued.tier;
+              slotRelease = queued.release;
+            }
+          };
+
+          runnerLease = await acquireRunnerAndEnsureProviderSlot();
+          if (!runnerLease) {
+            return 'cancelled';
+          }
+        }
+
         try {
           result = await this.deps.runnerDispatcher.dispatchTurn(
             {
@@ -2662,7 +2744,10 @@ export class SessionOrchestrator {
               useWorktrees: project ? project.useWorktrees : true,
               computerUse: session.computerUse,
             },
-            { onEvent: onRunnerEvent },
+            {
+              onEvent: onRunnerEvent,
+              ...(runnerLease ? { runnerId: runnerLease.runnerId } : {}),
+            },
           );
         } finally {
           if (strataActivityRunnerId) {
@@ -2902,6 +2987,28 @@ export class SessionOrchestrator {
         });
 
         return 'completed';
+      }
+
+      if (result.errorCode === 'RUNNER_AT_CAPACITY') {
+        // Never penalize provider quota health or trigger model failover on runner capacity.
+        runnerLease?.release();
+        runnerLease = null;
+        slotRelease?.();
+        slotRelease = null;
+        await this.deps.sessionStore.update(session.id, { status: 'queued' });
+        this.deps.eventBus.publish(session.id, {
+          type: 'session_notice',
+          sessionId: session.id,
+          turnId: work.turnId,
+          timestamp: this.getNow().toISOString(),
+          kind: 'info',
+          summary: 'Waiting for runner slot (runner at capacity)',
+        });
+        await new Promise<void>((resolve) => setTimeout(resolve, 100));
+        if (isCancelled()) {
+          return 'cancelled';
+        }
+        continue;
       }
 
       // Stale native CLI session / corrupt local SQLite state recovery:
@@ -3144,6 +3251,7 @@ export class SessionOrchestrator {
       );
       return 'failed';
       } finally {
+        runnerLease?.release();
         slotRelease?.();
       }
     }

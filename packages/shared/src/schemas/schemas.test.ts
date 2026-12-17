@@ -13,6 +13,9 @@ import {
   RunnerHarnessSyncStatusSchema,
   ServerInstallCompanionMessageSchema,
   ServerSyncRunnerStateMessageSchema,
+  ServerUpdateRunnerConfigMessageSchema,
+  SetRunnerConcurrencyInputSchema,
+  SetRunnerConcurrencyResponseSchema,
   TriggerHarnessSyncInputSchema,
   TriggerHarnessSyncResponseSchema,
   formatAuthVaultBundleKey,
@@ -2261,5 +2264,60 @@ describe('Visual benchmark presets, artifact extractor, and capture RPC schemas'
       error: 'Unreachable',
     });
     expect(installRunnerRes.unreachable).toBe(true);
+  });
+
+  it('validates runner concurrency RPC and REST schemas', () => {
+    const now = new Date().toISOString();
+
+    const hello = RunnerHelloMessageSchema.parse({
+      type: 'runner_hello',
+      runnerId: 'homelab-runner-1',
+      hostname: 'homelab',
+      platform: 'linux',
+      version: '3.7.0',
+      capabilities: [],
+      maxConcurrentTurns: 8,
+      timestamp: now,
+    });
+    expect(hello.maxConcurrentTurns).toBe(8);
+    expect(() =>
+      RunnerHelloMessageSchema.parse({ ...hello, maxConcurrentTurns: 0 }),
+    ).toThrow();
+    expect(() =>
+      RunnerHelloMessageSchema.parse({ ...hello, maxConcurrentTurns: 65 }),
+    ).toThrow();
+
+    const info = RunnerInfoSchema.parse({
+      runnerId: 'homelab-runner-1',
+      hostname: 'homelab',
+      platform: 'linux',
+      version: '3.7.0',
+      role: 'pooled',
+      acceptingWork: true,
+      capabilities: [],
+      connectedAt: now,
+      lastHeartbeatAt: now,
+      maxConcurrentTurns: 12,
+      reportedMaxConcurrentTurns: 8,
+      maxConcurrentTurnsSource: 'server',
+      queuedTurns: 3,
+    });
+    expect(info.maxConcurrentTurns).toBe(12);
+    expect(info.reportedMaxConcurrentTurns).toBe(8);
+    expect(info.maxConcurrentTurnsSource).toBe('server');
+    expect(info.queuedTurns).toBe(3);
+
+    expect(SetRunnerConcurrencyInputSchema.parse({ maxConcurrentTurns: 16 }).maxConcurrentTurns).toBe(16);
+    expect(SetRunnerConcurrencyInputSchema.parse({ maxConcurrentTurns: null }).maxConcurrentTurns).toBeNull();
+    expect(() => SetRunnerConcurrencyInputSchema.parse({ maxConcurrentTurns: 0 })).toThrow();
+    expect(() => SetRunnerConcurrencyInputSchema.parse({ maxConcurrentTurns: 65 })).toThrow();
+    expect(SetRunnerConcurrencyResponseSchema.parse({ runner: info }).runner.maxConcurrentTurns).toBe(12);
+
+    const configMsg = ServerUpdateRunnerConfigMessageSchema.parse({
+      type: 'update_runner_config',
+      maxConcurrentTurns: 12,
+    });
+    expect(configMsg.maxConcurrentTurns).toBe(12);
+    expect(ServerToRunnerMessageSchema.parse(configMsg).type).toBe('update_runner_config');
   });
 });

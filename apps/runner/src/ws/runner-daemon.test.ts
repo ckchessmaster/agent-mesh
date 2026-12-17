@@ -281,6 +281,82 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     expect(daemon.activeTurnCount).toBe(0);
   });
 
+  it('reports maxConcurrentTurns in runner_hello and updates it live via update_runner_config', async () => {
+    let releaseTurns!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseTurns = resolve;
+    });
+
+    const executor: TurnExecutor = {
+      async executeTurn(req: TurnExecutionRequest, onEvent: TurnEventCallback) {
+        onEvent({
+          type: 'assistant_delta',
+          sessionId: req.sessionId,
+          turnId: req.turnId,
+          delta: `running ${req.turnId}`,
+          timestamp: new Date().toISOString(),
+        });
+        await gate;
+        return {
+          status: 'completed',
+          finalText: `done ${req.turnId}`,
+          usage: {
+            inputTokens: 10,
+            outputTokens: 5,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            estimatedCostUsd: 0,
+          },
+        };
+      },
+    };
+
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-live-concurrency',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      MAX_CONCURRENT_TURNS: '1',
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      turnExecutor: executor,
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+    });
+    daemon.start();
+    const hello = await server.waitForMessage('runner_hello');
+    expect(hello.maxConcurrentTurns).toBe(1);
+
+    try {
+      server.sendToLatest(makeDispatchTurn({ requestId: 'req-live-1', turnId: 'turn-live-1' }));
+      await server.waitForMessage('turn_event', (m) => m.event.turnId === 'turn-live-1');
+
+      // Raise limit live while turn-live-1 is active
+      server.sendToLatest({ type: 'update_runner_config', maxConcurrentTurns: 2 });
+      await vi.waitFor(async () => {
+        const status = await daemon?.getStatus();
+        expect(status?.maxConcurrentTurns).toBe(2);
+      });
+
+      server.sendToLatest(makeDispatchTurn({ requestId: 'req-live-2', turnId: 'turn-live-2' }));
+      await server.waitForMessage('turn_event', (m) => m.event.turnId === 'turn-live-2');
+      expect(daemon.activeTurnCount).toBe(2);
+
+      releaseTurns();
+      const res1 = await server.waitForMessage('turn_result', (m) => m.turnId === 'turn-live-1');
+      const res2 = await server.waitForMessage('turn_result', (m) => m.turnId === 'turn-live-2');
+      expect(res1.status).toBe('completed');
+      expect(res2.status).toBe('completed');
+    } finally {
+      releaseTurns();
+    }
+  });
+
   it('propagates cancel_turn to executor AbortSignal and emits cancelled result', async () => {
     let sawAbort = false;
     let startedResolve!: () => void;

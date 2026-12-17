@@ -128,7 +128,7 @@ export const RunnerEnvSchema = z.object({
   WORKSPACES_ROOT: optionalNonEmptyString,
   RUNNER_WORKSPACES_ROOT: optionalNonEmptyString,
   STATE_ROOT: z.string().min(1).optional(),
-  MAX_CONCURRENT_TURNS: z.coerce.number().int().positive().default(4),
+  MAX_CONCURRENT_TURNS: z.coerce.number().int().min(1).max(64).default(8),
   WORKTREE_TTL_HOURS: z.coerce.number().nonnegative().default(72),
   WORKTREE_GC_INTERVAL_MS: z.preprocess(
     (value) => (value === undefined || value === null || value === '' ? undefined : value),
