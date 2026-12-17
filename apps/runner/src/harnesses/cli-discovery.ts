@@ -21,6 +21,7 @@ import {
   isBinaryInAllowSet,
   stripWindowsExecutableExtension,
 } from '../process/path-resolver.js';
+import { tightenWin32DirAcl, type Win32AclExecFn } from '../process/win32-acls.js';
 import { classifyInstallFailure, type FindExecutableFn } from './harness-installer.js';
 import { buildCompanionVaultEnv, resolveVaultAuthDir } from './auth-bundle.js';
 import {
@@ -499,11 +500,52 @@ export async function buildCliLoginLaunchSpec(
   }
 }
 
-export async function tightenSensitiveDirPermissions(dirPath: string): Promise<void> {
-  if (process.platform === 'win32') return;
+export interface TightenSensitiveDirPermissionsOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  execFn?: Win32AclExecFn;
+}
+
+export async function tightenSensitiveDirPermissions(
+  dirPath: string,
+  options: TightenSensitiveDirPermissionsOptions = {},
+): Promise<void> {
+  const platform = options.platform ?? process.platform;
+  if (platform === 'win32') {
+    // `fs.chmod` is a no-op for NTFS ACLs on Windows: remove inherited ACLs
+    // (SYSTEM/Administrators) with `icacls` so `aip.exe` accepts the credential
+    // store instead of failing with "credential unsafe or unavailable storage".
+    await tightenWin32DirAcl(dirPath, options);
+    await tightenWin32DirAcl(path.join(dirPath, 'aip'), options);
+    return;
+  }
   await fs.chmod(dirPath, 0o700).catch(() => undefined);
   const aipSub = path.join(dirPath, 'aip');
   await fs.chmod(aipSub, 0o700).catch(() => undefined);
+}
+
+/**
+ * Best-effort tightening of every directory that can hold `aip` credentials:
+ * `~/.config` (with its `aip` subdirectory), `~/.aip`, and on Windows
+ * `%APPDATA%\aip`. Never throws.
+ */
+export async function tightenAipCredentialDirs(
+  env: NodeJS.ProcessEnv = process.env,
+  options: Omit<TightenSensitiveDirPermissionsOptions, 'env'> = {},
+): Promise<void> {
+  const homeDir = env.HOME || os.homedir();
+  await tightenSensitiveDirPermissions(path.join(homeDir, '.config'), { ...options, env }).catch(
+    () => undefined,
+  );
+  await tightenSensitiveDirPermissions(path.join(homeDir, '.aip'), { ...options, env }).catch(
+    () => undefined,
+  );
+  const appData = env.APPDATA?.trim();
+  if (appData) {
+    await tightenSensitiveDirPermissions(path.join(appData, 'aip'), { ...options, env }).catch(
+      () => undefined,
+    );
+  }
 }
 
 /**
@@ -1214,9 +1256,7 @@ export async function checkCompanionAuthStatus(
     }
 
     const execFileImpl = options.execFileImpl ?? defaultExecFile;
-    const homeForCheck = baseEnv.HOME || os.homedir();
-    await tightenSensitiveDirPermissions(path.join(homeForCheck, '.config')).catch(() => undefined);
-    await tightenSensitiveDirPermissions(path.join(homeForCheck, '.aip')).catch(() => undefined);
+    await tightenAipCredentialDirs(baseEnv);
     const resolvedAuthBin =
       (await findExecutableInPath(authCheckCommand[0]!, { baseEnv })) ??
       authCheckCommand[0]!;

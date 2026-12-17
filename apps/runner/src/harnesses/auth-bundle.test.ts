@@ -304,3 +304,261 @@ describe('auth-bundle extraction, isolation, and rehash', () => {
     expect(capturedJson).not.toContain('stale_expired_token');
   });
 });
+
+describe('auth-bundle vault-managed file tracking and Windows aip storage', () => {
+  async function readHashesEntry(stateRoot: string, key: string): Promise<Record<string, unknown>> {
+    const raw = await fs.readFile(path.join(stateRoot, 'auth-vault', '.hashes.json'), 'utf8');
+    return (JSON.parse(raw) as Record<string, Record<string, unknown>>)[key] ?? {};
+  }
+
+  it('preserves unmanaged CLI runtime files across applies and prunes only vault-managed files', async () => {
+    const root = await makeTempDir('am-auth-runtime-');
+    const stateRoot = path.join(root, 'state');
+
+    const filesV1 = [
+      {
+        relativePath: 'oauth.token',
+        contentBase64: Buffer.from('gho_token_v1').toString('base64'),
+        mode: 0o600,
+      },
+    ];
+    await applyAuthVaultBundle(stateRoot, {
+      scopeType: 'harness',
+      scopeKey: 'copilot',
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(filesV1),
+      version: 1,
+      files: filesV1,
+    });
+
+    // Simulate Copilot CLI runtime state written directly into the vault scope dir
+    const scopeDir = getAuthVaultScopeDir(stateRoot, 'harness', 'copilot', '');
+    await fs.mkdir(path.join(scopeDir, 'session-state', 'sess-1'), { recursive: true });
+    await fs.writeFile(
+      path.join(scopeDir, 'session-state', 'sess-1', 'events.jsonl'),
+      '{"event":"user_message"}\n',
+    );
+    await fs.writeFile(
+      path.join(scopeDir, 'session-state', 'sess-1', 'workspace.yaml'),
+      'workspace: sess-1\n',
+    );
+
+    // A newer bundle (token refresh) must not wipe the runtime files
+    const filesV2 = [
+      {
+        relativePath: 'oauth.token',
+        contentBase64: Buffer.from('gho_token_v2').toString('base64'),
+        mode: 0o600,
+      },
+    ];
+    await applyAuthVaultBundle(stateRoot, {
+      scopeType: 'harness',
+      scopeKey: 'copilot',
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(filesV2),
+      version: 2,
+      files: filesV2,
+    });
+
+    expect(
+      await fs.readFile(path.join(scopeDir, 'session-state', 'sess-1', 'events.jsonl'), 'utf8'),
+    ).toContain('user_message');
+    await expect(
+      fs.stat(path.join(scopeDir, 'session-state', 'sess-1', 'workspace.yaml')),
+    ).resolves.toBeDefined();
+    expect(await fs.readFile(path.join(scopeDir, 'oauth.token'), 'utf8')).toBe('gho_token_v2');
+
+    const entry = await readHashesEntry(stateRoot, 'harness:copilot:');
+    expect(entry.managedFiles).toEqual(['oauth.token']);
+  });
+
+  it('skips pruning once on first upgrade when managedFiles is absent, then records it', async () => {
+    const root = await makeTempDir('am-auth-upgrade-');
+    const stateRoot = path.join(root, 'state');
+
+    // Legacy state: hashes entry without managedFiles (pre-upgrade runner)
+    const vaultRoot = path.join(stateRoot, 'auth-vault');
+    await fs.mkdir(vaultRoot, { recursive: true });
+    await fs.writeFile(
+      path.join(vaultRoot, '.hashes.json'),
+      JSON.stringify({
+        'harness:codex:': {
+          contentHash: 'legacy-hash',
+          version: 3,
+          accountHint: null,
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      }),
+    );
+    const scopeDir = getAuthVaultScopeDir(stateRoot, 'harness', 'codex', '');
+    await fs.mkdir(path.join(scopeDir, 'rollouts'), { recursive: true });
+    await fs.writeFile(path.join(scopeDir, 'rollouts', 'rollout-1.jsonl'), '{"rollout":true}\n');
+    await fs.writeFile(path.join(scopeDir, 'auth.json'), '{"tokens":{"access_token":"old"}}');
+
+    const files = [
+      {
+        relativePath: 'auth.json',
+        contentBase64: Buffer.from('{"tokens":{"access_token":"new"}}').toString('base64'),
+        mode: 0o600,
+      },
+    ];
+    await applyAuthVaultBundle(stateRoot, {
+      scopeType: 'harness',
+      scopeKey: 'codex',
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(files),
+      version: 4,
+      files,
+    });
+
+    // The unmanaged rollout must survive the first upgrade apply...
+    expect(await fs.readFile(path.join(scopeDir, 'rollouts', 'rollout-1.jsonl'), 'utf8')).toContain(
+      'rollout',
+    );
+    // ...and managedFiles is now recorded for subsequent syncs
+    const entry = await readHashesEntry(stateRoot, 'harness:codex:');
+    expect(entry.managedFiles).toEqual(['auth.json']);
+    expect(entry.version).toBe(4);
+  });
+
+  it('rehash preserves managedFiles so later applies still prune removed auth files', async () => {
+    const root = await makeTempDir('am-auth-rehash-');
+    const stateRoot = path.join(root, 'state');
+
+    const filesV1 = [
+      {
+        relativePath: 'auth.json',
+        contentBase64: Buffer.from('{"tokens":{"access_token":"tok-1"}}').toString('base64'),
+        mode: 0o600,
+      },
+      {
+        relativePath: 'config.toml',
+        contentBase64: Buffer.from('model = "gpt-5"\n').toString('base64'),
+        mode: 0o600,
+      },
+    ];
+    await applyAuthVaultBundle(stateRoot, {
+      scopeType: 'harness',
+      scopeKey: 'codex',
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(filesV1),
+      version: 1,
+      files: filesV1,
+    });
+
+    const scopeDir = getAuthVaultScopeDir(stateRoot, 'harness', 'codex', '');
+    await fs.writeFile(path.join(scopeDir, 'session-state.jsonl'), '{"kept":true}\n');
+
+    // In-place OAuth token refresh detected via rehash
+    await fs.writeFile(
+      path.join(scopeDir, 'auth.json'),
+      '{"tokens":{"access_token":"tok-refreshed"}}',
+    );
+    const refreshed = await rehashAppliedVaultBundle(stateRoot, 'harness', 'codex', '');
+    expect(refreshed).not.toBeNull();
+
+    const afterRehash = await readHashesEntry(stateRoot, 'harness:codex:');
+    expect(afterRehash.managedFiles).toEqual(['auth.json', 'config.toml']);
+
+    // Newer bundle without config.toml: managed config.toml is pruned, runtime file kept
+    const filesV2 = [
+      {
+        relativePath: 'auth.json',
+        contentBase64: Buffer.from('{"tokens":{"access_token":"tok-2"}}').toString('base64'),
+        mode: 0o600,
+      },
+    ];
+    await applyAuthVaultBundle(stateRoot, {
+      scopeType: 'harness',
+      scopeKey: 'codex',
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(filesV2),
+      version: 2,
+      files: filesV2,
+    });
+    await expect(fs.stat(path.join(scopeDir, 'config.toml'))).rejects.toThrow();
+    expect(await fs.readFile(path.join(scopeDir, 'session-state.jsonl'), 'utf8')).toContain(
+      'kept',
+    );
+  });
+
+  it('normalizes Windows %APPDATA%\\aip into .config/aip/* when extracting aip bundles', async () => {
+    const root = await makeTempDir('am-auth-win-extract-');
+    const homeDir = path.join(root, 'home');
+    const stateRoot = path.join(root, 'state');
+    const appDataDir = path.join(root, 'appdata');
+
+    // Windows layout: credentials live in %APPDATA%\aip; ~/.config/aip is absent
+    await fs.mkdir(path.join(homeDir, '.aip'), { recursive: true });
+    await fs.mkdir(path.join(appDataDir, 'aip'), { recursive: true });
+    await fs.writeFile(path.join(homeDir, '.aip', 'old.json'), '{"stale":true}');
+    await fs.writeFile(
+      path.join(appDataDir, 'aip', 'session.json'),
+      '{"access":"windows_token"}',
+    );
+
+    const res = await extractCompanionAuthBundle({
+      scopeKey: 'aip',
+      stateDirs: ['.aip'],
+      stateRoot,
+      homeDir,
+      binary: 'aip',
+      platform: 'win32',
+      appDataDir,
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.bundle.files.map((f) => f.relativePath)).toContain('.config/aip/session.json');
+    const sessionFile = res.bundle.files.find((f) => f.relativePath === '.config/aip/session.json')!;
+    expect(Buffer.from(sessionFile.contentBase64, 'base64').toString('utf8')).toContain(
+      'windows_token',
+    );
+  });
+
+  it('mirrors companion .config/aip bundles to %APPDATA%\\aip and tightens ACLs on win32 apply', async () => {
+    const root = await makeTempDir('am-auth-win-apply-');
+    const stateRoot = path.join(root, 'state');
+    const appDataDir = path.join(root, 'appdata');
+
+    const files = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from('{"access":"vault_token"}').toString('base64'),
+        mode: 0o600,
+      },
+    ];
+    const calls: string[][] = [];
+    const applied = await applyAuthVaultBundle(
+      stateRoot,
+      {
+        scopeType: 'companion',
+        scopeKey: 'aip-1',
+        cliProfile: '',
+        contentHash: computeAuthBundleHash(files),
+        version: 1,
+        files,
+      },
+      {
+        platform: 'win32',
+        appDataDir,
+        execFn: async (command, args) => {
+          calls.push([command, ...args]);
+          return { exitCode: 0 };
+        },
+      },
+    );
+
+    expect(
+      await fs.readFile(path.join(appDataDir, 'aip', 'session.json'), 'utf8'),
+    ).toContain('vault_token');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]![0]).toBe('icacls');
+    expect(calls[0]!.slice(1, 3)).toEqual([
+      path.join(appDataDir, 'aip'),
+      '/inheritance:r',
+    ]);
+    expect(calls[0]![3]).toBe('/grant:r');
+    expect(calls[0]![4]).toMatch(/:\(OI\)\(CI\)F$/);
+    expect(applied.applied).toBe(true);
+  });
+});

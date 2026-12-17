@@ -1559,6 +1559,29 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     });
     expect(copilotMissing.errorCode).toBe('session_not_found');
 
+    // Copilot CLI reports vault-wiped session state as unloadable/corrupted
+    const copilotCorrupt = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr:
+        "Error: Session '9d2005a0-1234-4abc-9def-0123456789ab' was found but could not be loaded. Error: Session file is corrupted or incompatible",
+      stdout: '',
+      resumingSessionId: '9d2005a0-1234-4abc-9def-0123456789ab',
+    });
+    expect(copilotCorrupt.errorCode).toBe('session_not_found');
+    expect(copilotCorrupt.retryable).toBe(true);
+
+    const copilotCorruptStandalone = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr: 'Error: Session file is corrupted or incompatible',
+      stdout: '',
+      resumingSessionId: '9d2005a0',
+    });
+    expect(copilotCorruptStandalone.errorCode).toBe('session_not_found');
+
     // Without resumingSessionId, generic process error is preserved
     const nonResuming = classifyHarnessError({
       exitCode: 1,
@@ -1568,6 +1591,17 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       stdout: '',
     });
     expect(nonResuming.errorCode).toBe('process_error');
+
+    // Corrupted-session text without a resume target is NOT misclassified
+    const nonResumingCorrupt = classifyHarnessError({
+      exitCode: 1,
+      signal: null,
+      aborted: false,
+      stderr:
+        "Error: Session 'abc' was found but could not be loaded. Error: Session file is corrupted or incompatible",
+      stdout: '',
+    });
+    expect(nonResumingCorrupt.errorCode).toBe('process_error');
   });
 
   it('classifies Codex SQLite corruption as corrupt_state and quarantines corrupt DBs + sidecars', async () => {

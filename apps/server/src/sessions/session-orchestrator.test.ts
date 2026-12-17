@@ -1866,6 +1866,91 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     await app.close();
   });
 
+  it('auto-recovers from Copilot corrupted/unloadable session errors even when reported as process_error', async () => {
+    let attemptCount = 0;
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      attemptCount += 1;
+      if (attemptCount === 1) {
+        return {
+          type: 'turn_result',
+          requestId: 'req-copilot-corrupt-1',
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          status: 'failed',
+          error:
+            "Error: Session '9c1f7608-b63c-4a20-9918-7c9cea3bc1c5' was found but could not be loaded. Error: Session file is corrupted or incompatible",
+          errorCode: 'process_error',
+          durationMs: 40,
+        };
+      }
+      return {
+        type: 'turn_result',
+        requestId: 'req-copilot-corrupt-2',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'Recovered from corrupted session state.',
+        externalSessionId: 'new-conv-id-copilot-2',
+        durationMs: 120,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+    const session = await app.ctx.sessionStore.create({
+      repoId: repo.id,
+      title: 'Copilot resume loop',
+      mode: 'autopilot',
+      phase: 'triage',
+    });
+    await app.ctx.sessionStore.update(session.id, {
+      activeProviderId: 'antigravity',
+      nativeSessionMap: { antigravity: '9c1f7608-b63c-4a20-9918-7c9cea3bc1c5' },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const unsub = app.ctx.sessionEventBus.subscribe(session.id, (env) => events.push(env.event));
+
+    const sendRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/messages`,
+      headers,
+      payload: { content: 'Continue where we left off' },
+    });
+    expect(sendRes.statusCode).toBe(201);
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(session.id);
+    unsub();
+
+    // Fallback regex matches the corrupted-session error despite process_error code
+    expect(mockRunner.dispatches).toHaveLength(2);
+    expect(mockRunner.dispatches[0]!.input.externalSessionId).toBe(
+      '9c1f7608-b63c-4a20-9918-7c9cea3bc1c5',
+    );
+    expect(mockRunner.dispatches[1]!.input.externalSessionId).toBeNull();
+    expect(mockRunner.dispatches[1]!.input.handoffBrief).toContain('Cross-Harness Handoff Brief');
+
+    expect(events.filter((e) => e.type === 'turn_failed')).toHaveLength(0);
+    const notice = events.find((e) => e.type === 'session_notice');
+    expect(notice).toMatchObject({
+      type: 'session_notice',
+      kind: 'session_recovered',
+      summary: 'Previous runner conversation was missing or corrupted; resumed from session history.',
+    });
+
+    const updated = await app.ctx.sessionStore.getById(session.id);
+    expect(updated?.status).toBe('idle');
+    expect(updated?.nativeSessionMap.antigravity).toBe('new-conv-id-copilot-2');
+
+    const antigravity = await app.ctx.providerStore.getById('antigravity');
+    expect(antigravity?.healthState).toBe('healthy');
+
+    await app.close();
+  });
+
   it('auto-recovers from corrupt_state SQLite errors without penalizing provider quota (both resuming and fresh turns)', async () => {
     let attemptCount = 0;
     const mockRunner = new MockRunnerDispatcher(async (input) => {

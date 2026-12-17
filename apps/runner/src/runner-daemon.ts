@@ -54,7 +54,7 @@ import {
   restoreExtraStateDirs,
   discoverRunnerSkills,
   syncCliAuthState,
-  tightenSensitiveDirPermissions,
+  tightenAipCredentialDirs,
   type InstallHarnessOptions,
   type InstallHarnessResult,
 } from './harnesses/index.js';
@@ -3156,13 +3156,7 @@ export class RunnerDaemon {
             `Companion login binary "${loginBin ?? ''}" is not permitted by runner ALLOWED_WRAPPER_BINARIES`,
           );
         }
-        const homeForCompanion = process.env.HOME || os.homedir();
-        await tightenSensitiveDirPermissions(path.join(homeForCompanion, '.config')).catch(
-          () => undefined,
-        );
-        await tightenSensitiveDirPermissions(path.join(homeForCompanion, '.aip')).catch(
-          () => undefined,
-        );
+        await tightenAipCredentialDirs(process.env);
         const resolvedLoginBin =
           (await findExecutableInPath(loginBin, { baseEnv: process.env })) ?? loginBin;
         const launchSpec = this.buildCompanionLoginLaunchSpecImpl({
