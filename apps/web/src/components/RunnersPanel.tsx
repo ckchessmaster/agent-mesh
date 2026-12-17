@@ -385,6 +385,8 @@ export function RunnersPanel({
   const [newTokenName, setNewTokenName] = useState('');
   const [newTokenWorkload, setNewTokenWorkload] = useState<RunnerWorkloadMode>('auto');
   const [creatingToken, setCreatingToken] = useState(false);
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [confirmingRevokeId, setConfirmingRevokeId] = useState<string | null>(null);
   const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
   const [editingTokenId, setEditingTokenId] = useState<string | null>(null);
   const [draftLabels, setDraftLabels] = useState<string[]>([]);
@@ -401,11 +403,32 @@ export function RunnersPanel({
   const [copiedField, setCopiedField] = useState<'token' | 'env' | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  const createModalVisible = createModalOpen || revealedToken !== null;
+  // Online runners link back to their issued token via authTokenId === token.name,
+  // so every local machine appears exactly once in the unified runner list.
+  const tokenByName = new Map(runnerTokens.map((tok) => [tok.name, tok]));
+  const matchedTokenNames = new Set(
+    runners.map((r) => r.authTokenId).filter((id): id is string => Boolean(id)),
+  );
+  const offlineTokens = runnerTokens.filter((tok) => !matchedTokenNames.has(tok.name));
+
   useEffect(() => {
     if (bootingRunners.length === 0) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [bootingRunners.length]);
+
+  useEffect(() => {
+    if (!createModalVisible) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !creatingToken) {
+        closeCreateModal();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [createModalVisible, creatingToken]);
 
   const hasActiveCliSync = runners.some(
     (r) =>
@@ -689,9 +712,19 @@ export function RunnersPanel({
     }
   };
 
+  const closeCreateModal = () => {
+    setCreateModalOpen(false);
+    setRevealedToken(null);
+    setCreatingToken(false);
+    setNewTokenName('');
+    setNewTokenWorkload('auto');
+    setCopiedField(null);
+  };
+
   const handleRevokeToken = async (id: string) => {
     if (!onDeleteRunnerToken) return;
     setRevokingTokenId(id);
+    setConfirmingRevokeId(null);
     setError(null);
     try {
       await onDeleteRunnerToken(id);
@@ -710,6 +743,488 @@ export function RunnersPanel({
     } catch {
       // Clipboard API unavailable in non-HTTPS/headless context
     }
+  };
+
+  /** Inline `Revoke` button with a quick confirm step (revoking disconnects live runners). */
+  const renderRevokeAction = (tok: RunnerTokenDto) => {
+    if (!onDeleteRunnerToken) return null;
+    if (confirmingRevokeId === tok.id) {
+      return (
+        <span className="inline-flex items-center gap-1.5">
+          <span className="text-[10px] text-rose-700 dark:text-rose-300">
+            Disconnects this runner immediately.
+          </span>
+          <button
+            type="button"
+            disabled={revokingTokenId === tok.id}
+            onClick={() => void handleRevokeToken(tok.id)}
+            className="inline-flex items-center gap-1 rounded-lg border border-rose-600/45 dark:border-rose-500/40 bg-rose-500/20 px-2 py-1 text-[11px] font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-500/30 disabled:opacity-50"
+          >
+            {revokingTokenId === tok.id ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <Trash2 className="h-3 w-3" />
+            )}
+            Confirm revoke
+          </button>
+          <button
+            type="button"
+            disabled={revokingTokenId === tok.id}
+            onClick={() => setConfirmingRevokeId(null)}
+            className="rounded-lg px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+          >
+            Cancel
+          </button>
+        </span>
+      );
+    }
+    return (
+      <button
+        type="button"
+        onClick={() => setConfirmingRevokeId(tok.id)}
+        className="inline-flex items-center gap-1 rounded-lg border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/20"
+      >
+        <Trash2 className="h-3 w-3" />
+        Revoke
+      </button>
+    );
+  };
+
+  /** Inline `Edit` button that expands the shared override editor for a token. */
+  const renderEditTokenAction = (tok: RunnerTokenDto) => {
+    if (!onUpdateRunnerToken || editingTokenId === tok.id) return null;
+    return (
+      <button
+        type="button"
+        onClick={() => startEditingLabels(tok)}
+        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+      >
+        <Tag className="h-3 w-3 text-indigo-700 dark:text-indigo-400" />
+        Edit
+      </button>
+    );
+  };
+
+  /** Configured token overrides (labels, priority, dedicated, workload mode) as badges. */
+  const renderTokenOverrideBadges = (tok: RunnerTokenDto) => {
+    const hasOverride = tok.labels !== null && tok.labels !== undefined;
+    const hasAnyOverride =
+      hasOverride ||
+      (tok.priority !== null && tok.priority !== undefined) ||
+      tok.dedicated === true ||
+      tok.dedicated === false ||
+      tok.agentExecution !== null && tok.agentExecution !== undefined;
+    return (
+      <>
+        {hasOverride && tok.labels!.length > 0 &&
+          tok.labels!.map((label) => (
+            <span
+              key={label}
+              className="rounded-md border border-indigo-600/35 dark:border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
+            >
+              {label}
+            </span>
+          ))}
+        {hasOverride && tok.labels!.length === 0 && (
+          <span className="rounded-md border border-amber-600/35 dark:border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-800 dark:text-amber-300">
+            No labels (override)
+          </span>
+        )}
+        {tok.priority !== null && tok.priority !== undefined && (
+          <span className="rounded-md border border-sky-600/35 dark:border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-700 dark:text-sky-300">
+            Priority {tok.priority}
+          </span>
+        )}
+        {tok.dedicated === true && (
+          <span className="rounded-md border border-amber-600/35 dark:border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-800 dark:text-amber-300">
+            Dedicated (label-only)
+          </span>
+        )}
+        {tok.dedicated === false && (
+          <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+            Dedicated: off
+          </span>
+        )}
+        {tok.agentExecution === false && (
+          <span
+            className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-700 dark:text-cyan-300"
+            title="Runners using this token are GPU-only: they host PolyStrata inference and never receive project agent turns"
+          >
+            GPU-only
+          </span>
+        )}
+        {tok.agentExecution === true && tok.gpuInference === true && (
+          <span className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-700 dark:text-cyan-300">
+            GPU + Projects
+          </span>
+        )}
+        {tok.agentExecution === true && tok.gpuInference === false && (
+          <span className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-700 dark:text-cyan-300">
+            Projects-only
+          </span>
+        )}
+        {tok.agentExecution === true &&
+          (tok.gpuInference === null || tok.gpuInference === undefined) && (
+            <span className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-700 dark:text-cyan-300">
+              Agent execution
+            </span>
+          )}
+        {!hasAnyOverride && (
+          <span className="text-[10px] text-[var(--text-muted)]">Uses runner .env labels</span>
+        )}
+      </>
+    );
+  };
+
+  /** Shared inline token-override editor (labels, priority, dedicated, workload mode). */
+  const renderTokenOverrideEditor = (tok: RunnerTokenDto) => {
+    if (editingTokenId !== tok.id) return null;
+    const isSavingLabels = savingLabelsId === tok.id;
+    return (
+      <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+        <div className="flex flex-wrap gap-1.5">
+          <input
+            type="text"
+            value={labelInput}
+            onChange={(e) => setLabelInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ',') {
+                e.preventDefault();
+                addDraftLabels(labelInput);
+              }
+            }}
+            placeholder="Add label (e.g. computer-use, windows)"
+            className="min-w-[180px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={!labelInput.trim()}
+            onClick={() => addDraftLabels(labelInput)}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] disabled:opacity-45"
+          >
+            <Plus className="h-3 w-3" />
+            Add
+          </button>
+        </div>
+
+        {draftLabels.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {draftLabels.map((label) => (
+              <span
+                key={label}
+                className="inline-flex items-center gap-1 rounded-md border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
+              >
+                {label}
+                <button
+                  type="button"
+                  aria-label={`Remove token label ${label}`}
+                  onClick={() =>
+                    setDraftLabels((prev) => prev.filter((item) => item !== label))
+                  }
+                  className="rounded p-0.5 hover:bg-indigo-500/25 hover:text-white"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+            Priority
+            <input
+              type="number"
+              min={0}
+              max={1000}
+              value={draftPriority}
+              onChange={(e) => setDraftPriority(e.target.value)}
+              placeholder={`${DEFAULT_POOLED_RUNNER_PRIORITY} pooled / ${DEFAULT_LOCAL_RUNNER_PRIORITY} local`}
+              className="w-[190px] rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+              title="Higher numbers are scheduled first. Empty = use the runner's default."
+            />
+          </label>
+          {draftPriority.trim() !== '' && (
+            <button
+              type="button"
+              onClick={() => setDraftPriority('')}
+              className="rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+              title="Clear priority override"
+            >
+              Reset
+            </button>
+          )}
+          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={draftDedicated}
+              onChange={(e) => setDraftDedicated(e.target.checked)}
+              className="accent-amber-500"
+            />
+            Dedicated (label-only)
+          </label>
+          <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+            Workload
+            <select
+              aria-label="Edit token workload mode"
+              value={draftWorkloadMode}
+              onChange={(e) => setDraftWorkloadMode(e.target.value as RunnerWorkloadMode)}
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+              title="Control whether runners using this token handle Projects, GPU inference, Both, or Auto-detect"
+            >
+              <option value="auto">Auto (inherit)</option>
+              <option value="projects">Projects only</option>
+              <option value="gpu">GPU inference only</option>
+              <option value="both">Both (GPU + Projects)</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1 text-[10px] text-[var(--text-muted)]">
+            <span>Quick add:</span>
+            {SUGGESTED_TOKEN_LABELS.filter((s) => !draftLabels.includes(s)).map((s) => (
+              <button
+                key={s}
+                type="button"
+                onClick={() => addDraftLabels(s)}
+                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:border-indigo-600/40 dark:hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
+              >
+                + {s}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={isSavingLabels}
+              onClick={() => resetTokenOverrides(tok)}
+              className="rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+              title="Clear all server overrides and inherit labels, priority & dedicated mode from runner .env"
+            >
+              Use .env
+            </button>
+            <button
+              type="button"
+              disabled={isSavingLabels}
+              onClick={() => setEditingTokenId(null)}
+              className="rounded-lg px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={isSavingLabels}
+              onClick={() => saveTokenOverrides(tok)}
+              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {isSavingLabels && <Loader2 className="h-3 w-3 animate-spin" />}
+              Save
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  /** Create Runner modal: machine name + workload mode, transitioning in place to the
+   *  one-time token & .env setup view once the token is issued. */
+  const renderCreateRunnerModal = () => {
+    if (!createModalVisible) return null;
+    return (
+      <div
+        className="fixed inset-0 z-[60] flex items-end justify-center bg-black/75 p-0 backdrop-blur-xs sm:items-center sm:p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label={revealedToken ? `Runner token for ${revealedToken.name}` : 'Create runner'}
+        onClick={() => {
+          if (!creatingToken) closeCreateModal();
+        }}
+      >
+        <div
+          className="flex max-h-[92dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl sm:rounded-2xl"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3 sm:px-5">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-700 dark:text-indigo-400">
+                {revealedToken ? (
+                  <KeyRound className="h-4 w-4" />
+                ) : (
+                  <Plus className="h-4 w-4" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <h3 className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                  {revealedToken ? `Runner token for "${revealedToken.name}"` : 'Create Runner'}
+                </h3>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {revealedToken
+                    ? 'Copy the token & .env now — the token is shown only once.'
+                    : 'Issue a per-machine token for a local .exe runner instead of sharing the cluster secret.'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (!creatingToken) closeCreateModal();
+              }}
+              aria-label="Close create runner modal"
+              disabled={creatingToken}
+              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] disabled:opacity-50"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 sm:p-5">
+            {error && (
+              <div className="flex items-center gap-2 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-400">
+                <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                <span>{error}</span>
+              </div>
+            )}
+
+            {revealedToken ? (
+              <div className="space-y-3 text-xs">
+                <div className="flex items-center gap-2 rounded-xl border border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/10 px-3 py-2 font-semibold text-emerald-700 dark:text-emerald-300">
+                  <Check className="h-3.5 w-3.5 shrink-0" />
+                  Token created for "{revealedToken.name}" — copy it now (shown once)
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <code className="flex-1 break-all rounded-lg border border-emerald-600/35 dark:border-emerald-500/25 bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)]">
+                    {revealedToken.token}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void copyText('token', revealedToken.token)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/35 dark:border-emerald-500/35 bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
+                  >
+                    {copiedField === 'token' ? (
+                      <Check className="h-3 w-3" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    {copiedField === 'token' ? 'Copied' : 'Copy token'}
+                  </button>
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] text-[var(--text-secondary)]">
+                      Sample <code className="font-mono">.env</code> next to{' '}
+                      <code className="font-mono">agentmesh-runner-win32-x64.exe</code>:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyText(
+                          'env',
+                          buildRunnerEnvSnippet({
+                            name: revealedToken.name,
+                            token: revealedToken.token,
+                            workloadMode: revealedToken.workloadMode,
+                          }),
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/35 dark:border-emerald-500/35 bg-[var(--bg-surface)] px-2 py-1 text-[10px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
+                    >
+                      {copiedField === 'env' ? (
+                        <Check className="h-3 w-3" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      {copiedField === 'env' ? 'Copied .env' : 'Copy .env'}
+                    </button>
+                  </div>
+                  <pre className="overflow-x-auto rounded-lg border border-emerald-600/35 dark:border-emerald-500/25 bg-[var(--bg-surface)] p-2 font-mono text-[10px] text-[var(--text-secondary)]">
+                    {buildRunnerEnvSnippet({
+                      name: revealedToken.name,
+                      token: revealedToken.token,
+                      workloadMode: revealedToken.workloadMode,
+                    })}
+                  </pre>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    On Windows, <code className="font-mono">agentmesh-runner-win32-x64.exe</code>{' '}
+                    automatically registers a logon auto-start task on first run (set{' '}
+                    <code className="font-mono">RUNNER_AUTO_START=false</code> or run{' '}
+                    <code className="font-mono">--uninstall-autostart</code> to disable) and
+                    connects Paused until you toggle Accepting work ON.
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <form
+                onSubmit={(e) => void handleCreateToken(e)}
+                className="space-y-3 text-xs"
+              >
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                    Machine name
+                  </span>
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newTokenName}
+                    onChange={(e) => setNewTokenName(e.target.value)}
+                    placeholder="e.g. win-godot-pc"
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                    Workload mode
+                  </span>
+                  <select
+                    aria-label="New runner workload mode"
+                    value={newTokenWorkload}
+                    onChange={(e) => setNewTokenWorkload(e.target.value as RunnerWorkloadMode)}
+                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-2 text-xs text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+                  >
+                    <option value="auto">Auto (detect GPU)</option>
+                    <option value="projects">Projects only</option>
+                    <option value="gpu">GPU inference only</option>
+                    <option value="both">Both (GPU + Projects)</option>
+                  </select>
+                </label>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  The token is shown once after creation. Revoking it immediately disconnects
+                  that runner.
+                </p>
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={creatingToken || !newTokenName.trim()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-45"
+                  >
+                    {creatingToken ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="h-3.5 w-3.5" />
+                    )}
+                    Create Runner
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+
+          {revealedToken && (
+            <div className="safe-bottom flex justify-end border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-3 sm:px-5">
+              <button
+                type="button"
+                onClick={closeCreateModal}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500"
+              >
+                <Check className="h-3.5 w-3.5" />
+                Done
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    );
   };
 
   return (
@@ -732,12 +1247,34 @@ export function RunnersPanel({
                   {bootingRunners.length} starting
                 </span>
               )}
+              {offlineTokens.length > 0 && (
+                <span
+                  className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)]"
+                  title="Local runner tokens issued but not currently connected"
+                >
+                  {offlineTokens.length} offline
+                </span>
+              )}
             </h3>
             <p className="text-xs text-[var(--text-secondary)]">
               Pooled cluster and local workstation runners. Local runners start paused until enabled.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {onCreateRunnerToken && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateModalOpen(true);
+                  setError(null);
+                }}
+                title="Issue a new local runner token for a machine that isn't connected yet"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+              >
+                <Plus className="h-3 w-3" />
+                Create Runner
+              </button>
+            )}
             {runners.some((r) => r.agentExecution !== false) && (
               <button
                 type="button"
@@ -845,7 +1382,7 @@ export function RunnersPanel({
           </div>
         )}
 
-        {runners.length === 0 && bootingRunners.length === 0 ? (
+        {runners.length === 0 && bootingRunners.length === 0 && offlineTokens.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-5 text-center text-xs text-[var(--text-muted)]">
             No runners connected. Start the cluster runner or connect a local runner to dispatch turns.
           </div>
@@ -853,6 +1390,9 @@ export function RunnersPanel({
           <div className="space-y-2">
             {runners.map((runner) => {
               const isLocal = runner.role === 'local';
+              const matchedToken = runner.authTokenId
+                ? tokenByName.get(runner.authTokenId) ?? null
+                : null;
               const busy = togglingId === runner.runnerId;
               const updateStatus = runner.updateStatus ?? null;
               const isUpdating =
@@ -927,7 +1467,15 @@ export function RunnersPanel({
                           Desktop Locked
                         </span>
                       )}
-                      {runner.authTokenId && (
+                      {matchedToken && (
+                        <span
+                          className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]"
+                          title={`Local runner token ${matchedToken.name}`}
+                        >
+                          {matchedToken.tokenPrefix}
+                        </span>
+                      )}
+                      {!matchedToken && runner.authTokenId && (
                         <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                           token:{runner.authTokenId}
                         </span>
@@ -1173,8 +1721,15 @@ export function RunnersPanel({
                         {runner.acceptingWork ? 'Accepting work' : 'Paused'}
                       </span>
                     )}
+                    {matchedToken && (
+                      <>
+                        {renderEditTokenAction(matchedToken)}
+                        {renderRevokeAction(matchedToken)}
+                      </>
+                    )}
                     </div>
                   </div>
+                  {matchedToken && renderTokenOverrideEditor(matchedToken)}
                   {clearResultById[runner.runnerId] && (
                     <ClearMemoryFeedback
                       result={clearResultById[runner.runnerId]!}
@@ -1191,417 +1746,61 @@ export function RunnersPanel({
                 </div>
               );
             })}
+            {offlineTokens.map((tok) => {
+              return (
+                <div
+                  key={`offline-token-${tok.id}`}
+                  className="space-y-2 rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)]/30 px-3.5 py-2.5 text-xs opacity-90"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <span
+                        className="inline-block h-2 w-2 shrink-0 rounded-full bg-[var(--text-muted)] opacity-60"
+                        title={
+                          tok.lastUsedAt
+                            ? 'Token issued but this runner is not connected'
+                            : 'Token issued but this runner has never connected'
+                        }
+                      />
+                      <Laptop className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                      <span className="font-semibold text-[var(--text-secondary)]">
+                        {tok.name}
+                      </span>
+                      <span className="rounded-full border border-indigo-600/30 dark:border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-indigo-700/80 dark:text-indigo-300/80">
+                        local
+                      </span>
+                      <span
+                        className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-muted)]"
+                        title="No online runner is currently using this token"
+                      >
+                        {tok.lastUsedAt ? 'Offline' : 'Never connected'}
+                      </span>
+                      <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                        {tok.tokenPrefix}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {renderEditTokenAction(tok)}
+                      {renderRevokeAction(tok)}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)]">
+                    <span>
+                      {tok.lastUsedAt
+                        ? `Last used ${formatRelativeTime(tok.lastUsedAt)}${tok.lastRunnerId ? ` by ${tok.lastRunnerId}` : ''}`
+                        : 'Never used'}
+                    </span>
+                    {renderTokenOverrideBadges(tok)}
+                  </div>
+                  {renderTokenOverrideEditor(tok)}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
 
-      {(onCreateRunnerToken || onDeleteRunnerToken || runnerTokens.length > 0 || revealedToken) && (
-        <div className="border-t border-[var(--border-subtle)] pt-3">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h4 className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                <KeyRound className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />
-                Local Runner Tokens
-              </h4>
-              <p className="text-[11px] text-[var(--text-muted)]">
-                Issue per-machine tokens for local <code className="font-mono">.exe</code> runners instead of sharing the cluster secret. Revoking immediately disconnects that runner.
-              </p>
-            </div>
-          </div>
-
-          {onCreateRunnerToken && (
-            <form
-              onSubmit={(e) => void handleCreateToken(e)}
-              className="mb-3 flex flex-wrap items-center gap-2 text-xs"
-            >
-              <input
-                type="text"
-                value={newTokenName}
-                onChange={(e) => setNewTokenName(e.target.value)}
-                placeholder="Machine name (e.g. win-godot-pc)"
-                className="min-w-[200px] flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
-              />
-              <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
-                <span>Workload</span>
-                <select
-                  aria-label="New runner workload mode"
-                  value={newTokenWorkload}
-                  onChange={(e) => setNewTokenWorkload(e.target.value as RunnerWorkloadMode)}
-                  className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
-                >
-                  <option value="auto">Auto (detect GPU)</option>
-                  <option value="projects">Projects only</option>
-                  <option value="gpu">GPU inference only</option>
-                  <option value="both">Both (GPU + Projects)</option>
-                </select>
-              </label>
-              <button
-                type="submit"
-                disabled={creatingToken || !newTokenName.trim()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-45"
-              >
-                {creatingToken ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Plus className="h-3.5 w-3.5" />
-                )}
-                Create Token
-              </button>
-            </form>
-          )}
-
-          {revealedToken && (
-            <div className="mb-3 space-y-2 rounded-xl border border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/10 p-3 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-emerald-700 dark:text-emerald-300">
-                  Token created for "{revealedToken.name}" — copy it now (shown once)
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setRevealedToken(null)}
-                  aria-label="Dismiss token"
-                  className="rounded p-0.5 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <code className="flex-1 break-all rounded-lg border border-emerald-600/35 dark:border-emerald-500/25 bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)]">
-                  {revealedToken.token}
-                </code>
-                <button
-                  type="button"
-                  onClick={() => void copyText('token', revealedToken.token)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/35 dark:border-emerald-500/35 bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
-                >
-                  {copiedField === 'token' ? (
-                    <Check className="h-3 w-3" />
-                  ) : (
-                    <Copy className="h-3 w-3" />
-                  )}
-                  {copiedField === 'token' ? 'Copied' : 'Copy token'}
-                </button>
-              </div>
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] text-emerald-700 dark:text-emerald-200/90">
-                    Sample <code className="font-mono">.env</code> next to{' '}
-                    <code className="font-mono">agentmesh-runner-win32-x64.exe</code>:
-                  </span>
-                  <button
-                    type="button"
-                      onClick={() =>
-                        void copyText(
-                          'env',
-                          buildRunnerEnvSnippet({
-                            name: revealedToken.name,
-                            token: revealedToken.token,
-                            workloadMode: revealedToken.workloadMode,
-                          }),
-                        )
-                      }
-                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/35 dark:border-emerald-500/35 bg-[var(--bg-surface)] px-2 py-1 text-[10px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
-                  >
-                    {copiedField === 'env' ? (
-                      <Check className="h-3 w-3" />
-                    ) : (
-                      <Copy className="h-3 w-3" />
-                    )}
-                    {copiedField === 'env' ? 'Copied .env' : 'Copy .env'}
-                  </button>
-                </div>
-                <pre className="overflow-x-auto rounded-lg border border-emerald-600/35 dark:border-emerald-500/25 bg-[var(--bg-surface)] p-2 font-mono text-[10px] text-[var(--text-secondary)]">
-                  {buildRunnerEnvSnippet({
-                    name: revealedToken.name,
-                    token: revealedToken.token,
-                    workloadMode: revealedToken.workloadMode,
-                  })}
-                </pre>
-                <p className="text-[11px] text-emerald-800/90 dark:text-emerald-200/80">
-                  On Windows, <code className="font-mono">agentmesh-runner-win32-x64.exe</code>{' '}
-                  automatically registers a logon auto-start task on first run (set{' '}
-                  <code className="font-mono">RUNNER_AUTO_START=false</code> or run{' '}
-                  <code className="font-mono">--uninstall-autostart</code> to disable) and
-                  connects Paused until you toggle Accepting work ON.
-                </p>
-              </div>
-            </div>
-          )}
-
-          {runnerTokens.length > 0 && (
-            <div className="space-y-1.5">
-              {runnerTokens.map((tok) => {
-                const isEditing = editingTokenId === tok.id;
-                const isSavingLabels = savingLabelsId === tok.id;
-                const hasOverride = tok.labels !== null && tok.labels !== undefined;
-                return (
-                  <div
-                    key={tok.id}
-                    className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3 py-2 text-xs"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        <span className="font-medium text-[var(--text-primary)]">{tok.name}</span>
-                        <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                          {tok.tokenPrefix}
-                        </span>
-                        <span className="text-[11px] text-[var(--text-muted)]">
-                          {tok.lastUsedAt
-                            ? `Last used ${formatRelativeTime(tok.lastUsedAt)}${tok.lastRunnerId ? ` by ${tok.lastRunnerId}` : ''}`
-                            : 'Never used'}
-                        </span>
-                        {hasOverride ? (
-                          <span className="inline-flex flex-wrap items-center gap-1">
-                            {tok.labels!.length > 0 ? (
-                              tok.labels!.map((label) => (
-                                <span
-                                  key={label}
-                                  className="rounded-md border border-indigo-600/35 dark:border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
-                                >
-                                  {label}
-                                </span>
-                              ))
-                            ) : (
-                              <span className="rounded-md border border-amber-600/35 dark:border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-800 dark:text-amber-300">
-                                No labels (override)
-                              </span>
-                            )}
-                          </span>
-                        ) : null}
-                        {tok.priority !== null && tok.priority !== undefined && (
-                          <span className="rounded-md border border-sky-600/35 dark:border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-700 dark:text-sky-300">
-                            Priority {tok.priority}
-                          </span>
-                        )}
-                        {tok.dedicated === true && (
-                          <span className="rounded-md border border-amber-600/35 dark:border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-800 dark:text-amber-300">
-                            Dedicated (label-only)
-                          </span>
-                        )}
-                        {tok.dedicated === false && (
-                          <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                            Dedicated: off
-                          </span>
-                        )}
-                        {tok.agentExecution === false && (
-                          <span
-                            className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-700 dark:text-cyan-300"
-                            title="Runners using this token are GPU-only: they host PolyStrata inference and never receive project agent turns"
-                          >
-                            GPU-only
-                          </span>
-                        )}
-                        {tok.agentExecution === true && tok.gpuInference === true && (
-                          <span className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-700 dark:text-cyan-300">
-                            GPU + Projects
-                          </span>
-                        )}
-                        {tok.agentExecution === true && tok.gpuInference === false && (
-                          <span className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-700 dark:text-cyan-300">
-                            Projects-only
-                          </span>
-                        )}
-                        {tok.agentExecution === true && (tok.gpuInference === null || tok.gpuInference === undefined) && (
-                          <span className="rounded-md border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-700 dark:text-cyan-300">
-                            Agent execution
-                          </span>
-                        )}
-                        {!hasOverride &&
-                          (tok.priority === null ||
-                            tok.priority === undefined) &&
-                          tok.dedicated !== true &&
-                          tok.dedicated !== false && (
-                            <span className="text-[10px] text-[var(--text-muted)]">
-                              Uses runner .env labels
-                            </span>
-                          )}
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        {onUpdateRunnerToken && !isEditing && (
-                          <button
-                            type="button"
-                            onClick={() => startEditingLabels(tok)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                          >
-                            <Tag className="h-3 w-3 text-indigo-700 dark:text-indigo-400" />
-                            Edit overrides
-                          </button>
-                        )}
-                        {onDeleteRunnerToken && (
-                          <button
-                            type="button"
-                            disabled={revokingTokenId === tok.id}
-                            onClick={() => void handleRevokeToken(tok.id)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-rose-600/35 dark:border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
-                          >
-                            {revokingTokenId === tok.id ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : (
-                              <Trash2 className="h-3 w-3" />
-                            )}
-                            Revoke
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {isEditing && (
-                      <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
-                        <div className="flex flex-wrap gap-1.5">
-                          <input
-                            type="text"
-                            value={labelInput}
-                            onChange={(e) => setLabelInput(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ',') {
-                                e.preventDefault();
-                                addDraftLabels(labelInput);
-                              }
-                            }}
-                            placeholder="Add label (e.g. computer-use, windows)"
-                            className="min-w-[180px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            disabled={!labelInput.trim()}
-                            onClick={() => addDraftLabels(labelInput)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] disabled:opacity-45"
-                          >
-                            <Plus className="h-3 w-3" />
-                            Add
-                          </button>
-                        </div>
-
-                        {draftLabels.length > 0 && (
-                          <div className="flex flex-wrap gap-1">
-                            {draftLabels.map((label) => (
-                              <span
-                                key={label}
-                                className="inline-flex items-center gap-1 rounded-md border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
-                              >
-                                {label}
-                                <button
-                                  type="button"
-                                  aria-label={`Remove token label ${label}`}
-                                  onClick={() =>
-                                    setDraftLabels((prev) => prev.filter((item) => item !== label))
-                                  }
-                                  className="rounded p-0.5 hover:bg-indigo-500/25 hover:text-white"
-                                >
-                                  <X className="h-2.5 w-2.5" />
-                                </button>
-                              </span>
-                            ))}
-                          </div>
-                        )}
-
-                        <div className="flex flex-wrap items-center gap-2.5">
-                          <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
-                            Priority
-                            <input
-                              type="number"
-                              min={0}
-                              max={1000}
-                              value={draftPriority}
-                              onChange={(e) => setDraftPriority(e.target.value)}
-                              placeholder={`${DEFAULT_POOLED_RUNNER_PRIORITY} pooled / ${DEFAULT_LOCAL_RUNNER_PRIORITY} local`}
-                              className="w-[190px] rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
-                              title="Higher numbers are scheduled first. Empty = use the runner's default."
-                            />
-                          </label>
-                          {draftPriority.trim() !== '' && (
-                            <button
-                              type="button"
-                              onClick={() => setDraftPriority('')}
-                              className="rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
-                              title="Clear priority override"
-                            >
-                              Reset
-                            </button>
-                          )}
-                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
-                            <input
-                              type="checkbox"
-                              checked={draftDedicated}
-                              onChange={(e) => setDraftDedicated(e.target.checked)}
-                              className="accent-amber-500"
-                            />
-                            Dedicated (label-only)
-                          </label>
-                          <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
-                            Workload
-                            <select
-                              aria-label="Edit token workload mode"
-                              value={draftWorkloadMode}
-                              onChange={(e) =>
-                                setDraftWorkloadMode(e.target.value as RunnerWorkloadMode)
-                              }
-                              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
-                              title="Control whether runners using this token handle Projects, GPU inference, Both, or Auto-detect"
-                            >
-                              <option value="auto">Auto (inherit)</option>
-                              <option value="projects">Projects only</option>
-                              <option value="gpu">GPU inference only</option>
-                              <option value="both">Both (GPU + Projects)</option>
-                            </select>
-                          </label>
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-1 text-[10px] text-[var(--text-muted)]">
-                            <span>Quick add:</span>
-                            {SUGGESTED_TOKEN_LABELS.filter((s) => !draftLabels.includes(s)).map(
-                              (s) => (
-                                <button
-                                  key={s}
-                                  type="button"
-                                  onClick={() => addDraftLabels(s)}
-                                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:border-indigo-600/40 dark:hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
-                                >
-                                  + {s}
-                                </button>
-                              ),
-                            )}
-                          </div>
-
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={isSavingLabels}
-                              onClick={() => resetTokenOverrides(tok)}
-                              className="rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-50"
-                              title="Clear all server overrides and inherit labels, priority & dedicated mode from runner .env"
-                            >
-                              Use .env
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isSavingLabels}
-                              onClick={() => setEditingTokenId(null)}
-                              className="rounded-lg px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
-                            >
-                              Cancel
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isSavingLabels}
-                              onClick={() => saveTokenOverrides(tok)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-                            >
-                              {isSavingLabels && <Loader2 className="h-3 w-3 animate-spin" />}
-                              Save
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
+      {renderCreateRunnerModal()}
     </section>
   );
 }
