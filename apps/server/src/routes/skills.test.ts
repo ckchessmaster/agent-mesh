@@ -1,7 +1,14 @@
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
-import type { HarvestedSkillCandidate, SkillAssetSyncPackage } from '@agentmesh/shared';
-import { InMemoryCustomSkillStore } from '../skills/custom-skill-store.js';
+import {
+  buildSkillAssetDirKey,
+  type HarvestedSkillCandidate,
+  type SkillAssetSyncPackage,
+} from '@agentmesh/shared';
+import {
+  DrizzleCustomSkillStore,
+  InMemoryCustomSkillStore,
+} from '../skills/custom-skill-store.js';
 import { InMemorySkillPackageStore } from '../skills/skill-package-store.js';
 import { RunnerUnavailableError } from '../runner/runner-hub.js';
 import { registerSkillRoutes } from './skills.js';
@@ -180,8 +187,159 @@ describe('npx skill package routes', () => {
     });
     expect(delRes.statusCode).toBe(200);
     expect(delRes.json().removedSkillCount).toBe(2);
-    expect(syncedEvents.at(-1)?.removeSlugs).toEqual(['modern-web-guidance']);
+    expect(syncedEvents.at(-1)?.removeSlugs).toEqual([
+      buildSkillAssetDirKey({ id: skillId, name: 'Modern Web Guidance' }),
+    ]);
     expect(await customSkillStore.list({ packageId: pkgId })).toHaveLength(0);
+
+    await app.close();
+  });
+
+  it('isolates companion asset keys across projects and rolls back partial package updates atomically', async () => {
+    const app = Fastify();
+    app.setErrorHandler((err, _req, reply) => {
+      if (err && typeof err === 'object' && 'statusCode' in err && typeof err.statusCode === 'number') {
+        return reply.code(err.statusCode).send({ error: 'error', message: String(err) });
+      }
+      throw err;
+    });
+
+    const customSkillStore = new InMemoryCustomSkillStore();
+    const skillPackageStore = new InMemorySkillPackageStore();
+    const syncedEvents: Array<{ packages: SkillAssetSyncPackage[]; removeSlugs?: string[] }> = [];
+    let currentCandidates: HarvestedSkillCandidate[] = [];
+
+    registerSkillRoutes(app, {
+      customSkillStore,
+      skillPackageStore,
+      runnerDispatcher: {
+        hasOnlineRunner: () => true,
+        hasPooledNpxRunner: () => true,
+        installNpxSkill: async () => ({
+          type: 'npx_skill_install_result',
+          requestId: 'req-atomic',
+          ok: true,
+          exitCode: 0,
+          stdout: '',
+          stderr: '',
+          skills: currentCandidates,
+        }),
+        syncSkillAssets: (params: {
+          packages: SkillAssetSyncPackage[];
+          removeSlugs?: string[];
+        }) => {
+          syncedEvents.push(params);
+          return 1;
+        },
+      } as never,
+    });
+
+    // Install identically named skill into two different projects
+    const commitA = await app.inject({
+      method: 'POST',
+      url: '/api/skills/npx/commit',
+      payload: {
+        command: 'npx modern-web-guidance@latest install',
+        projectId: 'proj-a',
+        selectedSkills: [makeCandidate()],
+      },
+    });
+    const commitB = await app.inject({
+      method: 'POST',
+      url: '/api/skills/npx/commit',
+      payload: {
+        command: 'npx modern-web-guidance@latest install',
+        projectId: 'proj-b',
+        selectedSkills: [makeCandidate()],
+      },
+    });
+    expect(commitA.statusCode).toBe(201);
+    expect(commitB.statusCode).toBe(201);
+
+    const skillA = commitA.json().skills[0];
+    const skillB = commitB.json().skills[0];
+    const keyA = buildSkillAssetDirKey(skillA);
+    const keyB = buildSkillAssetDirKey(skillB);
+    expect(keyA).not.toBe(keyB);
+    expect(syncedEvents[0]!.packages[0]!.slug).toBe(keyA);
+    expect(syncedEvents[1]!.packages[0]!.slug).toBe(keyB);
+
+    // Deleting project A's package only removes keyA, leaving project B's key untouched
+    const pkgAId: string = commitA.json().package.id;
+    const delA = await app.inject({
+      method: 'DELETE',
+      url: `/api/skills/packages/${pkgAId}`,
+    });
+    expect(delA.statusCode).toBe(200);
+    expect(syncedEvents.at(-1)?.removeSlugs).toEqual([keyA]);
+
+    // Add a conflicting manual skill in proj-b, then try updating pkgB with skill #1 modified + skill #2 conflicting
+    await customSkillStore.create({
+      name: 'Conflicting Skill',
+      projectId: 'proj-b',
+      content: 'manual skill',
+    });
+    const pkgBId: string = commitB.json().package.id;
+    const originalContent = (await customSkillStore.getById(skillB.id))!.content;
+    const originalLastInstalledAt = (await skillPackageStore.getById(pkgBId))!.lastInstalledAt;
+
+    currentCandidates = [
+      makeCandidate({ content: '# Should Be Rolled Back' }),
+      makeCandidate({
+        name: 'Conflicting Skill',
+        sourcePath: 'workspace/.agents/skills/conflicting/SKILL.md',
+        slug: 'conflicting-skill',
+        companionFiles: [],
+      }),
+    ];
+
+    const failUpdate = await app.inject({
+      method: 'POST',
+      url: `/api/skills/packages/${pkgBId}/update`,
+      payload: { pruneStale: true },
+    });
+    expect(failUpdate.statusCode).toBe(409);
+
+    // Verify atomicity: skill #1 must NOT have been modified and lastInstalledAt unchanged
+    expect((await customSkillStore.getById(skillB.id))!.content).toBe(originalContent);
+    expect((await skillPackageStore.getById(pkgBId))!.lastInstalledAt).toBe(
+      originalLastInstalledAt,
+    );
+
+    // Verify DrizzleCustomSkillStore wraps upsertPackageSkills inside db.transaction
+    let txCalls = 0;
+    const fakeDb = {
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
+        txCalls += 1;
+        const fakeTx = {
+          select: () => ({
+            from: () => ({
+              where: () => ({
+                orderBy: async () => [],
+              }),
+            }),
+          }),
+          insert: () => ({
+            values: () => ({
+              returning: async () => {
+                throw new Error('simulated db failure');
+              },
+            }),
+          }),
+        };
+        return fn(fakeTx);
+      },
+    };
+    const drizzleStore = new DrizzleCustomSkillStore(fakeDb as never);
+    await expect(
+      drizzleStore.upsertPackageSkills({
+        packageId: 'pkg-tx',
+        projectId: null,
+        defaultTriggerMode: 'auto',
+        candidates: [makeCandidate()],
+      }),
+    ).rejects.toThrow('simulated db failure');
+    expect(txCalls).toBe(1);
 
     await app.close();
   });

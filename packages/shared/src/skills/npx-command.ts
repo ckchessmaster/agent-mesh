@@ -413,6 +413,20 @@ export function slugifySkillName(name: string): string {
 }
 
 /**
+ * Builds a collision-free, filesystem-safe directory key under
+ * `$STATE_ROOT/.agents/skills/` for a custom skill's companion assets.
+ * Scoping by the skill's unique `id` prevents cross-project overwrites/deletions
+ * and collisions between distinct names that slugify identically.
+ */
+export function buildSkillAssetDirKey(skill: { id: string; name: string }): string {
+  const idPart = slugifySkillName(skill.id).slice(0, 56);
+  const maxNameLen = Math.max(1, 120 - idPart.length - 2);
+  const namePart =
+    slugifySkillName(skill.name).slice(0, maxNameLen).replace(/-+$/g, '') || 'skill';
+  return `${namePart}--${idPart}`;
+}
+
+/**
  * Checks whether a relative path is safe (no absolute paths, drive letters, or `..` traversal).
  */
 export function isSafeRelativeSkillPath(relativePath: string): boolean {

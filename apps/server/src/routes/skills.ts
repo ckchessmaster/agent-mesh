@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import {
   BUILTIN_AGENTMESH_SKILLS,
+  buildSkillAssetDirKey,
   CreateCustomSkillSchema,
   MAX_NPX_SKILL_COMMIT_BODY_BYTES,
   NpxCommandParseError,
   NpxSkillCommitRequestSchema,
   NpxSkillPreviewRequestSchema,
   parseNpxSkillCommand,
-  slugifySkillName,
   UpdateCustomSkillSchema,
   UpdateSkillPackageOptionsSchema,
   type CustomSkill,
@@ -49,7 +49,7 @@ function buildAssetSyncPackages(skills: readonly CustomSkill[]): SkillAssetSyncP
   for (const s of skills) {
     if (s.companionFiles && s.companionFiles.length > 0) {
       out.push({
-        slug: slugifySkillName(s.name),
+        slug: buildSkillAssetDirKey(s),
         files: s.companionFiles,
       });
     }
@@ -220,7 +220,7 @@ export function registerSkillRoutes(app: FastifyInstance, deps: SkillRoutesDeps)
       return reply.code(404).send({ error: 'not_found', message: 'Custom skill not found' });
     }
     if (existing?.companionFiles && existing.companionFiles.length > 0) {
-      broadcastSkillAssets([], [slugifySkillName(existing.name)]);
+      broadcastSkillAssets([], [buildSkillAssetDirKey(existing)]);
     }
     return { deleted: true };
   });
@@ -451,7 +451,7 @@ export function registerSkillRoutes(app: FastifyInstance, deps: SkillRoutesDeps)
 
     const removeSlugs = removedSkills
       .filter((s) => s.companionFiles && s.companionFiles.length > 0)
-      .map((s) => slugifySkillName(s.name));
+      .map((s) => buildSkillAssetDirKey(s));
     if (removeSlugs.length > 0) {
       broadcastSkillAssets([], removeSlugs);
     }

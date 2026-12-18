@@ -1,4 +1,4 @@
-import { matchProviderToStrataRunner, slugifySkillName } from '@agentmesh/shared';
+import { matchProviderToStrataRunner, buildSkillAssetDirKey } from '@agentmesh/shared';
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
 import websocket from '@fastify/websocket';
@@ -426,7 +426,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     const assetPackages = allSkills
       .filter((s) => s.companionFiles && s.companionFiles.length > 0)
       .map((s) => ({
-        slug: slugifySkillName(s.name),
+        slug: buildSkillAssetDirKey(s),
         files: s.companionFiles!,
       }));
     if (assetPackages.length > 0) {

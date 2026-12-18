@@ -4,6 +4,7 @@ import {
   CompanionFilesArraySchema,
 } from '../schemas/domain.js';
 import {
+  buildSkillAssetDirKey,
   decodeAndMeasureBase64Bytes,
   deriveNpxPackageName,
   isSafeRelativeSkillPath,
@@ -171,6 +172,21 @@ describe('slugifySkillName & isSafeRelativeSkillPath', () => {
   it('slugifies names into safe directory segments', () => {
     expect(slugifySkillName('Modern Web Guidance!')).toBe('modern-web-guidance');
     expect(slugifySkillName('   ')).toBe('skill');
+  });
+
+  it('builds collision-free asset directory keys scoped by skill id within 120 chars', () => {
+    const a = buildSkillAssetDirKey({ id: '11111111-1111-4111-8111-111111111111', name: 'Web Guide!' });
+    const b = buildSkillAssetDirKey({ id: '22222222-2222-4222-8222-222222222222', name: 'Web Guide?' });
+    expect(a).not.toBe(b);
+    expect(a).toBe('web-guide--11111111-1111-4111-8111-111111111111');
+    expect(b).toBe('web-guide--22222222-2222-4222-8222-222222222222');
+
+    const longKey = buildSkillAssetDirKey({
+      id: '33333333-3333-4333-8333-333333333333',
+      name: 'a'.repeat(200),
+    });
+    expect(longKey.length).toBeLessThanOrEqual(120);
+    expect(longKey.endsWith('--33333333-3333-4333-8333-333333333333')).toBe(true);
   });
 
   it('accepts safe relative paths and rejects traversal/absolute paths', () => {
