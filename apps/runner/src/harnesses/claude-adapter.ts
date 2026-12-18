@@ -122,9 +122,14 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       args.push('--dangerously-skip-permissions');
     } else {
       args.push('--permission-mode', 'plan');
-      allowedPlanTools = getPlanModeAllowedMcpServers(mcpConfig).map(
-        (name) => `mcp__${name}__*`,
-      );
+      // Plan Mode is read-only, but headless runs cannot answer permission prompts:
+      // always pre-approve web research tools alongside plan-safe MCP servers so
+      // WebFetch/WebSearch are not silently denied mid-turn.
+      allowedPlanTools = [
+        'WebFetch',
+        'WebSearch',
+        ...getPlanModeAllowedMcpServers(mcpConfig).map((name) => `mcp__${name}__*`),
+      ];
       if (allowedPlanTools.length > 0) {
         args.push('--allowedTools', ...allowedPlanTools);
       }
