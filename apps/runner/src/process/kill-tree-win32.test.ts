@@ -214,4 +214,137 @@ describe('win32 process tree management', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('resolves modern npm cmd-shim with IF EXIST "%dp0%\\node.exe" and sibling node.exe to the JS script', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-shim-npm-'));
+    try {
+      const siblingNode = path.join(tmpDir, 'node.exe');
+      await fs.writeFile(siblingNode, '', 'utf8');
+      const targetScript = path.join(tmpDir, 'node_modules', '@github', 'copilot', 'npm-loader.js');
+      await fs.mkdir(path.dirname(targetScript), { recursive: true });
+      await fs.writeFile(targetScript, 'console.log("ok");\n', 'utf8');
+
+      const shimPath = path.join(tmpDir, 'copilot.cmd');
+      await fs.writeFile(
+        shimPath,
+        [
+          '@ECHO off',
+          'GOTO start',
+          ':find_dp0',
+          'SET dp0=%~dp0',
+          'EXIT /b',
+          ':start',
+          'SETLOCAL',
+          'CALL :find_dp0',
+          '',
+          'IF EXIST "%dp0%\\node.exe" (',
+          '  SET "_prog=%dp0%\\node.exe"',
+          ') ELSE (',
+          '  SET "_prog=node"',
+          '  SET PATHEXT=%PATHEXT:;.JS;=;%',
+          ')',
+          '',
+          'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@github\\copilot\\npm-loader.js" %*',
+          '',
+        ].join('\r\n'),
+        'utf8',
+      );
+
+      const resolved = resolveWindowsNpmCmdShim(shimPath);
+      expect(resolved).toEqual({
+        command: siblingNode,
+        argsPrefix: [targetScript],
+      });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves legacy npm/pnpm .cmd shim with @IF EXIST "%~dp0\\node.exe" and sibling node.exe', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-shim-pnpm-'));
+    try {
+      const siblingNode = path.join(tmpDir, 'node.exe');
+      await fs.writeFile(siblingNode, '', 'utf8');
+      const targetScript = path.join(tmpDir, 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
+      await fs.mkdir(path.dirname(targetScript), { recursive: true });
+      await fs.writeFile(targetScript, 'console.log("ok");\n', 'utf8');
+
+      const shimPath = path.join(tmpDir, 'claude.cmd');
+      await fs.writeFile(
+        shimPath,
+        [
+          '@IF EXIST "%~dp0\\node.exe" (',
+          '  "%~dp0\\node.exe"  "%~dp0\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*',
+          ') ELSE (',
+          '  @SETLOCAL',
+          '  @SET PATHEXT=%PATHEXT:;.JS;=;%',
+          '  node  "%~dp0\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*',
+          ')',
+          '',
+        ].join('\r\n'),
+        'utf8',
+      );
+
+      const resolved = resolveWindowsNpmCmdShim(shimPath);
+      expect(resolved).toEqual({
+        command: siblingNode,
+        argsPrefix: [targetScript],
+      });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves genuine native .exe .cmd shims directly', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-shim-exe-'));
+    try {
+      const toolExe = path.join(tmpDir, 'bin', 'tool.exe');
+      await fs.mkdir(path.dirname(toolExe), { recursive: true });
+      await fs.writeFile(toolExe, '', 'utf8');
+
+      const shimPath = path.join(tmpDir, 'tool.cmd');
+      await fs.writeFile(
+        shimPath,
+        `@ECHO off\r\n"%~dp0\\bin\\tool.exe" %*\r\n`,
+        'utf8',
+      );
+
+      const resolved = resolveWindowsNpmCmdShim(shimPath);
+      expect(resolved).toEqual({
+        command: toolExe,
+        argsPrefix: [],
+      });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns null for custom batch shims referencing node.exe without a JS target', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-shim-fallback-'));
+    try {
+      const siblingNode = path.join(tmpDir, 'node.exe');
+      await fs.writeFile(siblingNode, '', 'utf8');
+
+      const shimPath = path.join(tmpDir, 'custom.cmd');
+      await fs.writeFile(
+        shimPath,
+        [
+          '@ECHO off',
+          'IF EXIST "%dp0%\\node.exe" (',
+          '  "%dp0%\\node.exe" %*',
+          ')',
+          '',
+        ].join('\r\n'),
+        'utf8',
+      );
+
+      expect(resolveWindowsNpmCmdShim(shimPath)).toBeNull();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
