@@ -6,6 +6,7 @@ import {
   findExecutableInPath,
   isBinaryInAllowSet,
 } from '../process/path-resolver.js';
+import { describeFetchError } from '../utils/fetch-error.js';
 
 export interface CustomEndpointProbeResult {
   reachable: boolean;
@@ -46,6 +47,43 @@ export function buildModelsProbeUrl(baseUrl: string): string {
     return `${trimmed}/models`;
   }
   return `${trimmed}/v1/models`;
+}
+
+const PROBE_ERROR_DETAIL_MAX_CHARS = 240;
+
+/**
+ * Extracts a bounded error summary from a non-2xx probe response body: the
+ * `error.message` field for OpenAI/Anthropic-style JSON errors (e.g. a Strata
+ * proxy 502 carrying `ECONNREFUSED 127.0.0.1:8080`), or a plain-text snippet
+ * fallback. Returns `null` when the body is empty or unreadable.
+ */
+async function extractProbeErrorDetail(response: Response): Promise<string | null> {
+  try {
+    const text = (await response.text()).trim();
+    if (!text) return null;
+    try {
+      const parsed = JSON.parse(text) as {
+        error?: { message?: unknown } | string | undefined;
+        message?: unknown;
+      };
+      const message =
+        typeof parsed?.error === 'string'
+          ? parsed.error
+          : typeof parsed?.error?.message === 'string'
+            ? parsed.error.message
+            : typeof parsed?.message === 'string'
+              ? parsed.message
+              : null;
+      if (message && message.trim()) {
+        return message.trim().slice(0, PROBE_ERROR_DETAIL_MAX_CHARS);
+      }
+    } catch {
+      // Non-JSON body: fall through to the plain-text snippet.
+    }
+    return text.slice(0, PROBE_ERROR_DETAIL_MAX_CHARS);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -128,21 +166,24 @@ export async function probeCustomEndpoint(
       };
     }
 
+    // Surface the upstream error body (e.g. a Strata proxy 502 carrying the
+    // real loopback failure) instead of a bare status code.
+    const errorDetail = await extractProbeErrorDetail(response);
     return {
       reachable: false,
       healthState: 'cooldown',
       httpStatus: response.status,
       cooldownSeconds: 45,
-      detail: `Custom endpoint returned HTTP ${response.status} (${targetUrl})`,
+      detail:
+        `Custom endpoint returned HTTP ${response.status} (${targetUrl})` +
+        (errorDetail ? `: ${errorDetail}` : ''),
       probedUrl: targetUrl,
       checkedAt,
     };
   } catch (err) {
     lastError = timedOut
       ? `timed out after ${timeoutMs}ms`
-      : err instanceof Error
-        ? err.message
-        : String(err);
+      : describeFetchError(err);
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener('abort', onParentAbort);

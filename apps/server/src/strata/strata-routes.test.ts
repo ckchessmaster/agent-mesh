@@ -1,5 +1,7 @@
+import { randomBytes } from 'node:crypto';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { InMemoryProviderAccountStore } from '../routing/provider-store.js';
 import { createStrataProxyToken } from './strata-proxy-token.js';
 import { registerStrataRoutes } from './strata-routes.js';
 import { StrataTelemetryStore } from './strata-telemetry-store.js';
@@ -324,5 +326,317 @@ describe('registerStrataRoutes proxy HTTP lifecycle', () => {
     unsub();
     expect(received).toHaveLength(1);
     expect((received[0] as { type: string }).type).toBe('job_progress');
+  });
+});
+
+describe('registerStrataRoutes provider auto-disable sync', () => {
+  const servers: Array<ReturnType<typeof Fastify>> = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      const srv = servers.pop();
+      if (srv) {
+        await srv.close();
+      }
+    }
+  });
+
+  const seedProvider = async (
+    store: InMemoryProviderAccountStore,
+    overrides: {
+      id: string;
+      modelId?: string;
+      strataInstanceId?: string | null;
+      enabled?: boolean;
+    },
+  ) =>
+    store.create({
+      id: overrides.id,
+      name: overrides.id,
+      kind: 'strata',
+      harnessType: 'claude',
+      modelId: overrides.modelId ?? 'qwen4-35b',
+      commandPrefix: [],
+      strataRunnerId: 'beeline-laptop',
+      strataInstanceId: overrides.strataInstanceId ?? null,
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: overrides.enabled ?? true,
+    });
+
+  it('does not persistently disable providers when auto-start is toggled off, and re-enables them when toggled back on', async () => {
+    const app = Fastify();
+    servers.push(app);
+    const providerStore = new InMemoryProviderAccountStore(randomBytes(32));
+    const target = await seedProvider(providerStore, { id: 'strata-beeline' });
+    const otherInstance = await seedProvider(providerStore, {
+      id: 'strata-gpu-a',
+      strataInstanceId: 'gpu-a',
+    });
+
+    const mockRunnerHub = {
+      listStrataInstances: () => [],
+      setStrataTelemetryViewers: vi.fn(),
+      strataHttpRequest: vi.fn(),
+      updateStrataConfig: vi.fn(async () => ({
+        ok: true,
+        runner: { runnerId: 'beeline-laptop', hostname: 'DESKTOP-DL0S000' },
+        strata: { state: 'stopped', installed: true, autoStartEnabled: false },
+      })),
+    };
+
+    registerStrataRoutes(app, {
+      runnerHub: mockRunnerHub as never,
+      telemetryStore: new StrataTelemetryStore(),
+      proxyTokenSecret: 'test-strata-proxy-secret-32-bytes!',
+      providerStore,
+    });
+
+    // Toggling auto-start OFF must NOT persistently disable providers:
+    // runtime state is transient and the routing guard skips stopped
+    // instances dynamically.
+    const offRes = await app.inject({
+      method: 'PUT',
+      url: '/api/strata/beeline-laptop/default/config',
+      payload: { autoStartEnabled: false },
+    });
+    expect(offRes.statusCode).toBe(200);
+    expect((await providerStore.getById(target.id))?.enabled).toBe(true);
+    expect((await providerStore.getById(otherInstance.id))?.enabled).toBe(true);
+
+    // Toggling auto-start back ON re-enables providers left disabled
+    // (e.g. by an older deployment) for this instance only.
+    await providerStore.update(target.id, { enabled: false });
+    const onRes = await app.inject({
+      method: 'PUT',
+      url: '/api/strata/beeline-laptop/default/config',
+      payload: { autoStartEnabled: true },
+    });
+    expect(onRes.statusCode).toBe(200);
+    const reenabled = await providerStore.getById(target.id);
+    expect(reenabled?.enabled).toBe(true);
+    expect((await providerStore.getById(otherInstance.id))?.enabled).toBe(true);
+  });
+
+  it('re-enables matching providers when a stopped instance is manually started via control', async () => {
+    const app = Fastify();
+    servers.push(app);
+    const providerStore = new InMemoryProviderAccountStore(randomBytes(32));
+    const target = await seedProvider(providerStore, { id: 'strata-beeline', enabled: false });
+    const otherInstance = await seedProvider(providerStore, {
+      id: 'strata-gpu-a',
+      strataInstanceId: 'gpu-a',
+      enabled: false,
+    });
+
+    const mockRunnerHub = {
+      listStrataInstances: () => [],
+      setStrataTelemetryViewers: vi.fn(),
+      strataHttpRequest: vi.fn(),
+      controlStrata: vi.fn(async () => ({
+        ok: true,
+        runner: { runnerId: 'beeline-laptop', hostname: 'DESKTOP-DL0S000' },
+        strata: { state: 'running', installed: true, autoStartEnabled: false },
+      })),
+    };
+
+    registerStrataRoutes(app, {
+      runnerHub: mockRunnerHub as never,
+      telemetryStore: new StrataTelemetryStore(),
+      proxyTokenSecret: 'test-strata-proxy-secret-32-bytes!',
+      providerStore,
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/strata/beeline-laptop/default/control',
+      payload: { action: 'start' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().ok).toBe(true);
+    // The manually started instance can serve turns again.
+    expect((await providerStore.getById(target.id))?.enabled).toBe(true);
+    // Providers on other instances stay disabled.
+    expect((await providerStore.getById(otherInstance.id))?.enabled).toBe(false);
+  });
+
+  it('does not re-enable providers when the control start action fails', async () => {
+    const app = Fastify();
+    servers.push(app);
+    const providerStore = new InMemoryProviderAccountStore(randomBytes(32));
+    const target = await seedProvider(providerStore, { id: 'strata-beeline', enabled: false });
+
+    const mockRunnerHub = {
+      listStrataInstances: () => [],
+      setStrataTelemetryViewers: vi.fn(),
+      strataHttpRequest: vi.fn(),
+      controlStrata: vi.fn(async () => ({
+        ok: false,
+        runner: { runnerId: 'beeline-laptop', hostname: 'DESKTOP-DL0S000' },
+        strata: { state: 'stopped', installed: true, autoStartEnabled: false },
+        error: 'start failed',
+      })),
+    };
+
+    registerStrataRoutes(app, {
+      runnerHub: mockRunnerHub as never,
+      telemetryStore: new StrataTelemetryStore(),
+      proxyTokenSecret: 'test-strata-proxy-secret-32-bytes!',
+      providerStore,
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/strata/beeline-laptop/default/control',
+      payload: { action: 'start' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().ok).toBe(false);
+    expect((await providerStore.getById(target.id))?.enabled).toBe(false);
+  });
+
+  it('does not touch provider config sync when autoStartEnabled is not part of the update', async () => {
+    const app = Fastify();
+    servers.push(app);
+    const providerStore = new InMemoryProviderAccountStore(randomBytes(32));
+    const target = await seedProvider(providerStore, { id: 'strata-beeline' });
+
+    const mockRunnerHub = {
+      listStrataInstances: () => [],
+      setStrataTelemetryViewers: vi.fn(),
+      strataHttpRequest: vi.fn(),
+      updateStrataConfig: vi.fn(async () => ({
+        ok: true,
+        runner: { runnerId: 'beeline-laptop', hostname: 'DESKTOP-DL0S000' },
+        strata: { state: 'running', installed: true, autoStartEnabled: true },
+      })),
+    };
+
+    registerStrataRoutes(app, {
+      runnerHub: mockRunnerHub as never,
+      telemetryStore: new StrataTelemetryStore(),
+      proxyTokenSecret: 'test-strata-proxy-secret-32-bytes!',
+      providerStore,
+    });
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/strata/beeline-laptop/default/config',
+      payload: { idleStopMinutes: 15 },
+    });
+    expect(res.statusCode).toBe(200);
+    expect((await providerStore.getById(target.id))?.enabled).toBe(true);
+  });
+
+  it('auto-disables providers pinned to a removed Strata model', async () => {
+    const app = Fastify();
+    servers.push(app);
+    const providerStore = new InMemoryProviderAccountStore(randomBytes(32));
+    const qwen = await seedProvider(providerStore, { id: 'strata-qwen', modelId: 'qwen4-35b' });
+    const llama = await seedProvider(providerStore, { id: 'strata-llama', modelId: 'llama3-70b' });
+
+    const mockRunnerHub = {
+      listStrataInstances: () => [],
+      setStrataTelemetryViewers: vi.fn(),
+      strataHttpRequest: vi.fn(),
+      removeStrataModel: vi.fn(async () => ({
+        type: 'strata_job_action_result' as const,
+        requestId: 'rm-1',
+        runnerId: 'beeline-laptop',
+        instanceId: 'default',
+        ok: true,
+      })),
+    };
+
+    registerStrataRoutes(app, {
+      runnerHub: mockRunnerHub as never,
+      telemetryStore: new StrataTelemetryStore(),
+      proxyTokenSecret: 'test-strata-proxy-secret-32-bytes!',
+      providerStore,
+    });
+
+    const res = await app.inject({
+      method: 'DELETE',
+      url: '/api/strata/beeline-laptop/default/models/qwen4-35b',
+    });
+    expect(res.statusCode).toBe(200);
+    expect((await providerStore.getById(qwen.id))?.enabled).toBe(false);
+    expect((await providerStore.getById(llama.id))?.enabled).toBe(true);
+  });
+});
+
+describe('registerStrataRoutes proxy 502 diagnostics', () => {
+  const servers: Array<ReturnType<typeof Fastify>> = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      const srv = servers.pop();
+      if (srv) {
+        await srv.close();
+      }
+    }
+  });
+
+  it('logs strata_proxy_upstream_error with the runner-side error when the tunnel fails', async () => {
+    const warnLines: Array<Record<string, unknown>> = [];
+    const app = Fastify({
+      logger: {
+        level: 'warn',
+        stream: {
+          write: (line: string) => {
+            try {
+              warnLines.push(JSON.parse(line) as Record<string, unknown>);
+            } catch {
+              // non-JSON log lines are irrelevant here
+            }
+          },
+        },
+      },
+    });
+    servers.push(app);
+
+    const upstreamError =
+      'Strata loopback request failed (http://127.0.0.1:8080/v1/models): fetch failed (ECONNREFUSED 127.0.0.1:8080)';
+    const mockRunnerHub = {
+      listStrataInstances: () => [],
+      setStrataTelemetryViewers: vi.fn(),
+      strataHttpRequest: vi.fn((params: {
+        onEnd: (result: { durationMs: number; error?: string | null }) => void;
+      }) => {
+        params.onEnd({ durationMs: 17, error: upstreamError });
+        return { abort: () => {} };
+      }),
+    };
+
+    registerStrataRoutes(app, {
+      runnerHub: mockRunnerHub as never,
+      telemetryStore: new StrataTelemetryStore(),
+      proxyTokenSecret: 'test-strata-proxy-secret-32-bytes!',
+    });
+
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    const token = createStrataProxyToken('test-strata-proxy-secret-32-bytes!', {
+      runnerId: 'Beeline Laptop',
+      instanceId: 'default',
+      sessionId: 'sess-1',
+      turnId: 'turn-1',
+    });
+
+    const response = await fetch(`${address}/api/strata/proxy/Beeline%20Laptop/default/v1/models`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(response.status).toBe(502);
+    const body = (await response.json()) as { error: { message: string } };
+    expect(body.error.message).toContain('ECONNREFUSED');
+
+    expect(warnLines).toContainEqual(
+      expect.objectContaining({
+        event: 'strata_proxy_upstream_error',
+        runnerId: 'Beeline Laptop',
+        instanceId: 'default',
+        method: 'GET',
+        error: upstreamError,
+      }),
+    );
   });
 });

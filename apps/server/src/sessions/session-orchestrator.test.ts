@@ -4799,6 +4799,182 @@ describe('Per-provider max concurrency (queueing, spillover, cancellation)', () 
 
     await app.close();
   });
+
+  it('skips strata providers whose instance is stopped with auto-start off (routing guard, no cooldown loop)', async () => {
+    const mockRunner = new MockRunnerDispatcher();
+    const baseStrata = {
+      installed: true,
+      managed: true,
+      gpuEligible: true,
+      state: 'stopped' as const,
+      preset: null,
+      availablePresets: [],
+      expectedAccess: 'local' as const,
+      configuredAccess: 'local' as const,
+      port: 8080,
+      lanAddresses: [],
+      endpoints: ['http://127.0.0.1:8080'],
+      bindStatus: 'loopback_only' as const,
+      bindOk: true,
+      listenAddresses: ['127.0.0.1:8080'],
+      healthOk: false,
+      modelsOk: false,
+      modelId: 'qwen36',
+      availableModels: ['qwen36'],
+      installedModels: [
+        { id: 'qwen36', configName: 'strata-qwen36.json', vision: false, ready: true, active: false, missingFiles: [] },
+      ],
+      contextTokens: 131072,
+      expectedContextTokens: 131072,
+      freeMemoryMb: 32000,
+      firewallRuleOk: null,
+      autoStartEnabled: false,
+      idleStopMinutes: 15,
+      warnings: [],
+      lastError: null,
+      checkedAt: new Date().toISOString(),
+    };
+
+    let currentStrata: typeof baseStrata & { state: string } = { ...baseStrata };
+    const controlCalls: Array<{ action: string; model?: string }> = [];
+
+    mockRunner.findStrataRunnerForInstance = (runnerId, instanceId) => {
+      if (runnerId === 'beeline-laptop' && instanceId === 'default') {
+        return {
+          runnerId: 'beeline-laptop',
+          hostname: 'DESKTOP-DL0S000',
+          platform: 'win32',
+          version: '3.23.12',
+          role: 'local',
+          labels: [],
+          priority: 10,
+          dedicated: false,
+          acceptingWork: true,
+          capabilities: [],
+          activeTurnIds: [],
+          connectedAt: baseStrata.checkedAt,
+          lastHeartbeatAt: baseStrata.checkedAt,
+          strata: currentStrata,
+          strataInstances: [{ ...currentStrata, instanceId: 'default' }],
+        } as ReturnType<NonNullable<typeof mockRunner.findStrataRunnerForInstance>>;
+      }
+      return null;
+    };
+    mockRunner.controlStrata = async ({ action, model }) => {
+      controlCalls.push({ action, model });
+      currentStrata = { ...currentStrata, state: 'running', bindOk: true, healthOk: true, modelsOk: true };
+      return {
+        ok: true,
+        runner: mockRunner.findStrataRunnerForInstance!('beeline-laptop', 'default')!,
+        strata: currentStrata,
+        error: null,
+        durationMs: 10,
+      } as Awaited<ReturnType<NonNullable<typeof mockRunner.controlStrata>>>;
+    };
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+      startShipPoller: false,
+      logger: false,
+    });
+    await app.ready();
+    const headers = { authorization: 'Bearer test-api-key' };
+
+    const repo = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/repos',
+        headers,
+        payload: { name: 'guard-app', cloneUrl: 'https://github.com/acme/guard-app.git' },
+      })
+    ).json().repo as { id: string };
+
+    await app.ctx.providerStore.create({
+      id: 'cloud-sonnet',
+      name: 'Cloud Sonnet',
+      kind: 'openrouter',
+      harnessType: 'claude',
+      modelId: 'anthropic/claude-sonnet-4.5',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+    await app.ctx.providerStore.create({
+      id: 'strata-beeline',
+      name: 'Strata Beeline Laptop',
+      kind: 'strata',
+      harnessType: 'claude',
+      modelId: 'qwen36',
+      strataRunnerId: 'beeline-laptop',
+      strataInstanceId: 'default',
+      fallbackProviderId: 'cloud-sonnet',
+      scheduleJson: [],
+      quotaConfigJson: {},
+      enabled: true,
+    });
+    await app.ctx.policyStore.updateDefault({
+      modeDefaults: { plan: 'high', chat: 'medium' },
+      tiers: {
+        high: [{ providerId: 'cloud-sonnet' }],
+        medium: [{ providerId: 'strata-beeline' }, { providerId: 'cloud-sonnet' }],
+        low: [{ providerId: 'cloud-sonnet' }],
+      },
+      failoverConfig: { allowCrossTierFallback: true, maxFailoverHops: 3 },
+    });
+
+    // 1. Stopped + auto-start OFF -> router skips strata-beeline with an
+    // explicit reason and dispatches to cloud-sonnet without ever calling
+    // controlStrata or putting strata-beeline into a 502 cooldown.
+    const s1 = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: { repoId: repo.id, title: 'Guard Stopped', mode: 'autopilot', phase: 'chat' },
+      })
+    ).json().session.id as string;
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${s1}/messages`,
+      headers,
+      payload: { content: 'Should fail over to cloud' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(s1);
+
+    expect(controlCalls).toEqual([]);
+    expect(mockRunner.dispatches.map((d) => d.input.accountId)).toEqual(['cloud-sonnet']);
+    const beeline = await app.ctx.providerStore.getById('strata-beeline');
+    expect(beeline?.enabled).toBe(true);
+    expect(beeline?.healthState).toBe('healthy');
+    expect(beeline?.cooldownUntil).toBeNull();
+
+    // 2. Auto-start turned back ON -> the same provider is dispatched after
+    // an auto-start (providers recover without manual re-enabling).
+    controlCalls.length = 0;
+    mockRunner.dispatches.length = 0;
+    currentStrata = { ...baseStrata, autoStartEnabled: true };
+    const s2 = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: { repoId: repo.id, title: 'Guard AutoStart', mode: 'autopilot', phase: 'chat' },
+      })
+    ).json().session.id as string;
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${s2}/messages`,
+      headers,
+      payload: { content: 'Should wake strata' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(s2);
+
+    expect(controlCalls).toEqual([{ action: 'start', model: 'qwen36' }]);
+    expect(mockRunner.dispatches.map((d) => d.input.accountId)).toEqual(['strata-beeline']);
+
+    await app.close();
+  });
 });
 
 describe('Manual cancel lifecycle (no failover, queue clearing, send-now)', () => {

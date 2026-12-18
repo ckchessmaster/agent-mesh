@@ -1,5 +1,8 @@
 import type { ServerStrataHttpRequestMessage, StrataRequestRecord } from '@agentmesh/shared';
+import { describeFetchError } from '../utils/fetch-error.js';
 import type { StrataFleetManager } from './strata-fleet.js';
+
+export { describeFetchError };
 
 const DEFAULT_CHUNK_SIZE_BYTES = 32 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10 * 60_000;
@@ -158,15 +161,22 @@ export class StrataProxyHandler {
 
     const body = message.bodyBase64 ? Buffer.from(message.bodyBase64, 'base64') : undefined;
 
-    let response: Response;
+    const targetUrl = `http://127.0.0.1:${endpoint.port}${path}`;
     try {
+      let response: Response;
       try {
-        response = await this.fetchImpl(`http://127.0.0.1:${endpoint.port}${path}`, {
+        response = await this.fetchImpl(targetUrl, {
           method,
           headers,
           ...(body ? { body } : {}),
           signal: controller.signal,
         });
+      } catch (err) {
+        // Surface the real loopback failure (e.g. ECONNREFUSED when Strata is
+        // stopped) instead of the bare "fetch failed" message.
+        throw new Error(
+          `Strata loopback request failed (${targetUrl}): ${describeFetchError(err)}`,
+        );
       } finally {
         clearTimeout(timeout);
       }

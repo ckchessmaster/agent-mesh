@@ -669,10 +669,14 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     runnerHub,
     telemetryStore: strataTelemetryStore,
     proxyTokenSecret: config.masterEncryptionKey,
+    providerStore,
+    quotaHealth,
   });
   registerRunnerTokenRoutes(app, {
     runnerTokenStore,
     runnerHub,
+    providerStore,
+    quotaHealth,
   });
   registerAuthVaultRoutes(app, {
     cliAuthVaultStore,
@@ -681,6 +685,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   registerCompanionRoutes(app, {
     companionStore,
     providerStore,
+    quotaHealth,
     runnerHub,
   });
   registerProviderRoutes(app, {

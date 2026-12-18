@@ -160,4 +160,52 @@ describe('StrataProxyHandler', () => {
       outputTokens: 11,
     });
   });
+
+  it('surfaces the loopback target URL and fetch cause (ECONNREFUSED) when Strata is down', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const fetchImpl = vi.fn(async () => {
+      const cause = new Error('connect ECONNREFUSED 127.0.0.1:8080') as Error & {
+        code: string;
+        address: string;
+        port: number;
+      };
+      cause.code = 'ECONNREFUSED';
+      cause.address = '127.0.0.1';
+      cause.port = 8080;
+      throw Object.assign(new TypeError('fetch failed'), { cause });
+    });
+
+    const handler = new StrataProxyHandler({
+      fleet: {
+        resolveLocalEndpoint: async () => ({ port: 8080, apiKey: null }),
+      },
+      runnerId: 'beeline-laptop',
+      send: (msg) => sent.push(msg),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+
+    await handler.handleRequest({
+      type: 'strata_http_request',
+      requestId: 'req-econnrefused',
+      instanceId: 'default',
+      method: 'GET',
+      path: '/v1/models',
+      headers: {},
+    });
+
+    await vi.waitFor(() => {
+      expect(sent.some((m) => m.type === 'strata_http_response_end')).toBe(true);
+    });
+    expect(handler.activeRequestCount).toBe(0);
+
+    const end = sent.find((m) => m.type === 'strata_http_response_end') as {
+      error: string;
+      record?: unknown;
+    };
+    expect(end.record).toBeUndefined();
+    expect(end.error).toContain('Strata loopback request failed');
+    expect(end.error).toContain('http://127.0.0.1:8080/v1/models');
+    expect(end.error).toContain('fetch failed');
+    expect(end.error).toContain('ECONNREFUSED 127.0.0.1:8080');
+  });
 });

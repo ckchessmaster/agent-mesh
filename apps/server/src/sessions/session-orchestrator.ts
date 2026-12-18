@@ -1822,6 +1822,71 @@ export class SessionOrchestrator {
       return ids;
     };
 
+    /**
+     * Strata providers whose target instance cannot serve inference right now
+     * (runner offline, Strata not installed, instance error/misconfigured, or
+     * stopped without auto-start). The router skips these with an explicit
+     * reason instead of dispatching a turn that would 502-loop; providers are
+     * NOT permanently disabled, so sleeping laptops and temporarily stopped
+     * instances recover automatically.
+     */
+    const computeUnavailableStrataProviderReasons = (
+      providerList: readonly ProviderAccountDto[],
+    ): Map<string, string> => {
+      const reasons = new Map<string, string>();
+      for (const candidate of providerList) {
+        if (!candidate.enabled || candidate.healthState === 'disabled') {
+          continue;
+        }
+        if (candidate.kind !== 'strata') {
+          continue;
+        }
+        const resolved = resolveStrataInstanceStatus(candidate);
+        if (!resolved) {
+          reasons.set(candidate.id, 'strata_runner_offline');
+          continue;
+        }
+        const status = resolved.status;
+        if (!status.installed) {
+          reasons.set(candidate.id, 'strata_not_installed');
+          continue;
+        }
+        if (status.state === 'error' || status.state === 'misconfigured') {
+          reasons.set(candidate.id, `strata_instance_${status.state}`);
+          continue;
+        }
+        if (status.state === 'running') {
+          continue;
+        }
+        // Transient lifecycle states cannot serve inference yet regardless of
+        // the auto-start setting; label them as such instead of implying
+        // auto-start is disabled.
+        const transientStates = new Set([
+          'bootstrapping',
+          'installing_model',
+          'switching_model',
+          'stopping',
+        ]);
+        if (transientStates.has(status.state)) {
+          reasons.set(candidate.id, `strata_${status.state}_in_progress`);
+          continue;
+        }
+        const autoStartableStates = new Set(['stopped', 'starting', 'unloaded']);
+        if (
+          !status.autoStartEnabled ||
+          !autoStartableStates.has(status.state)
+        ) {
+          reasons.set(
+            candidate.id,
+            !status.autoStartEnabled && autoStartableStates.has(status.state)
+              ? `strata_${status.state}_autostart_disabled`
+              : `strata_${status.state}_unavailable`,
+          );
+        }
+      }
+      return reasons;
+    };
+
     const excludeTargets: string[] = [];
     let failoverAttempt = 0;
     let lastAttemptProvider: ProviderAccountDto | null = null;
@@ -1884,6 +1949,7 @@ export class SessionOrchestrator {
         dailyUsageMap,
         activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
         autoStartableProviderIds,
+        unavailableProviderReasons: computeUnavailableStrataProviderReasons(providers),
         availableHarnesses,
         now,
       });
@@ -2149,6 +2215,7 @@ export class SessionOrchestrator {
               dailyUsageMap,
               activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
               autoStartableProviderIds: computeAutoStartableProviderIds(refreshedProviders),
+              unavailableProviderReasons: computeUnavailableStrataProviderReasons(refreshedProviders),
               now: failureTime,
             });
             if (peekNext.selected || (!selection.pinnedProvider && !hasConfiguredFallback)) {
@@ -2224,6 +2291,7 @@ export class SessionOrchestrator {
             dailyUsageMap,
             activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
             autoStartableProviderIds: computeAutoStartableProviderIds(refreshedProviders),
+            unavailableProviderReasons: computeUnavailableStrataProviderReasons(refreshedProviders),
             now: failureTime,
           });
           if (peekNext.selected || (!selection.pinnedProvider && !hasConfiguredFallback)) {
@@ -3258,6 +3326,7 @@ export class SessionOrchestrator {
           dailyUsageMap,
           activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
           autoStartableProviderIds: computeAutoStartableProviderIds(refreshedProviders),
+          unavailableProviderReasons: computeUnavailableStrataProviderReasons(refreshedProviders),
           now: failureTime,
         });
 

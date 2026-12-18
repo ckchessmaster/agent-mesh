@@ -35,6 +35,14 @@ export interface SelectProviderInput {
   /** Providers backed by a Strata runner with auto-start enabled (bypasses unreachable cooldown). */
   autoStartableProviderIds?: ReadonlySet<string>;
   /**
+   * Providers whose backing resource (e.g. a Strata instance) cannot serve
+   * inference right now, mapped to an explicit skip reason. Skipped at
+   * hard-eligibility time so the turn fails over cleanly instead of triggering
+   * 502 preflight cooldown loops. Providers recover automatically when their
+   * backing resource becomes available again (no persistent disable).
+   */
+  unavailableProviderReasons?: ReadonlyMap<string, string>;
+  /**
    * Harnesses actually supported by the runners matching the dispatch labels.
    * Tier-routed (`auto`) selection skips providers whose `harnessType` is
    * absent from this set (`runner_missing_harness`). `null`/omitted means
@@ -148,6 +156,7 @@ function checkHardEligibility(
   policy: RoutingPolicyConfig,
   now: Date,
   autoStartableProviderIds?: ReadonlySet<string>,
+  unavailableProviderReasons?: ReadonlyMap<string, string>,
 ): string | null {
   if (excludedProviders.has(provider.id)) {
     return 'excluded_from_attempt';
@@ -157,6 +166,10 @@ function checkHardEligibility(
   }
   if (!provider.enabled || provider.healthState === 'disabled') {
     return 'disabled';
+  }
+  const unavailableReason = unavailableProviderReasons?.get(provider.id);
+  if (unavailableReason) {
+    return unavailableReason;
   }
   if (isProviderInCooldown(provider, now)) {
     const canBypassForAutoStart =
@@ -259,6 +272,7 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
         input.policy,
         now,
         input.autoStartableProviderIds,
+        input.unavailableProviderReasons,
       );
       if (fbBlockReason) {
         skipped.push({
@@ -345,6 +359,7 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
         input.policy,
         now,
         input.autoStartableProviderIds,
+        input.unavailableProviderReasons,
       );
       if (!hardBlockReason) {
         // Pinned turns queue at the pinned provider instead of failing with
@@ -459,6 +474,7 @@ export function selectProvider(input: SelectProviderInput): SelectProviderResult
       input.policy,
       now,
       input.autoStartableProviderIds,
+      input.unavailableProviderReasons,
     );
     if (hardBlockReason) {
       skipped.push({
