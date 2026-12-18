@@ -194,3 +194,26 @@ textarea {
   margin: 0;
   overflow-x: auto;
 }
+
+/* Update toast entrance (animates `transform` only; Tailwind v4 positioning
+   uses the standalone `translate` property, so the two compose cleanly). */
+@keyframes am-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.am-toast-in {
+  animation: am-toast-in 180ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .am-toast-in {
+    animation: none;
+  }
+}

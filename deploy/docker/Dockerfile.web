@@ -18,6 +18,12 @@ RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
 COPY packages/shared packages/shared
 COPY apps/web apps/web
 
+# Optional release version stamp consumed by vite.config.ts (appVersionPlugin).
+# Declared after `npm ci` and the COPY layers so dependency caching is preserved;
+# when empty, the web build falls back to apps/web/package.json version + unique suffix.
+ARG APP_VERSION=""
+ENV APP_VERSION=${APP_VERSION}
+
 RUN npm run build -w @agentmesh/shared \
     && npm run build -w @agentmesh/web
 
