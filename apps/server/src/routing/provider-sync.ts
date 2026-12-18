@@ -109,35 +109,64 @@ async function applyEnabledState(
   return outcome;
 }
 
-/**
- * Strata `autoStartEnabled` toggled (Fleet config): Strata providers targeting
- * `(runnerId, instanceId)` can no longer serve inference when auto-start is off
- * and the instance is stopped; re-enable them when auto-start is back on.
- */
-export async function syncStrataProvidersForAutoStart(
+/** Strata providers targeting a specific `(runnerId, instanceId)` pair. */
+async function matchStrataInstanceProviders(
   deps: ProviderSyncDeps,
-  input: { runnerId: string; instanceId: string; autoStartEnabled: boolean },
-): Promise<ProviderSyncOutcome> {
-  const instanceId = normalizeStrataInstanceId(input.instanceId);
-  const runnerId = input.runnerId.trim();
+  runnerId: string,
+  instanceId: string,
+): Promise<ProviderAccountDto[]> {
   const providers = await deps.providerStore.list();
-  const matches = providers.filter(
+  return providers.filter(
     (p) =>
       p.kind === 'strata' &&
       (p.strataRunnerId?.trim() ?? '') === runnerId &&
       normalizeStrataInstanceId(p.strataInstanceId) === instanceId,
   );
-  return applyEnabledState(
-    deps,
-    matches,
-    input.autoStartEnabled,
-    {
-      trigger: 'strata_auto_start_toggle',
-      runnerId,
-      instanceId,
-      autoStartEnabled: input.autoStartEnabled,
-    },
-  );
+}
+
+/**
+ * Strata `autoStartEnabled` toggled back ON (Fleet config): re-enable Strata
+ * providers targeting `(runnerId, instanceId)` that were left disabled while
+ * auto-start was off, and clear stale cooldown state.
+ *
+ * Re-enable-only by design: toggling auto-start OFF must NOT persistently
+ * disable providers. Instance runtime state is transient — the model router
+ * skips stopped instances dynamically via `unavailableProviderReasons`, and a
+ * persistently disabled provider would break manual `start` and running
+ * instances until something re-enables it.
+ */
+export async function syncStrataProvidersForAutoStart(
+  deps: ProviderSyncDeps,
+  input: { runnerId: string; instanceId: string },
+): Promise<ProviderSyncOutcome> {
+  const instanceId = normalizeStrataInstanceId(input.instanceId);
+  const runnerId = input.runnerId.trim();
+  const matches = await matchStrataInstanceProviders(deps, runnerId, instanceId);
+  return applyEnabledState(deps, matches, true, {
+    trigger: 'strata_auto_start_toggle',
+    runnerId,
+    instanceId,
+  });
+}
+
+/**
+ * Strata instance manually started / restarted (Fleet control): re-enable
+ * Strata providers targeting `(runnerId, instanceId)` that may have been left
+ * disabled while the instance was stopped, and clear stale cooldown state so
+ * a manually started instance can serve turns immediately.
+ */
+export async function syncStrataProvidersForInstanceStart(
+  deps: ProviderSyncDeps,
+  input: { runnerId: string; instanceId: string },
+): Promise<ProviderSyncOutcome> {
+  const instanceId = normalizeStrataInstanceId(input.instanceId);
+  const runnerId = input.runnerId.trim();
+  const matches = await matchStrataInstanceProviders(deps, runnerId, instanceId);
+  return applyEnabledState(deps, matches, true, {
+    trigger: 'strata_instance_started',
+    runnerId,
+    instanceId,
+  });
 }
 
 /**

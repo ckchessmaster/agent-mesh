@@ -8,6 +8,7 @@ import { z } from 'zod';
 import type { ProviderAccountStore } from '../routing/provider-store.js';
 import {
   syncStrataProvidersForAutoStart,
+  syncStrataProvidersForInstanceStart,
   syncStrataProvidersForModelRemoval,
   type ProviderSyncDeps,
 } from '../routing/provider-sync.js';
@@ -133,6 +134,28 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
           reason: 'manual',
           ...(parsed.force !== undefined ? { force: parsed.force } : {}),
         });
+        // A manually started / restarted instance can serve inference again:
+        // re-enable Strata providers on this instance that were left disabled
+        // (e.g. while auto-start was off) and clear stale cooldown state.
+        if (
+          providerSyncDeps &&
+          result.ok &&
+          (parsed.action === 'start' || parsed.action === 'restart')
+        ) {
+          await syncStrataProvidersForInstanceStart(providerSyncDeps, {
+            runnerId: request.params.runnerId,
+            instanceId: request.params.instanceId,
+          }).catch((err) => {
+            app.log.warn(
+              {
+                event: 'provider_sync_failed',
+                trigger: 'strata_instance_started',
+                error: err instanceof Error ? err.message : String(err),
+              },
+              'Strata instance-start provider sync failed',
+            );
+          });
+        }
         return {
           ok: result.ok,
           runner: result.runner,
@@ -174,14 +197,17 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
             message: result.error ?? 'Failed to update Strata configuration',
           });
         }
-        // Auto-disable (or symmetrically re-enable) Strata providers bound to
-        // this instance when the on-demand auto-start toggle flips, so turns
-        // stop routing to a stopped instance that cannot serve inference.
-        if (providerSyncDeps && parsed.autoStartEnabled !== undefined) {
+        // Re-enable Strata providers bound to this instance when on-demand
+        // auto-start is toggled back ON (repair path for providers left
+        // disabled while it was off). Toggling auto-start OFF deliberately
+        // does NOT persistently disable providers: instance runtime state is
+        // transient, the model router skips stopped instances dynamically via
+        // `unavailableProviderReasons`, and manually started instances must
+        // keep serving turns.
+        if (providerSyncDeps && parsed.autoStartEnabled === true) {
           await syncStrataProvidersForAutoStart(providerSyncDeps, {
             runnerId: request.params.runnerId,
             instanceId: request.params.instanceId,
-            autoStartEnabled: parsed.autoStartEnabled,
           }).catch((err) => {
             app.log.warn(
               {

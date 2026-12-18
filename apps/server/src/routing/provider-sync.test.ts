@@ -7,6 +7,7 @@ import {
   normalizeStrataInstanceId,
   syncProvidersForCompanion,
   syncStrataProvidersForAutoStart,
+  syncStrataProvidersForInstanceStart,
   syncStrataProvidersForModelRemoval,
   syncStrataProvidersForRunnerToken,
 } from './provider-sync.js';
@@ -52,10 +53,13 @@ describe('provider-sync', () => {
     expect(normalizeStrataInstanceId('gpu-a')).toBe('gpu-a');
   });
 
-  it('disables matching Strata providers when auto-start is toggled off and re-enables with health reset when toggled on', async () => {
+  it('re-enables disabled Strata providers with health reset when auto-start is toggled on', async () => {
     const store = makeStore();
     const quotaHealth = new QuotaHealthTracker(store);
-    const target = await seedStrataProvider(store, { id: 'strata-beeline' });
+    const target = await seedStrataProvider(store, {
+      id: 'strata-beeline',
+      enabled: false,
+    });
     const otherRunner = await seedStrataProvider(store, {
       id: 'strata-other',
       strataRunnerId: 'chris-desktop',
@@ -68,6 +72,7 @@ describe('provider-sync', () => {
     const nullInstance = await seedStrataProvider(store, {
       id: 'strata-null-instance',
       strataInstanceId: null,
+      enabled: false,
     });
     await quotaHealth.recordFailure(target, {
       httpStatus: 502,
@@ -75,21 +80,9 @@ describe('provider-sync', () => {
       errorMessage: 'HTTP 502',
     });
 
-    const off = await syncStrataProvidersForAutoStart(
-      { providerStore: store, quotaHealth },
-      { runnerId: 'beeline-laptop', instanceId: 'default', autoStartEnabled: false },
-    );
-    expect(off.disabled.map((p) => p.id).sort()).toEqual([
-      'strata-beeline',
-      'strata-null-instance',
-    ]);
-    expect((await store.getById('strata-beeline'))?.enabled).toBe(false);
-    expect((await store.getById('strata-other'))?.enabled).toBe(true);
-    expect((await store.getById('strata-gpu-a'))?.enabled).toBe(true);
-
     const on = await syncStrataProvidersForAutoStart(
       { providerStore: store, quotaHealth },
-      { runnerId: 'beeline-laptop', instanceId: 'default', autoStartEnabled: true },
+      { runnerId: 'beeline-laptop', instanceId: 'default' },
     );
     expect(on.enabled.map((p) => p.id).sort()).toEqual([
       'strata-beeline',
@@ -101,6 +94,53 @@ describe('provider-sync', () => {
     expect(reenabled?.healthState).toBe('healthy');
     expect(reenabled?.cooldownUntil).toBeNull();
     expect(reenabled?.lastError).toBeNull();
+    // Non-matching providers are untouched.
+    expect((await store.getById('strata-other'))?.enabled).toBe(true);
+    expect((await store.getById('strata-gpu-a'))?.enabled).toBe(true);
+  });
+
+  it('never persistently disables providers on auto-start sync (re-enable-only)', async () => {
+    const store = makeStore();
+    const target = await seedStrataProvider(store, { id: 'strata-beeline' });
+
+    const outcome = await syncStrataProvidersForAutoStart(
+      { providerStore: store },
+      { runnerId: 'beeline-laptop', instanceId: 'default' },
+    );
+    expect(outcome.disabled).toEqual([]);
+    expect((await store.getById('strata-beeline'))?.enabled).toBe(true);
+    expect(target).toBeDefined();
+  });
+
+  it('re-enables matching providers when a Strata instance is manually started', async () => {
+    const store = makeStore();
+    const quotaHealth = new QuotaHealthTracker(store);
+    const target = await seedStrataProvider(store, {
+      id: 'strata-beeline',
+      enabled: false,
+    });
+    const otherInstance = await seedStrataProvider(store, {
+      id: 'strata-gpu-a',
+      strataInstanceId: 'gpu-a',
+      enabled: false,
+    });
+    await quotaHealth.recordFailure(target, {
+      httpStatus: 502,
+      errorCode: 'preflight_unreachable',
+      errorMessage: 'HTTP 502',
+    });
+
+    const outcome = await syncStrataProvidersForInstanceStart(
+      { providerStore: store, quotaHealth },
+      { runnerId: 'beeline-laptop', instanceId: 'default' },
+    );
+    expect(outcome.enabled.map((p) => p.id)).toEqual(['strata-beeline']);
+    const reenabled = await store.getById('strata-beeline');
+    expect(reenabled?.enabled).toBe(true);
+    expect(reenabled?.healthState).toBe('healthy');
+    expect(reenabled?.cooldownUntil).toBeNull();
+    // Providers on other instances stay disabled.
+    expect((await store.getById('strata-gpu-a'))?.enabled).toBe(false);
   });
 
   it('disables only providers pinned to the removed Strata model', async () => {
@@ -188,18 +228,18 @@ describe('provider-sync', () => {
     expect(restored?.cooldownUntil).toBeNull();
   });
 
-  it('logs structured auto-disable/auto-enable events', async () => {
+  it('logs structured auto-enable events for auto-start toggle and instance start', async () => {
     const store = makeStore();
-    await seedStrataProvider(store, { id: 'strata-a' });
+    await seedStrataProvider(store, { id: 'strata-a', enabled: false });
     const logger = { info: vi.fn(), warn: vi.fn() };
 
     await syncStrataProvidersForAutoStart(
       { providerStore: store, logger },
-      { runnerId: 'beeline-laptop', instanceId: 'default', autoStartEnabled: false },
+      { runnerId: 'beeline-laptop', instanceId: 'default' },
     );
     expect(logger.info).toHaveBeenCalledWith(
       expect.objectContaining({
-        event: 'providers_auto_disabled',
+        event: 'providers_auto_enabled',
         trigger: 'strata_auto_start_toggle',
         runnerId: 'beeline-laptop',
         instanceId: 'default',
@@ -208,14 +248,16 @@ describe('provider-sync', () => {
       expect.any(String),
     );
 
-    await syncStrataProvidersForAutoStart(
+    await seedStrataProvider(store, { id: 'strata-b', enabled: false });
+    await syncStrataProvidersForInstanceStart(
       { providerStore: store, logger },
-      { runnerId: 'beeline-laptop', instanceId: 'default', autoStartEnabled: true },
+      { runnerId: 'beeline-laptop', instanceId: 'default' },
     );
     expect(logger.info).toHaveBeenCalledWith(
       expect.objectContaining({
         event: 'providers_auto_enabled',
-        providerIds: ['strata-a'],
+        trigger: 'strata_instance_started',
+        providerIds: ['strata-b'],
       }),
       expect.any(String),
     );
