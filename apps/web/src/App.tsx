@@ -52,7 +52,9 @@ import { SideDrawer, type DrawerTab } from './components/SideDrawer';
 import { Sidebar } from './components/Sidebar';
 import { SkillsView } from './components/SkillsView';
 import { TopBar, type WorkspaceView } from './components/TopBar';
+import { UpdateToast } from './components/UpdateToast';
 import { BenchmarksView } from './components/benchmarks/BenchmarksView';
+import { useAppUpdate } from './hooks/useAppUpdate';
 import { usePushNotifications } from './hooks/usePushNotifications';
 import { useSessionStream } from './hooks/useSessionStream';
 import { useTheme } from './hooks/useTheme';
@@ -1807,9 +1809,16 @@ function WorkspaceShell() {
 }
 
 export function App() {
+  // Mounted at the App root so the update prompt works on every view (and the
+  // sign-in screen) outside the shell's overflow-hidden scroll containers.
+  const { updateAvailable, availableVersion, dismiss, reload } = useAppUpdate();
+
   return (
     <AuthProvider>
       <WorkspaceShell />
+      {updateAvailable && (
+        <UpdateToast version={availableVersion} onReload={reload} onDismiss={dismiss} />
+      )}
     </AuthProvider>
   );
 }

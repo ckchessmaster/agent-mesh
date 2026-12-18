@@ -59,6 +59,7 @@ import { SkillsView } from './SkillsView';
 import { StrataFleetOverview, isStrataBusyError } from './StrataFleetOverview';
 import { StrataMonitorDetail } from './StrataMonitorDetail';
 import { TopBar } from './TopBar';
+import { UpdateToast } from './UpdateToast';
 import { ArtifactPreviewFrame } from './benchmarks/ArtifactPreviewFrame';
 import { BenchmarkConfigEditor } from './benchmarks/BenchmarkConfigEditor';
 import { BenchmarkRunDetail, buildBlindLabelMap } from './benchmarks/BenchmarkRunDetail';
@@ -4798,5 +4799,59 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
 
     expect(reviewChatHtml).toContain('Read-only automated PR review session');
     expect(reviewChatHtml).toContain('← Back to parent session');
+  });
+});
+
+describe('UpdateToast', () => {
+  it('renders an accessible floating card with title, subtitle, Reload, and dismiss controls', () => {
+    const html = renderToStaticMarkup(
+      <UpdateToast version="3.1.0" onReload={vi.fn()} onDismiss={vi.fn()} />,
+    );
+
+    expect(html).toContain('role="status"');
+    expect(html).toContain('aria-live="polite"');
+    expect(html).toContain('New version available');
+    expect(html).toContain('Reload to apply the latest AgentMesh update.');
+    expect(html).toContain('Reload');
+    expect(html).toContain('aria-label="Dismiss update notification"');
+    expect(html).toContain('title="Version 3.1.0"');
+  });
+
+  it('positions mobile top-center below the TopBar and desktop bottom-right above z-40 drawers', () => {
+    const html = renderToStaticMarkup(
+      <UpdateToast version={null} onReload={vi.fn()} onDismiss={vi.fn()} />,
+    );
+
+    // Layering: above TopBar (z-20) / popovers (z-30) / drawers (z-40),
+    // below blocking modals (z-50 / z-[60]).
+    expect(html).toContain('z-[45]');
+    // Mobile: anchored below the h-14 TopBar with safe-area awareness.
+    expect(html).toContain('top-[calc(3.5rem+env(safe-area-inset-top,0px)+0.5rem)]');
+    expect(html).toContain('left-1/2');
+    expect(html).toContain('-translate-x-1/2');
+    // Desktop: bottom-right corner.
+    expect(html).toContain('sm:top-auto');
+    expect(html).toContain('sm:bottom-5');
+    expect(html).toContain('sm:left-auto');
+    expect(html).toContain('sm:right-5');
+    expect(html).toContain('sm:translate-x-0');
+    expect(html).toContain('am-toast-in');
+  });
+});
+
+describe('update-toast deployment config', () => {
+  it('serves /version.json with no-store caching from both Docker and Helm nginx configs', () => {
+    const dockerConf = readFileSync(
+      resolve(process.cwd(), '../../deploy/docker/nginx.web.conf'),
+      'utf8',
+    );
+    const helmConf = readFileSync(
+      resolve(process.cwd(), '../../deploy/helm/agent-mesh/templates/configmap-web.yaml'),
+      'utf8',
+    );
+
+    for (const conf of [dockerConf, helmConf]) {
+      expect(conf).toMatch(/location = \/version\.json \{[\s\S]*?no-cache, no-store, must-revalidate/);
+    }
   });
 });

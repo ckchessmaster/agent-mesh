@@ -86,6 +86,12 @@ data:
             add_header Expires "0";
         }
 
+        location = /version.json {
+            add_header Cache-Control "no-cache, no-store, must-revalidate";
+            add_header Pragma "no-cache";
+            add_header Expires "0";
+        }
+
         location = /favicon.ico {
             try_files /favicon.ico /icon.svg =204;
             access_log off;
