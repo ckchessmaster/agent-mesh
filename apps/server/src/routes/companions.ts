@@ -12,11 +12,15 @@ import {
   buildProviderHealthProbeTargets,
   collectProviderProbeApiKeys,
 } from '../routing/quota-health.js';
+import type { QuotaHealthTracker } from '../routing/quota-health.js';
+import { syncProvidersForCompanion, type ProviderSyncDeps } from '../routing/provider-sync.js';
 import type { RunnerHub } from '../runner/runner-hub.js';
 
 export interface CompanionRoutesDeps {
   companionStore: CliCompanionStore;
   providerStore?: ProviderAccountStore;
+  /** Clears stale provider cooldowns when a companion is re-enabled. */
+  quotaHealth?: QuotaHealthTracker;
   runnerHub?: RunnerHub;
 }
 
@@ -40,6 +44,34 @@ export function registerCompanionRoutes(
   app: FastifyInstance,
   deps: CompanionRoutesDeps,
 ): void {
+  const providerSyncDeps: ProviderSyncDeps | null = deps.providerStore
+    ? {
+        providerStore: deps.providerStore,
+        ...(deps.quotaHealth ? { quotaHealth: deps.quotaHealth } : {}),
+        logger: app.log,
+      }
+    : null;
+
+  const syncCompanionProviders = async (
+    companionId: string,
+    enabled: boolean,
+  ): Promise<void> => {
+    if (!providerSyncDeps) return;
+    try {
+      await syncProvidersForCompanion(providerSyncDeps, { companionId, enabled });
+    } catch (err) {
+      app.log.warn(
+        {
+          event: 'provider_sync_failed',
+          trigger: enabled ? 'companion_enabled' : 'companion_disabled',
+          companionId,
+          error: err instanceof Error ? err.message : String(err),
+        },
+        'Companion provider sync failed',
+      );
+    }
+  };
+
   app.get('/api/companions', async () => {
     const companions = await deps.companionStore.list();
     return { companions };
@@ -71,6 +103,11 @@ export function registerCompanionRoutes(
       if (!companion) {
         return reply.code(404).send({ error: `CLI companion "${id}" not found` });
       }
+      // Providers bound to a disabled companion can no longer execute turns;
+      // re-enable them symmetrically when the companion is turned back on.
+      if (body.enabled === false || body.enabled === true) {
+        await syncCompanionProviders(id, body.enabled);
+      }
       await syncEnabledCompanionsToRunners(
         deps.companionStore,
         deps.runnerHub,
@@ -91,6 +128,8 @@ export function registerCompanionRoutes(
     if (!deleted) {
       return reply.code(404).send({ error: `CLI companion "${id}" not found` });
     }
+    // A deleted companion can never serve turns again — disable its providers.
+    await syncCompanionProviders(id, false);
     await syncEnabledCompanionsToRunners(
       deps.companionStore,
       deps.runnerHub,

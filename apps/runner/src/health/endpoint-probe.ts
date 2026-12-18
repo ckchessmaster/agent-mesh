@@ -48,6 +48,63 @@ export function buildModelsProbeUrl(baseUrl: string): string {
   return `${trimmed}/v1/models`;
 }
 
+const PROBE_ERROR_DETAIL_MAX_CHARS = 240;
+
+/**
+ * Appends the root cause of a failed `fetch` (e.g. `ECONNREFUSED
+ * 127.0.0.1:8080`), which Node hides behind the generic `fetch failed`
+ * top-level message.
+ */
+function appendFetchCause(err: Error): string {
+  const cause = err.cause as Record<string, unknown> | undefined;
+  if (!cause) return err.message;
+  const code = typeof cause.code === 'string' ? cause.code : '';
+  const address = typeof cause.address === 'string' ? cause.address : '';
+  const port = typeof cause.port === 'number' ? cause.port : null;
+  const endpoint = [address, port !== null ? `:${port}` : ''].filter(Boolean).join('');
+  const detail = [code, endpoint].filter(Boolean).join(' ');
+  if (detail) return `${err.message} (${detail})`;
+  if (typeof cause.message === 'string' && cause.message.trim()) {
+    return `${err.message} (${cause.message})`;
+  }
+  return err.message;
+}
+
+/**
+ * Extracts a bounded error summary from a non-2xx probe response body: the
+ * `error.message` field for OpenAI/Anthropic-style JSON errors (e.g. a Strata
+ * proxy 502 carrying `ECONNREFUSED 127.0.0.1:8080`), or a plain-text snippet
+ * fallback. Returns `null` when the body is empty or unreadable.
+ */
+async function extractProbeErrorDetail(response: Response): Promise<string | null> {
+  try {
+    const text = (await response.text()).trim();
+    if (!text) return null;
+    try {
+      const parsed = JSON.parse(text) as {
+        error?: { message?: unknown } | string | undefined;
+        message?: unknown;
+      };
+      const message =
+        typeof parsed?.error === 'string'
+          ? parsed.error
+          : typeof parsed?.error?.message === 'string'
+            ? parsed.error.message
+            : typeof parsed?.message === 'string'
+              ? parsed.message
+              : null;
+      if (message && message.trim()) {
+        return message.trim().slice(0, PROBE_ERROR_DETAIL_MAX_CHARS);
+      }
+    } catch {
+      // Non-JSON body: fall through to the plain-text snippet.
+    }
+    return text.slice(0, PROBE_ERROR_DETAIL_MAX_CHARS);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Probes an OpenAI/Anthropic-compatible `baseUrl` via strict `GET /v1/models`
  * with a bounded timeout (~2-3s) and optional Bearer authentication.
@@ -128,12 +185,17 @@ export async function probeCustomEndpoint(
       };
     }
 
+    // Surface the upstream error body (e.g. a Strata proxy 502 carrying the
+    // real loopback failure) instead of a bare status code.
+    const errorDetail = await extractProbeErrorDetail(response);
     return {
       reachable: false,
       healthState: 'cooldown',
       httpStatus: response.status,
       cooldownSeconds: 45,
-      detail: `Custom endpoint returned HTTP ${response.status} (${targetUrl})`,
+      detail:
+        `Custom endpoint returned HTTP ${response.status} (${targetUrl})` +
+        (errorDetail ? `: ${errorDetail}` : ''),
       probedUrl: targetUrl,
       checkedAt,
     };
@@ -141,7 +203,7 @@ export async function probeCustomEndpoint(
     lastError = timedOut
       ? `timed out after ${timeoutMs}ms`
       : err instanceof Error
-        ? err.message
+        ? appendFetchCause(err)
         : String(err);
   } finally {
     clearTimeout(timer);

@@ -1170,6 +1170,90 @@ describe('selectProvider per-provider concurrency capacity', () => {
   });
 });
 
+describe('selectProvider unavailable backing-resource guard', () => {
+  const now = new Date('2026-07-15T14:00:00Z');
+
+  const makeStrataFixture = () => {
+    const strataProvider = makeProvider({
+      id: 'strata-beeline',
+      name: 'Strata Beeline Laptop',
+      kind: 'strata',
+      harnessType: 'claude',
+      modelId: 'qwen4-35b-a3b',
+      fallbackProviderId: 'cloud-fallback',
+    });
+    const cloudFallback = makeProvider({
+      id: 'cloud-fallback',
+      name: 'Cloud Fallback',
+      kind: 'openrouter',
+      harnessType: 'claude',
+      modelId: 'anthropic/claude-sonnet-4.5',
+    });
+    const policy = clonePolicy({
+      tiers: {
+        high: [],
+        medium: [{ providerId: 'strata-beeline' }],
+        low: [],
+      },
+    });
+    return { strataProvider, cloudFallback, policy };
+  };
+
+  it('skips providers with an unavailable backing resource using the explicit reason and fails over', () => {
+    const { strataProvider, cloudFallback, policy } = makeStrataFixture();
+    const result = selectProvider({
+      policy,
+      providers: [strataProvider, cloudFallback],
+      phase: 'chat',
+      mode: 'autopilot',
+      unavailableProviderReasons: new Map([['strata-beeline', 'strata_stopped_autostart_disabled']]),
+      now,
+    });
+    expect(result.selected?.id).toBe('cloud-fallback');
+    expect(result.skipped).toContainEqual(
+      expect.objectContaining({
+        providerId: 'strata-beeline',
+        reason: 'strata_stopped_autostart_disabled',
+      }),
+    );
+  });
+
+  it('selects the provider normally when it is not marked unavailable', () => {
+    const { strataProvider, cloudFallback, policy } = makeStrataFixture();
+    const result = selectProvider({
+      policy,
+      providers: [strataProvider, cloudFallback],
+      phase: 'chat',
+      mode: 'autopilot',
+      unavailableProviderReasons: new Map([['other-provider', 'strata_runner_offline']]),
+      now,
+    });
+    expect(result.selected?.id).toBe('strata-beeline');
+  });
+
+  it('applies the guard to pinned overrides instead of dispatching a doomed turn', () => {
+    const { strataProvider, cloudFallback, policy } = makeStrataFixture();
+    const result = selectProvider({
+      policy,
+      providers: [strataProvider, cloudFallback],
+      phase: 'chat',
+      mode: 'autopilot',
+      routingOverride: 'strata-beeline::qwen4-35b-a3b',
+      unavailableProviderReasons: new Map([['strata-beeline', 'strata_runner_offline']]),
+      now,
+    });
+    // Pinned turn falls through the configured fallback chain.
+    expect(result.selected?.id).toBe('cloud-fallback');
+    expect(result.usedFallbackProvider).toBe(true);
+    expect(result.skipped).toContainEqual(
+      expect.objectContaining({
+        providerId: 'strata-beeline',
+        reason: 'strata_runner_offline',
+      }),
+    );
+  });
+});
+
 describe('selectProvider runner harness availability filtering', () => {
   const now = new Date('2026-07-15T14:00:00Z');
 

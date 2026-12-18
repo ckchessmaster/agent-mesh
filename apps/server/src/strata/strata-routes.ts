@@ -5,6 +5,13 @@ import {
   UpdateRunnerStrataConfigInputSchema,
 } from '@agentmesh/shared';
 import { z } from 'zod';
+import type { ProviderAccountStore } from '../routing/provider-store.js';
+import {
+  syncStrataProvidersForAutoStart,
+  syncStrataProvidersForModelRemoval,
+  type ProviderSyncDeps,
+} from '../routing/provider-sync.js';
+import type { QuotaHealthTracker } from '../routing/quota-health.js';
 import type { RunnerHub } from '../runner/runner-hub.js';
 import { verifyStrataProxyToken } from './strata-proxy-token.js';
 import { normalizeThinkingLevelInBody } from './thinking-normalize.js';
@@ -53,6 +60,10 @@ export interface StrataRoutesDeps {
   telemetryStore: StrataTelemetryStore;
   /** HMAC secret for scoped per-turn proxy tokens (server master key by default). */
   proxyTokenSecret: string | Buffer;
+  /** Auto-disables Strata providers when their backing instance config/model changes. */
+  providerStore?: ProviderAccountStore;
+  /** Clears stale provider cooldowns when backing resources become available again. */
+  quotaHealth?: QuotaHealthTracker;
   now?: () => Date;
 }
 
@@ -91,6 +102,14 @@ function extractProxyToken(request: FastifyRequest): string | null {
 
 export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDeps): void {
   const getNow = deps.now ?? (() => new Date());
+
+  const providerSyncDeps: ProviderSyncDeps | null = deps.providerStore
+    ? {
+        providerStore: deps.providerStore,
+        ...(deps.quotaHealth ? { quotaHealth: deps.quotaHealth } : {}),
+        logger: app.log,
+      }
+    : null;
 
   // ---------------------------------------------------------------------
   // Fleet REST (UI): instances, control, config, metrics
@@ -153,6 +172,25 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
           return reply.code(400).send({
             error: 'invalid_strata_config',
             message: result.error ?? 'Failed to update Strata configuration',
+          });
+        }
+        // Auto-disable (or symmetrically re-enable) Strata providers bound to
+        // this instance when the on-demand auto-start toggle flips, so turns
+        // stop routing to a stopped instance that cannot serve inference.
+        if (providerSyncDeps && parsed.autoStartEnabled !== undefined) {
+          await syncStrataProvidersForAutoStart(providerSyncDeps, {
+            runnerId: request.params.runnerId,
+            instanceId: request.params.instanceId,
+            autoStartEnabled: parsed.autoStartEnabled,
+          }).catch((err) => {
+            app.log.warn(
+              {
+                event: 'provider_sync_failed',
+                trigger: 'strata_auto_start_toggle',
+                error: err instanceof Error ? err.message : String(err),
+              },
+              'Strata auto-start provider sync failed',
+            );
           });
         }
         return { runner: result.runner, strata: result.strata };
@@ -335,6 +373,24 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
           return reply.code(400).send({
             error: 'strata_remove_failed',
             message: res.error ?? 'Failed to remove PolyStrata model',
+          });
+        }
+        // Providers pinned to the removed model on this instance would fail
+        // every turn until updated or re-installed — disable them.
+        if (providerSyncDeps) {
+          await syncStrataProvidersForModelRemoval(providerSyncDeps, {
+            runnerId: request.params.runnerId,
+            instanceId: request.params.instanceId,
+            model: request.params.model,
+          }).catch((err) => {
+            app.log.warn(
+              {
+                event: 'provider_sync_failed',
+                trigger: 'strata_model_removed',
+                error: err instanceof Error ? err.message : String(err),
+              },
+              'Strata model-removal provider sync failed',
+            );
           });
         }
         return {
@@ -569,6 +625,7 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
       reply.hijack();
       const raw: ServerResponse = reply.raw;
       let headWritten = false;
+      let upstreamStatus: number | null = null;
       let finished = false;
       let tunnel: { abort: () => void } | null = null;
 
@@ -588,6 +645,9 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
         headers: forwardHeaders,
         ...(bodyBuffer ? { bodyBase64: bodyBuffer.toString('base64') } : {}),
         onHead: (status, headers) => {
+          if (status >= 500) {
+            upstreamStatus = status;
+          }
           if (headWritten || raw.writableEnded || raw.destroyed) return;
           headWritten = true;
           try {
@@ -606,6 +666,22 @@ export function registerStrataRoutes(app: FastifyInstance, deps: StrataRoutesDep
           finished = true;
           raw.off('close', abortIfDisconnected);
           request.raw.off('aborted', abortIfDisconnected);
+          // Surface the real upstream failure (e.g. ECONNREFUSED on the
+          // runner's loopback) instead of hiding it behind a bare HTTP 502.
+          if (result.error || upstreamStatus !== null) {
+            app.log.warn(
+              {
+                event: 'strata_proxy_upstream_error',
+                runnerId,
+                instanceId,
+                method,
+                path: `/${wildcard}${search}`,
+                ...(upstreamStatus !== null ? { upstreamStatus } : {}),
+                error: result.error ?? `Strata upstream returned HTTP ${upstreamStatus}`,
+              },
+              'Strata proxy upstream error',
+            );
+          }
           if (!headWritten && !raw.writableEnded && !raw.destroyed) {
             try {
               raw.writeHead(502, { 'Content-Type': 'application/json' });

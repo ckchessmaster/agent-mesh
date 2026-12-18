@@ -55,6 +55,31 @@ interface InFlightProxyRequest {
   startedAtMs: number;
 }
 
+/**
+ * Extracts the root cause of a failed loopback `fetch` (e.g.
+ * `ECONNREFUSED 127.0.0.1:8080`). Node's fetch reports `fetch failed` as the
+ * top-level message and hides the actionable detail in `err.cause`.
+ */
+export function describeFetchError(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  const cause =
+    err instanceof Error ? (err.cause as Record<string, unknown> | undefined) : undefined;
+  if (cause) {
+    const code = typeof cause.code === 'string' ? cause.code : '';
+    const address = typeof cause.address === 'string' ? cause.address : '';
+    const port = typeof cause.port === 'number' ? cause.port : null;
+    const endpoint = [address, port !== null ? `:${port}` : ''].filter(Boolean).join('');
+    const detail = [code, endpoint].filter(Boolean).join(' ');
+    if (detail) {
+      return `${message} (${detail})`;
+    }
+    if (typeof cause.message === 'string' && cause.message.trim()) {
+      return `${message} (${cause.message})`;
+    }
+  }
+  return message;
+}
+
 interface SseUsageSnapshot {
   promptTokens: number | null;
   cachedPromptTokens: number | null;
@@ -158,15 +183,22 @@ export class StrataProxyHandler {
 
     const body = message.bodyBase64 ? Buffer.from(message.bodyBase64, 'base64') : undefined;
 
-    let response: Response;
+    const targetUrl = `http://127.0.0.1:${endpoint.port}${path}`;
     try {
+      let response: Response;
       try {
-        response = await this.fetchImpl(`http://127.0.0.1:${endpoint.port}${path}`, {
+        response = await this.fetchImpl(targetUrl, {
           method,
           headers,
           ...(body ? { body } : {}),
           signal: controller.signal,
         });
+      } catch (err) {
+        // Surface the real loopback failure (e.g. ECONNREFUSED when Strata is
+        // stopped) instead of the bare "fetch failed" message.
+        throw new Error(
+          `Strata loopback request failed (${targetUrl}): ${describeFetchError(err)}`,
+        );
       } finally {
         clearTimeout(timeout);
       }

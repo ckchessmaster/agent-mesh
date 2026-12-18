@@ -3,21 +3,80 @@ import {
   UpdateRunnerTokenInputSchema,
 } from '@agentmesh/shared';
 import type { FastifyInstance } from 'fastify';
+import type { ProviderAccountStore } from '../routing/provider-store.js';
+import { syncStrataProvidersForRunnerToken, type ProviderSyncDeps } from '../routing/provider-sync.js';
+import type { QuotaHealthTracker } from '../routing/quota-health.js';
 import type { RunnerHub } from '../runner/runner-hub.js';
-import {
-  RunnerTokenConflictError,
-  type RunnerTokenStore,
-} from '../runner/runner-token-store.js';
+import type { RunnerTokenDto, RunnerTokenStore } from '../runner/runner-token-store.js';
+import { RunnerTokenConflictError } from '../runner/runner-token-store.js';
 
 export interface RunnerTokenRoutesDeps {
   runnerTokenStore: RunnerTokenStore;
   runnerHub?: RunnerHub;
+  /** Auto-disables Strata providers when a runner's GPU inference is revoked. */
+  providerStore?: ProviderAccountStore;
+  /** Clears stale provider cooldowns when GPU inference is re-enabled. */
+  quotaHealth?: QuotaHealthTracker;
+}
+
+/**
+ * Runner IDs whose Strata providers depend on this token: the token name
+ * itself plus any currently connected runner authenticated with the token
+ * (matched by either its DB id or name).
+ */
+function collectRunnerIdsForToken(
+  deps: RunnerTokenRoutesDeps,
+  token: Pick<RunnerTokenDto, 'id' | 'name'>,
+): Set<string> {
+  const ids = new Set<string>();
+  if (token.id) ids.add(token.id);
+  if (token.name) ids.add(token.name);
+  const runners = deps.runnerHub?.listRunners?.() ?? [];
+  for (const runner of runners) {
+    if (runner.authTokenId && (runner.authTokenId === token.id || runner.authTokenId === token.name)) {
+      ids.add(runner.runnerId);
+    }
+  }
+  return ids;
 }
 
 export function registerRunnerTokenRoutes(
   app: FastifyInstance,
   deps: RunnerTokenRoutesDeps,
 ): void {
+  const providerSyncDeps: ProviderSyncDeps | null = deps.providerStore
+    ? {
+        providerStore: deps.providerStore,
+        ...(deps.quotaHealth ? { quotaHealth: deps.quotaHealth } : {}),
+        logger: app.log,
+      }
+    : null;
+
+  const syncGpuInferenceProviders = async (
+    token: Pick<RunnerTokenDto, 'id' | 'name'>,
+    enabled: boolean,
+  ): Promise<void> => {
+    if (!providerSyncDeps) return;
+    try {
+      await syncStrataProvidersForRunnerToken(providerSyncDeps, {
+        runnerIds: collectRunnerIdsForToken(deps, token),
+        enabled,
+      });
+    } catch (err) {
+      app.log.warn(
+        {
+          event: 'provider_sync_failed',
+          trigger: enabled
+            ? 'runner_token_gpu_inference_enabled'
+            : 'runner_token_gpu_inference_disabled',
+          tokenId: token.id,
+          error: err instanceof Error ? err.message : String(err),
+        },
+        'Runner token provider sync failed',
+      );
+    }
+  };
+
   app.get('/api/runner-tokens', async () => {
     const runnerTokens = await deps.runnerTokenStore.list();
     return { runnerTokens };
@@ -66,6 +125,11 @@ export function registerRunnerTokenRoutes(
         agentExecution: updated.agentExecution ?? null,
         gpuInference: updated.gpuInference ?? null,
       });
+      // Strata providers on this token's runners cannot serve inference once
+      // GPU inference is revoked; re-enable them symmetrically when restored.
+      if (parsed.gpuInference === false || parsed.gpuInference === true) {
+        await syncGpuInferenceProviders(updated, parsed.gpuInference);
+      }
       return { runnerToken: updated };
     },
   );
@@ -73,6 +137,7 @@ export function registerRunnerTokenRoutes(
   app.delete<{ Params: { id: string } }>(
     '/api/runner-tokens/:id',
     async (request, reply) => {
+      const existing = await deps.runnerTokenStore.getById(request.params.id);
       const deleted = await deps.runnerTokenStore.delete(request.params.id);
       if (!deleted) {
         return reply.code(404).send({
@@ -81,6 +146,9 @@ export function registerRunnerTokenRoutes(
         });
       }
       deps.runnerHub?.disconnectByTokenId(request.params.id);
+      if (existing) {
+        await syncGpuInferenceProviders(existing, false);
+      }
       return reply.code(204).send();
     },
   );
