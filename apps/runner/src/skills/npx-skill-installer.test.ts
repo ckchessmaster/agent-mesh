@@ -2,9 +2,14 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { MAX_SKILL_COMPANION_FILE_BYTES } from '@agentmesh/shared';
 import {
+  MAX_SKILL_COMPANION_FILE_BYTES,
+  MAX_SKILL_COMPANION_FILES_PER_SKILL,
+} from '@agentmesh/shared';
+import {
+  buildNpxSkillEnv,
   harvestSkillsFromStaging,
+  resolveNpxSpawnCommand,
   runNpxSkillInstall,
   syncSkillAssetsToStateRoot,
 } from './npx-skill-installer.js';
@@ -153,5 +158,128 @@ console.log('HOME=' + process.env.HOME);
     expect(res.skills[0]!.name).toBe('Demo Skill');
     expect(res.skills[0]!.companionFiles).toHaveLength(1);
     expect(res.stdout).toContain('agentmesh-npx-skill-');
+  });
+
+  it('uses a minimal allowlist env and never leaks runner secrets into npx processes', async () => {
+    const env = buildNpxSkillEnv({
+      homeDir: '/tmp/home',
+      npmCacheDir: '/tmp/cache',
+      baseEnv: {
+        PATH: '/usr/bin',
+        LANG: 'en_US.UTF-8',
+        HTTPS_PROXY: 'http://proxy:8080',
+        TERM: 'xterm-256color',
+        RUNNER_TOKEN: 'super-secret-runner-token',
+        OPENAI_API_KEY: 'sk-secret',
+        ANTHROPIC_API_KEY: 'sk-ant-secret',
+        GITHUB_TOKEN: 'ghp_secret',
+        NPM_TOKEN: 'npm_secret',
+        NODE_AUTH_TOKEN: 'node_secret',
+        KUBECONFIG: '/root/.kube/config',
+      },
+      interactive: false,
+    });
+
+    expect(env.PATH).toBe('/usr/bin');
+    expect(env.LANG).toBe('en_US.UTF-8');
+    expect(env.HTTPS_PROXY).toBe('http://proxy:8080');
+    expect(env.TERM).toBe('xterm-256color');
+    expect(env.HOME).toBe('/tmp/home');
+    expect(env.npm_config_cache).toBe('/tmp/cache');
+    expect(env.RUNNER_TOKEN).toBeUndefined();
+    expect(env.OPENAI_API_KEY).toBeUndefined();
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(env.GITHUB_TOKEN).toBeUndefined();
+    expect(env.NPM_TOKEN).toBeUndefined();
+    expect(env.NODE_AUTH_TOKEN).toBeUndefined();
+    expect(env.KUBECONFIG).toBeUndefined();
+
+    // End-to-end check: spawned process cannot read secret from baseEnv
+    const stateRoot = await makeTempDir('agentmesh-npx-env-');
+    const mockScript = path.join(stateRoot, 'leak-check.js');
+    await fs.writeFile(
+      mockScript,
+      `console.log('LEAK=' + (process.env.RUNNER_TOKEN || process.env.OPENAI_API_KEY || 'NONE'));`,
+      'utf8',
+    );
+    const res = await runNpxSkillInstall({
+      args: [mockScript],
+      stateRoot,
+      npxPathOverride: process.execPath,
+      baseEnv: {
+        PATH: process.env.PATH,
+        RUNNER_TOKEN: 'top-secret',
+        OPENAI_API_KEY: 'sk-top-secret',
+      },
+    });
+    expect(res.ok).toBe(true);
+    expect(res.stdout).toContain('LEAK=NONE');
+  });
+
+  it('rejects forbidden npx flags and refuses cmd.exe fallback for unresolvable Windows shims', async () => {
+    const res = await runNpxSkillInstall({
+      args: ['--yes', '--call', 'echo pwn'],
+      npxPathOverride: process.execPath,
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toMatch(/not allowed/i);
+
+    expect(() =>
+      resolveNpxSpawnCommand(
+        'C:\\does-not-exist\\npx.cmd',
+        ['--yes', 'modern-web-guidance@latest'],
+        { ComSpec: 'cmd.exe' },
+        'win32',
+      ),
+    ).toThrow(/Unable to safely resolve Windows shim/i);
+  });
+
+  it('enforces decoded size, file count, and total size limits in syncSkillAssetsToStateRoot', async () => {
+    const stateRoot = await makeTempDir('agentmesh-sync-limits-');
+    const chunk = Buffer.alloc(500 * 1024, 0x42);
+    const chunkB64 = chunk.toString('base64');
+    const oversized = Buffer.alloc(MAX_SKILL_COMPANION_FILE_BYTES + 1, 0x43);
+
+    const syncRes = await syncSkillAssetsToStateRoot(stateRoot, [
+      {
+        slug: 'capped-skill',
+        files: [
+          // Oversized single file (skipped)
+          {
+            relativePath: 'too-big.bin',
+            contentBase64: oversized.toString('base64'),
+            sizeBytes: oversized.length,
+          },
+          // Invalid base64 (skipped)
+          {
+            relativePath: 'invalid.bin',
+            contentBase64: 'not*valid*base64',
+            sizeBytes: 10,
+          },
+          // Mismatched declared sizeBytes (skipped)
+          {
+            relativePath: 'mismatch.txt',
+            contentBase64: Buffer.from('abc', 'utf8').toString('base64'),
+            sizeBytes: 99,
+          },
+          // 5 valid 500 KB chunks -> only first 4 fit in 2 MB total cap
+          ...Array.from({ length: 5 }, (_, i) => ({
+            relativePath: `chunk-${i}.bin`,
+            contentBase64: chunkB64,
+            sizeBytes: chunk.length,
+          })),
+        ],
+      },
+      {
+        slug: 'many-files',
+        files: Array.from({ length: MAX_SKILL_COMPANION_FILES_PER_SKILL + 5 }, (_, i) => ({
+          relativePath: `f-${i}.txt`,
+          contentBase64: Buffer.from('ok', 'utf8').toString('base64'),
+          sizeBytes: 2,
+        })),
+      },
+    ]);
+
+    expect(syncRes.syncedCount).toBe(4 + MAX_SKILL_COMPANION_FILES_PER_SKILL);
   });
 });

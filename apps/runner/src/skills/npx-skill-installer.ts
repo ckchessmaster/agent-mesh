@@ -3,11 +3,14 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  decodeAndMeasureBase64Bytes,
   isSafeRelativeSkillPath,
   MAX_SKILL_COMPANION_FILE_BYTES,
+  MAX_SKILL_COMPANION_FILES_PER_SKILL,
   MAX_SKILL_COMPANION_TOTAL_BYTES,
   parseSkillFrontmatter,
   slugifySkillName,
+  validateNpxSkillArgs,
   type CompanionFile,
   type HarvestedSkillCandidate,
   type SkillAssetSyncPackage,
@@ -75,13 +78,55 @@ function pathPreferenceRank(relPath: string): number {
   return 5;
 }
 
+/**
+ * Explicit allowlist of safe runtime, terminal, and network/proxy variables
+ * forwarded to untrusted third-party `npx` processes. Never forward the full
+ * runner `process.env` (which can hold OAuth tokens, API keys, and secrets).
+ */
+const SAFE_NPX_ENV_KEYS = new Set([
+  'PATH',
+  'PATHEXT',
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TZ',
+  'TERM',
+  'COLORTERM',
+  'TERM_PROGRAM',
+  'LINES',
+  'COLUMNS',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'ALL_PROXY',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'NODE_EXTRA_CA_CERTS',
+  'NPM_CONFIG_REGISTRY',
+]);
+
 export function buildNpxSkillEnv(options: {
   homeDir: string;
   npmCacheDir: string;
   baseEnv?: NodeJS.ProcessEnv;
   interactive?: boolean;
 }): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...(options.baseEnv ?? process.env) };
+  const sourceEnv = options.baseEnv ?? process.env;
+  const env: NodeJS.ProcessEnv = {};
+
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue;
+    if (SAFE_NPX_ENV_KEYS.has(key.toUpperCase())) {
+      env[key] = value;
+    }
+  }
+
   env.HOME = options.homeDir;
   if (process.platform === 'win32') {
     env.USERPROFILE = options.homeDir;
@@ -161,6 +206,7 @@ async function collectCompanionFiles(skillDir: string, skillMdPath: string): Pro
         if (SKIP_DIRS.has(entry.name)) continue;
         await walk(fullPath, depth + 1);
       } else if (entry.isFile()) {
+        if (files.length >= MAX_SKILL_COMPANION_FILES_PER_SKILL) continue;
         if (path.resolve(fullPath) === path.resolve(skillMdPath)) continue;
         const rel = toPosixRelative(skillDir, fullPath);
         if (!isSafeRelativeSkillPath(rel)) continue;
@@ -286,21 +332,23 @@ export async function harvestSkillsFromStaging(
 
 /**
  * Resolves the `npx` command/args accounting for Windows `.cmd` shim spawning.
+ * Never falls back to `cmd.exe /c` to avoid shell interpretation / injection.
  */
 export function resolveNpxSpawnCommand(
   npxBinary: string,
   args: readonly string[],
-  env: NodeJS.ProcessEnv,
+  _env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
 ): { command: string; args: string[] } {
-  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(npxBinary)) {
+  validateNpxSkillArgs(args);
+  if (platform === 'win32' && /\.(cmd|bat)$/i.test(npxBinary)) {
     const resolved = resolveWindowsNpmCmdShim(npxBinary);
-    if (resolved) {
-      return { command: resolved.command, args: [...resolved.argsPrefix, ...args] };
+    if (!resolved) {
+      throw new Error(
+        `Unable to safely resolve Windows shim "${npxBinary}" without invoking cmd.exe.`,
+      );
     }
-    return {
-      command: env.ComSpec || 'cmd.exe',
-      args: ['/d', '/s', '/c', npxBinary, ...args],
-    };
+    return { command: resolved.command, args: [...resolved.argsPrefix, ...args] };
   }
   return { command: npxBinary, args: [...args] };
 }
@@ -325,6 +373,19 @@ export async function runNpxSkillInstall(
       stderr: '',
       skills: [],
       error: 'npx is not installed or not available on PATH on this runner.',
+    };
+  }
+
+  try {
+    validateNpxSkillArgs(options.args);
+  } catch (err) {
+    return {
+      ok: false,
+      exitCode: 2,
+      stdout: '',
+      stderr: '',
+      skills: [],
+      error: err instanceof Error ? err.message : String(err),
     };
   }
 
@@ -426,14 +487,27 @@ export async function syncSkillAssetsToStateRoot(
     if (!relToRoot || relToRoot.startsWith('..') || path.isAbsolute(relToRoot)) continue;
 
     await fs.mkdir(skillDir, { recursive: true });
+    let packageBytes = 0;
+    let packageFileCount = 0;
     for (const file of pkg.files) {
+      if (packageFileCount >= MAX_SKILL_COMPANION_FILES_PER_SKILL) break;
       if (!isSafeRelativeSkillPath(file.relativePath)) continue;
+      const declaredBytes = file.sizeBytes;
+      const decodedBytes = decodeAndMeasureBase64Bytes(file.contentBase64);
+      if (decodedBytes === null) continue;
+      if (decodedBytes > MAX_SKILL_COMPANION_FILE_BYTES) continue;
+      if (decodedBytes !== declaredBytes) continue;
+      if (packageBytes + decodedBytes > MAX_SKILL_COMPANION_TOTAL_BYTES) continue;
       const destPath = path.resolve(skillDir, file.relativePath);
       const relToSkill = path.relative(skillDir, destPath);
       if (!relToSkill || relToSkill.startsWith('..') || path.isAbsolute(relToSkill)) continue;
-      await fs.mkdir(path.dirname(destPath), { recursive: true });
       const buf = Buffer.from(file.contentBase64, 'base64');
+      if (buf.length > MAX_SKILL_COMPANION_FILE_BYTES) continue;
+      if (packageBytes + buf.length > MAX_SKILL_COMPANION_TOTAL_BYTES) continue;
+      await fs.mkdir(path.dirname(destPath), { recursive: true });
       await fs.writeFile(destPath, buf);
+      packageBytes += buf.length;
+      packageFileCount += 1;
       syncedCount += 1;
     }
   }

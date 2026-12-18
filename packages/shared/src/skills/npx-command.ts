@@ -1,7 +1,26 @@
 export const MAX_SKILL_COMPANION_TOTAL_BYTES = 2 * 1024 * 1024; // 2 MB per skill
 export const MAX_SKILL_COMPANION_FILE_BYTES = 512 * 1024; // 512 KB per file
+export const MAX_SKILL_COMPANION_FILES_PER_SKILL = 64;
+export const MAX_SKILL_COMPANION_BASE64_LENGTH =
+  Math.ceil(MAX_SKILL_COMPANION_FILE_BYTES / 3) * 4;
+export const MAX_SKILLS_PER_PACKAGE_COMMIT = 20;
+export const MAX_NPX_SKILL_COMMIT_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const MAX_NPX_SKILL_ARGS = 64;
 export const MAX_NPX_SKILL_COMMAND_LENGTH = 2000;
+
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/**
+ * Validates canonical base64 (without whitespace) and returns its decoded byte length,
+ * or `null` if invalid. Works identically in Node and browser runtimes.
+ */
+export function decodeAndMeasureBase64Bytes(contentBase64: string): number | null {
+  if (contentBase64.length === 0) return 0;
+  if (contentBase64.length % 4 !== 0) return null;
+  if (!BASE64_RE.test(contentBase64)) return null;
+  const padding = contentBase64.endsWith('==') ? 2 : contentBase64.endsWith('=') ? 1 : 0;
+  return (contentBase64.length / 4) * 3 - padding;
+}
 
 export interface ParsedNpxSkillCommand {
   /** Arguments to pass directly to the `npx` binary (always includes `--yes` or `-y`). */
@@ -22,6 +41,95 @@ export class NpxCommandParseError extends Error {
 }
 
 const FORBIDDEN_TOKEN_OPS = new Set([';', '&&', '||', '|', '>', '>>', '<', '<<', '&']);
+const FORBIDDEN_TOKEN_CHARS_RE = /[;&|><`\r\n\0^%]/;
+
+/**
+ * Flags that allow arbitrary shell or Node code execution via `npx` / `npm`
+ * and must never be accepted from user input.
+ */
+const FORBIDDEN_NPX_FLAGS = new Set([
+  '-c',
+  '--call',
+  '--node-options',
+  '--shell',
+  '--script-shell',
+]);
+
+function assertSafeTokenContent(token: string): void {
+  if (token.length === 0) {
+    throw new NpxCommandParseError('Command must not contain empty arguments.');
+  }
+  if (FORBIDDEN_TOKEN_OPS.has(token)) {
+    throw new NpxCommandParseError(`Shell operator "${token}" is not allowed.`);
+  }
+  if (FORBIDDEN_TOKEN_CHARS_RE.test(token)) {
+    throw new NpxCommandParseError(
+      `Argument "${token}" contains forbidden shell metacharacters.`,
+    );
+  }
+  if (token.includes('$(')) {
+    throw new NpxCommandParseError('Command substitution "$(" is not allowed.');
+  }
+}
+
+/**
+ * Validates already-tokenized `npx` arguments against forbidden code-execution
+ * flags and shell metacharacters (used both at parse time and on the runner).
+ */
+export function validateNpxSkillArgs(args: readonly string[]): void {
+  if (args.length === 0) {
+    throw new NpxCommandParseError('Please specify a package after "npx".');
+  }
+  if (args.length > MAX_NPX_SKILL_ARGS) {
+    throw new NpxCommandParseError(`Command has too many arguments (max ${MAX_NPX_SKILL_ARGS}).`);
+  }
+
+  let seenPositional = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i]!;
+    assertSafeTokenContent(tok);
+
+    if (tok === '--') {
+      seenPositional = true;
+      continue;
+    }
+
+    const eqIdx = tok.indexOf('=');
+    const flagName = (eqIdx >= 0 ? tok.slice(0, eqIdx) : tok).toLowerCase();
+
+    if (FORBIDDEN_NPX_FLAGS.has(flagName)) {
+      throw new NpxCommandParseError(`Flag "${flagName}" is not allowed.`);
+    }
+
+    // Reject combined or attached short `-c` flags (e.g. `-yc`, `-cfoo`, `-c/bin/sh`) before the package positional
+    if (!seenPositional && tok.startsWith('-') && !tok.startsWith('--') && tok.length > 1) {
+      if (tok.slice(1).toLowerCase().startsWith('c') || (/^-[A-Za-z]+$/.test(tok) && tok.slice(1).toLowerCase().includes('c'))) {
+        throw new NpxCommandParseError(`Flag "-c" (in "${tok}") is not allowed.`);
+      }
+      if (tok === '-p') {
+        // Skip the package spec value for `-p <pkg>`
+        i += 1;
+        if (i < args.length) {
+          assertSafeTokenContent(args[i]!);
+        }
+        continue;
+      }
+    }
+
+    if (flagName === '--package' && eqIdx < 0) {
+      i += 1;
+      if (i < args.length) {
+        assertSafeTokenContent(args[i]!);
+      }
+      continue;
+    }
+
+    if (!tok.startsWith('-')) {
+      seenPositional = true;
+    }
+  }
+}
 
 /**
  * Tokenizes a command line safely without invoking a shell.
@@ -177,7 +285,7 @@ function normalizeRepoDisplayName(rawSpec: string): string {
 /**
  * Flags consumed by `npx` itself that take a separate value argument.
  */
-const NPX_FLAGS_WITH_VALUE = new Set(['-p', '--package', '-c', '--call', '--node-options']);
+const NPX_FLAGS_WITH_VALUE = new Set(['-p', '--package']);
 
 /**
  * Derives a human-readable package display name from parsed `npx` arguments.
@@ -274,21 +382,12 @@ export function parseNpxSkillCommand(raw: string): ParsedNpxSkillCommand {
     throw new NpxCommandParseError('Please specify a package after "npx".');
   }
 
-  for (const tok of rawArgs) {
-    if (tok.length === 0) {
-      throw new NpxCommandParseError('Command must not contain empty arguments.');
-    }
-    if (FORBIDDEN_TOKEN_OPS.has(tok)) {
-      throw new NpxCommandParseError(`Shell operator "${tok}" is not allowed.`);
-    }
-  }
+  validateNpxSkillArgs(rawArgs);
 
   const hasYesFlag = rawArgs.some((t) => t === '-y' || t === '--yes');
   const spawnArgs = hasYesFlag ? [...rawArgs] : ['--yes', ...rawArgs];
 
-  if (spawnArgs.length > MAX_NPX_SKILL_ARGS) {
-    throw new NpxCommandParseError(`Command has too many arguments (max ${MAX_NPX_SKILL_ARGS}).`);
-  }
+  validateNpxSkillArgs(spawnArgs);
 
   const packageName = deriveNpxPackageName(spawnArgs);
   const command = ['npx', ...rawArgs.map(formatDisplayToken)].join(' ');

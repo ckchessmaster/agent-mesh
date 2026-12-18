@@ -1,4 +1,12 @@
 import { z } from 'zod';
+import {
+  decodeAndMeasureBase64Bytes,
+  MAX_SKILL_COMPANION_BASE64_LENGTH,
+  MAX_SKILL_COMPANION_FILE_BYTES,
+  MAX_SKILL_COMPANION_FILES_PER_SKILL,
+  MAX_SKILL_COMPANION_TOTAL_BYTES,
+  MAX_SKILLS_PER_PACKAGE_COMMIT,
+} from '../skills/npx-command.js';
 
 // ---------------------------------------------------------------------------
 // Core Enums
@@ -1005,24 +1013,69 @@ export type CustomSkillModeHint = z.infer<typeof CustomSkillModeHintSchema>;
 export const CustomSkillTriggerModeSchema = z.enum(['manual', 'auto', 'always']);
 export type CustomSkillTriggerMode = z.infer<typeof CustomSkillTriggerModeSchema>;
 
-export const CompanionFileSchema = z.object({
-  relativePath: z
-    .string()
-    .min(1)
-    .max(512)
-    .refine(
-      (p) =>
-        !p.startsWith('/') &&
-        !p.startsWith('\\') &&
-        !/^[a-zA-Z]:/.test(p) &&
-        !p.includes('\0') &&
-        p.split(/[\\/]/).every((seg) => seg.length > 0 && seg !== '.' && seg !== '..'),
-      'relativePath must be a safe relative path without traversal segments',
-    ),
-  contentBase64: z.string(),
-  sizeBytes: z.number().int().nonnegative(),
-});
+export const CompanionFileSchema = z
+  .object({
+    relativePath: z
+      .string()
+      .min(1)
+      .max(512)
+      .refine(
+        (p) =>
+          !p.startsWith('/') &&
+          !p.startsWith('\\') &&
+          !/^[a-zA-Z]:/.test(p) &&
+          !p.includes('\0') &&
+          p.split(/[\\/]/).every((seg) => seg.length > 0 && seg !== '.' && seg !== '..'),
+        'relativePath must be a safe relative path without traversal segments',
+      ),
+    contentBase64: z.string().max(MAX_SKILL_COMPANION_BASE64_LENGTH),
+    sizeBytes: z.number().int().nonnegative().max(MAX_SKILL_COMPANION_FILE_BYTES),
+  })
+  .superRefine((val, ctx) => {
+    const decodedBytes = decodeAndMeasureBase64Bytes(val.contentBase64);
+    if (decodedBytes === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['contentBase64'],
+        message: 'contentBase64 must be valid base64 without whitespace.',
+      });
+      return;
+    }
+    if (decodedBytes > MAX_SKILL_COMPANION_FILE_BYTES) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['contentBase64'],
+        message: `Companion file exceeds maximum size of ${MAX_SKILL_COMPANION_FILE_BYTES} bytes.`,
+      });
+      return;
+    }
+    if (decodedBytes !== val.sizeBytes) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['sizeBytes'],
+        message: `sizeBytes (${val.sizeBytes}) does not match decoded base64 length (${decodedBytes}).`,
+      });
+    }
+  });
 export type CompanionFile = z.infer<typeof CompanionFileSchema>;
+
+export const CompanionFilesArraySchema = z
+  .array(CompanionFileSchema)
+  .max(MAX_SKILL_COMPANION_FILES_PER_SKILL)
+  .superRefine((files, ctx) => {
+    let totalBytes = 0;
+    for (const f of files) {
+      const decoded = decodeAndMeasureBase64Bytes(f.contentBase64) ?? 0;
+      totalBytes += decoded;
+      if (totalBytes > MAX_SKILL_COMPANION_TOTAL_BYTES) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Companion files exceed maximum total size of ${MAX_SKILL_COMPANION_TOTAL_BYTES} bytes per skill.`,
+        });
+        return;
+      }
+    }
+  });
 
 export const SkillPackageSchema = z.object({
   id: z.string().min(1),
@@ -1043,7 +1096,7 @@ export const HarvestedSkillCandidateSchema = z.object({
   content: z.string().min(1).max(64_000),
   sourcePath: z.string().min(1).max(512),
   slug: z.string().min(1).max(120),
-  companionFiles: z.array(CompanionFileSchema).default([]),
+  companionFiles: CompanionFilesArraySchema.default([]),
 });
 export type HarvestedSkillCandidate = z.infer<typeof HarvestedSkillCandidateSchema>;
 
@@ -1060,7 +1113,7 @@ export const NpxSkillCommitRequestSchema = z.object({
     .optional()
     .transform((v) => (v === '' || v === undefined ? null : v)),
   defaultTriggerMode: CustomSkillTriggerModeSchema.default('auto'),
-  selectedSkills: z.array(HarvestedSkillCandidateSchema).min(1),
+  selectedSkills: z.array(HarvestedSkillCandidateSchema).min(1).max(MAX_SKILLS_PER_PACKAGE_COMMIT),
 });
 export type NpxSkillCommitRequest = z.input<typeof NpxSkillCommitRequestSchema>;
 
@@ -1153,7 +1206,7 @@ export const CustomSkillSchema = z
     packageId: z.string().min(1).nullable().optional(),
     packageName: z.string().min(1).nullable().optional(),
     sourcePath: z.string().min(1).nullable().optional(),
-    companionFiles: z.array(CompanionFileSchema).nullable().optional(),
+    companionFiles: CompanionFilesArraySchema.nullable().optional(),
     createdAt: z.string().datetime(),
     updatedAt: z.string().datetime(),
   })

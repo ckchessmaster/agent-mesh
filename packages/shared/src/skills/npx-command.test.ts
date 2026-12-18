@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CompanionFileSchema,
+  CompanionFilesArraySchema,
+} from '../schemas/domain.js';
+import {
+  decodeAndMeasureBase64Bytes,
   deriveNpxPackageName,
   isSafeRelativeSkillPath,
+  MAX_SKILL_COMPANION_FILE_BYTES,
+  MAX_SKILL_COMPANION_FILES_PER_SKILL,
   NpxCommandParseError,
   parseNpxSkillCommand,
   slugifySkillName,
@@ -61,7 +68,7 @@ describe('parseNpxSkillCommand', () => {
     expect(() => parseNpxSkillCommand('npm install foo')).toThrow(NpxCommandParseError);
   });
 
-  it('rejects shell metacharacters, command substitution, and newlines', () => {
+  it('rejects shell metacharacters, command substitution, and newlines (including inside single quotes)', () => {
     const bad = [
       'npx foo; rm -rf /',
       'npx foo && cat /etc/passwd',
@@ -72,6 +79,12 @@ describe('parseNpxSkillCommand', () => {
       'npx foo `whoami`',
       'npx foo $(whoami)',
       'npx foo "$(id)"',
+      "npx foo '; rm -rf /'",
+      "npx foo '$(whoami)'",
+      "npx foo 'a&b'",
+      "npx foo 'a|b'",
+      "npx foo '%TEMP%'",
+      "npx foo 'a^b'",
       'npx foo\nrm -rf /',
       'npx "unclosed',
     ];
@@ -80,6 +93,77 @@ describe('parseNpxSkillCommand', () => {
         NpxCommandParseError,
       );
     }
+  });
+
+  it('rejects dangerous npx/npm code-execution flags', () => {
+    const bad = [
+      'npx -c "echo pwn"',
+      'npx --call "echo pwn"',
+      'npx --call="echo pwn"',
+      'npx --node-options "--require=./evil.js" foo',
+      'npx --node-options="--require=./evil.js" foo',
+      'npx --shell=/bin/sh foo',
+      'npx --script-shell=/bin/sh foo',
+      'npx -yc "echo pwn"',
+      'npx -cfoo',
+      'npx foo --call bar',
+    ];
+    for (const cmd of bad) {
+      expect(() => parseNpxSkillCommand(cmd), `expected rejection for: ${cmd}`).toThrow(
+        NpxCommandParseError,
+      );
+    }
+  });
+});
+
+describe('decodeAndMeasureBase64Bytes & CompanionFile validation', () => {
+  it('validates base64 syntax and computes exact decoded byte length', () => {
+    expect(decodeAndMeasureBase64Bytes('')).toBe(0);
+    expect(decodeAndMeasureBase64Bytes(Buffer.from('hi', 'utf8').toString('base64'))).toBe(2);
+    expect(decodeAndMeasureBase64Bytes(Buffer.from('hello', 'utf8').toString('base64'))).toBe(5);
+    expect(decodeAndMeasureBase64Bytes('not base64!')).toBeNull();
+    expect(decodeAndMeasureBase64Bytes('YWJj\n')).toBeNull();
+    expect(decodeAndMeasureBase64Bytes('abc')).toBeNull();
+  });
+
+  it('enforces per-file limit, matching sizeBytes, file count, and total size caps', () => {
+    const valid = {
+      relativePath: 'notes.txt',
+      contentBase64: Buffer.from('hello', 'utf8').toString('base64'),
+      sizeBytes: 5,
+    };
+    expect(CompanionFileSchema.safeParse(valid).success).toBe(true);
+
+    // Mismatched sizeBytes
+    expect(CompanionFileSchema.safeParse({ ...valid, sizeBytes: 999 }).success).toBe(false);
+
+    // Oversized single file
+    const bigBuf = Buffer.alloc(MAX_SKILL_COMPANION_FILE_BYTES + 1, 0x41);
+    expect(
+      CompanionFileSchema.safeParse({
+        relativePath: 'big.bin',
+        contentBase64: bigBuf.toString('base64'),
+        sizeBytes: bigBuf.length,
+      }).success,
+    ).toBe(false);
+
+    // Total size > 2 MB across 5 x 500 KB files
+    const chunk = Buffer.alloc(500 * 1024, 0x41);
+    const chunkB64 = chunk.toString('base64');
+    const tooLargeTotal = Array.from({ length: 5 }, (_, i) => ({
+      relativePath: `f${i}.bin`,
+      contentBase64: chunkB64,
+      sizeBytes: chunk.length,
+    }));
+    expect(CompanionFilesArraySchema.safeParse(tooLargeTotal).success).toBe(false);
+
+    // File count > MAX_SKILL_COMPANION_FILES_PER_SKILL
+    const tooManyFiles = Array.from({ length: MAX_SKILL_COMPANION_FILES_PER_SKILL + 1 }, (_, i) => ({
+      relativePath: `f${i}.txt`,
+      contentBase64: valid.contentBase64,
+      sizeBytes: valid.sizeBytes,
+    }));
+    expect(CompanionFilesArraySchema.safeParse(tooManyFiles).success).toBe(false);
   });
 });
 

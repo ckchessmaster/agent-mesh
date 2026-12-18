@@ -185,4 +185,107 @@ describe('npx skill package routes', () => {
 
     await app.close();
   });
+
+  it('accepts valid companion-file commits above 1 MiB and rejects invalid/oversized payloads', async () => {
+    const app = Fastify();
+    app.setErrorHandler((err, _req, reply) => {
+      if (err && typeof err === 'object' && 'name' in err && err.name === 'ZodError') {
+        return reply.code(400).send({ error: 'validation_error', message: String(err) });
+      }
+      throw err;
+    });
+
+    registerSkillRoutes(app, {
+      customSkillStore: new InMemoryCustomSkillStore(),
+      skillPackageStore: new InMemorySkillPackageStore(),
+      runnerDispatcher: {
+        hasOnlineRunner: () => true,
+        hasPooledNpxRunner: () => true,
+        syncSkillAssets: () => 1,
+      } as never,
+    });
+
+    // 4 x 450 KB = 1.8 MB raw (~2.4 MB base64) -> well over Fastify's default 1 MiB body limit
+    const chunk = Buffer.alloc(450 * 1024, 0x61);
+    const chunkB64 = chunk.toString('base64');
+    const largeValidCandidate = makeCandidate({
+      name: 'Large Valid Skill',
+      companionFiles: Array.from({ length: 4 }, (_, i) => ({
+        relativePath: `references/part-${i}.bin`,
+        contentBase64: chunkB64,
+        sizeBytes: chunk.length,
+      })),
+    });
+
+    const okRes = await app.inject({
+      method: 'POST',
+      url: '/api/skills/npx/commit',
+      payload: {
+        command: 'npx modern-web-guidance@latest install',
+        defaultTriggerMode: 'auto',
+        selectedSkills: [largeValidCandidate],
+      },
+    });
+    expect(okRes.statusCode).toBe(201);
+
+    // Mismatched sizeBytes rejected with 400
+    const badSizeRes = await app.inject({
+      method: 'POST',
+      url: '/api/skills/npx/commit',
+      payload: {
+        command: 'npx modern-web-guidance@latest install',
+        selectedSkills: [
+          makeCandidate({
+            name: 'Bad Size Skill',
+            companionFiles: [
+              {
+                relativePath: 'a.txt',
+                contentBase64: Buffer.from('abc', 'utf8').toString('base64'),
+                sizeBytes: 999,
+              },
+            ],
+          }),
+        ],
+      },
+    });
+    expect(badSizeRes.statusCode).toBe(400);
+
+    // Total companion size > 2 MB rejected with 400
+    const bigChunk = Buffer.alloc(500 * 1024, 0x62);
+    const bigChunkB64 = bigChunk.toString('base64');
+    const overTotalRes = await app.inject({
+      method: 'POST',
+      url: '/api/skills/npx/commit',
+      payload: {
+        command: 'npx modern-web-guidance@latest install',
+        selectedSkills: [
+          makeCandidate({
+            name: 'Over Total Skill',
+            companionFiles: Array.from({ length: 5 }, (_, i) => ({
+              relativePath: `references/big-${i}.bin`,
+              contentBase64: bigChunkB64,
+              sizeBytes: bigChunk.length,
+            })),
+          }),
+        ],
+      },
+    });
+    expect(overTotalRes.statusCode).toBe(400);
+
+    // Dangerous flags & single-quoted metacharacters rejected with 400 on preview
+    for (const cmd of [
+      'npx --call "echo pwn"',
+      'npx --node-options=--require=./x.js foo',
+      "npx foo '; rm -rf /'",
+    ]) {
+      const badPreview = await app.inject({
+        method: 'POST',
+        url: '/api/skills/npx/preview',
+        payload: { command: cmd },
+      });
+      expect(badPreview.statusCode, `expected 400 for: ${cmd}`).toBe(400);
+    }
+
+    await app.close();
+  });
 });

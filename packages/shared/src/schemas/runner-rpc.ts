@@ -2,7 +2,7 @@ import { z } from 'zod';
 import {
   AuthVaultBundlePayloadSchema,
   AuthVaultScopeTypeSchema,
-  CompanionFileSchema,
+  CompanionFilesArraySchema,
   ContextBreakdownSchema,
   DEFAULT_POOLED_RUNNER_PRIORITY,
   HarnessTypeSchema,
@@ -1679,7 +1679,7 @@ export type ServerNpxSkillHarvestRequestMessage = z.infer<
 
 export const SkillAssetSyncPackageSchema = z.object({
   slug: z.string().min(1).max(120),
-  files: z.array(CompanionFileSchema),
+  files: CompanionFilesArraySchema,
 });
 export type SkillAssetSyncPackage = z.infer<typeof SkillAssetSyncPackageSchema>;
 

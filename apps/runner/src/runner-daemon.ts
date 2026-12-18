@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   formatAuthVaultBundleKey,
   HarnessTypeSchema,
+  validateNpxSkillArgs,
   type AuthVaultBundlePayload,
   type CompanionProbeSpec,
   type HarnessType,
@@ -3268,6 +3269,7 @@ export class RunnerDaemon {
         if (!npxArgs || npxArgs.length === 0) {
           throw new Error('npxArgs are required for npx_skill_install terminal sessions');
         }
+        validateNpxSkillArgs(npxArgs);
         const npxBinary = await findExecutableInPath('npx', { baseEnv: process.env });
         if (!npxBinary) {
           throw new Error('npx is not installed or not available on PATH on this runner.');

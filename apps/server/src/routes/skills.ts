@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   BUILTIN_AGENTMESH_SKILLS,
   CreateCustomSkillSchema,
+  MAX_NPX_SKILL_COMMIT_BODY_BYTES,
   NpxCommandParseError,
   NpxSkillCommitRequestSchema,
   NpxSkillPreviewRequestSchema,
@@ -294,7 +295,10 @@ export function registerSkillRoutes(app: FastifyInstance, deps: SkillRoutesDeps)
     }
   });
 
-  app.post('/api/skills/npx/commit', async (request, reply) => {
+  app.post(
+    '/api/skills/npx/commit',
+    { bodyLimit: MAX_NPX_SKILL_COMMIT_BODY_BYTES },
+    async (request, reply) => {
     if (!deps.skillPackageStore || !deps.customSkillStore) {
       return reply
         .code(501)
