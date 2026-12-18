@@ -486,11 +486,12 @@ export async function syncSkillAssetsToStateRoot(
     const relToRoot = path.relative(path.resolve(skillsRoot), skillDir);
     if (!relToRoot || relToRoot.startsWith('..') || path.isAbsolute(relToRoot)) continue;
 
-    await fs.mkdir(skillDir, { recursive: true });
+    // Validate and decode all files before clearing the existing directory so
+    // an entirely malformed payload cannot wipe a previously healthy skill dir.
+    const validated: Array<{ destPath: string; buf: Buffer }> = [];
     let packageBytes = 0;
-    let packageFileCount = 0;
     for (const file of pkg.files) {
-      if (packageFileCount >= MAX_SKILL_COMPANION_FILES_PER_SKILL) break;
+      if (validated.length >= MAX_SKILL_COMPANION_FILES_PER_SKILL) break;
       if (!isSafeRelativeSkillPath(file.relativePath)) continue;
       const declaredBytes = file.sizeBytes;
       const decodedBytes = decodeAndMeasureBase64Bytes(file.contentBase64);
@@ -504,10 +505,25 @@ export async function syncSkillAssetsToStateRoot(
       const buf = Buffer.from(file.contentBase64, 'base64');
       if (buf.length > MAX_SKILL_COMPANION_FILE_BYTES) continue;
       if (packageBytes + buf.length > MAX_SKILL_COMPANION_TOTAL_BYTES) continue;
+      packageBytes += buf.length;
+      validated.push({ destPath, buf });
+    }
+
+    if (pkg.files.length > 0 && validated.length === 0) {
+      continue;
+    }
+
+    // Clear stale/removed/renamed companion files for this isolated skill dir.
+    await fs.rm(skillDir, { recursive: true, force: true }).catch(() => undefined);
+    if (validated.length === 0) {
+      removedCount += 1;
+      continue;
+    }
+
+    await fs.mkdir(skillDir, { recursive: true });
+    for (const { destPath, buf } of validated) {
       await fs.mkdir(path.dirname(destPath), { recursive: true });
       await fs.writeFile(destPath, buf);
-      packageBytes += buf.length;
-      packageFileCount += 1;
       syncedCount += 1;
     }
   }
@@ -521,12 +537,24 @@ export async function syncSkillAssetsToStateRoot(
  */
 export class NpxStagingRegistry {
   private readonly entries = new Map<string, NpxStagingWorkspace>();
+  private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly sweepIntervalMs: number;
 
-  constructor(private readonly ttlMs: number = DEFAULT_NPX_STAGING_TTL_MS) {}
+  constructor(
+    private readonly ttlMs: number = DEFAULT_NPX_STAGING_TTL_MS,
+    sweepIntervalMs?: number,
+  ) {
+    this.sweepIntervalMs = sweepIntervalMs ?? Math.max(100, Math.min(ttlMs, 60_000));
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
 
   set(workspace: NpxStagingWorkspace): void {
     this.sweepExpired();
     this.entries.set(workspace.stagingId, workspace);
+    this.ensureSweepTimer();
   }
 
   get(stagingId: string): NpxStagingWorkspace | undefined {
@@ -538,14 +566,33 @@ export class NpxStagingRegistry {
     const existing = this.entries.get(stagingId);
     if (existing) {
       this.entries.delete(stagingId);
+      if (this.entries.size === 0) {
+        this.stopSweepTimer();
+      }
       await existing.cleanup();
     }
   }
 
   async disposeAll(): Promise<void> {
+    this.stopSweepTimer();
     const all = Array.from(this.entries.values());
     this.entries.clear();
     await Promise.all(all.map((w) => w.cleanup()));
+  }
+
+  private ensureSweepTimer(): void {
+    if (this.sweepTimer || this.entries.size === 0) return;
+    this.sweepTimer = setInterval(() => {
+      this.sweepExpired();
+    }, this.sweepIntervalMs);
+    this.sweepTimer.unref?.();
+  }
+
+  private stopSweepTimer(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
   }
 
   private sweepExpired(): void {
@@ -555,6 +602,9 @@ export class NpxStagingRegistry {
         this.entries.delete(id);
         void workspace.cleanup();
       }
+    }
+    if (this.entries.size === 0) {
+      this.stopSweepTimer();
     }
   }
 }

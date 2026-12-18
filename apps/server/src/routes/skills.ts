@@ -198,9 +198,17 @@ export function registerSkillRoutes(app: FastifyInstance, deps: SkillRoutesDeps)
       }
     }
 
+    const existing = await deps.customSkillStore.getById(request.params.id);
     const skill = await deps.customSkillStore.update(request.params.id, parsed);
     if (!skill) {
       return reply.code(404).send({ error: 'not_found', message: 'Custom skill not found' });
+    }
+    if (existing?.companionFiles && existing.companionFiles.length > 0) {
+      const oldKey = buildSkillAssetDirKey(existing);
+      const newKey = buildSkillAssetDirKey(skill);
+      if (oldKey !== newKey) {
+        broadcastSkillAssets([skill], [oldKey]);
+      }
     }
     return {
       skill,

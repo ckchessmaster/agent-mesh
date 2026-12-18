@@ -514,6 +514,7 @@ export class RunnerDaemon {
   private readonly syncCliAuthStateImpl: typeof syncCliAuthState;
   private readonly discoverRunnerSkillsImpl: typeof discoverRunnerSkills;
   private readonly npxStagingRegistry = new NpxStagingRegistry();
+  private readonly terminalNpxStagingIds = new Map<string, string>();
   private cachedNpxAvailable: boolean | undefined;
   private npxAvailableCheckedAt = 0;
   private readonly autoPrepareWorktree: boolean;
@@ -3279,28 +3280,53 @@ export class RunnerDaemon {
           stateRoot: this.config.stateRoot,
         });
         this.npxStagingRegistry.set(workspace);
-        const env = buildNpxSkillEnv({
-          homeDir: workspace.homeDir,
-          npmCacheDir: workspace.npmCacheDir,
-          baseEnv: process.env,
-          interactive: true,
-        });
-        const spawnSpec = resolveNpxSpawnCommand(npxBinary, npxArgs, env);
-        await this.terminalManager.open(
-          {
-            terminalId: message.terminalId,
-            sessionId: message.sessionId,
-            cwd: workspace.workspaceDir,
-            bypassAllowedRoot: true,
-            cols: message.cols,
-            rows: message.rows,
-            command: spawnSpec.command,
-            args: spawnSpec.args,
-            env,
-            pty: message.pty ?? true,
+        this.terminalNpxStagingIds.set(message.terminalId, workspace.stagingId);
+        const npxCallbacks = {
+          onOutput: callbacks.onOutput,
+          onExit: (
+            terminalId: string,
+            sessionId: string,
+            exitCode: number | null,
+            signal: string | null,
+          ) => {
+            const trackedStagingId = this.terminalNpxStagingIds.get(terminalId);
+            if (trackedStagingId) {
+              this.terminalNpxStagingIds.delete(terminalId);
+              if (exitCode !== 0) {
+                void this.npxStagingRegistry.delete(trackedStagingId);
+              }
+            }
+            callbacks.onExit(terminalId, sessionId, exitCode, signal);
           },
-          callbacks,
-        );
+        };
+        try {
+          const env = buildNpxSkillEnv({
+            homeDir: workspace.homeDir,
+            npmCacheDir: workspace.npmCacheDir,
+            baseEnv: process.env,
+            interactive: true,
+          });
+          const spawnSpec = resolveNpxSpawnCommand(npxBinary, npxArgs, env);
+          await this.terminalManager.open(
+            {
+              terminalId: message.terminalId,
+              sessionId: message.sessionId,
+              cwd: workspace.workspaceDir,
+              bypassAllowedRoot: true,
+              cols: message.cols,
+              rows: message.rows,
+              command: spawnSpec.command,
+              args: spawnSpec.args,
+              env,
+              pty: message.pty ?? true,
+            },
+            npxCallbacks,
+          );
+        } catch (err) {
+          this.terminalNpxStagingIds.delete(message.terminalId);
+          await this.npxStagingRegistry.delete(workspace.stagingId);
+          throw err;
+        }
       } else if (message.cliLoginHarness) {
         const launchSpec = await this.buildCliLoginLaunchSpecImpl({
           harness: message.cliLoginHarness,
@@ -3456,10 +3482,15 @@ export class RunnerDaemon {
   }
 
   private async handleTerminalClose(message: ServerTerminalCloseMessage): Promise<void> {
+    const stagingId = this.terminalNpxStagingIds.get(message.terminalId);
+    this.terminalNpxStagingIds.delete(message.terminalId);
     await this.terminalManager.close(
       message.terminalId,
       message.signal as NodeJS.Signals | undefined,
     );
+    if (stagingId) {
+      await this.npxStagingRegistry.delete(stagingId);
+    }
   }
 
   private async handleAuthVaultSync(

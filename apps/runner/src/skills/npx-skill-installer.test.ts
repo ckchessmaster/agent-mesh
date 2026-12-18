@@ -9,6 +9,7 @@ import {
 import {
   buildNpxSkillEnv,
   harvestSkillsFromStaging,
+  NpxStagingRegistry,
   resolveNpxSpawnCommand,
   runNpxSkillInstall,
   syncSkillAssetsToStateRoot,
@@ -281,5 +282,90 @@ console.log('HOME=' + process.env.HOME);
     ]);
 
     expect(syncRes.syncedCount).toBe(4 + MAX_SKILL_COMPANION_FILES_PER_SKILL);
+  });
+
+  it('clears removed and renamed companion files on resync while preserving dir on all-malformed payloads', async () => {
+    const stateRoot = await makeTempDir('agentmesh-sync-stale-');
+    const skillDir = path.join(stateRoot, '.agents', 'skills', 'demo--1');
+
+    // Initial sync with old.md and keep.md
+    await syncSkillAssetsToStateRoot(stateRoot, [
+      {
+        slug: 'demo--1',
+        files: [
+          {
+            relativePath: 'references/old.md',
+            contentBase64: Buffer.from('old', 'utf8').toString('base64'),
+            sizeBytes: 3,
+          },
+          {
+            relativePath: 'references/keep.md',
+            contentBase64: Buffer.from('keep v1', 'utf8').toString('base64'),
+            sizeBytes: 7,
+          },
+        ],
+      },
+    ]);
+
+    // Resync with keep.md updated and old.md replaced by new.md
+    await syncSkillAssetsToStateRoot(stateRoot, [
+      {
+        slug: 'demo--1',
+        files: [
+          {
+            relativePath: 'references/keep.md',
+            contentBase64: Buffer.from('keep v2', 'utf8').toString('base64'),
+            sizeBytes: 7,
+          },
+          {
+            relativePath: 'references/new.md',
+            contentBase64: Buffer.from('new', 'utf8').toString('base64'),
+            sizeBytes: 3,
+          },
+        ],
+      },
+    ]);
+
+    await expect(fs.access(path.join(skillDir, 'references', 'old.md'))).rejects.toThrow();
+    expect(await fs.readFile(path.join(skillDir, 'references', 'keep.md'), 'utf8')).toBe('keep v2');
+    expect(await fs.readFile(path.join(skillDir, 'references', 'new.md'), 'utf8')).toBe('new');
+
+    // All-malformed payload must NOT wipe healthy existing directory
+    await syncSkillAssetsToStateRoot(stateRoot, [
+      {
+        slug: 'demo--1',
+        files: [
+          {
+            relativePath: 'bad.txt',
+            contentBase64: 'not*valid*base64',
+            sizeBytes: 5,
+          },
+        ],
+      },
+    ]);
+    expect(await fs.readFile(path.join(skillDir, 'references', 'new.md'), 'utf8')).toBe('new');
+  });
+
+  it('proactively sweeps expired interactive staging workspaces on its timer', async () => {
+    const dir = await makeTempDir('agentmesh-stage-ttl-');
+    let cleaned = false;
+    const registry = new NpxStagingRegistry(40, 20);
+    registry.set({
+      stagingId: 'stage-expire',
+      stagingDir: dir,
+      workspaceDir: dir,
+      homeDir: dir,
+      npmCacheDir: dir,
+      createdAt: Date.now() - 50,
+      cleanup: async () => {
+        cleaned = true;
+      },
+    });
+    expect(registry.size).toBe(1);
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(cleaned).toBe(true);
+    expect(registry.size).toBe(0);
+    await registry.disposeAll();
   });
 });

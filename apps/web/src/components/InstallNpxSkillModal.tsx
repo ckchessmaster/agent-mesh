@@ -28,6 +28,13 @@ export interface InstallNpxSkillModalProps {
   npxSkillInstallAvailable: boolean;
   onClose: () => void;
   onInstalled: (result: NpxSkillCommitResponse) => void;
+  /** Optional initial display state (primarily for SSR/tests). */
+  initialState?: {
+    step?: ModalStep;
+    terminalStatus?: 'connecting' | 'running' | 'exited' | 'error';
+    terminalExitCode?: number | null;
+    command?: string;
+  };
 }
 
 type ModalStep = 'command' | 'running' | 'terminal' | 'preview';
@@ -58,9 +65,10 @@ export function InstallNpxSkillModal({
   npxSkillInstallAvailable,
   onClose,
   onInstalled,
+  initialState,
 }: InstallNpxSkillModalProps) {
-  const [step, setStep] = useState<ModalStep>('command');
-  const [command, setCommand] = useState('');
+  const [step, setStep] = useState<ModalStep>(initialState?.step ?? 'command');
+  const [command, setCommand] = useState(initialState?.command ?? '');
   const [installMode, setInstallMode] = useState<InstallMode>('auto');
   const [projectId, setProjectId] = useState<string>(defaultProjectId ?? '');
   const [triggerMode, setTriggerMode] = useState<CustomSkillTriggerMode>('auto');
@@ -73,9 +81,12 @@ export function InstallNpxSkillModal({
   const [error, setError] = useState<string | null>(null);
   const [committing, setCommitting] = useState(false);
   const [terminalStatus, setTerminalStatus] = useState<'connecting' | 'running' | 'exited' | 'error'>(
-    'connecting',
+    initialState?.terminalStatus ?? 'connecting',
   );
-  const [terminalExitCode, setTerminalExitCode] = useState<number | null>(null);
+  const [terminalExitCode, setTerminalExitCode] = useState<number | null>(
+    initialState?.terminalExitCode ?? null,
+  );
+  const [harvesting, setHarvesting] = useState(false);
 
   const termContainerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<XTerm | null>(null);
@@ -162,6 +173,7 @@ export function InstallNpxSkillModal({
       return;
     }
     setError(null);
+    setHarvesting(false);
     setTerminalStatus('connecting');
     setTerminalExitCode(null);
     setStep('terminal');
@@ -223,6 +235,7 @@ export function InstallNpxSkillModal({
         term.write(frame.data);
       } else if (frame.type === 'harvested') {
         gotHarvest = true;
+        setHarvesting(false);
         if (!frame.ok) {
           setError(frame.error || 'Failed to harvest skills from staging directory.');
           return;
@@ -234,23 +247,30 @@ export function InstallNpxSkillModal({
         closeWs();
         applyHarvestedCandidates(frame.packageName, frame.skills);
       } else if (frame.type === 'exit') {
+        setHarvesting(false);
         setTerminalStatus('exited');
         setTerminalExitCode(frame.exitCode ?? null);
         if (!gotHarvest && frame.exitCode && frame.exitCode !== 0) {
           setError(`npx command exited with code ${frame.exitCode}.`);
         }
       } else if (frame.type === 'error') {
+        setHarvesting(false);
         setTerminalStatus('error');
         setError(frame.message);
       }
     };
 
     ws.onerror = () => {
+      setHarvesting(false);
       setTerminalStatus('error');
       setError('WebSocket connection to interactive terminal failed.');
     };
 
     ws.onclose = () => {
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+      }
+      setHarvesting(false);
       setTerminalStatus((prev) => (prev === 'connecting' || prev === 'running' ? 'exited' : prev));
     };
 
@@ -689,18 +709,29 @@ export function InstallNpxSkillModal({
               </button>
             )}
 
-            {step === 'terminal' && wsRef.current && (
+            {step === 'terminal' && terminalStatus === 'running' && (
               <button
                 type="button"
+                disabled={harvesting}
                 onClick={() => {
-                  if (wsRef.current?.readyState === WebSocket.OPEN) {
-                    wsRef.current.send(JSON.stringify({ type: 'harvest' }));
+                  const ws = wsRef.current;
+                  if (!ws || ws.readyState !== WebSocket.OPEN) {
+                    setTerminalStatus('exited');
+                    setError('Terminal connection is already closed.');
+                    return;
                   }
+                  setError(null);
+                  setHarvesting(true);
+                  ws.send(JSON.stringify({ type: 'harvest' }));
                 }}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
               >
-                <Check className="h-3.5 w-3.5" />
-                Harvest Skills
+                {harvesting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Check className="h-3.5 w-3.5" />
+                )}
+                {harvesting ? 'Harvesting…' : 'Harvest Skills'}
               </button>
             )}
 

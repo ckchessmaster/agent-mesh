@@ -446,4 +446,65 @@ describe('npx skill package routes', () => {
 
     await app.close();
   });
+
+  it('removes old asset directory and syncs new one when PATCH /api/skills/custom/:id renames a skill with companionFiles', async () => {
+    const app = Fastify();
+    const customSkillStore = new InMemoryCustomSkillStore();
+    const skillPackageStore = new InMemorySkillPackageStore();
+    const syncedEvents: Array<{ packages: SkillAssetSyncPackage[]; removeSlugs?: string[] }> = [];
+
+    registerSkillRoutes(app, {
+      customSkillStore,
+      skillPackageStore,
+      runnerDispatcher: {
+        hasOnlineRunner: () => true,
+        hasPooledNpxRunner: () => true,
+        syncSkillAssets: (params: {
+          packages: SkillAssetSyncPackage[];
+          removeSlugs?: string[];
+        }) => {
+          syncedEvents.push(params);
+          return 1;
+        },
+      } as never,
+    });
+
+    const commitRes = await app.inject({
+      method: 'POST',
+      url: '/api/skills/npx/commit',
+      payload: {
+        command: 'npx modern-web-guidance@latest install',
+        selectedSkills: [makeCandidate({ name: 'Original Name' })],
+      },
+    });
+    expect(commitRes.statusCode).toBe(201);
+    const skill = commitRes.json().skills[0];
+    const oldKey = buildSkillAssetDirKey(skill);
+    syncedEvents.length = 0;
+
+    // Description-only patch should NOT emit a rename asset sync
+    const descRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/skills/custom/${skill.id}`,
+      payload: { description: 'Updated description only' },
+    });
+    expect(descRes.statusCode).toBe(200);
+    expect(syncedEvents).toHaveLength(0);
+
+    // Rename patch MUST delete old key and sync new key
+    const renameRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/skills/custom/${skill.id}`,
+      payload: { name: 'Renamed Skill' },
+    });
+    expect(renameRes.statusCode).toBe(200);
+    const renamed = renameRes.json().skill;
+    const newKey = buildSkillAssetDirKey(renamed);
+    expect(newKey).not.toBe(oldKey);
+    expect(syncedEvents).toHaveLength(1);
+    expect(syncedEvents[0]!.removeSlugs).toEqual([oldKey]);
+    expect(syncedEvents[0]!.packages[0]!.slug).toBe(newKey);
+
+    await app.close();
+  });
 });
