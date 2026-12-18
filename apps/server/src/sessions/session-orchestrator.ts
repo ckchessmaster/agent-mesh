@@ -1858,15 +1858,29 @@ export class SessionOrchestrator {
         if (status.state === 'running') {
           continue;
         }
-        const autoStartable =
-          status.autoStartEnabled &&
-          (status.state === 'stopped' ||
-            status.state === 'starting' ||
-            status.state === 'unloaded');
-        if (!autoStartable) {
+        // Transient lifecycle states cannot serve inference yet regardless of
+        // the auto-start setting; label them as such instead of implying
+        // auto-start is disabled.
+        const transientStates = new Set([
+          'bootstrapping',
+          'installing_model',
+          'switching_model',
+          'stopping',
+        ]);
+        if (transientStates.has(status.state)) {
+          reasons.set(candidate.id, `strata_${status.state}_in_progress`);
+          continue;
+        }
+        const autoStartableStates = new Set(['stopped', 'starting', 'unloaded']);
+        if (
+          !status.autoStartEnabled ||
+          !autoStartableStates.has(status.state)
+        ) {
           reasons.set(
             candidate.id,
-            `strata_${status.state}_autostart_disabled`,
+            !status.autoStartEnabled && autoStartableStates.has(status.state)
+              ? `strata_${status.state}_autostart_disabled`
+              : `strata_${status.state}_unavailable`,
           );
         }
       }
@@ -2201,7 +2215,7 @@ export class SessionOrchestrator {
               dailyUsageMap,
               activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
               autoStartableProviderIds: computeAutoStartableProviderIds(refreshedProviders),
-        unavailableProviderReasons: computeUnavailableStrataProviderReasons(refreshedProviders),
+              unavailableProviderReasons: computeUnavailableStrataProviderReasons(refreshedProviders),
               now: failureTime,
             });
             if (peekNext.selected || (!selection.pinnedProvider && !hasConfiguredFallback)) {
@@ -2277,7 +2291,7 @@ export class SessionOrchestrator {
             dailyUsageMap,
             activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
             autoStartableProviderIds: computeAutoStartableProviderIds(refreshedProviders),
-        unavailableProviderReasons: computeUnavailableStrataProviderReasons(refreshedProviders),
+            unavailableProviderReasons: computeUnavailableStrataProviderReasons(refreshedProviders),
             now: failureTime,
           });
           if (peekNext.selected || (!selection.pinnedProvider && !hasConfiguredFallback)) {
@@ -3312,7 +3326,7 @@ export class SessionOrchestrator {
           dailyUsageMap,
           activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
           autoStartableProviderIds: computeAutoStartableProviderIds(refreshedProviders),
-        unavailableProviderReasons: computeUnavailableStrataProviderReasons(refreshedProviders),
+          unavailableProviderReasons: computeUnavailableStrataProviderReasons(refreshedProviders),
           now: failureTime,
         });
 

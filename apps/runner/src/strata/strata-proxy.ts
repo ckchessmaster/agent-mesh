@@ -1,5 +1,8 @@
 import type { ServerStrataHttpRequestMessage, StrataRequestRecord } from '@agentmesh/shared';
+import { describeFetchError } from '../utils/fetch-error.js';
 import type { StrataFleetManager } from './strata-fleet.js';
+
+export { describeFetchError };
 
 const DEFAULT_CHUNK_SIZE_BYTES = 32 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10 * 60_000;
@@ -53,31 +56,6 @@ interface InFlightProxyRequest {
   method: string;
   path: string;
   startedAtMs: number;
-}
-
-/**
- * Extracts the root cause of a failed loopback `fetch` (e.g.
- * `ECONNREFUSED 127.0.0.1:8080`). Node's fetch reports `fetch failed` as the
- * top-level message and hides the actionable detail in `err.cause`.
- */
-export function describeFetchError(err: unknown): string {
-  const message = err instanceof Error ? err.message : String(err);
-  const cause =
-    err instanceof Error ? (err.cause as Record<string, unknown> | undefined) : undefined;
-  if (cause) {
-    const code = typeof cause.code === 'string' ? cause.code : '';
-    const address = typeof cause.address === 'string' ? cause.address : '';
-    const port = typeof cause.port === 'number' ? cause.port : null;
-    const endpoint = [address, port !== null ? `:${port}` : ''].filter(Boolean).join('');
-    const detail = [code, endpoint].filter(Boolean).join(' ');
-    if (detail) {
-      return `${message} (${detail})`;
-    }
-    if (typeof cause.message === 'string' && cause.message.trim()) {
-      return `${message} (${cause.message})`;
-    }
-  }
-  return message;
 }
 
 interface SseUsageSnapshot {

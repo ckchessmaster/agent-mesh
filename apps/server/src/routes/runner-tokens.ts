@@ -55,11 +55,12 @@ export function registerRunnerTokenRoutes(
   const syncGpuInferenceProviders = async (
     token: Pick<RunnerTokenDto, 'id' | 'name'>,
     enabled: boolean,
+    runnerIds: ReadonlySet<string> | readonly string[],
   ): Promise<void> => {
     if (!providerSyncDeps) return;
     try {
       await syncStrataProvidersForRunnerToken(providerSyncDeps, {
-        runnerIds: collectRunnerIdsForToken(deps, token),
+        runnerIds,
         enabled,
       });
     } catch (err) {
@@ -128,7 +129,11 @@ export function registerRunnerTokenRoutes(
       // Strata providers on this token's runners cannot serve inference once
       // GPU inference is revoked; re-enable them symmetrically when restored.
       if (parsed.gpuInference === false || parsed.gpuInference === true) {
-        await syncGpuInferenceProviders(updated, parsed.gpuInference);
+        await syncGpuInferenceProviders(
+          updated,
+          parsed.gpuInference,
+          collectRunnerIdsForToken(deps, updated),
+        );
       }
       return { runnerToken: updated };
     },
@@ -145,9 +150,15 @@ export function registerRunnerTokenRoutes(
           message: 'Runner token not found',
         });
       }
+      // Collect runner IDs BEFORE disconnecting: `disconnectByTokenId` removes
+      // connected runners from the hub, and any of their runnerIds that differ
+      // from the token id/name would otherwise be missed by provider sync.
+      const runnerIds = existing
+        ? collectRunnerIdsForToken(deps, existing)
+        : new Set<string>();
       deps.runnerHub?.disconnectByTokenId(request.params.id);
       if (existing) {
-        await syncGpuInferenceProviders(existing, false);
+        await syncGpuInferenceProviders(existing, false, runnerIds);
       }
       return reply.code(204).send();
     },
