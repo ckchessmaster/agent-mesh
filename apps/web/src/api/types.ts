@@ -46,6 +46,7 @@ import type {
   CustomSkill,
   CustomSkillModeHint,
   CustomSkillTriggerMode,
+  HarvestedSkillCandidate,
   DiscoveredModel,
   FleetHarnessSyncResponse,
   FleetHarnessSyncRunnerResult,
@@ -110,6 +111,7 @@ import type {
   ShipWorkflowRun,
   ShipWorkflowStep,
   SkillInfo,
+  SkillPackage,
   SkillScope,
   SkillSource,
   StrataCatalogFamily,
@@ -192,6 +194,7 @@ export type {
   CustomSkill,
   CustomSkillModeHint,
   CustomSkillTriggerMode,
+  HarvestedSkillCandidate,
   DiscoveredModel,
   FleetHarnessSyncResponse,
   FleetHarnessSyncRunnerResult,
@@ -235,6 +238,7 @@ export type {
   ShipWorkflowRun,
   ShipWorkflowStep,
   SkillInfo,
+  SkillPackage,
   SkillScope,
   SkillSource,
   StrataCatalogFamily,
@@ -291,7 +295,54 @@ export interface StrataInstallModelInput {
 export interface SkillsListResponse {
   runnerOnline: boolean;
   runnerError?: string | null;
+  npxSkillInstallAvailable?: boolean;
+  packages?: SkillPackage[];
   skills: SkillInfo[];
+}
+
+export interface NpxSkillPreviewResponse {
+  command: string;
+  packageName: string;
+  args: string[];
+  ok: boolean;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  skills: HarvestedSkillCandidate[];
+  error?: string | null;
+}
+
+export interface NpxSkillCommitInput {
+  command: string;
+  packageName?: string;
+  projectId?: string | null;
+  defaultTriggerMode?: CustomSkillTriggerMode;
+  selectedSkills: HarvestedSkillCandidate[];
+}
+
+export interface NpxSkillCommitResponse {
+  package: SkillPackage;
+  skills: CustomSkill[];
+  skillInfos: SkillInfo[];
+  addedCount: number;
+  updatedCount: number;
+  removedCount: number;
+}
+
+export interface NpxSkillPackageUpdateResponse {
+  package: SkillPackage;
+  addedCount: number;
+  updatedCount: number;
+  removedCount: number;
+  skills: CustomSkill[];
+  stdout?: string;
+  stderr?: string;
+}
+
+export interface NpxSkillInstallWsParams {
+  command: string;
+  cols?: number;
+  rows?: number;
 }
 
 export type WorkHoursOverride = 'auto' | 'force_on' | 'force_off';

@@ -1005,6 +1005,72 @@ export type CustomSkillModeHint = z.infer<typeof CustomSkillModeHintSchema>;
 export const CustomSkillTriggerModeSchema = z.enum(['manual', 'auto', 'always']);
 export type CustomSkillTriggerMode = z.infer<typeof CustomSkillTriggerModeSchema>;
 
+export const CompanionFileSchema = z.object({
+  relativePath: z
+    .string()
+    .min(1)
+    .max(512)
+    .refine(
+      (p) =>
+        !p.startsWith('/') &&
+        !p.startsWith('\\') &&
+        !/^[a-zA-Z]:/.test(p) &&
+        !p.includes('\0') &&
+        p.split(/[\\/]/).every((seg) => seg.length > 0 && seg !== '.' && seg !== '..'),
+      'relativePath must be a safe relative path without traversal segments',
+    ),
+  contentBase64: z.string(),
+  sizeBytes: z.number().int().nonnegative(),
+});
+export type CompanionFile = z.infer<typeof CompanionFileSchema>;
+
+export const SkillPackageSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1).max(200),
+  command: z.string().min(1).max(2000),
+  projectId: z.string().min(1).nullable().default(null),
+  defaultTriggerMode: CustomSkillTriggerModeSchema.default('auto'),
+  skillCount: z.number().int().nonnegative().optional(),
+  lastInstalledAt: z.string().datetime(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type SkillPackage = z.infer<typeof SkillPackageSchema>;
+
+export const HarvestedSkillCandidateSchema = z.object({
+  name: z.string().min(1).max(120),
+  description: z.string().max(500).default(''),
+  content: z.string().min(1).max(64_000),
+  sourcePath: z.string().min(1).max(512),
+  slug: z.string().min(1).max(120),
+  companionFiles: z.array(CompanionFileSchema).default([]),
+});
+export type HarvestedSkillCandidate = z.infer<typeof HarvestedSkillCandidateSchema>;
+
+export const NpxSkillPreviewRequestSchema = z.object({
+  command: z.string().trim().min(1).max(2000),
+});
+export type NpxSkillPreviewRequest = z.infer<typeof NpxSkillPreviewRequestSchema>;
+
+export const NpxSkillCommitRequestSchema = z.object({
+  command: z.string().trim().min(1).max(2000),
+  packageName: z.string().trim().min(1).max(200).optional(),
+  projectId: z
+    .union([z.string().trim().min(1), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (v === '' || v === undefined ? null : v)),
+  defaultTriggerMode: CustomSkillTriggerModeSchema.default('auto'),
+  selectedSkills: z.array(HarvestedSkillCandidateSchema).min(1),
+});
+export type NpxSkillCommitRequest = z.input<typeof NpxSkillCommitRequestSchema>;
+
+export const UpdateSkillPackageOptionsSchema = z
+  .object({
+    pruneStale: z.boolean().default(false),
+  })
+  .default({ pruneStale: false });
+export type UpdateSkillPackageOptions = z.input<typeof UpdateSkillPackageOptionsSchema>;
+
 export const SkillInfoSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -1022,6 +1088,9 @@ export const SkillInfoSchema = z.object({
   triggerMode: CustomSkillTriggerModeSchema.optional(),
   autoInject: z.boolean().optional(),
   enabled: z.boolean().optional(),
+  packageId: z.string().nullable().optional(),
+  packageName: z.string().nullable().optional(),
+  companionFileCount: z.number().int().nonnegative().optional(),
   updatedAt: z.string().nullable().optional(),
 });
 export type SkillInfo = z.infer<typeof SkillInfoSchema>;
@@ -1081,6 +1150,10 @@ export const CustomSkillSchema = z
     autoInject: z.boolean().default(false),
     enabled: z.boolean().default(true),
     content: z.string().min(1).max(64_000),
+    packageId: z.string().min(1).nullable().optional(),
+    packageName: z.string().min(1).nullable().optional(),
+    sourcePath: z.string().min(1).nullable().optional(),
+    companionFiles: z.array(CompanionFileSchema).nullable().optional(),
     createdAt: z.string().datetime(),
     updatedAt: z.string().datetime(),
   })

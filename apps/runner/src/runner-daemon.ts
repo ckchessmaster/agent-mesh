@@ -71,6 +71,15 @@ import {
 } from './benchmark/visual-capture.js';
 import { TerminalManager } from './process/terminal-manager.js';
 import {
+  buildNpxSkillEnv,
+  createNpxStagingWorkspace,
+  harvestSkillsFromStaging,
+  NpxStagingRegistry,
+  resolveNpxSpawnCommand,
+  runNpxSkillInstall,
+  syncSkillAssetsToStateRoot,
+} from './skills/index.js';
+import {
   detectHostGpus,
   StrataFleetManager,
   StrataManager,
@@ -133,6 +142,18 @@ export type ServerProviderQuotaRequestMessage = Extract<
 export type ServerListSkillsRequestMessage = Extract<
   ServerToRunnerMessage,
   { type: 'list_skills_request' }
+>;
+export type ServerNpxSkillInstallRequestMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'npx_skill_install_request' }
+>;
+export type ServerNpxSkillHarvestRequestMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'npx_skill_harvest_request' }
+>;
+export type ServerSkillsSyncAssetsMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'skills_sync_assets' }
 >;
 export type ServerPrepareBranchMessage = Extract<
   ServerToRunnerMessage,
@@ -491,6 +512,9 @@ export class RunnerDaemon {
   private readonly buildCompanionLoginLaunchSpecImpl: typeof buildCompanionLoginLaunchSpec;
   private readonly syncCliAuthStateImpl: typeof syncCliAuthState;
   private readonly discoverRunnerSkillsImpl: typeof discoverRunnerSkills;
+  private readonly npxStagingRegistry = new NpxStagingRegistry();
+  private cachedNpxAvailable: boolean | undefined;
+  private npxAvailableCheckedAt = 0;
   private readonly autoPrepareWorktree: boolean;
   private readonly runnerVersion: string;
   private readonly sessionMonitor: Win32SessionMonitor;
@@ -897,6 +921,7 @@ export class RunnerDaemon {
       await Promise.allSettled(Array.from(this.activeTurnPromises));
     }
     await this.terminalManager.closeAll();
+    await this.npxStagingRegistry.disposeAll().catch(() => undefined);
     this.strataTelemetryCollector.unsubscribeAll();
     await this.sessionMonitor.dispose().catch(() => undefined);
     await this.syncCliAuthStateImpl(
@@ -989,6 +1014,24 @@ export class RunnerDaemon {
     }
   }
 
+  private async refreshNpxAvailable(force = false): Promise<boolean> {
+    if (
+      !force &&
+      this.cachedNpxAvailable !== undefined &&
+      Date.now() - this.npxAvailableCheckedAt < RUNNER_CAPABILITY_TTL_MS
+    ) {
+      return this.cachedNpxAvailable;
+    }
+    try {
+      const npxPath = await findExecutableInPath('npx', { baseEnv: process.env });
+      this.cachedNpxAvailable = Boolean(npxPath);
+      this.npxAvailableCheckedAt = Date.now();
+    } catch {
+      this.cachedNpxAvailable = this.cachedNpxAvailable ?? false;
+    }
+    return this.cachedNpxAvailable;
+  }
+
   private async buildHelloMessage(): Promise<
     Extract<RunnerToServerMessage, { type: 'runner_hello' }>
   > {
@@ -1010,6 +1053,7 @@ export class RunnerDaemon {
     const authBundleHashes = this.config.authSyncEnabled
       ? await readAuthVaultHashes(this.config.stateRoot).catch(() => ({}))
       : {};
+    const npxAvailable = await this.refreshNpxAvailable(true);
     const totalMemoryMb = Math.max(0, Math.floor(os.totalmem() / (1024 * 1024)));
     return {
       type: 'runner_hello',
@@ -1032,6 +1076,7 @@ export class RunnerDaemon {
       ...(desktopLocked !== undefined ? { desktopLocked } : {}),
       ...(strata !== null ? { strata } : {}),
       visualCaptureAvailable: detectVisualCaptureAvailable(),
+      npxAvailable,
       authSyncEnabled: this.config.authSyncEnabled,
       authBundleHashes,
       totalMemoryMb,
@@ -1122,6 +1167,7 @@ export class RunnerDaemon {
       refreshedCapabilities = (await this.refreshCapabilities(true)) ?? undefined;
     }
 
+    const npxAvailable = await this.refreshNpxAvailable(false);
     return {
       type: 'runner_heartbeat',
       runnerId: this.config.runnerId,
@@ -1137,6 +1183,7 @@ export class RunnerDaemon {
       ...(strata !== null ? { strata } : {}),
       ...(strataInstances.length > 0 ? { strataInstances } : {}),
       visualCaptureAvailable: detectVisualCaptureAvailable(),
+      npxAvailable,
       harnessSyncStatus: this.harnessManager.getStatus(),
       timestamp: new Date().toISOString(),
     };
@@ -1184,6 +1231,15 @@ export class RunnerDaemon {
         break;
       case 'list_skills_request':
         void this.handleListSkillsRequest(message);
+        break;
+      case 'npx_skill_install_request':
+        void this.handleNpxSkillInstallRequest(message);
+        break;
+      case 'npx_skill_harvest_request':
+        void this.handleNpxSkillHarvestRequest(message);
+        break;
+      case 'skills_sync_assets':
+        void this.handleSkillsSyncAssets(message);
         break;
       case 'prepare_branch':
         void this.handlePrepareBranch(message);
@@ -3073,6 +3129,105 @@ export class RunnerDaemon {
     }
   }
 
+  private async handleNpxSkillInstallRequest(
+    message: ServerNpxSkillInstallRequestMessage,
+  ): Promise<void> {
+    try {
+      const result = await runNpxSkillInstall({
+        args: message.args,
+        stateRoot: this.config.stateRoot,
+        baseEnv: process.env,
+        timeoutMs: message.timeoutMs,
+      });
+      this.wsClient.send({
+        type: 'npx_skill_install_result',
+        requestId: message.requestId,
+        ok: result.ok,
+        exitCode: result.exitCode,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        skills: result.skills,
+        error: result.error ?? null,
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'npx_skill_install_result',
+        requestId: message.requestId,
+        ok: false,
+        exitCode: 1,
+        stdout: '',
+        stderr: '',
+        skills: [],
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleNpxSkillHarvestRequest(
+    message: ServerNpxSkillHarvestRequestMessage,
+  ): Promise<void> {
+    const workspace = this.npxStagingRegistry.get(message.stagingId);
+    if (!workspace) {
+      this.wsClient.send({
+        type: 'npx_skill_install_result',
+        requestId: message.requestId,
+        ok: false,
+        exitCode: 1,
+        stdout: '',
+        stderr: '',
+        skills: [],
+        stagingId: message.stagingId,
+        error: `Staging workspace "${message.stagingId}" not found or expired.`,
+      });
+      return;
+    }
+
+    try {
+      const skills = await harvestSkillsFromStaging(workspace.stagingDir);
+      this.wsClient.send({
+        type: 'npx_skill_install_result',
+        requestId: message.requestId,
+        ok: true,
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+        skills,
+        stagingId: message.stagingId,
+        error: null,
+      });
+    } catch (err) {
+      this.wsClient.send({
+        type: 'npx_skill_install_result',
+        requestId: message.requestId,
+        ok: false,
+        exitCode: 1,
+        stdout: '',
+        stderr: '',
+        skills: [],
+        stagingId: message.stagingId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (message.cleanup !== false) {
+        await this.npxStagingRegistry.delete(message.stagingId);
+      }
+    }
+  }
+
+  private async handleSkillsSyncAssets(message: ServerSkillsSyncAssetsMessage): Promise<void> {
+    try {
+      await syncSkillAssetsToStateRoot(
+        this.config.stateRoot,
+        message.packages,
+        message.removeSlugs ?? [],
+      );
+    } catch (err) {
+      this.logger?.warn?.(
+        `[runner] Failed to sync skill assets: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   private async handleTerminalOpen(message: ServerTerminalOpenMessage): Promise<void> {
     try {
       const rawCwd = message.cwd?.trim();
@@ -3108,7 +3263,43 @@ export class RunnerDaemon {
         },
       };
 
-      if (message.cliLoginHarness) {
+      if (message.target === 'npx_skill_install') {
+        const npxArgs = message.npxArgs;
+        if (!npxArgs || npxArgs.length === 0) {
+          throw new Error('npxArgs are required for npx_skill_install terminal sessions');
+        }
+        const npxBinary = await findExecutableInPath('npx', { baseEnv: process.env });
+        if (!npxBinary) {
+          throw new Error('npx is not installed or not available on PATH on this runner.');
+        }
+        const workspace = await createNpxStagingWorkspace({
+          stagingId: message.npxStagingId,
+          stateRoot: this.config.stateRoot,
+        });
+        this.npxStagingRegistry.set(workspace);
+        const env = buildNpxSkillEnv({
+          homeDir: workspace.homeDir,
+          npmCacheDir: workspace.npmCacheDir,
+          baseEnv: process.env,
+          interactive: true,
+        });
+        const spawnSpec = resolveNpxSpawnCommand(npxBinary, npxArgs, env);
+        await this.terminalManager.open(
+          {
+            terminalId: message.terminalId,
+            sessionId: message.sessionId,
+            cwd: workspace.workspaceDir,
+            bypassAllowedRoot: true,
+            cols: message.cols,
+            rows: message.rows,
+            command: spawnSpec.command,
+            args: spawnSpec.args,
+            env,
+            pty: message.pty ?? true,
+          },
+          callbacks,
+        );
+      } else if (message.cliLoginHarness) {
         const launchSpec = await this.buildCliLoginLaunchSpecImpl({
           harness: message.cliLoginHarness,
           cliProfile: message.cliProfile,

@@ -8,6 +8,7 @@ import {
   Download,
   FileCode2,
   Loader2,
+  Package,
   Pencil,
   Plus,
   RefreshCw,
@@ -19,6 +20,7 @@ import {
 import { apiClient } from '../api/client';
 import type { ProjectDto, SkillInfo, SkillSource, SkillsListResponse } from '../api/types';
 import { CustomSkillModal } from './CustomSkillModal';
+import { InstallNpxSkillModal } from './InstallNpxSkillModal';
 import { MarkdownContent } from './MarkdownContent';
 
 export interface SkillsViewProps {
@@ -75,7 +77,9 @@ export function SkillsView({
   const [loading, setLoading] = useState(!initialData);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
-  const [sourceFilter, setSourceFilter] = useState<SkillSource | 'all' | 'custom'>('all');
+  const [sourceFilter, setSourceFilter] = useState<SkillSource | 'all' | 'custom' | 'packages'>(
+    'all',
+  );
   const [selectedId, setSelectedId] = useState<string | null>(
     initialData?.skills[0]?.id ?? null,
   );
@@ -86,6 +90,11 @@ export function SkillsView({
     editingSkill?: SkillInfo | null;
     cloneFromSkill?: SkillInfo | null;
   }>({ open: false });
+  const [npxModalOpen, setNpxModalOpen] = useState(false);
+  const [updatingPackageId, setUpdatingPackageId] = useState<string | null>(null);
+  const [confirmUninstallPkgId, setConfirmUninstallPkgId] = useState<string | null>(null);
+  const [uninstallingPkgId, setUninstallingPkgId] = useState<string | null>(null);
+  const [packageNotice, setPackageNotice] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
@@ -124,6 +133,8 @@ export function SkillsView({
   }, [initialData]);
 
   const skills = data?.skills ?? [];
+  const packages = data?.packages ?? [];
+  const npxSkillInstallAvailable = Boolean(data?.npxSkillInstallAvailable);
 
   const customCount = useMemo(
     () => skills.filter((s) => s.scope === 'custom').length,
@@ -138,6 +149,9 @@ export function SkillsView({
   const filteredSkills = useMemo(() => {
     const q = search.trim().toLowerCase();
     return skills.filter((s) => {
+      if (sourceFilter === 'packages') {
+        return Boolean(s.packageId);
+      }
       if (sourceFilter === 'custom') {
         if (s.scope !== 'custom') return false;
       } else if (sourceFilter !== 'all' && s.source !== sourceFilter) {
@@ -148,6 +162,7 @@ export function SkillsView({
         s.name.toLowerCase().includes(q) ||
         s.description.toLowerCase().includes(q) ||
         s.sourceLabel.toLowerCase().includes(q) ||
+        (s.packageName?.toLowerCase().includes(q) ?? false) ||
         (s.slashCommand?.toLowerCase().includes(q) ?? false)
       );
     });
@@ -204,6 +219,43 @@ export function SkillsView({
     }
   };
 
+  const handleUpdatePackage = async (pkgId: string, pkgName: string) => {
+    setUpdatingPackageId(pkgId);
+    setError(null);
+    setPackageNotice(null);
+    try {
+      const res = await apiClient.updateSkillPackage(pkgId, { pruneStale: false });
+      setPackageNotice(
+        `Updated "${pkgName}": ${res.addedCount} added, ${res.updatedCount} updated.`,
+      );
+      await loadSkills();
+      onSkillsChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to update package "${pkgName}"`);
+    } finally {
+      setUpdatingPackageId(null);
+    }
+  };
+
+  const handleUninstallPackage = async (pkgId: string, pkgName: string) => {
+    setUninstallingPkgId(pkgId);
+    setError(null);
+    setPackageNotice(null);
+    try {
+      const res = await apiClient.deleteSkillPackage(pkgId);
+      setConfirmUninstallPkgId(null);
+      setPackageNotice(
+        `Uninstalled "${pkgName}" (${res.removedSkillCount} skill${res.removedSkillCount === 1 ? '' : 's'} removed).`,
+      );
+      await loadSkills();
+      onSkillsChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to uninstall package "${pkgName}"`);
+    } finally {
+      setUninstallingPkgId(null);
+    }
+  };
+
   const renderCustomBadges = (skill: SkillInfo) => {
     if (skill.scope !== 'custom') return null;
     const scopeText = skill.projectId
@@ -245,6 +297,16 @@ export function SkillsView({
             Disabled
           </span>
         )}
+        {skill.packageName && (
+          <span className="rounded-full border border-violet-600/35 dark:border-violet-500/35 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">
+            npx: {skill.packageName}
+          </span>
+        )}
+        {skill.companionFileCount && skill.companionFileCount > 0 ? (
+          <span className="rounded-full border border-zinc-500/35 bg-zinc-500/10 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-zinc-400">
+            +{skill.companionFileCount} file{skill.companionFileCount === 1 ? '' : 's'}
+          </span>
+        ) : null}
       </>
     );
   };
@@ -291,6 +353,15 @@ export function SkillsView({
 
               <button
                 type="button"
+                onClick={() => setNpxModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/10 px-3 py-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300 transition hover:bg-indigo-500/20"
+              >
+                <Package className="h-3.5 w-3.5" />
+                Install via npx
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setModalState({ open: true })}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500"
               >
@@ -317,6 +388,12 @@ export function SkillsView({
           {error && (
             <div className="rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-400">
               {error}
+            </div>
+          )}
+
+          {packageNotice && (
+            <div className="rounded-xl border border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400">
+              {packageNotice}
             </div>
           )}
 
@@ -361,6 +438,19 @@ export function SkillsView({
               >
                 Custom ({customCount})
               </button>
+              {packages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSourceFilter('packages')}
+                  className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition sm:py-1 ${
+                    sourceFilter === 'packages'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  npx Packages ({packages.length})
+                </button>
+              )}
               {availableSources.map((src) => {
                 const count = skills.filter((s) => s.source === src).length;
                 return (
@@ -382,6 +472,82 @@ export function SkillsView({
           </div>
         </div>
       </div>
+
+      {sourceFilter === 'packages' && packages.length > 0 && (
+        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-3 sm:px-6">
+          <div className="mx-auto max-w-6xl space-y-2">
+            {packages.map((pkg) => (
+              <div
+                key={pkg.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Package className="h-3.5 w-3.5 shrink-0 text-violet-600 dark:text-violet-400" />
+                    <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                      {pkg.name}
+                    </span>
+                    <span className="rounded-full bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                      {pkg.skillCount ?? 0} skill{(pkg.skillCount ?? 0) === 1 ? '' : 's'}
+                    </span>
+                    <span className="rounded-full border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                      {pkg.projectId ? projectNameById.get(pkg.projectId) ?? 'Project' : 'Global'}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-muted)]">
+                    {pkg.command}
+                  </p>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={updatingPackageId === pkg.id || !npxSkillInstallAvailable}
+                    onClick={() => void handleUpdatePackage(pkg.id, pkg.name)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                  >
+                    {updatingPackageId === pkg.id ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3 w-3" />
+                    )}
+                    Update
+                  </button>
+
+                  {confirmUninstallPkgId === pkg.id ? (
+                    <div className="inline-flex items-center gap-1 rounded-lg border border-rose-600/40 bg-rose-500/10 px-2 py-0.5">
+                      <button
+                        type="button"
+                        disabled={uninstallingPkgId === pkg.id}
+                        onClick={() => void handleUninstallPackage(pkg.id, pkg.name)}
+                        className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                      >
+                        {uninstallingPkgId === pkg.id ? 'Removing…' : 'Confirm'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmUninstallPkgId(null)}
+                        className="rounded px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmUninstallPkgId(pkg.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-600/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-400 hover:bg-rose-500/20"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Uninstall
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Master-Detail Body */}
       <div className="mx-auto flex min-h-0 w-full max-w-6xl min-w-0 flex-1 flex-col md:flex-row">
@@ -641,6 +807,24 @@ export function SkillsView({
             setModalState({ open: false });
             setMobileDetailOpen(true);
             void loadSkills(saved.skillInfo.id);
+            onSkillsChanged?.();
+          }}
+        />
+      )}
+
+      {npxModalOpen && (
+        <InstallNpxSkillModal
+          projects={projects}
+          defaultProjectId={activeProjectId}
+          npxSkillInstallAvailable={npxSkillInstallAvailable}
+          onClose={() => setNpxModalOpen(false)}
+          onInstalled={(res) => {
+            setNpxModalOpen(false);
+            setMobileDetailOpen(true);
+            setPackageNotice(
+              `Installed "${res.package.name}" (${res.addedCount} skill${res.addedCount === 1 ? '' : 's'}).`,
+            );
+            void loadSkills(res.skillInfos[0]?.id);
             onSkillsChanged?.();
           }}
         />

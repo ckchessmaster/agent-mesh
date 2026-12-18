@@ -2,9 +2,11 @@ import { z } from 'zod';
 import {
   AuthVaultBundlePayloadSchema,
   AuthVaultScopeTypeSchema,
+  CompanionFileSchema,
   ContextBreakdownSchema,
   DEFAULT_POOLED_RUNNER_PRIORITY,
   HarnessTypeSchema,
+  HarvestedSkillCandidateSchema,
   ProviderHealthStateSchema,
   ProviderHttpTimeoutMsSchema,
   ProviderQuotaSnapshotSchema,
@@ -576,6 +578,8 @@ export const RunnerHelloMessageSchema = z.object({
   strataInstances: z.array(RunnerStrataInstanceStatusSchema).optional(),
   /** True when the runner has headless Chromium + Playwright available for visual benchmark capture. */
   visualCaptureAvailable: z.boolean().optional(),
+  /** True when the runner has `npx` available on PATH (used to gate npx skill installs). */
+  npxAvailable: z.boolean().optional(),
   /** True when bidirectional CLI auth vault sync is enabled on this runner (default true). */
   authSyncEnabled: z.boolean().optional(),
   /** Map of `${scopeType}:${scopeKey}:${cliProfile}` -> SHA-256 contentHash currently applied locally. */
@@ -631,6 +635,7 @@ export const RunnerInfoSchema = z.object({
   gpus: z.array(RunnerGpuInfoSchema).default([]),
   strataInstances: z.array(RunnerStrataInstanceStatusSchema).default([]),
   visualCaptureAvailable: z.boolean().optional(),
+  npxAvailable: z.boolean().optional(),
   authSyncEnabled: z.boolean().optional(),
   authBundleHashes: z.record(z.string(), z.string()).optional(),
   /** Effective maximum concurrent agent turns (server override > runner-reported). */
@@ -856,6 +861,7 @@ export const RunnerHeartbeatMessageSchema = z.object({
   gpus: z.array(RunnerGpuInfoSchema).optional(),
   strataInstances: z.array(RunnerStrataInstanceStatusSchema).optional(),
   visualCaptureAvailable: z.boolean().optional(),
+  npxAvailable: z.boolean().optional(),
   harnessSyncStatus: RunnerHarnessSyncStatusSchema.nullable().optional(),
   timestamp: z.string().datetime(),
 });
@@ -986,6 +992,21 @@ export const RunnerListSkillsResultMessageSchema = z.object({
   skills: z.array(SkillInfoSchema).default([]),
   error: z.string().nullable().optional(),
 });
+
+export const RunnerNpxSkillInstallResultMessageSchema = z.object({
+  type: z.literal('npx_skill_install_result'),
+  requestId: z.string().min(1),
+  ok: z.boolean(),
+  exitCode: z.number().int(),
+  stdout: z.string().default(''),
+  stderr: z.string().default(''),
+  skills: z.array(HarvestedSkillCandidateSchema).default([]),
+  stagingId: z.string().min(1).nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+export type RunnerNpxSkillInstallResultMessage = z.infer<
+  typeof RunnerNpxSkillInstallResultMessageSchema
+>;
 
 export const RunnerBranchPreparedResultMessageSchema = z.object({
   type: z.literal('branch_prepared_result'),
@@ -1336,6 +1357,7 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerDiscoverModelsResultMessageSchema,
   RunnerProviderQuotaResultMessageSchema,
   RunnerListSkillsResultMessageSchema,
+  RunnerNpxSkillInstallResultMessageSchema,
   RunnerBranchPreparedResultMessageSchema,
   RunnerUpdateStatusMessageSchema,
   RunnerDesktopLockAlertMessageSchema,
@@ -1557,6 +1579,9 @@ export const ServerTerminalOpenMessageSchema = z.object({
   companionStateDirs: z.array(z.string().min(1)).optional(),
   cliProfile: z.string().min(1).optional(),
   reauthenticate: z.boolean().optional(),
+  target: z.enum(['shell', 'cli_login', 'npx_skill_install']).optional(),
+  npxArgs: z.array(z.string().min(1)).max(64).optional(),
+  npxStagingId: z.string().min(1).max(128).optional(),
 });
 
 export const ServerTerminalInputMessageSchema = z.object({
@@ -1631,6 +1656,41 @@ export const ServerListSkillsRequestMessageSchema = z.object({
   type: z.literal('list_skills_request'),
   requestId: z.string().min(1),
 });
+
+export const ServerNpxSkillInstallRequestMessageSchema = z.object({
+  type: z.literal('npx_skill_install_request'),
+  requestId: z.string().min(1),
+  args: z.array(z.string().min(1)).min(1).max(64),
+  timeoutMs: z.number().int().positive().max(300_000).optional(),
+});
+export type ServerNpxSkillInstallRequestMessage = z.infer<
+  typeof ServerNpxSkillInstallRequestMessageSchema
+>;
+
+export const ServerNpxSkillHarvestRequestMessageSchema = z.object({
+  type: z.literal('npx_skill_harvest_request'),
+  requestId: z.string().min(1),
+  stagingId: z.string().min(1).max(128),
+  cleanup: z.boolean().optional(),
+});
+export type ServerNpxSkillHarvestRequestMessage = z.infer<
+  typeof ServerNpxSkillHarvestRequestMessageSchema
+>;
+
+export const SkillAssetSyncPackageSchema = z.object({
+  slug: z.string().min(1).max(120),
+  files: z.array(CompanionFileSchema),
+});
+export type SkillAssetSyncPackage = z.infer<typeof SkillAssetSyncPackageSchema>;
+
+export const ServerSkillsSyncAssetsMessageSchema = z.object({
+  type: z.literal('skills_sync_assets'),
+  packages: z.array(SkillAssetSyncPackageSchema).default([]),
+  removeSlugs: z.array(z.string().min(1).max(120)).optional(),
+});
+export type ServerSkillsSyncAssetsMessage = z.infer<
+  typeof ServerSkillsSyncAssetsMessageSchema
+>;
 
 export const ServerPrepareBranchMessageSchema = z.object({
   type: z.literal('prepare_branch'),
@@ -1911,6 +1971,9 @@ export const ServerToRunnerMessageSchema = z
     ServerDiscoverModelsRequestMessageSchema,
     ServerProviderQuotaRequestMessageSchema,
     ServerListSkillsRequestMessageSchema,
+    ServerNpxSkillInstallRequestMessageSchema,
+    ServerNpxSkillHarvestRequestMessageSchema,
+    ServerSkillsSyncAssetsMessageSchema,
     ServerPrepareBranchMessageSchema,
     ServerUpdateRunnerMessageSchema,
     ServerSyncRunnerStateMessageSchema,
