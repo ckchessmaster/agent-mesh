@@ -189,6 +189,13 @@ function quoteWindowsArg(arg: string): string {
   return `"${escaped}"`;
 }
 
+const INTERPRETER_EXES = new Set([
+  'node.exe',
+  'cmd.exe',
+  'powershell.exe',
+  'pwsh.exe',
+]);
+
 /**
  * Resolves standard npm/pnpm `.cmd`/`.bat` shims (e.g. `copilot.cmd`,
  * `claude.cmd`, `codex.cmd`) directly to their underlying Node script or `.exe`,
@@ -219,13 +226,22 @@ export function resolveWindowsNpmCmdShim(
     return null;
   }
 
-  // Match npm/pnpm shim targets referencing %dp0% or %~dp0%:
-  //   "%_prog%"  "%dp0%\node_modules\@github\copilot\npm-loader.js" %*
-  //   "%~dp0\node_modules\.bin\..."
-  //   "%dp0%\some-tool.exe" %*
-  const targetMatch = /%(?:~)?dp0%[\\/]+([^"\r\n]+?\.(?:mjs|cjs|js|exe))(?=["\s]|$)/i.exec(
-    content,
-  );
+  // Prioritize JS entrypoint targets (.mjs/.cjs/.js) over .exe targets so
+  // `IF EXIST "%dp0%\node.exe"`, `SET "_prog=%dp0%\node.exe"`, and
+  // `"%~dp0\node.exe" "<script>.js" %*` never shadow the script path.
+  // Prefer direct `%*` invocations, falling back to any %dp0%/%~dp0 JS target.
+  const jsMatch =
+    /"(?:%dp0%|%~dp0)[\\/]+([^"\r\n]+?\.(?:mjs|cjs|js))"\s+%\*/i.exec(content) ??
+    /(?:%dp0%|%~dp0)[\\/]+([^"\r\n]+?\.(?:mjs|cjs|js))(?=["\s]|$)/i.exec(content);
+
+  // Only match .exe targets when no JS script target exists, and only when
+  // directly invoked with `%*` (never inside `IF EXIST` or `SET`).
+  const exeMatch = !jsMatch
+    ? (/(?:^|[&|(\r\n]\s*)"(?:%dp0%|%~dp0)[\\/]+([^"\r\n]+?\.exe)"\s+%\*/im.exec(content) ??
+      /(?:^|[&|(\r\n]\s*)(?:%dp0%|%~dp0)[\\/]+([^\s"\r\n]+?\.exe)\s+%\*/im.exec(content))
+    : null;
+
+  const targetMatch = jsMatch ?? exeMatch;
   if (!targetMatch?.[1]) {
     return null;
   }
@@ -248,13 +264,17 @@ export function resolveWindowsNpmCmdShim(
   }
 
   if (/\.exe$/i.test(resolvedTarget)) {
+    const exeBase = (isWinPath ? path.win32 : path).basename(resolvedTarget).toLowerCase();
+    if (INTERPRETER_EXES.has(exeBase)) {
+      return null;
+    }
     return { command: resolvedTarget, argsPrefix: [] };
   }
 
   // Prefer sibling node.exe next to the .cmd shim (npm global layout),
   // else process.execPath if running under Node (not a Bun standalone binary),
   // else 'node'.
-  const siblingNode = /^[A-Za-z]:[\\/]|^\\\\/.test(cmdPath)
+  const siblingNode = isWinPath
     ? path.win32.join(cmdDir, 'node.exe')
     : path.join(cmdDir, 'node.exe');
   let nodeCommand: string | null = null;
