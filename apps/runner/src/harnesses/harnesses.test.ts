@@ -483,7 +483,7 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(captured.argv).toContain('cop-prev-1');
     expect(captured.argv).toContain('--model');
     expect(captured.argv).toContain('claude-sonnet-4.5');
-    expect(captured.argv).toContain('--allow-all-tools');
+    expect(captured.argv).toContain('--allow-all');
     expect(captured.argv).toContain('--autopilot');
 
     // Also verify isolateCopilotEnvironment strips poisoned classic PAT when no OAuth token is present
@@ -1168,8 +1168,11 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       });
       expect(copilotPlan.args).toContain('--mode');
       expect(copilotPlan.args).toContain('plan');
+      expect(copilotPlan.args).toContain('--allow-all-paths');
+      expect(copilotPlan.args).toContain('--allow-all-urls');
       expect(copilotPlan.args).toContain('--allow-tool');
       expect(copilotPlan.args[copilotPlan.args.indexOf('--allow-tool') + 1]).toBe('shell');
+      expect(copilotPlan.args).not.toContain('--allow-all');
       expect(copilotPlan.args).not.toContain('--allow-all-tools');
       expect(copilotPlan.args).not.toContain('--autopilot');
 
@@ -1183,6 +1186,12 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       expect(claudePlan.args).toContain('--permission-mode');
       expect(claudePlan.args).toContain('plan');
       expect(claudePlan.args).not.toContain('--dangerously-skip-permissions');
+      // Headless Plan Mode pre-approves web research tools even with no MCP servers staged.
+      const claudeAllowedIdx = claudePlan.args.indexOf('--allowedTools');
+      expect(claudeAllowedIdx).toBeGreaterThan(-1);
+      expect(claudePlan.args[claudeAllowedIdx + 1]).toBe('WebFetch');
+      expect(claudePlan.args[claudeAllowedIdx + 2]).toBe('WebSearch');
+      expect(claudePlan.args.slice(-2)).toEqual(['--', 'Inspect repo']);
 
       const codexPlan = await executor.getAdapter('codex').buildInvocation({
         request: makeTurnRequest(worktreeDir, {
@@ -1253,6 +1262,19 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
       expect(agyPlan.args).toContain('--dangerously-skip-permissions');
       expect(agyPlan.args).not.toContain('accept-edits');
     }
+
+    const copilotAutopilot = await executor.getAdapter('copilot').buildInvocation({
+      request: makeTurnRequest(worktreeDir, { harness: 'copilot', mode: 'autopilot' }),
+      prompt: 'Implement',
+      stagedAttachments: [],
+      stateRoot: stateDir,
+      baseEnv: {},
+    });
+    expect(copilotAutopilot.args).toContain('--allow-all');
+    expect(copilotAutopilot.args).toContain('--autopilot');
+    expect(copilotAutopilot.args).not.toContain('--allow-tool');
+    expect(copilotAutopilot.args).not.toContain('--allow-all-tools');
+    expect(copilotAutopilot.args).not.toContain('--mode');
 
     const agyAutopilot = await executor.getAdapter('agy').buildInvocation({
       request: makeTurnRequest(worktreeDir, { harness: 'agy', mode: 'autopilot' }),

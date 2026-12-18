@@ -516,6 +516,12 @@ describe('Plan Mode MCP allowlist for agentmesh-memory & agentmesh-skills', () =
       });
       expect(inv.args).toContain('--mode');
       expect(inv.args).toContain('plan');
+      // Plan Mode must open up paths/URLs (web_fetch, curl, session-state reads)
+      // without ever auto-approving tools: bare `--allow-all` would smuggle in
+      // `--allow-all-tools`, which Plan Mode deliberately withholds.
+      expect(inv.args).toContain('--allow-all-paths');
+      expect(inv.args).toContain('--allow-all-urls');
+      expect(inv.args).not.toContain('--allow-all');
       expect(inv.args).not.toContain('--allow-all-tools');
       const allowedTools: string[] = [];
       for (let i = 0; i < inv.args.length - 1; i++) {
@@ -536,8 +542,10 @@ describe('Plan Mode MCP allowlist for agentmesh-memory & agentmesh-skills', () =
       baseEnv: {},
       mcpConfig: staged,
     });
-    expect(autopilotInv.args).toContain('--allow-all-tools');
+    expect(autopilotInv.args).toContain('--allow-all');
+    expect(autopilotInv.args).toContain('--autopilot');
     expect(autopilotInv.args).not.toContain('--allow-tool');
+    expect(autopilotInv.args).not.toContain('--allow-all-tools');
 
     await staged.cleanup();
   });
@@ -578,7 +586,11 @@ describe('Plan Mode MCP allowlist for agentmesh-memory & agentmesh-skills', () =
       expect(inv.args).not.toContain('--dangerously-skip-permissions');
       const allowedIdx = inv.args.indexOf('--allowedTools');
       expect(allowedIdx).toBeGreaterThan(-1);
-      expect(inv.args.slice(allowedIdx + 1, allowedIdx + 3)).toEqual([
+      // Web research tools are always pre-approved in headless Plan Mode, followed
+      // by wildcard patterns for the staged plan-safe MCP servers only.
+      expect(inv.args.slice(allowedIdx + 1, allowedIdx + 5)).toEqual([
+        'WebFetch',
+        'WebSearch',
         'mcp__agentmesh-memory__*',
         'mcp__agentmesh-skills__*',
       ]);
@@ -594,8 +606,15 @@ describe('Plan Mode MCP allowlist for agentmesh-memory & agentmesh-skills', () =
       stateRoot,
       baseEnv: {},
     });
-    expect(noMcpPlanInv.args).not.toContain('--allowedTools');
-    expect(noMcpPlanInv.args).not.toContain('--');
+    // Even with no MCP servers staged, Plan Mode always allows web tools and
+    // terminates options with `--` before the positional prompt.
+    const noMcpAllowedIdx = noMcpPlanInv.args.indexOf('--allowedTools');
+    expect(noMcpAllowedIdx).toBeGreaterThan(-1);
+    expect(noMcpPlanInv.args.slice(noMcpAllowedIdx + 1, noMcpAllowedIdx + 3)).toEqual([
+      'WebFetch',
+      'WebSearch',
+    ]);
+    expect(noMcpPlanInv.args.slice(-2)).toEqual(['--', 'Plan without MCP']);
 
     const autopilotInv = await new ClaudeHarnessAdapter().buildInvocation({
       request: makeBaseRequest(worktree, { harness: 'claude', mode: 'autopilot' }),

@@ -309,7 +309,10 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
     }
 
     if (isAutopilotMode(request.mode)) {
-      args.push('--allow-all-tools', '--autopilot');
+      // `--allow-all` = `--allow-all-tools --allow-all-paths --allow-all-urls`; Autopilot
+      // already bypasses approvals via `--autopilot`, so grants must cover paths/URLs too
+      // (e.g. `curl` to external hosts, reads outside the worktree).
+      args.push('--allow-all', '--autopilot');
       if (
         typeof request.maxAutopilotContinues === 'number' &&
         Number.isInteger(request.maxAutopilotContinues) &&
@@ -318,7 +321,20 @@ export class CopilotHarnessAdapter implements CliHarnessAdapter {
         args.push('--max-autopilot-continues', String(request.maxAutopilotContinues));
       }
     } else {
-      args.push('--mode', 'plan', '--allow-tool', 'shell');
+      // Plan Mode stays read-only (`--mode plan`) with a tight tool allowlist. Bare
+      // `--allow-all` is deliberately NOT used here: it would auto-approve `write` and
+      // computer-use MCP servers (playwright, agentmesh-desktop) that Plan Mode withholds.
+      // `--allow-all-paths` + `--allow-all-urls` fix headless denials for `web_fetch`,
+      // `curl` inside `shell`, and `view` on Copilot's own session-state / attachment
+      // paths outside cwd without weakening the read-only guardrail.
+      args.push(
+        '--mode',
+        'plan',
+        '--allow-all-paths',
+        '--allow-all-urls',
+        '--allow-tool',
+        'shell',
+      );
       for (const serverName of getPlanModeAllowedMcpServers(mcpConfig)) {
         args.push('--allow-tool', serverName);
       }
