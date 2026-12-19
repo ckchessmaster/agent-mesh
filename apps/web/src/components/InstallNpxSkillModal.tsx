@@ -50,6 +50,7 @@ type NpxWsFrame =
   | { type: 'output'; data: string }
   | {
       type: 'harvested';
+      source?: 'manual' | 'exit';
       command: string;
       packageName: string;
       ok: boolean;
@@ -214,6 +215,7 @@ export function InstallNpxSkillModal({
     wsRef.current = ws;
 
     let gotHarvest = false;
+    let terminalExited = false;
 
     ws.onopen = () => {
       setTerminalStatus('running');
@@ -234,19 +236,26 @@ export function InstallNpxSkillModal({
       } else if (frame.type === 'output') {
         term.write(frame.data);
       } else if (frame.type === 'harvested') {
-        gotHarvest = true;
         setHarvesting(false);
         if (!frame.ok) {
           setError(frame.error || 'Failed to harvest skills from staging directory.');
           return;
         }
         if (frame.skills.length === 0) {
-          setError('Terminal exited cleanly, but no SKILL.md files were discovered.');
+          if (frame.source === 'manual' || !terminalExited) {
+            setError(
+              'No SKILL.md files found yet. Finish the installer steps above and try again, or wait for the command to exit.',
+            );
+          } else {
+            setError('Terminal exited cleanly, but no SKILL.md files were discovered.');
+          }
           return;
         }
+        gotHarvest = true;
         closeWs();
         applyHarvestedCandidates(frame.packageName, frame.skills);
       } else if (frame.type === 'exit') {
+        terminalExited = true;
         setHarvesting(false);
         setTerminalStatus('exited');
         setTerminalExitCode(frame.exitCode ?? null);

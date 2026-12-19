@@ -512,7 +512,11 @@ export function registerSkillRoutes(app: FastifyInstance, deps: SkillRoutesDeps)
     const stagingId = `npx-stage-${randomUUID()}`;
 
     let cleanedUp = false;
-    let harvestStarted = false;
+    let harvestInFlight = false;
+    let harvestSucceeded = false;
+    let stagingCleaned = false;
+    let ptyExited = false;
+    let activeHarvestPromise: Promise<void> | null = null;
     let assignedRunnerId: string | null = null;
     let unsubscribe = () => {};
 
@@ -525,50 +529,77 @@ export function registerSkillRoutes(app: FastifyInstance, deps: SkillRoutesDeps)
       }
     };
 
-    const runHarvest = async (cleanupStaging: boolean) => {
-      if (!assignedRunnerId || harvestStarted) return;
-      harvestStarted = true;
-      try {
-        const result = await runnerHub.harvestNpxSkills({
-          runnerId: assignedRunnerId,
-          stagingId,
-          cleanup: cleanupStaging,
-        });
-        sendJson({
-          type: 'harvested',
-          command: parsedCmd.command,
-          packageName: parsedCmd.packageName,
-          ok: result.ok,
-          skills: result.skills,
-          error: result.error ?? null,
-        });
-      } catch (err) {
-        sendJson({
-          type: 'harvested',
-          command: parsedCmd.command,
-          packageName: parsedCmd.packageName,
-          ok: false,
-          skills: [],
-          error: err instanceof Error ? err.message : 'Failed to harvest skills from staging',
-        });
-      }
+    const runHarvest = (
+      cleanupStaging: boolean,
+      source: 'manual' | 'exit',
+    ): Promise<void> => {
+      if (!assignedRunnerId) return Promise.resolve();
+      if (harvestInFlight || harvestSucceeded) return activeHarvestPromise ?? Promise.resolve();
+
+      harvestInFlight = true;
+      const task = (async () => {
+        try {
+          const result = await runnerHub.harvestNpxSkills({
+            runnerId: assignedRunnerId!,
+            stagingId,
+            cleanup: cleanupStaging,
+          });
+          if (cleanupStaging) {
+            stagingCleaned = true;
+          }
+          if (result.ok && result.skills.length > 0) {
+            harvestSucceeded = true;
+          }
+          sendJson({
+            type: 'harvested',
+            source,
+            command: parsedCmd.command,
+            packageName: parsedCmd.packageName,
+            ok: result.ok,
+            skills: result.skills,
+            error: result.error ?? null,
+          });
+        } catch (err) {
+          if (cleanupStaging) {
+            stagingCleaned = true;
+          }
+          sendJson({
+            type: 'harvested',
+            source,
+            command: parsedCmd.command,
+            packageName: parsedCmd.packageName,
+            ok: false,
+            skills: [],
+            error: err instanceof Error ? err.message : 'Failed to harvest skills from staging',
+          });
+        } finally {
+          harvestInFlight = false;
+          activeHarvestPromise = null;
+        }
+      })();
+      activeHarvestPromise = task;
+      return task;
     };
 
     unsubscribe = runnerHub.subscribeTerminal(terminalId, (event) => {
       if (event.type === 'output') {
         sendJson({ type: 'output', data: event.data });
       } else {
+        ptyExited = true;
         const exitCode = event.exitCode ?? null;
         const finish = async () => {
-          if (exitCode === 0 && !harvestStarted) {
-            await runHarvest(true);
+          if (activeHarvestPromise) {
+            await activeHarvestPromise;
+          }
+          if (exitCode === 0 && !harvestSucceeded) {
+            await runHarvest(true, 'exit');
           }
           sendJson({
             type: 'exit',
             exitCode,
             signal: event.signal ?? null,
           });
-          cleanup(false);
+          cleanup(!stagingCleaned);
           if (socket.readyState === WS_OPEN) {
             socket.close(1000, 'Terminal exited');
           }
@@ -634,7 +665,7 @@ export function registerSkillRoutes(app: FastifyInstance, deps: SkillRoutesDeps)
           rows: typeof msg['rows'] === 'number' ? msg['rows'] : undefined,
         });
       } else if (msg['type'] === 'harvest') {
-        void runHarvest(true);
+        void runHarvest(ptyExited, ptyExited ? 'exit' : 'manual');
       }
     });
 
