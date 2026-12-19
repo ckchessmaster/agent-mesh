@@ -165,6 +165,9 @@ describe('PolyStrataInstaller', () => {
     expect(spawnedArgs).toContain('--context');
     const ctxIdx = spawnedArgs?.indexOf('--context') ?? -1;
     expect(spawnedArgs?.[ctxIdx + 1]).toBe('131072');
+    const visionIdx = spawnedArgs?.indexOf('--vision') ?? -1;
+    expect(visionIdx).toBeGreaterThanOrEqual(0);
+    expect(spawnedArgs?.[visionIdx + 1]).toBe('gpu');
 
     stdout.write(`${JSON.stringify({ type: 'step', step: 'download', title: 'Downloading' })}\n`);
     stdout.write(`${JSON.stringify({ type: 'progress', label: 'weights.gguf', done_bytes: 100, total_bytes: 200 })}\n`);
@@ -352,5 +355,66 @@ describe('PolyStrataInstaller', () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('defaults --vision to yes when vision is omitted in installModel', async () => {
+    const files = new Set<string>([
+      '/state/polystrata/terminal/setup.py',
+      '/state/polystrata/terminal/serve/server.py',
+      '/state/polystrata/terminal/.venv/bin/python',
+    ]);
+    const bootstrap = new PolyStrataBootstrap({
+      polystrataDir: '/state/polystrata',
+      repoUrl: 'https://github.com/simplexai-labs/PolyStrata.git',
+      repoRef: 'main',
+      platform: 'linux',
+      fileExistsImpl: async (p) => files.has(p),
+    });
+
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const child = new EventEmitter() as EventEmitter & {
+      pid: number;
+      stdout: PassThrough;
+      stderr: PassThrough;
+      kill: () => void;
+    };
+    child.pid = 9992;
+    child.stdout = stdout;
+    child.stderr = stderr;
+    child.kill = () => undefined;
+
+    const spawnMock = vi.fn(() => child as never);
+    const installer = new PolyStrataInstaller({
+      bootstrap,
+      polystrataDir: '/state/polystrata',
+      stateRoot: '/state',
+      defaultDataDir: '/state/polystrata-data',
+      platform: 'linux',
+      fileExistsImpl: async (p) => files.has(p),
+      mkdirImpl: async () => undefined,
+      appendFileImpl: async () => undefined,
+      spawnImpl: spawnMock as never,
+      progressThrottleMs: 0,
+    });
+
+    const installPromise = installer.installModel({
+      family: 'qwen4',
+      model: 'UD-IQ4_XS',
+      contextTokens: 131072,
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    const spawnedArgs = (spawnMock.mock.calls[0] as unknown[] | undefined)?.[1] as string[] | undefined;
+    const visionIdx = spawnedArgs?.indexOf('--vision') ?? -1;
+    expect(visionIdx).toBeGreaterThanOrEqual(0);
+    expect(spawnedArgs?.[visionIdx + 1]).toBe('yes');
+
+    stdout.write(`${JSON.stringify({ type: 'done', exit_code: 0 })}\n`);
+    stdout.end();
+    child.emit('close', 0);
+
+    const finalJob = await installPromise;
+    expect(finalJob.state).toBe('completed');
   });
 });

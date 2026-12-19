@@ -966,9 +966,7 @@ export class PolyStrataInstaller {
     if (params.contextTokens !== undefined) {
       args.push('--context', String(params.contextTokens));
     }
-    if (params.vision !== undefined) {
-      args.push('--vision', params.vision);
-    }
+    args.push('--vision', params.vision ?? 'yes');
     if (params.kv !== undefined && params.kv.trim()) {
       args.push('--kv', params.kv.trim());
     }

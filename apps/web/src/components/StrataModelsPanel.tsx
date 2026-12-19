@@ -501,7 +501,7 @@ export function StrataModelsPanel({
                 onChange={(e) => setVision(e.target.value as '' | 'yes' | 'no' | 'gpu' | 'cpu')}
                 className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
               >
-                <option value="">Auto</option>
+                <option value="">Auto (Vision On)</option>
                 <option value="gpu">GPU</option>
                 <option value="cpu">CPU</option>
                 <option value="no">Off</option>
