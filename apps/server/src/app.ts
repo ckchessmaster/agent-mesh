@@ -28,6 +28,7 @@ import type { GitHubPatStore } from './repos/github-pat-store.js';
 import { DrizzleRepoStore, InMemoryRepoStore } from './repos/repo-service.js';
 import type { RepoStore } from './repos/repo-service.js';
 import { registerAttachmentRoutes } from './routes/attachments.js';
+import { registerApiKeyRoutes } from './routes/api-keys.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerAuthVaultRoutes } from './routes/auth-vault.js';
 import { registerBenchmarkRoutes } from './routes/benchmarks.js';
@@ -38,6 +39,7 @@ import {
   registerMemoryRoutes,
   RUNNER_MEMORY_PUBLIC_PATH,
 } from './routes/memories.js';
+import { registerOpenAiV1Routes } from './routes/openai-v1.js';
 import { registerProjectRoutes } from './routes/projects.js';
 import { registerProviderRoutes } from './routes/providers.js';
 import { registerPushRoutes } from './routes/push.js';
@@ -97,6 +99,11 @@ import {
 } from './runner/runner-settings-store.js';
 import { createAuthVerifier, registerAuthHook, DEFAULT_PUBLIC_PATHS } from './security/auth.js';
 import {
+  DrizzleApiKeyStore,
+  InMemoryApiKeyStore,
+  type ApiKeyStore,
+} from './security/api-key-store.js';
+import {
   RUNNER_STRATA_PROXY_PUBLIC_PATH,
   registerStrataRoutes,
 } from './strata/strata-routes.js';
@@ -151,6 +158,7 @@ export interface AppContext {
   pushSubscriptionStore: PushSubscriptionStore;
   webPushService: WebPushService;
   authVerifier: AuthVerifier;
+  apiKeyStore: ApiKeyStore;
   companionStore: CliCompanionStore;
   providerStore: ProviderAccountStore;
   policyStore: RoutingPolicyStore;
@@ -190,6 +198,7 @@ export interface AppDependencies {
   webPushService?: WebPushService;
   authVerifier?: AuthVerifier;
   authOptions?: CreateAuthVerifierOptions;
+  apiKeyStore?: ApiKeyStore;
   companionStore?: CliCompanionStore;
   providerStore?: ProviderAccountStore;
   policyStore?: RoutingPolicyStore;
@@ -298,6 +307,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       store: pushSubscriptionStore,
     });
 
+  const apiKeyStore =
+    deps.apiKeyStore ??
+    (deps.db ? new DrizzleApiKeyStore(deps.db) : new InMemoryApiKeyStore());
+
   const authVerifier =
     deps.authVerifier ??
     createAuthVerifier(
@@ -310,6 +323,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       },
       {
         ...deps.authOptions,
+        // External `am_...` API keys authenticate the OpenAI-compatible /v1/*
+        // surface only (enforced inside the verifier).
+        apiKeyStore,
         // Runner memory MCP routes bypass user auth; they are guarded by the
         // scoped HMAC turn token issued per dispatch_turn.
         publicPathPrefixes: [
@@ -576,6 +592,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     pushSubscriptionStore,
     webPushService,
     authVerifier,
+    apiKeyStore,
     companionStore,
     providerStore,
     policyStore,
@@ -701,6 +718,19 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     runnerHub,
     providerStore,
     quotaHealth,
+  });
+  registerApiKeyRoutes(app, {
+    apiKeyStore,
+  });
+  // OpenAI-compatible external API for on-prem Strata providers. Authenticated
+  // by the global auth hook (external `am_...` keys, STATIC_API_KEY, or OIDC).
+  registerOpenAiV1Routes(app, {
+    providerStore,
+    runnerHub,
+    providerConcurrency,
+    usageStore,
+    quotaHealth,
+    now: deps.now,
   });
   registerAuthVaultRoutes(app, {
     cliAuthVaultStore,

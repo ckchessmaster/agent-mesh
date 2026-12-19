@@ -1,6 +1,7 @@
 import type {
   AgenticConfig,
   AgenticPrompt,
+  ApiKey,
   ArtifactKind,
   Attachment,
   BenchmarkArtifactKind,
@@ -38,6 +39,8 @@ import type {
   CliCompanion,
   CliHarnessAuthStatus,
   CompanionAuthStatus,
+  CreateApiKeyInput,
+  CreateApiKeyResponse,
   CreateBenchmarkRunInput,
   CreateBenchmarkSuiteInput,
   CreateCustomSkillInput,
@@ -137,6 +140,8 @@ import type {
   TriggerRunnerUpdateResponse,
   UpdateBenchmarkReviewInput,
   UpdateBenchmarkSuiteInput,
+  UpdateApiKeyInput,
+  UpdateApiKeyResponse,
   UpdateCustomSkillInput,
   UpdateMemoryInput,
   UpdateRunnerStrataConfigInput,
@@ -146,6 +151,7 @@ import type {
 export type {
   AgenticConfig,
   AgenticPrompt,
+  ApiKey,
   BenchmarkArtifactKind,
   BenchmarkCaptureConfig,
   BenchmarkCaptureStep,
@@ -179,6 +185,8 @@ export type {
   ClearRunnerMemoryResponse,
   CliHarnessAuthStatus,
   CompanionAuthStatus,
+  CreateApiKeyInput,
+  CreateApiKeyResponse,
   CreateBenchmarkRunInput,
   CreateBenchmarkSuiteInput,
   InferenceConfig,
@@ -186,6 +194,8 @@ export type {
   JudgeConfig,
   TriggerBenchmarkCaptureInput,
   TriggerBenchmarkJudgeInput,
+  UpdateApiKeyInput,
+  UpdateApiKeyResponse,
   UpdateBenchmarkReviewInput,
   UpdateBenchmarkSuiteInput,
   CreateCustomSkillInput,
@@ -266,6 +276,7 @@ export type {
 
 export type RunnerDto = RunnerInfo;
 export type RunnerTokenDto = RunnerToken;
+export type ApiKeyDto = ApiKey;
 
 /** A Strata instance reported by a connected runner (fleet overview card). */
 export interface StrataInstanceDto extends RunnerStrataInstanceStatus {
