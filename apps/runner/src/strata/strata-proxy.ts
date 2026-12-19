@@ -109,6 +109,17 @@ export class StrataProxyHandler {
     }
     const controller = new AbortController();
     const startedAtMs = this.nowImpl();
+    // Register as in-flight *before* the async endpoint resolution below so a
+    // `strata_http_abort` that arrives during resolution still cancels the
+    // request instead of being silently dropped (which would orphan the
+    // upstream generation).
+    this.inFlight.set(requestId, {
+      controller,
+      instanceId,
+      method: message.method,
+      path: message.path,
+      startedAtMs,
+    });
 
     void this.runTunnel(message, controller, startedAtMs).catch((err) => {
       this.logger?.warn?.('Strata proxy tunnel failed', {
@@ -134,6 +145,11 @@ export class StrataProxyHandler {
   ): Promise<void> {
     const { requestId, instanceId, method, path } = message;
     const endpoint = await this.fleet.resolveLocalEndpoint(instanceId);
+    if (controller.signal.aborted) {
+      // Aborted while the endpoint was resolving: nothing was sent upstream.
+      this.inFlight.delete(requestId);
+      return;
+    }
     if (!endpoint) {
       throw new Error(
         `Strata instance "${instanceId}" has no resolvable loopback endpoint on this runner`,
@@ -142,13 +158,6 @@ export class StrataProxyHandler {
 
     const timeoutMs = message.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
-    this.inFlight.set(requestId, {
-      controller,
-      instanceId,
-      method,
-      path,
-      startedAtMs,
-    });
 
     const headers: Record<string, string> = {};
     for (const [key, value] of Object.entries(message.headers ?? {})) {
