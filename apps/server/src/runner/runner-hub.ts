@@ -2319,6 +2319,25 @@ export class RunnerHub implements RunnerDispatcher {
         break;
       }
 
+      case 'strata_log_lines': {
+        for (const line of message.lines) {
+          const payload = {
+            event: 'strata_server_log',
+            runnerId: message.runnerId,
+            instanceId: message.instanceId,
+            line,
+          };
+          if (/\b(traceback|exception|fatal)\b/i.test(line)) {
+            this.logger?.error(payload, 'strata_server_log');
+          } else if (/\b(error|warn|warning|failed|400|500|502|503)\b/i.test(line)) {
+            this.logger?.warn(payload, 'strata_server_log');
+          } else {
+            this.logger?.info(payload, 'strata_server_log');
+          }
+        }
+        break;
+      }
+
       case 'strata_catalog_result': {
         const pending = this.pendingStrataCatalogs.get(message.requestId);
         if (pending) {

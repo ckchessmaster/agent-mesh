@@ -83,6 +83,7 @@ import {
 import {
   detectHostGpus,
   StrataFleetManager,
+  StrataLogTailer,
   StrataManager,
   StrataProxyHandler,
   StrataTelemetryCollector,
@@ -533,6 +534,7 @@ export class RunnerDaemon {
   readonly strataFleetManager: StrataFleetManager;
   readonly strataProxyHandler: StrataProxyHandler;
   readonly strataTelemetryCollector: StrataTelemetryCollector;
+  readonly strataLogTailer: StrataLogTailer;
   private readonly detectGpusImpl: () => Promise<RunnerGpuInfo[]>;
   private readonly getDiskFreeMbImpl: (targetPath: string) => Promise<number | undefined>;
   private readonly logger?: RunnerWsClientLogger;
@@ -665,6 +667,11 @@ export class RunnerDaemon {
         execInProcessGroup(command, args, { timeoutMs: opts?.timeoutMs ?? 3_000, graceMs: 1_000 }),
       logger: options.logger,
     });
+    this.strataLogTailer = new StrataLogTailer({
+      runnerId: this.config.runnerId,
+      getTargets: () => this.strataFleetManager.getLogTargets(),
+      send: (message) => this.wsClient.send(message as never),
+    });
 
     const autoManageEnabled =
       options.autoManageHarnesses ??
@@ -724,9 +731,13 @@ export class RunnerDaemon {
       onConnected: () => {
         void this.harnessManager.resetReachabilityBackoff().catch(() => undefined);
         this.harnessManager.scheduleStartupSync();
+        this.strataLogTailer.start();
         options.onConnected?.();
       },
-      onDisconnected: options.onDisconnected,
+      onDisconnected: (code, reason) => {
+        this.strataLogTailer.stop();
+        options.onDisconnected?.(code, reason);
+      },
       logger: options.logger,
       ...options.wsReconnectOptions,
     });
@@ -925,6 +936,7 @@ export class RunnerDaemon {
     await this.terminalManager.closeAll();
     await this.npxStagingRegistry.disposeAll().catch(() => undefined);
     this.strataTelemetryCollector.unsubscribeAll();
+    this.strataLogTailer.stop();
     await this.sessionMonitor.dispose().catch(() => undefined);
     await this.syncCliAuthStateImpl(
       this.config.stateRoot,

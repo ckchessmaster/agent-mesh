@@ -1199,6 +1199,18 @@ export type RunnerStrataTelemetrySampleMessage = z.infer<
   typeof RunnerStrataTelemetrySampleMessageSchema
 >;
 
+/** Runner -> server: tailed PolyStrata server.log lines forwarded to server logs / Loki. */
+export const RunnerStrataLogLinesMessageSchema = z.object({
+  type: z.literal('strata_log_lines'),
+  runnerId: z.string().min(1),
+  instanceId: z.string().min(1),
+  lines: z.array(z.string()).min(1).max(200),
+  timestamp: z.string().datetime(),
+});
+export type RunnerStrataLogLinesMessage = z.infer<
+  typeof RunnerStrataLogLinesMessageSchema
+>;
+
 export const RunnerBenchmarkVerifyResultMessageSchema = z.object({
   type: z.literal('benchmark_verify_result'),
   requestId: z.string().min(1),
@@ -1372,6 +1384,7 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerStrataHttpResponseChunkMessageSchema,
   RunnerStrataHttpResponseEndMessageSchema,
   RunnerStrataTelemetrySampleMessageSchema,
+  RunnerStrataLogLinesMessageSchema,
   RunnerBenchmarkVerifyResultMessageSchema,
   RunnerBenchmarkCaptureResultMessageSchema,
   RunnerAuthVaultUpdateMessageSchema,
