@@ -38,6 +38,10 @@ export function extractCandidatePathsFromConfig(obj: Record<string, unknown>): s
       if (trimmed) candidates.push(trimmed);
     } else if (Array.isArray(val)) {
       for (const item of val) collectValue(item);
+    } else if (val && typeof val === 'object') {
+      for (const nested of Object.values(val as Record<string, unknown>)) {
+        collectValue(nested);
+      }
     }
   };
 
