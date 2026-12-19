@@ -22,6 +22,7 @@ async function buildProtectedTestApp(config: Parameters<typeof createAuthVerifie
   app.get('/api/sessions/:id/stream', async (req) => ({ user: req.user }));
   app.get('/api/benchmarks/runs/:id/stream', async (req) => ({ user: req.user }));
   app.get('/ws/cli-login', async (req) => ({ user: req.user }));
+  app.get('/ws/npx-skill-install', async (req) => ({ user: req.user }));
 
   return app;
 }
@@ -152,6 +153,12 @@ describe('Authentication middleware (dual static API key + Authentik OIDC JWT)',
       url: '/ws/cli-login?token=sse-secret-key',
     });
     expect(cliLoginRes.statusCode).toBe(200);
+
+    const npxSkillWsRes = await app.inject({
+      method: 'GET',
+      url: '/ws/npx-skill-install?token=sse-secret-key',
+    });
+    expect(npxSkillWsRes.statusCode).toBe(200);
 
     const normalRouteWithQuery = await app.inject({
       method: 'GET',

@@ -2436,4 +2436,115 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
 
     await daemon.stop();
   });
+
+  it('cleans up interactive npx_skill_install staging workspaces on open error, non-zero exit, and early terminal_close', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-npx-cleanup',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      STATE_ROOT: path.join(testWorkspaceRoot, '.state'),
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      autoManageHarnesses: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+    });
+    await daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    const registry = (daemon as unknown as {
+      npxStagingRegistry: { get: (id: string) => unknown; size: number };
+    }).npxStagingRegistry;
+
+    // 1. Open error: mock terminalManager.open to throw
+    const openSpy = vi
+      .spyOn(daemon.terminalManager, 'open')
+      .mockRejectedValueOnce(new Error('spawn failed'));
+    server.sendToLatest({
+      type: 'terminal_open',
+      requestId: 'req-npx-open-err',
+      terminalId: 'term-npx-open-err',
+      sessionId: 'sess-npx-open-err',
+      target: 'npx_skill_install',
+      npxArgs: ['--yes', 'demo-skill'],
+      npxStagingId: 'stage-open-err',
+      cols: 80,
+      rows: 24,
+    });
+    await server.waitForMessage(
+      'terminal_exit',
+      (m) => m.terminalId === 'term-npx-open-err' && m.exitCode === 1,
+    );
+    expect(registry.get('stage-open-err')).toBeUndefined();
+    expect(registry.size).toBe(0);
+    openSpy.mockRestore();
+
+    // 2. Non-zero exit: capture callbacks and invoke onExit(1)
+    let capturedOnExit:
+      | ((tid: string, sid: string, code: number | null, sig: string | null) => void)
+      | undefined;
+    const openSpy2 = vi
+      .spyOn(daemon.terminalManager, 'open')
+      .mockImplementationOnce(async (_opts, cbs) => {
+        capturedOnExit = cbs.onExit;
+      });
+    server.sendToLatest({
+      type: 'terminal_open',
+      requestId: 'req-npx-nz',
+      terminalId: 'term-npx-nz',
+      sessionId: 'sess-npx-nz',
+      target: 'npx_skill_install',
+      npxArgs: ['--yes', 'demo-skill'],
+      npxStagingId: 'stage-nz',
+      cols: 80,
+      rows: 24,
+    });
+    await vi.waitFor(() => {
+      expect(capturedOnExit).toBeDefined();
+    });
+    expect(registry.get('stage-nz')).toBeDefined();
+    capturedOnExit!('term-npx-nz', 'sess-npx-nz', 2, null);
+    await vi.waitFor(() => {
+      expect(registry.get('stage-nz')).toBeUndefined();
+    });
+    openSpy2.mockRestore();
+
+    // 3. Early terminal_close: staging workspace cleaned up even if onExit never ran
+    const openSpy3 = vi
+      .spyOn(daemon.terminalManager, 'open')
+      .mockResolvedValueOnce(undefined);
+    const closeSpy = vi.spyOn(daemon.terminalManager, 'close').mockResolvedValueOnce(true);
+    server.sendToLatest({
+      type: 'terminal_open',
+      requestId: 'req-npx-early',
+      terminalId: 'term-npx-early',
+      sessionId: 'sess-npx-early',
+      target: 'npx_skill_install',
+      npxArgs: ['--yes', 'demo-skill'],
+      npxStagingId: 'stage-early',
+      cols: 80,
+      rows: 24,
+    });
+    await vi.waitFor(() => {
+      expect(registry.get('stage-early')).toBeDefined();
+    });
+    server.sendToLatest({
+      type: 'terminal_close',
+      terminalId: 'term-npx-early',
+    });
+    await vi.waitFor(() => {
+      expect(registry.get('stage-early')).toBeUndefined();
+    });
+    expect(closeSpy).toHaveBeenCalledWith('term-npx-early', undefined);
+    openSpy3.mockRestore();
+    closeSpy.mockRestore();
+
+    await daemon.stop();
+  });
 });

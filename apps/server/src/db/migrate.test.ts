@@ -86,7 +86,10 @@ describe('Postgres SQL migration runner', () => {
       '0026_thinking_level_and_pr_review.sql',
       '0027_companion_windows_and_labels.sql',
       '0028_runner_settings.sql',
+      '0029_npx_skill_packages.sql',
     ]);
+    expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "skill_packages"'))).toBe(true);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "companion_files"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "install_command_windows"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "required_runner_labels"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "gpu_inference"'))).toBe(true);
@@ -248,7 +251,10 @@ describe('Postgres SQL migration runner', () => {
       '0026_thinking_level_and_pr_review.sql',
       '0027_companion_windows_and_labels.sql',
       '0028_runner_settings.sql',
+      '0029_npx_skill_packages.sql',
     ]);
+    expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "skill_packages"'))).toBe(true);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "companion_files"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "install_command_windows"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "required_runner_labels"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "gpu_inference"'))).toBe(true);

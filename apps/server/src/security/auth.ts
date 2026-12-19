@@ -69,6 +69,7 @@ const SSE_STREAM_PATH_REGEX = /^\/api\/sessions\/[^/]+\/stream$/;
 const BENCHMARK_STREAM_PATH_REGEX = /^\/api\/benchmarks\/runs\/[^/]+\/stream$/;
 const STRATA_STREAM_PATH = '/api/strata/stream';
 const CLI_LOGIN_WS_PATH = '/ws/cli-login';
+const NPX_SKILL_INSTALL_WS_PATH = '/ws/npx-skill-install';
 
 /**
  * Constant-time string comparison via SHA-256 digest comparison so differing
@@ -219,7 +220,8 @@ export function createAuthVerifier(
       SSE_STREAM_PATH_REGEX.test(pathname) ||
       BENCHMARK_STREAM_PATH_REGEX.test(pathname) ||
       pathname === STRATA_STREAM_PATH ||
-      pathname === CLI_LOGIN_WS_PATH);
+      pathname === CLI_LOGIN_WS_PATH ||
+      pathname === NPX_SKILL_INSTALL_WS_PATH);
   const fetchFn = options.fetchFn ?? fetch;
 
   let jwksPromise: Promise<JWTVerifyGetKey> | null = options.jwks

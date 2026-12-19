@@ -28,6 +28,7 @@ import type {
   BenchmarkTarget,
   BenchmarkVerifyOutput,
   CiStatus,
+  CompanionFile,
   ContextBreakdown,
   CustomSkillModeHint,
   CustomSkillTriggerMode,
@@ -472,6 +473,24 @@ export const runnerSettings = pgTable('runner_settings', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const skillPackages = pgTable(
+  'skill_packages',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    command: text('command').notNull(),
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'cascade' }),
+    defaultTriggerMode: text('default_trigger_mode')
+      .$type<CustomSkillTriggerMode>()
+      .notNull()
+      .default('auto'),
+    lastInstalledAt: timestamp('last_installed_at', { withTimezone: true }).notNull().defaultNow(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_skill_packages_project_id').on(table.projectId)],
+);
+
 export const customSkills = pgTable(
   'custom_skills',
   {
@@ -485,12 +504,16 @@ export const customSkills = pgTable(
     autoInject: boolean('auto_inject').notNull().default(false),
     enabled: boolean('enabled').notNull().default(true),
     content: text('content').notNull(),
+    packageId: text('package_id').references(() => skillPackages.id, { onDelete: 'cascade' }),
+    sourcePath: text('source_path'),
+    companionFiles: jsonb('companion_files').$type<CompanionFile[] | null>(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
     index('idx_custom_skills_project_id').on(table.projectId),
     index('idx_custom_skills_enabled').on(table.enabled),
+    index('idx_custom_skills_package_id').on(table.packageId),
   ],
 );
 
@@ -633,6 +656,7 @@ export const schema = {
   runnerTokens,
   runnerSettings,
   cliAuthBundles,
+  skillPackages,
   customSkills,
   memories,
   repos,
@@ -691,6 +715,8 @@ export type RunnerTokenRow = typeof runnerTokens.$inferSelect;
 export type NewRunnerTokenRow = typeof runnerTokens.$inferInsert;
 export type RunnerSettingsRow = typeof runnerSettings.$inferSelect;
 export type NewRunnerSettingsRow = typeof runnerSettings.$inferInsert;
+export type SkillPackageRow = typeof skillPackages.$inferSelect;
+export type NewSkillPackageRow = typeof skillPackages.$inferInsert;
 export type CustomSkillRow = typeof customSkills.$inferSelect;
 export type NewCustomSkillRow = typeof customSkills.$inferInsert;
 export type MemoryRow = typeof memories.$inferSelect;

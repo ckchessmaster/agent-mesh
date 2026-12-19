@@ -6,6 +6,7 @@ export * from './benchmark-artifact.js';
 export * from './benchmark-presets.js';
 export * from './prompts/handoff.js';
 export * from './skills/builtin-skills.js';
+export * from './skills/npx-command.js';
 export * from './skills/skill-markdown.js';
 export * from './activity.js';
 export * from './models/context-window.js';

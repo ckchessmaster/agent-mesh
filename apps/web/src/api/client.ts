@@ -39,6 +39,12 @@ import type {
   DiscoverModelsInput,
   DiscoverModelsResponse,
   FleetHarnessSyncResponse,
+  NpxSkillCommitInput,
+  NpxSkillCommitResponse,
+  NpxSkillInstallWsParams,
+  NpxSkillPackageUpdateResponse,
+  NpxSkillPreviewResponse,
+  SkillPackage,
   SyncAuthVaultResponse,
   ForkSessionInput,
   ForkSessionResponse,
@@ -617,6 +623,35 @@ export class ApiClient {
     return `${protocol}//${host}${normalizedPath}`;
   }
 
+  buildNpxSkillInstallWsUrl(params: NpxSkillInstallWsParams): string {
+    const query = new URLSearchParams();
+    query.set('command', params.command.trim());
+    if (params.cols !== undefined && Number.isInteger(params.cols) && params.cols > 0) {
+      query.set('cols', String(params.cols));
+    }
+    if (params.rows !== undefined && Number.isInteger(params.rows) && params.rows > 0) {
+      query.set('rows', String(params.rows));
+    }
+    const token = this.getToken();
+    if (token) {
+      query.set('token', token);
+    }
+
+    const pathWithQuery = `${this.buildUrl('/ws/npx-skill-install')}?${query.toString()}`;
+    if (/^https?:\/\//i.test(pathWithQuery)) {
+      return pathWithQuery.replace(/^http/i, 'ws');
+    }
+    if (/^wss?:\/\//i.test(pathWithQuery)) {
+      return pathWithQuery;
+    }
+
+    const loc = typeof window !== 'undefined' && window.location ? window.location : null;
+    const protocol = loc?.protocol === 'https:' ? 'wss:' : 'ws:';
+    const host = loc?.host || 'localhost';
+    const normalizedPath = pathWithQuery.startsWith('/') ? pathWithQuery : `/${pathWithQuery}`;
+    return `${protocol}//${host}${normalizedPath}`;
+  }
+
   // ---- CLI Companions ----
 
   async listCompanions(): Promise<CliCompanionDto[]> {
@@ -933,6 +968,51 @@ export class ApiClient {
     await this.request<{ deleted: boolean }>(`/api/skills/custom/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
+  }
+
+  listSkillPackages(
+    projectId?: string,
+  ): Promise<{ packages: SkillPackage[]; npxSkillInstallAvailable: boolean }> {
+    const qs = projectId?.trim() ? `?projectId=${encodeURIComponent(projectId.trim())}` : '';
+    return this.request<{ packages: SkillPackage[]; npxSkillInstallAvailable: boolean }>(
+      `/api/skills/packages${qs}`,
+    );
+  }
+
+  previewNpxSkill(command: string): Promise<NpxSkillPreviewResponse> {
+    return this.request<NpxSkillPreviewResponse>('/api/skills/npx/preview', {
+      method: 'POST',
+      body: JSON.stringify({ command }),
+    });
+  }
+
+  commitNpxSkill(input: NpxSkillCommitInput): Promise<NpxSkillCommitResponse> {
+    return this.request<NpxSkillCommitResponse>('/api/skills/npx/commit', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  updateSkillPackage(
+    id: string,
+    options: { pruneStale?: boolean } = {},
+  ): Promise<NpxSkillPackageUpdateResponse> {
+    return this.request<NpxSkillPackageUpdateResponse>(
+      `/api/skills/packages/${encodeURIComponent(id)}/update`,
+      {
+        method: 'POST',
+        body: JSON.stringify(options),
+      },
+    );
+  }
+
+  deleteSkillPackage(id: string): Promise<{ deleted: boolean; removedSkillCount: number }> {
+    return this.request<{ deleted: boolean; removedSkillCount: number }>(
+      `/api/skills/packages/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   // ---- Memories ----

@@ -17,7 +17,7 @@ mkdir -p "$WORKSPACES_ROOT" "$STATE_ROOT"
 cd "$WORKSPACES_ROOT"
 git config --global --add safe.directory '*' 2>/dev/null || true
 
-STATE_DIRS=(.gemini .copilot .claude .codex .aip .config)
+STATE_DIRS=(.gemini .copilot .claude .codex .agents .aip .config)
 
 BOOT_START_EPOCH="$(date +%s)"
 BOOT_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"

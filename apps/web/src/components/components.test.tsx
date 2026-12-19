@@ -33,6 +33,7 @@ import {
 } from './CliLoginModal';
 import { buildSlashMenuOptions, Composer, shouldSendNowOnKeyDown } from './Composer';
 import { CustomSkillModal } from './CustomSkillModal';
+import { InstallNpxSkillModal } from './InstallNpxSkillModal';
 import { FleetView } from './FleetView';
 import { MarkdownContent } from './MarkdownContent';
 import { MemoriesView } from './MemoriesView';
@@ -4853,5 +4854,41 @@ describe('update-toast deployment config', () => {
     for (const conf of [dockerConf, helmConf]) {
       expect(conf).toMatch(/location = \/version\.json \{[\s\S]*?no-cache, no-store, must-revalidate/);
     }
+  });
+});
+
+describe('InstallNpxSkillModal Harvest Skills button state', () => {
+  it('shows Harvest Skills only while terminalStatus is running and hides it after exit', () => {
+    const runningHtml = renderToStaticMarkup(
+      <InstallNpxSkillModal
+        projects={[]}
+        npxSkillInstallAvailable={true}
+        onClose={vi.fn()}
+        onInstalled={vi.fn()}
+        initialState={{
+          step: 'terminal',
+          terminalStatus: 'running',
+          command: 'npx modern-web-guidance@latest install',
+        }}
+      />,
+    );
+    expect(runningHtml).toContain('Harvest Skills');
+
+    const exitedHtml = renderToStaticMarkup(
+      <InstallNpxSkillModal
+        projects={[]}
+        npxSkillInstallAvailable={true}
+        onClose={vi.fn()}
+        onInstalled={vi.fn()}
+        initialState={{
+          step: 'terminal',
+          terminalStatus: 'exited',
+          terminalExitCode: 0,
+          command: 'npx modern-web-guidance@latest install',
+        }}
+      />,
+    );
+    expect(exitedHtml).not.toContain('Harvest Skills');
+    expect(exitedHtml).toContain('Exited (0)');
   });
 });

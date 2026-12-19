@@ -1,4 +1,4 @@
-import { matchProviderToStrataRunner } from '@agentmesh/shared';
+import { matchProviderToStrataRunner, buildSkillAssetDirKey } from '@agentmesh/shared';
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
 import websocket from '@fastify/websocket';
@@ -121,6 +121,11 @@ import {
 } from './skills/custom-skill-store.js';
 import type { CustomSkillStore } from './skills/custom-skill-store.js';
 import {
+  DrizzleSkillPackageStore,
+  InMemorySkillPackageStore,
+  type SkillPackageStore,
+} from './skills/skill-package-store.js';
+import {
   DrizzleCliAuthVaultStore,
   InMemoryCliAuthVaultStore,
   type CliAuthVaultStore,
@@ -164,6 +169,7 @@ export interface AppContext {
   shipStore: ShipRunStore;
   shipRunner: ShipRunner;
   customSkillStore: CustomSkillStore;
+  skillPackageStore: SkillPackageStore;
   memoryStore: MemoryStore;
   benchmarkStore: BenchmarkStore;
   benchmarkEventBus: BenchmarkEventBus;
@@ -203,6 +209,7 @@ export interface AppDependencies {
   shipStore?: ShipRunStore;
   shipRunner?: ShipRunner;
   customSkillStore?: CustomSkillStore;
+  skillPackageStore?: SkillPackageStore;
   memoryStore?: MemoryStore;
   benchmarkStore?: BenchmarkStore;
   benchmarkEventBus?: BenchmarkEventBus;
@@ -415,6 +422,16 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       buildProviderHealthProbeTargets(allProviders, allCompanions, apiKeys),
       runnerId,
     );
+    const allSkills = await customSkillStore.list();
+    const assetPackages = allSkills
+      .filter((s) => s.companionFiles && s.companionFiles.length > 0)
+      .map((s) => ({
+        slug: buildSkillAssetDirKey(s),
+        files: s.companionFiles!,
+      }));
+    if (assetPackages.length > 0) {
+      runnerHub.syncSkillAssets({ packages: assetPackages, runnerId });
+    }
   });
 
   runnerHub.setOnStrataStateChange(async (runnerId, _prev, next) => {
@@ -462,6 +479,12 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     (deps.db
       ? new DrizzleCustomSkillStore(deps.db)
       : new InMemoryCustomSkillStore());
+
+  const skillPackageStore =
+    deps.skillPackageStore ??
+    (deps.db
+      ? new DrizzleSkillPackageStore(deps.db)
+      : new InMemorySkillPackageStore());
 
   const memoryStore =
     deps.memoryStore ??
@@ -571,6 +594,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     shipStore,
     shipRunner,
     customSkillStore,
+    skillPackageStore,
     memoryStore,
     benchmarkStore,
     benchmarkEventBus,
@@ -720,7 +744,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   });
   registerSkillRoutes(app, {
     runnerDispatcher: resolvedRunnerDispatcher,
+    runnerHub,
     customSkillStore,
+    skillPackageStore,
     projectStore,
   });
   registerMemoryRoutes(app, {

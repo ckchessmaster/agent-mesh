@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import {
+  buildSkillAssetDirKey,
   CreateCustomSkillSchema,
   UpdateCustomSkillSchema,
   type CreateCustomSkillInput,
   type CustomSkill,
+  type CustomSkillTriggerMode,
+  type HarvestedSkillCandidate,
   type SkillInfo,
   type UpdateCustomSkillInput,
 } from '@agentmesh/shared';
@@ -15,6 +18,23 @@ export interface ListCustomSkillsOptions {
   projectId?: string | null;
   includeGlobal?: boolean;
   enabledOnly?: boolean;
+  packageId?: string;
+}
+
+export interface UpsertPackageSkillsInput {
+  packageId: string;
+  projectId: string | null;
+  defaultTriggerMode: CustomSkillTriggerMode;
+  candidates: readonly HarvestedSkillCandidate[];
+  pruneStale?: boolean;
+}
+
+export interface UpsertPackageSkillsResult {
+  added: CustomSkill[];
+  updated: CustomSkill[];
+  removed: CustomSkill[];
+  removedSlugs: string[];
+  skills: CustomSkill[];
 }
 
 export interface CustomSkillStore {
@@ -24,6 +44,8 @@ export interface CustomSkillStore {
   create(input: CreateCustomSkillInput): Promise<CustomSkill>;
   update(id: string, input: UpdateCustomSkillInput): Promise<CustomSkill | null>;
   delete(id: string): Promise<boolean>;
+  deleteByPackageId(packageId: string): Promise<CustomSkill[]>;
+  upsertPackageSkills(input: UpsertPackageSkillsInput): Promise<UpsertPackageSkillsResult>;
 }
 
 export class CustomSkillConflictError extends Error {
@@ -35,16 +57,20 @@ export class CustomSkillConflictError extends Error {
   }
 }
 
-export function customSkillToSkillInfo(skill: CustomSkill): SkillInfo {
+export function customSkillToSkillInfo(
+  skill: CustomSkill,
+  packageName?: string | null,
+): SkillInfo {
   const triggerMode = skill.triggerMode;
+  const resolvedPackageName = packageName ?? skill.packageName ?? null;
   return {
     id: `custom:${skill.id}`,
     name: skill.name,
     description: skill.description,
     source: 'agentmesh',
-    sourceLabel: 'AgentMesh (Custom)',
+    sourceLabel: skill.packageId ? 'AgentMesh (npx)' : 'AgentMesh (Custom)',
     scope: 'custom',
-    filePath: null,
+    filePath: skill.sourcePath ?? null,
     slashCommand: skill.slashCommand,
     content: skill.content,
     editable: true,
@@ -54,6 +80,11 @@ export function customSkillToSkillInfo(skill: CustomSkill): SkillInfo {
     triggerMode,
     autoInject: triggerMode === 'always',
     enabled: skill.enabled,
+    ...(skill.packageId ? { packageId: skill.packageId } : {}),
+    ...(resolvedPackageName ? { packageName: resolvedPackageName } : {}),
+    ...(skill.companionFiles && skill.companionFiles.length > 0
+      ? { companionFileCount: skill.companionFiles.length }
+      : {}),
     updatedAt: skill.updatedAt,
   };
 }
@@ -71,6 +102,9 @@ function rowToDto(row: CustomSkillRow): CustomSkill {
     autoInject: triggerMode === 'always',
     enabled: row.enabled,
     content: row.content,
+    packageId: row.packageId ?? null,
+    sourcePath: row.sourcePath ?? null,
+    companionFiles: row.companionFiles ?? null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -141,6 +175,10 @@ export class InMemoryCustomSkillStore implements CustomSkillStore {
 
     if (options.enabledOnly) {
       list = list.filter((s) => s.enabled);
+    }
+
+    if (options.packageId !== undefined) {
+      list = list.filter((s) => s.packageId === options.packageId);
     }
 
     return list.sort((a, b) => a.name.localeCompare(b.name));
@@ -219,6 +257,119 @@ export class InMemoryCustomSkillStore implements CustomSkillStore {
   async delete(id: string): Promise<boolean> {
     return this.items.delete(id);
   }
+
+  async deleteByPackageId(packageId: string): Promise<CustomSkill[]> {
+    const removed: CustomSkill[] = [];
+    for (const [id, skill] of this.items.entries()) {
+      if (skill.packageId === packageId) {
+        removed.push(skill);
+        this.items.delete(id);
+      }
+    }
+    return removed;
+  }
+
+  async upsertPackageSkills(input: UpsertPackageSkillsInput): Promise<UpsertPackageSkillsResult> {
+    // Stage all mutations against a cloned map so any conflict error leaves
+    // the live store untouched (atomic commit).
+    const staged = new Map(this.items);
+    const existingForPkg = Array.from(staged.values()).filter(
+      (s) => s.packageId === input.packageId,
+    );
+    const matchedIds = new Set<string>();
+    const added: CustomSkill[] = [];
+    const updated: CustomSkill[] = [];
+    const allSkills: CustomSkill[] = [];
+    const staleAssetKeys: string[] = [];
+    const now = new Date().toISOString();
+
+    for (const candidate of input.candidates) {
+      const existing =
+        existingForPkg.find(
+          (s) => !matchedIds.has(s.id) && s.sourcePath && s.sourcePath === candidate.sourcePath,
+        ) ??
+        existingForPkg.find(
+          (s) =>
+            !matchedIds.has(s.id) &&
+            s.name.trim().toLowerCase() === candidate.name.trim().toLowerCase(),
+        );
+
+      if (existing) {
+        matchedIds.add(existing.id);
+        const next: CustomSkill = {
+          ...existing,
+          projectId: input.projectId,
+          name: candidate.name.trim(),
+          description: candidate.description.trim(),
+          content: candidate.content,
+          sourcePath: candidate.sourcePath,
+          companionFiles:
+            candidate.companionFiles.length > 0 ? [...candidate.companionFiles] : null,
+          updatedAt: now,
+        };
+        assertNoScopeConflict(Array.from(staged.values()), next);
+        const oldHadFiles = Boolean(existing.companionFiles && existing.companionFiles.length > 0);
+        const oldKey = buildSkillAssetDirKey(existing);
+        const newKey = buildSkillAssetDirKey(next);
+        if (oldHadFiles && (oldKey !== newKey || !next.companionFiles)) {
+          staleAssetKeys.push(oldKey);
+        }
+        staged.set(existing.id, next);
+        updated.push(next);
+        allSkills.push(next);
+      } else {
+        const record: CustomSkill = {
+          id: randomUUID(),
+          projectId: input.projectId,
+          name: candidate.name.trim(),
+          description: candidate.description.trim(),
+          slashCommand: null,
+          modeHint: 'inherit',
+          triggerMode: input.defaultTriggerMode,
+          autoInject: input.defaultTriggerMode === 'always',
+          enabled: true,
+          content: candidate.content,
+          packageId: input.packageId,
+          sourcePath: candidate.sourcePath,
+          companionFiles:
+            candidate.companionFiles.length > 0 ? [...candidate.companionFiles] : null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        assertNoScopeConflict(Array.from(staged.values()), record);
+        staged.set(record.id, record);
+        added.push(record);
+        allSkills.push(record);
+      }
+    }
+
+    const removed: CustomSkill[] = [];
+    if (input.pruneStale) {
+      for (const item of existingForPkg) {
+        if (!matchedIds.has(item.id)) {
+          staged.delete(item.id);
+          removed.push(item);
+          if (item.companionFiles && item.companionFiles.length > 0) {
+            staleAssetKeys.push(buildSkillAssetDirKey(item));
+          }
+        }
+      }
+    }
+
+    // Commit staged state atomically
+    this.items.clear();
+    for (const [id, skill] of staged.entries()) {
+      this.items.set(id, skill);
+    }
+
+    return {
+      added,
+      updated,
+      removed,
+      removedSlugs: Array.from(new Set(staleAssetKeys)),
+      skills: allSkills,
+    };
+  }
 }
 
 export class DrizzleCustomSkillStore implements CustomSkillStore {
@@ -242,6 +393,10 @@ export class DrizzleCustomSkillStore implements CustomSkillStore {
 
     if (options.enabledOnly) {
       conditions.push(eq(customSkills.enabled, true));
+    }
+
+    if (options.packageId !== undefined) {
+      conditions.push(eq(customSkills.packageId, options.packageId));
     }
 
     const query =
@@ -393,5 +548,172 @@ export class DrizzleCustomSkillStore implements CustomSkillStore {
       .where(eq(customSkills.id, id))
       .returning({ id: customSkills.id });
     return deleted.length > 0;
+  }
+
+  async deleteByPackageId(packageId: string): Promise<CustomSkill[]> {
+    const deleted = await this.db
+      .delete(customSkills)
+      .where(eq(customSkills.packageId, packageId))
+      .returning();
+    return deleted.map(rowToDto);
+  }
+
+  async upsertPackageSkills(input: UpsertPackageSkillsInput): Promise<UpsertPackageSkillsResult> {
+    return this.db.transaction(async (tx) => {
+      const existingPkgRows = await tx
+        .select()
+        .from(customSkills)
+        .where(eq(customSkills.packageId, input.packageId))
+        .orderBy(asc(customSkills.name));
+      const existingForPkg = existingPkgRows.map(rowToDto);
+
+      const scopeCondition =
+        input.projectId === null
+          ? isNull(customSkills.projectId)
+          : eq(customSkills.projectId, input.projectId);
+      const existingScopeRows = await tx
+        .select()
+        .from(customSkills)
+        .where(scopeCondition)
+        .orderBy(asc(customSkills.name));
+      const existingInScope = existingScopeRows.map(rowToDto);
+
+      const matchedIds = new Set<string>();
+      const added: CustomSkill[] = [];
+      const updated: CustomSkill[] = [];
+      const allSkills: CustomSkill[] = [];
+      const staleAssetKeys: string[] = [];
+      const now = new Date();
+
+      for (const candidate of input.candidates) {
+        const existing =
+          existingForPkg.find(
+            (s) => !matchedIds.has(s.id) && s.sourcePath && s.sourcePath === candidate.sourcePath,
+          ) ??
+          existingForPkg.find(
+            (s) =>
+              !matchedIds.has(s.id) &&
+              s.name.trim().toLowerCase() === candidate.name.trim().toLowerCase(),
+          );
+
+        const companionFiles =
+          candidate.companionFiles.length > 0 ? [...candidate.companionFiles] : null;
+
+        if (existing) {
+          matchedIds.add(existing.id);
+          assertNoScopeConflict(existingInScope, {
+            id: existing.id,
+            projectId: input.projectId,
+            name: candidate.name.trim(),
+            slashCommand: existing.slashCommand,
+          });
+          try {
+            const [row] = await tx
+              .update(customSkills)
+              .set({
+                projectId: input.projectId,
+                name: candidate.name.trim(),
+                description: candidate.description.trim(),
+                content: candidate.content,
+                sourcePath: candidate.sourcePath,
+                companionFiles,
+                updatedAt: now,
+              })
+              .where(eq(customSkills.id, existing.id))
+              .returning();
+            if (row) {
+              const dto = rowToDto(row);
+              const oldHadFiles = Boolean(
+                existing.companionFiles && existing.companionFiles.length > 0,
+              );
+              const oldKey = buildSkillAssetDirKey(existing);
+              const newKey = buildSkillAssetDirKey(dto);
+              if (oldHadFiles && (oldKey !== newKey || !dto.companionFiles)) {
+                staleAssetKeys.push(oldKey);
+              }
+              updated.push(dto);
+              allSkills.push(dto);
+              const idx = existingInScope.findIndex((s) => s.id === dto.id);
+              if (idx >= 0) existingInScope[idx] = dto;
+            }
+          } catch (err) {
+            if (isPgUniqueViolation(err)) {
+              throw new CustomSkillConflictError(
+                `A custom skill named "${candidate.name}" already exists in this scope.`,
+              );
+            }
+            throw err;
+          }
+        } else {
+          assertNoScopeConflict(existingInScope, {
+            projectId: input.projectId,
+            name: candidate.name.trim(),
+            slashCommand: null,
+          });
+          try {
+            const [row] = await tx
+              .insert(customSkills)
+              .values({
+                id: randomUUID(),
+                projectId: input.projectId,
+                name: candidate.name.trim(),
+                description: candidate.description.trim(),
+                slashCommand: null,
+                modeHint: 'inherit',
+                triggerMode: input.defaultTriggerMode,
+                autoInject: input.defaultTriggerMode === 'always',
+                enabled: true,
+                content: candidate.content,
+                packageId: input.packageId,
+                sourcePath: candidate.sourcePath,
+                companionFiles,
+                createdAt: now,
+                updatedAt: now,
+              })
+              .returning();
+            if (row) {
+              const dto = rowToDto(row);
+              added.push(dto);
+              allSkills.push(dto);
+              existingInScope.push(dto);
+            }
+          } catch (err) {
+            if (isPgUniqueViolation(err)) {
+              throw new CustomSkillConflictError(
+                `A custom skill named "${candidate.name}" already exists in this scope.`,
+              );
+            }
+            throw err;
+          }
+        }
+      }
+
+      const removed: CustomSkill[] = [];
+      if (input.pruneStale) {
+        for (const item of existingForPkg) {
+          if (!matchedIds.has(item.id)) {
+            const deletedRows = await tx
+              .delete(customSkills)
+              .where(eq(customSkills.id, item.id))
+              .returning();
+            if (deletedRows[0]) {
+              const dto = rowToDto(deletedRows[0]);
+              removed.push(dto);
+              if (dto.companionFiles && dto.companionFiles.length > 0) {
+                staleAssetKeys.push(buildSkillAssetDirKey(dto));
+              }
+            }
+          }
+        }
+      }
+
+      return {
+        added,
+        updated,
+        removed,
+        removedSlugs: Array.from(new Set(staleAssetKeys)),
+        skills: allSkills,
+      };
+    });
   }
 }

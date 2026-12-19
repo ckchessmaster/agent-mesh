@@ -31,6 +31,7 @@ import type {
   StrataTelemetrySample,
   RunnerTurnEvent,
   ServerToRunnerMessage,
+  SkillAssetSyncPackage,
   SkillInfo,
   StrataControlAction,
   StrataControlReason,
@@ -120,6 +121,10 @@ export type RunnerProviderQuotaResultMessage = Extract<
 export type RunnerListSkillsResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'list_skills_result' }
+>;
+export type RunnerNpxSkillInstallResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'npx_skill_install_result' }
 >;
 export type RunnerBranchPreparedResultMessage = Extract<
   RunnerToServerMessage,
@@ -443,6 +448,23 @@ export interface RunnerDispatcher {
     skills: SkillInfo[];
     error?: string | null;
   }>;
+  hasPooledNpxRunner?(): boolean;
+  installNpxSkill?(params: {
+    args: string[];
+    runnerId?: string;
+    timeoutMs?: number;
+  }): Promise<RunnerNpxSkillInstallResultMessage>;
+  harvestNpxSkills?(params: {
+    runnerId: string;
+    stagingId: string;
+    cleanup?: boolean;
+    timeoutMs?: number;
+  }): Promise<RunnerNpxSkillInstallResultMessage>;
+  syncSkillAssets?(params: {
+    packages: SkillAssetSyncPackage[];
+    removeSlugs?: string[];
+    runnerId?: string;
+  }): number;
   prepareBranch?(
     input: ServerPrepareBranchInput,
     timeoutMs?: number,
@@ -780,6 +802,10 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly pendingListSkills = new Map<
     string,
     PendingRpc<RunnerListSkillsResultMessage>
+  >();
+  private readonly pendingNpxSkillInstalls = new Map<
+    string,
+    PendingRpc<RunnerNpxSkillInstallResultMessage>
   >();
   private readonly pendingBranchPrepared = new Map<
     string,
@@ -1714,6 +1740,9 @@ export class RunnerHub implements RunnerDispatcher {
             ...(message.visualCaptureAvailable !== undefined
               ? { visualCaptureAvailable: message.visualCaptureAvailable }
               : {}),
+            ...(message.npxAvailable !== undefined
+              ? { npxAvailable: message.npxAvailable }
+              : {}),
             authSyncEnabled: message.authSyncEnabled ?? true,
             authBundleHashes: message.authBundleHashes ?? {},
             ...(message.totalMemoryMb !== undefined ? { totalMemoryMb: message.totalMemoryMb } : {}),
@@ -1860,6 +1889,9 @@ export class RunnerHub implements RunnerDispatcher {
         }
         if (message.visualCaptureAvailable !== undefined) {
           runner.info.visualCaptureAvailable = message.visualCaptureAvailable;
+        }
+        if (message.npxAvailable !== undefined) {
+          runner.info.npxAvailable = message.npxAvailable;
         }
         if (message.harnessSyncStatus !== undefined) {
           runner.info.harnessSyncStatus = message.harnessSyncStatus;
@@ -2177,6 +2209,16 @@ export class RunnerHub implements RunnerDispatcher {
         break;
       }
 
+      case 'npx_skill_install_result': {
+        const pending = this.pendingNpxSkillInstalls.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingNpxSkillInstalls.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
+
       case 'branch_prepared_result': {
         const pending = this.pendingBranchPrepared.get(message.requestId);
         if (pending) {
@@ -2474,6 +2516,7 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingDiscoverModels);
     rejectMap(this.pendingProviderQuotas);
     rejectMap(this.pendingListSkills);
+    rejectMap(this.pendingNpxSkillInstalls);
     rejectMap(this.pendingBranchPrepared);
     rejectMap(this.pendingInstallCompanion);
     rejectMap(this.pendingStrataControls);
@@ -5595,13 +5638,168 @@ export class RunnerHub implements RunnerDispatcher {
     });
   }
 
+  hasPooledNpxRunner(): boolean {
+    return this.selectPooledNpxRunner() !== null;
+  }
+
+  private selectPooledNpxRunner(): ConnectedRunner | null {
+    const candidates = Array.from(this.runners.values())
+      .filter(
+        (r) =>
+          r.socket.readyState === WS_OPEN &&
+          r.info.role === 'pooled' &&
+          r.info.npxAvailable === true,
+      )
+      .sort((a, b) => {
+        const acceptDiff = Number(b.info.acceptingWork) - Number(a.info.acceptingWork);
+        if (acceptDiff !== 0) return acceptDiff;
+        return a.activeTurns.size - b.activeTurns.size;
+      });
+    return candidates[0] ?? null;
+  }
+
+  async installNpxSkill(params: {
+    args: string[];
+    runnerId?: string;
+    timeoutMs?: number;
+  }): Promise<RunnerNpxSkillInstallResultMessage> {
+    const runner = params.runnerId
+      ? this.resolveRunner(params.runnerId)
+      : this.selectPooledNpxRunner();
+    if (!runner || runner.info.role !== 'pooled' || runner.info.npxAvailable !== true) {
+      throw new RunnerUnavailableError(
+        'No online pooled runner with npx available. npx skill installation requires a pooled runner with npx installed.',
+        'no_runner',
+      );
+    }
+
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? 135_000;
+
+    return new Promise<RunnerNpxSkillInstallResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingNpxSkillInstalls.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`npx skill install timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingNpxSkillInstalls.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner, {
+          type: 'npx_skill_install_request',
+          requestId,
+          args: params.args,
+          timeoutMs: Math.min(timeoutMs, 120_000),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingNpxSkillInstalls.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async harvestNpxSkills(params: {
+    runnerId: string;
+    stagingId: string;
+    cleanup?: boolean;
+    timeoutMs?: number;
+  }): Promise<RunnerNpxSkillInstallResultMessage> {
+    const runner = this.resolveRunner(params.runnerId);
+    if (!runner) {
+      throw new RunnerUnavailableError(
+        `Runner "${params.runnerId}" is no longer online to harvest npx skills.`,
+        'disconnected',
+      );
+    }
+
+    const requestId = randomUUID();
+    const timeoutMs = params.timeoutMs ?? 30_000;
+
+    return new Promise<RunnerNpxSkillInstallResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingNpxSkillInstalls.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`npx skill harvest timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingNpxSkillInstalls.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner, {
+          type: 'npx_skill_harvest_request',
+          requestId,
+          stagingId: params.stagingId,
+          cleanup: params.cleanup ?? true,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingNpxSkillInstalls.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  syncSkillAssets(params: {
+    packages: SkillAssetSyncPackage[];
+    removeSlugs?: string[];
+    runnerId?: string;
+  }): number {
+    let sent = 0;
+    const targets = params.runnerId
+      ? (() => {
+          const r = this.runners.get(params.runnerId);
+          return r ? [r] : [];
+        })()
+      : Array.from(this.runners.values());
+    for (const runner of targets) {
+      if (runner.socket.readyState !== WS_OPEN) continue;
+      try {
+        this.sendToRunner(runner, {
+          type: 'skills_sync_assets',
+          packages: params.packages,
+          ...(params.removeSlugs && params.removeSlugs.length > 0
+            ? { removeSlugs: params.removeSlugs }
+            : {}),
+        });
+        sent += 1;
+      } catch {
+        // Ignore transient write failures for individual runners
+      }
+    }
+    return sent;
+  }
+
   openTerminal(input: ServerTerminalOpenInput): string {
     const { runnerId: requestedRunnerId, ...terminalOpenPayload } = input;
-    const runner = requestedRunnerId
-      ? this.resolveRunner(requestedRunnerId)
-      : input.cliLoginHarness
-        ? (this.resolveRunner(undefined, input.cliLoginHarness) ?? this.resolveRunner())
-        : this.resolveRunner();
+    let runner: ConnectedRunner | null;
+    if (input.target === 'npx_skill_install') {
+      const candidate = requestedRunnerId
+        ? this.resolveRunner(requestedRunnerId)
+        : this.selectPooledNpxRunner();
+      if (!candidate || candidate.info.role !== 'pooled' || candidate.info.npxAvailable !== true) {
+        throw new RunnerUnavailableError(
+          'No online pooled runner with npx available. Interactive npx skill installation requires a pooled runner with npx installed.',
+          'no_runner',
+        );
+      }
+      runner = candidate;
+    } else {
+      runner = requestedRunnerId
+        ? this.resolveRunner(requestedRunnerId)
+        : input.cliLoginHarness
+          ? (this.resolveRunner(undefined, input.cliLoginHarness) ?? this.resolveRunner())
+          : this.resolveRunner();
+    }
     if (!runner) {
       throw new RunnerUnavailableError('No online runner available to open terminal');
     }
@@ -5758,6 +5956,7 @@ export class RunnerHub implements RunnerDispatcher {
     clearPending(this.pendingDiscoverModels);
     clearPending(this.pendingProviderQuotas);
     clearPending(this.pendingListSkills);
+    clearPending(this.pendingNpxSkillInstalls);
     clearPending(this.pendingBranchPrepared);
     clearPending(this.pendingInstallCompanion);
     clearPending(this.pendingStrataControls);
