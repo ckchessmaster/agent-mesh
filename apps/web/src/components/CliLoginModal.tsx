@@ -480,12 +480,13 @@ export function CliLoginModal({
         cancelAnimationFrame(rafId);
       }
       resizeObserver?.disconnect();
+      // Detach the custom key handler before disposing the terminal instance.
+      detachKeyHandler?.();
       if (xtermInstanceRef.current) {
         xtermInstanceRef.current.dispose();
         xtermInstanceRef.current = null;
       }
       fitAddonRef.current = null;
-      detachKeyHandler?.();
       setXtermMountPhase('loading');
     };
   }, [sendInput, sendResize]);

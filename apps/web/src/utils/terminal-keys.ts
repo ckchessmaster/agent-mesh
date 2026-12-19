@@ -70,6 +70,20 @@ export function toControlSequence(input: string): string | null {
 }
 
 /**
+ * Marks a keyboard event as fully consumed and returns `false` (the xterm
+ * "do not process this key" signal). Both `preventDefault` and
+ * `stopPropagation` are required: returning `false` alone does not stop the
+ * browser's default action, so Shift+Tab would move focus out of the terminal
+ * and Ctrl+L/R/W/P/S/F would still trigger browser shortcuts (address bar,
+ * close tab, find, save).
+ */
+function consumeEvent(event: KeyboardEvent): false {
+  event.preventDefault();
+  event.stopPropagation();
+  return false;
+}
+
+/**
  * Attaches a custom key event handler to an xterm terminal instance so that
  * terminal shortcuts (Shift+Tab, Esc, Ctrl+<key>) are forwarded cleanly to the
  * PTY while browser clipboard behavior (copy with an active selection, paste)
@@ -78,7 +92,7 @@ export function toControlSequence(input: string): string | null {
  * Returning `true` from the handler lets xterm.js process the key itself
  * (which covers printable characters, arrows, Enter, Backspace, and Ctrl+C
  * copy-when-selected). Returning `false` means the event was fully handled
- * here and nothing should be sent by xterm.
+ * here (including `preventDefault`) and nothing should be sent by xterm.
  *
  * @param term - The xterm Terminal instance (or a compatible subset)
  * @param onSendInput - Callback used to deliver synthesized sequences to the PTY
@@ -103,25 +117,36 @@ export function attachTerminalKeyHandler(
       return true;
     }
 
-    // Shift+Tab (xterm.js does not emit this by default in every setup).
+    // Shift+Tab: xterm.js does not emit ESC [ Z by default in every setup.
+    // The event must be consumed so the browser does not move focus out of
+    // the terminal.
     if (event.key === 'Tab' && event.shiftKey) {
       onSendInput(TERMINAL_KEY_SEQUENCES.ShiftTab);
-      return false;
+      return consumeEvent(event);
     }
 
     // Escape: synthesize a bare ESC byte.
     if (event.key === 'Escape' && !event.ctrlKey && !event.shiftKey) {
       onSendInput(TERMINAL_KEY_SEQUENCES.Esc);
-      return false;
+      return consumeEvent(event);
+    }
+
+    // Ctrl+V is paste: let the browser/xterm paste path run (it writes the
+    // clipboard contents through the data handler) instead of sending the
+    // SYN control byte 0x16 that Ctrl+V maps to at the PTY level.
+    if (event.ctrlKey && (event.key === 'v' || event.key === 'V')) {
+      return true;
     }
 
     // Native Ctrl+<printable> combos: normalize to their control byte so the
-    // PTY always receives the canonical sequence (e.g. Ctrl+C -> 0x03).
+    // PTY always receives the canonical sequence (e.g. Ctrl+C -> 0x03,
+    // Ctrl+L -> 0x0c). Consuming the event also suppresses the matching
+    // browser shortcut (address bar, close tab, find, save).
     if (event.ctrlKey && !event.shiftKey && event.key.length === 1) {
       const controlSeq = toControlSequence(event.key);
       if (controlSeq) {
         onSendInput(controlSeq);
-        return false;
+        return consumeEvent(event);
       }
     }
 

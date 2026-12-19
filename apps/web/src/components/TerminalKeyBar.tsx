@@ -16,16 +16,15 @@ export interface TerminalKeyBarProps {
   onSendInput: (sequence: string) => void;
   /** Whether the terminal session is currently running and can receive input */
   disabled?: boolean;
-  /** Optional callback to refocus the terminal after a key press */
-  onFocus?: () => void;
 }
 
 /**
  * Shared terminal key bar component with mobile-friendly touch targets.
  * Provides essential navigation keys, editing keys, and Ctrl sequences
- * for interactive CLI/TUI applications.
+ * for interactive CLI/TUI applications. Callers are expected to refocus the
+ * terminal themselves inside `onSendInput` after pressing a key.
  */
-export function TerminalKeyBar({ onSendInput, disabled = false, onFocus }: TerminalKeyBarProps) {
+export function TerminalKeyBar({ onSendInput, disabled = false }: TerminalKeyBarProps) {
   const [showMore, setShowMore] = useState(false);
   const [ctrlSticky, setCtrlSticky] = useState(false);
 
@@ -43,9 +42,6 @@ export function TerminalKeyBar({ onSendInput, disabled = false, onFocus }: Termi
     if (ctrlSticky) {
       setCtrlSticky(false);
     }
-
-    // Refocus terminal after key press
-    onFocus?.();
   };
 
   const buttonClass =
@@ -172,6 +168,7 @@ export function TerminalKeyBar({ onSendInput, disabled = false, onFocus }: Termi
         <button
           type="button"
           onClick={() => setShowMore((prev) => !prev)}
+          aria-expanded={showMore}
           className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)]"
         >
           {showMore ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
