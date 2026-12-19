@@ -4117,6 +4117,7 @@ export class RunnerHub implements RunnerDispatcher {
     }
 
     if (changedPayloads.length > 0) {
+      const fanoutPeerIds: string[] = [];
       for (const peer of this.runners.values()) {
         if (
           peer.info.runnerId === runnerId ||
@@ -4131,10 +4132,22 @@ export class RunnerHub implements RunnerDispatcher {
             upserts: changedPayloads,
             deletes: [],
           });
+          fanoutPeerIds.push(peer.info.runnerId);
         } catch {
           // ignore send errors on closing socket
         }
       }
+      this.logger?.info(
+        {
+          runnerId,
+          reason: message.reason,
+          changedScopes: changedPayloads.map((bundle) =>
+            formatAuthVaultBundleKey(bundle.scopeType, bundle.scopeKey, bundle.cliProfile),
+          ),
+          fanoutPeerIds,
+        },
+        'auth_vault_update_persisted_and_fanned_out',
+      );
     }
 
     if (message.requestId) {

@@ -1762,6 +1762,82 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
     );
   });
 
+  it('fans out companion auth_vault_update (reason=refresh) to peer runners', async () => {
+    const vaultStore = new InMemoryCliAuthVaultStore();
+
+    const { app, wsUrl } = await startHubApp();
+    app.ctx.runnerHub.setCliAuthVaultStore(vaultStore);
+
+    const k8sRunner = await connectRawRunner(wsUrl, 'k8s-refresh-1');
+    await waitForRunnerRegistered(app, 'k8s-refresh-1');
+
+    const winRunner = await connectRawRunner(wsUrl, 'win-refresh-1');
+    await waitForRunnerRegistered(app, 'win-refresh-1');
+
+    const companionUuid = '99999999-1111-4222-8333-444444444444';
+    const prevWinSyncCount = winRunner.received.filter((m) => m.type === 'auth_vault_sync').length;
+    k8sRunner.send({
+      type: 'auth_vault_update',
+      runnerId: 'k8s-refresh-1',
+      reason: 'refresh',
+      bundles: [
+        {
+          scopeType: 'companion',
+          scopeKey: companionUuid,
+          cliProfile: '',
+          contentHash: 'hash-aip-refreshed',
+          version: 2,
+          files: [
+            {
+              relativePath: '.config/aip/session.json',
+              contentBase64: Buffer.from('{"access":"rotated"}').toString('base64'),
+            },
+          ],
+        },
+      ],
+      nonPortable: [],
+      timestamp: new Date().toISOString(),
+    });
+
+    await waitForReceived(
+      winRunner,
+      (m) =>
+        m.type === 'auth_vault_sync' &&
+        m.upserts.some((u) => u.scopeType === 'companion' && u.scopeKey === companionUuid),
+    );
+    // Source runner is not re-synced with its own update
+    expect(k8sRunner.received.filter((m) => m.type === 'auth_vault_sync').length).toBe(0);
+    expect(prevWinSyncCount).toBeGreaterThanOrEqual(0);
+
+    // A second update with the same content hash is not re-fanned out
+    k8sRunner.send({
+      type: 'auth_vault_update',
+      runnerId: 'k8s-refresh-1',
+      reason: 'refresh',
+      bundles: [
+        {
+          scopeType: 'companion',
+          scopeKey: companionUuid,
+          cliProfile: '',
+          contentHash: 'hash-aip-refreshed',
+          version: 2,
+          files: [
+            {
+              relativePath: '.config/aip/session.json',
+              contentBase64: Buffer.from('{"access":"rotated"}').toString('base64'),
+            },
+          ],
+        },
+      ],
+      nonPortable: [],
+      timestamp: new Date().toISOString(),
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(
+      winRunner.received.filter((m) => m.type === 'auth_vault_sync').length,
+    ).toBe(prevWinSyncCount + 1);
+  });
+
   it('forwards POST /api/runners/:runnerId/clear-memory to runner and updates freeMemoryMb', async () => {
     const { app, wsUrl } = await startHubApp();
     const runner = await connectRawRunner(wsUrl, 'runner-mem-1');

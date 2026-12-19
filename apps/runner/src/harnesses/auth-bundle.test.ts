@@ -515,6 +515,174 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     );
   });
 
+  it('rehashes companion aip bundles after in-place token rotation in the vault dir (linux)', async () => {
+    const root = await makeTempDir('am-auth-comp-rehash-');
+    const stateRoot = path.join(root, 'state');
+    const companionUuid = '33333333-4444-4555-8666-777777777777';
+
+    const filesV1 = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from('{"access":"vault_token_v1"}').toString('base64'),
+        mode: 0o600,
+      },
+    ];
+    const applied = await applyAuthVaultBundle(stateRoot, {
+      scopeType: 'companion',
+      scopeKey: companionUuid,
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(filesV1),
+      version: 1,
+      files: filesV1,
+    });
+
+    // No change -> null
+    expect(
+      await rehashAppliedVaultBundle(stateRoot, 'companion', companionUuid, '', [], {
+        companionBinary: 'aip',
+        platform: 'linux',
+      }),
+    ).toBeNull();
+
+    // aip rotates its OAuth token in-place inside the vault .config dir
+    await fs.writeFile(
+      path.join(applied.dir, '.config', 'aip', 'session.json'),
+      '{"access":"rotated_token_v2"}',
+    );
+    const refreshed = await rehashAppliedVaultBundle(
+      stateRoot,
+      'companion',
+      companionUuid,
+      '',
+      [],
+      { companionBinary: 'aip', platform: 'linux' },
+    );
+    expect(refreshed).not.toBeNull();
+    expect(refreshed!.contentHash).not.toBe(computeAuthBundleHash(filesV1));
+    expect(refreshed!.version).toBe(2);
+    expect(refreshed!.files.map((f) => f.relativePath)).toEqual(['.config/aip/session.json']);
+    expect(
+      Buffer.from(refreshed!.files[0]!.contentBase64, 'base64').toString('utf8'),
+    ).toContain('rotated_token_v2');
+
+    // Second rehash with no further change is loop-safe
+    expect(
+      await rehashAppliedVaultBundle(stateRoot, 'companion', companionUuid, '', [], {
+        companionBinary: 'aip',
+        platform: 'linux',
+      }),
+    ).toBeNull();
+  });
+
+  it('reads rotated %APPDATA%\\aip credentials back into the vault dir on win32 rehash', async () => {
+    const root = await makeTempDir('am-auth-comp-win-rehash-');
+    const stateRoot = path.join(root, 'state');
+    const appDataDir = path.join(root, 'appdata');
+    const companionUuid = '44444444-5555-4666-8777-888888888888';
+
+    const filesV1 = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from('{"access":"mirror_token_v1"}').toString('base64'),
+        mode: 0o600,
+      },
+    ];
+    const applied = await applyAuthVaultBundle(
+      stateRoot,
+      {
+        scopeType: 'companion',
+        scopeKey: companionUuid,
+        cliProfile: '',
+        contentHash: computeAuthBundleHash(filesV1),
+        version: 1,
+        files: filesV1,
+      },
+      { platform: 'win32', appDataDir },
+    );
+    // The apply mirrored the bundle into %APPDATA%\aip
+    expect(await fs.readFile(path.join(appDataDir, 'aip', 'session.json'), 'utf8')).toContain(
+      'mirror_token_v1',
+    );
+
+    // aip.exe rotates its refresh token in %APPDATA%\aip (newer than the vault copy)
+    await new Promise((r) => setTimeout(r, 10));
+    await fs.writeFile(
+      path.join(appDataDir, 'aip', 'session.json'),
+      '{"access":"rotated_windows_token_v2"}',
+    );
+
+    const refreshed = await rehashAppliedVaultBundle(
+      stateRoot,
+      'companion',
+      companionUuid,
+      '',
+      [],
+      { companionBinary: 'aip', platform: 'win32', appDataDir },
+    );
+    expect(refreshed).not.toBeNull();
+    expect(refreshed!.contentHash).not.toBe(computeAuthBundleHash(filesV1));
+    expect(
+      Buffer.from(refreshed!.files[0]!.contentBase64, 'base64').toString('utf8'),
+    ).toContain('rotated_windows_token_v2');
+
+    // The rotated credential was synced back into the vault dir
+    expect(
+      await fs.readFile(path.join(applied.dir, '.config', 'aip', 'session.json'), 'utf8'),
+    ).toContain('rotated_windows_token_v2');
+
+    // Loop-safe: no further change -> null
+    expect(
+      await rehashAppliedVaultBundle(stateRoot, 'companion', companionUuid, '', [], {
+        companionBinary: 'aip',
+        platform: 'win32',
+        appDataDir,
+      }),
+    ).toBeNull();
+  });
+
+  it('does not read back %APPDATA%\\aip on non-win32 platforms even when appDataDir is set', async () => {
+    const root = await makeTempDir('am-auth-comp-win-skip-');
+    const stateRoot = path.join(root, 'state');
+    const appDataDir = path.join(root, 'appdata');
+    const companionUuid = '55555555-6666-4777-8888-999999999999';
+
+    const filesV1 = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from('{"access":"linux_token"}').toString('base64'),
+        mode: 0o600,
+      },
+    ];
+    const applied = await applyAuthVaultBundle(stateRoot, {
+      scopeType: 'companion',
+      scopeKey: companionUuid,
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(filesV1),
+      version: 1,
+      files: filesV1,
+    });
+
+    // A stale/newer-looking APPDATA mirror must be ignored on Linux
+    await fs.mkdir(path.join(appDataDir, 'aip'), { recursive: true });
+    await fs.writeFile(
+      path.join(appDataDir, 'aip', 'session.json'),
+      '{"access":"stale_windows_token"}',
+    );
+
+    const refreshed = await rehashAppliedVaultBundle(
+      stateRoot,
+      'companion',
+      companionUuid,
+      '',
+      [],
+      { companionBinary: 'aip', platform: 'linux', appDataDir },
+    );
+    expect(refreshed).toBeNull();
+    expect(
+      await fs.readFile(path.join(applied.dir, '.config', 'aip', 'session.json'), 'utf8'),
+    ).toContain('linux_token');
+  });
+
   it('mirrors companion .config/aip bundles to %APPDATA%\\aip and tightens ACLs on win32 apply', async () => {
     const root = await makeTempDir('am-auth-win-apply-');
     const stateRoot = path.join(root, 'state');

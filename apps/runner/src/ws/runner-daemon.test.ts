@@ -2437,6 +2437,153 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     await daemon.stop();
   });
 
+  it('emits auth_vault_update (reason=refresh) when a companion rotates its vault token during auth checks, model discovery, and turns', async () => {
+    const {
+      applyAuthVaultBundle,
+      computeAuthBundleHash,
+      getAuthVaultScopeDir,
+    } = await import('../harnesses/auth-bundle.js');
+    const companionUuid = '77777777-8888-4999-8aaa-bbbbbbbbbbbb';
+    const stateDir = await fs.mkdtemp(path.join(testWorkspaceRoot, 'state-refresh-'));
+    const vaultDir = getAuthVaultScopeDir(stateDir, 'companion', companionUuid, '');
+
+    const seedFiles = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from('{"access":"seed_token_v1"}').toString('base64'),
+      },
+    ];
+    await applyAuthVaultBundle(stateDir, {
+      scopeType: 'companion',
+      scopeKey: companionUuid,
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(seedFiles),
+      version: 1,
+      files: seedFiles,
+    });
+
+    // Simulates `aip` rotating its OAuth refresh token in the local vault dir
+    // during a probe/turn invocation.
+    let rotateVaultToken: (token: string) => Promise<void> = async () => {};
+    rotateVaultToken = async (token: string) => {
+      await fs.mkdir(path.join(vaultDir, '.config', 'aip'), { recursive: true });
+      await fs.writeFile(
+        path.join(vaultDir, '.config', 'aip', 'session.json'),
+        JSON.stringify({ access: token }),
+      );
+    };
+
+    const config = loadRunnerConfig({
+      ...process.env,
+      RUNNER_ID: 'runner-companion-refresh',
+      RUNNER_SHARED_SECRET: 'secret',
+      SERVER_WS_URL: server.url,
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      STATE_ROOT: stateDir,
+      RUNNER_AUTH_SYNC: 'true',
+      RUNNER_ALLOW_DB_COMPANIONS: 'true',
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    const tokenInBundle = (msg: { bundles: Array<{ scopeKey: string; files: Array<{ contentBase64: string }> }> }, token: string): boolean =>
+      msg.bundles.some(
+        (b) =>
+          b.scopeKey === companionUuid &&
+          b.files.some((f) =>
+            Buffer.from(f.contentBase64, 'base64').toString('utf8').includes(token),
+          ),
+      );
+
+    // Set right before dispatching the turn in step 3 below.
+    let turnRotation: ((token: string) => Promise<void>) | null = null;
+    const turnExecutor: TurnExecutor = {
+      async executeTurn() {
+        if (turnRotation) await turnRotation('rotated_turn_token');
+        return { status: 'completed', finalText: 'ok' };
+      },
+    };
+
+    daemon = new RunnerDaemon({
+      config,
+      turnExecutor,
+      autoPrepareWorktree: false,
+      autoManageHarnesses: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+      checkCompanionsAuthStatusImpl: async () => {
+        await rotateVaultToken('rotated_status_token');
+        return [];
+      },
+      discoverCliModelsImpl: async () => {
+        await rotateVaultToken('rotated_models_token');
+        return { models: [], requiresAuth: false };
+      },
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest({
+      type: 'sync_companions',
+      companions: [
+        {
+          id: companionUuid,
+          name: 'SpenceAI',
+          binary: 'aip',
+          installMethod: 'script',
+          authCheckCommand: ['aip', 'status'],
+          modelsCommand: ['aip', 'models'],
+          stateDirs: [],
+        },
+      ],
+    });
+    await vi.waitFor(() => {
+      expect(daemon!.resolveCompanionVaultKeys('aip')).toContain(companionUuid);
+    });
+
+    const isRefreshWithToken = (token: string) => (msg: Extract<RunnerToServerMessage, { type: 'auth_vault_update' }>) =>
+      msg.reason === 'refresh' && tokenInBundle(msg, token);
+
+    // 1. cli_auth_status_request runs the companion auth check, which rotated
+    //    the vault token -> daemon must emit a refresh update.
+    server.sendToLatest({
+      type: 'cli_auth_status_request',
+      requestId: 'req-auth-refresh',
+      harnesses: [],
+    });
+    const statusRefresh = await server.waitForMessage(
+      'auth_vault_update',
+      isRefreshWithToken('rotated_status_token'),
+    );
+    expect(statusRefresh.runnerId).toBe('runner-companion-refresh');
+
+    // 2. discover_models_request with a companion binary -> refresh emitted too.
+    server.sendToLatest({
+      type: 'discover_models_request',
+      requestId: 'req-models-refresh',
+      harness: 'codex',
+      companionName: 'aip',
+    });
+    await server.waitForMessage('discover_models_result', (m) => m.requestId === 'req-models-refresh');
+    await server.waitForMessage('auth_vault_update', isRefreshWithToken('rotated_models_token'));
+
+    // 3. Turn completion with a companion-wrapped invocation that rotated the
+    //    token mid-turn -> refresh emitted after turn_result.
+    turnRotation = async (token: string) => {
+      await rotateVaultToken(token);
+    };
+    server.sendToLatest(makeDispatchTurn({
+      requestId: 'req-turn-refresh',
+      sessionId: 'sess-refresh',
+      turnId: 'turn-refresh',
+      harness: 'codex',
+    }));
+    await server.waitForMessage('turn_result', (m) => m.requestId === 'req-turn-refresh');
+    await server.waitForMessage('auth_vault_update', isRefreshWithToken('rotated_turn_token'));
+
+    await daemon.stop();
+  });
+
   it('cleans up interactive npx_skill_install staging workspaces on open error, non-zero exit, and early terminal_close', async () => {
     const config = loadRunnerConfig({
       SERVER_WS_URL: server.url,
