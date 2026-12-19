@@ -699,6 +699,10 @@ export class StrataManager {
     return missing;
   }
 
+  get logFilePath(): string {
+    return this.serverLogPath;
+  }
+
   private get serverLogPath(): string {
     return this.pathApi.join(this.config.stateRoot, `polystrata-server-${this.instanceId}.log`);
   }

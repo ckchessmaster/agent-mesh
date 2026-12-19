@@ -198,6 +198,14 @@ export class StrataFleetManager {
     return this.extraManagers.get(instanceId) ?? this.primaryManager;
   }
 
+  getLogTargets(): Array<{ instanceId: string; logPath: string }> {
+    const managers = [this.primaryManager, ...Array.from(this.extraManagers.values())];
+    return managers.map((manager) => ({
+      instanceId: manager.instanceId,
+      logPath: manager.logFilePath,
+    }));
+  }
+
   async getStatuses(options: { maxAgeMs?: number } = {}): Promise<RunnerStrataInstanceStatus[]> {
     const managers = await this.listManagers();
     const statuses: RunnerStrataInstanceStatus[] = [];
