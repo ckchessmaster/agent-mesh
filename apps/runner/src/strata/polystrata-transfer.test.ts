@@ -49,12 +49,15 @@ describe('polystrata-transfer', () => {
       await fs.mkdir(path.join(srcData, 'models', 'qwen4-gsq'), { recursive: true });
       await fs.mkdir(srcTerminal, { recursive: true });
       const weightPath = path.join(srcData, 'models', 'qwen4-gsq', 'weights.gguf');
+      const mmprojPath = path.join(srcData, 'models', 'qwen4-gsq', 'mmproj-BF16.gguf');
       await fs.writeFile(weightPath, 'FAKE_GGUF_PAYLOAD_123456', 'utf8');
+      await fs.writeFile(mmprojPath, 'FAKE_MMPROJ_PAYLOAD', 'utf8');
       await fs.writeFile(
         path.join(srcTerminal, 'strata-qwen4-gsq-iq2_s.json'),
         JSON.stringify({
           model: 'qwen4-gsq-iq2_s',
           model_dir: path.join(srcData, 'models', 'qwen4-gsq'),
+          vision: { mmproj: mmprojPath, elastic: true },
           args: ['--model', weightPath, '--max-context', '262144'],
         }),
         'utf8',
@@ -76,6 +79,7 @@ describe('polystrata-transfer', () => {
       });
       expect(manifest.files.map((f) => f.entry.relativePath)).toEqual([
         'strata-qwen4-gsq-iq2_s.json',
+        'models/qwen4-gsq/mmproj-BF16.gguf',
         'models/qwen4-gsq/weights.gguf',
       ]);
 
