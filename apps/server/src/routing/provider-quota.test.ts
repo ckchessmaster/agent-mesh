@@ -7,7 +7,12 @@ import {
   openRouterBalanceToQuotaSnapshot,
 } from './provider-quota.js';
 import { InMemoryProviderAccountStore } from './provider-store.js';
-import { OpenRouterBalancePoller } from './quota-health.js';
+import {
+  DEFAULT_COOLDOWN_429_SECONDS,
+  OpenRouterBalancePoller,
+  QuotaHealthTracker,
+  parseResetDelaySeconds,
+} from './quota-health.js';
 
 describe('ProviderQuotaService', () => {
   it('converts OpenRouter balance snapshots into normalized quota snapshots', () => {
@@ -282,5 +287,93 @@ describe('ProviderQuotaService', () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe('parseResetDelaySeconds & 429 cooldown reset durations', () => {
+  it('parses compound and unit reset durations from provider error messages', () => {
+    expect(parseResetDelaySeconds(
+      '⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 50h21m18s.',
+    )).toBe(50 * 3600 + 21 * 60 + 18);
+    expect(parseResetDelaySeconds('Rate limit exceeded. Try again in 2h 15m.')).toBe(2 * 3600 + 15 * 60);
+    expect(parseResetDelaySeconds('Too many requests. retry after 45s')).toBe(45);
+    expect(parseResetDelaySeconds('Quota exhausted; wait 1d 3h before retrying')).toBe(27 * 3600);
+    expect(parseResetDelaySeconds('Usage limit reached. Resets in 30 minutes.')).toBe(1800);
+    expect(parseResetDelaySeconds('429: retry-after: 120')).toBe(120);
+    expect(parseResetDelaySeconds('Retry-After 90')).toBe(90);
+  });
+
+  it('caps parsed durations at 7 days and ignores missing/zero/invalid durations', () => {
+    expect(parseResetDelaySeconds('Resets in 30d')).toBe(7 * 24 * 3600);
+    expect(parseResetDelaySeconds('Resets in 0s')).toBeNull();
+    expect(parseResetDelaySeconds('Rate limit exceeded')).toBeNull();
+    expect(parseResetDelaySeconds('try again')).toBeNull();
+    expect(parseResetDelaySeconds('')).toBeNull();
+    expect(parseResetDelaySeconds(null)).toBeNull();
+    expect(parseResetDelaySeconds(undefined)).toBeNull();
+  });
+
+  it('uses the parsed reset duration for rate-limit cooldowns, falling back to config/default', async () => {
+    const store = new InMemoryProviderAccountStore('0'.repeat(64));
+    const plainProvider = await store.create({
+      id: 'quota-plain',
+      name: 'Plain Provider',
+      harnessType: 'agy',
+      modelId: 'gemini-3-pro',
+      credentials: { cliProfile: 'work' },
+    });
+    const configuredProvider = await store.create({
+      id: 'quota-configured',
+      name: 'Configured Provider',
+      harnessType: 'codex',
+      modelId: 'gpt-5',
+      credentials: { cliProfile: 'work' },
+      quotaConfigJson: { cooldownSecondsOn429: 180 },
+    });
+
+    const tracker = new QuotaHealthTracker(store);
+    const t0 = new Date('2026-12-19T14:00:00Z');
+
+    const withReset = await tracker.recordFailure(
+      plainProvider,
+      {
+        httpStatus: 429,
+        errorCode: 'quota_exhausted',
+        errorMessage:
+          '⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 50h21m18s.',
+      },
+      t0,
+    );
+    expect(withReset.kind).toBe('rate_limit');
+    expect(withReset.failoverEligible).toBe(true);
+    expect(withReset.cooldownSeconds).toBe(50 * 3600 + 21 * 60 + 18);
+    expect(withReset.cooldownUntil?.toISOString()).toBe(
+      new Date(t0.getTime() + (50 * 3600 + 21 * 60 + 18) * 1000).toISOString(),
+    );
+    expect(withReset.outcome).toBe('429_quota');
+
+    const withoutReset = await tracker.recordFailure(
+      plainProvider,
+      { httpStatus: 429, errorCode: 'rate_limited', errorMessage: 'Too many requests' },
+      t0,
+    );
+    expect(withoutReset.cooldownSeconds).toBe(DEFAULT_COOLDOWN_429_SECONDS);
+
+    const configuredFallback = await tracker.recordFailure(
+      configuredProvider,
+      { errorCode: 'quota_exhausted', errorMessage: 'Insufficient quota' },
+      t0,
+    );
+    expect(configuredFallback.cooldownSeconds).toBe(180);
+
+    const configuredWithReset = await tracker.recordFailure(
+      configuredProvider,
+      {
+        errorCode: 'rate_limited',
+        errorMessage: 'Rate limit exceeded. Try again in 15m.',
+      },
+      t0,
+    );
+    expect(configuredWithReset.cooldownSeconds).toBe(900);
   });
 });

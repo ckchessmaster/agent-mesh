@@ -77,6 +77,38 @@ export function isContextOverflowText(text: string | null | undefined): boolean 
   return CONTEXT_OVERFLOW_PATTERNS.some((pattern) => pattern.test(text));
 }
 
+const STANDALONE_QUOTA_RATE_LIMIT_PATTERNS: readonly RegExp[] = [
+  /\bindividual\s+quota\s+reached\b/i,
+  /\bquota\s+(?:exceeded|exhausted|reached|limit(?:ed)?)\b/i,
+  /\busage\s+(?:limit|quota)\s+(?:reached|exceeded|exhausted)\b/i,
+  /\b(?:limit|cap)\s+(?:reached|exceeded)\b[^\n]{0,60}?\b(?:quota|usage|credits)\b/i,
+  /\binsufficient\s+(?:quota|credits)\b/i,
+  /\bout\s+of\s+credits\b/i,
+  /\brate[\s_-]?limit\s+(?:exceeded|reached|hit)\b/i,
+  /\btoo\s+many\s+requests\b/i,
+];
+
+/**
+ * Detects high-confidence standalone quota / rate-limit notices emitted by CLI
+ * harnesses as normal assistant text (e.g. `agy acp` printing
+ * "⚠️ Individual quota reached. ... Resets in 50h21m18s." then exiting 0).
+ *
+ * Strictly guarded to avoid false positives when an agent merely discusses
+ * quota/rate limits in a normal reply: the whole message must be short
+ * (<= 600 chars, <= 6 non-empty lines) and contain no markdown code fences.
+ */
+export function isStandaloneQuotaOrRateLimitText(
+  text: string | null | undefined,
+): boolean {
+  if (!text) return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 600) return false;
+  if (trimmed.includes('```') || trimmed.includes('~~~')) return false;
+  const nonEmptyLines = trimmed.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (nonEmptyLines.length === 0 || nonEmptyLines.length > 6) return false;
+  return STANDALONE_QUOTA_RATE_LIMIT_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
 const CORRUPT_DB_PATH_RE =
   /\bdatabase=(?:"([^"\r\n]+\.(?:sqlite3?|db))"|'([^'\r\n]+\.(?:sqlite3?|db))'|([^\s"'`]+\.(?:sqlite3?|db)))/gi;
 
