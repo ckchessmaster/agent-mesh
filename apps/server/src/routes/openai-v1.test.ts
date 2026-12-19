@@ -213,12 +213,33 @@ describe('registerOpenAiV1Routes', () => {
     queueTimeoutMs?: number;
     user?: AuthenticatedUser;
     withQuotaHealth?: boolean;
+    captureLogs?: Array<Record<string, unknown>>;
     /** Observes control RPCs together with the limiter's live slot counts. */
     onControl?: (params: Record<string, unknown>, concurrency: ProviderConcurrencyLimiter) => void;
   }
 
   const setup = async (options: SetupOptions = {}) => {
-    const app = Fastify();
+    const app = Fastify(
+      options.captureLogs
+        ? {
+            logger: {
+              level: 'warn',
+              stream: {
+                write: (chunk: string) => {
+                  for (const line of chunk.split('\n')) {
+                    if (!line.trim()) continue;
+                    try {
+                      options.captureLogs!.push(JSON.parse(line) as Record<string, unknown>);
+                    } catch {
+                      // ignore
+                    }
+                  }
+                },
+              },
+            },
+          }
+        : undefined,
+    );
     servers.push(app);
     const providerStore = new InMemoryProviderAccountStore(randomBytes(32));
     for (const provider of options.providers ?? []) {
@@ -845,5 +866,80 @@ describe('registerOpenAiV1Routes', () => {
     const entries = await ctx.usageStore.list();
     expect(entries).toHaveLength(2);
     expect(entries.every((e) => e.sessionId === null && e.phase === 'chat')).toBe(true);
+  });
+
+  // -------------------------------------------------------------------
+  // Structured error logging
+  // -------------------------------------------------------------------
+
+  it('logs upstream 400 error bodies for both buffered and streaming requests', async () => {
+    const logs: Array<Record<string, unknown>> = [];
+    const errorPayload = JSON.stringify({
+      error: { message: 'Unsupported parameter: reasoning_effort', type: 'invalid_request_error' },
+    });
+    const ctx = await setup({
+      providers: [{ id: 'strata-main', modelId: 'qwen4-35b' }],
+      instances: { 'gpu-node-01/default': runningInstance('qwen4-35b') },
+      tunnel: () => ({ status: 400, chunks: [errorPayload] }),
+      captureLogs: logs,
+    });
+
+    const buffered = await post(ctx.address, '/v1/chat/completions', {
+      model: 'qwen4-35b',
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    expect(buffered.status).toBe(400);
+
+    const streaming = await post(ctx.address, '/v1/chat/completions', {
+      model: 'qwen4-35b',
+      stream: true,
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    expect(streaming.status).toBe(400);
+
+    const upstreamLogs = logs.filter((entry) => entry.event === 'openai_v1_upstream_error');
+    expect(upstreamLogs).toHaveLength(2);
+    expect(upstreamLogs[0]).toMatchObject({
+      event: 'openai_v1_upstream_error',
+      endpoint: '/v1/chat/completions',
+      model: 'qwen4-35b',
+      providerId: 'strata-main',
+      upstreamStatus: 400,
+      tunnelError: null,
+      stream: false,
+      errorBody: errorPayload,
+    });
+    expect(upstreamLogs[1]).toMatchObject({
+      event: 'openai_v1_upstream_error',
+      upstreamStatus: 400,
+      stream: true,
+      errorBody: errorPayload,
+    });
+  });
+
+  it('logs tunnel transport failures with tunnelError', async () => {
+    const logs: Array<Record<string, unknown>> = [];
+    const ctx = await setup({
+      providers: [{ id: 'strata-main', modelId: 'qwen4-35b' }],
+      instances: { 'gpu-node-01/default': runningInstance('qwen4-35b') },
+      tunnel: () => ({ error: 'connect ECONNREFUSED 127.0.0.1:18000' }),
+      captureLogs: logs,
+    });
+
+    const res = await post(ctx.address, '/v1/chat/completions', {
+      model: 'qwen4-35b',
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    expect(res.status).toBe(502);
+
+    const upstreamLogs = logs.filter((entry) => entry.event === 'openai_v1_upstream_error');
+    expect(upstreamLogs).toHaveLength(1);
+    expect(upstreamLogs[0]).toMatchObject({
+      event: 'openai_v1_upstream_error',
+      endpoint: '/v1/chat/completions',
+      model: 'qwen4-35b',
+      upstreamStatus: null,
+      tunnelError: 'connect ECONNREFUSED 127.0.0.1:18000',
+    });
   });
 });

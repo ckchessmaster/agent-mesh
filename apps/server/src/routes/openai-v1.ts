@@ -47,6 +47,8 @@ const DEFAULT_INFERENCE_TIMEOUT_MS = 10 * 60_000;
 const OPENAI_QUEUE_TIMEOUT_MS = 120_000;
 /** Cap on buffered response bytes kept for usage extraction (memory guard). */
 const MAX_USAGE_BODY_BYTES = 16 * 1024 * 1024;
+/** Cap on upstream error response bytes logged to Loki. */
+const MAX_ERROR_LOG_BYTES = 2048;
 
 const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
   'connection',
@@ -222,10 +224,30 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
     const startedAtMs = Date.now();
     const user = request.user;
 
+    const rejectRequest = async (
+      status: number,
+      type: string,
+      code: string,
+      message: string,
+      model?: string,
+    ): Promise<void> => {
+      request.log.warn(
+        {
+          event: 'openai_v1_rejected',
+          endpoint,
+          ...(model ? { model } : {}),
+          status,
+          code,
+          message,
+        },
+        'openai_v1_rejected',
+      );
+      await sendOpenAiError(reply, status, type, code, message);
+    };
+
     const body = request.body;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
-      await sendOpenAiError(
-        reply,
+      await rejectRequest(
         400,
         'invalid_request_error',
         'invalid_body',
@@ -236,8 +258,7 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
     const bodyRecord = body as Record<string, unknown>;
     const model = typeof bodyRecord.model === 'string' ? bodyRecord.model.trim() : '';
     if (!model || model.length > 256) {
-      await sendOpenAiError(
-        reply,
+      await rejectRequest(
         400,
         'invalid_request_error',
         'invalid_model',
@@ -247,12 +268,12 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
     }
     if (!modelAllowedForUser(model, user)) {
       // Match the not-found shape so key scoping does not leak model existence.
-      await sendOpenAiError(
-        reply,
+      await rejectRequest(
         404,
         'invalid_request_error',
         'model_not_found',
         `The model '${model}' does not exist or you do not have access to it.`,
+        model,
       );
       return;
     }
@@ -271,12 +292,12 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
     );
 
     if (matching.length === 0) {
-      await sendOpenAiError(
-        reply,
+      await rejectRequest(
         404,
         'invalid_request_error',
         'model_not_found',
         `The model '${model}' does not exist or you do not have access to it.`,
+        model,
       );
       return;
     }
@@ -288,12 +309,12 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
       );
 
     if (servable.length === 0) {
-      await sendOpenAiError(
-        reply,
+      await rejectRequest(
         503,
         'server_error',
         'strata_providers_unavailable',
         `All Strata providers that can serve '${model}' are temporarily unavailable (cooldown or schedule window).`,
+        model,
       );
       return;
     }
@@ -396,6 +417,18 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
       // a busy GPU is not held hostage by a failed wake/switch.
       slot.release();
       readiness = result;
+      request.log.warn(
+        {
+          event: 'openai_v1_readiness_failed',
+          endpoint,
+          model,
+          providerId: candidate.provider.id,
+          providerName: candidate.provider.name,
+          code: result.code ?? 'strata_unavailable',
+          error: result.error ?? 'Strata instance unavailable',
+        },
+        'openai_v1_readiness_failed',
+      );
       // Infrastructure failures are cooldown-worthy (same treatment as agent
       // turns); client-config issues (model not installed, switch disabled)
       // and transient states are not.
@@ -428,21 +461,21 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
     if (!selected || !readiness?.ok) {
       request.raw.off('aborted', onClientGone);
       if (!readinessAttempted && sawQueueBusy) {
-        await sendOpenAiError(
-          reply,
+        await rejectRequest(
           429,
           'rate_limit_error',
           'capacity_exceeded',
           `All serving capacity for '${model}' is busy right now. Please retry shortly.`,
+          model,
         );
         return;
       }
-      await sendOpenAiError(
-        reply,
+      await rejectRequest(
         503,
         'server_error',
         readiness?.code ?? 'strata_unavailable',
         readiness?.error ?? `No Strata provider can currently serve '${model}'.`,
+        model,
       );
       return;
     }
@@ -490,6 +523,8 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
     let usage: { prompt: number; completion: number } | null = null;
     const bodyChunks: Buffer[] = [];
     let bodyBytes = 0;
+    const errorChunks: Buffer[] = [];
+    let errorBytes = 0;
     let sseRemainder = '';
 
     const consumeSseChunk = (text: string): void => {
@@ -545,6 +580,29 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
       lease!.release();
       deps.runnerHub.markStrataActivity?.(strataRunnerId, -1, strataInstanceId);
       recordUsageEntry(outcome);
+      if (outcome === 'error') {
+        const errorBody =
+          errorChunks.length > 0 ? Buffer.concat(errorChunks).toString('utf8') : undefined;
+        const logPayload = {
+          event: 'openai_v1_upstream_error',
+          endpoint,
+          model,
+          providerId: provider.id,
+          providerName: provider.name,
+          runnerId: strataRunnerId,
+          instanceId: strataInstanceId,
+          upstreamStatus,
+          tunnelError,
+          stream,
+          durationMs: Math.max(1, Date.now() - startedAtMs),
+          ...(errorBody !== undefined ? { errorBody } : {}),
+        };
+        if (tunnelError !== null || (upstreamStatus !== null && upstreamStatus >= 500)) {
+          request.log.error(logPayload, 'openai_v1_upstream_error');
+        } else {
+          request.log.warn(logPayload, 'openai_v1_upstream_error');
+        }
+      }
       // Only infrastructure failures (tunnel errors, upstream 5xx) are
       // cooldown-worthy; upstream 4xx means the caller sent a bad request.
       const infrastructureFailure =
@@ -626,6 +684,12 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
           if (!headWritten) return;
           if (raw.writableEnded || raw.destroyed) return;
           raw.write(chunk);
+          if (upstreamStatus !== null && upstreamStatus >= 400 && errorBytes < MAX_ERROR_LOG_BYTES) {
+            const remaining = MAX_ERROR_LOG_BYTES - errorBytes;
+            const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+            errorChunks.push(slice);
+            errorBytes += slice.length;
+          }
           if (stream) {
             consumeSseChunk(chunk.toString('utf8'));
           } else if (bodyBytes <= MAX_USAGE_BODY_BYTES) {
