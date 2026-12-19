@@ -66,7 +66,10 @@ import {
   readRepoInstructionStats,
 } from './context-breakdown.js';
 import { CopilotHarnessAdapter, readCopilotActiveAccount } from './copilot-adapter.js';
-import { classifyHarnessError } from './error-classifier.js';
+import {
+  classifyHarnessError,
+  isStandaloneQuotaOrRateLimitText,
+} from './error-classifier.js';
 import { discoverRunnerSkills } from './skill-discovery.js';
 import { quarantineCorruptCodexState } from './state-recovery.js';
 import { buildHomelabContextPrompt } from '../homelab/index.js';
@@ -366,6 +369,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
     const startedAt = Date.now();
     const messageId = `msg_${crypto.randomUUID()}`;
 
+    let toolCallCount = 0;
     let toolErrorCount = 0;
     let firstToolError: string | null = null;
     let resolvedAipContextWindowTokens: number | null = null;
@@ -399,6 +403,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
         }
       }
       if (outEvent.type === 'tool_call') {
+        toolCallCount += 1;
         try {
           turnToolIoChars += outEvent.input !== undefined ? JSON.stringify(outEvent.input).length : 0;
         } catch {
@@ -1247,12 +1252,25 @@ export class HarnessTurnExecutor implements TurnExecutor {
         ? `Turn ended without a response after tool failure: ${firstToolError}`
         : null;
 
+    // Some CLIs (e.g. `agy acp`) report quota/rate-limit exhaustion as normal
+    // assistant text while exiting 0 with no RPC error. When the turn produced
+    // no tool calls and the final message is a short standalone quota/rate-limit
+    // notice, treat it as a failed turn so the server triggers 429 cooldown +
+    // failover instead of recording a bogus success.
+    const standaloneQuotaError =
+      !summary.errorMessage &&
+      toolCallCount === 0 &&
+      isStandaloneQuotaOrRateLimitText(summary.finalText)
+        ? (summary.finalText ?? '').trim()
+        : null;
+
     const failed =
       spawnError !== null ||
       exitSignal !== null ||
       (exitCode !== null && exitCode !== 0) ||
       Boolean(summary.errorMessage) ||
-      Boolean(emptyAfterToolFailureError);
+      Boolean(emptyAfterToolFailureError) ||
+      Boolean(standaloneQuotaError);
 
     if (failed) {
       const classified = classifyHarnessError({
@@ -1261,7 +1279,8 @@ export class HarnessTurnExecutor implements TurnExecutor {
         aborted: false,
         stderr: capturedStderr,
         stdout: capturedStdout,
-        parsedError: summary.errorMessage ?? emptyAfterToolFailureError,
+        parsedError:
+          summary.errorMessage ?? emptyAfterToolFailureError ?? standaloneQuotaError,
         baseUrl: req.baseUrl,
         spawnError,
         resumingSessionId: req.externalSessionId,

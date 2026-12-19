@@ -18,6 +18,7 @@ import {
   clearAipContextWindowCache,
   clearDiscoveredModelContextWindowCache,
   extractCorruptDatabasePaths,
+  isStandaloneQuotaOrRateLimitText,
   isolateCopilotEnvironment,
   quarantineCorruptCodexState,
   recordDiscoveredModelContextWindows,
@@ -1702,6 +1703,164 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     });
     expect(generic400.errorCode).toBe('process_error');
     expect(generic400.httpStatus).toBeNull();
+  });
+
+  it('detects standalone quota/rate-limit assistant text as quota_exhausted (429) while guarding against normal replies', () => {
+    const agyQuotaNotice =
+      '⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 50h21m18s.';
+
+    expect(isStandaloneQuotaOrRateLimitText(agyQuotaNotice)).toBe(true);
+    expect(isStandaloneQuotaOrRateLimitText('Error: quota exceeded for this model.')).toBe(true);
+    expect(isStandaloneQuotaOrRateLimitText('Rate limit exceeded, please retry later.')).toBe(true);
+    expect(isStandaloneQuotaOrRateLimitText('You are out of credits.')).toBe(true);
+
+    // Guardrails: normal assistant replies that merely discuss quota/rate limits
+    const longDiscussion = `I checked the provider status. ${'The quota reached its limit earlier today but the team resolved it. '.repeat(10)}`;
+    expect(longDiscussion.length).toBeGreaterThan(600);
+    expect(isStandaloneQuotaOrRateLimitText(longDiscussion)).toBe(false);
+
+    const codeFenceReply =
+      'The CLI printed this error, so I wrapped the retry:\n```text\n⚠️ Individual quota reached. Resets in 50h21m18s.\n```\nI have added handling for it now.';
+    expect(isStandaloneQuotaOrRateLimitText(codeFenceReply)).toBe(false);
+
+    const manyLines = ['Line about quota reached.', 'a', 'b', 'c', 'd', 'e', 'f'].join('\n');
+    expect(isStandaloneQuotaOrRateLimitText(manyLines)).toBe(false);
+
+    expect(isStandaloneQuotaOrRateLimitText('All tests pass.')).toBe(false);
+    expect(isStandaloneQuotaOrRateLimitText(null)).toBe(false);
+
+    // classifyHarnessError maps the standalone notice to quota_exhausted / 429 / retryable
+    const classified = classifyHarnessError({
+      exitCode: 0,
+      signal: null,
+      aborted: false,
+      stderr: '',
+      stdout: '',
+      parsedError: agyQuotaNotice,
+    });
+    expect(classified.errorCode).toBe('quota_exhausted');
+    expect(classified.httpStatus).toBe(429);
+    expect(classified.retryable).toBe(true);
+  });
+
+  it('executeTurn fails the turn with quota_exhausted when a harness emits a standalone quota notice as assistant text and exits 0', async () => {
+    const quotaNotice =
+      '⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 50h21m18s.';
+    await writeStubCli(
+      binDir,
+      'fake-claude-quota',
+      `
+      const lines = [
+        { type: 'system', subtype: 'init', session_id: 'claude-sess-quota' },
+        {
+          type: 'assistant',
+          session_id: 'claude-sess-quota',
+          message: { content: [{ type: 'text', text: ${JSON.stringify(quotaNotice)} }] },
+        },
+        {
+          type: 'result',
+          subtype: 'success',
+          session_id: 'claude-sess-quota',
+          result: ${JSON.stringify(quotaNotice)},
+          duration_ms: 120,
+          total_cost_usd: 0,
+          usage: { input_tokens: 10, output_tokens: 20 },
+        },
+      ];
+      for (const l of lines) process.stdout.write(JSON.stringify(l) + '\\n');
+      process.exit(0);
+      `,
+    );
+    const stubBin = path.join(binDir, 'fake-claude-quota.cjs');
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stubBin },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const req = makeTurnRequest(worktreeDir, { harness: 'claude' });
+    const result = await executor.executeTurn(
+      req,
+      (e) => {
+        RunnerTurnEventSchema.parse(e);
+        events.push(e);
+      },
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.errorCode).toBe('quota_exhausted');
+    expect(result.httpStatus).toBe(429);
+    expect(result.finalText).toBe(quotaNotice);
+
+    const failedEvent = events.find((e) => e.type === 'turn_failed');
+    expect(failedEvent).toBeDefined();
+    expect(failedEvent).toMatchObject({
+      errorCode: 'quota_exhausted',
+      httpStatus: 429,
+      retryable: true,
+    });
+    expect(events.some((e) => e.type === 'turn_completed')).toBe(false);
+  });
+
+  it('executeTurn does not fail a normal turn that mentions quota after tool calls', async () => {
+    await writeStubCli(
+      binDir,
+      'fake-claude-quota-mention',
+      `
+      const lines = [
+        { type: 'system', subtype: 'init', session_id: 'claude-sess-quota-ok' },
+        {
+          type: 'assistant',
+          session_id: 'claude-sess-quota-ok',
+          message: {
+            content: [
+              { type: 'tool_use', id: 'tu_1', name: 'Bash', input: { command: 'npm test' } },
+            ],
+          },
+        },
+        {
+          type: 'user',
+          session_id: 'claude-sess-quota-ok',
+          message: {
+            content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'ok', is_error: false }],
+          },
+        },
+        {
+          type: 'assistant',
+          session_id: 'claude-sess-quota-ok',
+          message: {
+            content: [
+              { type: 'text', text: 'All tests pass. I also checked the provider dashboard because the quota reached its cap yesterday, but everything is healthy now.' },
+            ],
+          },
+        },
+        {
+          type: 'result',
+          subtype: 'success',
+          session_id: 'claude-sess-quota-ok',
+          result: 'All tests pass. I also checked the provider dashboard because the quota reached its cap yesterday, but everything is healthy now.',
+          duration_ms: 500,
+          total_cost_usd: 0.01,
+          usage: { input_tokens: 100, output_tokens: 50 },
+        },
+      ];
+      for (const l of lines) process.stdout.write(JSON.stringify(l) + '\\n');
+      process.exit(0);
+      `,
+    );
+    const stubBin = path.join(binDir, 'fake-claude-quota-mention.cjs');
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stubBin },
+    });
+
+    const req = makeTurnRequest(worktreeDir, { harness: 'claude' });
+    const result = await executor.executeTurn(req, () => {}, new AbortController().signal);
+
+    expect(result.status).toBe('completed');
   });
 
   it('classifies Codex SQLite corruption as corrupt_state and quarantines corrupt DBs + sidecars', async () => {

@@ -221,6 +221,62 @@ export function classifyProviderFailure(input: ProviderFailureInput): ProviderFa
   return 'other';
 }
 
+const MAX_PARSED_RESET_SECONDS = 7 * 24 * 60 * 60; // 7 days sanity cap
+
+function resetUnitToSeconds(unit: string): number {
+  const u = unit.toLowerCase();
+  if (u.startsWith('d')) return 86_400;
+  if (u.startsWith('h')) return 3_600;
+  if (u.startsWith('m')) return 60;
+  return 1;
+}
+
+const RESET_KEYWORD_RE =
+  /\b(?:resets?\s+(?:in|after)|reset\s+(?:in|after)|try\s+again\s+in|retry\s+(?:in|after)|wait\s+(?:for\s+)?|cooldown\s+(?:for|of|in)?\s*)/gi;
+const DURATION_TOKEN_RE =
+  /^\s*(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])/i;
+
+/**
+ * Parses explicit reset durations out of provider 429/quota error messages,
+ * e.g. "Resets in 50h21m18s", "try again in 2h 15m", "retry after 45s",
+ * "wait 1d 3h", "resets in 30 minutes", or a numeric "retry-after: 120".
+ * Returns seconds (capped at 7 days) or null when no usable duration is found.
+ */
+export function parseResetDelaySeconds(text: string | null | undefined): number | null {
+  if (!text) return null;
+
+  // Numeric retry-after header/message: "retry-after: 120", "Retry-After 45"
+  const retryAfter = /\bretry[-\s]?after\s*[:=]?\s*(\d+(?:\.\d+)?)\b/i.exec(text);
+  if (retryAfter?.[1]) {
+    const secs = Math.ceil(Number.parseFloat(retryAfter[1]));
+    if (secs > 0) return Math.min(secs, MAX_PARSED_RESET_SECONDS);
+  }
+
+  // Compound/unit durations following reset/retry keywords.
+  RESET_KEYWORD_RE.lastIndex = 0;
+  const keyword = RESET_KEYWORD_RE.exec(text);
+  if (!keyword) return null;
+  let cursor = keyword.index + keyword[0].length;
+  const skip = /^\s*:?\s*/.exec(text.slice(cursor));
+  if (skip) cursor += skip[0].length;
+
+  let totalSeconds = 0;
+  let tokens = 0;
+  for (;;) {
+    const token = DURATION_TOKEN_RE.exec(text.slice(cursor));
+    if (!token?.[1] || !token[2]) break;
+    totalSeconds += resetUnitToSeconds(token[2]) * Number.parseFloat(token[1]);
+    tokens += 1;
+    cursor += token[0].length;
+    // Allow separators between compound tokens: "2h 15m", "1d, 3h", "2h and 30m"
+    const sep = /^[,\s]*(?:and\s+)?[,\s]*/i.exec(text.slice(cursor));
+    if (sep) cursor += sep[0].length;
+  }
+
+  if (tokens === 0 || totalSeconds <= 0) return null;
+  return Math.min(Math.ceil(totalSeconds), MAX_PARSED_RESET_SECONDS);
+}
+
 export function isFailoverEligibleFailure(input: ProviderFailureInput): boolean {
   const kind = classifyProviderFailure(input);
   return kind === 'rate_limit' || kind === 'service_unavailable';
@@ -363,8 +419,13 @@ export class QuotaHealthTracker {
     }
 
     if (kind === 'rate_limit') {
+      // Prefer an explicit reset duration from the provider error message
+      // (e.g. "Resets in 50h21m18s") over the fixed default cooldown.
+      const parsedResetSeconds = parseResetDelaySeconds(failure.errorMessage);
       const cooldownSeconds =
-        provider.quotaConfigJson?.cooldownSecondsOn429 ?? DEFAULT_COOLDOWN_429_SECONDS;
+        parsedResetSeconds ??
+        provider.quotaConfigJson?.cooldownSecondsOn429 ??
+        DEFAULT_COOLDOWN_429_SECONDS;
       const cooldownUntil = new Date(now.getTime() + cooldownSeconds * 1000);
 
       await this.providerStore.updateHealth(provider.id, {
