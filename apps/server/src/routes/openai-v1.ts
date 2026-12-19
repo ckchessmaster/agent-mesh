@@ -49,6 +49,17 @@ const OPENAI_QUEUE_TIMEOUT_MS = 120_000;
 const MAX_USAGE_BODY_BYTES = 16 * 1024 * 1024;
 /** Cap on upstream error response bytes logged to Loki. */
 const MAX_ERROR_LOG_BYTES = 2048;
+/**
+ * Tunnel abort reason used when the downstream client closes the connection.
+ * Distinct from server-side timeouts so logs (and quota health) can tell a
+ * flaky client apart a failing Strata upstream.
+ */
+const CLIENT_DISCONNECTED_ERROR = 'Client disconnected';
+/** SSE comment frames sent while a streaming upstream is silent (idle guard). */
+const SSE_KEEPALIVE_INTERVAL_MS = 10_000;
+const SSE_KEEPALIVE_COMMENT = ': agentmesh keepalive\n\n';
+/** Warn once when a streaming request has no upstream response head this long. */
+const STREAM_HEAD_SILENT_WARN_MS = 30_000;
 
 const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
   'connection',
@@ -80,6 +91,10 @@ export interface OpenAiV1RoutesDeps {
   now?: () => Date;
   /** Max time a request waits in the GPU-slot FIFO queue before 429 (tests may shorten). */
   queueTimeoutMs?: number;
+  /** SSE keepalive comment interval for streaming requests (tests may shorten). */
+  sseKeepaliveIntervalMs?: number;
+  /** Delay before warning that a streaming request has no upstream head (tests may shorten). */
+  streamHeadSilentWarnMs?: number;
 }
 
 type InferenceEndpoint = '/v1/chat/completions' | '/v1/completions' | '/v1/embeddings';
@@ -526,6 +541,25 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
     const errorChunks: Buffer[] = [];
     let errorBytes = 0;
     let sseRemainder = '';
+    // Streaming diagnostics + idle guards.
+    let bytesToClient = 0;
+    let firstByteMs: number | null = null;
+    let lastUpstreamActivityAtMs = Date.now();
+    let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+    let silentWarnTimer: ReturnType<typeof setTimeout> | null = null;
+    const sseKeepaliveIntervalMs = deps.sseKeepaliveIntervalMs ?? SSE_KEEPALIVE_INTERVAL_MS;
+    const streamHeadSilentWarnMs = deps.streamHeadSilentWarnMs ?? STREAM_HEAD_SILENT_WARN_MS;
+
+    const clearTunnelTimers = (): void => {
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+      if (silentWarnTimer) {
+        clearTimeout(silentWarnTimer);
+        silentWarnTimer = null;
+      }
+    };
 
     const consumeSseChunk = (text: string): void => {
       const combined = sseRemainder + text;
@@ -575,11 +609,13 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
     const settle = (outcome: 'success' | 'error' | 'cancelled'): void => {
       if (settled) return;
       settled = true;
+      clearTunnelTimers();
       request.raw.off('aborted', onClientGone);
       raw.off('close', onClose);
       lease!.release();
       deps.runnerHub.markStrataActivity?.(strataRunnerId, -1, strataInstanceId);
-      recordUsageEntry(outcome);
+      const clientGone = outcome === 'error' && tunnelError === CLIENT_DISCONNECTED_ERROR;
+      recordUsageEntry(clientGone ? 'cancelled' : outcome);
       if (outcome === 'error') {
         const errorBody =
           errorChunks.length > 0 ? Buffer.concat(errorChunks).toString('utf8') : undefined;
@@ -595,6 +631,12 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
           tunnelError,
           stream,
           durationMs: Math.max(1, Date.now() - startedAtMs),
+          // Where the request died: false = upstream never sent a response
+          // head (Strata buffering headers or queued); firstByteMs/bytesToClient
+          // show how far a stream had gotten when the connection ended.
+          headWritten,
+          firstByteMs,
+          bytesToClient,
           ...(errorBody !== undefined ? { errorBody } : {}),
         };
         if (tunnelError !== null || (upstreamStatus !== null && upstreamStatus >= 500)) {
@@ -604,9 +646,10 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
         }
       }
       // Only infrastructure failures (tunnel errors, upstream 5xx) are
-      // cooldown-worthy; upstream 4xx means the caller sent a bad request.
+      // cooldown-worthy; upstream 4xx means the caller sent a bad request, and
+      // a client disconnect means the caller left — neither penalizes the GPU.
       const infrastructureFailure =
-        tunnelError !== null || (upstreamStatus !== null && upstreamStatus >= 500);
+        !clientGone && (tunnelError !== null || (upstreamStatus !== null && upstreamStatus >= 500));
       if (outcome === 'error' && infrastructureFailure && deps.quotaHealth) {
         void deps.quotaHealth
           .recordFailure(
@@ -648,17 +691,42 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
     const onClose = (): void => {
       if (settled) return;
       // Client dropped mid-stream (or mid-wait): release the GPU slot and the
-      // tunnel even though no one is left to read the response.
+      // tunnel even though no one is left to read the response. The explicit
+      // abort reason flows through onEnd -> settle('error') and is logged as
+      // tunnelError so client-side timeouts are distinguishable from upstream
+      // failures; settle('cancelled') below is then a no-op.
       clientDisconnected = true;
-      tunnel?.abort();
+      tunnel?.abort(CLIENT_DISCONNECTED_ERROR);
       settle('cancelled');
     };
     raw.on('close', onClose);
 
-    let tunnel: { abort: () => void } | null = null;
+    let tunnel: { abort: (reason?: string) => void } | null = null;
     try {
       if (!deps.runnerHub.strataHttpRequest) {
         throw new Error('Runner hub does not support Strata HTTP tunneling');
+      }
+      if (stream) {
+        // Long prefills (vision encoders, huge thinking prompts) can leave the
+        // tunnel silent for tens of seconds before Strata sends any response
+        // head. Warn once so logs show whether the silence is pre-head.
+        silentWarnTimer = setTimeout(() => {
+          silentWarnTimer = null;
+          if (settled || headWritten) return;
+          request.log.warn(
+            {
+              event: 'openai_v1_upstream_silent',
+              endpoint,
+              model,
+              providerId: provider.id,
+              providerName: provider.name,
+              runnerId: strataRunnerId,
+              instanceId: strataInstanceId,
+              elapsedMs: Date.now() - startedAtMs,
+            },
+            'openai_v1_upstream_silent',
+          );
+        }, streamHeadSilentWarnMs);
       }
       tunnel = deps.runnerHub.strataHttpRequest({
         runnerId: strataRunnerId,
@@ -669,9 +737,14 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
         bodyBase64: bodyBuffer.toString('base64'),
         timeoutMs: provider.httpTimeoutMs ?? DEFAULT_INFERENCE_TIMEOUT_MS,
         onHead: (status, headers) => {
+          if (silentWarnTimer) {
+            clearTimeout(silentWarnTimer);
+            silentWarnTimer = null;
+          }
           if (status >= 400) {
             upstreamStatus = status;
           }
+          lastUpstreamActivityAtMs = Date.now();
           if (headWritten || raw.writableEnded || raw.destroyed) return;
           headWritten = true;
           try {
@@ -679,11 +752,32 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
           } catch {
             // socket may already be gone
           }
+          // Keep streaming SSE connections alive across upstream silences
+          // (e.g. long generation gaps) with comment frames, which SSE
+          // clients ignore per spec. Only for successful SSE responses;
+          // error bodies are JSON and must not be polluted.
+          const contentType = (headers['content-type'] ?? '').toLowerCase();
+          if (stream && status < 400 && contentType.includes('text/event-stream') && !keepaliveTimer) {
+            keepaliveTimer = setInterval(() => {
+              if (settled || raw.writableEnded || raw.destroyed) return;
+              if (Date.now() - lastUpstreamActivityAtMs < sseKeepaliveIntervalMs) return;
+              try {
+                raw.write(SSE_KEEPALIVE_COMMENT);
+              } catch {
+                // socket may already be gone
+              }
+            }, sseKeepaliveIntervalMs);
+          }
         },
         onChunk: (chunk) => {
+          lastUpstreamActivityAtMs = Date.now();
           if (!headWritten) return;
           if (raw.writableEnded || raw.destroyed) return;
+          if (firstByteMs === null) {
+            firstByteMs = Math.max(0, Date.now() - startedAtMs);
+          }
           raw.write(chunk);
+          bytesToClient += chunk.length;
           if (upstreamStatus !== null && upstreamStatus >= 400 && errorBytes < MAX_ERROR_LOG_BYTES) {
             const remaining = MAX_ERROR_LOG_BYTES - errorBytes;
             const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;

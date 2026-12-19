@@ -161,6 +161,49 @@ describe('StrataProxyHandler', () => {
     });
   });
 
+  it('cancels a request aborted while the loopback endpoint is still resolving', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    let resolveEndpoint: ((value: { port: number; apiKey: string | null }) => void) | null = null;
+    const fetchImpl = vi.fn(async () => new Response('{}', { status: 200 }));
+
+    const handler = new StrataProxyHandler({
+      fleet: {
+        resolveLocalEndpoint: () =>
+          new Promise<{ port: number; apiKey: string | null }>((resolve) => {
+            resolveEndpoint = resolve;
+          }),
+      },
+      runnerId: 'beeline-laptop',
+      send: (msg) => sent.push(msg),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+
+    void handler.handleRequest({
+      type: 'strata_http_request',
+      requestId: 'req-race',
+      instanceId: 'default',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {},
+    });
+
+    // The request must be tracked as in-flight even before endpoint
+    // resolution completes, so an abort in this window is not dropped.
+    await vi.waitFor(() => {
+      expect(handler.activeRequestCount).toBe(1);
+    });
+    handler.handleAbort('req-race');
+    resolveEndpoint?.({ port: 8080, apiKey: null });
+
+    await vi.waitFor(() => {
+      expect(handler.activeRequestCount).toBe(0);
+    });
+    // Nothing was sent upstream and no response frames were emitted: the
+    // server already settled this tunnel via the abort path.
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(0);
+  });
+
   it('surfaces the loopback target URL and fetch cause (ECONNREFUSED) when Strata is down', async () => {
     const sent: Array<Record<string, unknown>> = [];
     const fetchImpl = vi.fn(async () => {

@@ -304,7 +304,7 @@ export interface RunnerDispatcher {
       record?: import('@agentmesh/shared').StrataRequestRecord | null;
       error?: string | null;
     }) => void;
-  }): { abort: () => void };
+  }): { abort: (reason?: string) => void };
   requestCliAuthStatus?(params?: {
     harnesses?: HarnessType[];
     cliProfile?: string;
@@ -5052,8 +5052,8 @@ export class RunnerHub implements RunnerDispatcher {
     }
 
     return {
-      abort: () => {
-        this.abortStrataHttpRequest(requestId);
+      abort: (reason?: string) => {
+        this.abortStrataHttpRequest(requestId, reason ?? 'Aborted');
       },
     };
   }

@@ -44,6 +44,20 @@ interface MockDispatcherOptions {
   controlOk?: boolean;
   /** Invoked synchronously when a start/switch_model control RPC is issued. */
   onControl?: (params: Record<string, unknown>) => void;
+  /**
+   * When true, tunnel calls are not auto-driven: the test receives the raw
+   * onHead/onChunk/onEnd callbacks via `heldTunnels` and drives them itself
+   * (needed for client-disconnect and keepalive scenarios).
+   */
+  tunnelHold?: boolean;
+}
+
+interface HeldTunnelCallbacks {
+  onHead: (status: number, headers: Record<string, string>) => void;
+  onChunk: (chunk: Buffer) => void;
+  onEnd: (result: { durationMs: number; record?: unknown; error?: string | null }) => void;
+  /** Last abort reason passed to the tunnel handle, if aborted. */
+  abortedWith: string | null;
 }
 
 interface RecordedTunnelCall {
@@ -60,6 +74,7 @@ function createMockDispatcher(options: MockDispatcherOptions = {}) {
   const controlCalls: Array<Record<string, unknown>> = [];
   const tunnelCalls: RecordedTunnelCall[] = [];
   const activityCalls: string[] = [];
+  const heldTunnels: HeldTunnelCallbacks[] = [];
 
   const dispatcher = {
     findStrataRunnerForInstance: (runnerId: string, instanceId: string) => {
@@ -116,6 +131,25 @@ function createMockDispatcher(options: MockDispatcherOptions = {}) {
             path: params.path,
             ...(params.bodyBase64 !== undefined ? { bodyBase64: params.bodyBase64 } : {}),
           }) ?? { status: 200, chunks: ['{}'] };
+
+        if (options.tunnelHold) {
+          // Test-driven mode: expose the raw callbacks so the test can emit
+          // head/chunks/end (or abort) at precise moments.
+          const held: HeldTunnelCallbacks = {
+            onHead: params.onHead,
+            onChunk: params.onChunk,
+            onEnd: params.onEnd,
+            abortedWith: null,
+          };
+          heldTunnels.push(held);
+          return {
+            abort: (reason?: string) => {
+              held.abortedWith = reason ?? 'Aborted';
+              params.onEnd({ durationMs: 0, error: reason ?? 'Aborted' });
+            },
+          };
+        }
+
         const timer = setTimeout(() => {
           // Transport failure before any response head (e.g. ECONNREFUSED on
           // the runner's loopback): mirror the real tunnel, which never fires
@@ -136,9 +170,9 @@ function createMockDispatcher(options: MockDispatcherOptions = {}) {
           params.onEnd({ durationMs: 12, ...(response.record ? { record: response.record } : {}), error: response.error ?? null });
         }, 5);
         return {
-          abort: () => {
+          abort: (reason?: string) => {
             clearTimeout(timer);
-            params.onEnd({ durationMs: 0, error: 'Aborted' });
+            params.onEnd({ durationMs: 0, error: reason ?? 'Aborted' });
           },
         };
       },
@@ -153,6 +187,7 @@ function createMockDispatcher(options: MockDispatcherOptions = {}) {
     controlCalls,
     tunnelCalls,
     activityCalls,
+    heldTunnels,
     controlStrataMock: dispatcher.controlStrata,
   };
 }
@@ -214,6 +249,9 @@ describe('registerOpenAiV1Routes', () => {
     user?: AuthenticatedUser;
     withQuotaHealth?: boolean;
     captureLogs?: Array<Record<string, unknown>>;
+    tunnelHold?: boolean;
+    sseKeepaliveIntervalMs?: number;
+    streamHeadSilentWarnMs?: number;
     /** Observes control RPCs together with the limiter's live slot counts. */
     onControl?: (params: Record<string, unknown>, concurrency: ProviderConcurrencyLimiter) => void;
   }
@@ -254,6 +292,7 @@ describe('registerOpenAiV1Routes', () => {
       ...(options.instances ? { instances: options.instances } : {}),
       ...(options.tunnel ? { tunnel: options.tunnel } : {}),
       ...(options.controlOk !== undefined ? { controlOk: options.controlOk } : {}),
+      ...(options.tunnelHold !== undefined ? { tunnelHold: options.tunnelHold } : {}),
       ...(options.onControl
         ? { onControl: (params: Record<string, unknown>) => options.onControl!(params, providerConcurrency) }
         : {}),
@@ -271,6 +310,12 @@ describe('registerOpenAiV1Routes', () => {
       usageStore,
       ...(quotaHealth ? { quotaHealth } : {}),
       ...(options.queueTimeoutMs !== undefined ? { queueTimeoutMs: options.queueTimeoutMs } : {}),
+      ...(options.sseKeepaliveIntervalMs !== undefined
+        ? { sseKeepaliveIntervalMs: options.sseKeepaliveIntervalMs }
+        : {}),
+      ...(options.streamHeadSilentWarnMs !== undefined
+        ? { streamHeadSilentWarnMs: options.streamHeadSilentWarnMs }
+        : {}),
     });
     const address = await app.listen({ port: 0, host: '127.0.0.1' });
     return { app, address, providerStore, usageStore, providerConcurrency, quotaHealth, ...mock };
@@ -941,5 +986,168 @@ describe('registerOpenAiV1Routes', () => {
       upstreamStatus: null,
       tunnelError: 'connect ECONNREFUSED 127.0.0.1:18000',
     });
+  });
+
+  // -------------------------------------------------------------------
+  // Client disconnects, SSE keepalives, and silent-upstream observability
+  // -------------------------------------------------------------------
+
+  it('logs client disconnects explicitly without cooling down the provider', async () => {
+    const logs: Array<Record<string, unknown>> = [];
+    const ctx = await setup({
+      providers: [{ id: 'strata-main', modelId: 'qwen4-35b' }],
+      instances: { 'gpu-node-01/default': runningInstance('qwen4-35b') },
+      tunnelHold: true,
+      withQuotaHealth: true,
+      captureLogs: logs,
+    });
+
+    const ac = new AbortController();
+    const resPromise = fetch(`${ctx.address}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'qwen4-35b',
+        stream: true,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+      signal: ac.signal,
+    }).catch((err: unknown) => err);
+
+    await vi.waitFor(() => {
+      expect(ctx.heldTunnels).toHaveLength(1);
+    });
+    const held = ctx.heldTunnels[0]!;
+    held.onHead(200, { 'content-type': 'text/event-stream' });
+    held.onChunk(Buffer.from('data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n'));
+
+    // Client gives up mid-stream (its own timeout): abort the request.
+    ac.abort();
+    await resPromise;
+
+    await vi.waitFor(() => {
+      expect(held.abortedWith).toBe('Client disconnected');
+    });
+    await vi.waitFor(() => {
+      expect(
+        logs.some(
+          (entry) =>
+            entry.event === 'openai_v1_upstream_error' &&
+            entry.tunnelError === 'Client disconnected',
+        ),
+      ).toBe(true);
+    });
+
+    const errorLog = logs.find(
+      (entry) =>
+        entry.event === 'openai_v1_upstream_error' &&
+        entry.tunnelError === 'Client disconnected',
+    )!;
+    expect(errorLog).toMatchObject({
+      headWritten: true,
+      stream: true,
+    });
+    expect((errorLog.bytesToClient as number) ?? 0).toBeGreaterThan(0);
+    expect(errorLog.firstByteMs).not.toBeNull();
+
+    // GPU slot released despite the disconnect.
+    expect(ctx.providerConcurrency.getActiveCounts().get('strata-main') ?? 0).toBe(0);
+    // A flaky client must not put the provider into cooldown.
+    const providers = await ctx.providerStore.list();
+    expect(providers[0]!.healthState).not.toBe('cooldown');
+    // Usage ledger records the abort as cancelled, not error.
+    const entries = await ctx.usageStore.list();
+    expect(entries[0]).toMatchObject({ outcome: 'cancelled' });
+  });
+
+  it('emits SSE keepalive comment frames while a streaming upstream is silent', async () => {
+    const ctx = await setup({
+      providers: [{ id: 'strata-main', modelId: 'qwen4-35b' }],
+      instances: { 'gpu-node-01/default': runningInstance('qwen4-35b') },
+      tunnelHold: true,
+      sseKeepaliveIntervalMs: 25,
+    });
+
+    // Do not await fetch yet: the server only sends response headers when the
+    // test drives the held tunnel's onHead.
+    const resPromise = fetch(`${ctx.address}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'qwen4-35b',
+        stream: true,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+
+    await vi.waitFor(() => {
+      expect(ctx.heldTunnels).toHaveLength(1);
+    });
+    const held = ctx.heldTunnels[0]!;
+    held.onHead(200, { 'content-type': 'text/event-stream' });
+    const res = await resPromise;
+    expect(res.status).toBe(200);
+
+    // Upstream goes silent: the first body bytes the client sees must be
+    // keepalive comments (SSE clients ignore them per spec).
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(decoder.decode(first.value)).toContain(': agentmesh keepalive');
+
+    // Resume the stream and let it finish.
+    held.onChunk(Buffer.from('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'));
+    held.onEnd({ durationMs: 5, record: null, error: null });
+    let text = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+    expect(text).toContain('data: {"choices":[{"delta":{"content":"hi"}}]}');
+  });
+
+  it('warns once when a streaming request gets no upstream response head', async () => {
+    const logs: Array<Record<string, unknown>> = [];
+    const ctx = await setup({
+      providers: [{ id: 'strata-main', modelId: 'qwen4-35b' }],
+      instances: { 'gpu-node-01/default': runningInstance('qwen4-35b') },
+      tunnelHold: true,
+      streamHeadSilentWarnMs: 25,
+      captureLogs: logs,
+    });
+
+    const resPromise = fetch(`${ctx.address}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'qwen4-35b',
+        stream: true,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+
+    await vi.waitFor(() => {
+      expect(
+        logs.some((entry) => entry.event === 'openai_v1_upstream_silent'),
+      ).toBe(true);
+    });
+    const silentLog = logs.find((entry) => entry.event === 'openai_v1_upstream_silent')!;
+    expect(silentLog).toMatchObject({
+      endpoint: '/v1/chat/completions',
+      model: 'qwen4-35b',
+      providerId: 'strata-main',
+    });
+
+    // Head finally arrives: no further silent warnings, request completes.
+    const held = ctx.heldTunnels[0]!;
+    held.onHead(200, { 'content-type': 'text/event-stream' });
+    held.onEnd({ durationMs: 5, record: null, error: null });
+    const res = await resPromise;
+    expect(res.status).toBe(200);
+    expect(
+      logs.filter((entry) => entry.event === 'openai_v1_upstream_silent'),
+    ).toHaveLength(1);
   });
 });
