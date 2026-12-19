@@ -21,6 +21,8 @@ import type {
   NpxSkillCommitResponse,
   ProjectDto,
 } from '../api/types';
+import { TerminalKeyBar } from './TerminalKeyBar';
+import { attachTerminalKeyHandler } from '../utils/terminal-keys';
 
 export interface InstallNpxSkillModalProps {
   projects: ProjectDto[];
@@ -289,6 +291,19 @@ export function InstallNpxSkillModal({
       }
     });
 
+    // Attach custom key handler for better keyboard forwarding
+    const detachKeyHandler = attachTerminalKeyHandler(
+      {
+        attachCustomKeyEventHandler: term.attachCustomKeyEventHandler.bind(term),
+        hasSelection: term.hasSelection.bind(term),
+      },
+      (data) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'input', data }));
+        }
+      },
+    );
+
     const handleResize = () => {
       try {
         fitAddon.fit();
@@ -304,6 +319,7 @@ export function InstallNpxSkillModal({
     return () => {
       window.removeEventListener('resize', handleResize);
       dataDisposable.dispose();
+      detachKeyHandler();
       closeWs();
       term.dispose();
       termRef.current = null;
@@ -561,6 +577,16 @@ export function InstallNpxSkillModal({
               <div
                 ref={termContainerRef}
                 className="h-72 w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[#09090b] p-2"
+              />
+              <TerminalKeyBar
+                onSendInput={(sequence) => {
+                  const ws = wsRef.current;
+                  if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'input', data: sequence }));
+                  }
+                  termRef.current?.focus();
+                }}
+                disabled={terminalStatus !== 'running'}
               />
               <p className="text-[11px] text-[var(--text-muted)]">
                 Interact with any installer prompts above. When the command exits with code 0,

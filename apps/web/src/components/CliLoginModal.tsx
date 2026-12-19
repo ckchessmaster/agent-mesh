@@ -3,23 +3,19 @@ import type { HarnessType } from '@agentmesh/shared';
 import '@xterm/xterm/css/xterm.css';
 import {
   AlignLeft,
-  ArrowDown,
-  ArrowLeft,
-  ArrowRight,
-  ArrowUp,
   Check,
   Copy,
-  CornerDownLeft,
   ExternalLink,
   Loader2,
   RotateCcw,
   Send,
   ShieldAlert,
-  Square,
   Terminal,
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
+import { TerminalKeyBar } from './TerminalKeyBar';
+import { attachTerminalKeyHandler } from '../utils/terminal-keys';
 
 export const MAX_CLI_LOGIN_BUFFER_CHARS = 64_000;
 
@@ -378,6 +374,7 @@ export function CliLoginModal({
     let disposed = false;
     let resizeObserver: ResizeObserver | null = null;
     let rafId: number | null = null;
+    let detachKeyHandler: (() => void) | null = null;
 
     void (async () => {
       try {
@@ -429,6 +426,15 @@ export function CliLoginModal({
           sendInput(data);
         });
 
+        // Attach custom key handler for better keyboard forwarding
+        detachKeyHandler = attachTerminalKeyHandler(
+          {
+            attachCustomKeyEventHandler: term.attachCustomKeyEventHandler.bind(term),
+            hasSelection: term.hasSelection.bind(term),
+          },
+          sendInput,
+        );
+
         xtermInstanceRef.current = term;
         fitAddonRef.current = fitAddon;
         setXtermMountPhase('ready');
@@ -474,6 +480,8 @@ export function CliLoginModal({
         cancelAnimationFrame(rafId);
       }
       resizeObserver?.disconnect();
+      // Detach the custom key handler before disposing the terminal instance.
+      detachKeyHandler?.();
       if (xtermInstanceRef.current) {
         xtermInstanceRef.current.dispose();
         xtermInstanceRef.current = null;
@@ -663,8 +671,8 @@ export function CliLoginModal({
     }
   };
 
-  const handleQuickKey = (seq: string) => {
-    sendInput(seq);
+  const handleSendTerminalInput = (sequence: string) => {
+    sendInput(sequence);
     xtermInstanceRef.current?.focus();
   };
 
@@ -942,87 +950,10 @@ export function CliLoginModal({
               </button>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="mr-1 text-[11px] text-[var(--text-muted)]">Keys:</span>
-              <button
-                type="button"
-                disabled={!canSendInput}
-                onClick={() => handleQuickKey('\x1b[A')}
-                aria-label="Arrow Up"
-                className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
-              >
-                <ArrowUp className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                disabled={!canSendInput}
-                onClick={() => handleQuickKey('\x1b[B')}
-                aria-label="Arrow Down"
-                className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
-              >
-                <ArrowDown className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                disabled={!canSendInput}
-                onClick={() => handleQuickKey('\x1b[D')}
-                aria-label="Arrow Left"
-                className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
-              >
-                <ArrowLeft className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                disabled={!canSendInput}
-                onClick={() => handleQuickKey('\x1b[C')}
-                aria-label="Arrow Right"
-                className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
-              >
-                <ArrowRight className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                disabled={!canSendInput}
-                onClick={() => handleQuickKey('\t')}
-                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
-              >
-                Tab
-              </button>
-              <button
-                type="button"
-                disabled={!canSendInput}
-                onClick={() => handleQuickKey(' ')}
-                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
-              >
-                Space
-              </button>
-              <button
-                type="button"
-                disabled={!canSendInput}
-                onClick={() => handleQuickKey('\r')}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
-              >
-                <CornerDownLeft className="h-3 w-3" />
-                Enter
-              </button>
-              <button
-                type="button"
-                disabled={!canSendInput}
-                onClick={() => handleQuickKey('y\r')}
-                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
-              >
-                Yes (y)
-              </button>
-              <button
-                type="button"
-                disabled={!canSendInput}
-                onClick={() => handleQuickKey('\x03')}
-                className="inline-flex items-center gap-1 rounded-lg border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-400 transition hover:bg-rose-500/20 disabled:opacity-40"
-              >
-                <Square className="h-2.5 w-2.5 fill-current" />
-                Ctrl+C
-              </button>
-            </div>
+            <TerminalKeyBar
+              onSendInput={handleSendTerminalInput}
+              disabled={!canSendInput}
+            />
           </form>
         </div>
 

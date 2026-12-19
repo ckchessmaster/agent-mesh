@@ -1147,11 +1147,14 @@ describe('UI component render checks', () => {
     expect(html).toContain('B received');
     expect(html).toContain('Arrow Up');
     expect(html).toContain('Tab');
+    expect(html).toContain('Shift+Tab');
     expect(html).toContain('Space');
     expect(html).toContain('Send');
     expect(html).toContain('Enter');
-    expect(html).toContain('Yes (y)');
+    expect(html).toContain('Esc');
     expect(html).toContain('Ctrl+C');
+    expect(html).toContain('Ctrl');
+    expect(html).toContain('More');
     expect(html).toContain('Restart');
     expect(html).toContain('Done');
     // xterm host must never be hidden (display: none breaks xterm.js cell measurement & fit)
@@ -4890,5 +4893,40 @@ describe('InstallNpxSkillModal Harvest Skills button state', () => {
     );
     expect(exitedHtml).not.toContain('Harvest Skills');
     expect(exitedHtml).toContain('Exited (0)');
+  });
+
+  it('renders TerminalKeyBar in interactive terminal step with all essential keys', () => {
+    const html = renderToStaticMarkup(
+      <InstallNpxSkillModal
+        projects={[]}
+        npxSkillInstallAvailable={true}
+        onClose={vi.fn()}
+        onInstalled={vi.fn()}
+        initialState={{
+          step: 'terminal',
+          terminalStatus: 'running',
+          command: 'npx modern-web-guidance@latest install',
+        }}
+      />,
+    );
+
+    // Verify TerminalKeyBar renders with primary keys
+    expect(html).toContain('Keys:');
+    expect(html).toContain('Arrow Up');
+    expect(html).toContain('Arrow Down');
+    expect(html).toContain('Arrow Left');
+    expect(html).toContain('Arrow Right');
+    expect(html).toContain('Esc');
+    expect(html).toContain('Tab');
+    expect(html).toContain('Shift+Tab');
+    expect(html).toContain('Space');
+    expect(html).toContain('Enter');
+    expect(html).toContain('Ctrl');
+    expect(html).toContain('Ctrl+C');
+    expect(html).toContain('More');
+
+    // Verify the terminal container is present
+    expect(html).toContain('modern-web-guidance');
+    expect(html).toContain('Running');
   });
 });
