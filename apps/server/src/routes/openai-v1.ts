@@ -4,10 +4,11 @@
  * Exposes on-prem `strata` providers to external apps behind AgentMesh's
  * existing auth (external `am_...` API keys, `STATIC_API_KEY`, or OIDC JWTs —
  * see `security/auth.ts`). Requests are resolved to eligible Strata provider
- * accounts, woken/switched via the shared readiness helper, scheduled through
- * the `ProviderConcurrencyLimiter` (so external calls never collide with
- * agent turns on the same GPU), tunneled over `RunnerHub.strataHttpRequest`,
- * and recorded in the usage ledger with `sessionId: null`.
+ * accounts, scheduled through the `ProviderConcurrencyLimiter` (the GPU slot
+ * is acquired *before* any wake/switch so external calls never collide with
+ * agent turns on the same GPU), woken/switched via the shared readiness
+ * helper, tunneled over `RunnerHub.strataHttpRequest`, and recorded in the
+ * usage ledger with `sessionId: null`.
  *
  * Only `provider.kind === 'strata'` accounts are ever eligible here; `cli`,
  * `openrouter`, and `custom` providers are excluded in this phase.
@@ -306,21 +307,94 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
       return a.provider.name.localeCompare(b.provider.name);
     });
 
-    // --- Strata readiness: wake sleeping instances / switch models ---------
+    // --- GPU slot first, then readiness -------------------------------------
+    // The concurrency slot must be owned *before* waking or switch_model-ing a
+    // Strata instance: otherwise a /v1 request for a different installed model
+    // could swap the model out from under an in-flight agent turn (or another
+    // /v1 request) that holds the same GPU slot. Readiness runs while the slot
+    // is held; on failure the slot is released before trying the next provider.
+    const turnId = `openai_v1_${randomUUID()}`;
+    const waitAbort = new AbortController();
+    let clientDisconnected = false;
+    const onClientGone = () => {
+      clientDisconnected = true;
+      waitAbort.abort();
+    };
+    request.raw.on('aborted', onClientGone);
+
+    // One shared queue deadline across candidates so multi-provider fallback
+    // does not multiply OPENAI_QUEUE_TIMEOUT_MS per provider.
+    const queueTimeoutMs = deps.queueTimeoutMs ?? OPENAI_QUEUE_TIMEOUT_MS;
+    const queueDeadline = Date.now() + queueTimeoutMs;
+
+    let lease: ProviderConcurrencyLease | null = null;
     let selected: ModelCandidate | null = null;
     let readiness: EnsureStrataReadyResult | null = null;
+    let readinessAttempted = false;
+    let sawQueueBusy = false;
+
     for (const candidate of servable) {
+      if (clientDisconnected) break;
+
+      // 1. Own the GPU slot before touching the instance.
+      let slot: ProviderConcurrencyLease | null = deps.providerConcurrency.tryAcquire(
+        candidate.provider.id,
+        candidate.provider.maxConcurrentTurns,
+        turnId,
+      );
+      if (!slot) {
+        const remainingMs = queueDeadline - Date.now();
+        if (remainingMs <= 0) {
+          sawQueueBusy = true;
+          continue;
+        }
+        const queueTimer = setTimeout(() => waitAbort.abort(), remainingMs);
+        try {
+          const grant = await deps.providerConcurrency.waitForSlot(
+            [candidate.provider.id],
+            {
+              turnId,
+              sessionId: 'openai-v1',
+              abortSignal: waitAbort.signal,
+              getMax: () => candidate.provider.maxConcurrentTurns,
+            },
+          );
+          slot = { release: grant.release };
+        } catch (err) {
+          if (!(err instanceof ProviderConcurrencyAbortedError)) {
+            throw err;
+          }
+          sawQueueBusy = true;
+        } finally {
+          clearTimeout(queueTimer);
+        }
+      }
+      if (!slot) continue;
+      if (clientDisconnected) {
+        slot.release();
+        break;
+      }
+
+      // 2. Only now wake sleeping instances / switch models — the slot is
+      //    held, so no agent turn or other /v1 request can be running on
+      //    this GPU (they acquire the same limiter before their own
+      //    readiness checks).
       const result = await ensureStrataReady({
         dispatcher: deps.runnerHub,
         provider: candidate.provider,
         targetModel: model,
         timeoutMs: STRATA_CONTROL_TIMEOUT_MS,
       });
+      readinessAttempted = true;
       if (result.ok) {
         selected = candidate;
         readiness = result;
+        lease = slot;
         break;
       }
+      // Readiness failed: release the slot before trying the next provider so
+      // a busy GPU is not held hostage by a failed wake/switch.
+      slot.release();
       readiness = result;
       // Infrastructure failures are cooldown-worthy (same treatment as agent
       // turns); client-config issues (model not installed, switch disabled)
@@ -346,7 +420,23 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
       }
     }
 
+    if (clientDisconnected) {
+      request.raw.off('aborted', onClientGone);
+      return;
+    }
+
     if (!selected || !readiness?.ok) {
+      request.raw.off('aborted', onClientGone);
+      if (!readinessAttempted && sawQueueBusy) {
+        await sendOpenAiError(
+          reply,
+          429,
+          'rate_limit_error',
+          'capacity_exceeded',
+          `All serving capacity for '${model}' is busy right now. Please retry shortly.`,
+        );
+        return;
+      }
       await sendOpenAiError(
         reply,
         503,
@@ -360,54 +450,6 @@ export function registerOpenAiV1Routes(app: FastifyInstance, deps: OpenAiV1Route
     const provider = selected.provider;
     const strataRunnerId = readiness.target?.runnerId ?? provider.strataRunnerId ?? '';
     const strataInstanceId = readiness.target?.instanceId ?? provider.strataInstanceId ?? 'default';
-
-    // --- Provider concurrency slot (queue up to OPENAI_QUEUE_TIMEOUT_MS) ---
-    const turnId = `openai_v1_${randomUUID()}`;
-    const waitAbort = new AbortController();
-    let clientDisconnected = false;
-    const onClientGone = () => {
-      clientDisconnected = true;
-      waitAbort.abort();
-    };
-    request.raw.on('aborted', onClientGone);
-
-    let lease: ProviderConcurrencyLease | null = deps.providerConcurrency.tryAcquire(
-      provider.id,
-      provider.maxConcurrentTurns,
-      turnId,
-    );
-    if (!lease) {
-      const queueTimeoutMs = deps.queueTimeoutMs ?? OPENAI_QUEUE_TIMEOUT_MS;
-      const queueTimer = setTimeout(() => waitAbort.abort(), queueTimeoutMs);
-      try {
-        const grant = await deps.providerConcurrency.waitForSlot([provider.id], {
-          turnId,
-          sessionId: 'openai-v1',
-          abortSignal: waitAbort.signal,
-          getMax: () => provider.maxConcurrentTurns,
-        });
-        lease = { release: grant.release };
-      } catch (err) {
-        if (!(err instanceof ProviderConcurrencyAbortedError)) {
-          throw err;
-        }
-      } finally {
-        clearTimeout(queueTimer);
-      }
-    }
-
-    if (!lease) {
-      request.raw.off('aborted', onClientGone);
-      if (clientDisconnected) return;
-      await sendOpenAiError(
-        reply,
-        429,
-        'rate_limit_error',
-        'capacity_exceeded',
-        `All serving capacity for '${model}' is busy right now. Please retry shortly.`,
-      );
-      return;
-    }
 
     // --- Tunnel over the runner WebSocket ----------------------------------
     reply.hijack();

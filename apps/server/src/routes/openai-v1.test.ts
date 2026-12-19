@@ -42,6 +42,8 @@ interface MockDispatcherOptions {
     bodyBase64?: string;
   }) => MockTunnelResponse;
   controlOk?: boolean;
+  /** Invoked synchronously when a start/switch_model control RPC is issued. */
+  onControl?: (params: Record<string, unknown>) => void;
 }
 
 interface RecordedTunnelCall {
@@ -72,6 +74,7 @@ function createMockDispatcher(options: MockDispatcherOptions = {}) {
     },
     controlStrata: vi.fn(async (params: Record<string, unknown>) => {
       controlCalls.push(params);
+      options.onControl?.(params);
       const ok = options.controlOk !== false;
       return {
         ok,
@@ -210,6 +213,8 @@ describe('registerOpenAiV1Routes', () => {
     queueTimeoutMs?: number;
     user?: AuthenticatedUser;
     withQuotaHealth?: boolean;
+    /** Observes control RPCs together with the limiter's live slot counts. */
+    onControl?: (params: Record<string, unknown>, concurrency: ProviderConcurrencyLimiter) => void;
   }
 
   const setup = async (options: SetupOptions = {}) => {
@@ -228,6 +233,9 @@ describe('registerOpenAiV1Routes', () => {
       ...(options.instances ? { instances: options.instances } : {}),
       ...(options.tunnel ? { tunnel: options.tunnel } : {}),
       ...(options.controlOk !== undefined ? { controlOk: options.controlOk } : {}),
+      ...(options.onControl
+        ? { onControl: (params: Record<string, unknown>) => options.onControl!(params, providerConcurrency) }
+        : {}),
     });
     if (options.user) {
       const user = options.user;
@@ -695,6 +703,92 @@ describe('registerOpenAiV1Routes', () => {
 
     blocker!.release();
     // Slot is reusable after release.
+    const after = ctx.providerConcurrency.tryAcquire('strata-main', 1, 'after');
+    expect(after).not.toBeNull();
+    after!.release();
+  });
+
+  it('holds the GPU slot for the duration of the wake control RPC', async () => {
+    let activeDuringControl = -1;
+    const ctx = await setup({
+      providers: [{ id: 'strata-main', modelId: 'qwen4-35b', maxConcurrentTurns: 1 }],
+      instances: {
+        'gpu-node-01/default': runningInstance('qwen4-35b', {
+          state: 'stopped',
+          modelId: null,
+          preset: null,
+        }),
+      },
+      tunnel: () => ({ status: 200, chunks: ['{}'] }),
+      onControl: (_params, concurrency) => {
+        activeDuringControl = concurrency.getActiveCounts().get('strata-main') ?? 0;
+      },
+    });
+
+    const res = await post(ctx.address, '/v1/chat/completions', {
+      model: 'qwen4-35b',
+      messages: [],
+    });
+    expect(res.status).toBe(200);
+    // The start RPC must run while the request owns the GPU slot.
+    expect(activeDuringControl).toBe(1);
+  });
+
+  it('never issues switch_model while the GPU slot is held by an agent turn', async () => {
+    const ctx = await setup({
+      providers: [{ id: 'strata-main', modelId: 'qwen4-35b', maxConcurrentTurns: 1 }],
+      instances: {
+        // Serving a different model, so readiness would switch_model.
+        'gpu-node-01/default': runningInstance('other-model', {
+          preset: 'other-model',
+          availableModels: ['other-model', 'qwen4-35b'],
+          installedModels: [
+            { id: 'other-model', ready: true, missingFiles: [] },
+            { id: 'qwen4-35b', ready: true, missingFiles: [] },
+          ],
+        }),
+      },
+      tunnel: () => ({ status: 200, chunks: ['{}'] }),
+      queueTimeoutMs: 40,
+    });
+
+    // An agent turn owns the only slot; the /v1 request must queue and 429
+    // without ever touching the instance.
+    const blocker = ctx.providerConcurrency.tryAcquire('strata-main', 1, 'agent-turn-1');
+    expect(blocker).not.toBeNull();
+
+    const res = await post(ctx.address, '/v1/chat/completions', {
+      model: 'qwen4-35b',
+      messages: [],
+    });
+    expect(res.status).toBe(429);
+    expect(((await res.json()) as { error: { code: string } }).error.code).toBe(
+      'capacity_exceeded',
+    );
+    expect(ctx.controlCalls).toHaveLength(0);
+    expect(ctx.tunnelCalls).toHaveLength(0);
+
+    blocker!.release();
+  });
+
+  it('releases the GPU slot when readiness fails after acquiring it', async () => {
+    const ctx = await setup({
+      providers: [{ id: 'strata-main', modelId: 'qwen4-35b', maxConcurrentTurns: 1 }],
+      instances: { 'gpu-node-01/default': runningInstance('qwen4-35b', { state: 'stopped' }) },
+      controlOk: false,
+      queueTimeoutMs: 50,
+    });
+
+    const res = await post(ctx.address, '/v1/chat/completions', {
+      model: 'qwen4-35b',
+      messages: [],
+    });
+    expect(res.status).toBe(503);
+    // Readiness ran (while holding the slot) and failed after the control RPC.
+    expect(ctx.controlCalls).toHaveLength(1);
+    expect(ctx.providerConcurrency.getActiveCounts().get('strata-main') ?? 0).toBe(0);
+
+    // The slot is reusable afterwards.
     const after = ctx.providerConcurrency.tryAcquire('strata-main', 1, 'after');
     expect(after).not.toBeNull();
     after!.release();
