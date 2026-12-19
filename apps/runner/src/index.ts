@@ -95,6 +95,12 @@ export function createRunnerRuntime(
       daemonRef?.getEffectiveAllowedWrapperBinaries() ?? config.allowedWrapperBinaries,
     resolveCompanionVaultKeys: (binary) =>
       daemonRef?.resolveCompanionVaultKeys(binary) ?? [binary],
+    onCommandProbeComplete: (binary) =>
+      daemonRef
+        ? daemonRef.refreshAppliedCompanionBundles(
+            daemonRef.resolveCompanionVaultKeys(binary),
+          )
+        : undefined,
     probeOnStart: false,
     sendReport: (message) => {
       return daemonRef?.wsClient.send(message) ?? false;

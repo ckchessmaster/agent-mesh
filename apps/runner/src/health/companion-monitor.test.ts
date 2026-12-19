@@ -567,6 +567,45 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
     }
   });
 
+  it('invokes onCommandProbeComplete after companion command health probes', async () => {
+    const probed: string[] = [];
+    const monitor = new CompanionMonitor({
+      runnerId: 'runner-probe-hook',
+      intervalMs: 60_000,
+      probeTimeoutMs: 1_500,
+      probeOnStart: false,
+      detectCapabilities: async () => [],
+      getAllowedWrapperBinaries: () => ['aip'],
+      execImpl: async () => ({
+        exitCode: 0,
+        stdout: 'ok',
+        stderr: '',
+        timedOut: false,
+        aborted: false,
+      }),
+      onCommandProbeComplete: (binary) => {
+        probed.push(binary);
+      },
+      sendReport: (msg) => {
+        RunnerToServerMessageSchema.parse(msg);
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    monitor.setProviderTargets([
+      {
+        accountId: 'prov-aip-hook',
+        name: 'AIP',
+        harness: 'codex',
+        healthCheckCommand: ['aip', 'status'],
+      },
+    ]);
+
+    const reports = await monitor.probeOnce();
+    expect(reports).toHaveLength(1);
+    expect(probed).toEqual(['aip']);
+  });
+
   it('uses resolveCompanionVaultKeys to inject XDG_CONFIG_HOME from UUID-keyed companion vault bundle', async () => {
     const fs = await import('node:fs/promises');
     const os = await import('node:os');

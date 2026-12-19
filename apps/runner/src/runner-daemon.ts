@@ -552,6 +552,8 @@ export class RunnerDaemon {
   private readonly activeShipControllers = new Map<string, AbortController>();
   private readonly installingCompanions = new Set<string>();
   private readonly executionLocks = new Map<string, Promise<void>>();
+  /** Per-companion guard so concurrent probes cannot race the same rehash/emit. */
+  private readonly companionRefreshInFlight = new Set<string>();
   private syncedCompanions: CompanionProbeSpec[] = [];
   private cachedCapabilities: RunnerCapability[] | null = null;
   private capabilitiesCachedAt = 0;
@@ -866,6 +868,64 @@ export class RunnerDaemon {
       baseName,
     ]);
     return Array.from(keys).filter(Boolean);
+  }
+
+  /**
+   * Re-hashes applied companion vault bundles (e.g. `aip`) after any invocation
+   * that may rotate OAuth credentials in-place (`aip status` probes, `aip
+   * models`, quota probes, turns wrapped via a companion). When a bundle's
+   * content hash changed, emits `auth_vault_update` (`reason: 'refresh'`) so the
+   * control plane persists the rotated token and fans it out to peer runners —
+   * otherwise each runner keeps using its stale local copy and the session is
+   * invalidated on the next refresh.
+   */
+  async refreshAppliedCompanionBundles(companionKeys?: readonly string[]): Promise<void> {
+    if (!this.config.authSyncEnabled) return;
+    const wanted = (companionKeys ?? [])
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean);
+    const companions =
+      wanted.length > 0
+        ? this.syncedCompanions.filter((c) => {
+            const candidates = [c.id, c.name, c.binary].map((v) => v?.trim().toLowerCase());
+            return candidates.some((v) => v && wanted.includes(v));
+          })
+        : this.syncedCompanions;
+
+    for (const companion of companions) {
+      const scopeKey = companion.id?.trim();
+      if (!scopeKey) continue;
+      if (this.companionRefreshInFlight.has(scopeKey)) continue;
+      this.companionRefreshInFlight.add(scopeKey);
+      try {
+        const stateDirs = this.getEffectiveCompanionStateDirs(
+          companion.stateDirs,
+          companion.binary,
+        );
+        const refreshed = await rehashAppliedVaultBundle(
+          this.config.stateRoot,
+          'companion',
+          scopeKey,
+          '',
+          stateDirs,
+          { companionBinary: companion.binary },
+        ).catch(() => null);
+        if (!refreshed) continue;
+        this.logger?.info?.(
+          `[runner] Companion auth bundle refreshed (${scopeKey}, binary=${companion.binary || 'unknown'}); emitting auth_vault_update reason=refresh`,
+        );
+        this.wsClient.send({
+          type: 'auth_vault_update',
+          runnerId: this.config.runnerId,
+          reason: 'refresh',
+          bundles: [refreshed],
+          nonPortable: [],
+          timestamp: new Date().toISOString(),
+        });
+      } finally {
+        this.companionRefreshInFlight.delete(scopeKey);
+      }
+    }
   }
 
   private isBinaryPermittedForCompanion(binary: string): boolean {
@@ -2355,6 +2415,9 @@ export class RunnerDaemon {
           message.cliProfile,
         ).catch(() => null);
         if (refreshed) {
+          this.logger?.info?.(
+            `[runner] Harness auth bundle refreshed (${message.harness}); emitting auth_vault_update reason=refresh`,
+          );
           this.wsClient.send({
             type: 'auth_vault_update',
             runnerId: this.config.runnerId,
@@ -2364,6 +2427,10 @@ export class RunnerDaemon {
             timestamp: new Date().toISOString(),
           });
         }
+        // Companion (e.g. `aip`) invocations wrapped via commandPrefix rotate
+        // their OAuth tokens in the vault's local .config dir too — sync those
+        // back to the control plane so peer runners don't reuse a stale token.
+        await this.refreshAppliedCompanionBundles().catch(() => undefined);
       }
 
       if (finalStatus === 'cancelled' && !emittedCancelledEvent && !record.supersededOrTimedOut) {
@@ -3043,6 +3110,11 @@ export class RunnerDaemon {
         ...(primaryCompanion ? { companion: primaryCompanion } : {}),
         companions,
       });
+
+      // The companion auth checks above run `<companion> status` with
+      // XDG_CONFIG_HOME pointed at the local vault dir; aip may have rotated
+      // its refresh token there. Push any rotation back to the control plane.
+      await this.refreshAppliedCompanionBundles().catch(() => undefined);
     } catch (err) {
       this.wsClient.send({
         type: 'cli_auth_status_result',
@@ -3084,6 +3156,12 @@ export class RunnerDaemon {
         requiresAuth: result.requiresAuth,
         ...(result.detail !== undefined ? { detail: result.detail } : {}),
       });
+
+      // `<companion> models` runs against the local vault .config dir; sync any
+      // in-place token rotation back to the control plane.
+      if (companionVaultKeys && companionVaultKeys.length > 0) {
+        await this.refreshAppliedCompanionBundles(companionVaultKeys).catch(() => undefined);
+      }
     } catch (err) {
       this.wsClient.send({
         type: 'discover_models_result',
@@ -3111,6 +3189,10 @@ export class RunnerDaemon {
         requestId: message.requestId,
         snapshots,
       });
+
+      // Companion-backed quota probes read the local vault .config dir; sync
+      // any in-place token rotation back to the control plane.
+      await this.refreshAppliedCompanionBundles().catch(() => undefined);
     } catch (err) {
       this.wsClient.send({
         type: 'provider_quota_result',

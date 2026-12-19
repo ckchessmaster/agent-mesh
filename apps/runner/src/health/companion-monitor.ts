@@ -71,6 +71,12 @@ export interface CompanionMonitorOptions {
   getAllowedWrapperBinaries?: () => readonly string[];
   /** Optional resolver mapping a companion binary name to auth-vault lookup keys (e.g. companion ID, name, binary). */
   resolveCompanionVaultKeys?: (binary: string) => readonly string[];
+  /**
+   * Called after a companion command health probe (e.g. `aip status`) completes.
+   * The probe may rotate OAuth credentials in the local vault dir, so the daemon
+   * uses this to rehash applied companion bundles and push refreshes to peers.
+   */
+  onCommandProbeComplete?: (companionBinary: string) => void | Promise<void>;
   /** Injectable command runner for testing command health probes. */
   execImpl?: typeof execInProcessGroup;
   /** Runner state root for companion auth vault env resolution. */
@@ -222,6 +228,7 @@ export class CompanionMonitor {
   private readonly fetchImpl?: typeof fetch;
   private readonly getAllowedWrapperBinaries?: () => readonly string[];
   private readonly resolveCompanionVaultKeys?: (binary: string) => readonly string[];
+  private readonly onCommandProbeComplete?: (companionBinary: string) => void | Promise<void>;
   private readonly execImpl?: typeof execInProcessGroup;
   private readonly stateRoot?: string;
   private readonly baseEnv: NodeJS.ProcessEnv;
@@ -249,6 +256,7 @@ export class CompanionMonitor {
     this.fetchImpl = options.fetchImpl;
     this.getAllowedWrapperBinaries = options.getAllowedWrapperBinaries;
     this.resolveCompanionVaultKeys = options.resolveCompanionVaultKeys;
+    this.onCommandProbeComplete = options.onCommandProbeComplete;
     this.execImpl = options.execImpl;
     this.stateRoot = options.stateRoot;
     this.baseEnv = options.baseEnv ?? process.env;
@@ -490,6 +498,17 @@ export class CompanionMonitor {
               env: cmdEnv,
             });
             probeResults.set(key, result);
+            // The probe may have rotated OAuth credentials in the local vault
+            // dir; let the daemon rehash applied companion bundles and push
+            // refreshes to peer runners. Never let this break health probing.
+            if (this.onCommandProbeComplete && companionKey) {
+              void Promise.resolve(this.onCommandProbeComplete(companionKey)).catch((err) => {
+                this.logger.warn('Companion auth refresh after probe failed', {
+                  companion: companionKey,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              });
+            }
           }),
         ]);
 

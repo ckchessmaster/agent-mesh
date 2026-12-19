@@ -903,6 +903,89 @@ export async function buildCompanionVaultEnv(
   return baseEnv;
 }
 
+export interface RehashAppliedVaultBundleOptions {
+  /** Companion binary (e.g. `aip`); lets UUID-keyed scopes resolve `.config/aip/*`. */
+  companionBinary?: string;
+  /** Platform override so Windows read-back is deterministic in tests. */
+  platform?: NodeJS.Platform;
+  /** Windows `%APPDATA%` override for the `aip.exe` credential mirror read-back. */
+  appDataDir?: string;
+}
+
+/**
+ * Windows read-back: `aip.exe` rotates OAuth tokens in `%APPDATA%\aip`, but
+ * `applyAuthVaultBundle` only mirrors vault -> `%APPDATA%` one-way. Copy any
+ * newer/rotated `%APPDATA%\aip` files back into `vaultDir/.config/aip/*` so the
+ * next rehash picks them up and the refreshed credentials can be pushed to peer
+ * runners. Vault files are only overwritten when the APPDATA copy is newer (or
+ * the vault copy is missing), so a bundle freshly applied by a peer sync is
+ * never regressed by a stale local mirror.
+ */
+async function syncWin32AipAppDataIntoVault(
+  vaultDir: string,
+  appDataDir: string,
+): Promise<number> {
+  const appDataAipDir = path.join(appDataDir, 'aip');
+  const vaultAipDir = path.join(vaultDir, '.config', 'aip');
+  let copied = 0;
+
+  async function walk(srcDir: string, relPrefix: string): Promise<void> {
+    let entries: fsSync.Dirent[];
+    try {
+      entries = await fs.readdir(srcDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const full = path.join(srcDir, entry.name);
+      if (entry.isDirectory()) {
+        if (SKIP_DIR_NAMES.has(entry.name.toLowerCase())) continue;
+        await walk(full, rel);
+      } else if (entry.isFile()) {
+        const ext = path.extname(entry.name).toLowerCase();
+        if (SKIP_FILE_EXTS.has(ext)) continue;
+        const buf = await readFileWithinLimit(full);
+        if (!buf || buf.byteLength > MAX_VAULT_FILE_BYTES) continue;
+        const vaultPath = path.join(vaultAipDir, rel);
+        let vaultBuf: Buffer | null = null;
+        try {
+          vaultBuf = await fs.readFile(vaultPath);
+        } catch {
+          vaultBuf = null;
+        }
+        if (vaultBuf && vaultBuf.equals(buf)) continue;
+        let copyBack = false;
+        if (!vaultBuf) {
+          copyBack = true;
+        } else {
+          try {
+            const [srcStat, vaultStat] = await Promise.all([
+              fs.stat(full),
+              fs.stat(vaultPath),
+            ]);
+            copyBack = srcStat.mtimeMs >= vaultStat.mtimeMs;
+          } catch {
+            copyBack = true;
+          }
+        }
+        if (!copyBack) continue;
+        await fs.mkdir(path.dirname(vaultPath), { recursive: true, mode: 0o700 }).catch(
+          () => undefined,
+        );
+        const tmpPath = `${vaultPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+        await fs.writeFile(tmpPath, buf, { mode: 0o600 });
+        await fs.rename(tmpPath, vaultPath);
+        copied += 1;
+      }
+    }
+  }
+
+  await walk(appDataAipDir, '');
+  return copied;
+}
+
 /**
  * Re-hashes an already-applied vault directory after a turn completes to detect
  * OAuth token refreshes performed by the CLI subprocess.
@@ -913,6 +996,7 @@ export async function rehashAppliedVaultBundle(
   scopeKey: string,
   cliProfile?: string | null,
   companionStateDirs?: readonly string[],
+  options: RehashAppliedVaultBundleOptions = {},
 ): Promise<AuthVaultBundlePayload | null> {
   const profile = normalizeProfile(cliProfile);
   const vaultDir = await resolveVaultAuthDir(stateRoot, scopeType, scopeKey, profile);
@@ -923,20 +1007,39 @@ export async function rehashAppliedVaultBundle(
   const previousHash = hashes[key]?.contentHash;
   if (!previousHash) return null;
 
-  const extracted =
-    scopeType === 'harness'
-      ? await extractHarnessAuthBundle({
-          harness: scopeKey as HarnessType,
-          cliProfile: profile,
-          stateRoot,
-          sourceDir: vaultDir,
-        })
-      : await extractCompanionAuthBundle({
-          scopeKey,
-          stateDirs: companionStateDirs ?? [],
-          stateRoot,
-          sourceDir: vaultDir,
-        });
+  let extracted: ExtractAuthBundleResult;
+  if (scopeType === 'harness') {
+    extracted = await extractHarnessAuthBundle({
+      harness: scopeKey as HarnessType,
+      cliProfile: profile,
+      stateRoot,
+      sourceDir: vaultDir,
+    });
+  } else {
+    // Windows: read rotated `aip.exe` credentials from %APPDATA%\aip back into
+    // the vault dir before hashing, so the refresh syncs to peer runners.
+    const platform = options.platform ?? process.platform;
+    const appDataDir =
+      options.appDataDir?.trim() ||
+      (platform === 'win32' ? process.env.APPDATA?.trim() : undefined);
+    const normalizedBinary = options.companionBinary
+      ? stripWindowsExecutableExtension(path.basename(options.companionBinary.trim())).toLowerCase()
+      : '';
+    const isAipScope =
+      normalizedBinary === 'aip' || scopeKey.toLowerCase() === 'aip';
+    if (platform === 'win32' && appDataDir && isAipScope) {
+      await syncWin32AipAppDataIntoVault(vaultDir, appDataDir).catch(() => undefined);
+    }
+    extracted = await extractCompanionAuthBundle({
+      scopeKey,
+      stateDirs: companionStateDirs ?? [],
+      stateRoot,
+      sourceDir: vaultDir,
+      binary: options.companionBinary,
+      platform: options.platform,
+      appDataDir: platform === 'win32' ? appDataDir : undefined,
+    });
+  }
 
   if (!extracted.ok) return null;
   if (extracted.bundle.contentHash === previousHash) return null;
