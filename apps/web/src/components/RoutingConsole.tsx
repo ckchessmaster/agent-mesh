@@ -77,6 +77,7 @@ import {
 } from '../utils/format';
 import { resolveProvider } from '../utils/providers';
 import { getTimezoneOptions } from '../utils/timezones';
+import { ApiKeysPanel } from './ApiKeysPanel';
 import { CliLoginModal } from './CliLoginModal';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 
@@ -2444,6 +2445,9 @@ export function RoutingConsole({
             </div>
           ) : null}
         </section>
+
+        {/* External OpenAI-compatible API keys (am_...) for /v1/* access */}
+        <ApiKeysPanel />
       </div>
 
       {/* Add / Edit Provider Modal */}

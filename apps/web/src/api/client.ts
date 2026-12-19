@@ -23,6 +23,9 @@ import type {
   ClearRunnerMemoryResponse,
   CliCompanionDto,
   CliLoginWsParams,
+  ApiKeyDto,
+  CreateApiKeyInput,
+  CreateApiKeyResponse,
   CreateBenchmarkRunInput,
   CreateBenchmarkSuiteInput,
   CreateCliCompanionInput,
@@ -94,6 +97,7 @@ import type {
   TriggerHarnessSyncResponse,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
+  UpdateApiKeyInput,
   UpdateBenchmarkReviewInput,
   UpdateBenchmarkSuiteInput,
   UpdateCliCompanionInput,
@@ -1375,6 +1379,38 @@ export class ApiClient {
 
   async deleteRunnerToken(id: string): Promise<void> {
     await this.request<void>(`/api/runner-tokens/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // ---- External OpenAI-compatible API keys (am_...) ----
+
+  async listApiKeys(): Promise<ApiKeyDto[]> {
+    const res = await this.request<{ apiKeys: ApiKeyDto[] }>('/api/api-keys');
+    return res.apiKeys;
+  }
+
+  /** Creates a key; the raw `am_...` value is returned once and never again. */
+  async createApiKey(input: CreateApiKeyInput): Promise<CreateApiKeyResponse> {
+    return this.request<CreateApiKeyResponse>('/api/api-keys', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  async updateApiKey(id: string, input: UpdateApiKeyInput): Promise<ApiKeyDto> {
+    const res = await this.request<{ apiKey: ApiKeyDto }>(
+      `/api/api-keys/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.apiKey;
+  }
+
+  async deleteApiKey(id: string): Promise<void> {
+    await this.request<void>(`/api/api-keys/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
   }

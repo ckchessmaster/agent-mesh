@@ -467,6 +467,30 @@ export const runnerTokens = pgTable(
   (table) => [index('idx_runner_tokens_token_hash').on(table.tokenHash)],
 );
 
+/**
+ * External OpenAI-compatible API keys (`am_...`) for `/v1/*` access.
+ * Keys are SHA-256 hashed at rest (like `runnerTokens`); the raw key is
+ * returned exactly once at creation. `allowedProviderIds` / `allowedModels`
+ * are optional scoping allowlists (`null` = unrestricted).
+ */
+export const apiKeys = pgTable(
+  'api_keys',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull().unique(),
+    keyHash: text('key_hash').notNull().unique(),
+    keyPrefix: text('key_prefix').notNull(),
+    enabled: boolean('enabled').notNull().default(true),
+    allowedProviderIds: jsonb('allowed_provider_ids').$type<string[] | null>(),
+    allowedModels: jsonb('allowed_models').$type<string[] | null>(),
+    lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_api_keys_key_hash').on(table.keyHash)],
+);
+
 export const runnerSettings = pgTable('runner_settings', {
   runnerId: text('runner_id').primaryKey(),
   maxConcurrentTurns: integer('max_concurrent_turns'),
@@ -653,6 +677,7 @@ export const cliAuthBundles = pgTable(
 
 export const schema = {
   githubPats,
+  apiKeys,
   runnerTokens,
   runnerSettings,
   cliAuthBundles,
@@ -713,6 +738,8 @@ export type PushSubscriptionRow = typeof pushSubscriptions.$inferSelect;
 export type NewPushSubscriptionRow = typeof pushSubscriptions.$inferInsert;
 export type RunnerTokenRow = typeof runnerTokens.$inferSelect;
 export type NewRunnerTokenRow = typeof runnerTokens.$inferInsert;
+export type ApiKeyRow = typeof apiKeys.$inferSelect;
+export type NewApiKeyRow = typeof apiKeys.$inferInsert;
 export type RunnerSettingsRow = typeof runnerSettings.$inferSelect;
 export type NewRunnerSettingsRow = typeof runnerSettings.$inferInsert;
 export type SkillPackageRow = typeof skillPackages.$inferSelect;

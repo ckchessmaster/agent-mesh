@@ -32,17 +32,45 @@ export {
 export {
   constantTimeEqual,
   createAuthVerifier,
+  isOpenAiApiPath,
   registerAuthHook,
   verifyRunnerSecret,
 } from './security/auth.js';
 export type {
   AuthConfigInput,
+  AuthenticatedApiKeyScope,
   AuthenticatedUser,
   AuthMethod,
   AuthVerifier,
   CreateAuthVerifierOptions,
   PublicAuthConfig,
 } from './security/auth.js';
+export {
+  ApiKeyConflictError,
+  DrizzleApiKeyStore,
+  InMemoryApiKeyStore,
+} from './security/api-key-store.js';
+export type {
+  ApiKeyDto,
+  ApiKeyStore,
+  CreateApiKeyOptions,
+  CreateApiKeyResult,
+  UpdateApiKeyOptions,
+} from './security/api-key-store.js';
+export {
+  computeAutoStartableProviderIds,
+  computeUnavailableStrataProviderReasons,
+  ensureStrataReady,
+  isModelInstalledOnInstance,
+  resolveStrataInstanceStatus,
+  STRATA_CONTROL_TIMEOUT_MS,
+} from './strata/strata-readiness.js';
+export type {
+  EnsureStrataReadyOptions,
+  EnsureStrataReadyResult,
+  StrataInstanceStatusView,
+  StrataInstanceTarget,
+} from './strata/strata-readiness.js';
 export {
   buildAttachmentStorageKey,
   buildAttachmentUrl,

@@ -87,6 +87,7 @@ describe('Postgres SQL migration runner', () => {
       '0027_companion_windows_and_labels.sql',
       '0028_runner_settings.sql',
       '0029_npx_skill_packages.sql',
+      '0030_api_keys.sql',
     ]);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "skill_packages"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "companion_files"'))).toBe(true);
@@ -252,6 +253,7 @@ describe('Postgres SQL migration runner', () => {
       '0027_companion_windows_and_labels.sql',
       '0028_runner_settings.sql',
       '0029_npx_skill_packages.sql',
+      '0030_api_keys.sql',
     ]);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "skill_packages"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "companion_files"'))).toBe(true);

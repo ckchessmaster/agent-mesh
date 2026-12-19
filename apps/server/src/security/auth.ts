@@ -1,9 +1,21 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { API_KEY_PREFIX } from '@agentmesh/shared';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import type { JWTPayload, JWTVerifyGetKey } from 'jose';
+import type { ApiKeyStore } from './api-key-store.js';
 
-export type AuthMethod = 'static_api_key' | 'oidc_jwt' | 'dev_bypass';
+export type AuthMethod = 'static_api_key' | 'oidc_jwt' | 'dev_bypass' | 'api_key';
+
+/** Scoping metadata attached to requests authenticated with an `am_...` API key. */
+export interface AuthenticatedApiKeyScope {
+  id: string;
+  name: string;
+  /** `null` = unrestricted; otherwise only these provider account ids may serve `/v1/*` requests. */
+  allowedProviderIds: string[] | null;
+  /** `null` = unrestricted; otherwise only these raw model ids may be requested via `/v1/*`. */
+  allowedModels: string[] | null;
+}
 
 export interface AuthenticatedUser {
   subject: string;
@@ -12,6 +24,8 @@ export interface AuthenticatedUser {
   name?: string;
   scopes?: string[];
   claims?: Record<string, unknown>;
+  /** Present only for `authMethod: 'api_key'` (external OpenAI-compatible keys). */
+  apiKey?: AuthenticatedApiKeyScope;
 }
 
 export interface PublicAuthConfig {
@@ -40,6 +54,12 @@ export interface CreateAuthVerifierOptions {
   publicPathPrefixes?: string[];
   /** Custom matcher for routes allowed to authenticate via `?token=` (defaults to SSE session stream and CLI login WS). */
   allowQueryToken?: (pathname: string) => boolean;
+  /**
+   * Optional external API key store (`am_...` keys). When set, keys authenticate
+   * requests to the OpenAI-compatible `/v1/*` surface via `Authorization: Bearer`
+   * or `X-Api-Key`; they are never accepted on other routes.
+   */
+  apiKeyStore?: Pick<ApiKeyStore, 'verifyKey' | 'recordUsage'>;
 }
 
 export interface AuthVerifier {
@@ -64,6 +84,11 @@ export const DEFAULT_PUBLIC_PATHS = [
   '/api/auth/config',
   '/ws/runner',
 ];
+
+/** True for the OpenAI-compatible external API surface (`/v1`, `/v1/...`). */
+export function isOpenAiApiPath(pathname: string): boolean {
+  return pathname === '/v1' || pathname.startsWith('/v1/');
+}
 
 const SSE_STREAM_PATH_REGEX = /^\/api\/sessions\/[^/]+\/stream$/;
 const BENCHMARK_STREAM_PATH_REGEX = /^\/api\/benchmarks\/runs\/[^/]+\/stream$/;
@@ -251,6 +276,35 @@ export function createAuthVerifier(
     };
   };
 
+  /**
+   * Verifies an external `am_...` API key. Only ever attempted for
+   * OpenAI-compatible `/v1/*` requests (see {@link isOpenAiApiPath}); returns
+   * `null` for non-`am_` candidates, unknown/disabled/revoked keys, or when
+   * no store is configured. Records `lastUsedAt` fire-and-forget on success.
+   */
+  const verifyApiKey = async (candidate: string): Promise<AuthenticatedUser | null> => {
+    const apiKeyStore = options.apiKeyStore;
+    if (!apiKeyStore) return null;
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith(API_KEY_PREFIX)) return null;
+    const apiKey = await apiKeyStore.verifyKey(trimmed);
+    if (!apiKey) return null;
+    void apiKeyStore.recordUsage(apiKey.id).catch(() => {
+      // best-effort telemetry; never fail the request over it
+    });
+    return {
+      subject: `api-key:${apiKey.id}`,
+      authMethod: 'api_key',
+      name: apiKey.name,
+      apiKey: {
+        id: apiKey.id,
+        name: apiKey.name,
+        allowedProviderIds: apiKey.allowedProviderIds ? [...apiKey.allowedProviderIds] : null,
+        allowedModels: apiKey.allowedModels ? [...apiKey.allowedModels] : null,
+      },
+    };
+  };
+
   const verifyOidcJwt = async (token: string): Promise<AuthenticatedUser | null> => {
     if (!oidcIssuer) return null;
     try {
@@ -304,23 +358,37 @@ export function createAuthVerifier(
       };
     }
 
-    // 1. Check X-Api-Key header (static API key only)
+    const pathname = getPathname(request.url);
+    // External `am_...` API keys authenticate the OpenAI-compatible surface
+    // only; they are never accepted on admin/control-plane routes.
+    const isOpenAiPath = isOpenAiApiPath(pathname);
+
+    // 1. Check X-Api-Key header (external API key on /v1/*, then static API key)
     const apiKeyHeader = request.headers['x-api-key'];
     if (typeof apiKeyHeader === 'string' && apiKeyHeader.trim().length > 0) {
-      return verifyStaticKey(apiKeyHeader.trim());
+      const trimmedHeader = apiKeyHeader.trim();
+      if (isOpenAiPath) {
+        const apiKeyUser = await verifyApiKey(trimmedHeader);
+        if (apiKeyUser) return apiKeyUser;
+      }
+      return verifyStaticKey(trimmedHeader);
     }
 
-    // 2. Check Authorization: Bearer <token> (static API key OR OIDC JWT)
+    // 2. Check Authorization: Bearer <token> (external API key on /v1/*,
+    //    then static API key OR OIDC JWT)
     const authHeader = request.headers.authorization;
     const bearer = extractBearerToken(
       typeof authHeader === 'string' ? authHeader : undefined,
     );
     if (bearer) {
+      if (isOpenAiPath) {
+        const apiKeyUser = await verifyApiKey(bearer);
+        if (apiKeyUser) return apiKeyUser;
+      }
       return verifyToken(bearer);
     }
 
     // 3. Query token fallback ONLY on permitted SSE stream and WebSocket endpoints
-    const pathname = getPathname(request.url);
     if (allowQueryToken(pathname)) {
       const queryToken = extractQueryToken(request);
       if (queryToken) {
@@ -369,6 +437,17 @@ export function registerAuthHook(app: FastifyInstance, verifier: AuthVerifier): 
 
     const user = await verifier.verifyRequest(request);
     if (!user) {
+      // OpenAI-compatible clients expect the `{"error": {...}}` envelope.
+      if (isOpenAiApiPath(getPathname(request.url))) {
+        return reply.code(401).send({
+          error: {
+            message:
+              'Invalid authentication credentials. Provide an AgentMesh API key (am_...) via "Authorization: Bearer <key>" or the "X-Api-Key" header.',
+            type: 'invalid_request_error',
+            code: 'invalid_api_key',
+          },
+        });
+      }
       return reply.code(401).send({
         error: 'unauthorized',
         message: 'Valid authentication credentials are required.',

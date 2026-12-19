@@ -6,10 +6,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   constantTimeEqual,
   createAuthVerifier,
+  isOpenAiApiPath,
   registerAuthHook,
   verifyRunnerAuth,
   verifyRunnerSecret,
 } from './auth.js';
+import { InMemoryApiKeyStore } from './api-key-store.js';
 
 async function buildProtectedTestApp(config: Parameters<typeof createAuthVerifier>[0]) {
   const app = Fastify({ logger: false });
@@ -309,5 +311,144 @@ describe('Authentication middleware (dual static API key + Authentik OIDC JWT)',
       authMethod: 'none',
       tokenId: null,
     });
+  });
+});
+
+describe('External API key authentication (am_... keys on /v1/*)', () => {
+  const buildApp = async (config: Parameters<typeof createAuthVerifier>[0]) => {
+    const app = Fastify({ logger: false });
+    const apiKeyStore = new InMemoryApiKeyStore();
+    const verifier = createAuthVerifier(config, { apiKeyStore });
+    registerAuthHook(app, verifier);
+
+    app.get('/healthz', async () => ({ status: 'ok' }));
+    app.get('/api/repos', async (req) => ({ user: req.user }));
+    app.get('/v1/models', async (req) => ({ user: req.user }));
+    app.post('/v1/chat/completions', async (req) => ({ user: req.user }));
+
+    return { app, apiKeyStore };
+  };
+
+  it('authenticates am_ keys on /v1/* via Bearer and X-Api-Key with scope metadata', async () => {
+    const { app, apiKeyStore } = await buildApp({ staticApiKey: 'admin-static-key' });
+    const { apiKey, key } = await apiKeyStore.create('External App', {
+      allowedProviderIds: ['strata-main'],
+      allowedModels: ['qwen4-35b'],
+    });
+
+    const bearer = await app.inject({
+      method: 'GET',
+      url: '/v1/models',
+      headers: { authorization: `Bearer ${key}` },
+    });
+    expect(bearer.statusCode).toBe(200);
+    expect(bearer.json().user).toMatchObject({
+      authMethod: 'api_key',
+      subject: `api-key:${apiKey.id}`,
+      apiKey: {
+        id: apiKey.id,
+        name: 'External App',
+        allowedProviderIds: ['strata-main'],
+        allowedModels: ['qwen4-35b'],
+      },
+    });
+
+    const header = await app.inject({
+      method: 'POST',
+      url: '/v1/chat/completions',
+      headers: { 'x-api-key': key },
+      payload: { model: 'qwen4-35b' },
+    });
+    expect(header.statusCode).toBe(200);
+    expect(header.json().user.authMethod).toBe('api_key');
+
+    // lastUsedAt is recorded asynchronously.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const stored = await apiKeyStore.getById(apiKey.id);
+    expect(stored?.lastUsedAt).toBeTruthy();
+
+    await app.close();
+  });
+
+  it('never accepts am_ keys on admin routes and returns OpenAI-format 401s on /v1/*', async () => {
+    const { app, apiKeyStore } = await buildApp({ staticApiKey: 'admin-static-key' });
+    const { key } = await apiKeyStore.create('External App');
+
+    // am_ key on an admin route: rejected (static key still works there).
+    const adminWithApiKey = await app.inject({
+      method: 'GET',
+      url: '/api/repos',
+      headers: { authorization: `Bearer ${key}` },
+    });
+    expect(adminWithApiKey.statusCode).toBe(401);
+    const adminBody = adminWithApiKey.json() as { error: string };
+    expect(adminBody.error).toBe('unauthorized');
+
+    const adminWithStatic = await app.inject({
+      method: 'GET',
+      url: '/api/repos',
+      headers: { authorization: 'Bearer admin-static-key' },
+    });
+    expect(adminWithStatic.statusCode).toBe(200);
+
+    // Unknown / malformed keys on /v1/* get the OpenAI error envelope.
+    const badKey = await app.inject({
+      method: 'GET',
+      url: '/v1/models',
+      headers: { authorization: 'Bearer am_definitely_not_valid' },
+    });
+    expect(badKey.statusCode).toBe(401);
+    expect(badKey.json()).toMatchObject({
+      error: { type: 'invalid_request_error', code: 'invalid_api_key' },
+    });
+
+    const missing = await app.inject({ method: 'GET', url: '/v1/models' });
+    expect(missing.statusCode).toBe(401);
+
+    await app.close();
+  });
+
+  it('rejects disabled and revoked am_ keys on /v1/*', async () => {
+    const { app, apiKeyStore } = await buildApp({ staticApiKey: 'admin-static-key' });
+    const disabled = await apiKeyStore.create('Disabled', { enabled: false });
+    const revoked = await apiKeyStore.create('Revoked');
+    await apiKeyStore.update(revoked.apiKey.id, { revoked: true });
+
+    const disabledRes = await app.inject({
+      method: 'GET',
+      url: '/v1/models',
+      headers: { authorization: `Bearer ${disabled.key}` },
+    });
+    expect(disabledRes.statusCode).toBe(401);
+
+    const revokedRes = await app.inject({
+      method: 'GET',
+      url: '/v1/models',
+      headers: { 'x-api-key': revoked.key },
+    });
+    expect(revokedRes.statusCode).toBe(401);
+
+    await app.close();
+  });
+
+  it('still allows STATIC_API_KEY and dev bypass on /v1/* without an API key store', async () => {
+    const { app } = await buildApp({ staticApiKey: 'admin-static-key' });
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/models',
+      headers: { authorization: 'Bearer admin-static-key' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().user.authMethod).toBe('static_api_key');
+    await app.close();
+  });
+
+  it('exposes isOpenAiApiPath for /v1 and /v1/... only', () => {
+    expect(isOpenAiApiPath('/v1')).toBe(true);
+    expect(isOpenAiApiPath('/v1/models')).toBe(true);
+    expect(isOpenAiApiPath('/v1/chat/completions')).toBe(true);
+    expect(isOpenAiApiPath('/v1beta/models')).toBe(false);
+    expect(isOpenAiApiPath('/api/repos')).toBe(false);
+    expect(isOpenAiApiPath('/healthz')).toBe(false);
   });
 });

@@ -37,6 +37,11 @@ import type {
 } from '@agentmesh/shared';
 import { createMemoryTurnToken } from '../memories/memory-token.js';
 import { createStrataProxyToken } from '../strata/strata-proxy-token.js';
+import {
+  computeAutoStartableProviderIds,
+  computeUnavailableStrataProviderReasons,
+  resolveStrataInstanceStatus,
+} from '../strata/strata-readiness.js';
 import type { MemoryStore } from '../memories/memory-store.js';
 import type { WebPushService } from '../notifications/webpush.js';
 import type { ProjectDto, ProjectStore } from '../projects/project-store.js';
@@ -1750,143 +1755,6 @@ export class SessionOrchestrator {
     const isCancelled = () =>
       runAbort.signal.aborted || this.cancelledTurnIds.has(work.turnId);
 
-    const resolveStrataInstanceStatus = (
-      provider: ProviderAccountDto,
-    ): {
-      runnerId: string;
-      hostname: string;
-      instanceId: string;
-      status: {
-        state: string;
-        installed: boolean;
-        autoStartEnabled: boolean;
-        preset: string | null;
-        modelId: string | null;
-        availableModels: string[];
-        installedModels: Array<{ id: string }>;
-      };
-    } | null => {
-      if (provider.kind !== 'strata') return null;
-      const runnerId = provider.strataRunnerId?.trim();
-      if (!runnerId) return null;
-      const instanceId = provider.strataInstanceId?.trim() || 'default';
-      const found = this.deps.runnerDispatcher.findStrataRunnerForInstance?.(runnerId, instanceId);
-      if (!found) return null;
-      const instance = (found.strataInstances ?? []).find((entry) => entry.instanceId === instanceId);
-      const status = instance ?? (instanceId === 'default' ? found.strata : null);
-      if (!status) return null;
-      return {
-        runnerId: found.runnerId,
-        hostname: found.hostname,
-        instanceId,
-        status: {
-          state: status.state,
-          installed: status.installed,
-          autoStartEnabled: status.autoStartEnabled,
-          preset: status.preset,
-          modelId: status.modelId ?? null,
-          availableModels: status.availableModels ?? [],
-          installedModels: status.installedModels ?? [],
-        },
-      };
-    };
-
-    const computeAutoStartableProviderIds = (
-      providerList: readonly ProviderAccountDto[],
-    ): Set<string> => {
-      const ids = new Set<string>();
-      const findRunner = this.deps.runnerDispatcher.findStrataRunnerForBaseUrl?.bind(
-        this.deps.runnerDispatcher,
-      );
-      for (const candidate of providerList) {
-        if (!candidate.enabled || candidate.healthState === 'disabled') {
-          continue;
-        }
-        let strata: { installed: boolean; autoStartEnabled: boolean; state: string } | null = null;
-        if (candidate.kind === 'strata') {
-          const resolved = resolveStrataInstanceStatus(candidate);
-          strata = resolved?.status ?? null;
-        } else if (candidate.baseUrl && findRunner) {
-          strata = findRunner(candidate.baseUrl)?.strata ?? null;
-        }
-        if (
-          strata?.installed &&
-          strata.autoStartEnabled &&
-          (strata.state === 'stopped' ||
-            strata.state === 'starting' ||
-            strata.state === 'unloaded')
-        ) {
-          ids.add(candidate.id);
-        }
-      }
-      return ids;
-    };
-
-    /**
-     * Strata providers whose target instance cannot serve inference right now
-     * (runner offline, Strata not installed, instance error/misconfigured, or
-     * stopped without auto-start). The router skips these with an explicit
-     * reason instead of dispatching a turn that would 502-loop; providers are
-     * NOT permanently disabled, so sleeping laptops and temporarily stopped
-     * instances recover automatically.
-     */
-    const computeUnavailableStrataProviderReasons = (
-      providerList: readonly ProviderAccountDto[],
-    ): Map<string, string> => {
-      const reasons = new Map<string, string>();
-      for (const candidate of providerList) {
-        if (!candidate.enabled || candidate.healthState === 'disabled') {
-          continue;
-        }
-        if (candidate.kind !== 'strata') {
-          continue;
-        }
-        const resolved = resolveStrataInstanceStatus(candidate);
-        if (!resolved) {
-          reasons.set(candidate.id, 'strata_runner_offline');
-          continue;
-        }
-        const status = resolved.status;
-        if (!status.installed) {
-          reasons.set(candidate.id, 'strata_not_installed');
-          continue;
-        }
-        if (status.state === 'error' || status.state === 'misconfigured') {
-          reasons.set(candidate.id, `strata_instance_${status.state}`);
-          continue;
-        }
-        if (status.state === 'running') {
-          continue;
-        }
-        // Transient lifecycle states cannot serve inference yet regardless of
-        // the auto-start setting; label them as such instead of implying
-        // auto-start is disabled.
-        const transientStates = new Set([
-          'bootstrapping',
-          'installing_model',
-          'switching_model',
-          'stopping',
-        ]);
-        if (transientStates.has(status.state)) {
-          reasons.set(candidate.id, `strata_${status.state}_in_progress`);
-          continue;
-        }
-        const autoStartableStates = new Set(['stopped', 'starting', 'unloaded']);
-        if (
-          !status.autoStartEnabled ||
-          !autoStartableStates.has(status.state)
-        ) {
-          reasons.set(
-            candidate.id,
-            !status.autoStartEnabled && autoStartableStates.has(status.state)
-              ? `strata_${status.state}_autostart_disabled`
-              : `strata_${status.state}_unavailable`,
-          );
-        }
-      }
-      return reasons;
-    };
-
     const excludeTargets: string[] = [];
     let failoverAttempt = 0;
     let lastAttemptProvider: ProviderAccountDto | null = null;
@@ -1932,7 +1800,7 @@ export class SessionOrchestrator {
       // checks evaluate against the latest provider configuration.
       this.providerConcurrency.syncLimits(providers);
 
-      const autoStartableProviderIds = computeAutoStartableProviderIds(providers);
+      const autoStartableProviderIds = computeAutoStartableProviderIds(this.deps.runnerDispatcher, providers);
       // Constrain tier-routed selection to harnesses the eligible runners can
       // actually execute (null = unconstrained: no matching runner or the
       // runner does not report capabilities). Pinned overrides bypass this.
@@ -1949,7 +1817,7 @@ export class SessionOrchestrator {
         dailyUsageMap,
         activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
         autoStartableProviderIds,
-        unavailableProviderReasons: computeUnavailableStrataProviderReasons(providers),
+        unavailableProviderReasons: computeUnavailableStrataProviderReasons(this.deps.runnerDispatcher, providers),
         availableHarnesses,
         now,
       });
@@ -2108,7 +1976,7 @@ export class SessionOrchestrator {
           ? this.deps.runnerDispatcher.findStrataRunnerForBaseUrl(provider.baseUrl)
           : null;
       const strataTarget =
-        provider.kind === 'strata' ? resolveStrataInstanceStatus(provider) : null;
+        provider.kind === 'strata' ? resolveStrataInstanceStatus(this.deps.runnerDispatcher, provider) : null;
       const strataAutoStartStatus = strataTarget?.status ?? matchedStrataRunner?.strata ?? null;
       const targetModel = (effectiveModel || provider.modelId || '').trim() || undefined;
       const installedMatch =
@@ -2214,8 +2082,8 @@ export class SessionOrchestrator {
               excludeTargets: nextExcludeTargets,
               dailyUsageMap,
               activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
-              autoStartableProviderIds: computeAutoStartableProviderIds(refreshedProviders),
-              unavailableProviderReasons: computeUnavailableStrataProviderReasons(refreshedProviders),
+              autoStartableProviderIds: computeAutoStartableProviderIds(this.deps.runnerDispatcher, refreshedProviders),
+              unavailableProviderReasons: computeUnavailableStrataProviderReasons(this.deps.runnerDispatcher, refreshedProviders),
               now: failureTime,
             });
             if (peekNext.selected || (!selection.pinnedProvider && !hasConfiguredFallback)) {
@@ -2290,8 +2158,8 @@ export class SessionOrchestrator {
             excludeTargets: nextExcludeTargets,
             dailyUsageMap,
             activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
-            autoStartableProviderIds: computeAutoStartableProviderIds(refreshedProviders),
-            unavailableProviderReasons: computeUnavailableStrataProviderReasons(refreshedProviders),
+            autoStartableProviderIds: computeAutoStartableProviderIds(this.deps.runnerDispatcher, refreshedProviders),
+            unavailableProviderReasons: computeUnavailableStrataProviderReasons(this.deps.runnerDispatcher, refreshedProviders),
             now: failureTime,
           });
           if (peekNext.selected || (!selection.pinnedProvider && !hasConfiguredFallback)) {
@@ -3325,8 +3193,8 @@ export class SessionOrchestrator {
           excludeTargets: nextExcludeTargets,
           dailyUsageMap,
           activeConcurrencyMap: this.providerConcurrency.getActiveCounts(),
-          autoStartableProviderIds: computeAutoStartableProviderIds(refreshedProviders),
-          unavailableProviderReasons: computeUnavailableStrataProviderReasons(refreshedProviders),
+          autoStartableProviderIds: computeAutoStartableProviderIds(this.deps.runnerDispatcher, refreshedProviders),
+          unavailableProviderReasons: computeUnavailableStrataProviderReasons(this.deps.runnerDispatcher, refreshedProviders),
           now: failureTime,
         });
 
