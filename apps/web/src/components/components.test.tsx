@@ -289,6 +289,49 @@ describe('UI component render checks', () => {
     expect(html).toContain('<strong>PWA</strong>');
   });
 
+  it('renders an always-visible copy control on user and assistant messages', () => {
+    const html = renderToStaticMarkup(
+      <ChatView
+        session={{ ...sampleSession, status: 'idle' }}
+        repo={sampleRepo}
+        reposCount={1}
+        messages={[
+          {
+            id: 'u1',
+            sessionId: 'sess-1',
+            role: 'user',
+            content: 'Fix the failing **typecheck**',
+            attachments: [],
+            providerId: null,
+            modelId: null,
+            toolEvents: [],
+            createdAt: '2026-12-01T15:00:00.000Z',
+          },
+          {
+            id: 'm1',
+            sessionId: 'sess-1',
+            role: 'assistant',
+            content: 'Fixed the typecheck.',
+            attachments: [],
+            providerId: null,
+            modelId: null,
+            turnDurationMs: 5000,
+            createdAt: '2026-12-01T15:00:01.000Z',
+            toolEvents: [],
+          },
+        ]}
+        streamState={createInitialStreamState()}
+        loading={false}
+        onQuickPrompt={vi.fn()}
+        onOpenNewSession={vi.fn()}
+        onOpenNewRepo={vi.fn()}
+      />,
+    );
+
+    expect(html.match(/title="Copy message"/g)).toHaveLength(2);
+    expect(html.match(/aria-label="Copy message"/g)).toHaveLength(2);
+  });
+
   it('consolidates duplicate started/completed persisted toolEvents into collapsible ActivityBlock and resolves friendly provider names', () => {
     const uuidProviderId = '55d4f105-9826-4c3b-a09d-1234567890ab';
     const html = renderToStaticMarkup(

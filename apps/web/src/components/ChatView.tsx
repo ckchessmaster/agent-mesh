@@ -12,7 +12,9 @@ import {
   ArrowRightLeft,
   Bot,
   Brain,
+  Check,
   CheckCircle2,
+  Copy,
   ChevronDown,
   ChevronRight,
   Eye,
@@ -702,6 +704,36 @@ export function ActivityBlock({
   );
 }
 
+function MessageCopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // clipboard unavailable
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={() => void handleCopy()}
+      className="inline-flex shrink-0 items-center rounded-md p-0.5 transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-secondary)]"
+      title="Copy message"
+      aria-label="Copy message"
+    >
+      {copied ? (
+        <Check className="h-3 w-3 text-emerald-700 dark:text-emerald-400" />
+      ) : (
+        <Copy className="h-3 w-3" />
+      )}
+    </button>
+  );
+}
+
 function NoticePill({ notice }: { notice: LiveNotice }) {
   const isFailover = notice.kind === 'failover';
   const isRecovered = notice.kind === 'session_recovered';
@@ -968,6 +1000,7 @@ export function ChatView({
                   <div className="mt-1 flex items-center justify-end gap-1.5 pr-1 text-[10px] text-[var(--text-muted)]">
                     <User className="h-3 w-3" />
                     <span>{formatRelativeTime(msg.createdAt)}</span>
+                    <MessageCopyButton text={msg.content} />
                   </div>
                 </div>
               </div>
@@ -994,6 +1027,7 @@ export function ChatView({
                     </span>
                   )}
                   <span>{formatRelativeTime(msg.createdAt)}</span>
+                  <MessageCopyButton text={msg.content} />
                 </div>
 
                 <ActivityBlock
