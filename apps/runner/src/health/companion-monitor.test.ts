@@ -568,7 +568,7 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
   });
 
   it('invokes onCommandProbeComplete after companion command health probes', async () => {
-    const probed: string[] = [];
+    const probed: Array<{ binary: string; authFailure: boolean | undefined }> = [];
     const monitor = new CompanionMonitor({
       runnerId: 'runner-probe-hook',
       intervalMs: 60_000,
@@ -583,8 +583,8 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
         timedOut: false,
         aborted: false,
       }),
-      onCommandProbeComplete: (binary) => {
-        probed.push(binary);
+      onCommandProbeComplete: (binary, probe) => {
+        probed.push({ binary, authFailure: probe?.authFailure });
       },
       sendReport: (msg) => {
         RunnerToServerMessageSchema.parse(msg);
@@ -603,7 +603,46 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
 
     const reports = await monitor.probeOnce();
     expect(reports).toHaveLength(1);
-    expect(probed).toEqual(['aip']);
+    expect(probed).toEqual([{ binary: 'aip', authFailure: undefined }]);
+  });
+
+  it('passes authFailure through onCommandProbeComplete when the backend refuses companion credentials', async () => {
+    const probed: Array<{ binary: string; authFailure: boolean | undefined }> = [];
+    const monitor = new CompanionMonitor({
+      runnerId: 'runner-probe-auth-refusal',
+      intervalMs: 60_000,
+      probeTimeoutMs: 1_500,
+      probeOnStart: false,
+      detectCapabilities: async () => [],
+      getAllowedWrapperBinaries: () => ['aip'],
+      execImpl: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'aip: credential identity request refused by token endpoint',
+        timedOut: false,
+        aborted: false,
+      }),
+      onCommandProbeComplete: (binary, probe) => {
+        probed.push({ binary, authFailure: probe?.authFailure });
+      },
+      sendReport: (msg) => {
+        RunnerToServerMessageSchema.parse(msg);
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    monitor.setProviderTargets([
+      {
+        accountId: 'prov-aip-refused',
+        name: 'AIP',
+        harness: 'codex',
+        healthCheckCommand: ['aip', 'status'],
+      },
+    ]);
+
+    const reports = await monitor.probeOnce();
+    expect(reports).toHaveLength(1);
+    expect(probed).toEqual([{ binary: 'aip', authFailure: true }]);
   });
 
   it('uses resolveCompanionVaultKeys to inject XDG_CONFIG_HOME from UUID-keyed companion vault bundle', async () => {

@@ -95,12 +95,25 @@ export function createRunnerRuntime(
       daemonRef?.getEffectiveAllowedWrapperBinaries() ?? config.allowedWrapperBinaries,
     resolveCompanionVaultKeys: (binary) =>
       daemonRef?.resolveCompanionVaultKeys(binary) ?? [binary],
-    onCommandProbeComplete: (binary) =>
-      daemonRef
+    onCommandProbeComplete: (binary, probe) => {
+      if (probe?.authFailure) {
+        // The backend rejected the companion's credentials (e.g. aip's
+        // `credential identity request refused` after its OAuth refresh token
+        // was rotated on another runner). The CLI may have rewritten its local
+        // vault to a revoked/degraded state — rehashing and fanning that out
+        // as a "rotation" would clobber the still-valid token on every peer
+        // and force a fresh login everywhere.
+        options.logger?.warn?.(
+          `[runner] Skipping companion auth bundle refresh after probe (${binary}): backend rejected credentials (authFailure)`,
+        );
+        return undefined;
+      }
+      return daemonRef
         ? daemonRef.refreshAppliedCompanionBundles(
             daemonRef.resolveCompanionVaultKeys(binary),
           )
-        : undefined,
+        : undefined;
+    },
     probeOnStart: false,
     sendReport: (message) => {
       return daemonRef?.wsClient.send(message) ?? false;
