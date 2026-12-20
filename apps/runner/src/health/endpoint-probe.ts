@@ -13,6 +13,14 @@ export interface CustomEndpointProbeResult {
   healthState: ProviderHealthState;
   httpStatus: number | null;
   cooldownSeconds?: number;
+  /**
+   * True when the probe output shows the backend rejected the companion's
+   * credentials (e.g. `aip: credential identity request refused` after the
+   * shared OAuth refresh token was rotated on another runner). The CLI may
+   * have rewritten its local credential store to a revoked/degraded state —
+   * callers must not fan that state out to peer runners as a "rotation".
+   */
+  authFailure?: boolean;
   detail: string;
   probedUrl: string;
   checkedAt: string;
@@ -205,6 +213,16 @@ const COMMAND_AUTH_ERROR_RE =
   /\b(not\s+logged\s+in|not\s+authenticated|sign\s+in|login\s+required|unauthorized|401|403|expired\s+token|token\s+expired|run\s+[^\n]*\s+login|re-?authentication\s+required|authentication\s+required|credential\s+unsafe\s+or\s+unavailable\s+storage)\b/i;
 const COMMAND_TRANSPORT_ERROR_RE =
   /\b(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ETIMEDOUT|ENOTFOUND|connection\s+(?:refused|failed|reset|closed|timed\s+out|error)|error\s+sending\s+request|service\s+unavailable|timed\s+out|unreachable|502|503|504)\b/i;
+/**
+ * Backend-side credential rejections that fall outside COMMAND_AUTH_ERROR_RE
+ * (e.g. aip's `credential identity request refused` when a rotated or revoked
+ * OAuth refresh token is presented). These are authentication failures rather
+ * than transport failures: the companion CLI may have rewritten its local
+ * credential store to a revoked/degraded state, and fanning that state out to
+ * peer runners would clobber tokens that may still be valid.
+ */
+const COMMAND_AUTH_REFUSAL_RE =
+  /\b(identity\s+request\s+refused|credential\s+(?:revoked|invalid|expired|rejected|refused)|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused)|token\s+(?:revoked|rejected|refused)|session\s+(?:expired|invalid|revoked))\b/i;
 
 function isBinaryAllowed(binary: string, allowedBinaries?: readonly string[]): boolean {
   if (!allowedBinaries || allowedBinaries.length === 0) {
@@ -346,6 +364,7 @@ export async function probeCompanionHealthCommand(
         reachable: true,
         healthState: 'degraded',
         httpStatus: 401,
+        authFailure: true,
         detail: `Companion authentication required (${cmdLabel}): ${summaryLine}`,
         probedUrl: cmdLabel,
         checkedAt: doneAt,
@@ -357,6 +376,7 @@ export async function probeCompanionHealthCommand(
       healthState: 'cooldown',
       httpStatus: 503,
       cooldownSeconds: 45,
+      ...(COMMAND_AUTH_REFUSAL_RE.test(combined) ? { authFailure: true } : {}),
       detail: `Companion health check failed (${cmdLabel}): ${summaryLine}`,
       probedUrl: cmdLabel,
       checkedAt: doneAt,

@@ -75,8 +75,14 @@ export interface CompanionMonitorOptions {
    * Called after a companion command health probe (e.g. `aip status`) completes.
    * The probe may rotate OAuth credentials in the local vault dir, so the daemon
    * uses this to rehash applied companion bundles and push refreshes to peers.
+   * When `probe.authFailure` is set, the backend rejected the companion's
+   * credentials and the local vault may have been rewritten to a revoked state —
+   * callers should not fan that state out as a rotation.
    */
-  onCommandProbeComplete?: (companionBinary: string) => void | Promise<void>;
+  onCommandProbeComplete?: (
+    companionBinary: string,
+    probe: CustomEndpointProbeResult,
+  ) => void | Promise<void>;
   /** Injectable command runner for testing command health probes. */
   execImpl?: typeof execInProcessGroup;
   /** Runner state root for companion auth vault env resolution. */
@@ -228,7 +234,10 @@ export class CompanionMonitor {
   private readonly fetchImpl?: typeof fetch;
   private readonly getAllowedWrapperBinaries?: () => readonly string[];
   private readonly resolveCompanionVaultKeys?: (binary: string) => readonly string[];
-  private readonly onCommandProbeComplete?: (companionBinary: string) => void | Promise<void>;
+  private readonly onCommandProbeComplete?: (
+    companionBinary: string,
+    probe: CustomEndpointProbeResult,
+  ) => void | Promise<void>;
   private readonly execImpl?: typeof execInProcessGroup;
   private readonly stateRoot?: string;
   private readonly baseEnv: NodeJS.ProcessEnv;
@@ -502,7 +511,9 @@ export class CompanionMonitor {
             // dir; let the daemon rehash applied companion bundles and push
             // refreshes to peer runners. Never let this break health probing.
             if (this.onCommandProbeComplete && companionKey) {
-              void Promise.resolve(this.onCommandProbeComplete(companionKey)).catch((err) => {
+              void Promise.resolve(
+                this.onCommandProbeComplete(companionKey, result),
+              ).catch((err) => {
                 this.logger.warn('Companion auth refresh after probe failed', {
                   companion: companionKey,
                   error: err instanceof Error ? err.message : String(err),
