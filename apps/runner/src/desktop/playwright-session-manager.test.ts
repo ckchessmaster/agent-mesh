@@ -95,10 +95,42 @@ describe('PlaywrightSessionManager', () => {
     const { manager, spawnCalls } = makeManager({
       headless: true,
       playwrightMcpCommand: '/opt/pw/run-mcp --x',
+      allocatePortImpl: async () => 4321,
     });
     await manager.ensureSession('sess-h');
     expect(spawnCalls[0]!.command).toBe('/opt/pw/run-mcp');
-    expect(spawnCalls[0]!.args).toEqual(['--x', '--user-data-dir', '/state/browser-profiles/sess-h', '--headless']);
+    expect(spawnCalls[0]!.args).toEqual([
+      '--x',
+      '--user-data-dir',
+      '/state/browser-profiles/sess-h',
+      '--host',
+      '127.0.0.1',
+      '--port',
+      '4321',
+      '--headless',
+    ]);
+  });
+
+  it('launches @playwright/mcp in HTTP mode bound to the allocated loopback port', async () => {
+    // Regression: without --port/--host, @playwright/mcp runs as a stdio
+    // subprocess, never binds the allocated port, and readiness always fails.
+    const { manager, spawnCalls } = makeManager({ allocatePortImpl: async () => 43210 });
+    const first = await manager.ensureSession('sess-port');
+    expect(first.url).toBe('http://127.0.0.1:43210/mcp');
+    const args = spawnCalls[0]!.args;
+    expect(args).toContain('--port');
+    expect(args[args.indexOf('--port') + 1]).toBe('43210');
+    expect(args).toContain('--host');
+    expect(args[args.indexOf('--host') + 1]).toBe('127.0.0.1');
+  });
+
+  it('always passes the allocated port to the launch spec (URL and args agree)', async () => {
+    const { manager, spawnCalls } = makeManager();
+    const first = await manager.ensureSession('sess-port-agree');
+    const args = spawnCalls[0]!.args;
+    expect(args).toContain('--port');
+    const portArg = args[args.indexOf('--port') + 1];
+    expect(first.url).toBe(`http://127.0.0.1:${portArg}/mcp`);
   });
 
   it('respawns cleanly when the persistent server crashes between turns', async () => {
@@ -129,6 +161,61 @@ describe('PlaywrightSessionManager', () => {
     // Idempotent: closing an unknown session is a no-op.
     await expect(manager.closeSession('sess-close')).resolves.toBeUndefined();
     await expect(manager.closeSession('never-existed')).resolves.toBeUndefined();
+  });
+
+  it('concurrent closeSession calls kill the process tree exactly once', async () => {
+    const { manager, children, killCalls } = makeManager();
+    await manager.ensureSession('sess-dup-close');
+    await Promise.all([
+      manager.closeSession('sess-dup-close'),
+      manager.closeSession('sess-dup-close'),
+    ]);
+    expect(killCalls).toHaveLength(1);
+    expect(killCalls[0]).toBe(children[0]);
+    expect(manager.listSessions()).toHaveLength(0);
+  });
+
+  it('closeSession during an in-flight spawn tears the browser down once it registers', async () => {
+    let releaseProbe = false;
+    const { manager, children, killCalls } = makeManager({
+      readyTimeoutMs: 30_000,
+      probeImpl: async () => releaseProbe,
+    });
+    const ensure = manager.ensureSession('sess-close-race');
+    await vi.waitFor(() => {
+      expect(children).toHaveLength(1);
+    });
+    // Close arrives before the server became ready: nothing to kill yet, but
+    // the request must be honored as soon as the entry registers.
+    await manager.closeSession('sess-close-race');
+    expect(killCalls).toHaveLength(0);
+    expect(manager.listSessions()).toHaveLength(0);
+
+    releaseProbe = true;
+    const result = await ensure;
+    expect(result.reused).toBe(false);
+    // spawnSession awaits the teardown before resolving, so the kill has landed.
+    expect(killCalls).toHaveLength(1);
+    expect(killCalls[0]).toBe(children[0]);
+    expect(manager.listSessions()).toHaveLength(0);
+  });
+
+  it('disposeAll tears down a browser whose spawn is still in flight', async () => {
+    let releaseProbe = false;
+    const { manager, children, killCalls } = makeManager({
+      readyTimeoutMs: 30_000,
+      probeImpl: async () => releaseProbe,
+    });
+    const ensure = manager.ensureSession('sess-dispose-race');
+    await vi.waitFor(() => {
+      expect(children).toHaveLength(1);
+    });
+    const disposed = manager.disposeAll();
+    releaseProbe = true;
+    await disposed;
+    await ensure;
+    expect(killCalls).toHaveLength(1);
+    expect(manager.listSessions()).toHaveLength(0);
   });
 
   it('disposeAll tears down every live session', async () => {

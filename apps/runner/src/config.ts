@@ -145,7 +145,7 @@ export const RunnerEnvSchema = z.object({
   RUNNER_PLAYWRIGHT_HEADLESS: optionalBooleanFalseDefault,
   RUNNER_PLAYWRIGHT_MCP_COMMAND: optionalNonEmptyString,
   RUNNER_PLAYWRIGHT_IDLE_TIMEOUT_MS: z.preprocess(
-    (value) => (value === undefined || value === null || value === '' ? undefined : value),
+    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
     z.coerce.number().int().positive().optional(),
   ),
   RUNNER_DESKTOP_ALLOW_VISION_FALLBACK: optionalBooleanTrueDefault,

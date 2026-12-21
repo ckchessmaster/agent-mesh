@@ -62,7 +62,6 @@ interface PlaywrightSessionEntry {
   lastUsedAt: number;
   idleTimer: ReturnType<typeof setTimeout> | null;
   intentionalExit: boolean;
-  closing: Promise<void> | null;
 }
 
 export interface EnsurePlaywrightSessionResult {
@@ -125,6 +124,10 @@ export class PlaywrightSessionManager {
 
   private readonly sessions = new Map<string, PlaywrightSessionEntry>();
   private readonly pendingEnsures = new Map<string, Promise<EnsurePlaywrightSessionResult>>();
+  /** In-flight teardowns, so concurrent closeSession() calls join one kill. */
+  private readonly closingSessions = new Map<string, Promise<void>>();
+  /** Close requests that arrived while a spawn was still starting up. */
+  private readonly closeRequestsDuringSpawn = new Set<string>();
 
   constructor(options: PlaywrightSessionManagerOptions) {
     this.stateRoot = options.stateRoot;
@@ -177,18 +180,31 @@ export class PlaywrightSessionManager {
 
   /** Manually tears down the persistent browser for a session (RPC / API). */
   async closeSession(sessionId: string): Promise<void> {
+    const inFlight = this.closingSessions.get(sessionId);
+    if (inFlight) {
+      await inFlight.catch(() => undefined);
+      return;
+    }
     const entry = this.sessions.get(sessionId);
-    if (!entry) return;
-    if (entry.closing) {
-      await entry.closing.catch(() => undefined);
+    if (!entry) {
+      // A spawn may still be starting up; remember the request so
+      // spawnSession tears the browser down as soon as it registers.
+      if (this.pendingEnsures.has(sessionId)) {
+        this.closeRequestsDuringSpawn.add(sessionId);
+      }
       return;
     }
     entry.intentionalExit = true;
-    this.forgetEntry(entry);
-    entry.closing = this.killImpl(entry.child, { graceMs: 3_000 })
+    const closing = this.killImpl(entry.child, { graceMs: 3_000 })
       .catch(() => undefined)
       .then(() => undefined);
-    await entry.closing;
+    this.closingSessions.set(sessionId, closing);
+    this.forgetEntry(entry);
+    try {
+      await closing;
+    } finally {
+      this.closingSessions.delete(sessionId);
+    }
     this.logger?.info?.(
       `[runner] Closed persistent Playwright browser session=${sessionId} port=${entry.port}`,
     );
@@ -196,6 +212,15 @@ export class PlaywrightSessionManager {
 
   /** Tears down every live persistent browser (runner shutdown). */
   async disposeAll(): Promise<void> {
+    // Include sessions whose spawn is still in flight so shutdown does not
+    // leave a browser running that was requested to close (or never wanted).
+    const pendingIds = Array.from(this.pendingEnsures.keys());
+    for (const sessionId of pendingIds) {
+      this.closeRequestsDuringSpawn.add(sessionId);
+    }
+    await Promise.allSettled(
+      pendingIds.map((sessionId) => this.pendingEnsures.get(sessionId) ?? Promise.resolve()),
+    );
     const sessionIds = Array.from(this.sessions.keys());
     await Promise.allSettled(sessionIds.map((sessionId) => this.closeSession(sessionId)));
   }
@@ -222,7 +247,7 @@ export class PlaywrightSessionManager {
     const port = await this.allocatePortImpl();
     const url = `http://127.0.0.1:${port}/mcp`;
 
-    const { command, args } = this.buildLaunchSpec(profileDir);
+    const { command, args } = this.buildLaunchSpec(profileDir, port);
     const child = this.spawnImpl(command, args, {
       cwd: undefined,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -239,7 +264,6 @@ export class PlaywrightSessionManager {
       lastUsedAt: this.nowImpl(),
       idleTimer: null,
       intentionalExit: false,
-      closing: null,
     };
 
     if (child.stderr) {
@@ -275,6 +299,8 @@ export class PlaywrightSessionManager {
     try {
       await this.waitForReady(entry);
     } catch (err) {
+      // No entry will register, so drop any close request recorded meanwhile.
+      this.closeRequestsDuringSpawn.delete(sessionId);
       entry.intentionalExit = true;
       await this.killImpl(entry.child, { graceMs: 1_000 }).catch(() => undefined);
       const msg = err instanceof Error ? err.message : String(err);
@@ -288,11 +314,35 @@ export class PlaywrightSessionManager {
     this.logger?.info?.(
       `[runner] Persistent Playwright browser ready session=${sessionId} url=${url} profile=${profileDir}`,
     );
+    if (this.closeRequestsDuringSpawn.delete(sessionId)) {
+      // A close (RPC / API / shutdown) arrived while this server was starting;
+      // honor it now instead of leaving an unrequested browser alive.
+      await this.closeSession(sessionId);
+    }
     return { url, reused: false };
   }
 
-  private buildLaunchSpec(profileDir: string): { command: string; args: string[] } {
-    const pwArgs = ['--user-data-dir', profileDir, ...(this.headless ? ['--headless'] : [])];
+  /**
+   * Builds the `@playwright/mcp` launch spec for an allocated port. `--port`
+   * is what switches `@playwright/mcp` into HTTP transport mode (without it
+   * the server runs as a stdio subprocess and never binds the port, so the
+   * readiness probe can never succeed); `--host 127.0.0.1` pins the bind to
+   * IPv4 loopback so the probe target and the MCP URL hostname always match
+   * and the browser is never reachable off-box.
+   */
+  private buildLaunchSpec(
+    profileDir: string,
+    port: number,
+  ): { command: string; args: string[] } {
+    const pwArgs = [
+      '--user-data-dir',
+      profileDir,
+      '--host',
+      '127.0.0.1',
+      '--port',
+      String(port),
+      ...(this.headless ? ['--headless'] : []),
+    ];
     if (this.playwrightMcpCommand) {
       const parts = this.playwrightMcpCommand.split(/\s+/).filter(Boolean);
       const [cmd, ...prefixArgs] = parts;
