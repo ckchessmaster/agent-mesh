@@ -36,7 +36,7 @@ import { CustomSkillModal } from './CustomSkillModal';
 import { InstallNpxSkillModal } from './InstallNpxSkillModal';
 import { FleetView } from './FleetView';
 import { MarkdownContent } from './MarkdownContent';
-import { MemoriesView } from './MemoriesView';
+import { MemoryTagFilterStrip, MemoryTagPills, MemoriesView, sortTagsByFrequency } from './MemoriesView';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 import { NewSessionModal } from './NewSessionModal';
 import { ProjectDashboard } from './ProjectDashboard';
@@ -4286,6 +4286,100 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     expect(routingHtml).toMatch(
       /^<div class="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain/,
     );
+  });
+
+  it('sorts memory tags by cross-list frequency with insertion-order tiebreak', () => {
+    const frequency = new Map([
+      ['gamma', 5],
+      ['epsilon', 4],
+      ['alpha', 1],
+    ]);
+    expect(sortTagsByFrequency(['alpha', 'beta', 'gamma', 'delta', 'epsilon'], frequency)).toEqual([
+      'gamma',
+      'epsilon',
+      'alpha',
+      'beta',
+      'delta',
+    ]);
+  });
+
+  it('caps card tag pills at 3 behind a +N pill and reveals all when expanded', () => {
+    const tags = ['alpha', 'beta', 'gamma', 'delta', 'epsilon'];
+    const frequency = new Map([
+      ['gamma', 5],
+      ['epsilon', 4],
+      ['alpha', 1],
+    ]);
+    const collapsed = renderToStaticMarkup(
+      <MemoryTagPills
+        tags={tags}
+        frequency={frequency}
+        expanded={false}
+        activeTag={null}
+        onSelectTag={() => {}}
+        onOverflowClick={() => {}}
+      />,
+    );
+    // Most frequent tag first; only the top 3 pills render, the rest collapse behind +2.
+    expect(collapsed.indexOf('>gamma<')).toBeLessThan(collapsed.indexOf('>epsilon<'));
+    expect(collapsed).toContain('>alpha<');
+    expect(collapsed).toContain('+2');
+    expect(collapsed).not.toContain('>beta<');
+    expect(collapsed).not.toContain('>delta<');
+
+    const expanded = renderToStaticMarkup(
+      <MemoryTagPills
+        tags={tags}
+        frequency={frequency}
+        expanded
+        activeTag={null}
+        onSelectTag={() => {}}
+        onOverflowClick={() => {}}
+      />,
+    );
+    for (const tag of tags) expect(expanded).toContain(`>${tag}<`);
+    expect(expanded).not.toContain('+2');
+  });
+
+  it('caps the tag filter strip at the top 10 with a more toggle and keeps the active tag visible', () => {
+    const knownTags = Array.from({ length: 12 }, (_, i) => `tag-${String(i + 1).padStart(2, '0')}`);
+    const collapsed = renderToStaticMarkup(
+      <MemoryTagFilterStrip
+        knownTags={knownTags}
+        activeTag={null}
+        showAll={false}
+        onSelectTag={() => {}}
+        onToggleShowAll={() => {}}
+      />,
+    );
+    expect(collapsed).toContain('>tag-10<');
+    expect(collapsed).not.toContain('>tag-11<');
+    expect(collapsed).toContain('more ▾ (2)');
+
+    const expandedStrip = renderToStaticMarkup(
+      <MemoryTagFilterStrip
+        knownTags={knownTags}
+        activeTag={null}
+        showAll
+        onSelectTag={() => {}}
+        onToggleShowAll={() => {}}
+      />,
+    );
+    expect(expandedStrip).toContain('>tag-12<');
+    expect(expandedStrip).toContain('less ▴');
+
+    // An active filter outside the top 10 stays visible so the selection is never hidden.
+    const withActive = renderToStaticMarkup(
+      <MemoryTagFilterStrip
+        knownTags={knownTags}
+        activeTag="tag-12"
+        showAll={false}
+        onSelectTag={() => {}}
+        onToggleShowAll={() => {}}
+      />,
+    );
+    expect(withActive).toContain('>tag-12<');
+    expect(withActive).toContain('>tag-10<');
   });
 
   it('renders bootingRunners startup progress cards in RunnersPanel and multi-runner selector in RoutingConsole', () => {

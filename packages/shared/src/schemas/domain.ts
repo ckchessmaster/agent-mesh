@@ -1306,13 +1306,16 @@ export type MemorySource = z.infer<typeof MemorySourceSchema>;
 export const MEMORY_TITLE_MAX_LENGTH = 200;
 export const MEMORY_CONTENT_MAX_LENGTH = 32_000;
 export const MEMORY_TAG_MAX_LENGTH = 48;
+/** Hard validation cap: inputs above this are rejected by Zod (keeps legacy rows parseable). */
 export const MEMORY_TAGS_MAX_COUNT = 16;
+/** Soft guidance cap: writes are silently truncated to this many tags (after normalize/dedupe). */
+export const MEMORY_TAGS_SOFT_CAP = 6;
 
 const MemoryTagsSchema = z
   .array(z.string().trim().min(1).max(MEMORY_TAG_MAX_LENGTH))
   .max(MEMORY_TAGS_MAX_COUNT);
 
-/** Normalizes a raw tag list: trims, drops empties, lowercases, de-duplicates, and caps the count. */
+/** Normalizes a raw tag list: trims, drops empties, lowercases, de-duplicates, and truncates to the soft cap. */
 export function normalizeMemoryTags(
   tags: readonly (string | null | undefined)[] | null | undefined,
 ): string[] {
@@ -1325,7 +1328,7 @@ export function normalizeMemoryTags(
     if (!normalized || seen.has(normalized)) continue;
     seen.add(normalized);
     out.push(normalized.slice(0, MEMORY_TAG_MAX_LENGTH));
-    if (out.length >= MEMORY_TAGS_MAX_COUNT) break;
+    if (out.length >= MEMORY_TAGS_SOFT_CAP) break;
   }
   return out;
 }
