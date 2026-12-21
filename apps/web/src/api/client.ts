@@ -67,6 +67,7 @@ import type {
   ProjectDto,
   ProjectEnvVarDto,
   ProjectFileDto,
+  ProjectSecurityResponse,
   ProviderAccountDto,
   ProviderStatusResponse,
   PublicAuthConfig,
@@ -77,6 +78,8 @@ import type {
   RunnerLatestReleaseResponse,
   RunnerStartupStatus,
   RunnerTokenDto,
+  SecurityFindingDto,
+  SecurityScanDto,
   SendMessageResponse,
   SessionArtifactDto,
   SessionDetailResponse,
@@ -342,6 +345,55 @@ export class ApiClient {
     return this.request<void>(`/api/projects/${encodeURIComponent(id)}${qs}`, {
       method: 'DELETE',
     });
+  }
+
+  getProjectSecurity(
+    projectId: string,
+    filter?: {
+      repoId?: string;
+      category?: string;
+      severity?: string;
+      status?: string;
+    },
+  ): Promise<ProjectSecurityResponse> {
+    const params = new URLSearchParams();
+    if (filter?.repoId) params.set('repoId', filter.repoId);
+    if (filter?.category) params.set('category', filter.category);
+    if (filter?.severity) params.set('severity', filter.severity);
+    if (filter?.status) params.set('status', filter.status);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return this.request<ProjectSecurityResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/security${qs}`,
+    );
+  }
+
+  triggerProjectSecurityScan(projectId: string): Promise<{ scans: SecurityScanDto[] }> {
+    return this.request<{ scans: SecurityScanDto[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/scan`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+  }
+
+  async updateSecurityFindingStatus(
+    projectId: string,
+    findingId: string,
+    status: 'open' | 'ignored',
+  ): Promise<SecurityFindingDto> {
+    const res = await this.request<{ finding: SecurityFindingDto }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/findings/${encodeURIComponent(findingId)}`,
+      { method: 'PATCH', body: JSON.stringify({ status }) },
+    );
+    return res.finding;
+  }
+
+  fixSecurityFindings(
+    projectId: string,
+    findingIds: string[],
+  ): Promise<{ session: SessionDto; findings: SecurityFindingDto[] }> {
+    return this.request<{ session: SessionDto; findings: SecurityFindingDto[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/security/fix`,
+      { method: 'POST', body: JSON.stringify({ findingIds }) },
+    );
   }
 
   async linkRepoToProject(

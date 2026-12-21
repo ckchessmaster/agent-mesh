@@ -32,6 +32,7 @@ export interface ProjectDto {
   homelabNamespaces: string[];
   requiredLabels: string[];
   useWorktrees: boolean;
+  securityScanEnabled: boolean;
   pinned: boolean;
   archivedAt: string | null;
   createdAt: string;
@@ -94,6 +95,7 @@ export interface CreateProjectInput {
   homelabNamespaces?: string[];
   requiredLabels?: string[];
   useWorktrees?: boolean;
+  securityScanEnabled?: boolean;
   repoIds?: string[];
 }
 
@@ -109,6 +111,7 @@ export interface UpdateProjectInput {
   homelabNamespaces?: string[];
   requiredLabels?: string[];
   useWorktrees?: boolean;
+  securityScanEnabled?: boolean;
   pinned?: boolean;
   archivedAt?: string | null;
 }
@@ -215,6 +218,7 @@ function projectRowToDto(row: ProjectRow): ProjectDto {
     homelabNamespaces: row.homelabNamespaces ?? [],
     requiredLabels: normalizeProjectLabels(row.requiredLabels),
     useWorktrees: row.useWorktrees ?? true,
+    securityScanEnabled: row.securityScanEnabled ?? false,
     pinned: row.pinned,
     archivedAt: row.archivedAt ? row.archivedAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
@@ -353,6 +357,7 @@ export class DrizzleProjectStore implements ProjectStore {
           homelabNamespaces: input.homelabNamespaces ?? [],
           requiredLabels: normalizeProjectLabels(input.requiredLabels),
           useWorktrees: input.useWorktrees ?? true,
+          securityScanEnabled: input.securityScanEnabled ?? false,
           pinned: false,
           archivedAt: null,
           createdAt: now,
@@ -399,6 +404,9 @@ export class DrizzleProjectStore implements ProjectStore {
       patch.requiredLabels = normalizeProjectLabels(input.requiredLabels);
     }
     if (input.useWorktrees !== undefined) patch.useWorktrees = input.useWorktrees;
+    if (input.securityScanEnabled !== undefined) {
+      patch.securityScanEnabled = input.securityScanEnabled;
+    }
     if (input.pinned !== undefined) patch.pinned = input.pinned;
     if (input.archivedAt !== undefined) {
       patch.archivedAt = input.archivedAt ? new Date(input.archivedAt) : null;
@@ -748,6 +756,7 @@ export class InMemoryProjectStore implements ProjectStore {
       homelabNamespaces: input.homelabNamespaces ? [...input.homelabNamespaces] : [],
       requiredLabels: normalizeProjectLabels(input.requiredLabels),
       useWorktrees: input.useWorktrees ?? true,
+      securityScanEnabled: input.securityScanEnabled ?? false,
       pinned: false,
       archivedAt: null,
       createdAt: now,
@@ -806,6 +815,10 @@ export class InMemoryProjectStore implements ProjectStore {
           : existing.requiredLabels,
       useWorktrees:
         input.useWorktrees !== undefined ? input.useWorktrees : existing.useWorktrees,
+      securityScanEnabled:
+        input.securityScanEnabled !== undefined
+          ? input.securityScanEnabled
+          : existing.securityScanEnabled,
       pinned: input.pinned !== undefined ? input.pinned : existing.pinned,
       archivedAt: input.archivedAt !== undefined ? input.archivedAt : existing.archivedAt,
       updatedAt: new Date().toISOString(),

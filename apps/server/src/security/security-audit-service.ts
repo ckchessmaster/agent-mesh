@@ -1,0 +1,377 @@
+import type {
+  RunnerSecurityScanResultMessage,
+  SecurityFinding,
+  SecurityScan,
+  SecuritySummary,
+  SecurityTriggerType,
+} from '@agentmesh/shared';
+import type { ProjectStore } from '../projects/project-store.js';
+import type { RepoStore } from '../repos/repo-service.js';
+import type { RunnerHub } from '../runner/runner-hub.js';
+import type { SessionDto } from '../sessions/session-store.js';
+import type { SessionOrchestrator } from '../sessions/session-orchestrator.js';
+import { parseSarifReport } from './sarif-parser.js';
+import type { SecurityAuditStore } from './security-audit-store.js';
+
+const ONE_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_SCHEDULER_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+
+export class SecurityScanError extends Error {
+  constructor(
+    message: string,
+    public readonly statusCode: number = 400,
+    public readonly code: string = 'security_scan_error',
+  ) {
+    super(message);
+    this.name = 'SecurityScanError';
+  }
+}
+
+export interface SecurityAuditServiceDeps {
+  securityStore: SecurityAuditStore;
+  projectStore: ProjectStore;
+  repoStore: RepoStore;
+  runnerHub: RunnerHub;
+  orchestrator: SessionOrchestrator;
+  logger?: {
+    info?: (msg: string) => void;
+    warn?: (msg: string) => void;
+  };
+}
+
+export class SecurityAuditService {
+  private schedulerTimer: NodeJS.Timeout | null = null;
+  private schedulerRunning = false;
+
+  constructor(private readonly deps: SecurityAuditServiceDeps) {}
+
+  startWeeklyScheduler(intervalMs = DEFAULT_SCHEDULER_INTERVAL_MS): void {
+    if (this.schedulerTimer) return;
+    this.schedulerTimer = setInterval(() => {
+      void this.runScheduledTick().catch((err) => {
+        this.deps.logger?.warn?.(
+          `[security-audit] Scheduled tick failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    }, intervalMs);
+    this.schedulerTimer.unref?.();
+  }
+
+  stopWeeklyScheduler(): void {
+    if (this.schedulerTimer) {
+      clearInterval(this.schedulerTimer);
+      this.schedulerTimer = null;
+    }
+  }
+
+  async runScheduledTick(nowMs = Date.now()): Promise<number> {
+    if (this.schedulerRunning) return 0;
+    this.schedulerRunning = true;
+    let triggered = 0;
+
+    try {
+      const projects = await this.deps.projectStore.list();
+      for (const project of projects) {
+        if (!project.securityScanEnabled || project.archivedAt) continue;
+
+        const latest = await this.deps.securityStore.getLatestScanByProject(project.id);
+        if (latest) {
+          if (latest.status === 'queued' || latest.status === 'running') continue;
+          const refTime = Date.parse(latest.completedAt ?? latest.createdAt);
+          if (Number.isFinite(refTime) && nowMs - refTime < ONE_WEEK_MS) {
+            continue;
+          }
+        }
+
+        const repoIds = await this.deps.projectStore.listLinkedRepoIds(project.id);
+        if (repoIds.length === 0) continue;
+        if (!this.deps.runnerHub.hasTrivyRunner(project.requiredLabels)) continue;
+
+        await this.triggerProjectScan(project.id, 'scheduled');
+        triggered += 1;
+      }
+      return triggered;
+    } finally {
+      this.schedulerRunning = false;
+    }
+  }
+
+  async triggerProjectScan(
+    projectId: string,
+    triggerType: SecurityTriggerType = 'manual',
+    options?: { awaitCompletion?: boolean },
+  ): Promise<SecurityScan[]> {
+    const project = await this.deps.projectStore.getById(projectId);
+    if (!project) {
+      throw new SecurityScanError('Project not found', 404, 'not_found');
+    }
+
+    const repoLinks = await this.deps.projectStore.listRepoLinks(projectId);
+    if (repoLinks.length === 0) {
+      throw new SecurityScanError(
+        'Project has no linked repositories to scan.',
+        400,
+        'no_linked_repos',
+      );
+    }
+
+    if (!this.deps.runnerHub.hasTrivyRunner(project.requiredLabels)) {
+      throw new SecurityScanError(
+        'No online runner with Trivy available. Connect a Trivy-capable runner and try again.',
+        503,
+        'no_trivy_runner',
+      );
+    }
+
+    const createdScans: SecurityScan[] = [];
+    const runPromises: Promise<void>[] = [];
+
+    for (const link of repoLinks) {
+      const repo = await this.deps.repoStore.getById(link.repoId);
+      if (!repo) continue;
+
+      const scan = await this.deps.securityStore.createScan({
+        projectId,
+        repoId: repo.id,
+        triggerType,
+        status: 'queued',
+      });
+      createdScans.push(scan);
+
+      const job = this.executeSingleRepoScan({
+        scanId: scan.id,
+        projectId,
+        repoId: repo.id,
+        cloneUrl: repo.cloneUrl,
+        baseBranch: repo.defaultBranch,
+        githubPat: await this.deps.repoStore.getDecryptedGithubPat(repo.id),
+        requiredLabels: project.requiredLabels,
+      });
+      runPromises.push(job);
+    }
+
+    if (createdScans.length === 0) {
+      throw new SecurityScanError(
+        'No valid linked repositories found for this project.',
+        400,
+        'no_linked_repos',
+      );
+    }
+
+    if (options?.awaitCompletion) {
+      await Promise.all(runPromises);
+    }
+
+    return createdScans;
+  }
+
+  private async executeSingleRepoScan(params: {
+    scanId: string;
+    projectId: string;
+    repoId: string;
+    cloneUrl: string;
+    baseBranch: string;
+    githubPat: string | null;
+    requiredLabels: string[];
+  }): Promise<void> {
+    await this.deps.securityStore.updateScan(params.scanId, {
+      status: 'running',
+      startedAt: new Date(),
+    });
+
+    try {
+      const result = await this.deps.runnerHub.requestSecurityScan({
+        scanId: params.scanId,
+        projectId: params.projectId,
+        repoId: params.repoId,
+        cloneUrl: params.cloneUrl,
+        baseBranch: params.baseBranch,
+        githubPat: params.githubPat,
+        requiredLabels: params.requiredLabels,
+      });
+
+      await this.ingestScanResult(params.projectId, params.repoId, result);
+    } catch (err) {
+      await this.deps.securityStore.updateScan(params.scanId, {
+        status: 'failed',
+        errorMessage: err instanceof Error ? err.message : String(err),
+        completedAt: new Date(),
+      });
+    }
+  }
+
+  async ingestScanResult(
+    projectId: string,
+    repoId: string | null,
+    result: RunnerSecurityScanResultMessage,
+  ): Promise<SecurityScan | null> {
+    if (result.status === 'failed' || !result.sarifJson) {
+      return this.deps.securityStore.updateScan(result.scanId, {
+        runnerId: result.runnerId,
+        status: 'failed',
+        commitSha: result.commitSha ?? null,
+        scannerVersion: result.scannerVersion ?? null,
+        errorMessage: result.error ?? 'Security scan failed without SARIF output',
+        completedAt: new Date(),
+      });
+    }
+
+    const parsed = parseSarifReport(result.sarifJson, {
+      projectId,
+      repoId,
+      scanner: 'trivy',
+    });
+
+    await this.deps.securityStore.upsertParsedFindings({
+      projectId,
+      repoId,
+      scanId: result.scanId,
+      findings: parsed.findings,
+    });
+
+    await this.deps.securityStore.autoResolveMissingFindings({
+      projectId,
+      repoId,
+      currentScanId: result.scanId,
+    });
+
+    return this.deps.securityStore.updateScan(result.scanId, {
+      runnerId: result.runnerId,
+      status: 'completed',
+      commitSha: result.commitSha ?? null,
+      scannerVersion: result.scannerVersion ?? parsed.scannerVersion ?? null,
+      summaryJson: parsed.summary,
+      completedAt: new Date(),
+    });
+  }
+
+  async getProjectSecurityOverview(
+    projectId: string,
+    filter?: {
+      repoId?: string;
+      category?: SecurityFinding['category'];
+      severity?: SecurityFinding['severity'];
+      status?: SecurityFinding['status'];
+    },
+  ): Promise<{
+    scans: SecurityScan[];
+    findings: SecurityFinding[];
+    openSummary: SecuritySummary;
+  }> {
+    const [scans, findings, openSummary, repos] = await Promise.all([
+      this.deps.securityStore.listScansByProject(projectId, 20),
+      this.deps.securityStore.listFindingsByProject(projectId, filter),
+      this.deps.securityStore.countOpenSummary(projectId),
+      this.deps.repoStore.list(),
+    ]);
+
+    const repoSlugMap = new Map(repos.map((r) => [r.id, r.slug] as const));
+    return {
+      scans: scans.map((s) => ({
+        ...s,
+        repoSlug: s.repoId ? (repoSlugMap.get(s.repoId) ?? null) : null,
+      })),
+      findings: findings.map((f) => ({
+        ...f,
+        repoSlug: f.repoId ? (repoSlugMap.get(f.repoId) ?? null) : null,
+      })),
+      openSummary,
+    };
+  }
+
+  async fixFindings(
+    projectId: string,
+    findingIds: string[],
+  ): Promise<{ session: SessionDto; findings: SecurityFinding[] }> {
+    const project = await this.deps.projectStore.getById(projectId);
+    if (!project) {
+      throw new SecurityScanError('Project not found', 404, 'not_found');
+    }
+
+    const findings = await this.deps.securityStore.getFindingsByIds(projectId, findingIds);
+    if (findings.length !== findingIds.length) {
+      throw new SecurityScanError(
+        'One or more selected findings were not found in this project.',
+        404,
+        'finding_not_found',
+      );
+    }
+
+    const firstRepoId = findings[0]!.repoId ?? null;
+    const firstCategory = findings[0]!.category;
+    for (const f of findings) {
+      if ((f.repoId ?? null) !== firstRepoId) {
+        throw new SecurityScanError(
+          'Batch remediation requires all selected findings to belong to the same repository.',
+          400,
+          'mixed_repo_batch',
+        );
+      }
+      if (f.category !== firstCategory) {
+        throw new SecurityScanError(
+          'Batch remediation requires all selected findings to share the same category.',
+          400,
+          'mixed_category_batch',
+        );
+      }
+    }
+
+    const prompt = buildRemediationPrompt(findings);
+    const title =
+      findings.length === 1
+        ? `Fix ${findings[0]!.ruleId}: ${findings[0]!.title}`.slice(0, 80)
+        : `Fix ${findings.length} ${firstCategory} security findings`.slice(0, 80);
+
+    const { session } = await this.deps.orchestrator.createSession({
+      projectId,
+      repoId: firstRepoId,
+      title,
+      mode: 'autopilot',
+      phase: 'implement',
+      initialMessage: prompt,
+      routingOverride: project.defaultRoutingPreset ?? undefined,
+    });
+
+    await this.deps.securityStore.markFindingsInProgress(
+      projectId,
+      findings.map((f) => f.id),
+      session.id,
+    );
+
+    const updated = await this.deps.securityStore.getFindingsByIds(
+      projectId,
+      findings.map((f) => f.id),
+    );
+    return { session, findings: updated };
+  }
+}
+
+function buildRemediationPrompt(findings: SecurityFinding[]): string {
+  const header =
+    findings.length === 1
+      ? `Remediate the following security finding on a new branch, run the project's test suite, and stop for human PR review:`
+      : `Remediate the following ${findings.length} ${findings[0]!.category} security findings together on a single branch, run the project's test suite, and stop for human PR review:`;
+
+  const items = findings.map((f, idx) => {
+    const lines = [
+      `### ${idx + 1}. [${f.severity.toUpperCase()}] ${f.ruleId} — ${f.title}`,
+      `- **Category:** ${f.category}`,
+      ...(f.filePath
+        ? [`- **Location:** ${f.filePath}${f.startLine ? `:${f.startLine}` : ''}`]
+        : []),
+      ...(f.packageName ? [`- **Package:** ${f.packageName}`] : []),
+      ...(f.installedVer ? [`- **Installed Version:** ${f.installedVer}`] : []),
+      ...(f.fixedVer ? [`- **Fixed Version:** ${f.fixedVer}`] : []),
+      ...(f.description ? [`- **Details:** ${f.description}`] : []),
+    ];
+    return lines.join('\n');
+  });
+
+  return [
+    header,
+    '',
+    ...items,
+    '',
+    'After applying the fixes and verifying tests pass, summarize the changes made and do not auto-merge.',
+  ].join('\n');
+}

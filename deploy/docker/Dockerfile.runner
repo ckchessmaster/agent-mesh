@@ -29,6 +29,7 @@ FROM node:22-bookworm-slim AS runtime
 ARG GO_VERSION=""
 ARG DOTNET_CHANNEL="STS"
 ARG HELM_VERSION=""
+ARG TRIVY_VERSION="0.69.3"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     NODE_ENV=production \
@@ -127,7 +128,19 @@ RUN echo "==> apt: build tools + Python tooling" \
     && curl -4fsSL --retry 5 --retry-all-errors https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh \
     && bash /tmp/dotnet-install.sh --channel "${DOTNET_CHANNEL}" --install-dir /usr/share/dotnet --no-path \
     && rm -f /tmp/dotnet-install.sh \
-    && ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet
+    && ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet \
+    && echo "==> Trivy ${TRIVY_VERSION}" \
+    && if [[ "${TRIVY_VERSION}" == "0.69.4" ]]; then echo "ERROR: Trivy v0.69.4 is blocked due to CVE-2026-33634"; exit 1; fi \
+    && case "${ARCH}" in amd64) TRIVY_ARCH="Linux-64bit" ;; arm64) TRIVY_ARCH="Linux-ARM64" ;; *) echo "Unsupported arch ${ARCH}"; exit 1 ;; esac \
+    && TRIVY_TAR="trivy_${TRIVY_VERSION}_${TRIVY_ARCH}.tar.gz" \
+    && curl -4fsSL --retry 5 --retry-all-errors "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${TRIVY_TAR}" -o "/tmp/${TRIVY_TAR}" \
+    && curl -4fsSL --retry 5 --retry-all-errors "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt" -o /tmp/trivy.checksums \
+    && TRIVY_SHA="$(awk -v f="${TRIVY_TAR}" '$2 == f {print $1}' /tmp/trivy.checksums)" \
+    && test -n "${TRIVY_SHA}" \
+    && echo "${TRIVY_SHA}  /tmp/${TRIVY_TAR}" | sha256sum -c - \
+    && tar -C /usr/local/bin -xzf "/tmp/${TRIVY_TAR}" trivy \
+    && chmod 0755 /usr/local/bin/trivy \
+    && rm -f "/tmp/${TRIVY_TAR}" /tmp/trivy.checksums
 
 # 2b. Install playwright-core + headless Chromium (with SwiftShader WebGL) for benchmark visual capture
 ENV AGENTMESH_PLAYWRIGHT_DIR="/opt/playwright" \
