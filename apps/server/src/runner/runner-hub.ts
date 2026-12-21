@@ -22,6 +22,7 @@ import type {
   RunnerHarnessSyncStatus,
   RunnerInfo,
   RunnerRole,
+  RunnerSecurityScanResultMessage,
   RunnerStartupStatus,
   RunnerStrataInstanceStatus,
   RunnerStrataStatus,
@@ -787,6 +788,10 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly pendingBenchmarkCaptureResults = new Map<
     string,
     PendingRpc<RunnerBenchmarkCaptureResultMessage>
+  >();
+  private readonly pendingSecurityScans = new Map<
+    string,
+    PendingRpc<RunnerSecurityScanResultMessage>
   >();
   private readonly pendingAuthVaultCaptures = new Map<
     string,
@@ -1752,6 +1757,12 @@ export class RunnerHub implements RunnerDispatcher {
             ...(message.npxAvailable !== undefined
               ? { npxAvailable: message.npxAvailable }
               : {}),
+            ...(message.trivyAvailable !== undefined
+              ? { trivyAvailable: message.trivyAvailable }
+              : {}),
+            ...(message.trivyVersion !== undefined
+              ? { trivyVersion: message.trivyVersion }
+              : {}),
             authSyncEnabled: message.authSyncEnabled ?? true,
             authBundleHashes: message.authBundleHashes ?? {},
             ...(message.totalMemoryMb !== undefined ? { totalMemoryMb: message.totalMemoryMb } : {}),
@@ -1901,6 +1912,12 @@ export class RunnerHub implements RunnerDispatcher {
         }
         if (message.npxAvailable !== undefined) {
           runner.info.npxAvailable = message.npxAvailable;
+        }
+        if (message.trivyAvailable !== undefined) {
+          runner.info.trivyAvailable = message.trivyAvailable;
+        }
+        if (message.trivyVersion !== undefined) {
+          runner.info.trivyVersion = message.trivyVersion;
         }
         if (message.harnessSyncStatus !== undefined) {
           runner.info.harnessSyncStatus = message.harnessSyncStatus;
@@ -2101,6 +2118,16 @@ export class RunnerHub implements RunnerDispatcher {
         if (pending) {
           clearTimeout(pending.timer);
           this.pendingBenchmarkCaptureResults.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
+
+      case 'security_scan_result': {
+        const pending = this.pendingSecurityScans.get(message.scanId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingSecurityScans.delete(message.scanId);
           pending.resolve(message);
         }
         break;
@@ -2538,6 +2565,7 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingWorktreeGcResults);
     rejectMap(this.pendingBenchmarkVerifyResults);
     rejectMap(this.pendingBenchmarkCaptureResults);
+    rejectMap(this.pendingSecurityScans);
     rejectMap(this.pendingAuthVaultCaptures);
     rejectMap(this.pendingAuthVaultSyncs);
     rejectMap(this.pendingCliAuthStatus);
@@ -3856,6 +3884,84 @@ export class RunnerHub implements RunnerDispatcher {
       } catch (err) {
         clearTimeout(timer);
         this.pendingBenchmarkVerifyResults.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  private selectTrivyRunner(requiredLabels?: string[]): ConnectedRunner | null {
+    const req = (requiredLabels ?? []).map((l) => l.trim()).filter(Boolean);
+    const candidates = Array.from(this.runners.values())
+      .filter((r) => {
+        if (r.socket.readyState !== WS_OPEN) return false;
+        if (r.info.trivyAvailable !== true) return false;
+        if (req.length > 0) {
+          const labels = new Set(r.info.labels);
+          if (!req.every((l) => labels.has(l))) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const acceptDiff = Number(b.info.acceptingWork) - Number(a.info.acceptingWork);
+        if (acceptDiff !== 0) return acceptDiff;
+        const prioDiff = (b.info.priority ?? 0) - (a.info.priority ?? 0);
+        if (prioDiff !== 0) return prioDiff;
+        return a.activeTurns.size - b.activeTurns.size;
+      });
+    return candidates[0] ?? null;
+  }
+
+  hasTrivyRunner(requiredLabels?: string[]): boolean {
+    return this.selectTrivyRunner(requiredLabels) !== null;
+  }
+
+  async requestSecurityScan(input: {
+    scanId: string;
+    projectId: string;
+    repoId?: string | null;
+    cloneUrl: string;
+    baseBranch: string;
+    githubPat?: string | null;
+    requiredLabels?: string[];
+    scanners?: Array<'vuln' | 'secret' | 'misconfig'>;
+    timeoutMs?: number;
+  }): Promise<RunnerSecurityScanResultMessage> {
+    const runner = this.selectTrivyRunner(input.requiredLabels);
+    if (!runner) {
+      throw new RunnerUnavailableError(
+        'No online runner with Trivy available. Ensure a Trivy-capable runner is connected.',
+        'no_runner',
+      );
+    }
+
+    const effectiveTimeout = input.timeoutMs ?? 10 * 60 * 1000;
+    return new Promise<RunnerSecurityScanResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingSecurityScans.delete(input.scanId);
+        reject(new RunnerRpcTimeoutError(`Security scan timed out after ${effectiveTimeout}ms`));
+      }, effectiveTimeout + 5_000);
+
+      this.pendingSecurityScans.set(input.scanId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner, {
+          type: 'security_scan_request',
+          scanId: input.scanId,
+          projectId: input.projectId,
+          repoId: input.repoId ?? null,
+          cloneUrl: input.cloneUrl,
+          baseBranch: input.baseBranch,
+          githubPat: input.githubPat ?? null,
+          scanners: input.scanners ?? ['vuln', 'secret', 'misconfig'],
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingSecurityScans.delete(input.scanId);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -6018,6 +6124,7 @@ export class RunnerHub implements RunnerDispatcher {
     clearPending(this.pendingWorktreeGcResults);
     clearPending(this.pendingBenchmarkVerifyResults);
     clearPending(this.pendingBenchmarkCaptureResults);
+    clearPending(this.pendingSecurityScans);
     clearPending(this.pendingAuthVaultCaptures);
     clearPending(this.pendingAuthVaultSyncs);
     clearPending(this.pendingCliAuthStatus);

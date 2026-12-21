@@ -580,6 +580,10 @@ export const RunnerHelloMessageSchema = z.object({
   visualCaptureAvailable: z.boolean().optional(),
   /** True when the runner has `npx` available on PATH (used to gate npx skill installs). */
   npxAvailable: z.boolean().optional(),
+  /** True when the runner has `trivy` available for deterministic security scans. */
+  trivyAvailable: z.boolean().optional(),
+  /** Detected Trivy CLI version on the runner, when available. */
+  trivyVersion: z.string().nullable().optional(),
   /** True when bidirectional CLI auth vault sync is enabled on this runner (default true). */
   authSyncEnabled: z.boolean().optional(),
   /** Map of `${scopeType}:${scopeKey}:${cliProfile}` -> SHA-256 contentHash currently applied locally. */
@@ -636,6 +640,8 @@ export const RunnerInfoSchema = z.object({
   strataInstances: z.array(RunnerStrataInstanceStatusSchema).default([]),
   visualCaptureAvailable: z.boolean().optional(),
   npxAvailable: z.boolean().optional(),
+  trivyAvailable: z.boolean().optional(),
+  trivyVersion: z.string().nullable().optional(),
   authSyncEnabled: z.boolean().optional(),
   authBundleHashes: z.record(z.string(), z.string()).optional(),
   /** Effective maximum concurrent agent turns (server override > runner-reported). */
@@ -862,6 +868,8 @@ export const RunnerHeartbeatMessageSchema = z.object({
   strataInstances: z.array(RunnerStrataInstanceStatusSchema).optional(),
   visualCaptureAvailable: z.boolean().optional(),
   npxAvailable: z.boolean().optional(),
+  trivyAvailable: z.boolean().optional(),
+  trivyVersion: z.string().nullable().optional(),
   harnessSyncStatus: RunnerHarnessSyncStatusSchema.nullable().optional(),
   timestamp: z.string().datetime(),
 });
@@ -1353,6 +1361,20 @@ export type RunnerSyncHarnessesResultMessage = z.infer<
   typeof RunnerSyncHarnessesResultMessageSchema
 >;
 
+export const RunnerSecurityScanResultMessageSchema = z.object({
+  type: z.literal('security_scan_result'),
+  scanId: z.string().min(1),
+  runnerId: z.string().min(1),
+  status: z.enum(['completed', 'failed']),
+  commitSha: z.string().nullable().optional(),
+  scannerVersion: z.string().nullable().optional(),
+  sarifJson: z.string().optional(),
+  error: z.string().nullable().optional(),
+});
+export type RunnerSecurityScanResultMessage = z.infer<
+  typeof RunnerSecurityScanResultMessageSchema
+>;
+
 export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHelloMessageSchema,
   RunnerHeartbeatMessageSchema,
@@ -1392,6 +1414,7 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerClearMemoryResultMessageSchema,
   RunnerHarnessSyncStatusMessageSchema,
   RunnerSyncHarnessesResultMessageSchema,
+  RunnerSecurityScanResultMessageSchema,
 ]);
 
 export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
@@ -1981,6 +2004,20 @@ export const ServerSyncHarnessesMessageSchema = z.object({
 });
 export type ServerSyncHarnessesMessage = z.infer<typeof ServerSyncHarnessesMessageSchema>;
 
+export const ServerSecurityScanRequestMessageSchema = z.object({
+  type: z.literal('security_scan_request'),
+  scanId: z.string().min(1),
+  projectId: z.string().min(1),
+  repoId: z.string().min(1).nullable().optional(),
+  cloneUrl: z.string().min(1),
+  baseBranch: z.string().min(1).default('main'),
+  githubPat: z.string().nullable().optional(),
+  scanners: z.array(z.enum(['vuln', 'secret', 'misconfig'])).default(['vuln', 'secret', 'misconfig']),
+});
+export type ServerSecurityScanRequestMessage = z.infer<
+  typeof ServerSecurityScanRequestMessageSchema
+>;
+
 export const ServerToRunnerMessageSchema = z
   .discriminatedUnion('type', [
     ServerDispatchTurnMessageSchema,
@@ -2025,6 +2062,7 @@ export const ServerToRunnerMessageSchema = z
     ServerClearMemoryMessageSchema,
     ServerSyncHarnessesMessageSchema,
     ServerCloseBrowserSessionMessageSchema,
+    ServerSecurityScanRequestMessageSchema,
   ])
   .superRefine((msg, ctx) => {
     if (

@@ -671,6 +671,7 @@ export const ProjectSchema = z.object({
   homelabNamespaces: z.array(z.string()).default([]),
   requiredLabels: z.array(RunnerLabelSchema).default([]),
   useWorktrees: z.boolean().default(true),
+  securityScanEnabled: z.boolean().default(false),
   pinned: z.boolean().default(false),
   archivedAt: z.string().datetime().nullable().optional(),
   createdAt: z.string().datetime(),
@@ -690,6 +691,7 @@ export const CreateProjectInputSchema = z.object({
   homelabNamespaces: z.array(z.string()).optional(),
   requiredLabels: z.array(RunnerLabelSchema).max(32).optional(),
   useWorktrees: z.boolean().optional(),
+  securityScanEnabled: z.boolean().optional(),
   repoIds: z.array(z.string().min(1)).optional(),
 });
 export type CreateProjectInput = z.infer<typeof CreateProjectInputSchema>;
@@ -706,6 +708,7 @@ export const UpdateProjectInputSchema = z.object({
   homelabNamespaces: z.array(z.string()).optional(),
   requiredLabels: z.array(RunnerLabelSchema).max(32).optional(),
   useWorktrees: z.boolean().optional(),
+  securityScanEnabled: z.boolean().optional(),
   pinned: z.boolean().optional(),
   archivedAt: z.string().datetime().nullable().optional(),
 });

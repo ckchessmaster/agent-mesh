@@ -46,9 +46,16 @@ import { registerPushRoutes } from './routes/push.js';
 import { registerRepoRoutes } from './routes/repos.js';
 import { registerRoutingRoutes } from './routes/routing.js';
 import { registerRunnerTokenRoutes } from './routes/runner-tokens.js';
+import { registerSecurityRoutes } from './routes/security.js';
 import { registerSessionRoutes } from './routes/sessions.js';
 import { registerShipRoutes } from './routes/ship.js';
 import { registerSkillRoutes } from './routes/skills.js';
+import {
+  DrizzleSecurityAuditStore,
+  InMemorySecurityAuditStore,
+  type SecurityAuditStore,
+} from './security/security-audit-store.js';
+import { SecurityAuditService } from './security/security-audit-service.js';
 import {
   createShipRunner,
   DrizzleShipRunStore,
@@ -182,6 +189,8 @@ export interface AppContext {
   benchmarkStore: BenchmarkStore;
   benchmarkEventBus: BenchmarkEventBus;
   benchmarkRunner: BenchmarkRunner;
+  securityStore: SecurityAuditStore;
+  securityService: SecurityAuditService;
 }
 
 export type ServerPlugin = (app: FastifyInstance, ctx: AppContext) => Promise<void> | void;
@@ -223,6 +232,8 @@ export interface AppDependencies {
   benchmarkStore?: BenchmarkStore;
   benchmarkEventBus?: BenchmarkEventBus;
   benchmarkRunner?: BenchmarkRunner;
+  securityStore?: SecurityAuditStore;
+  securityService?: SecurityAuditService;
   startShipPoller?: boolean;
   onShipRequested?: SessionOrchestratorOptions['onShipRequested'];
   now?: () => Date;
@@ -581,6 +592,23 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       logger: app.log,
     });
 
+  const securityStore =
+    deps.securityStore ??
+    (deps.db
+      ? new DrizzleSecurityAuditStore(deps.db)
+      : new InMemorySecurityAuditStore());
+
+  const securityService =
+    deps.securityService ??
+    new SecurityAuditService({
+      securityStore,
+      projectStore,
+      repoStore,
+      runnerHub,
+      orchestrator: sessionOrchestrator,
+      logger: app.log,
+    });
+
   const ctx: AppContext = {
     config,
     db: deps.db,
@@ -616,6 +644,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     benchmarkStore,
     benchmarkEventBus,
     benchmarkRunner,
+    securityStore,
+    securityService,
   };
 
   app.decorate('ctx', ctx);
@@ -623,10 +653,12 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   if (deps.startShipPoller ?? config.nodeEnv !== 'test') {
     await sessionOrchestrator.reconcileOrphanedSessions();
     shipRunner.start();
+    securityService.startWeeklyScheduler();
   }
 
   app.addHook('onClose', async () => {
     shipRunner.stop();
+    securityService.stopWeeklyScheduler();
     runnerHub.closeAll();
     sessionEventBus.clear();
     benchmarkEventBus.clear();
@@ -693,6 +725,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     shipStore,
     attachmentStorage,
     maxAttachmentBytes: config.maxAttachmentBytes,
+  });
+  registerSecurityRoutes(app, {
+    securityStore,
+    securityService,
   });
   registerAttachmentRoutes(app, attachmentStorage, {
     maxAttachmentBytes: config.maxAttachmentBytes,
