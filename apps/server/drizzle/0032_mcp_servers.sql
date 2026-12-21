@@ -1,3 +1,50 @@
+-- Preserve any leftover AgentMesh v2 `mcp_servers` table (which lacks v3's `project_id` column)
+-- by renaming it out of the way before creating the v3 `mcp_servers` table.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.tables
+    WHERE table_schema = current_schema()
+      AND table_name = 'mcp_servers'
+  ) AND NOT EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = current_schema()
+      AND table_name = 'mcp_servers'
+      AND column_name = 'project_id'
+  ) THEN
+    IF EXISTS (
+      SELECT 1
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = current_schema()
+        AND c.relname = 'mcp_servers_pkey'
+    ) THEN
+      ALTER INDEX mcp_servers_pkey RENAME TO mcp_servers_v2_legacy_pkey;
+    END IF;
+    IF EXISTS (
+      SELECT 1
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = current_schema()
+        AND c.relname = 'pk_mcp_servers'
+    ) THEN
+      ALTER INDEX pk_mcp_servers RENAME TO pk_mcp_servers_v2_legacy;
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1
+      FROM information_schema.tables
+      WHERE table_schema = current_schema()
+        AND table_name = 'mcp_servers_v2_legacy'
+    ) THEN
+      ALTER TABLE mcp_servers RENAME TO mcp_servers_v2_legacy;
+    ELSE
+      ALTER TABLE mcp_servers RENAME TO mcp_servers_v2_legacy_dup;
+    END IF;
+  END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS "mcp_servers" (
   "id" text PRIMARY KEY NOT NULL,
   "scope" text NOT NULL DEFAULT 'global',

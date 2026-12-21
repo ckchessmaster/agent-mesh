@@ -323,5 +323,18 @@ describe('Postgres SQL migration runner', () => {
     const activityDdl = await readFile(activityMigrationPath, 'utf8');
     expect(activityDdl).toContain('ALTER TABLE messages ADD COLUMN IF NOT EXISTS activity');
     expect(activityDdl).toContain('ALTER TABLE messages ADD COLUMN IF NOT EXISTS turn_duration_ms');
+
+    const mcpMigrationPath = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      '../../drizzle/0032_mcp_servers.sql',
+    );
+    const mcpDdl = await readFile(mcpMigrationPath, 'utf8');
+    expect(mcpDdl).toContain('mcp_servers_v2_legacy');
+    expect(mcpDdl).toContain("AND column_name = 'project_id'");
+    expect(mcpDdl).toContain('ALTER INDEX pk_mcp_servers RENAME TO pk_mcp_servers_v2_legacy');
+    expect(mcpDdl).toContain('ALTER INDEX mcp_servers_pkey RENAME TO mcp_servers_v2_legacy_pkey');
+    expect(mcpDdl.indexOf('mcp_servers_v2_legacy')).toBeLessThan(
+      mcpDdl.indexOf('CREATE TABLE IF NOT EXISTS "mcp_servers"'),
+    );
   });
 });
