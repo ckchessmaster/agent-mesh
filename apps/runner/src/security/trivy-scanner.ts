@@ -22,6 +22,75 @@ export interface RunTrivyScanOptions {
   };
 }
 
+const TRIVY_ERROR_DETAIL_MAX_CHARS = 1000;
+const TRIVY_ERROR_FALLBACK_LINE_COUNT = 5;
+
+/**
+ * Extracts actionable failure details from a failed `trivy fs` run.
+ *
+ * Trivy writes timestamped `INFO`/`WARN` lines (including DB/check-bundle
+ * update notices) to stderr before the actual `FATAL`/`ERROR` line, so passing
+ * raw stderr through buries the root cause behind log noise. Prefer lines
+ * tagged `FATAL`/`ERROR`; otherwise keep the last few non-empty lines; fall
+ * back to the exit code when both streams are empty.
+ */
+export function extractTrivyErrorDetail(
+  stderr: string,
+  stdout: string,
+  exitCode: number | null,
+): string {
+  const splitLines = (stream: string): string[] =>
+    stream
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+
+  const stderrLines = splitLines(stderr);
+  const lines = stderrLines.length > 0 ? stderrLines : splitLines(stdout);
+  if (lines.length === 0) {
+    return `exit ${exitCode ?? 'unknown'}`;
+  }
+
+  const tagged = lines.filter((line) => /\b(FATAL|ERROR)\b/i.test(line));
+  const selected =
+    tagged.length > 0 ? tagged : lines.slice(-TRIVY_ERROR_FALLBACK_LINE_COUNT);
+  const joined = selected.join('\n');
+  if (joined.length <= TRIVY_ERROR_DETAIL_MAX_CHARS) {
+    return joined;
+  }
+
+  // Keep the tail (the root cause is usually the last line) and trim to the
+  // next line boundary so the detail never starts mid-line.
+  const tail = joined.slice(-TRIVY_ERROR_DETAIL_MAX_CHARS);
+  const firstNewline = tail.indexOf('\n');
+  return firstNewline === -1 ? tail : tail.slice(firstNewline + 1);
+}
+
+/**
+ * Serializes `trivy fs` invocations within a single runner process.
+ *
+ * The server may dispatch scans for every repo linked to a project
+ * concurrently. Trivy shares one local vulnerability DB / check-bundle cache
+ * across invocations, and concurrent cold-start runs can collide while
+ * locking it. The `git clone` step stays outside this lock so repo checkout
+ * still overlaps across scans.
+ */
+let trivyScanChain: Promise<void> = Promise.resolve();
+
+export async function withTrivyScanLock<T>(task: () => Promise<T>): Promise<T> {
+  const previous = trivyScanChain;
+  let releaseCurrent!: () => void;
+  trivyScanChain = new Promise<void>((resolve) => {
+    releaseCurrent = resolve;
+  });
+  await previous;
+  try {
+    return await task();
+  } finally {
+    releaseCurrent();
+  }
+}
+
 export async function runTrivySecurityScan(
   request: ServerSecurityScanRequestMessage,
   options: RunTrivyScanOptions,
@@ -86,27 +155,33 @@ export async function runTrivySecurityScan(
     const commitSha = revRes.exitCode === 0 ? revRes.stdout.trim() || null : null;
 
     const scanners = request.scanners.length > 0 ? request.scanners.join(',') : 'vuln,secret,misconfig';
-    const trivyRes = await execFn(
-      trivyPath,
-      [
-        'fs',
-        '--scanners',
-        scanners,
-        '--format',
-        'sarif',
-        '--no-progress',
-        '--exit-code',
-        '0',
-        '--output',
-        sarifPath,
-        repoDir,
-      ],
-      { timeoutMs },
+    const trivyRes = await withTrivyScanLock(() =>
+      execFn(
+        trivyPath,
+        [
+          'fs',
+          '--skip-version-check',
+          '--scanners',
+          scanners,
+          '--format',
+          'sarif',
+          '--no-progress',
+          '--exit-code',
+          '0',
+          '--output',
+          sarifPath,
+          repoDir,
+        ],
+        { timeoutMs },
+      ),
     );
 
     if (trivyRes.timedOut || trivyRes.exitCode !== 0) {
-      const detail =
-        trivyRes.stderr.trim() || trivyRes.stdout.trim() || `exit ${trivyRes.exitCode}`;
+      const detail = extractTrivyErrorDetail(
+        trivyRes.stderr,
+        trivyRes.stdout,
+        trivyRes.exitCode,
+      );
       return {
         type: 'security_scan_result',
         scanId: request.scanId,
