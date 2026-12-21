@@ -801,6 +801,19 @@ export class ApiClient {
     });
   }
 
+  /**
+   * Manually tears down the runner-managed persistent Playwright browser for a
+   * computer-use session (clears open tabs and session cookies).
+   */
+  closeSessionBrowser(
+    id: string,
+  ): Promise<{ closed: boolean; reason?: string }> {
+    return this.request<{ closed: boolean; reason?: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/browser/close`,
+      { method: 'POST' },
+    );
+  }
+
   sendMessage(
     id: string,
     input: {

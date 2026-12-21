@@ -26,6 +26,7 @@ import {
   Win32SessionMonitor,
   computeShouldKeepAwake,
 } from './desktop/win32-session.js';
+import { PlaywrightSessionManager } from './desktop/playwright-session-manager.js';
 import {
   DirectCheckoutDirtyError,
   GitWorktreeManager,
@@ -323,6 +324,11 @@ export interface RunnerDaemonOptions {
   harnessManager?: HarnessManager;
   installHarnessImpl?: (opts: InstallHarnessOptions) => Promise<InstallHarnessResult>;
   autoManageHarnesses?: boolean;
+  /**
+   * Shared persistent Playwright browser pool. When omitted, the daemon builds
+   * one from `config` (stateRoot / headless / idle timeout).
+   */
+  playwrightSessionManager?: PlaywrightSessionManager;
   logger?: RunnerWsClientLogger;
 }
 
@@ -530,6 +536,8 @@ export class RunnerDaemon {
     targets: ProviderHealthProbeTarget[],
     options?: { forceProbe?: boolean },
   ) => void;
+  /** Runner-managed persistent Playwright browser pool (per-session Chromium). */
+  readonly playwrightSessionManager: PlaywrightSessionManager;
   readonly strataManager: StrataManager;
   readonly strataFleetManager: StrataFleetManager;
   readonly strataProxyHandler: StrataProxyHandler;
@@ -579,6 +587,15 @@ export class RunnerDaemon {
             ? undefined
             : this.config.workspacesRoot,
       });
+    this.playwrightSessionManager =
+      options.playwrightSessionManager ??
+      new PlaywrightSessionManager({
+        stateRoot: this.config.stateRoot,
+        headless: this.config.playwrightHeadless,
+        playwrightMcpCommand: this.config.playwrightMcpCommand,
+        idleTimeoutMs: this.config.playwrightIdleTimeoutMs,
+        logger: options.logger,
+      });
     this.turnExecutor =
       options.turnExecutor ??
       new HarnessTurnExecutor({
@@ -587,6 +604,7 @@ export class RunnerDaemon {
         getAllowedWrapperBinaries: () => this.getEffectiveAllowedWrapperBinaries(),
         getBinaryOverride: (harness) => this.getHarnessBinaryPath(harness) ?? undefined,
         resolveCompanionVaultKeys: (binary) => this.resolveCompanionVaultKeys(binary),
+        playwrightSessionManager: this.playwrightSessionManager,
       });
     this.shipActionHandler = options.shipActionHandler ?? defaultShipActionHandler;
     this.detectCapabilities = options.detectCapabilities ?? detectRunnerCapabilities;
@@ -994,6 +1012,7 @@ export class RunnerDaemon {
       await Promise.allSettled(Array.from(this.activeTurnPromises));
     }
     await this.terminalManager.closeAll();
+    await this.playwrightSessionManager.disposeAll().catch(() => undefined);
     await this.npxStagingRegistry.disposeAll().catch(() => undefined);
     this.strataTelemetryCollector.unsubscribeAll();
     this.strataLogTailer.stop();
@@ -1410,6 +1429,13 @@ export class RunnerDaemon {
         break;
       case 'clear_memory':
         void this.handleClearMemory(message);
+        break;
+      case 'close_browser_session':
+        await this.playwrightSessionManager.closeSession(message.sessionId).catch((err) => {
+          this.logger?.warn?.(
+            `[runner] Failed to close persistent browser session=${message.sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
         break;
     }
   }

@@ -55,6 +55,20 @@ describe('loadRunnerConfig', () => {
     expect(config.allowedWrapperBinaries).toEqual(['aip', 'custom-cli']);
   });
 
+  it('parses RUNNER_PLAYWRIGHT_IDLE_TIMEOUT_MS and treats blank/whitespace values as unset', () => {
+    expect(loadRunnerConfig({ RUNNER_PLAYWRIGHT_IDLE_TIMEOUT_MS: '120000' }).playwrightIdleTimeoutMs).toBe(
+      120_000,
+    );
+    expect(loadRunnerConfig({}).playwrightIdleTimeoutMs).toBeUndefined();
+    expect(loadRunnerConfig({ RUNNER_PLAYWRIGHT_IDLE_TIMEOUT_MS: '' }).playwrightIdleTimeoutMs).toBeUndefined();
+    // Regression: a whitespace-only value used to coerce to 0 and fail .positive().
+    expect(
+      loadRunnerConfig({ RUNNER_PLAYWRIGHT_IDLE_TIMEOUT_MS: '   ' }).playwrightIdleTimeoutMs,
+    ).toBeUndefined();
+    expect(() => loadRunnerConfig({ RUNNER_PLAYWRIGHT_IDLE_TIMEOUT_MS: '0' })).toThrow();
+    expect(() => loadRunnerConfig({ RUNNER_PLAYWRIGHT_IDLE_TIMEOUT_MS: 'abc' })).toThrow();
+  });
+
   it('rejects non-WebSocket SERVER_WS_URL protocols', () => {
     expect(() =>
       loadRunnerConfig({

@@ -767,6 +767,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     orchestrator: sessionOrchestrator,
     eventBus: sessionEventBus,
     sseHeartbeatMs: deps.sseHeartbeatMs,
+    runnerHub,
   });
   registerShipRoutes(app, {
     shipRunner,

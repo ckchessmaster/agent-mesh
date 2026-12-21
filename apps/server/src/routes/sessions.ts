@@ -142,11 +142,38 @@ export interface SessionRoutesDeps {
   orchestrator: SessionOrchestrator;
   eventBus: SessionEventBus;
   sseHeartbeatMs?: number;
+  /**
+   * Used to tear down persistent Playwright browsers when a computer-use
+   * session is archived or deleted, and for the manual close-browser endpoint.
+   */
+  runnerHub?: {
+    sendCloseBrowserSession?: (sessionId: string) => {
+      sent: boolean;
+      runnerId?: string;
+      reason?: string;
+    };
+  };
 }
 
 export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesDeps): void {
   const sseHeartbeatMs = deps.sseHeartbeatMs ?? 15_000;
   const activeSseClosers = new Set<() => void>();
+
+  /**
+   * Best-effort teardown of the session's persistent Playwright browser on the
+   * runner that owns it. Never throws — archive/delete must not fail because a
+   * runner is offline or the browser RPC could not be delivered.
+   */
+  const closeSessionBrowser = (sessionId: string): { sent: boolean; reason?: string } => {
+    if (!deps.runnerHub?.sendCloseBrowserSession) {
+      return { sent: false, reason: 'runner_hub_unavailable' };
+    }
+    try {
+      return deps.runnerHub.sendCloseBrowserSession(sessionId);
+    } catch {
+      return { sent: false, reason: 'send_failed' };
+    }
+  };
 
   app.addHook('onClose', async () => {
     for (const close of activeSseClosers) {
@@ -214,6 +241,10 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
     if (!session) {
       return reply.code(404).send({ error: 'not_found', message: 'Session not found' });
     }
+    // Archiving a session tears down its persistent automation browser.
+    if (parsed.archivedAt) {
+      closeSessionBrowser(session.id);
+    }
     return { session };
   });
 
@@ -222,8 +253,24 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
     if (!deleted) {
       return reply.code(404).send({ error: 'not_found', message: 'Session not found' });
     }
+    closeSessionBrowser(request.params.id);
     return reply.code(204).send();
   });
+
+  app.post<{ Params: { id: string } }>(
+    '/api/sessions/:id/browser/close',
+    async (request, reply) => {
+      const session = await deps.sessionStore.getById(request.params.id);
+      if (!session) {
+        return reply.code(404).send({ error: 'not_found', message: 'Session not found' });
+      }
+      const result = closeSessionBrowser(session.id);
+      return reply.code(result.sent ? 202 : 200).send({
+        closed: result.sent,
+        ...(result.reason ? { reason: result.reason } : {}),
+      });
+    },
+  );
 
   app.post<{ Params: { id: string } }>('/api/sessions/:id/messages', async (request, reply) => {
     const parsed = SendMessageBodySchema.parse(request.body);

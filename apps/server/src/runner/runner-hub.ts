@@ -258,6 +258,15 @@ export interface RunnerDispatcher {
    * capture/verify RPCs at the runner that owns the session's workspace.
    */
   getLastRunnerForSession?(sessionId: string): string | undefined;
+  /**
+   * Fire-and-forget teardown of the session's persistent Playwright browser on
+   * the runner that most recently executed one of its turns.
+   */
+  sendCloseBrowserSession?(sessionId: string): {
+    sent: boolean;
+    runnerId?: string;
+    reason?: string;
+  };
   cancelTurn(params: { sessionId: string; turnId: string; reason?: string }): Promise<boolean>;
   requestDiff(input: ServerRequestDiffInput, timeoutMs?: number): Promise<RunnerDiffResultMessage>;
   requestShipAction(
@@ -3422,6 +3431,33 @@ export class RunnerHub implements RunnerDispatcher {
 
   getLastRunnerForSession(sessionId: string): string | undefined {
     return this.sessionRunnerMap.get(sessionId);
+  }
+
+  /**
+   * Fire-and-forget `close_browser_session` to the runner that most recently
+   * executed a turn for this session, tearing down its persistent Playwright
+   * browser. Returns whether the message was handed to an open socket; never
+   * throws when the session is unknown or the runner is offline.
+   */
+  sendCloseBrowserSession(sessionId: string): { sent: boolean; runnerId?: string; reason?: string } {
+    const runnerId = this.sessionRunnerMap.get(sessionId);
+    if (!runnerId) {
+      return { sent: false, reason: 'no_runner_has_executed_a_turn_for_this_session' };
+    }
+    const runner = this.runners.get(runnerId);
+    if (!runner || runner.socket.readyState !== WS_OPEN) {
+      return { sent: false, runnerId, reason: 'runner_offline' };
+    }
+    try {
+      this.sendToRunner(runner, { type: 'close_browser_session', sessionId });
+      return { sent: true, runnerId };
+    } catch (err) {
+      return {
+        sent: false,
+        runnerId,
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   private tryReserveRunnerSlot(
