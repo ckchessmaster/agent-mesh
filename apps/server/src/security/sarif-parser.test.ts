@@ -148,6 +148,61 @@ describe('parseSarifReport', () => {
     expect(fp1).toHaveLength(64);
   });
 
+  it('never leaks raw secret values from result.message.text into title when shortDescription is missing', () => {
+    const rawSecret = 'ghp_1234567890abcdefghijklmnopqrstuvwx1234';
+    const sarif = {
+      version: '2.1.0',
+      runs: [
+        {
+          tool: {
+            driver: {
+              name: 'Trivy',
+              semanticVersion: '0.69.3',
+              rules: [
+                {
+                  id: 'github-pat',
+                  name: 'Secret',
+                  properties: {
+                    tags: ['secret'],
+                    severity: 'CRITICAL',
+                  },
+                },
+              ],
+            },
+          },
+          results: [
+            {
+              ruleId: 'github-pat',
+              ruleIndex: 0,
+              level: 'error',
+              message: { text: `Found secret token: ${rawSecret}` },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'config.env' },
+                    region: {
+                      startLine: 10,
+                      snippet: { text: `GITHUB_TOKEN=${rawSecret}` },
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const parsed = parseSarifReport(sarif, { projectId: 'proj-1', repoId: 'repo-1' });
+    expect(parsed.findings).toHaveLength(1);
+    const secret = parsed.findings[0]!;
+    expect(secret.category).toBe('secret');
+    expect(secret.title).toBe('github-pat');
+    expect(secret.title).not.toContain(rawSecret);
+    expect(secret.description).not.toContain(rawSecret);
+    expect(secret.redactedSnippet).toBe('[REDACTED]');
+  });
+
   it('handles empty or missing results gracefully', () => {
     const parsed = parseSarifReport({ runs: [] }, { projectId: 'proj-1' });
     expect(parsed.findings).toEqual([]);

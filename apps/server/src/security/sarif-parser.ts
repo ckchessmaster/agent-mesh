@@ -263,9 +263,11 @@ export function parseSarifReport(
     const { packageName, installedVer, fixedVer } = extractPackageMetadata(rule, result);
 
     const title =
-      asString(rule?.shortDescription?.text) ??
-      asString(result.message?.text) ??
-      ruleId;
+      category === 'secret'
+        ? (asString(rule?.shortDescription?.text) ?? ruleId)
+        : (asString(rule?.shortDescription?.text) ??
+          asString(result.message?.text) ??
+          ruleId);
 
     const rawDescription =
       asString(rule?.fullDescription?.text) ??
