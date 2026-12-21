@@ -3,6 +3,7 @@ import type { RunnerTurnEvent, ServerToRunnerMessage } from '@agentmesh/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
+import { InMemoryMcpServerStore } from '../mcp/mcp-server-store.js';
 import { InMemoryPushSubscriptionStore, WebPushService } from '../notifications/webpush.js';
 import { OpenRouterBalancePoller } from '../routing/quota-health.js';
 import { RunnerUnavailableError } from '../runner/runner-hub.js';
@@ -1153,6 +1154,82 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     expect(dispatched.commandPrefix).toEqual(['aip']);
     expect(dispatched.maxAutopilotContinues).toBe(25);
     expect(dispatched.env?.AIP_ENV).toBe('tailscale');
+
+    await app.close();
+  });
+
+  it('resolves user MCP servers into dispatchTurn with Plan Mode filtering', async () => {
+    const mockRunner = new MockRunnerDispatcher();
+    const mcpStore = new InMemoryMcpServerStore(randomBytes(32));
+    await mcpStore.create({
+      scope: 'global',
+      name: 'plan-safe-tools',
+      transport: 'stdio',
+      command: 'search-cmd',
+      allowInPlanMode: true,
+      env: [{ kind: 'env', key: 'API_KEY', value: 'sk-test-1', isSecret: true }],
+    });
+    await mcpStore.create({
+      scope: 'global',
+      name: 'exec-tools',
+      transport: 'stdio',
+      command: 'exec-cmd',
+      allowInPlanMode: false,
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+      mcpServerStore: mcpStore,
+      now: () => new Date('2026-07-15T14:00:00Z'),
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    // Default session mode is `interactive` (Plan Mode): only allowInPlanMode
+    // servers may be dispatched.
+    const planSessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: { repoId: repo.id, title: 'Plan MCP turn' },
+    });
+    const planSessionId = planSessRes.json().session.id;
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${planSessionId}/messages`,
+      headers,
+      payload: { content: 'Search the docs' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(planSessionId);
+
+    expect(mockRunner.dispatches).toHaveLength(1);
+    const planDispatched = mockRunner.dispatches[0]!.input;
+    expect(planDispatched.mcpServers?.map((s) => s.name)).toEqual(['plan-safe-tools']);
+    // Decrypted secret env values ride along in the dispatch spec.
+    expect(planDispatched.mcpServers?.[0]?.env?.API_KEY).toBe('sk-test-1');
+
+    // Autopilot turns receive every enabled server.
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/sessions/${planSessionId}`,
+      headers,
+      payload: { mode: 'autopilot' },
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${planSessionId}/messages`,
+      headers,
+      payload: { content: 'Now run the checks' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(planSessionId);
+
+    expect(mockRunner.dispatches).toHaveLength(2);
+    const autoDispatched = mockRunner.dispatches[1]!.input;
+    expect(autoDispatched.mcpServers?.map((s) => s.name).sort()).toEqual([
+      'exec-tools',
+      'plan-safe-tools',
+    ]);
 
     await app.close();
   });

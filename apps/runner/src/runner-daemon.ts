@@ -23,6 +23,7 @@ import {
 } from '@agentmesh/shared';
 import type { RunnerConfig } from './config.js';
 import { clearRunnerMemory } from './memory/ram-reclaim.js';
+import { testMcpServerConnection } from './mcp/test-mcp-server.js';
 import {
   Win32SessionMonitor,
   computeShouldKeepAwake,
@@ -152,6 +153,10 @@ export type ServerProviderQuotaRequestMessage = Extract<
 export type ServerListSkillsRequestMessage = Extract<
   ServerToRunnerMessage,
   { type: 'list_skills_request' }
+>;
+export type ServerTestMcpServerRequestMessage = Extract<
+  ServerToRunnerMessage,
+  { type: 'test_mcp_server_request' }
 >;
 export type ServerNpxSkillInstallRequestMessage = Extract<
   ServerToRunnerMessage,
@@ -1420,6 +1425,9 @@ export class RunnerDaemon {
         break;
       case 'list_skills_request':
         void this.handleListSkillsRequest(message);
+        break;
+      case 'test_mcp_server_request':
+        void this.handleTestMcpServerRequest(message);
         break;
       case 'npx_skill_install_request':
         void this.handleNpxSkillInstallRequest(message);
@@ -3364,6 +3372,26 @@ export class RunnerDaemon {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  private async handleTestMcpServerRequest(
+    message: ServerTestMcpServerRequestMessage,
+  ): Promise<void> {
+    // The probe runs against the real resolved spec (decrypted env/headers
+    // included); secret values are never logged or echoed back.
+    const result = await testMcpServerConnection({
+      spec: message.spec,
+      timeoutMs: message.timeoutMs,
+    });
+    this.wsClient.send({
+      type: 'test_mcp_server_result',
+      requestId: message.requestId,
+      ok: result.ok,
+      latencyMs: result.latencyMs,
+      toolCount: result.toolCount,
+      tools: result.tools,
+      error: result.error ?? null,
+    });
   }
 
   private async handleNpxSkillInstallRequest(

@@ -6,6 +6,7 @@ import {
   finalizeTurnActivity,
   formatProviderModelOverride,
   getDefaultOpenRouterBaseUrl,
+  isAutopilotMode,
   isCustomEndpointBaseUrl,
   isOpenRouterProvider,
   parseRoutingOverride,
@@ -37,6 +38,7 @@ import type {
 } from '@agentmesh/shared';
 import { createMemoryTurnToken } from '../memories/memory-token.js';
 import { createStrataProxyToken } from '../strata/strata-proxy-token.js';
+import type { McpServerStore } from '../mcp/mcp-server-store.js';
 import {
   computeAutoStartableProviderIds,
   computeUnavailableStrataProviderReasons,
@@ -175,6 +177,8 @@ export interface SessionOrchestratorOptions {
   eventBus: SessionEventBus;
   webPushService?: WebPushService;
   customSkillStore?: CustomSkillStore;
+  /** User-configured MCP server registry resolved per turn (optional). */
+  mcpServerStore?: McpServerStore;
   /** Persistent memory store used to build per-turn memory context (optional). */
   memoryStore?: MemoryStore;
   /** HMAC secret for signing scoped memory turn tokens handed to the runner MCP server. */
@@ -2364,6 +2368,11 @@ export class SessionOrchestrator {
         session.projectId ?? null,
         work.invokedCustomSkillId ?? null,
       );
+      const mcpServers = this.deps.mcpServerStore
+        ? await this.deps.mcpServerStore.resolveEffectiveMcpServers(session.projectId ?? null, {
+            planMode: !isAutopilotMode(session.mode),
+          })
+        : [];
 
       if (isCancelled()) {
         return 'cancelled';
@@ -2734,6 +2743,7 @@ export class SessionOrchestrator {
               projectContext,
               memoryContext,
               skillContext,
+              ...(mcpServers.length > 0 ? { mcpServers } : {}),
               homelabContextEnabled: session.homelabContextEnabled,
               homelabNamespaces: mergedHomelabNamespaces,
               ...(effectiveRequiredLabels.length > 0

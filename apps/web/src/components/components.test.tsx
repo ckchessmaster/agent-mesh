@@ -7,6 +7,7 @@ import type {
   CliCompanionDto,
   DiscoverModelsResponse,
   GitHubPatDto,
+  McpServerDto,
   ProjectDetailResponse,
   ProjectDto,
   ProviderStatusItem,
@@ -37,6 +38,13 @@ import { InstallNpxSkillModal } from './InstallNpxSkillModal';
 import { FleetView } from './FleetView';
 import { MarkdownContent } from './MarkdownContent';
 import { MemoryTagFilterStrip, MemoryTagPills, MemoriesView, sortTagsByFrequency } from './MemoriesView';
+import {
+  McpServersView,
+  computeOverriddenGlobalNames,
+  serverSummary,
+} from './McpServersView';
+import { McpServerModal } from './McpServerModal';
+import { SkillsAndMcpView } from './SkillsAndMcpView';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 import { NewSessionModal } from './NewSessionModal';
 import { ProjectDashboard } from './ProjectDashboard';
@@ -5068,5 +5076,192 @@ describe('InstallNpxSkillModal Harvest Skills button state', () => {
     // Verify the terminal container is present
     expect(html).toContain('modern-web-guidance');
     expect(html).toContain('Running');
+  });
+});
+
+describe('MCP servers UI', () => {
+  const mcpProject: ProjectDto = {
+    id: 'proj-mcp',
+    slug: 'mcp-app',
+    name: 'MCP App',
+    description: '',
+    icon: 'folder',
+    color: '#6366f1',
+    instructions: '',
+    links: [],
+    defaultRoutingPreset: null,
+    homelabNamespaces: [],
+    requiredLabels: [],
+    useWorktrees: true,
+    pinned: false,
+    archivedAt: null,
+    repoIds: [],
+    securityScanEnabled: false,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  };
+
+  const globalServer: McpServerDto = {
+    id: 'srv-global',
+    scope: 'global',
+    projectId: null,
+    name: 'github-mcp',
+    description: 'GitHub tools',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@modelcontextprotocol/server-github'],
+    url: null,
+    enabled: true,
+    allowInPlanMode: false,
+    env: [
+      {
+        id: 'env-1',
+        kind: 'env',
+        key: 'GITHUB_TOKEN',
+        value: null,
+        hasValue: true,
+        isSecret: true,
+      },
+    ],
+    headers: [],
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  };
+
+  const projectServer: McpServerDto = {
+    ...globalServer,
+    id: 'srv-project',
+    scope: 'project',
+    projectId: 'proj-mcp',
+    name: 'github-mcp',
+    description: 'Project override',
+    transport: 'http',
+    command: null,
+    args: [],
+    url: 'https://mcp.example.com/mcp',
+    env: [],
+    headers: [
+      {
+        id: 'hdr-1',
+        kind: 'header',
+        key: 'Authorization',
+        value: null,
+        hasValue: true,
+        isSecret: true,
+      },
+    ],
+  };
+
+  it('computes override badges and summaries for project-scoped lists', () => {
+    const overridden = computeOverriddenGlobalNames(
+      [globalServer, projectServer],
+      'proj-mcp',
+    );
+    expect(overridden.has('github-mcp')).toBe(true);
+    expect(computeOverriddenGlobalNames([globalServer], null).size).toBe(0);
+    expect(computeOverriddenGlobalNames([globalServer], 'other').size).toBe(0);
+
+    expect(serverSummary(globalServer)).toBe('npx -y @modelcontextprotocol/server-github');
+    expect(serverSummary(projectServer)).toBe('https://mcp.example.com/mcp');
+  });
+
+  it('renders the McpServersView shell in global and project scope', () => {
+    const globalHtml = renderToStaticMarkup(<McpServersView projects={[mcpProject]} />);
+    expect(globalHtml).toContain('MCP Servers');
+    expect(globalHtml).toContain('New Server');
+    expect(globalHtml).toContain('Global MCP servers available to every project');
+
+    const projectHtml = renderToStaticMarkup(
+      <McpServersView projects={[mcpProject]} projectId="proj-mcp" embedded />,
+    );
+    expect(projectHtml).toContain('Project servers plus inherited global servers');
+    expect(projectHtml).toContain('New Server');
+  });
+
+  it('renders the MCP server modal create form with transport fields', () => {
+    const createHtml = renderToStaticMarkup(
+      <McpServerModal projects={[mcpProject]} onClose={vi.fn()} onSaved={vi.fn()} />,
+    );
+    expect(createHtml).toContain('New MCP Server');
+    expect(createHtml).toContain('Name *');
+    expect(createHtml).toContain('Local command (stdio)');
+    expect(createHtml).toContain('Remote URL (streamable HTTP)');
+    expect(createHtml).toContain('Command *');
+    expect(createHtml).toContain('Environment Variables');
+    expect(createHtml).toContain('Enabled');
+    expect(createHtml).toContain('Allow in Plan Mode');
+    expect(createHtml).toContain('playwright');
+    expect(createHtml).toContain('Create Server');
+
+    const remoteHtml = renderToStaticMarkup(
+      <McpServerModal
+        projects={[mcpProject]}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+        editing={{
+          ...projectServer,
+          name: '',
+          command: null,
+          url: '',
+          env: [],
+          headers: [],
+          scope: 'global',
+          projectId: null,
+        }}
+      />,
+    );
+    // Editing a remote server shows URL + headers editors, not command/env.
+    expect(remoteHtml).toContain('Edit MCP Server');
+    expect(remoteHtml).toContain('URL *');
+    expect(remoteHtml).toContain('HTTP Headers');
+    expect(remoteHtml).not.toContain('Command *');
+    expect(remoteHtml).not.toContain('Environment Variables');
+  });
+
+  it('masks stored secret entries when editing', () => {
+    const editHtml = renderToStaticMarkup(
+      <McpServerModal
+        projects={[mcpProject]}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+        editing={globalServer}
+      />,
+    );
+    expect(editHtml).toContain('Edit MCP Server');
+    expect(editHtml).toContain('github-mcp');
+    expect(editHtml).toContain('GITHUB_TOKEN');
+    expect(editHtml).toContain('stored');
+    // The secret value itself is never present in the DOM.
+    expect(editHtml).not.toContain('super-secret');
+  });
+
+  it('renders the Skills & MCP workspace with both tabs', () => {
+    const html = renderToStaticMarkup(
+      <SkillsAndMcpView
+        projects={[mcpProject]}
+        initialData={{
+          runnerOnline: false,
+          runnerError: null,
+          skills: [
+            {
+              id: 'agentmesh:grill-me',
+              name: 'grill-me',
+              description: 'Plan mode interview',
+              source: 'agentmesh',
+              sourceLabel: 'AgentMesh',
+              scope: 'builtin',
+              filePath: null,
+              slashCommand: '/grill-me',
+              content: '# Plan Mode',
+            },
+          ],
+        }}
+      />,
+    );
+    expect(html).toContain('Skills');
+    expect(html).toContain('MCP Servers');
+    expect(html).toContain('grill-me');
+    // Skills tab is active by default; the MCP list is one click away.
+    expect(html).toContain('Skills &amp; Workflows');
   });
 });

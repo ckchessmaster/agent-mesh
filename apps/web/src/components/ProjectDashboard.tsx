@@ -26,6 +26,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  Puzzle,
   Save,
   Send,
   Server,
@@ -58,12 +59,19 @@ import {
 } from '../utils/composer';
 import { formatRelativeTime, formatTokens, formatUsd } from '../utils/format';
 import { MarkdownContent } from './MarkdownContent';
+import { McpServersView } from './McpServersView';
 import { MemoriesView } from './MemoriesView';
 import { PROJECT_COLORS, PROJECT_ICONS, ProjectIcon } from './ProjectIcon';
 import { ProjectSecurityTab } from './ProjectSecurityTab';
 import { RunnerSettingsFields } from './RunnerSettingsFields';
 
-export type ProjectDashboardTab = 'overview' | 'files' | 'memory' | 'security' | 'settings';
+export type ProjectDashboardTab =
+  | 'overview'
+  | 'files'
+  | 'memory'
+  | 'mcp'
+  | 'security'
+  | 'settings';
 
 export interface ProjectDashboardProps {
   detail: ProjectDetailResponse;
@@ -635,6 +643,7 @@ export function ProjectDashboard({
               icon: FileText,
             },
             { id: 'memory' as const, label: 'Memory', icon: Brain },
+            { id: 'mcp' as const, label: 'MCP', icon: Puzzle },
             {
               id: 'security' as const,
               label: 'Security',
@@ -1597,6 +1606,11 @@ export function ProjectDashboard({
             defaultScope="project"
             embedded
           />
+        )}
+
+        {/* ================= MCP TAB ================= */}
+        {activeTab === 'mcp' && (
+          <McpServersView projects={[project]} projectId={project.id} embedded />
         )}
 
         {/* ================= SECURITY TAB ================= */}

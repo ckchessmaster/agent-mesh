@@ -11,6 +11,7 @@ import {
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
+import { eq } from 'drizzle-orm';
 import type {
   ArtifactKind,
   Attachment,
@@ -39,6 +40,9 @@ import type {
   MemoryCategory,
   MemoryScope,
   MemorySource,
+  McpServerEntryKind,
+  McpServerScope,
+  McpTransport,
   MessageActivityItem,
   MessageRole,
   ProjectContextSelection,
@@ -274,6 +278,56 @@ export const projectEnvVars = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [uniqueIndex('uq_project_env_vars_project_id_key').on(table.projectId, table.key)],
+);
+
+export const mcpServers = pgTable(
+  'mcp_servers',
+  {
+    id: text('id').primaryKey(),
+    scope: text('scope').$type<McpServerScope>().notNull().default('global'),
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    description: text('description').notNull().default(''),
+    transport: text('transport').$type<McpTransport>().notNull().default('stdio'),
+    command: text('command'),
+    argsJson: jsonb('args_json').$type<string[]>().notNull().default([]),
+    url: text('url'),
+    enabled: boolean('enabled').notNull().default(true),
+    allowInPlanMode: boolean('allow_in_plan_mode').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_mcp_servers_project_id').on(table.projectId),
+    uniqueIndex('uq_mcp_servers_global_name').on(table.name).where(eq(table.scope, 'global')),
+    uniqueIndex('uq_mcp_servers_project_name')
+      .on(table.projectId, table.name)
+      .where(eq(table.scope, 'project')),
+  ],
+);
+
+export const mcpServerEntries = pgTable(
+  'mcp_server_entries',
+  {
+    id: text('id').primaryKey(),
+    serverId: text('server_id')
+      .notNull()
+      .references(() => mcpServers.id, { onDelete: 'cascade' }),
+    kind: text('kind').$type<McpServerEntryKind>().notNull().default('env'),
+    key: text('key').notNull(),
+    encryptedValue: text('encrypted_value').notNull(),
+    isSecret: boolean('is_secret').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_mcp_server_entries_server_id').on(table.serverId),
+    uniqueIndex('uq_mcp_server_entries_server_kind_key').on(
+      table.serverId,
+      table.kind,
+      table.key,
+    ),
+  ],
 );
 
 export const sessions = pgTable(
@@ -765,6 +819,8 @@ export const schema = {
   projectFiles,
   projectArtifacts,
   projectEnvVars,
+  mcpServers,
+  mcpServerEntries,
   cliCompanions,
   providerAccounts,
   routingPolicies,
@@ -795,6 +851,10 @@ export type ProjectArtifactRow = typeof projectArtifacts.$inferSelect;
 export type NewProjectArtifactRow = typeof projectArtifacts.$inferInsert;
 export type ProjectEnvVarRow = typeof projectEnvVars.$inferSelect;
 export type NewProjectEnvVarRow = typeof projectEnvVars.$inferInsert;
+export type McpServerRow = typeof mcpServers.$inferSelect;
+export type NewMcpServerRow = typeof mcpServers.$inferInsert;
+export type McpServerEntryRow = typeof mcpServerEntries.$inferSelect;
+export type NewMcpServerEntryRow = typeof mcpServerEntries.$inferInsert;
 export type CliCompanionRow = typeof cliCompanions.$inferSelect;
 export type NewCliCompanionRow = typeof cliCompanions.$inferInsert;
 export type ProviderAccountRow = typeof providerAccounts.$inferSelect;

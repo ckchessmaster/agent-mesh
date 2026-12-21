@@ -1,7 +1,12 @@
 import { createRequire } from 'node:module';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { HarnessType, TurnSkillCatalogEntry } from '@agentmesh/shared';
+import {
+  RESERVED_MCP_SERVER_NAMES,
+  type HarnessType,
+  type TurnMcpServerSpec,
+  type TurnSkillCatalogEntry,
+} from '@agentmesh/shared';
 import { sanitizeProfileSegment } from './types.js';
 
 export interface McpServerSpec {
@@ -16,6 +21,8 @@ export interface McpServerSpec {
   url?: string;
   /** Remote transport flavor; defaults to `http` (streamable HTTP) when unset. */
   transport?: 'http' | 'sse';
+  /** Decrypted HTTP headers for remote servers (user-configured MCP servers). */
+  headers?: Record<string, string>;
 }
 
 /** True when a spec targets a remote HTTP/SSE MCP server instead of a stdio subprocess. */
@@ -50,6 +57,11 @@ export function buildPlaywrightRemoteMcpSpec(
 
 export interface StagedMcpConfig {
   servers: Record<string, McpServerSpec>;
+  /**
+   * User-configured custom MCP servers merged into `servers` (name plus their
+   * Plan Mode allowlist flag). Built-in servers are never listed here.
+   */
+  customServers: { name: string; allowInPlanMode: boolean }[];
   browserProfileDir: string | null;
   skillsFilePath?: string | null;
   claudeConfigPath: string | null;
@@ -67,17 +79,31 @@ export const PLAN_MODE_ALLOWED_MCP_SERVERS = [
 /**
  * Returns the subset of staged MCP server names that are safe and expected
  * to run without interactive approval in read-only Plan Mode (`grill_me` / `interactive`).
- * Intentionally excludes computer-use servers (`playwright`, `agentmesh-desktop`).
+ * Intentionally excludes computer-use servers (`playwright`, `agentmesh-desktop`)
+ * and user-configured servers unless they opted in via `allowInPlanMode`.
  */
 export function getPlanModeAllowedMcpServers(
-  mcpConfig?: Pick<StagedMcpConfig, 'servers'> | null,
+  mcpConfig?:
+    | {
+        servers?: Record<string, McpServerSpec>;
+        customServers?: readonly { name: string; allowInPlanMode: boolean }[];
+      }
+    | null,
 ): string[] {
   if (!mcpConfig?.servers) {
     return [];
   }
-  return PLAN_MODE_ALLOWED_MCP_SERVERS.filter((name) =>
+  const builtin = PLAN_MODE_ALLOWED_MCP_SERVERS.filter((name) =>
     Object.prototype.hasOwnProperty.call(mcpConfig.servers, name),
   );
+  const custom = (mcpConfig.customServers ?? [])
+    .filter(
+      (entry) =>
+        entry.allowInPlanMode &&
+        Object.prototype.hasOwnProperty.call(mcpConfig.servers as Record<string, McpServerSpec>, entry.name),
+    )
+    .map((entry) => entry.name);
+  return [...builtin, ...custom];
 }
 
 export interface ResolveDesktopMcpCommandOptions {
@@ -354,6 +380,12 @@ export function formatCodexMcpConfigOverrides(
   for (const [name, spec] of Object.entries(servers)) {
     const serverKey = formatTomlKey(name);
     if (isRemoteMcpServerSpec(spec)) {
+      // NOTE: remote server headers are intentionally never emitted here —
+      // `-c` overrides land in the codex process argv (visible via ps /
+      // /proc/<pid>/cmdline). `stageMcpConfigForTurn` rewrites header-bearing
+      // remote specs into an `mcp-remote --header-file` stdio bridge for
+      // codex/agy before this formatter runs, so specs reaching this point
+      // are guaranteed header-free.
       args.push('-c', `mcp_servers.${serverKey}.url=${escapeTomlString(spec.url!)}`);
       args.push(
         '-c',
@@ -398,6 +430,75 @@ export interface StageMcpConfigOptions extends BuildComputerUseMcpServersOptions
    */
   skillCatalog?: readonly TurnSkillCatalogEntry[] | null;
   skillsServerCommand?: McpServerSpec | null;
+  /**
+   * Optional resolved user-configured MCP servers for this turn (global +
+   * project scope, already Plan Mode filtered and decrypted server-side).
+   * Merged into the staged server map without ever overriding built-in or
+   * reserved names.
+   */
+  customServers?: readonly TurnMcpServerSpec[] | null;
+}
+
+const RESERVED_MCP_NAME_SET = new Set<string>(RESERVED_MCP_SERVER_NAMES);
+
+/** Converts a resolved per-turn server spec into the runner's staging spec shape. */
+export function turnMcpServerSpecToMcpServerSpec(spec: TurnMcpServerSpec): McpServerSpec {
+  if (spec.transport === 'stdio') {
+    return {
+      command: spec.command ?? undefined,
+      args: spec.args ?? [],
+      ...(spec.env && Object.keys(spec.env).length > 0 ? { env: spec.env } : {}),
+    };
+  }
+  return {
+    url: spec.url ?? undefined,
+    transport: spec.transport === 'sse' ? 'sse' : 'http',
+    ...(spec.headers && Object.keys(spec.headers).length > 0 ? { headers: spec.headers } : {}),
+  };
+}
+
+/**
+ * Serializes headers into the `mcp-remote --header-file` format ("One
+ * `Name: value` per line; `#` starts a comment"). Control characters and
+ * colons are stripped from keys, and CR/LF/control chars from values, so a
+ * crafted header can never inject extra lines into the file.
+ */
+export function formatMcpHeaderFile(headers: Record<string, string>): string {
+  const lines: string[] = [];
+  for (const [key, value] of Object.entries(headers)) {
+    const safeKey = key
+      .replace(/[\u0000-\u001f:]/g, '')
+      .trim();
+    const safeValue = value.replace(/[\u0000-\u001f]/g, '');
+    if (!safeKey) continue;
+    lines.push(`${safeKey}: ${safeValue}`);
+  }
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
+/**
+ * Builds an `npx mcp-remote` stdio bridge spec for a remote server whose
+ * headers cannot be passed through the target harness natively (codex/agy).
+ *
+ * Header values are NEVER placed on the command line: mcp-remote's
+ * `--header-file` reads them from a staged 0600 file instead, keeping secret
+ * values out of `ps` / `/proc/<pid>/cmdline`. The file is staged per turn and
+ * removed by `cleanup()`.
+ */
+export function buildMcpRemoteBridgeSpec(
+  spec: McpServerSpec,
+  headerFilePath: string,
+  platform?: NodeJS.Platform,
+): McpServerSpec {
+  const url = spec.url?.trim();
+  if (!url) {
+    return spec;
+  }
+  const command = (platform ?? process.platform) === 'win32' ? 'npx.cmd' : 'npx';
+  return {
+    command,
+    args: ['-y', 'mcp-remote@latest', url, '--header-file', headerFilePath],
+  };
 }
 
 /**
@@ -424,12 +525,26 @@ export async function stageMcpConfigForTurn(
     servers['agentmesh-memory'] = opts.memoryServer;
   }
 
+  // Merge user-configured custom MCP servers. Reserved built-in names and any
+  // already-staged server (playwright, agentmesh-desktop, agentmesh-memory,
+  // agentmesh-skills) always win; user configs can never shadow them.
+  const customServerMeta: { name: string; allowInPlanMode: boolean }[] = [];
+  for (const custom of opts.customServers ?? []) {
+    const name = custom.name?.trim();
+    if (!name || RESERVED_MCP_NAME_SET.has(name)) continue;
+    if (Object.prototype.hasOwnProperty.call(servers, name)) continue;
+    if (!custom.command && !custom.url) continue;
+    servers[name] = turnMcpServerSpecToMcpServerSpec(custom);
+    customServerMeta.push({ name, allowInPlanMode: custom.allowInPlanMode === true });
+  }
+
   const skillCatalog = opts.skillCatalog ?? [];
   const hasSkills = skillCatalog.length > 0;
 
   if (Object.keys(servers).length === 0 && !hasSkills) {
     return {
       servers: {},
+      customServers: [],
       browserProfileDir: null,
       skillsFilePath: null,
       claudeConfigPath: null,
@@ -470,6 +585,30 @@ export async function stageMcpConfigForTurn(
     };
   }
 
+  // codex/agy cannot carry remote MCP headers through their native config
+  // without putting secret values in the process argv (`-c http_headers=...`
+  // / `mcp-remote --header`). Rewrite header-bearing remote specs into an
+  // `mcp-remote --header-file` stdio bridge backed by a staged 0600 file so
+  // secrets never appear in `ps` / `/proc/<pid>/cmdline`. claude/copilot keep
+  // native remote specs (headers live in their staged JSON config files).
+  if (opts.harness === 'codex' || opts.harness === 'agy') {
+    for (const [name, spec] of Object.entries(servers)) {
+      if (!isRemoteMcpServerSpec(spec)) continue;
+      const headers = spec.headers;
+      if (!headers || Object.keys(headers).length === 0) continue;
+      const headerFilePath = path.join(
+        mcpRootDir,
+        `${filePrefix}-headers-${sanitizeProfileSegment(name)}.txt`,
+      );
+      await fs.writeFile(headerFilePath, formatMcpHeaderFile(headers), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      createdFiles.push(headerFilePath);
+      servers[name] = buildMcpRemoteBridgeSpec(spec, headerFilePath, opts.platform);
+    }
+  }
+
   let claudeConfigPath: string | null = null;
   let copilotConfigPath: string | null = null;
   let agyMcpConfigPath: string | null = null;
@@ -480,7 +619,13 @@ export async function stageMcpConfigForTurn(
     const claudeServers: Record<string, unknown> = {};
     for (const [name, spec] of Object.entries(servers)) {
       claudeServers[name] = isRemoteMcpServerSpec(spec)
-        ? { type: spec.transport ?? 'http', url: spec.url }
+        ? {
+            type: spec.transport ?? 'http',
+            url: spec.url,
+            ...(spec.headers && Object.keys(spec.headers).length > 0
+              ? { headers: spec.headers }
+              : {}),
+          }
         : {
             command: spec.command,
             args: spec.args ?? [],
@@ -504,6 +649,9 @@ export async function stageMcpConfigForTurn(
             type: spec.transport ?? 'http',
             url: spec.url,
             tools: ['*'],
+            ...(spec.headers && Object.keys(spec.headers).length > 0
+              ? { headers: spec.headers }
+              : {}),
           }
         : {
             type: 'local',
@@ -537,6 +685,9 @@ export async function stageMcpConfigForTurn(
 
     const agyServers: Record<string, unknown> = {};
     for (const [name, spec] of Object.entries(servers)) {
+      // Header-bearing remote specs were already rewritten into stdio bridge
+      // specs (with a staged --header-file) above; only header-free remotes
+      // reach the native `serverUrl` form here.
       agyServers[name] = isRemoteMcpServerSpec(spec) ? { serverUrl: spec.url } : spec;
     }
     await fs.writeFile(
@@ -574,6 +725,7 @@ export async function stageMcpConfigForTurn(
 
   return {
     servers,
+    customServers: customServerMeta,
     browserProfileDir,
     skillsFilePath,
     claudeConfigPath,

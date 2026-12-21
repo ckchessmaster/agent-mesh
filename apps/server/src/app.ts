@@ -153,6 +153,12 @@ import {
 } from './benchmarks/benchmark-store.js';
 import { createAttachmentStorage } from './storage/s3.js';
 import type { AttachmentStorage } from './storage/s3.js';
+import {
+  DrizzleMcpServerStore,
+  InMemoryMcpServerStore,
+  type McpServerStore,
+} from './mcp/mcp-server-store.js';
+import { registerMcpServerRoutes } from './routes/mcp-servers.js';
 
 export interface AppContext {
   config: AppConfig;
@@ -185,6 +191,7 @@ export interface AppContext {
   shipRunner: ShipRunner;
   customSkillStore: CustomSkillStore;
   skillPackageStore: SkillPackageStore;
+  mcpServerStore: McpServerStore;
   memoryStore: MemoryStore;
   benchmarkStore: BenchmarkStore;
   benchmarkEventBus: BenchmarkEventBus;
@@ -228,6 +235,7 @@ export interface AppDependencies {
   shipRunner?: ShipRunner;
   customSkillStore?: CustomSkillStore;
   skillPackageStore?: SkillPackageStore;
+  mcpServerStore?: McpServerStore;
   memoryStore?: MemoryStore;
   benchmarkStore?: BenchmarkStore;
   benchmarkEventBus?: BenchmarkEventBus;
@@ -517,6 +525,12 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     deps.memoryStore ??
     (deps.db ? new DrizzleMemoryStore(deps.db) : new InMemoryMemoryStore());
 
+  const mcpServerStore =
+    deps.mcpServerStore ??
+    (deps.db
+      ? new DrizzleMcpServerStore(deps.db, config.masterEncryptionKey)
+      : new InMemoryMcpServerStore(config.masterEncryptionKey));
+
   let shipRunnerRef: ShipRunner | undefined = deps.shipRunner;
   const resolvedRunnerDispatcher = deps.runnerDispatcher ?? runnerHub;
 
@@ -541,6 +555,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       eventBus: sessionEventBus,
       webPushService,
       customSkillStore,
+      mcpServerStore,
       memoryStore,
       memoryTurnTokenSecret: config.masterEncryptionKey,
       onShipRequested:
@@ -640,6 +655,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     shipRunner,
     customSkillStore,
     skillPackageStore,
+    mcpServerStore,
     memoryStore,
     benchmarkStore,
     benchmarkEventBus,
@@ -821,6 +837,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     memoryTokenSecret: config.masterEncryptionKey,
     projectStore,
     now: deps.now,
+  });
+  registerMcpServerRoutes(app, {
+    mcpServerStore,
+    runnerHub,
   });
 
   // Register downstream feature plugins cleanly

@@ -1,0 +1,138 @@
+import {
+  CreateMcpServerInputSchema,
+  TestMcpServerRequestSchema,
+  TestMcpServerResultSchema,
+  UpdateMcpServerInputSchema,
+  type TestMcpServerResult,
+} from '@agentmesh/shared';
+import type { FastifyInstance } from 'fastify';
+import {
+  RunnerRpcTimeoutError,
+  RunnerUnavailableError,
+  type RunnerHub,
+} from '../runner/runner-hub.js';
+import {
+  McpServerConflictError,
+  McpServerError,
+  type McpServerStore,
+} from '../mcp/mcp-server-store.js';
+
+export interface McpServerRoutesDeps {
+  mcpServerStore?: McpServerStore;
+  runnerHub?: RunnerHub;
+  /** Default probe budget for the runner-side "Test connection" RPC. */
+  mcpTestTimeoutMs?: number;
+}
+
+const DEFAULT_TEST_TIMEOUT_MS = 20_000;
+
+export function registerMcpServerRoutes(app: FastifyInstance, deps: McpServerRoutesDeps): void {
+  app.get<{ Querystring: { projectId?: string } }>('/api/mcp-servers', async (request) => {
+    if (!deps.mcpServerStore) {
+      return { servers: [] };
+    }
+    const rawProjectId = request.query.projectId?.trim();
+    const servers = await deps.mcpServerStore.list({
+      projectId: rawProjectId || null,
+      includeGlobal: true,
+    });
+    return { servers };
+  });
+
+  app.post('/api/mcp-servers', async (request, reply) => {
+    if (!deps.mcpServerStore) {
+      return reply.code(501).send({ error: 'mcp_servers_unavailable', message: 'MCP server store is not configured' });
+    }
+    const input = CreateMcpServerInputSchema.parse(request.body);
+    try {
+      const server = await deps.mcpServerStore.create(input);
+      return reply.code(201).send({ server });
+    } catch (err) {
+      if (err instanceof McpServerConflictError) {
+        return reply.code(409).send({ error: 'mcp_server_conflict', message: err.message });
+      }
+      if (err instanceof McpServerError) {
+        return reply.code(400).send({ error: 'mcp_server_invalid', message: err.message });
+      }
+      throw err;
+    }
+  });
+
+  app.patch<{ Params: { id: string } }>('/api/mcp-servers/:id', async (request, reply) => {
+    if (!deps.mcpServerStore) {
+      return reply.code(501).send({ error: 'mcp_servers_unavailable', message: 'MCP server store is not configured' });
+    }
+    const input = UpdateMcpServerInputSchema.parse(request.body);
+    try {
+      const server = await deps.mcpServerStore.update(request.params.id, input);
+      if (!server) {
+        return reply.code(404).send({ error: 'mcp_server_not_found', message: 'MCP server not found' });
+      }
+      return { server };
+    } catch (err) {
+      if (err instanceof McpServerConflictError) {
+        return reply.code(409).send({ error: 'mcp_server_conflict', message: err.message });
+      }
+      if (err instanceof McpServerError) {
+        return reply.code(400).send({ error: 'mcp_server_invalid', message: err.message });
+      }
+      throw err;
+    }
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/mcp-servers/:id', async (request, reply) => {
+    if (!deps.mcpServerStore) {
+      return reply.code(501).send({ error: 'mcp_servers_unavailable', message: 'MCP server store is not configured' });
+    }
+    const deleted = await deps.mcpServerStore.delete(request.params.id);
+    if (!deleted) {
+      return reply.code(404).send({ error: 'mcp_server_not_found', message: 'MCP server not found' });
+    }
+    return { deleted: true };
+  });
+
+  app.post<{ Params: { id: string }; Body: unknown }>(
+    '/api/mcp-servers/:id/test',
+    async (request, reply) => {
+      if (!deps.mcpServerStore) {
+        return reply.code(501).send({ error: 'mcp_servers_unavailable', message: 'MCP server store is not configured' });
+      }
+      if (!deps.runnerHub?.testMcpServer) {
+        return reply.code(501).send({ error: 'runner_unavailable', message: 'No runner hub configured for MCP connection tests' });
+      }
+      const body = TestMcpServerRequestSchema.parse(request.body ?? {});
+      const spec = await deps.mcpServerStore.resolveSpecForTest(request.params.id);
+      if (!spec) {
+        return reply.code(404).send({ error: 'mcp_server_not_found', message: 'MCP server not found' });
+      }
+
+      const timeoutMs = deps.mcpTestTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS;
+      try {
+        const result = await deps.runnerHub.testMcpServer(
+          {
+            runnerId: body.runnerId,
+            spec,
+            timeoutMs,
+          },
+          timeoutMs,
+        );
+        const parsed = TestMcpServerResultSchema.parse({
+          ok: result.ok,
+          latencyMs: result.latencyMs,
+          toolCount: result.toolCount,
+          tools: result.tools,
+          error: result.error ?? null,
+        });
+        return { result: parsed };
+      } catch (err) {
+        if (err instanceof RunnerUnavailableError) {
+          return reply.code(503).send({ error: 'runner_unavailable', message: err.message });
+        }
+        if (err instanceof RunnerRpcTimeoutError) {
+          return reply.code(504).send({ error: 'runner_timeout', message: err.message });
+        }
+        throw err;
+      }
+    },
+  );
+}

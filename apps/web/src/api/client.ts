@@ -31,6 +31,7 @@ import type {
   CreateCliCompanionInput,
   CreateCustomSkillInput,
   CreateGitHubPatInput,
+  CreateMcpServerInput,
   CreateMemoryInput,
   CreateProjectInput,
   CreateProviderInput,
@@ -58,6 +59,9 @@ import type {
   MemoryDto,
   MemoryFilters,
   MemoryListResponse,
+  McpServerDto,
+  McpServersListResponse,
+  McpServerResponse,
   ProjectArtifactDto,
   ProjectDetailResponse,
   ProjectDto,
@@ -94,6 +98,7 @@ import type {
   StrataInstallModelInput,
   StrataInstanceDto,
   StrataTelemetrySnapshot,
+  TestMcpServerResponse,
   TriggerBenchmarkCaptureInput,
   TriggerBenchmarkJudgeInput,
   TriggerHarnessSyncInput,
@@ -106,6 +111,7 @@ import type {
   UpdateCliCompanionInput,
   UpdateCustomSkillInput,
   UpdateGitHubPatInput,
+  UpdateMcpServerInput,
   UpdateMemoryInput,
   UpdateProjectInput,
   UpdateProviderInput,
@@ -1082,6 +1088,53 @@ export class ApiClient {
         method: 'DELETE',
       },
     );
+  }
+
+  // ---- MCP Servers ----
+
+  /**
+   * Lists MCP servers. With `projectId`, returns global servers plus that
+   * project's servers (project entries override globals by name at dispatch).
+   */
+  listMcpServers(projectId?: string): Promise<McpServerDto[]> {
+    const qs = projectId?.trim() ? `?projectId=${encodeURIComponent(projectId.trim())}` : '';
+    return this.request<McpServersListResponse>(`/api/mcp-servers${qs}`).then(
+      (res) => res.servers,
+    );
+  }
+
+  createMcpServer(input: CreateMcpServerInput): Promise<McpServerDto> {
+    return this.request<McpServerResponse>('/api/mcp-servers', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((res) => res.server);
+  }
+
+  updateMcpServer(id: string, input: UpdateMcpServerInput): Promise<McpServerDto> {
+    return this.request<McpServerResponse>(`/api/mcp-servers/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }).then((res) => res.server);
+  }
+
+  async deleteMcpServer(id: string): Promise<void> {
+    await this.request<{ deleted: boolean }>(`/api/mcp-servers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * Runs the on-demand "Test connection" probe on a connected runner using
+   * the server's real (decrypted) config. Secret values never leave the server.
+   */
+  testMcpServer(id: string, runnerId?: string): Promise<TestMcpServerResponse['result']> {
+    return this.request<TestMcpServerResponse>(
+      `/api/mcp-servers/${encodeURIComponent(id)}/test`,
+      {
+        method: 'POST',
+        body: JSON.stringify(runnerId ? { runnerId } : {}),
+      },
+    ).then((res) => res.result);
   }
 
   // ---- Memories ----

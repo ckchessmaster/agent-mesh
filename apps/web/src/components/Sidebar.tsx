@@ -612,7 +612,7 @@ export function Sidebar({
             >
               <span className="flex items-center gap-2">
                 <BookOpen className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />
-                <span>Skills</span>
+                <span>Skills &amp; MCP</span>
               </span>
             </button>
           )}
