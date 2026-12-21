@@ -6,6 +6,7 @@ import {
   AgyHarnessAdapter,
   buildComputerUseMcpServers,
   buildComputerUseSystemPrompt,
+  buildPlaywrightRemoteMcpSpec,
   buildMemorySystemPrompt,
   ClaudeHarnessAdapter,
   CodexHarnessAdapter,
@@ -628,5 +629,161 @@ describe('Plan Mode MCP allowlist for agentmesh-memory & agentmesh-skills', () =
     expect(autopilotInv.args).not.toContain('--allowedTools');
 
     await staged.cleanup();
+  });
+});
+
+describe('persistent Playwright MCP wiring', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  const PERSISTENT_URL = 'http://127.0.0.1:43210/mcp';
+
+  it('maps persistent browser URLs natively for claude/copilot and via stdio bridge for codex/agy', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'am-pw-mcp-'));
+    tempDirs.push(root);
+    const stateRoot = path.join(root, 'state');
+    const worktree = path.join(root, 'worktree');
+    await fs.mkdir(worktree, { recursive: true });
+
+    // claude: native streamable-HTTP remote entry
+    const claudeStaged = await stageMcpConfigForTurn({
+      computerUse: true,
+      harness: 'claude',
+      sessionId: 'sess-pw-1',
+      turnId: 'turn-1',
+      stateRoot,
+      worktreePath: worktree,
+      platform: 'linux',
+      playwrightServerUrl: PERSISTENT_URL,
+    });
+    const claudeJson = JSON.parse(
+      await fs.readFile(claudeStaged.claudeConfigPath!, 'utf8'),
+    ) as { mcpServers: Record<string, { type?: string; url?: string; command?: string }> };
+    expect(claudeJson.mcpServers.playwright).toEqual({
+      type: 'http',
+      url: PERSISTENT_URL,
+    });
+    expect(claudeJson.mcpServers.playwright?.command).toBeUndefined();
+    await claudeStaged.cleanup();
+
+    // copilot: native http entry with wildcard tools
+    const copilotStaged = await stageMcpConfigForTurn({
+      computerUse: true,
+      harness: 'copilot',
+      sessionId: 'sess-pw-1',
+      turnId: 'turn-2',
+      stateRoot,
+      worktreePath: worktree,
+      platform: 'linux',
+      playwrightServerUrl: PERSISTENT_URL,
+    });
+    const copilotJson = JSON.parse(
+      await fs.readFile(copilotStaged.copilotConfigPath!, 'utf8'),
+    ) as { mcpServers: Record<string, { type?: string; url?: string; tools?: string[] }> };
+    expect(copilotJson.mcpServers.playwright).toEqual({
+      type: 'http',
+      url: PERSISTENT_URL,
+      tools: ['*'],
+    });
+    await copilotStaged.cleanup();
+
+    // codex: stdio bridge (mcp-remote) instead of a native remote entry
+    const codexStaged = await stageMcpConfigForTurn({
+      computerUse: true,
+      harness: 'codex',
+      sessionId: 'sess-pw-1',
+      turnId: 'turn-3',
+      stateRoot,
+      worktreePath: worktree,
+      platform: 'linux',
+      playwrightServerUrl: PERSISTENT_URL,
+    });
+    const codexJoined = codexStaged.codexConfigArgs.join(' ');
+    expect(codexJoined).toContain('mcp_servers.playwright.command="npx"');
+    expect(codexJoined).toContain('mcp-remote@latest');
+    expect(codexJoined).toContain(PERSISTENT_URL);
+    expect(codexJoined).not.toContain('@playwright/mcp');
+    await codexStaged.cleanup();
+
+    // agy: stdio bridge spec in the ephemeral plugin mcp_config.json
+    const agyStaged = await stageMcpConfigForTurn({
+      computerUse: true,
+      harness: 'agy',
+      sessionId: 'sess-pw-1',
+      turnId: 'turn-4',
+      stateRoot,
+      worktreePath: worktree,
+      platform: 'linux',
+      playwrightServerUrl: PERSISTENT_URL,
+    });
+    const agyJson = JSON.parse(
+      await fs.readFile(agyStaged.agyMcpConfigPath!, 'utf8'),
+    ) as { mcpServers: Record<string, { command?: string; args?: string[] }> };
+    expect(agyJson.mcpServers.playwright?.args).toContain('mcp-remote@latest');
+    expect(agyJson.mcpServers.playwright?.args).toContain(PERSISTENT_URL);
+    await agyStaged.cleanup();
+  });
+
+  it('falls back to per-turn stdio playwright when no persistent server URL is set', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'am-pw-mcp-'));
+    tempDirs.push(root);
+    const staged = await stageMcpConfigForTurn({
+      computerUse: true,
+      harness: 'claude',
+      sessionId: 'sess-pw-2',
+      turnId: 'turn-1',
+      stateRoot: path.join(root, 'state'),
+      worktreePath: path.join(root, 'worktree'),
+      platform: 'linux',
+      playwrightServerUrl: null,
+    });
+    const claudeJson = JSON.parse(
+      await fs.readFile(staged.claudeConfigPath!, 'utf8'),
+    ) as { mcpServers: Record<string, { command?: string; args?: string[] }> };
+    expect(claudeJson.mcpServers.playwright?.command).toBe('npx');
+    expect(claudeJson.mcpServers.playwright?.args).toContain('@playwright/mcp@latest');
+    await staged.cleanup();
+  });
+
+  it('builds harness-native remote specs and persistent-browser system prompt guidance', () => {
+    expect(buildPlaywrightRemoteMcpSpec('claude', PERSISTENT_URL)).toEqual({
+      url: PERSISTENT_URL,
+      transport: 'http',
+    });
+    const codexSpec = buildPlaywrightRemoteMcpSpec('codex', PERSISTENT_URL, 'win32');
+    expect(codexSpec.command).toBe('npx.cmd');
+    expect(codexSpec.args).toEqual(['-y', 'mcp-remote@latest', PERSISTENT_URL]);
+
+    const sysPrompt = buildComputerUseSystemPrompt({
+      hasDesktop: false,
+      hasBrowser: true,
+      browserProfileDir: '/state/browser-profiles/sess-pw-1',
+      persistentBrowser: true,
+    });
+    expect(sysPrompt).toContain('PERSISTS ACROSS TURNS');
+    expect(sysPrompt).toContain('Close Browser');
+
+    const ephemeralPrompt = buildComputerUseSystemPrompt({
+      hasDesktop: false,
+      hasBrowser: true,
+    });
+    expect(ephemeralPrompt).not.toContain('PERSISTS ACROSS TURNS');
+  });
+
+  it('emits url-based TOML overrides for remote specs in formatCodexMcpConfigOverrides', () => {
+    const args = formatCodexMcpConfigOverrides({
+      playwright: { url: PERSISTENT_URL, transport: 'http' },
+    });
+    expect(args).toContain('-c');
+    expect(args.join(' ')).toContain(`mcp_servers.playwright.url="${PERSISTENT_URL}"`);
+    expect(args.join(' ')).toContain('mcp_servers.playwright.experimental_use_rmcp_client=true');
   });
 });

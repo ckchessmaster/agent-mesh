@@ -145,6 +145,15 @@ export interface HarnessExecutorLogger {
   error(message: string): void;
 }
 
+/**
+ * Minimal contract the turn executor needs from the runner-managed persistent
+ * Playwright browser pool (`PlaywrightSessionManager`).
+ */
+export interface PersistentBrowserSessionManager {
+  ensureSession(sessionId: string): Promise<{ url: string }>;
+  touch(sessionId: string): void;
+}
+
 export interface HarnessExecutorOptions {
   stateRoot: string;
   /**
@@ -172,6 +181,13 @@ export interface HarnessExecutorOptions {
   platform?: NodeJS.Platform;
   playwrightHeadless?: boolean;
   playwrightMcpCommand?: string;
+  /**
+   * Runner-managed persistent Playwright browser pool. When set (and no custom
+   * `playwrightMcpCommand` override exists), computer-use turns connect to a
+   * long-lived per-session `@playwright/mcp` HTTP server instead of spawning a
+   * stdio server that dies with the turn.
+   */
+  playwrightSessionManager?: PersistentBrowserSessionManager;
   allowVisionFallback?: boolean;
   enableNativeContextProbe?: boolean;
 }

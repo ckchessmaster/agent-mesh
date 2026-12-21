@@ -144,6 +144,10 @@ export const RunnerEnvSchema = z.object({
   AGENTMESH_AUTH_SYNC: optionalBooleanTrueDefault,
   RUNNER_PLAYWRIGHT_HEADLESS: optionalBooleanFalseDefault,
   RUNNER_PLAYWRIGHT_MCP_COMMAND: optionalNonEmptyString,
+  RUNNER_PLAYWRIGHT_IDLE_TIMEOUT_MS: z.preprocess(
+    (value) => (value === undefined || value === null || value === '' ? undefined : value),
+    z.coerce.number().int().positive().optional(),
+  ),
   RUNNER_DESKTOP_ALLOW_VISION_FALLBACK: optionalBooleanTrueDefault,
   RUNNER_KEEP_AWAKE: z.preprocess(
     (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
@@ -228,6 +232,8 @@ export interface RunnerConfig {
   hasExplicitWrapperAllowlist: boolean;
   playwrightHeadless?: boolean;
   playwrightMcpCommand?: string;
+  /** Idle teardown timeout for the persistent per-session Playwright browser (default 30m). */
+  playwrightIdleTimeoutMs?: number;
   allowVisionFallback?: boolean;
   keepAwakePolicy: RunnerKeepAwakePolicy;
   updateAllowedHosts?: string[];
@@ -436,6 +442,9 @@ export function loadRunnerConfig(
     playwrightHeadless: parsed.RUNNER_PLAYWRIGHT_HEADLESS,
     ...(parsed.RUNNER_PLAYWRIGHT_MCP_COMMAND
       ? { playwrightMcpCommand: parsed.RUNNER_PLAYWRIGHT_MCP_COMMAND }
+      : {}),
+    ...(parsed.RUNNER_PLAYWRIGHT_IDLE_TIMEOUT_MS !== undefined
+      ? { playwrightIdleTimeoutMs: parsed.RUNNER_PLAYWRIGHT_IDLE_TIMEOUT_MS }
       : {}),
     allowVisionFallback: parsed.RUNNER_DESKTOP_ALLOW_VISION_FALLBACK,
     keepAwakePolicy,

@@ -29,6 +29,7 @@ import {
 } from './memory/windows-ram-helper.js';
 import { HarnessTurnExecutor } from './harnesses/index.js';
 import { CompanionMonitor } from './health/companion-monitor.js';
+import { PlaywrightSessionManager } from './desktop/playwright-session-manager.js';
 import { hydrateProcessPathFromWindowsRegistry } from './process/path-resolver.js';
 import { RunnerDaemon, type RunnerDaemonOptions } from './runner-daemon.js';
 import { createRunnerShipHandler } from './ship/index.js';
@@ -69,6 +70,15 @@ export function createRunnerRuntime(
   options: Omit<RunnerDaemonOptions, 'config'> = {},
 ): RunnerRuntime {
   let daemonRef: RunnerDaemon | null = null;
+  const playwrightSessionManager =
+    options.playwrightSessionManager ??
+    new PlaywrightSessionManager({
+      stateRoot: config.stateRoot,
+      headless: config.playwrightHeadless,
+      playwrightMcpCommand: config.playwrightMcpCommand,
+      idleTimeoutMs: config.playwrightIdleTimeoutMs,
+      logger: options.logger,
+    });
   const turnExecutor =
     options.turnExecutor instanceof HarnessTurnExecutor
       ? options.turnExecutor
@@ -85,6 +95,7 @@ export function createRunnerRuntime(
           enableBaseUrlPreflight: true,
           playwrightHeadless: config.playwrightHeadless,
           playwrightMcpCommand: config.playwrightMcpCommand,
+          playwrightSessionManager,
           allowVisionFallback: config.allowVisionFallback,
         });
   const companionMonitor = new CompanionMonitor({
@@ -125,6 +136,7 @@ export function createRunnerRuntime(
     ...options,
     config,
     turnExecutor: options.turnExecutor ?? turnExecutor,
+    playwrightSessionManager,
     shipActionHandler: options.shipActionHandler ?? createRunnerShipHandler(),
     onConnected: () => {
       options.onConnected?.();

@@ -1957,6 +1957,20 @@ export const ServerClearMemoryMessageSchema = z.object({
 });
 export type ServerClearMemoryMessage = z.infer<typeof ServerClearMemoryMessageSchema>;
 
+/**
+ * Fire-and-forget request to tear down the runner-managed persistent
+ * Playwright browser (and its Chromium process tree) for a computer-use
+ * session. Sent when the session is archived or deleted, and from the manual
+ * "Close Browser" API. No ack is expected.
+ */
+export const ServerCloseBrowserSessionMessageSchema = z.object({
+  type: z.literal('close_browser_session'),
+  sessionId: z.string().min(1),
+});
+export type ServerCloseBrowserSessionMessage = z.infer<
+  typeof ServerCloseBrowserSessionMessageSchema
+>;
+
 export const ServerSyncHarnessesMessageSchema = z.object({
   type: z.literal('sync_harnesses'),
   requestId: z.string().min(1),
@@ -2010,6 +2024,7 @@ export const ServerToRunnerMessageSchema = z
     ServerAuthVaultCaptureRequestMessageSchema,
     ServerClearMemoryMessageSchema,
     ServerSyncHarnessesMessageSchema,
+    ServerCloseBrowserSessionMessageSchema,
   ])
   .superRefine((msg, ctx) => {
     if (

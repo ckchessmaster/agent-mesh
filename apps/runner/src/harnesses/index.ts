@@ -82,6 +82,7 @@ import type {
   HarnessExecutorOptions,
   HarnessInvocation,
   HarnessTurnRequest,
+  PersistentBrowserSessionManager,
 } from './types.js';
 
 const NOOP_LOGGER: HarnessExecutorLogger = {
@@ -292,6 +293,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
   private readonly platform?: NodeJS.Platform;
   private readonly playwrightHeadless: boolean;
   private readonly playwrightMcpCommand?: string;
+  private readonly playwrightSessionManager?: PersistentBrowserSessionManager;
   private readonly allowVisionFallback: boolean;
   private readonly enableNativeContextProbe: boolean;
   private readonly serverWsUrl?: string;
@@ -318,6 +320,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
     this.platform = options.platform;
     this.playwrightHeadless = options.playwrightHeadless ?? false;
     this.playwrightMcpCommand = options.playwrightMcpCommand;
+    this.playwrightSessionManager = options.playwrightSessionManager;
     this.allowVisionFallback = options.allowVisionFallback ?? true;
     this.serverWsUrl = options.serverWsUrl;
     const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
@@ -748,6 +751,29 @@ export class HarnessTurnExecutor implements TurnExecutor {
     const skillCatalog = req.skillContext?.skills ?? [];
     const hasAutoTriggerSkills = skillCatalog.length > 0;
 
+    // Persistent browser pool: reuse (or spawn) one runner-managed
+    // @playwright/mcp HTTP server per session so browser logins survive turn
+    // boundaries. Falls back to the legacy per-turn stdio server when the pool
+    // is unavailable, a custom playwright command is configured, or spawning
+    // fails, so a browser-pool outage never fails the turn outright.
+    let playwrightServerUrl: string | null = null;
+    if (
+      computerUseEnabled &&
+      this.playwrightSessionManager &&
+      !this.playwrightMcpCommand &&
+      !signal.aborted
+    ) {
+      try {
+        const pw = await this.playwrightSessionManager.ensureSession(req.sessionId);
+        playwrightServerUrl = pw.url;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logger.warn(
+          `[runner] Persistent Playwright server unavailable session=${req.sessionId} turn=${req.turnId}, falling back to per-turn stdio server: ${msg.slice(0, 300)}`,
+        );
+      }
+    }
+
     const mcpConfig: StagedMcpConfig | undefined =
       computerUseEnabled || memoryServerSpec || hasAutoTriggerSkills
         ? await stageMcpConfigForTurn({
@@ -760,6 +786,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
             platform: this.platform,
             playwrightHeadless: this.playwrightHeadless,
             playwrightMcpCommand: this.playwrightMcpCommand,
+            playwrightServerUrl,
             allowVisionFallback: this.allowVisionFallback,
             memoryServer: memoryServerSpec,
             skillCatalog: hasAutoTriggerSkills ? skillCatalog : null,
@@ -772,6 +799,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
             hasDesktop: Boolean(mcpConfig.servers['agentmesh-desktop']),
             hasBrowser: Boolean(mcpConfig.servers.playwright),
             browserProfileDir: mcpConfig.browserProfileDir,
+            persistentBrowser: Boolean(playwrightServerUrl),
           })
         : '';
 
@@ -1111,6 +1139,10 @@ export class HarnessTurnExecutor implements TurnExecutor {
       }
     } finally {
       await mcpConfig?.cleanup().catch(() => undefined);
+      // Reset the persistent-browser idle timer now that the turn is done.
+      if (playwrightServerUrl) {
+        this.playwrightSessionManager?.touch(req.sessionId);
+      }
     }
 
     if (summary.usage) {

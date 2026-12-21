@@ -1104,6 +1104,15 @@ function WorkspaceShell() {
     }
   };
 
+  const handleCloseBrowser = async () => {
+    if (!activeSession) return;
+    try {
+      await apiClient.closeSessionBrowser(activeSession.id);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to close browser');
+    }
+  };
+
   const handleUpdateSessionLabels = async (labels: string[]) => {
     if (!activeSession) return;
     try {
@@ -1694,6 +1703,7 @@ function WorkspaceShell() {
                 });
               }}
               onToggleComputerUse={handleToggleComputerUse}
+              onCloseBrowser={handleCloseBrowser}
               contextUsage={contextUsage}
               onPromoteArtifactToProject={handlePromoteArtifactToProject}
               artifacts={artifacts}

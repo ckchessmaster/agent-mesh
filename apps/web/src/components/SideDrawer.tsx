@@ -76,6 +76,7 @@ export interface SideDrawerProps {
   projectDetail?: ProjectDetailResponse | null;
   onUpdateProjectContextSelection?: (selection: ProjectContextSelection) => Promise<void>;
   onToggleComputerUse?: (enabled: boolean) => Promise<void>;
+  onCloseBrowser?: () => Promise<void>;
   contextUsage?: SessionContextUsage | null;
   onPromoteArtifactToProject?: (artifactName: string) => Promise<void>;
   artifacts: SessionArtifactDto[];
@@ -139,6 +140,7 @@ export function SideDrawer({
   projectDetail = null,
   onUpdateProjectContextSelection,
   onToggleComputerUse,
+  onCloseBrowser,
   contextUsage = null,
   onPromoteArtifactToProject,
   artifacts,
@@ -172,6 +174,8 @@ export function SideDrawer({
   const [launchingAutopilot, setLaunchingAutopilot] = useState(false);
   const [savingContextSelection, setSavingContextSelection] = useState(false);
   const [savingComputerUse, setSavingComputerUse] = useState(false);
+  const [closingBrowser, setClosingBrowser] = useState(false);
+  const [browserCloseNotice, setBrowserCloseNotice] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; filename: string } | null>(
     null,
   );
@@ -1589,6 +1593,43 @@ export function SideDrawer({
                   <span>
                     Warning: The agent can view your screen and control native desktop apps and an isolated browser window. Local runners also require <strong>Accepting work</strong> to be enabled.
                   </span>
+                </div>
+              )}
+              {session.computerUse && (
+                <div className="mt-2">
+                  <button
+                    type="button"
+                    disabled={closingBrowser || !onCloseBrowser}
+                    onClick={async () => {
+                      if (!onCloseBrowser) return;
+                      setClosingBrowser(true);
+                      setBrowserCloseNotice(null);
+                      try {
+                        await onCloseBrowser();
+                        setBrowserCloseNotice('Browser closed. It will relaunch on the next computer-use turn.');
+                      } finally {
+                        setClosingBrowser(false);
+                      }
+                    }}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-50"
+                  >
+                    {closingBrowser ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <X className="h-3 w-3" />
+                    )}
+                    <span>{closingBrowser ? 'Closing browser…' : 'Close Browser'}</span>
+                  </button>
+                  <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+                    The automation browser persists across turns (logins stay alive). Closing it
+                    tears down the runner's Chromium process now; a fresh browser starts on the
+                    next computer-use turn.
+                  </p>
+                  {browserCloseNotice && (
+                    <p className="mt-1 text-[10px] text-emerald-700 dark:text-emerald-400">
+                      {browserCloseNotice}
+                    </p>
+                  )}
                 </div>
               )}
             </div>

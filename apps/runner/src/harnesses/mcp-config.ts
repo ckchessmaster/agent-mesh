@@ -5,9 +5,47 @@ import type { HarnessType, TurnSkillCatalogEntry } from '@agentmesh/shared';
 import { sanitizeProfileSegment } from './types.js';
 
 export interface McpServerSpec {
-  command: string;
-  args: string[];
+  /** stdio transport launch command (omitted for remote `url`-based servers). */
+  command?: string;
+  args?: string[];
   env?: Record<string, string>;
+  /**
+   * Remote MCP endpoint for persistent servers (e.g. the runner-managed
+   * per-session Playwright browser). Mutually exclusive with `command`.
+   */
+  url?: string;
+  /** Remote transport flavor; defaults to `http` (streamable HTTP) when unset. */
+  transport?: 'http' | 'sse';
+}
+
+/** True when a spec targets a remote HTTP/SSE MCP server instead of a stdio subprocess. */
+export function isRemoteMcpServerSpec(spec: McpServerSpec): boolean {
+  return typeof spec.url === 'string' && spec.url.length > 0 && !spec.command;
+}
+
+/**
+ * Builds the per-harness `playwright` MCP spec that points at a runner-managed
+ * persistent `@playwright/mcp` server.
+ *
+ * - `claude` / `copilot` natively connect to remote streamable-HTTP MCP servers.
+ * - `codex` and `agy` get a stdio bridge (`npx -y mcp-remote <url>`) because
+ *   their remote-MCP support is experimental / version-dependent; the bridge is
+ *   universally supported and keeps the browser process runner-managed.
+ */
+export function buildPlaywrightRemoteMcpSpec(
+  harness: HarnessType,
+  url: string,
+  platform?: NodeJS.Platform,
+): McpServerSpec {
+  const trimmed = url.trim();
+  if (harness === 'claude' || harness === 'copilot') {
+    return { url: trimmed, transport: 'http' };
+  }
+  const command = (platform ?? process.platform) === 'win32' ? 'npx.cmd' : 'npx';
+  return {
+    command,
+    args: ['-y', 'mcp-remote@latest', trimmed],
+  };
 }
 
 export interface StagedMcpConfig {
@@ -222,6 +260,12 @@ export interface BuildComputerUseMcpServersOptions {
   platform?: NodeJS.Platform;
   playwrightHeadless?: boolean;
   playwrightMcpCommand?: string;
+  /**
+   * URL of a runner-managed persistent `@playwright/mcp` HTTP server for this
+   * session. When set, `playwright` is registered as a remote MCP server
+   * (instead of a per-turn stdio subprocess) so the browser survives turns.
+   */
+  playwrightServerUrl?: string | null;
   allowVisionFallback?: boolean;
   desktopCommandSpec?: McpServerSpec;
 }
@@ -252,6 +296,13 @@ export function buildComputerUseMcpServers(
 
   const profileSlug = sanitizeProfileSegment(opts.sessionId);
   const browserProfileDir = path.join(opts.stateRoot, 'browser-profiles', profileSlug);
+
+  const persistentUrl = opts.playwrightServerUrl?.trim();
+  if (persistentUrl) {
+    servers.playwright = { url: persistentUrl, transport: 'http' };
+    return { servers, browserProfileDir };
+  }
+
   const pwCmdRaw = opts.playwrightMcpCommand?.trim();
   const pwArgs = [
     '--user-data-dir',
@@ -302,8 +353,16 @@ export function formatCodexMcpConfigOverrides(
   const args: string[] = [];
   for (const [name, spec] of Object.entries(servers)) {
     const serverKey = formatTomlKey(name);
-    args.push('-c', `mcp_servers.${serverKey}.command=${escapeTomlString(spec.command)}`);
-    const renderedArgs = `[${spec.args.map(escapeTomlString).join(', ')}]`;
+    if (isRemoteMcpServerSpec(spec)) {
+      args.push('-c', `mcp_servers.${serverKey}.url=${escapeTomlString(spec.url!)}`);
+      args.push(
+        '-c',
+        `mcp_servers.${serverKey}.experimental_use_rmcp_client=${spec.transport !== 'sse'}`,
+      );
+      continue;
+    }
+    args.push('-c', `mcp_servers.${serverKey}.command=${escapeTomlString(spec.command!)}`);
+    const renderedArgs = `[${(spec.args ?? []).map(escapeTomlString).join(', ')}]`;
     args.push('-c', `mcp_servers.${serverKey}.args=${renderedArgs}`);
     if (spec.env && Object.keys(spec.env).length > 0) {
       const pairs = Object.entries(spec.env).map(
@@ -350,6 +409,17 @@ export async function stageMcpConfigForTurn(
   opts: StageMcpConfigOptions,
 ): Promise<StagedMcpConfig> {
   const { servers, browserProfileDir } = buildComputerUseMcpServers(opts);
+  const persistentPlaywrightUrl = opts.playwrightServerUrl?.trim();
+  if (persistentPlaywrightUrl && servers.playwright) {
+    // Re-point `playwright` at the runner-managed persistent server using the
+    // harness-native form (native remote for claude/copilot, stdio bridge for
+    // codex/agy).
+    servers.playwright = buildPlaywrightRemoteMcpSpec(
+      opts.harness,
+      persistentPlaywrightUrl,
+      opts.platform,
+    );
+  }
   if (opts.memoryServer) {
     servers['agentmesh-memory'] = opts.memoryServer;
   }
@@ -407,10 +477,20 @@ export async function stageMcpConfigForTurn(
     opts.harness === 'codex' ? formatCodexMcpConfigOverrides(servers) : [];
 
   if (opts.harness === 'claude') {
+    const claudeServers: Record<string, unknown> = {};
+    for (const [name, spec] of Object.entries(servers)) {
+      claudeServers[name] = isRemoteMcpServerSpec(spec)
+        ? { type: spec.transport ?? 'http', url: spec.url }
+        : {
+            command: spec.command,
+            args: spec.args ?? [],
+            ...(spec.env ? { env: spec.env } : {}),
+          };
+    }
     claudeConfigPath = path.join(mcpRootDir, `${filePrefix}-claude.json`);
     await fs.writeFile(
       claudeConfigPath,
-      JSON.stringify({ mcpServers: servers }, null, 2),
+      JSON.stringify({ mcpServers: claudeServers }, null, 2),
       'utf8',
     );
     createdFiles.push(claudeConfigPath);
@@ -419,13 +499,19 @@ export async function stageMcpConfigForTurn(
   if (opts.harness === 'copilot') {
     const copilotServers: Record<string, unknown> = {};
     for (const [name, spec] of Object.entries(servers)) {
-      copilotServers[name] = {
-        type: 'local',
-        command: spec.command,
-        args: spec.args,
-        ...(spec.env ? { env: spec.env } : {}),
-        tools: ['*'],
-      };
+      copilotServers[name] = isRemoteMcpServerSpec(spec)
+        ? {
+            type: spec.transport ?? 'http',
+            url: spec.url,
+            tools: ['*'],
+          }
+        : {
+            type: 'local',
+            command: spec.command,
+            args: spec.args ?? [],
+            ...(spec.env ? { env: spec.env } : {}),
+            tools: ['*'],
+          };
     }
     copilotConfigPath = path.join(mcpRootDir, `${filePrefix}-copilot.json`);
     await fs.writeFile(
@@ -449,6 +535,10 @@ export async function stageMcpConfigForTurn(
     const pluginJsonPath = path.join(pluginDir, 'plugin.json');
     agyMcpConfigPath = path.join(pluginDir, 'mcp_config.json');
 
+    const agyServers: Record<string, unknown> = {};
+    for (const [name, spec] of Object.entries(servers)) {
+      agyServers[name] = isRemoteMcpServerSpec(spec) ? { serverUrl: spec.url } : spec;
+    }
     await fs.writeFile(
       pluginJsonPath,
       JSON.stringify({ name: 'agentmesh-computer-use' }, null, 2),
@@ -456,7 +546,7 @@ export async function stageMcpConfigForTurn(
     );
     await fs.writeFile(
       agyMcpConfigPath,
-      JSON.stringify({ mcpServers: servers }, null, 2),
+      JSON.stringify({ mcpServers: agyServers }, null, 2),
       'utf8',
     );
 
@@ -501,6 +591,8 @@ export function buildComputerUseSystemPrompt(opts: {
   hasDesktop: boolean;
   hasBrowser: boolean;
   browserProfileDir?: string | null;
+  /** True when the browser is runner-managed and persists across turns. */
+  persistentBrowser?: boolean;
 }): string {
   const lines = [
     '[AgentMesh Computer Use Enabled]',
@@ -525,6 +617,11 @@ export function buildComputerUseSystemPrompt(opts: {
     lines.push(
       `- Browser Automation (\`playwright\` MCP): Runs against a dedicated isolated automation browser profile${opts.browserProfileDir ? ` (${opts.browserProfileDir})` : ''}, separate from the user's personal browser profile.`,
     );
+    if (opts.persistentBrowser) {
+      lines.push(
+        '- The browser session is managed by the runner and PERSISTS ACROSS TURNS: logins, cookies, and open tabs remain available on follow-up turns until the browser is closed (idle timeout, session archive/delete, or a manual "Close Browser"). Do not assume a fresh browser state at turn start; check existing tabs/sessions first.',
+      );
+    }
   }
 
   return lines.join('\n');
