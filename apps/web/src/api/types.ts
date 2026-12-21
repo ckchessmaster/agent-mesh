@@ -44,6 +44,7 @@ import type {
   CreateBenchmarkRunInput,
   CreateBenchmarkSuiteInput,
   CreateCustomSkillInput,
+  CreateMcpServerInput,
   CreateMemoryInput,
   CreateRunnerTokenResponse,
   CustomSkill,
@@ -68,6 +69,12 @@ import type {
   MemoryScope,
   MemorySearchQuery,
   MemorySource,
+  McpServerDto,
+  McpServerEntryDto,
+  McpServerEntryKind,
+  McpServerScope,
+  McpServerToolInfo,
+  McpTransport,
   MessageActivityItem,
   MessageRole,
   ProjectContextSelection,
@@ -130,6 +137,7 @@ import type {
   StrataInstallJobStatus,
   StrataRequestRecord,
   StrataTelemetrySample,
+  TestMcpServerResult,
   ThinkingLevel,
   ToolEvent,
   TriggerBenchmarkCaptureInput,
@@ -143,6 +151,7 @@ import type {
   UpdateApiKeyInput,
   UpdateApiKeyResponse,
   UpdateCustomSkillInput,
+  UpdateMcpServerInput,
   UpdateMemoryInput,
   UpdateRunnerStrataConfigInput,
   UpdateRunnerStrataConfigResponse,
@@ -199,6 +208,7 @@ export type {
   UpdateBenchmarkReviewInput,
   UpdateBenchmarkSuiteInput,
   CreateCustomSkillInput,
+  CreateMcpServerInput,
   CreateMemoryInput,
   CreateRunnerTokenResponse,
   CustomSkill,
@@ -208,6 +218,12 @@ export type {
   DiscoveredModel,
   FleetHarnessSyncResponse,
   FleetHarnessSyncRunnerResult,
+  McpServerDto,
+  McpServerEntryDto,
+  McpServerEntryKind,
+  McpServerScope,
+  McpServerToolInfo,
+  McpTransport,
   HarnessSyncItemState,
   HarnessSyncItemStatus,
   HarnessSyncMode,
@@ -264,11 +280,13 @@ export type {
   StrataInstallJobStatus,
   StrataRequestRecord,
   StrataTelemetrySample,
+  TestMcpServerResult,
   TriggerHarnessSyncInput,
   TriggerHarnessSyncResponse,
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
   UpdateCustomSkillInput,
+  UpdateMcpServerInput,
   UpdateMemoryInput,
   UpdateRunnerStrataConfigInput,
   UpdateRunnerStrataConfigResponse,
@@ -309,6 +327,20 @@ export interface SkillsListResponse {
   npxSkillInstallAvailable?: boolean;
   packages?: SkillPackage[];
   skills: SkillInfo[];
+}
+
+// ---- MCP Servers ----
+
+export interface McpServersListResponse {
+  servers: McpServerDto[];
+}
+
+export interface McpServerResponse {
+  server: McpServerDto;
+}
+
+export interface TestMcpServerResponse {
+  result: TestMcpServerResult;
 }
 
 export interface NpxSkillPreviewResponse {

@@ -43,6 +43,16 @@ import {
   MEMORY_TAGS_MAX_COUNT,
   MEMORY_TAGS_SOFT_CAP,
   MemorySearchQuerySchema,
+  CreateMcpServerInputSchema,
+  McpServerDtoSchema,
+  RESERVED_MCP_SERVER_NAMES,
+  RunnerTestMcpServerResultMessageSchema,
+  ServerTestMcpServerRequestMessageSchema,
+  TestMcpServerResultSchema,
+  TurnMcpServerSpecSchema,
+  UpdateMcpServerInputSchema,
+  validateMcpServerName,
+  validateMcpServerUrl,
   demotePendingTextToNote,
   DiscoveredModelSchema,
   extractAgentMeshArtifactsFromText,
@@ -2338,5 +2348,225 @@ describe('Visual benchmark presets, artifact extractor, and capture RPC schemas'
     });
     expect(configMsg.maxConcurrentTurns).toBe(12);
     expect(ServerToRunnerMessageSchema.parse(configMsg).type).toBe('update_runner_config');
+  });
+});
+
+describe('MCP server schemas', () => {
+  it('reserves built-in server names and validates slug-safe names', () => {
+    expect(RESERVED_MCP_SERVER_NAMES).toEqual([
+      'playwright',
+      'agentmesh-desktop',
+      'agentmesh-memory',
+      'agentmesh-skills',
+    ]);
+    expect(validateMcpServerName('github-mcp')).toBe('github-mcp');
+    expect(validateMcpServerName('  Sentry.IO  ')).toBe('sentry.io');
+    expect(() => validateMcpServerName('playwright')).toThrow(/reserved/i);
+    expect(() => validateMcpServerName('agentmesh-memory')).toThrow(/reserved/i);
+    expect(() => validateMcpServerName('Not Valid')).toThrow();
+    expect(() => validateMcpServerName('')).toThrow();
+
+    expect(() =>
+      CreateMcpServerInputSchema.parse({
+        name: 'playwright',
+        transport: 'stdio',
+        command: 'npx',
+      }),
+    ).toThrow();
+  });
+
+  it('validates remote URLs (http/https only)', () => {
+    expect(validateMcpServerUrl('https://mcp.example.com/mcp')).toBe('https://mcp.example.com/mcp');
+    expect(validateMcpServerUrl('http://localhost:8080/sse')).toBe('http://localhost:8080/sse');
+    expect(() => validateMcpServerUrl('ftp://example.com')).toThrow(/http/i);
+    expect(() => validateMcpServerUrl('not a url')).toThrow();
+
+    expect(() =>
+      CreateMcpServerInputSchema.parse({
+        name: 'remote-tools',
+        transport: 'http',
+        url: 'ftp://example.com',
+      }),
+    ).toThrow();
+    expect(() =>
+      CreateMcpServerInputSchema.parse({
+        name: 'remote-tools',
+        transport: 'sse',
+        url: 'https://mcp.example.com/sse',
+      }),
+    ).not.toThrow();
+  });
+
+  it('enforces stdio vs remote field exclusivity', () => {
+    // stdio requires command, rejects url
+    expect(() =>
+      CreateMcpServerInputSchema.parse({ name: 'local', transport: 'stdio' }),
+    ).toThrow();
+    expect(() =>
+      CreateMcpServerInputSchema.parse({
+        name: 'local',
+        transport: 'stdio',
+        command: 'npx',
+        url: 'https://example.com',
+      }),
+    ).toThrow();
+    // remote requires url, rejects command
+    expect(() =>
+      CreateMcpServerInputSchema.parse({ name: 'remote', transport: 'http' }),
+    ).toThrow();
+    expect(() =>
+      CreateMcpServerInputSchema.parse({
+        name: 'remote',
+        transport: 'http',
+        url: 'https://example.com',
+        command: 'npx',
+      }),
+    ).toThrow();
+    // stdio rejects headers; remote rejects env
+    expect(() =>
+      CreateMcpServerInputSchema.parse({
+        name: 'local',
+        transport: 'stdio',
+        command: 'npx',
+        headers: [{ kind: 'header', key: 'Authorization', value: 'x' }],
+      }),
+    ).toThrow();
+    expect(() =>
+      CreateMcpServerInputSchema.parse({
+        name: 'remote',
+        transport: 'http',
+        url: 'https://example.com',
+        env: [{ kind: 'env', key: 'API_KEY', value: 'x' }],
+      }),
+    ).toThrow();
+    // scope/projectId consistency
+    expect(() =>
+      CreateMcpServerInputSchema.parse({
+        scope: 'project',
+        name: 'local',
+        transport: 'stdio',
+        command: 'npx',
+      }),
+    ).toThrow();
+    expect(() =>
+      CreateMcpServerInputSchema.parse({
+        scope: 'global',
+        projectId: 'p1',
+        name: 'local',
+        transport: 'stdio',
+        command: 'npx',
+      }),
+    ).toThrow();
+    // valid global stdio server with env entries
+    const created = CreateMcpServerInputSchema.parse({
+      name: 'github-mcp',
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', '@modelcontextprotocol/server-github'],
+      env: [{ kind: 'env', key: 'GITHUB_PERSONAL_ACCESS_TOKEN', value: 'tok' }],
+    });
+    expect(created.scope).toBe('global');
+    expect(created.enabled).toBe(true);
+    expect(created.allowInPlanMode).toBe(false);
+    expect(created.env?.[0]?.isSecret).toBe(true);
+  });
+
+  it('validates update inputs (partial, entry kinds, duplicates)', () => {
+    expect(() =>
+      UpdateMcpServerInputSchema.parse({ enabled: false }),
+    ).not.toThrow();
+    expect(() =>
+      UpdateMcpServerInputSchema.parse({ transport: 'stdio', command: 'npx', url: 'https://x.test' }),
+    ).toThrow();
+    expect(() =>
+      UpdateMcpServerInputSchema.parse({
+        env: [
+          { kind: 'env', key: 'A', value: '1' },
+          { kind: 'env', key: 'A' },
+        ],
+      }),
+    ).toThrow(/duplicate/i);
+    // secret value may be omitted on update (preserve ciphertext)
+    expect(() =>
+      UpdateMcpServerInputSchema.parse({
+        headers: [{ kind: 'header', key: 'Authorization' }],
+      }),
+    ).not.toThrow();
+  });
+
+  it('round-trips MCP server DTOs and test results', () => {
+    const dto = McpServerDtoSchema.parse({
+      id: 'srv-1',
+      scope: 'project',
+      projectId: 'p1',
+      name: 'github-mcp',
+      description: '',
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', 'server-github'],
+      url: null,
+      enabled: true,
+      allowInPlanMode: false,
+      env: [{ id: 'e1', kind: 'env', key: 'TOKEN', value: null, hasValue: true, isSecret: true }],
+      headers: [],
+      createdAt: '2026-12-21T00:00:00.000Z',
+      updatedAt: '2026-12-21T00:00:00.000Z',
+    });
+    expect(dto.env[0]?.value).toBeNull();
+    expect(dto.env[0]?.hasValue).toBe(true);
+
+    const result = TestMcpServerResultSchema.parse({
+      ok: true,
+      latencyMs: 123,
+      toolCount: 1,
+      tools: [{ name: 'search_repos', description: 'Search' }],
+      error: null,
+    });
+    expect(result.toolCount).toBe(1);
+  });
+
+  it('parses dispatch_turn mcpServers and test RPC messages through the unions', () => {
+    const spec = TurnMcpServerSpecSchema.parse({
+      name: 'github-mcp',
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', 'server-github'],
+      env: { GITHUB_PERSONAL_ACCESS_TOKEN: 'tok' },
+      allowInPlanMode: false,
+    });
+    const dispatch = ServerDispatchTurnMessageSchema.parse({
+      type: 'dispatch_turn',
+      requestId: 'req-1',
+      sessionId: 'sess-1',
+      turnId: 'turn-1',
+      worktreePath: '/tmp/wt',
+      harness: 'claude',
+      accountId: 'acct-1',
+      model: 'model-x',
+      tier: 'medium',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'hello',
+      mcpServers: [spec],
+    });
+    expect(ServerToRunnerMessageSchema.parse(dispatch).type).toBe('dispatch_turn');
+
+    const testReq = ServerTestMcpServerRequestMessageSchema.parse({
+      type: 'test_mcp_server_request',
+      requestId: 'req-2',
+      spec,
+      timeoutMs: 15000,
+    });
+    expect(ServerToRunnerMessageSchema.parse(testReq).type).toBe('test_mcp_server_request');
+
+    const testResult = RunnerTestMcpServerResultMessageSchema.parse({
+      type: 'test_mcp_server_result',
+      requestId: 'req-2',
+      ok: true,
+      latencyMs: 90,
+      toolCount: 2,
+      tools: [{ name: 'a' }, { name: 'b', description: '' }],
+    });
+    expect(RunnerToServerMessageSchema.parse(testResult).type).toBe('test_mcp_server_result');
   });
 });

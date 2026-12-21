@@ -50,7 +50,7 @@ import { FleetView } from './components/FleetView';
 import { RoutingConsole } from './components/RoutingConsole';
 import { SideDrawer, type DrawerTab } from './components/SideDrawer';
 import { Sidebar } from './components/Sidebar';
-import { SkillsView } from './components/SkillsView';
+import { SkillsAndMcpView } from './components/SkillsAndMcpView';
 import { TopBar, type WorkspaceView } from './components/TopBar';
 import { UpdateToast } from './components/UpdateToast';
 import { BenchmarksView } from './components/benchmarks/BenchmarksView';
@@ -1521,7 +1521,7 @@ function WorkspaceShell() {
             runners={runners}
           />
         ) : activeView === 'skills' ? (
-          <SkillsView
+          <SkillsAndMcpView
             projects={projects}
             activeProjectId={activeSession?.projectId ?? activeProjectId}
             onSkillsChanged={() => void refreshSkillsList()}

@@ -7,6 +7,7 @@ import {
   DEFAULT_POOLED_RUNNER_PRIORITY,
   HarnessTypeSchema,
   HarvestedSkillCandidateSchema,
+  McpServerToolInfoSchema,
   ProviderHealthStateSchema,
   ProviderHttpTimeoutMsSchema,
   ProviderQuotaSnapshotSchema,
@@ -1353,6 +1354,52 @@ export type RunnerSyncHarnessesResultMessage = z.infer<
   typeof RunnerSyncHarnessesResultMessageSchema
 >;
 
+/**
+ * Resolved per-turn user-configured MCP server spec (global + project scopes,
+ * project overriding global by name). `env` / `headers` contain decrypted
+ * values and must only ever live in runner memory + staged per-turn manifests
+ * that `cleanup()` deletes; they are never echoed back to the browser.
+ */
+export const TurnMcpServerSpecSchema = z.object({
+  name: z.string().min(1).max(64),
+  transport: z.enum(['stdio', 'http', 'sse']),
+  /** stdio launch command (omitted for remote `url`-based servers). */
+  command: z.string().min(1).nullable().optional(),
+  args: z.array(z.string().min(1)).max(64).optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  /** Remote MCP endpoint (mutually exclusive with `command`). */
+  url: z.string().min(1).nullable().optional(),
+  /** Decrypted HTTP headers for remote servers. */
+  headers: z.record(z.string(), z.string()).optional(),
+  /** When false, the server is filtered out of read-only Plan Mode turns. */
+  allowInPlanMode: z.boolean().default(false),
+});
+export type TurnMcpServerSpec = z.infer<typeof TurnMcpServerSpecSchema>;
+
+export const ServerTestMcpServerRequestMessageSchema = z.object({
+  type: z.literal('test_mcp_server_request'),
+  requestId: z.string().min(1),
+  spec: TurnMcpServerSpecSchema,
+  /** Probe budget; the runner enforces this as a hard ceiling. */
+  timeoutMs: z.number().int().positive().max(120_000).optional(),
+});
+export type ServerTestMcpServerRequestMessage = z.infer<
+  typeof ServerTestMcpServerRequestMessageSchema
+>;
+
+export const RunnerTestMcpServerResultMessageSchema = z.object({
+  type: z.literal('test_mcp_server_result'),
+  requestId: z.string().min(1),
+  ok: z.boolean(),
+  latencyMs: z.number().int().nonnegative(),
+  toolCount: z.number().int().nonnegative(),
+  tools: z.array(McpServerToolInfoSchema).max(200).default([]),
+  error: z.string().nullable().optional(),
+});
+export type RunnerTestMcpServerResultMessage = z.infer<
+  typeof RunnerTestMcpServerResultMessageSchema
+>;
+
 export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHelloMessageSchema,
   RunnerHeartbeatMessageSchema,
@@ -1369,6 +1416,7 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerDiscoverModelsResultMessageSchema,
   RunnerProviderQuotaResultMessageSchema,
   RunnerListSkillsResultMessageSchema,
+  RunnerTestMcpServerResultMessageSchema,
   RunnerNpxSkillInstallResultMessageSchema,
   RunnerBranchPreparedResultMessageSchema,
   RunnerUpdateStatusMessageSchema,
@@ -1502,6 +1550,12 @@ export const ServerDispatchTurnMessageSchema = z.object({
   projectContext: TurnProjectContextSchema.nullable().optional(),
   memoryContext: TurnMemoryContextSchema.nullable().optional(),
   skillContext: TurnSkillContextSchema.nullable().optional(),
+  /**
+   * Resolved user-configured MCP servers for this turn (global + project
+   * scope, project overriding global by name, Plan Mode filtered). `env` /
+   * `headers` values are decrypted and must never be echoed to the browser.
+   */
+  mcpServers: z.array(TurnMcpServerSpecSchema).max(32).optional(),
   homelabContextEnabled: z.boolean().default(false),
   homelabNamespaces: z.array(z.string()).default([]),
   requiredLabels: z.array(RunnerLabelSchema).optional(),
@@ -1998,6 +2052,7 @@ export const ServerToRunnerMessageSchema = z
     ServerDiscoverModelsRequestMessageSchema,
     ServerProviderQuotaRequestMessageSchema,
     ServerListSkillsRequestMessageSchema,
+    ServerTestMcpServerRequestMessageSchema,
     ServerNpxSkillInstallRequestMessageSchema,
     ServerNpxSkillHarvestRequestMessageSchema,
     ServerSkillsSyncAssetsMessageSchema,

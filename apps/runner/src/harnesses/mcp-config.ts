@@ -1,7 +1,12 @@
 import { createRequire } from 'node:module';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { HarnessType, TurnSkillCatalogEntry } from '@agentmesh/shared';
+import {
+  RESERVED_MCP_SERVER_NAMES,
+  type HarnessType,
+  type TurnMcpServerSpec,
+  type TurnSkillCatalogEntry,
+} from '@agentmesh/shared';
 import { sanitizeProfileSegment } from './types.js';
 
 export interface McpServerSpec {
@@ -16,6 +21,8 @@ export interface McpServerSpec {
   url?: string;
   /** Remote transport flavor; defaults to `http` (streamable HTTP) when unset. */
   transport?: 'http' | 'sse';
+  /** Decrypted HTTP headers for remote servers (user-configured MCP servers). */
+  headers?: Record<string, string>;
 }
 
 /** True when a spec targets a remote HTTP/SSE MCP server instead of a stdio subprocess. */
@@ -50,6 +57,11 @@ export function buildPlaywrightRemoteMcpSpec(
 
 export interface StagedMcpConfig {
   servers: Record<string, McpServerSpec>;
+  /**
+   * User-configured custom MCP servers merged into `servers` (name plus their
+   * Plan Mode allowlist flag). Built-in servers are never listed here.
+   */
+  customServers: { name: string; allowInPlanMode: boolean }[];
   browserProfileDir: string | null;
   skillsFilePath?: string | null;
   claudeConfigPath: string | null;
@@ -67,17 +79,31 @@ export const PLAN_MODE_ALLOWED_MCP_SERVERS = [
 /**
  * Returns the subset of staged MCP server names that are safe and expected
  * to run without interactive approval in read-only Plan Mode (`grill_me` / `interactive`).
- * Intentionally excludes computer-use servers (`playwright`, `agentmesh-desktop`).
+ * Intentionally excludes computer-use servers (`playwright`, `agentmesh-desktop`)
+ * and user-configured servers unless they opted in via `allowInPlanMode`.
  */
 export function getPlanModeAllowedMcpServers(
-  mcpConfig?: Pick<StagedMcpConfig, 'servers'> | null,
+  mcpConfig?:
+    | {
+        servers?: Record<string, McpServerSpec>;
+        customServers?: readonly { name: string; allowInPlanMode: boolean }[];
+      }
+    | null,
 ): string[] {
   if (!mcpConfig?.servers) {
     return [];
   }
-  return PLAN_MODE_ALLOWED_MCP_SERVERS.filter((name) =>
+  const builtin = PLAN_MODE_ALLOWED_MCP_SERVERS.filter((name) =>
     Object.prototype.hasOwnProperty.call(mcpConfig.servers, name),
   );
+  const custom = (mcpConfig.customServers ?? [])
+    .filter(
+      (entry) =>
+        entry.allowInPlanMode &&
+        Object.prototype.hasOwnProperty.call(mcpConfig.servers as Record<string, McpServerSpec>, entry.name),
+    )
+    .map((entry) => entry.name);
+  return [...builtin, ...custom];
 }
 
 export interface ResolveDesktopMcpCommandOptions {
@@ -359,6 +385,12 @@ export function formatCodexMcpConfigOverrides(
         '-c',
         `mcp_servers.${serverKey}.experimental_use_rmcp_client=${spec.transport !== 'sse'}`,
       );
+      if (spec.headers && Object.keys(spec.headers).length > 0) {
+        const pairs = Object.entries(spec.headers).map(
+          ([k, v]) => `${formatTomlKey(k)} = ${escapeTomlString(v)}`,
+        );
+        args.push('-c', `mcp_servers.${serverKey}.http_headers={ ${pairs.join(', ')} }`);
+      }
       continue;
     }
     args.push('-c', `mcp_servers.${serverKey}.command=${escapeTomlString(spec.command!)}`);
@@ -398,6 +430,55 @@ export interface StageMcpConfigOptions extends BuildComputerUseMcpServersOptions
    */
   skillCatalog?: readonly TurnSkillCatalogEntry[] | null;
   skillsServerCommand?: McpServerSpec | null;
+  /**
+   * Optional resolved user-configured MCP servers for this turn (global +
+   * project scope, already Plan Mode filtered and decrypted server-side).
+   * Merged into the staged server map without ever overriding built-in or
+   * reserved names.
+   */
+  customServers?: readonly TurnMcpServerSpec[] | null;
+}
+
+const RESERVED_MCP_NAME_SET = new Set<string>(RESERVED_MCP_SERVER_NAMES);
+
+/** Converts a resolved per-turn server spec into the runner's staging spec shape. */
+export function turnMcpServerSpecToMcpServerSpec(spec: TurnMcpServerSpec): McpServerSpec {
+  if (spec.transport === 'stdio') {
+    return {
+      command: spec.command ?? undefined,
+      args: spec.args ?? [],
+      ...(spec.env && Object.keys(spec.env).length > 0 ? { env: spec.env } : {}),
+    };
+  }
+  return {
+    url: spec.url ?? undefined,
+    transport: spec.transport === 'sse' ? 'sse' : 'http',
+    ...(spec.headers && Object.keys(spec.headers).length > 0 ? { headers: spec.headers } : {}),
+  };
+}
+
+/**
+ * Builds an `npx mcp-remote` stdio bridge spec for a remote server whose
+ * headers are not natively supported by the target harness (agy). mcp-remote
+ * forwards each header via `--header "Key: Value"`.
+ */
+export function buildMcpRemoteBridgeSpec(
+  spec: McpServerSpec,
+  platform?: NodeJS.Platform,
+): McpServerSpec {
+  const url = spec.url?.trim();
+  if (!url) {
+    return spec;
+  }
+  const command = (platform ?? process.platform) === 'win32' ? 'npx.cmd' : 'npx';
+  const headerArgs = Object.entries(spec.headers ?? {}).flatMap(([key, value]) => [
+    '--header',
+    `${key}: ${value}`,
+  ]);
+  return {
+    command,
+    args: ['-y', 'mcp-remote@latest', url, ...headerArgs],
+  };
 }
 
 /**
@@ -424,12 +505,26 @@ export async function stageMcpConfigForTurn(
     servers['agentmesh-memory'] = opts.memoryServer;
   }
 
+  // Merge user-configured custom MCP servers. Reserved built-in names and any
+  // already-staged server (playwright, agentmesh-desktop, agentmesh-memory,
+  // agentmesh-skills) always win; user configs can never shadow them.
+  const customServerMeta: { name: string; allowInPlanMode: boolean }[] = [];
+  for (const custom of opts.customServers ?? []) {
+    const name = custom.name?.trim();
+    if (!name || RESERVED_MCP_NAME_SET.has(name)) continue;
+    if (Object.prototype.hasOwnProperty.call(servers, name)) continue;
+    if (!custom.command && !custom.url) continue;
+    servers[name] = turnMcpServerSpecToMcpServerSpec(custom);
+    customServerMeta.push({ name, allowInPlanMode: custom.allowInPlanMode === true });
+  }
+
   const skillCatalog = opts.skillCatalog ?? [];
   const hasSkills = skillCatalog.length > 0;
 
   if (Object.keys(servers).length === 0 && !hasSkills) {
     return {
       servers: {},
+      customServers: [],
       browserProfileDir: null,
       skillsFilePath: null,
       claudeConfigPath: null,
@@ -480,7 +575,13 @@ export async function stageMcpConfigForTurn(
     const claudeServers: Record<string, unknown> = {};
     for (const [name, spec] of Object.entries(servers)) {
       claudeServers[name] = isRemoteMcpServerSpec(spec)
-        ? { type: spec.transport ?? 'http', url: spec.url }
+        ? {
+            type: spec.transport ?? 'http',
+            url: spec.url,
+            ...(spec.headers && Object.keys(spec.headers).length > 0
+              ? { headers: spec.headers }
+              : {}),
+          }
         : {
             command: spec.command,
             args: spec.args ?? [],
@@ -504,6 +605,9 @@ export async function stageMcpConfigForTurn(
             type: spec.transport ?? 'http',
             url: spec.url,
             tools: ['*'],
+            ...(spec.headers && Object.keys(spec.headers).length > 0
+              ? { headers: spec.headers }
+              : {}),
           }
         : {
             type: 'local',
@@ -537,7 +641,17 @@ export async function stageMcpConfigForTurn(
 
     const agyServers: Record<string, unknown> = {};
     for (const [name, spec] of Object.entries(servers)) {
-      agyServers[name] = isRemoteMcpServerSpec(spec) ? { serverUrl: spec.url } : spec;
+      if (!isRemoteMcpServerSpec(spec)) {
+        agyServers[name] = spec;
+        continue;
+      }
+      if (spec.headers && Object.keys(spec.headers).length > 0) {
+        // agy's native remote form does not document header support; bridge
+        // through `mcp-remote`, which forwards headers via `--header`.
+        agyServers[name] = buildMcpRemoteBridgeSpec(spec, opts.platform);
+        continue;
+      }
+      agyServers[name] = { serverUrl: spec.url };
     }
     await fs.writeFile(
       pluginJsonPath,
@@ -574,6 +688,7 @@ export async function stageMcpConfigForTurn(
 
   return {
     servers,
+    customServers: customServerMeta,
     browserProfileDir,
     skillsFilePath,
     claudeConfigPath,

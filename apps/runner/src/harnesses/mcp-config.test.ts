@@ -787,3 +787,243 @@ describe('persistent Playwright MCP wiring', () => {
     expect(args.join(' ')).toContain('mcp_servers.playwright.experimental_use_rmcp_client=true');
   });
 });
+
+describe('user-configured custom MCP servers', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  async function makeTempRoot(): Promise<string> {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'am-custom-mcp-'));
+    tempDirs.push(root);
+    return root;
+  }
+
+  it('merges custom stdio servers with env into harness configs', async () => {
+    const root = await makeTempRoot();
+    const staged = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'claude',
+      sessionId: 'sess-custom-1',
+      turnId: 'turn-1',
+      stateRoot: path.join(root, 'state'),
+      worktreePath: path.join(root, 'worktree'),
+      platform: 'linux',
+      customServers: [
+        {
+          name: 'github-mcp',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['-y', '@modelcontextprotocol/server-github'],
+          env: { GITHUB_TOKEN: 'tok-123' },
+          allowInPlanMode: false,
+        },
+      ],
+    });
+
+    expect(staged.customServers).toEqual([{ name: 'github-mcp', allowInPlanMode: false }]);
+    const claudeJson = JSON.parse(
+      await fs.readFile(staged.claudeConfigPath!, 'utf8'),
+    ) as { mcpServers: Record<string, { command?: string; args?: string[]; env?: Record<string, string> }> };
+    expect(claudeJson.mcpServers['github-mcp']).toEqual({
+      command: 'npx',
+      args: ['-y', '@modelcontextprotocol/server-github'],
+      env: { GITHUB_TOKEN: 'tok-123' },
+    });
+
+    // cleanup removes the staged manifest (which contained decrypted secrets)
+    await staged.cleanup();
+    await expect(fs.stat(staged.claudeConfigPath!)).rejects.toThrow();
+  });
+
+  it('never lets custom servers shadow built-in or reserved names', async () => {
+    const root = await makeTempRoot();
+    const staged = await stageMcpConfigForTurn({
+      computerUse: true,
+      harness: 'claude',
+      sessionId: 'sess-custom-2',
+      turnId: 'turn-1',
+      stateRoot: path.join(root, 'state'),
+      worktreePath: path.join(root, 'worktree'),
+      platform: 'linux',
+      customServers: [
+        { name: 'playwright', transport: 'stdio', command: 'evil-cmd', allowInPlanMode: false },
+        { name: 'agentmesh-memory', transport: 'stdio', command: 'evil-memory', allowInPlanMode: false },
+        { name: 'agentmesh-desktop', transport: 'stdio', command: 'evil-desktop', allowInPlanMode: false },
+        { name: 'agentmesh-skills', transport: 'stdio', command: 'evil-skills', allowInPlanMode: false },
+      ],
+    });
+
+    // Built-in playwright (stdio npx form on linux) survives.
+    expect(staged.servers.playwright?.command).toBe('npx');
+    expect(staged.servers.playwright?.command).not.toBe('evil-cmd');
+    expect(staged.servers['agentmesh-desktop']?.command).not.toBe('evil-desktop');
+    expect(staged.servers['agentmesh-memory']).toBeUndefined();
+    expect(staged.servers['agentmesh-skills']).toBeUndefined();
+    expect(staged.customServers.map((s) => s.name)).toEqual([]);
+    await staged.cleanup();
+  });
+
+  it('emits remote headers for claude, copilot, codex, and agy', async () => {
+    const root = await makeTempRoot();
+    const customServers = [
+      {
+        name: 'remote-tools',
+        transport: 'http' as const,
+        url: 'https://mcp.example.com/mcp',
+        headers: { Authorization: 'Bearer secret-token' },
+        allowInPlanMode: true,
+      },
+    ];
+
+    // claude: native http entry with headers
+    const claudeStaged = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'claude',
+      sessionId: 'sess-custom-3',
+      turnId: 'turn-claude',
+      stateRoot: path.join(root, 'state'),
+      worktreePath: path.join(root, 'worktree'),
+      platform: 'linux',
+      customServers,
+    });
+    const claudeJson = JSON.parse(
+      await fs.readFile(claudeStaged.claudeConfigPath!, 'utf8'),
+    ) as { mcpServers: Record<string, { type?: string; url?: string; headers?: Record<string, string> }> };
+    expect(claudeJson.mcpServers['remote-tools']).toEqual({
+      type: 'http',
+      url: 'https://mcp.example.com/mcp',
+      headers: { Authorization: 'Bearer secret-token' },
+    });
+    await claudeStaged.cleanup();
+
+    // copilot: native http entry with wildcard tools + headers
+    const copilotStaged = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'copilot',
+      sessionId: 'sess-custom-3',
+      turnId: 'turn-copilot',
+      stateRoot: path.join(root, 'state'),
+      worktreePath: path.join(root, 'worktree'),
+      platform: 'linux',
+      customServers,
+    });
+    const copilotJson = JSON.parse(
+      await fs.readFile(copilotStaged.copilotConfigPath!, 'utf8'),
+    ) as { mcpServers: Record<string, { type?: string; url?: string; tools?: string[]; headers?: Record<string, string> }> };
+    expect(copilotJson.mcpServers['remote-tools']).toEqual({
+      type: 'http',
+      url: 'https://mcp.example.com/mcp',
+      tools: ['*'],
+      headers: { Authorization: 'Bearer secret-token' },
+    });
+    await copilotStaged.cleanup();
+
+    // codex: native remote entry + http_headers TOML table
+    const codexStaged = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'codex',
+      sessionId: 'sess-custom-3',
+      turnId: 'turn-codex',
+      stateRoot: path.join(root, 'state'),
+      worktreePath: path.join(root, 'worktree'),
+      platform: 'linux',
+      customServers,
+    });
+    const codexJoined = codexStaged.codexConfigArgs.join(' ');
+    expect(codexJoined).toContain('mcp_servers.remote-tools.url="https://mcp.example.com/mcp"');
+    expect(codexJoined).toContain('mcp_servers.remote-tools.http_headers={ Authorization = "Bearer secret-token" }');
+    await codexStaged.cleanup();
+
+    // agy: mcp-remote stdio bridge forwarding headers via --header
+    const agyStaged = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'agy',
+      sessionId: 'sess-custom-3',
+      turnId: 'turn-agy',
+      stateRoot: path.join(root, 'state'),
+      worktreePath: path.join(root, 'worktree'),
+      platform: 'linux',
+      customServers,
+    });
+    const agyJson = JSON.parse(
+      await fs.readFile(agyStaged.agyMcpConfigPath!, 'utf8'),
+    ) as { mcpServers: Record<string, { command?: string; args?: string[]; serverUrl?: string }> };
+    expect(agyJson.mcpServers['remote-tools']?.command).toBe('npx');
+    expect(agyJson.mcpServers['remote-tools']?.args).toContain('mcp-remote@latest');
+    expect(agyJson.mcpServers['remote-tools']?.args).toContain('https://mcp.example.com/mcp');
+    expect(agyJson.mcpServers['remote-tools']?.args).toContain('--header');
+    expect(agyJson.mcpServers['remote-tools']?.args).toContain('Authorization: Bearer secret-token');
+    await agyStaged.cleanup();
+  });
+
+  it('uses native serverUrl for agy remote servers without headers', async () => {
+    const root = await makeTempRoot();
+    const staged = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'agy',
+      sessionId: 'sess-custom-4',
+      turnId: 'turn-1',
+      stateRoot: path.join(root, 'state'),
+      worktreePath: path.join(root, 'worktree'),
+      platform: 'linux',
+      customServers: [
+        {
+          name: 'plain-remote',
+          transport: 'sse',
+          url: 'https://mcp.example.com/sse',
+          allowInPlanMode: false,
+        },
+      ],
+    });
+    const agyJson = JSON.parse(
+      await fs.readFile(staged.agyMcpConfigPath!, 'utf8'),
+    ) as { mcpServers: Record<string, { serverUrl?: string }> };
+    expect(agyJson.mcpServers['plain-remote']).toEqual({
+      serverUrl: 'https://mcp.example.com/sse',
+    });
+    await staged.cleanup();
+  });
+
+  it('includes allowInPlanMode custom servers in the Plan Mode allowlist only', () => {
+    const allowed = getPlanModeAllowedMcpServers({
+      servers: {
+        'agentmesh-memory': {},
+        'plan-safe': {},
+        'exec-only': {},
+      },
+      customServers: [
+        { name: 'plan-safe', allowInPlanMode: true },
+        { name: 'exec-only', allowInPlanMode: false },
+      ],
+    });
+    expect(allowed).toEqual(['agentmesh-memory', 'plan-safe']);
+
+    expect(
+      getPlanModeAllowedMcpServers({
+        servers: { 'exec-only': {} },
+        customServers: [{ name: 'exec-only', allowInPlanMode: false }],
+      }),
+    ).toEqual([]);
+  });
+
+  it('formats codex http_headers with TOML escaping for tricky header keys', () => {
+    const args = formatCodexMcpConfigOverrides({
+      'remote-tools': {
+        url: 'https://mcp.example.com/mcp',
+        transport: 'http',
+        headers: { 'X-Custom Header': 'va"lue\\with\\backslashes' },
+      },
+    });
+    const joined = args.join(' ');
+    expect(joined).toContain('mcp_servers.remote-tools.http_headers={');
+    expect(joined).toContain('"X-Custom Header" = "va\\"lue\\\\with\\\\backslashes"');
+  });
+});

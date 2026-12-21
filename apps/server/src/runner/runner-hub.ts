@@ -35,6 +35,7 @@ import type {
   SkillInfo,
   StrataControlAction,
   StrataControlReason,
+  TurnMcpServerSpec,
 } from '@agentmesh/shared';
 import {
   ClearMemoryInputSchema,
@@ -121,6 +122,10 @@ export type RunnerProviderQuotaResultMessage = Extract<
 export type RunnerListSkillsResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'list_skills_result' }
+>;
+export type RunnerTestMcpServerResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'test_mcp_server_result' }
 >;
 export type RunnerNpxSkillInstallResultMessage = Extract<
   RunnerToServerMessage,
@@ -457,6 +462,14 @@ export interface RunnerDispatcher {
     skills: SkillInfo[];
     error?: string | null;
   }>;
+  testMcpServer?(
+    params: {
+      runnerId?: string;
+      spec: TurnMcpServerSpec;
+      timeoutMs?: number;
+    },
+    timeoutMs?: number,
+  ): Promise<RunnerTestMcpServerResultMessage>;
   hasPooledNpxRunner?(): boolean;
   installNpxSkill?(params: {
     args: string[];
@@ -811,6 +824,10 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly pendingListSkills = new Map<
     string,
     PendingRpc<RunnerListSkillsResultMessage>
+  >();
+  private readonly pendingTestMcpServers = new Map<
+    string,
+    PendingRpc<RunnerTestMcpServerResultMessage>
   >();
   private readonly pendingNpxSkillInstalls = new Map<
     string,
@@ -2218,6 +2235,16 @@ export class RunnerHub implements RunnerDispatcher {
         break;
       }
 
+      case 'test_mcp_server_result': {
+        const pending = this.pendingTestMcpServers.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingTestMcpServers.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
+
       case 'npx_skill_install_result': {
         const pending = this.pendingNpxSkillInstalls.get(message.requestId);
         if (pending) {
@@ -2544,6 +2571,7 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingDiscoverModels);
     rejectMap(this.pendingProviderQuotas);
     rejectMap(this.pendingListSkills);
+    rejectMap(this.pendingTestMcpServers);
     rejectMap(this.pendingNpxSkillInstalls);
     rejectMap(this.pendingBranchPrepared);
     rejectMap(this.pendingInstallCompanion);
@@ -5661,6 +5689,56 @@ export class RunnerHub implements RunnerDispatcher {
     };
   }
 
+  /**
+   * Runs an on-demand MCP connection probe on a connected runner using the
+   * real resolved config (including decrypted secrets, which are never
+   * returned to the browser). The runner performs MCP `initialize` +
+   * `tools/list` within `timeoutMs` and replies with `test_mcp_server_result`.
+   */
+  async testMcpServer(
+    params: {
+      runnerId?: string;
+      spec: TurnMcpServerSpec;
+      timeoutMs?: number;
+    },
+    timeoutMs?: number,
+  ): Promise<RunnerTestMcpServerResultMessage> {
+    const runner = this.resolveRunner(params.runnerId);
+    if (!runner) {
+      throw new RunnerUnavailableError('No online runner available for MCP connection test');
+    }
+
+    const requestId = randomUUID();
+    const rpcTimeoutMs = timeoutMs ?? params.timeoutMs ?? this.defaultRpcTimeoutMs;
+
+    return new Promise<RunnerTestMcpServerResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingTestMcpServers.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`MCP connection test timed out after ${rpcTimeoutMs}ms`));
+      }, rpcTimeoutMs);
+
+      this.pendingTestMcpServers.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.sendToRunner(runner, {
+          type: 'test_mcp_server_request',
+          requestId,
+          spec: params.spec,
+          timeoutMs: rpcTimeoutMs,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingTestMcpServers.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
   async prepareBranch(
     input: ServerPrepareBranchInput,
     timeoutMs: number = 120_000,
@@ -6024,6 +6102,7 @@ export class RunnerHub implements RunnerDispatcher {
     clearPending(this.pendingDiscoverModels);
     clearPending(this.pendingProviderQuotas);
     clearPending(this.pendingListSkills);
+    clearPending(this.pendingTestMcpServers);
     clearPending(this.pendingNpxSkillInstalls);
     clearPending(this.pendingBranchPrepared);
     clearPending(this.pendingInstallCompanion);

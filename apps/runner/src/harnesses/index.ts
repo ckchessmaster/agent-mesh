@@ -774,8 +774,10 @@ export class HarnessTurnExecutor implements TurnExecutor {
       }
     }
 
+    const customMcpServers = req.mcpServers ?? null;
+    const hasCustomMcpServers = Boolean(customMcpServers && customMcpServers.length > 0);
     const mcpConfig: StagedMcpConfig | undefined =
-      computerUseEnabled || memoryServerSpec || hasAutoTriggerSkills
+      computerUseEnabled || memoryServerSpec || hasAutoTriggerSkills || hasCustomMcpServers
         ? await stageMcpConfigForTurn({
             computerUse: computerUseEnabled,
             harness: req.harness,
@@ -790,6 +792,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
             allowVisionFallback: this.allowVisionFallback,
             memoryServer: memoryServerSpec,
             skillCatalog: hasAutoTriggerSkills ? skillCatalog : null,
+            customServers: customMcpServers,
           })
         : undefined;
 

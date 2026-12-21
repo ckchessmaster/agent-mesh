@@ -1454,3 +1454,410 @@ export function formatAuthVaultBundleKey(
 ): string {
   return `${scopeType}:${scopeKey}:${cliProfile?.trim() ?? ''}`;
 }
+
+// ---------------------------------------------------------------------------
+// User-Configurable MCP Servers (Global & Project scoped)
+// ---------------------------------------------------------------------------
+
+/**
+ * MCP server names reserved for AgentMesh built-in runner plumbing. User
+ * configs may never register or override these (they would break platform
+ * capabilities such as computer use, memory, and skills).
+ */
+export const RESERVED_MCP_SERVER_NAMES = [
+  'playwright',
+  'agentmesh-desktop',
+  'agentmesh-memory',
+  'agentmesh-skills',
+] as const;
+
+export const MCP_SERVER_NAME_MAX_LENGTH = 64;
+/** Slug-safe server name: lowercase letters, digits, dots, underscores, hyphens. */
+export const MCP_SERVER_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const MCP_SERVER_MAX_ENTRIES = 64;
+export const MCP_SERVER_MAX_ARGS = 64;
+
+export const McpTransportSchema = z.enum(['stdio', 'http', 'sse']);
+export type McpTransport = z.infer<typeof McpTransportSchema>;
+
+export const McpServerScopeSchema = z.enum(['global', 'project']);
+export type McpServerScope = z.infer<typeof McpServerScopeSchema>;
+
+export const McpServerEntryKindSchema = z.enum(['env', 'header']);
+export type McpServerEntryKind = z.infer<typeof McpServerEntryKindSchema>;
+
+/** True when the transport connects to a remote URL instead of a stdio subprocess. */
+export function isRemoteMcpTransport(transport: McpTransport): boolean {
+  return transport === 'http' || transport === 'sse';
+}
+
+/** Validates a user-supplied MCP server name (slug-safe, non-reserved). */
+export function validateMcpServerName(raw: string): string {
+  const name = raw.trim().toLowerCase();
+  if (!MCP_SERVER_NAME_RE.test(name)) {
+    throw new Error(
+      'MCP server name must start with a letter or digit and contain only lowercase letters, digits, dots, underscores, or hyphens (max 64 chars).',
+    );
+  }
+  if ((RESERVED_MCP_SERVER_NAMES as readonly string[]).includes(name)) {
+    throw new Error(`MCP server name "${name}" is reserved by AgentMesh.`);
+  }
+  return name;
+}
+
+/** Validates a remote MCP URL: must parse and use `http:` or `https:`. */
+export function validateMcpServerUrl(raw: string): string {
+  const url = raw.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error('MCP server URL must be a valid absolute URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('MCP server URL must use the http:// or https:// scheme.');
+  }
+  return url;
+}
+
+/**
+ * An MCP server env var (stdio) or HTTP header (remote) entry as returned by
+ * the API. Secret values are write-only: `value` is `null` and `hasValue`
+ * indicates a stored ciphertext exists. Non-secret values are plaintext.
+ */
+export const McpServerEntryDtoSchema = z.object({
+  id: z.string().min(1),
+  kind: McpServerEntryKindSchema,
+  key: z.string().min(1).max(200),
+  value: z.string().nullable().default(null),
+  hasValue: z.boolean().default(false),
+  isSecret: z.boolean().default(true),
+});
+export type McpServerEntryDto = z.infer<typeof McpServerEntryDtoSchema>;
+
+export const McpServerDtoSchema = z.object({
+  id: z.string().min(1),
+  scope: McpServerScopeSchema,
+  projectId: z.string().min(1).nullable(),
+  name: z.string().min(1).max(MCP_SERVER_NAME_MAX_LENGTH),
+  description: z.string().max(500).default(''),
+  transport: McpTransportSchema,
+  command: z.string().max(2000).nullable().default(null),
+  args: z.array(z.string().max(2000)).max(MCP_SERVER_MAX_ARGS).default([]),
+  url: z.string().max(2000).nullable().default(null),
+  enabled: z.boolean().default(true),
+  allowInPlanMode: z.boolean().default(false),
+  env: z.array(McpServerEntryDtoSchema).max(MCP_SERVER_MAX_ENTRIES).default([]),
+  headers: z.array(McpServerEntryDtoSchema).max(MCP_SERVER_MAX_ENTRIES).default([]),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type McpServerDto = z.infer<typeof McpServerDtoSchema>;
+
+/** Env/header entry on create: every entry must carry an initial value. */
+const McpServerEntryCreateSchema = z.object({
+  kind: McpServerEntryKindSchema,
+  key: z.string().trim().min(1).max(200),
+  value: z.string().max(8000),
+  isSecret: z.boolean().default(true),
+});
+
+/**
+ * Env/header entry on update, matched by (kind, key):
+ * - `value` set -> rotate/replace the stored value.
+ * - `value` omitted -> preserve the existing stored value (secrets keep their ciphertext).
+ * - key absent from the list -> delete the entry.
+ */
+const McpServerEntryUpdateSchema = z.object({
+  kind: McpServerEntryKindSchema,
+  key: z.string().trim().min(1).max(200),
+  value: z.string().max(8000).optional(),
+  isSecret: z.boolean().optional(),
+});
+
+function refineMcpServerFields(
+  val: {
+    scope: 'global' | 'project';
+    projectId: string | null;
+    name?: string;
+    transport: 'stdio' | 'http' | 'sse';
+    command?: string;
+    args?: string[];
+    url?: string;
+    env?: readonly { kind: string; key: string }[];
+    headers?: readonly { kind: string; key: string }[];
+  },
+  ctx: z.RefinementCtx,
+  requireName: boolean,
+): void {
+  if (requireName) {
+    const name = val.name?.trim();
+    if (!name) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['name'], message: 'name is required.' });
+    } else {
+      try {
+        validateMcpServerName(name);
+      } catch (err) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['name'],
+          message: err instanceof Error ? err.message : 'Invalid MCP server name',
+        });
+      }
+    }
+  }
+
+  if (val.scope === 'global' && val.projectId !== null) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['projectId'],
+      message: 'Global MCP servers must not have a projectId.',
+    });
+  }
+  if (val.scope === 'project' && !val.projectId) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['projectId'],
+      message: 'Project MCP servers require a projectId.',
+    });
+  }
+
+  if (val.transport === 'stdio') {
+    if (!val.command?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['command'],
+        message: 'stdio MCP servers require a command.',
+      });
+    }
+    if (val.url?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['url'],
+        message: 'stdio MCP servers must not set a url.',
+      });
+    }
+    if (val.headers && val.headers.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['headers'],
+        message: 'stdio MCP servers do not accept HTTP headers; use env entries instead.',
+      });
+    }
+    for (const entry of val.env ?? []) {
+      if (entry.kind !== 'env') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['env'],
+          message: 'stdio MCP servers only accept env entries.',
+        });
+      }
+    }
+  } else {
+    const url = val.url?.trim();
+    if (!url) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['url'],
+        message: 'Remote MCP servers require a url.',
+      });
+    } else {
+      try {
+        validateMcpServerUrl(url);
+      } catch (err) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['url'],
+          message: err instanceof Error ? err.message : 'Invalid MCP server URL',
+        });
+      }
+    }
+    if (val.command?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['command'],
+        message: 'Remote MCP servers must not set a command.',
+      });
+    }
+    if (val.args && val.args.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['args'],
+        message: 'Remote MCP servers do not accept command args.',
+      });
+    }
+    if (val.env && val.env.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['env'],
+        message: 'Remote MCP servers do not accept env entries; use headers instead.',
+      });
+    }
+    for (const entry of val.headers ?? []) {
+      if (entry.kind !== 'header') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['headers'],
+          message: 'Remote MCP servers only accept header entries.',
+        });
+      }
+    }
+  }
+
+  const seen = new Set<string>();
+  for (const entry of [...(val.env ?? []), ...(val.headers ?? [])]) {
+    const dedupeKey = `${entry.kind}:${entry.key}`;
+    if (seen.has(dedupeKey)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Duplicate entry "${entry.key}".`,
+      });
+      return;
+    }
+    seen.add(dedupeKey);
+  }
+}
+
+export const CreateMcpServerInputSchema = z
+  .object({
+    scope: McpServerScopeSchema.default('global'),
+    projectId: z
+      .union([z.string().trim().min(1), z.literal(''), z.null()])
+      .optional()
+      .transform((v) => (v === '' || v === undefined ? null : v)),
+    name: z.string().trim().min(1).max(MCP_SERVER_NAME_MAX_LENGTH),
+    description: z.string().trim().max(500).default(''),
+    transport: McpTransportSchema,
+    command: z.string().trim().max(2000).optional(),
+    args: z.array(z.string().trim().min(1).max(2000)).max(MCP_SERVER_MAX_ARGS).optional(),
+    url: z.string().trim().max(2000).optional(),
+    enabled: z.boolean().default(true),
+    allowInPlanMode: z.boolean().default(false),
+    env: z.array(McpServerEntryCreateSchema).max(MCP_SERVER_MAX_ENTRIES).optional(),
+    headers: z.array(McpServerEntryCreateSchema).max(MCP_SERVER_MAX_ENTRIES).optional(),
+  })
+  .superRefine((val, ctx) => {
+    refineMcpServerFields(val, ctx, true);
+  });
+export type CreateMcpServerInput = z.input<typeof CreateMcpServerInputSchema>;
+
+export const UpdateMcpServerInputSchema = z
+  .object({
+    name: z.string().trim().min(1).max(MCP_SERVER_NAME_MAX_LENGTH).optional(),
+    description: z.string().trim().max(500).optional(),
+    transport: McpTransportSchema.optional(),
+    command: z.string().trim().max(2000).nullable().optional(),
+    args: z.array(z.string().trim().min(1).max(2000)).max(MCP_SERVER_MAX_ARGS).optional(),
+    url: z.string().trim().max(2000).nullable().optional(),
+    enabled: z.boolean().optional(),
+    allowInPlanMode: z.boolean().optional(),
+    env: z.array(McpServerEntryUpdateSchema).max(MCP_SERVER_MAX_ENTRIES).optional(),
+    headers: z.array(McpServerEntryUpdateSchema).max(MCP_SERVER_MAX_ENTRIES).optional(),
+  })
+  .superRefine((val, ctx) => {
+    // Validate name/entries shape unconditionally; transport/url/command
+    // cross-field checks run against the *final* merged state in the store
+    // (partial updates may legitimately change only one side), but we still
+    // reject obviously contradictory payloads here.
+    if (val.name !== undefined) {
+      try {
+        validateMcpServerName(val.name);
+      } catch (err) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['name'],
+          message: err instanceof Error ? err.message : 'Invalid MCP server name',
+        });
+      }
+    }
+    if (val.transport === 'stdio') {
+      if (val.url !== undefined && val.url !== null && val.url.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['url'],
+          message: 'stdio MCP servers must not set a url.',
+        });
+      }
+      if (val.headers !== undefined && val.headers.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['headers'],
+          message: 'stdio MCP servers do not accept HTTP headers.',
+        });
+      }
+    }
+    if (val.transport !== undefined && !isRemoteMcpTransport(val.transport)) {
+      if (val.env !== undefined) {
+        for (const entry of val.env) {
+          if (entry.kind !== 'env') {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['env'],
+              message: 'stdio MCP servers only accept env entries.',
+            });
+          }
+        }
+      }
+    }
+    if (val.transport !== undefined && isRemoteMcpTransport(val.transport)) {
+      if (val.command !== undefined && val.command !== null && val.command.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['command'],
+          message: 'Remote MCP servers must not set a command.',
+        });
+      }
+      if (val.env !== undefined && val.env.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['env'],
+          message: 'Remote MCP servers do not accept env entries.',
+        });
+      }
+      for (const entry of val.headers ?? []) {
+        if (entry.kind !== 'header') {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['headers'],
+            message: 'Remote MCP servers only accept header entries.',
+          });
+        }
+      }
+    }
+    const seen = new Set<string>();
+    for (const entry of [...(val.env ?? []), ...(val.headers ?? [])]) {
+      const dedupeKey = `${entry.kind}:${entry.key}`;
+      if (seen.has(dedupeKey)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Duplicate entry "${entry.key}".`,
+        });
+        return;
+      }
+      seen.add(dedupeKey);
+    }
+  });
+export type UpdateMcpServerInput = z.input<typeof UpdateMcpServerInputSchema>;
+
+/** Tool descriptor returned by a successful MCP `tools/list` probe. */
+export const McpServerToolInfoSchema = z.object({
+  name: z.string().min(1).max(200),
+  description: z.string().max(2000).default(''),
+});
+export type McpServerToolInfo = z.infer<typeof McpServerToolInfoSchema>;
+
+/** Result of the on-demand runner-side "Test connection" probe. */
+export const TestMcpServerResultSchema = z.object({
+  ok: z.boolean(),
+  latencyMs: z.number().int().nonnegative(),
+  toolCount: z.number().int().nonnegative().default(0),
+  tools: z.array(McpServerToolInfoSchema).max(200).default([]),
+  error: z.string().nullable().default(null),
+});
+export type TestMcpServerResult = z.infer<typeof TestMcpServerResultSchema>;
+
+/** Optional body for `POST /api/mcp-servers/:id/test`. */
+export const TestMcpServerRequestSchema = z.object({
+  runnerId: z.string().trim().min(1).optional(),
+});
+export type TestMcpServerRequest = z.input<typeof TestMcpServerRequestSchema>;
