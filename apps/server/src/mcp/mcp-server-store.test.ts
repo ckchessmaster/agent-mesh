@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
+  assertEntryUpdatesValid,
   InMemoryMcpServerStore,
   McpServerConflictError,
   McpServerError,
@@ -223,10 +224,57 @@ describe('InMemoryMcpServerStore', () => {
       name: 'no-value-test',
       transport: 'stdio',
       command: 'npx',
+      description: 'original description',
+      env: [{ kind: 'env', key: 'EXISTING', value: 'keep-me', isSecret: false }],
     });
+
+    // The rejected update must not partially apply: row fields and entries
+    // stay exactly as they were (pre-validation runs before any mutation).
     await expect(
-      store.update(created.id, { env: [{ kind: 'env', key: 'NEW_KEY' }] }),
+      store.update(created.id, {
+        description: 'should not be applied',
+        env: [{ kind: 'env', key: 'NEW_KEY' }],
+      }),
     ).rejects.toThrow(/value is required/i);
+
+    const after = await store.getById(created.id);
+    expect(after?.description).toBe('original description');
+    expect(after?.env.map((e) => e.key)).toEqual(['EXISTING']);
+    const spec = await store.resolveSpecForTest(created.id);
+    expect(spec?.env?.EXISTING).toBe('keep-me');
+  });
+
+  it('assertEntryUpdatesValid accepts existing entries without a value and rejects new ones', () => {
+    const existing = [
+      { kind: 'env' as const, key: 'TOKEN' },
+      { kind: 'header' as const, key: 'Authorization' },
+    ];
+
+    // Existing keys may omit the value (preserve ciphertext).
+    expect(() =>
+      assertEntryUpdatesValid(
+        existing,
+        [{ kind: 'env', key: 'TOKEN', isSecret: true }],
+        [{ kind: 'header', key: 'Authorization' }],
+      ),
+    ).not.toThrow();
+
+    // New keys require a value.
+    expect(() =>
+      assertEntryUpdatesValid(existing, [{ kind: 'env', key: 'BRAND_NEW' }], undefined),
+    ).toThrow(/value is required/i);
+    expect(() =>
+      assertEntryUpdatesValid(existing, undefined, [{ kind: 'header', key: 'X-Api-Key' }]),
+    ).toThrow(/value is required/i);
+
+    // New keys with a value are fine.
+    expect(() =>
+      assertEntryUpdatesValid(
+        existing,
+        [{ kind: 'env', key: 'BRAND_NEW', value: 'v', isSecret: true }],
+        undefined,
+      ),
+    ).not.toThrow();
   });
 
   it('dropping entries of the obsolete transport family on transport switch', async () => {

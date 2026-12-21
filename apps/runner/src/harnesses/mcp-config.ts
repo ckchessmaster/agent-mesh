@@ -380,17 +380,17 @@ export function formatCodexMcpConfigOverrides(
   for (const [name, spec] of Object.entries(servers)) {
     const serverKey = formatTomlKey(name);
     if (isRemoteMcpServerSpec(spec)) {
+      // NOTE: remote server headers are intentionally never emitted here —
+      // `-c` overrides land in the codex process argv (visible via ps /
+      // /proc/<pid>/cmdline). `stageMcpConfigForTurn` rewrites header-bearing
+      // remote specs into an `mcp-remote --header-file` stdio bridge for
+      // codex/agy before this formatter runs, so specs reaching this point
+      // are guaranteed header-free.
       args.push('-c', `mcp_servers.${serverKey}.url=${escapeTomlString(spec.url!)}`);
       args.push(
         '-c',
         `mcp_servers.${serverKey}.experimental_use_rmcp_client=${spec.transport !== 'sse'}`,
       );
-      if (spec.headers && Object.keys(spec.headers).length > 0) {
-        const pairs = Object.entries(spec.headers).map(
-          ([k, v]) => `${formatTomlKey(k)} = ${escapeTomlString(v)}`,
-        );
-        args.push('-c', `mcp_servers.${serverKey}.http_headers={ ${pairs.join(', ')} }`);
-      }
       continue;
     }
     args.push('-c', `mcp_servers.${serverKey}.command=${escapeTomlString(spec.command!)}`);
@@ -458,12 +458,36 @@ export function turnMcpServerSpecToMcpServerSpec(spec: TurnMcpServerSpec): McpSe
 }
 
 /**
+ * Serializes headers into the `mcp-remote --header-file` format ("One
+ * `Name: value` per line; `#` starts a comment"). Control characters and
+ * colons are stripped from keys, and CR/LF/control chars from values, so a
+ * crafted header can never inject extra lines into the file.
+ */
+export function formatMcpHeaderFile(headers: Record<string, string>): string {
+  const lines: string[] = [];
+  for (const [key, value] of Object.entries(headers)) {
+    const safeKey = key
+      .replace(/[\u0000-\u001f:]/g, '')
+      .trim();
+    const safeValue = value.replace(/[\u0000-\u001f]/g, '');
+    if (!safeKey) continue;
+    lines.push(`${safeKey}: ${safeValue}`);
+  }
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
+/**
  * Builds an `npx mcp-remote` stdio bridge spec for a remote server whose
- * headers are not natively supported by the target harness (agy). mcp-remote
- * forwards each header via `--header "Key: Value"`.
+ * headers cannot be passed through the target harness natively (codex/agy).
+ *
+ * Header values are NEVER placed on the command line: mcp-remote's
+ * `--header-file` reads them from a staged 0600 file instead, keeping secret
+ * values out of `ps` / `/proc/<pid>/cmdline`. The file is staged per turn and
+ * removed by `cleanup()`.
  */
 export function buildMcpRemoteBridgeSpec(
   spec: McpServerSpec,
+  headerFilePath: string,
   platform?: NodeJS.Platform,
 ): McpServerSpec {
   const url = spec.url?.trim();
@@ -471,13 +495,9 @@ export function buildMcpRemoteBridgeSpec(
     return spec;
   }
   const command = (platform ?? process.platform) === 'win32' ? 'npx.cmd' : 'npx';
-  const headerArgs = Object.entries(spec.headers ?? {}).flatMap(([key, value]) => [
-    '--header',
-    `${key}: ${value}`,
-  ]);
   return {
     command,
-    args: ['-y', 'mcp-remote@latest', url, ...headerArgs],
+    args: ['-y', 'mcp-remote@latest', url, '--header-file', headerFilePath],
   };
 }
 
@@ -565,6 +585,30 @@ export async function stageMcpConfigForTurn(
     };
   }
 
+  // codex/agy cannot carry remote MCP headers through their native config
+  // without putting secret values in the process argv (`-c http_headers=...`
+  // / `mcp-remote --header`). Rewrite header-bearing remote specs into an
+  // `mcp-remote --header-file` stdio bridge backed by a staged 0600 file so
+  // secrets never appear in `ps` / `/proc/<pid>/cmdline`. claude/copilot keep
+  // native remote specs (headers live in their staged JSON config files).
+  if (opts.harness === 'codex' || opts.harness === 'agy') {
+    for (const [name, spec] of Object.entries(servers)) {
+      if (!isRemoteMcpServerSpec(spec)) continue;
+      const headers = spec.headers;
+      if (!headers || Object.keys(headers).length === 0) continue;
+      const headerFilePath = path.join(
+        mcpRootDir,
+        `${filePrefix}-headers-${sanitizeProfileSegment(name)}.txt`,
+      );
+      await fs.writeFile(headerFilePath, formatMcpHeaderFile(headers), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      createdFiles.push(headerFilePath);
+      servers[name] = buildMcpRemoteBridgeSpec(spec, headerFilePath, opts.platform);
+    }
+  }
+
   let claudeConfigPath: string | null = null;
   let copilotConfigPath: string | null = null;
   let agyMcpConfigPath: string | null = null;
@@ -641,17 +685,10 @@ export async function stageMcpConfigForTurn(
 
     const agyServers: Record<string, unknown> = {};
     for (const [name, spec] of Object.entries(servers)) {
-      if (!isRemoteMcpServerSpec(spec)) {
-        agyServers[name] = spec;
-        continue;
-      }
-      if (spec.headers && Object.keys(spec.headers).length > 0) {
-        // agy's native remote form does not document header support; bridge
-        // through `mcp-remote`, which forwards headers via `--header`.
-        agyServers[name] = buildMcpRemoteBridgeSpec(spec, opts.platform);
-        continue;
-      }
-      agyServers[name] = { serverUrl: spec.url };
+      // Header-bearing remote specs were already rewritten into stdio bridge
+      // specs (with a staged --header-file) above; only header-free remotes
+      // reach the native `serverUrl` form here.
+      agyServers[name] = isRemoteMcpServerSpec(spec) ? { serverUrl: spec.url } : spec;
     }
     await fs.writeFile(
       pluginJsonPath,

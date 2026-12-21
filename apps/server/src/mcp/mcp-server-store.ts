@@ -19,6 +19,7 @@ import {
   mcpServers,
   type McpServerEntryRow,
   type McpServerRow,
+  type NewMcpServerEntryRow,
 } from '../db/schema.js';
 import { decryptSecret, encryptSecret } from '../security/crypto.js';
 
@@ -158,6 +159,65 @@ function serverRowToDto(
 
 function isUniqueViolation(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as { code?: string }).code === '23505';
+}
+
+/** Drizzle transaction handle type inferred from the shared `Database` type. */
+type McpServerDbTransaction = Parameters<Parameters<Database['transaction']>[0]>[0];
+
+/**
+ * Validates entry updates against the currently stored entries BEFORE any
+ * mutation happens: an entry that does not exist yet must carry a value (an
+ * omitted value means "preserve the stored ciphertext", which is meaningless
+ * for a new entry). Shared by both stores so a rejected update can never
+ * leave a server row or its encrypted entries half-updated.
+ */
+export function assertEntryUpdatesValid(
+  existingEntries: ReadonlyArray<{ kind: McpServerEntryKind; key: string }>,
+  envInput: UpdateMcpServerInput['env'],
+  headersInput: UpdateMcpServerInput['headers'],
+): void {
+  const existing = new Set(existingEntries.map((e) => `${e.kind}:${e.key}`));
+  const inputs: Array<[McpServerEntryKind, UpdateMcpServerInput['env'] | UpdateMcpServerInput['headers']]> = [
+    ['env', envInput],
+    ['header', headersInput],
+  ];
+  for (const [kind, input] of inputs) {
+    for (const entry of input ?? []) {
+      const key = entry.key.trim();
+      if (!existing.has(`${kind}:${key}`) && entry.value === undefined) {
+        throw new McpServerError(
+          `Entry "${key}" (${kind}) is new; a value is required when adding it.`,
+        );
+      }
+    }
+  }
+}
+
+/** Builds encrypted entry rows for a new server (pure; throws before any write). */
+function buildMcpEntryRows(
+  serverId: string,
+  entries: ReadonlyArray<{ kind: McpServerEntryKind; key: string; value: string; isSecret?: boolean }>,
+  masterKey: Buffer,
+  now: Date,
+): NewMcpServerEntryRow[] {
+  const rows: NewMcpServerEntryRow[] = [];
+  for (const entry of entries) {
+    const key = entry.key.trim();
+    if (!key) {
+      throw new McpServerError('MCP server entry key is required.');
+    }
+    rows.push({
+      id: randomUUID(),
+      serverId,
+      kind: entry.kind,
+      key,
+      encryptedValue: encryptSecret(entry.value, masterKey),
+      isSecret: entry.isSecret ?? true,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+  return rows;
 }
 
 /** Shared merge/validate logic used by both store implementations. */
@@ -330,34 +390,47 @@ export class DrizzleMcpServerStore implements McpServerStore {
 
     const now = new Date();
     const id = randomUUID();
-    try {
-      await this.db.insert(mcpServers).values({
-        id,
-        scope,
-        projectId,
-        name,
-        description: input.description?.trim() ?? '',
-        transport,
-        command,
-        argsJson: args,
-        url,
-        enabled: input.enabled ?? true,
-        allowInPlanMode: input.allowInPlanMode ?? false,
-        createdAt: now,
-        updatedAt: now,
-      });
-    } catch (err) {
-      if (isUniqueViolation(err)) {
-        throw new McpServerConflictError(
-          scope === 'global'
-            ? `A global MCP server named "${name}" already exists.`
-            : `A project MCP server named "${name}" already exists for this project.`,
-        );
-      }
-      throw err;
-    }
+    // Build + validate all entry rows BEFORE touching mcp_servers so an
+    // invalid entry can never leave an orphaned server row behind.
+    const entryRows = buildMcpEntryRows(
+      id,
+      [...(input.env ?? []), ...(input.headers ?? [])],
+      this.masterKey,
+      now,
+    );
 
-    await this.replaceEntries(id, input.env, input.headers);
+    await this.db.transaction(async (tx) => {
+      try {
+        await tx.insert(mcpServers).values({
+          id,
+          scope,
+          projectId,
+          name,
+          description: input.description?.trim() ?? '',
+          transport,
+          command,
+          argsJson: args,
+          url,
+          enabled: input.enabled ?? true,
+          allowInPlanMode: input.allowInPlanMode ?? false,
+          createdAt: now,
+          updatedAt: now,
+        });
+      } catch (err) {
+        if (isUniqueViolation(err)) {
+          throw new McpServerConflictError(
+            scope === 'global'
+              ? `A global MCP server named "${name}" already exists.`
+              : `A project MCP server named "${name}" already exists for this project.`,
+          );
+        }
+        throw err;
+      }
+      if (entryRows.length > 0) {
+        await tx.insert(mcpServerEntries).values(entryRows);
+      }
+    });
+
     return (await this.getById(id))!;
   }
 
@@ -369,40 +442,54 @@ export class DrizzleMcpServerStore implements McpServerStore {
     const transportChangedFamily = isRemoteMcpTransport(merged.transport) !==
       isRemoteMcpTransport(existing.transport);
 
-    const now = new Date();
-    try {
-      await this.db
-        .update(mcpServers)
-        .set({
-          name: merged.name,
-          description: merged.description,
-          transport: merged.transport,
-          command: merged.command,
-          argsJson: merged.args,
-          url: merged.url,
-          enabled: merged.enabled,
-          allowInPlanMode: merged.allowInPlanMode,
-          updatedAt: now,
-        })
-        .where(eq(mcpServers.id, id));
-    } catch (err) {
-      if (isUniqueViolation(err)) {
-        throw new McpServerConflictError(`An MCP server named "${merged.name}" already exists.`);
-      }
-      throw err;
+    // Validate entry updates against stored entries BEFORE mutating anything:
+    // a rejected update must not partially apply (server row changed while
+    // encrypted entries fail to insert, or deletions run before inserts fail).
+    if (input.env !== undefined || input.headers !== undefined) {
+      const existingEntries = await this.db
+        .select()
+        .from(mcpServerEntries)
+        .where(eq(mcpServerEntries.serverId, id));
+      assertEntryUpdatesValid(existingEntries, input.env, input.headers);
     }
 
-    if (input.env !== undefined || input.headers !== undefined || transportChangedFamily) {
-      // Provided arrays fully replace their kind; a transport-family switch
-      // drops the obsolete kind's entries.
-      await this.applyEntryUpdates(
-        id,
-        merged.transport,
-        input.env,
-        input.headers,
-        transportChangedFamily,
-      );
-    }
+    const now = new Date();
+    await this.db.transaction(async (tx) => {
+      try {
+        await tx
+          .update(mcpServers)
+          .set({
+            name: merged.name,
+            description: merged.description,
+            transport: merged.transport,
+            command: merged.command,
+            argsJson: merged.args,
+            url: merged.url,
+            enabled: merged.enabled,
+            allowInPlanMode: merged.allowInPlanMode,
+            updatedAt: now,
+          })
+          .where(eq(mcpServers.id, id));
+      } catch (err) {
+        if (isUniqueViolation(err)) {
+          throw new McpServerConflictError(`An MCP server named "${merged.name}" already exists.`);
+        }
+        throw err;
+      }
+
+      if (input.env !== undefined || input.headers !== undefined || transportChangedFamily) {
+        // Provided arrays fully replace their kind; a transport-family switch
+        // drops the obsolete kind's entries.
+        await this.applyEntryUpdates(
+          tx,
+          id,
+          merged.transport,
+          input.env,
+          input.headers,
+          transportChangedFamily,
+        );
+      }
+    });
 
     return this.getById(id);
   }
@@ -487,38 +574,15 @@ export class DrizzleMcpServerStore implements McpServerStore {
     return rows.map((row) => serverRowToDto(row, entriesByServer.get(row.id) ?? [], this.masterKey));
   }
 
-  private async replaceEntries(
-    serverId: string,
-    env: CreateMcpServerInput['env'],
-    headers: CreateMcpServerInput['headers'],
-  ): Promise<void> {
-    const now = new Date();
-    const rows: (typeof mcpServerEntries.$inferInsert)[] = [];
-    for (const entry of [...(env ?? []), ...(headers ?? [])]) {
-      rows.push({
-        id: randomUUID(),
-        serverId,
-        kind: entry.kind,
-        key: entry.key.trim(),
-        encryptedValue: encryptSecret(entry.value, this.masterKey),
-        isSecret: entry.isSecret ?? true,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
-    if (rows.length > 0) {
-      await this.db.insert(mcpServerEntries).values(rows);
-    }
-  }
-
   private async applyEntryUpdates(
+    db: McpServerDbTransaction,
     serverId: string,
     transport: McpTransport,
     envInput: UpdateMcpServerInput['env'],
     headersInput: UpdateMcpServerInput['headers'],
     transportChangedFamily: boolean,
   ): Promise<void> {
-    const existingEntries = await this.db
+    const existingEntries = await db
       .select()
       .from(mcpServerEntries)
       .where(eq(mcpServerEntries.serverId, serverId));
@@ -598,12 +662,12 @@ export class DrizzleMcpServerStore implements McpServerStore {
     }
 
     if (toDelete.length > 0) {
-      await this.db
+      await db
         .delete(mcpServerEntries)
         .where(inArray(mcpServerEntries.id, Array.from(new Set(toDelete))));
     }
     if (toInsert.length > 0) {
-      await this.db.insert(mcpServerEntries).values(toInsert);
+      await db.insert(mcpServerEntries).values(toInsert);
     }
   }
 }
@@ -772,6 +836,12 @@ export class InMemoryMcpServerStore implements McpServerStore {
       )
     ) {
       throw new McpServerConflictError(`An MCP server named "${merged.name}" already exists.`);
+    }
+
+    // Validate entry updates BEFORE mutating the row/entries so a rejected
+    // update leaves the stored server and its encrypted entries untouched.
+    if (input.env !== undefined || input.headers !== undefined) {
+      assertEntryUpdatesValid(record.entries, input.env, input.headers);
     }
 
     const now = new Date();

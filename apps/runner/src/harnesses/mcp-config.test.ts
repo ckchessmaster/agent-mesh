@@ -12,6 +12,7 @@ import {
   CodexHarnessAdapter,
   CopilotHarnessAdapter,
   formatCodexMcpConfigOverrides,
+  formatMcpHeaderFile,
   getPlanModeAllowedMcpServers,
   memoryApiBaseUrlFromServerUrl,
   resolveDesktopMcpCommand,
@@ -926,7 +927,8 @@ describe('user-configured custom MCP servers', () => {
     });
     await copilotStaged.cleanup();
 
-    // codex: native remote entry + http_headers TOML table
+    // codex: header-bearing remote servers are bridged through mcp-remote
+    // --header-file so the secret never lands in codex process argv.
     const codexStaged = await stageMcpConfigForTurn({
       computerUse: false,
       harness: 'codex',
@@ -938,11 +940,23 @@ describe('user-configured custom MCP servers', () => {
       customServers,
     });
     const codexJoined = codexStaged.codexConfigArgs.join(' ');
-    expect(codexJoined).toContain('mcp_servers.remote-tools.url="https://mcp.example.com/mcp"');
-    expect(codexJoined).toContain('mcp_servers.remote-tools.http_headers={ Authorization = "Bearer secret-token" }');
+    expect(codexJoined).not.toContain('secret-token');
+    expect(codexJoined).not.toContain('http_headers');
+    expect(codexJoined).toContain('mcp_servers.remote-tools.command="npx"');
+    expect(codexJoined).toContain('mcp-remote@latest');
+    expect(codexJoined).toContain('https://mcp.example.com/mcp');
+    expect(codexJoined).toContain('--header-file');
+    const codexHeaderPath = codexJoined.match(/--header-file",\s*"([^"]+)"/)?.[1];
+    expect(codexHeaderPath).toBeTruthy();
+    expect(await fs.readFile(codexHeaderPath!, 'utf8')).toBe('Authorization: Bearer secret-token\n');
+    const codexHeaderStat = await fs.stat(codexHeaderPath!);
+    expect(codexHeaderStat.mode & 0o777).toBe(0o600);
     await codexStaged.cleanup();
+    // cleanup() removes the staged header file (decrypted secret material).
+    await expect(fs.stat(codexHeaderPath!)).rejects.toThrow();
 
-    // agy: mcp-remote stdio bridge forwarding headers via --header
+    // agy: same --header-file bridge; the plugin manifest must not contain
+    // the secret either (only the staged file path).
     const agyStaged = await stageMcpConfigForTurn({
       computerUse: false,
       harness: 'agy',
@@ -953,15 +967,21 @@ describe('user-configured custom MCP servers', () => {
       platform: 'linux',
       customServers,
     });
-    const agyJson = JSON.parse(
-      await fs.readFile(agyStaged.agyMcpConfigPath!, 'utf8'),
-    ) as { mcpServers: Record<string, { command?: string; args?: string[]; serverUrl?: string }> };
+    const agyManifestText = await fs.readFile(agyStaged.agyMcpConfigPath!, 'utf8');
+    expect(agyManifestText).not.toContain('secret-token');
+    const agyJson = JSON.parse(agyManifestText) as {
+      mcpServers: Record<string, { command?: string; args?: string[]; serverUrl?: string }>;
+    };
     expect(agyJson.mcpServers['remote-tools']?.command).toBe('npx');
     expect(agyJson.mcpServers['remote-tools']?.args).toContain('mcp-remote@latest');
     expect(agyJson.mcpServers['remote-tools']?.args).toContain('https://mcp.example.com/mcp');
-    expect(agyJson.mcpServers['remote-tools']?.args).toContain('--header');
-    expect(agyJson.mcpServers['remote-tools']?.args).toContain('Authorization: Bearer secret-token');
+    expect(agyJson.mcpServers['remote-tools']?.args).toContain('--header-file');
+    const agyArgs = agyJson.mcpServers['remote-tools']?.args ?? [];
+    const agyHeaderPath = agyArgs[agyArgs.indexOf('--header-file') + 1];
+    expect(agyHeaderPath).toBeTruthy();
+    expect(await fs.readFile(agyHeaderPath!, 'utf8')).toBe('Authorization: Bearer secret-token\n');
     await agyStaged.cleanup();
+    await expect(fs.stat(agyHeaderPath!)).rejects.toThrow();
   });
 
   it('uses native serverUrl for agy remote servers without headers', async () => {
@@ -1014,16 +1034,32 @@ describe('user-configured custom MCP servers', () => {
     ).toEqual([]);
   });
 
-  it('formats codex http_headers with TOML escaping for tricky header keys', () => {
+  it('sanitizes header-file content against line and key injection', () => {
+    // Control chars are stripped from values (no line injection), colons are
+    // stripped from keys (no format breakout), and empty keys are dropped.
+    expect(
+      formatMcpHeaderFile({
+        'X-Key': 'value\r\nEvil: injected',
+        'Bad:Key': 'v',
+        '': 'skip me',
+        OK: 'plain',
+      }),
+    ).toBe('X-Key: valueEvil: injected\nBadKey: v\nOK: plain\n');
+  });
+
+  it('never emits header values into codex -c argv overrides', () => {
+    // formatCodexMcpConfigOverrides is the only path to codex argv; a remote
+    // spec carrying headers must not serialize them (staging bridges those
+    // specs to --header-file before this formatter runs).
     const args = formatCodexMcpConfigOverrides({
       'remote-tools': {
         url: 'https://mcp.example.com/mcp',
         transport: 'http',
-        headers: { 'X-Custom Header': 'va"lue\\with\\backslashes' },
+        headers: { Authorization: 'Bearer secret-token' },
       },
     });
     const joined = args.join(' ');
-    expect(joined).toContain('mcp_servers.remote-tools.http_headers={');
-    expect(joined).toContain('"X-Custom Header" = "va\\"lue\\\\with\\\\backslashes"');
+    expect(joined).not.toContain('secret-token');
+    expect(joined).not.toContain('http_headers');
   });
 });
