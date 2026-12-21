@@ -63,6 +63,127 @@ const SOURCE_OPTIONS: Array<{ value: MemorySource | 'all'; label: string }> = [
 ];
 
 const PAGE_SIZE = 30;
+/** Max tag pills rendered per memory card before collapsing behind a "+N" pill. */
+const CARD_TAG_LIMIT = 3;
+/** Max tag chips rendered in the filter strip before a "more" toggle. */
+const FILTER_TAG_LIMIT = 10;
+
+/** Sorts tags by cross-list frequency (desc); the stable sort keeps insertion order for ties. */
+export function sortTagsByFrequency(
+  tags: readonly string[],
+  frequency: ReadonlyMap<string, number>,
+): string[] {
+  return [...tags].sort((a, b) => (frequency.get(b) ?? 0) - (frequency.get(a) ?? 0));
+}
+
+interface MemoryTagPillsProps {
+  tags: readonly string[];
+  /** Cross-memory tag counts used to order pills (most useful first). */
+  frequency: ReadonlyMap<string, number>;
+  expanded: boolean;
+  activeTag: string | null;
+  onSelectTag: (tag: string) => void;
+  /** Called when the "+N" overflow pill is clicked (expands the card). */
+  onOverflowClick: () => void;
+}
+
+/** Tag pills for one memory card: frequency-ordered, capped, with a "+N" expand pill. */
+export function MemoryTagPills({
+  tags,
+  frequency,
+  expanded,
+  activeTag,
+  onSelectTag,
+  onOverflowClick,
+}: MemoryTagPillsProps) {
+  if (tags.length === 0) return null;
+  const sorted = sortTagsByFrequency(tags, frequency);
+  const visible = expanded ? sorted : sorted.slice(0, CARD_TAG_LIMIT);
+  const hiddenCount = sorted.length - visible.length;
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center gap-1">
+      {visible.map((tag) => (
+        <button
+          key={tag}
+          type="button"
+          onClick={() => onSelectTag(tag)}
+          className={`rounded-full border px-1.5 py-0.5 text-[10px] transition ${
+            activeTag === tag
+              ? 'border-violet-500/50 bg-violet-500/20 text-violet-700 dark:text-violet-300'
+              : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          {tag}
+        </button>
+      ))}
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          onClick={onOverflowClick}
+          className="rounded-full border border-dashed border-[var(--border-strong)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+          title="Show all tags"
+        >
+          +{hiddenCount}
+        </button>
+      )}
+    </div>
+  );
+}
+
+interface MemoryTagFilterStripProps {
+  /** Frequency-ordered unique tags across the loaded memories. */
+  knownTags: readonly string[];
+  activeTag: string | null;
+  showAll: boolean;
+  onSelectTag: (tag: string) => void;
+  onToggleShowAll: () => void;
+}
+
+/** Filter strip above the memory list: top-N chips by frequency plus a "more" toggle. */
+export function MemoryTagFilterStrip({
+  knownTags,
+  activeTag,
+  showAll,
+  onSelectTag,
+  onToggleShowAll,
+}: MemoryTagFilterStripProps) {
+  if (knownTags.length === 0) return null;
+  const top = knownTags.slice(0, FILTER_TAG_LIMIT);
+  // Keep the active filter visible even when it ranks below the cutoff.
+  const visible = showAll
+    ? knownTags
+    : activeTag && !top.includes(activeTag)
+      ? [...top, activeTag]
+      : top;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <Tag className="h-3 w-3 text-[var(--text-muted)]" />
+      {visible.map((tag) => (
+        <button
+          key={tag}
+          type="button"
+          onClick={() => onSelectTag(tag)}
+          className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+            activeTag === tag
+              ? 'border-violet-500/50 bg-violet-500/20 text-violet-700 dark:text-violet-300'
+              : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          {tag}
+        </button>
+      ))}
+      {knownTags.length > FILTER_TAG_LIMIT && (
+        <button
+          type="button"
+          onClick={onToggleShowAll}
+          className="rounded-full border border-dashed border-[var(--border-strong)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+        >
+          {showAll ? 'less ▴' : `more ▾ (${knownTags.length - FILTER_TAG_LIMIT})`}
+        </button>
+      )}
+    </div>
+  );
+}
 
 function categoryBadgeClass(category: MemoryCategory): string {
   switch (category) {
@@ -109,6 +230,7 @@ export function MemoriesView({
   const [sourceFilter, setSourceFilter] = useState<MemorySource | 'all'>('all');
   const [pinnedOnly, setPinnedOnly] = useState(false);
   const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [showAllTags, setShowAllTags] = useState(false);
 
   const [modalState, setModalState] = useState<{ open: boolean; memory: MemoryDto | null }>({
     open: false,
@@ -174,13 +296,25 @@ export function MemoriesView({
     };
   }, [searchInput]);
 
+  const tagFrequency = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const m of memories) {
+      for (const t of m.tags) counts.set(t, (counts.get(t) ?? 0) + 1);
+    }
+    return counts;
+  }, [memories]);
+
+  // Frequency-ordered (desc, alphabetical tiebreak) so the most useful tags surface first.
   const knownTags = useMemo(() => {
     const tags = new Set<string>();
     for (const m of memories) {
       for (const t of m.tags) tags.add(t);
     }
-    return Array.from(tags).sort();
-  }, [memories]);
+    return Array.from(tags).sort((a, b) => {
+      const diff = (tagFrequency.get(b) ?? 0) - (tagFrequency.get(a) ?? 0);
+      return diff !== 0 ? diff : a.localeCompare(b);
+    });
+  }, [memories, tagFrequency]);
 
   const handleTogglePin = async (memory: MemoryDto) => {
     setBusyId(memory.id);
@@ -393,25 +527,13 @@ export function MemoriesView({
             )}
           </div>
 
-          {knownTags.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Tag className="h-3 w-3 text-[var(--text-muted)]" />
-              {knownTags.map((tag) => (
-                <button
-                  key={tag}
-                  type="button"
-                  onClick={() => setTagFilter((prev) => (prev === tag ? null : tag))}
-                  className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
-                    tagFilter === tag
-                      ? 'border-violet-500/50 bg-violet-500/20 text-violet-700 dark:text-violet-300'
-                      : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {tag}
-                </button>
-              ))}
-            </div>
-          )}
+          <MemoryTagFilterStrip
+            knownTags={knownTags}
+            activeTag={tagFilter}
+            showAll={showAllTags}
+            onSelectTag={(tag) => setTagFilter((prev) => (prev === tag ? null : tag))}
+            onToggleShowAll={() => setShowAllTags((prev) => !prev)}
+          />
         </div>
 
         {error && (
@@ -519,24 +641,14 @@ export function MemoriesView({
                         )}
                       </div>
 
-                      {memory.tags.length > 0 && (
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                          {memory.tags.map((tag) => (
-                            <button
-                              key={tag}
-                              type="button"
-                              onClick={() => setTagFilter((prev) => (prev === tag ? null : tag))}
-                              className={`rounded-full border px-1.5 py-0.5 text-[10px] transition ${
-                                tagFilter === tag
-                                  ? 'border-violet-500/50 bg-violet-500/20 text-violet-700 dark:text-violet-300'
-                                  : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                              }`}
-                            >
-                              {tag}
-                            </button>
-                          ))}
-                        </div>
-                      )}
+                      <MemoryTagPills
+                        tags={memory.tags}
+                        frequency={tagFrequency}
+                        expanded={expanded}
+                        activeTag={tagFilter}
+                        onSelectTag={(tag) => setTagFilter((prev) => (prev === tag ? null : tag))}
+                        onOverflowClick={() => toggleExpanded(memory.id)}
+                      />
 
                       <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-muted)]">
                         <span>Updated {formatRelativeTime(memory.updatedAt)}</span>

@@ -40,6 +40,8 @@ import {
   CreateMemoryInputSchema,
   CreateSessionInputSchema,
   CustomSkillSchema,
+  MEMORY_TAGS_MAX_COUNT,
+  MEMORY_TAGS_SOFT_CAP,
   MemorySearchQuerySchema,
   demotePendingTextToNote,
   DiscoveredModelSchema,
@@ -1358,7 +1360,7 @@ describe('shared Zod contracts', () => {
 });
 
 describe('memory schemas', () => {
-  it('normalizes memory tags (trim, lowercase, dedupe, cap)', () => {
+  it('normalizes memory tags (trim, lowercase, dedupe, soft cap)', () => {
     expect(normalizeMemoryTags(['Git', ' git ', 'CONVENTIONS', '', '  ', 'git'])).toEqual([
       'git',
       'conventions',
@@ -1367,7 +1369,24 @@ describe('memory schemas', () => {
     expect(normalizeMemoryTags(undefined)).toEqual([]);
 
     const many = Array.from({ length: 25 }, (_, i) => `tag-${i}`);
-    expect(normalizeMemoryTags(many)).toHaveLength(16);
+    expect(normalizeMemoryTags(many)).toHaveLength(MEMORY_TAGS_SOFT_CAP);
+  });
+
+  it('truncates over-cap tags after dedupe without rejecting the input', () => {
+    // Duplicates collapse first, then the list is truncated to the soft cap.
+    const tags = ['Git', 'git', ' GIT ', 'conventions', 'deploy', 'k8s', 'vision', 'budget-app'];
+    expect(normalizeMemoryTags(tags)).toEqual([
+      'git',
+      'conventions',
+      'deploy',
+      'k8s',
+      'vision',
+      'budget-app',
+    ]);
+    // Hard validation cap stays looser than the soft cap so legacy rows keep parsing.
+    const atHardCap = Array.from({ length: MEMORY_TAGS_MAX_COUNT }, (_, i) => `tag-${i}`);
+    expect(CreateMemoryInputSchema.safeParse({ title: 't', content: 'c', tags: atHardCap }).success).toBe(true);
+    expect(normalizeMemoryTags(atHardCap)).toHaveLength(MEMORY_TAGS_SOFT_CAP);
   });
 
   it('parses create memory input with defaults and projectId normalization', () => {

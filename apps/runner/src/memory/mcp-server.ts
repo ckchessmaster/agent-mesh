@@ -106,7 +106,8 @@ export const MEMORY_MCP_TOOLS: readonly MemoryMcpToolDefinition[] = [
         },
         tags: {
           type: 'string',
-          description: 'Optional comma-separated tags for filtering (e.g. "git,conventions").',
+          description:
+            'Optional comma-separated tags for filtering (e.g. "git,conventions"). Use at most 6 focused tags; extras are dropped.',
         },
       },
       required: ['title', 'content'],
@@ -127,7 +128,11 @@ export const MEMORY_MCP_TOOLS: readonly MemoryMcpToolDefinition[] = [
           type: 'string',
           enum: ['preference', 'architecture', 'convention', 'fact', 'workflow', 'troubleshooting', 'other'],
         },
-        tags: { type: 'string', description: 'Replacement comma-separated tag list (optional).' },
+        tags: {
+          type: 'string',
+          description:
+            'Replacement comma-separated tag list (optional). Use at most 6 focused tags; extras are dropped.',
+        },
       },
       required: ['id'],
       additionalProperties: false,

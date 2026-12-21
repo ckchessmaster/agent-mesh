@@ -156,7 +156,7 @@ export function buildMemoryPromptBlock(selected: readonly MemoryDto[]): string |
     '',
     ...lines,
     '',
-    'Use the agentmesh-memory MCP tools to search deeper (memory_search), read a full memory (memory_get), or persist new learnings (memory_save / memory_update / memory_delete). Save durable facts, preferences, conventions, and troubleshooting notes; never save secrets, credentials, or tokens.',
+    'Use the agentmesh-memory MCP tools to search deeper (memory_search), read a full memory (memory_get), or persist new learnings (memory_save / memory_update / memory_delete). Save durable facts, preferences, conventions, and troubleshooting notes; never save secrets, credentials, or tokens. Prefer at most 6 focused tags per memory.',
     '[/AgentMesh Memory]',
   ].join('\n');
 }
