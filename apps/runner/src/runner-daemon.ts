@@ -16,6 +16,7 @@ import {
   type RunnerToServerMessage,
   type RunnerTurnEvent,
   type ServerClearMemoryMessage,
+  type ServerSecurityScanRequestMessage,
   type ServerToRunnerMessage,
   type StrataInstallJobStatus,
   type TurnUsageSummary,
@@ -96,6 +97,12 @@ import {
   isStandaloneRunnerBinary,
   spawnDetachedApplyHelper,
 } from './updater/self-updater.js';
+import {
+  ensureTrivyInstalled,
+  probeTrivy,
+  type TrivyProbeResult,
+} from './security/trivy-installer.js';
+import { runTrivySecurityScan } from './security/trivy-scanner.js';
 import { RunnerWsClient, type RunnerWsClientLogger } from './ws/runner-client.js';
 
 export type ServerDispatchTurnMessage = Extract<
@@ -524,6 +531,9 @@ export class RunnerDaemon {
   private readonly terminalNpxStagingIds = new Map<string, string>();
   private cachedNpxAvailable: boolean | undefined;
   private npxAvailableCheckedAt = 0;
+  private cachedTrivyProbe: TrivyProbeResult | undefined;
+  private trivyCheckedAt = 0;
+  private trivyEnsurePromise: Promise<TrivyProbeResult> | null = null;
   private readonly autoPrepareWorktree: boolean;
   private readonly runnerVersion: string;
   private readonly sessionMonitor: Win32SessionMonitor;
@@ -1125,6 +1135,82 @@ export class RunnerDaemon {
     return this.cachedNpxAvailable;
   }
 
+  private scheduleTrivyAutoInstall(): void {
+    if (this.trivyEnsurePromise) return;
+    if (this.config.role !== 'local' || !this.config.harnessManagement.enabled) {
+      return;
+    }
+
+    this.trivyEnsurePromise = (async () => {
+      try {
+        const result = await ensureTrivyInstalled({
+          stateRoot: this.config.stateRoot,
+          version: this.config.trivyVersion,
+          autoInstall: true,
+          baseEnv: process.env,
+          logger: this.logger,
+        });
+        this.cachedTrivyProbe = result;
+        this.trivyCheckedAt = Date.now();
+        return result;
+      } catch {
+        const fallback = this.cachedTrivyProbe ?? {
+          available: false,
+          version: null,
+          binaryPath: null,
+        };
+        this.cachedTrivyProbe = fallback;
+        this.trivyCheckedAt = Date.now();
+        return fallback;
+      } finally {
+        this.trivyEnsurePromise = null;
+      }
+    })();
+  }
+
+  private async refreshTrivyCapability(
+    force = false,
+    options?: { allowAutoInstall?: boolean; waitForInstall?: boolean },
+  ): Promise<TrivyProbeResult> {
+    if (options?.waitForInstall && this.trivyEnsurePromise) {
+      return this.trivyEnsurePromise;
+    }
+
+    if (
+      !force &&
+      this.cachedTrivyProbe !== undefined &&
+      Date.now() - this.trivyCheckedAt < RUNNER_CAPABILITY_TTL_MS
+    ) {
+      return this.cachedTrivyProbe;
+    }
+
+    try {
+      const result = await probeTrivy({
+        stateRoot: this.config.stateRoot,
+        baseEnv: process.env,
+      });
+      this.cachedTrivyProbe = result;
+      this.trivyCheckedAt = Date.now();
+
+      if (!result.available && (options?.allowAutoInstall ?? false)) {
+        this.scheduleTrivyAutoInstall();
+        if (options?.waitForInstall && this.trivyEnsurePromise) {
+          return this.trivyEnsurePromise;
+        }
+      }
+      return result;
+    } catch {
+      const fallback = this.cachedTrivyProbe ?? {
+        available: false,
+        version: null,
+        binaryPath: null,
+      };
+      this.cachedTrivyProbe = fallback;
+      this.trivyCheckedAt = Date.now();
+      return fallback;
+    }
+  }
+
   private async buildHelloMessage(): Promise<
     Extract<RunnerToServerMessage, { type: 'runner_hello' }>
   > {
@@ -1146,7 +1232,10 @@ export class RunnerDaemon {
     const authBundleHashes = this.config.authSyncEnabled
       ? await readAuthVaultHashes(this.config.stateRoot).catch(() => ({}))
       : {};
-    const npxAvailable = await this.refreshNpxAvailable(true);
+    const [npxAvailable, trivyProbe] = await Promise.all([
+      this.refreshNpxAvailable(true),
+      this.refreshTrivyCapability(true, { allowAutoInstall: true }),
+    ]);
     const totalMemoryMb = Math.max(0, Math.floor(os.totalmem() / (1024 * 1024)));
     return {
       type: 'runner_hello',
@@ -1170,6 +1259,8 @@ export class RunnerDaemon {
       ...(strata !== null ? { strata } : {}),
       visualCaptureAvailable: detectVisualCaptureAvailable(),
       npxAvailable,
+      trivyAvailable: trivyProbe.available,
+      trivyVersion: trivyProbe.version,
       authSyncEnabled: this.config.authSyncEnabled,
       authBundleHashes,
       totalMemoryMb,
@@ -1260,7 +1351,10 @@ export class RunnerDaemon {
       refreshedCapabilities = (await this.refreshCapabilities(true)) ?? undefined;
     }
 
-    const npxAvailable = await this.refreshNpxAvailable(false);
+    const [npxAvailable, trivyProbe] = await Promise.all([
+      this.refreshNpxAvailable(false),
+      this.refreshTrivyCapability(false),
+    ]);
     return {
       type: 'runner_heartbeat',
       runnerId: this.config.runnerId,
@@ -1277,6 +1371,8 @@ export class RunnerDaemon {
       ...(strataInstances.length > 0 ? { strataInstances } : {}),
       visualCaptureAvailable: detectVisualCaptureAvailable(),
       npxAvailable,
+      trivyAvailable: trivyProbe.available,
+      trivyVersion: trivyProbe.version,
       harnessSyncStatus: this.harnessManager.getStatus(),
       timestamp: new Date().toISOString(),
     };
@@ -1437,7 +1533,26 @@ export class RunnerDaemon {
           );
         });
         break;
+      case 'security_scan_request':
+        void this.handleSecurityScanRequest(message);
+        break;
     }
+  }
+
+  private async handleSecurityScanRequest(
+    message: ServerSecurityScanRequestMessage,
+  ): Promise<void> {
+    const trivyProbe = await this.refreshTrivyCapability(false, {
+      allowAutoInstall: true,
+      waitForInstall: true,
+    });
+    const result = await runTrivySecurityScan(message, {
+      runnerId: this.config.runnerId,
+      stateRoot: this.config.stateRoot,
+      trivyPath: trivyProbe.binaryPath ?? undefined,
+      logger: this.logger,
+    });
+    this.wsClient.send(result);
   }
 
   private async handleClearMemory(message: ServerClearMemoryMessage): Promise<void> {

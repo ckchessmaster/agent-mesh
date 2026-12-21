@@ -48,6 +48,12 @@ import type {
   ProviderQuotaUnit,
   QuotaConfig,
   ScheduleWindow,
+  SecurityFindingCategory,
+  SecurityFindingSeverity,
+  SecurityFindingStatus,
+  SecurityScanStatus,
+  SecuritySummary,
+  SecurityTriggerType,
   SessionKind,
   SessionMode,
   SessionPhase,
@@ -211,6 +217,7 @@ export const projects = pgTable('projects', {
   homelabNamespaces: jsonb('homelab_namespaces').$type<string[]>().notNull().default([]),
   requiredLabels: jsonb('required_labels').$type<string[]>().notNull().default([]),
   useWorktrees: boolean('use_worktrees').notNull().default(true),
+  securityScanEnabled: boolean('security_scan_enabled').notNull().default(false),
   pinned: boolean('pinned').notNull().default(false),
   archivedAt: timestamp('archived_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
@@ -675,6 +682,74 @@ export const cliAuthBundles = pgTable(
   ],
 );
 
+export const securityScans = pgTable(
+  'security_scans',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    repoId: text('repo_id').references(() => repos.id, { onDelete: 'cascade' }),
+    runnerId: text('runner_id'),
+    triggerType: text('trigger_type').$type<SecurityTriggerType>().notNull(),
+    status: text('status').$type<SecurityScanStatus>().notNull(),
+    commitSha: text('commit_sha'),
+    scanner: text('scanner').notNull().default('trivy'),
+    scannerVersion: text('scanner_version'),
+    summaryJson: jsonb('summary_json').$type<SecuritySummary>(),
+    errorMessage: text('error_message'),
+    startedAt: timestamp('started_at', { withTimezone: true }),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_security_scans_project_created').on(table.projectId, table.createdAt),
+    index('idx_security_scans_status').on(table.status),
+  ],
+);
+
+export const securityFindings = pgTable(
+  'security_findings',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    repoId: text('repo_id').references(() => repos.id, { onDelete: 'cascade' }),
+    fingerprint: text('fingerprint').notNull(),
+    category: text('category').$type<SecurityFindingCategory>().notNull(),
+    severity: text('severity').$type<SecurityFindingSeverity>().notNull(),
+    status: text('status').$type<SecurityFindingStatus>().notNull().default('open'),
+    ruleId: text('rule_id').notNull(),
+    title: text('title').notNull(),
+    description: text('description'),
+    filePath: text('file_path'),
+    startLine: integer('start_line'),
+    packageName: text('package_name'),
+    installedVer: text('installed_ver'),
+    fixedVer: text('fixed_ver'),
+    redactedSnippet: text('redacted_snippet'),
+    lastScanId: text('last_scan_id').references(() => securityScans.id, {
+      onDelete: 'set null',
+    }),
+    sessionId: text('session_id'),
+    firstSeenAt: timestamp('first_seen_at', { withTimezone: true }).notNull().defaultNow(),
+    lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_security_findings_project_fingerprint').on(
+      table.projectId,
+      table.fingerprint,
+    ),
+    index('idx_security_findings_project_status_severity').on(
+      table.projectId,
+      table.status,
+      table.severity,
+    ),
+    index('idx_security_findings_project_repo').on(table.projectId, table.repoId),
+  ],
+);
+
 export const schema = {
   githubPats,
   apiKeys,
@@ -702,6 +777,8 @@ export const schema = {
   benchmarkSuites,
   benchmarkRuns,
   benchmarkCells,
+  securityScans,
+  securityFindings,
 };
 
 export type GitHubPatRow = typeof githubPats.$inferSelect;
@@ -754,5 +831,9 @@ export type BenchmarkRunRow = typeof benchmarkRuns.$inferSelect;
 export type NewBenchmarkRunRow = typeof benchmarkRuns.$inferInsert;
 export type BenchmarkCellRow = typeof benchmarkCells.$inferSelect;
 export type NewBenchmarkCellRow = typeof benchmarkCells.$inferInsert;
+export type SecurityScanRow = typeof securityScans.$inferSelect;
+export type NewSecurityScanRow = typeof securityScans.$inferInsert;
+export type SecurityFindingRow = typeof securityFindings.$inferSelect;
+export type NewSecurityFindingRow = typeof securityFindings.$inferInsert;
 export type CliAuthBundleRow = typeof cliAuthBundles.$inferSelect;
 export type NewCliAuthBundleRow = typeof cliAuthBundles.$inferInsert;

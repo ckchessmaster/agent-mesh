@@ -29,6 +29,7 @@ import {
   Save,
   Send,
   Server,
+  Shield,
   Sparkles,
   Trash2,
   Unlink,
@@ -45,6 +46,7 @@ import type {
   ProviderStatusItem,
   RepoDto,
   RoutingPolicyDto,
+  SecuritySummary,
   SessionDto,
   UpdateProjectInput,
 } from '../api/types';
@@ -58,9 +60,10 @@ import { formatRelativeTime, formatTokens, formatUsd } from '../utils/format';
 import { MarkdownContent } from './MarkdownContent';
 import { MemoriesView } from './MemoriesView';
 import { PROJECT_COLORS, PROJECT_ICONS, ProjectIcon } from './ProjectIcon';
+import { ProjectSecurityTab } from './ProjectSecurityTab';
 import { RunnerSettingsFields } from './RunnerSettingsFields';
 
-export type ProjectDashboardTab = 'overview' | 'files' | 'memory' | 'settings';
+export type ProjectDashboardTab = 'overview' | 'files' | 'memory' | 'security' | 'settings';
 
 export interface ProjectDashboardProps {
   detail: ProjectDetailResponse;
@@ -194,6 +197,10 @@ export function ProjectDashboard({
   const [useWorktreesDraft, setUseWorktreesDraft] = useState<boolean>(
     project.useWorktrees ?? true,
   );
+  const [securityScanEnabledDraft, setSecurityScanEnabledDraft] = useState<boolean>(
+    project.securityScanEnabled ?? false,
+  );
+  const [securitySummary, setSecuritySummary] = useState<SecuritySummary | null>(null);
   const [savingIdentity, setSavingIdentity] = useState(false);
 
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
@@ -215,10 +222,26 @@ export function ProjectDashboard({
     setNamespacesDraft(project.homelabNamespaces.join(', '));
     setRequiredLabelsDraft(project.requiredLabels ?? []);
     setUseWorktreesDraft(project.useWorktrees ?? true);
+    setSecurityScanEnabledDraft(project.securityScanEnabled ?? false);
     setQuickRouting(normalizedPreset);
     const primary = repos.find((r) => r.isPrimary) ?? repos[0];
     setQuickRepoId(primary?.id ?? '');
   }, [project, repos]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void apiClient
+      .getProjectSecurity(project.id, { status: 'open' })
+      .then((res) => {
+        if (!cancelled) setSecuritySummary(res.openSummary);
+      })
+      .catch(() => {
+        // Ignore if security endpoint unavailable in standalone component tests
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [project.id]);
 
   useEffect(() => {
     if (!selectedArtifactId && artifacts[0]) {
@@ -546,6 +569,7 @@ export function ProjectDashboard({
         homelabNamespaces: namespaces,
         requiredLabels: requiredLabelsDraft,
         useWorktrees: useWorktreesDraft,
+        securityScanEnabled: securityScanEnabledDraft,
       });
       await onRefreshDetail();
     } catch (err) {
@@ -611,10 +635,20 @@ export function ProjectDashboard({
               icon: FileText,
             },
             { id: 'memory' as const, label: 'Memory', icon: Brain },
+            {
+              id: 'security' as const,
+              label: 'Security',
+              icon: Shield,
+              badge:
+                securitySummary && securitySummary.critical + securitySummary.high > 0
+                  ? securitySummary.critical + securitySummary.high
+                  : 0,
+            },
             { id: 'settings' as const, label: 'Context & Settings', icon: KeyRound },
           ].map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
+            const badge = 'badge' in tab ? (tab.badge ?? 0) : 0;
             return (
               <button
                 key={tab.id}
@@ -628,6 +662,17 @@ export function ProjectDashboard({
               >
                 <Icon className="h-3.5 w-3.5" />
                 <span>{tab.label}</span>
+                {badge > 0 && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none ${
+                      active
+                        ? 'bg-white/20 text-white'
+                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                    }`}
+                  >
+                    {badge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -1554,6 +1599,17 @@ export function ProjectDashboard({
           />
         )}
 
+        {/* ================= SECURITY TAB ================= */}
+        {activeTab === 'security' && (
+          <ProjectSecurityTab
+            projectId={project.id}
+            repos={repos}
+            securityScanEnabled={project.securityScanEnabled ?? false}
+            onSelectSession={onSelectSession}
+            onSummaryChange={setSecuritySummary}
+          />
+        )}
+
         {/* ================= CONTEXT & SETTINGS TAB ================= */}
         {activeTab === 'settings' && (
           <div className="grid gap-5 lg:grid-cols-2">
@@ -1853,6 +1909,23 @@ export function ProjectDashboard({
                   onChangeUseWorktrees={setUseWorktreesDraft}
                   availableRunnerLabels={availableRunnerLabels}
                 />
+
+                <label className="flex items-start gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={securityScanEnabledDraft}
+                    onChange={(e) => setSecurityScanEnabledDraft(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-[var(--border-subtle)]"
+                  />
+                  <span>
+                    <span className="block font-medium text-[var(--text-primary)]">
+                      Weekly Security & Dependency Scans (Trivy)
+                    </span>
+                    <span className="block text-[11px] text-[var(--text-muted)]">
+                      Automatically scan all linked repositories once a week on a Trivy-capable runner.
+                    </span>
+                  </span>
+                </label>
               </form>
 
               {/* Danger Zone */}

@@ -195,6 +195,7 @@ export const RunnerEnvSchema = z.object({
   RUNNER_CODEX_VERSION: optionalNonEmptyString,
   RUNNER_COPILOT_VERSION: optionalNonEmptyString,
   RUNNER_AGY_VERSION: optionalNonEmptyString,
+  RUNNER_TRIVY_VERSION: optionalNonEmptyString,
 });
 
 export type RunnerEnv = z.infer<typeof RunnerEnvSchema>;
@@ -261,6 +262,7 @@ export interface RunnerConfig {
     syncTimeoutMs: number;
     versionPins: Partial<Record<HarnessType, string>>;
   };
+  trivyVersion?: string;
 }
 
 export function parseRunnerLabels(raw: string | undefined): string[] {
@@ -480,5 +482,6 @@ export function loadRunnerConfig(
         ...(parsed.RUNNER_AGY_VERSION ? { agy: parsed.RUNNER_AGY_VERSION } : {}),
       },
     },
+    ...(parsed.RUNNER_TRIVY_VERSION ? { trivyVersion: parsed.RUNNER_TRIVY_VERSION } : {}),
   };
 }

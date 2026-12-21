@@ -43,6 +43,7 @@ Notes:
   - `RUNNER_AUTO_MANAGE_HARNESSES=false` to disable automatic installs/updates
   - `RUNNER_HARNESS_UPDATE_INTERVAL_HOURS=0` to install missing CLIs only (no periodic updates; default `24`)
   - `RUNNER_CLAUDE_VERSION`, `RUNNER_CODEX_VERSION`, `RUNNER_COPILOT_VERSION`, `RUNNER_AGY_VERSION` to pin specific versions instead of `latest`
+- **Automatic Trivy security scanner management**: Local runners automatically install a pinned, SHA256-verified Trivy binary (`v0.69.3` by default, stored under `<STATE_ROOT>/bin`) when `RUNNER_AUTO_MANAGE_HARNESSES` is enabled, or you can override the pin with `RUNNER_TRIVY_VERSION` (note: `0.69.4` is blocked).
 
 ---
 

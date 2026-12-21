@@ -445,6 +445,7 @@ export interface ProjectDto {
   homelabNamespaces: string[];
   requiredLabels: string[];
   useWorktrees: boolean;
+  securityScanEnabled: boolean;
   pinned: boolean;
   archivedAt: string | null;
   repoIds: string[];
@@ -532,8 +533,65 @@ export interface UpdateProjectInput {
   homelabNamespaces?: string[];
   requiredLabels?: string[];
   useWorktrees?: boolean;
+  securityScanEnabled?: boolean;
   pinned?: boolean;
   archivedAt?: string | null;
+}
+
+export interface SecuritySummary {
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  unknown: number;
+}
+
+export interface SecurityScanDto {
+  id: string;
+  projectId: string;
+  repoId: string | null;
+  repoSlug?: string | null;
+  runnerId: string | null;
+  triggerType: 'scheduled' | 'manual';
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  commitSha: string | null;
+  scanner: string;
+  scannerVersion: string | null;
+  summaryJson: SecuritySummary | null;
+  errorMessage: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  createdAt: string;
+}
+
+export interface SecurityFindingDto {
+  id: string;
+  projectId: string;
+  repoId: string | null;
+  repoSlug?: string | null;
+  fingerprint: string;
+  category: 'vuln' | 'secret' | 'misconfig';
+  severity: 'critical' | 'high' | 'medium' | 'low' | 'unknown';
+  status: 'open' | 'in_progress' | 'ignored' | 'resolved';
+  ruleId: string;
+  title: string;
+  description: string | null;
+  filePath: string | null;
+  startLine: number | null;
+  packageName: string | null;
+  installedVer: string | null;
+  fixedVer: string | null;
+  redactedSnippet: string | null;
+  lastScanId: string | null;
+  sessionId: string | null;
+  firstSeenAt: string;
+  lastSeenAt: string;
+}
+
+export interface ProjectSecurityResponse {
+  scans: SecurityScanDto[];
+  findings: SecurityFindingDto[];
+  openSummary: SecuritySummary;
 }
 
 export interface CreateRepoInput {
