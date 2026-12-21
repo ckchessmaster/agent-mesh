@@ -13,7 +13,7 @@ import {
   type HarnessType,
 } from '@agentmesh/shared';
 import { isValidCommandToken } from '../config.js';
-import { execInProcessGroup } from '../process/kill-tree.js';
+import { execInProcessGroup, killProcessTree, spawnInProcessGroup } from '../process/kill-tree.js';
 import {
   clearWindowsRegistryPathCache,
   findExecutableInPath,
@@ -69,6 +69,27 @@ export interface CheckCliAuthStatusOptions {
   binaryOverrides?: Partial<Record<HarnessType, string>>;
 }
 
+export interface DiscoverCopilotModelsViaAcpOptions {
+  /** Copilot CLI binary (harness bin or configured override). */
+  harnessBin: string;
+  /** Isolated harness auth environment built by `buildHarnessAuthEnv`. */
+  env: NodeJS.ProcessEnv;
+  /** Overall handshake timeout in milliseconds (default 15s). */
+  timeoutMs?: number;
+}
+
+export interface CopilotAcpDiscoveryOutcome {
+  models: DiscoveredModel[];
+  requiresAuth: boolean;
+  /** True when the copilot CLI binary was not found on PATH (spawn ENOENT). */
+  binaryMissing?: boolean;
+  detail?: string;
+}
+
+export type DiscoverCopilotModelsAcpFn = (
+  options: DiscoverCopilotModelsViaAcpOptions,
+) => Promise<CopilotAcpDiscoveryOutcome>;
+
 export interface DiscoverCliModelsOptions {
   harness: HarnessType;
   cliProfile?: string | null;
@@ -84,6 +105,8 @@ export interface DiscoverCliModelsOptions {
   execFileImpl?: ExecFileFn;
   fetchImpl?: typeof fetch;
   binaryOverrides?: Partial<Record<HarnessType, string>>;
+  /** Injectable ACP model discovery for unit testing (defaults to `discoverCopilotModelsViaAcp`). */
+  discoverCopilotModelsAcpImpl?: DiscoverCopilotModelsAcpFn;
 }
 
 export interface DiscoverCliModelsResult {
@@ -2161,6 +2184,337 @@ export function parseCopilotConfigModels(stdout: string): DiscoveredModel[] {
   return deduplicateModels(extracted);
 }
 
+const COPILOT_ACP_DISCOVERY_TIMEOUT_MS = 15_000;
+
+/** Generic placeholder descriptions lose to substantive ones when deduplicating. */
+const GENERIC_MODEL_DESCRIPTION_RE = /^(auto|automatic|default|none)$/i;
+
+function copilotModelDescriptionScore(description: string | null | undefined): number {
+  const trimmed = description?.trim();
+  if (!trimmed) return 0;
+  return GENERIC_MODEL_DESCRIPTION_RE.test(trimmed) ? 1 : trimmed.length;
+}
+
+/**
+ * Parses the `session/new` result of `copilot --acp` into discovered models.
+ *
+ * - Prefers `models.availableModels`, falling back to the `configOptions` entry
+ *   with `id: "model"` when it is missing or empty.
+ * - Skips entries whose `_meta.copilotEnablement` is explicitly `disabled`.
+ * - Maps `modelId` -> `id`, `name` -> `displayName` (`Auto` for the `auto`
+ *   model), and `description` -> `description`.
+ * - Deduplicates by id preferring the entry with a substantive description
+ *   (ACP emits `auto` twice), and moves `auto` to the front when present.
+ */
+export function parseCopilotAcpModels(sessionResult: unknown): DiscoveredModel[] {
+  const rec = asRecord(sessionResult);
+  if (!rec) return [];
+
+  const modelsRec = asRecord(rec.models);
+  let entries: unknown[] = Array.isArray(modelsRec?.availableModels)
+    ? (modelsRec.availableModels as unknown[])
+    : [];
+
+  if (entries.length === 0 && Array.isArray(rec.configOptions)) {
+    const modelConfig = rec.configOptions
+      .map((option) => asRecord(option))
+      .find(
+        (option) =>
+          asNonEmptyString(option?.id) === 'model' && Array.isArray(option?.options),
+      );
+    if (Array.isArray(modelConfig?.options)) {
+      entries = modelConfig.options as unknown[];
+    }
+  }
+
+  const byId = new Map<string, DiscoveredModel>();
+  for (const item of entries) {
+    const entry = asRecord(item);
+    if (!entry) continue;
+    const meta = asRecord(entry._meta);
+    const enablement = asNonEmptyString(meta?.copilotEnablement)?.toLowerCase();
+    if (enablement === 'disabled') continue;
+
+    const id =
+      asNonEmptyString(entry.modelId) ??
+      asNonEmptyString(entry.id) ??
+      asNonEmptyString(entry.value);
+    if (!id) continue;
+
+    const name = asNonEmptyString(entry.name);
+    const description = asNonEmptyString(entry.description);
+    const candidate: DiscoveredModel = {
+      id,
+      displayName: name ?? (id === 'auto' ? 'Auto' : null),
+      description: description ?? null,
+      source: 'cli',
+    };
+
+    const existing = byId.get(id);
+    if (!existing) {
+      byId.set(id, candidate);
+      continue;
+    }
+    // ACP emits `auto` (and occasionally other ids) twice; keep the entry
+    // carrying the more substantive description.
+    if (
+      copilotModelDescriptionScore(candidate.description) >
+      copilotModelDescriptionScore(existing.description)
+    ) {
+      byId.set(id, {
+        ...candidate,
+        displayName: candidate.displayName ?? existing.displayName,
+      });
+    }
+  }
+
+  const models = deduplicateModels([...byId.values()]);
+  const autoIndex = models.findIndex((model) => model.id === 'auto');
+  if (autoIndex > 0) {
+    const [autoModel] = models.splice(autoIndex, 1);
+    models.unshift(autoModel!);
+  }
+  return models;
+}
+
+function isCopilotAcpAuthError(err: unknown): boolean {
+  const code = (err as (Error & { code?: unknown }) | undefined)?.code;
+  if (code === -32000) return true;
+  const message = err instanceof Error ? err.message : String(err);
+  return mentionsSignInRequired(message);
+}
+
+interface PendingCopilotAcpRpc {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+/**
+ * Discovers the live Copilot model catalog through the Agent Client Protocol
+ * (`copilot --acp --no-auto-update`): `initialize` -> `session/new` -> best-effort
+ * `session/close`, all over newline-delimited JSON-RPC on stdio.
+ *
+ * Error behavior (per discovery contract):
+ * - ENOENT -> `{ models: [], requiresAuth: false, binaryMissing: true }`.
+ * - JSON-RPC auth errors (e.g. `-32000 "Authentication required"`) -> `requiresAuth: true`.
+ * - Other failures (timeout, CLI without `--acp`, unexpected exit, empty catalog)
+ *   are returned as non-auth empty results so the caller can fall back to the
+ *   static `copilot help config` parsing.
+ */
+export async function discoverCopilotModelsViaAcp(
+  options: DiscoverCopilotModelsViaAcpOptions,
+): Promise<CopilotAcpDiscoveryOutcome> {
+  const timeoutMs = options.timeoutMs ?? COPILOT_ACP_DISCOVERY_TIMEOUT_MS;
+  const tempCwd = await fs
+    .mkdtemp(path.join(os.tmpdir(), 'agentmesh-copilot-acp-'))
+    .catch(() => os.tmpdir());
+
+  const child = spawnInProcessGroup(options.harnessBin, ['--acp', '--no-auto-update'], {
+    cwd: tempCwd,
+    env: options.env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  child.stdin?.on('error', () => {
+    // Ignore EPIPE when the child exits before reading stdin (e.g. old CLI without --acp)
+  });
+
+  let nextId = 1;
+  let spawnError: NodeJS.ErrnoException | null = null;
+  let stdoutBuffer = '';
+  let stderrText = '';
+  let processExited = false;
+  const pending = new Map<number, PendingCopilotAcpRpc>();
+
+  const rejectAllPending = (err: Error) => {
+    for (const [id, entry] of pending) {
+      if (entry.timer) clearTimeout(entry.timer);
+      pending.delete(id);
+      entry.reject(err);
+    }
+  };
+
+  const closePromise = new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      processExited = true;
+      resolve();
+    };
+    child.once('error', (err) => {
+      spawnError = err as NodeJS.ErrnoException;
+      rejectAllPending(err);
+      done();
+    });
+    child.once('close', () => {
+      rejectAllPending(new Error('copilot ACP process exited before returning its model catalog'));
+      done();
+    });
+  });
+
+  const sendRaw = (payload: Record<string, unknown>): boolean => {
+    if (!child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+      return false;
+    }
+    try {
+      child.stdin.write(`${JSON.stringify(payload)}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const sendRequest = (method: string, params: Record<string, unknown>): Promise<unknown> => {
+    if (processExited || spawnError) {
+      return Promise.reject(
+        spawnError ?? new Error(`copilot ACP process already exited before ${method}`),
+      );
+    }
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`copilot ACP request "${method}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      if (!sendRaw({ jsonrpc: '2.0', id, method, params })) {
+        clearTimeout(timer);
+        pending.delete(id);
+        reject(new Error(`failed to write "${method}" request to copilot ACP stdin`));
+      }
+    });
+  };
+
+  const processStdoutLine = (rawLine: string) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    const msg = asRecord(parsed);
+    if (!msg) return;
+    if (msg.id === undefined || msg.id === null) return;
+    const numericId = typeof msg.id === 'number' ? msg.id : Number(msg.id);
+    if (!Number.isInteger(numericId)) return;
+    const entry = pending.get(numericId);
+    if (!entry) return;
+    pending.delete(numericId);
+    if (entry.timer) clearTimeout(entry.timer);
+
+    const errRec = asRecord(msg.error);
+    if (errRec) {
+      const message = asNonEmptyString(errRec.message) ?? 'copilot ACP request failed';
+      const err = new Error(message) as Error & { code?: number };
+      if (typeof errRec.code === 'number') err.code = errRec.code;
+      entry.reject(err);
+    } else {
+      entry.resolve(msg.result);
+    }
+  };
+
+  child.stdout?.on('data', (chunk: Buffer) => {
+    stdoutBuffer += chunk.toString('utf8');
+    const lines = stdoutBuffer.split(/\r?\n/);
+    stdoutBuffer = lines.pop() ?? '';
+    for (const line of lines) {
+      processStdoutLine(line);
+    }
+  });
+
+  child.stderr?.on('data', (chunk: Buffer) => {
+    if (stderrText.length < 8_192) {
+      stderrText += chunk.toString('utf8');
+    }
+  });
+
+  // Overall deadline: bound the whole handshake even if the process stalls
+  // between requests, so callers always get a fallback-able outcome.
+  const overallTimer = setTimeout(() => {
+    rejectAllPending(new Error(`copilot ACP model discovery timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+
+  let outcome: CopilotAcpDiscoveryOutcome;
+  try {
+    await sendRequest('initialize', {
+      protocolVersion: 1,
+      clientInfo: { name: 'agentmesh', version: '1.0.0' },
+      clientCapabilities: {},
+    });
+    const sessionRaw = await sendRequest('session/new', { cwd: tempCwd, mcpServers: [] });
+    const models = parseCopilotAcpModels(sessionRaw);
+    const sessionId = asNonEmptyString(asRecord(sessionRaw)?.sessionId);
+    if (sessionId) {
+      await sendRequest('session/close', { sessionId }).catch(() => undefined);
+    }
+    outcome =
+      models.length > 0
+        ? {
+            models,
+            requiresAuth: false,
+            detail: `Discovered ${models.length} model(s) from copilot ACP`,
+          }
+        : {
+            models: [],
+            requiresAuth: false,
+            detail: 'copilot ACP returned an empty model catalog',
+          };
+  } catch (err) {
+    const errCode = (err as NodeJS.ErrnoException | undefined)?.code;
+    // `spawnError` is only assigned from the async 'error' listener, so read it
+    // through an explicit cast to keep the ENOENT check robust.
+    const spawnErrorCode = (spawnError as NodeJS.ErrnoException | null)?.code;
+    if (errCode === 'ENOENT' || spawnErrorCode === 'ENOENT') {
+      outcome = {
+        models: [],
+        requiresAuth: false,
+        binaryMissing: true,
+        detail: 'copilot CLI not found on PATH',
+      };
+    } else if (isCopilotAcpAuthError(err)) {
+      outcome = {
+        models: [],
+        requiresAuth: true,
+        detail: err instanceof Error ? err.message : String(err),
+      };
+    } else {
+      outcome = {
+        models: [],
+        requiresAuth: false,
+        detail:
+          (err instanceof Error ? err.message : String(err)) || 'copilot ACP discovery failed',
+      };
+    }
+  } finally {
+    clearTimeout(overallTimer);
+    if (child.stdin && !child.stdin.destroyed) {
+      child.stdin.end();
+    }
+    if (!processExited) {
+      const exitedCleanly = await Promise.race([
+        closePromise.then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 750)),
+      ]);
+      if (!exitedCleanly) {
+        await killProcessTree(child, { graceMs: 500 }).catch(() => undefined);
+      }
+    }
+    await closePromise;
+    if (stdoutBuffer.trim()) {
+      processStdoutLine(stdoutBuffer);
+      stdoutBuffer = '';
+    }
+    if (tempCwd !== os.tmpdir()) {
+      await fs.rm(tempCwd, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  return outcome;
+}
+
 /**
  * Discovers available models for a harness (or custom `baseUrl` provider).
  */
@@ -2302,6 +2656,50 @@ async function discoverCliModelsUncached(
     }
 
     case 'copilot': {
+      // Live, account-filtered catalog via `copilot --acp` (Agent Client Protocol).
+      const discoverCopilotModelsAcp =
+        options.discoverCopilotModelsAcpImpl ?? discoverCopilotModelsViaAcp;
+      let acpOutcome: CopilotAcpDiscoveryOutcome;
+      try {
+        acpOutcome = await discoverCopilotModelsAcp({
+          harnessBin,
+          env,
+          timeoutMs: COPILOT_ACP_DISCOVERY_TIMEOUT_MS,
+        });
+      } catch (err) {
+        acpOutcome = {
+          models: [],
+          requiresAuth: false,
+          detail: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      if (acpOutcome.requiresAuth) {
+        return {
+          models: [],
+          requiresAuth: true,
+          detail: acpOutcome.detail || 'Please sign in to copilot CLI',
+        };
+      }
+      if (acpOutcome.binaryMissing) {
+        return {
+          models: [],
+          requiresAuth: false,
+          detail: acpOutcome.detail || 'copilot CLI not found on PATH',
+        };
+      }
+      if (acpOutcome.models.length > 0) {
+        return {
+          models: acpOutcome.models,
+          requiresAuth: false,
+          detail:
+            acpOutcome.detail ||
+            `Discovered ${acpOutcome.models.length} model(s) from copilot CLI`,
+        };
+      }
+
+      // Non-auth ACP failures (timeout, older CLI without `--acp`, unexpected
+      // exit, empty catalog): fall back to parsing the static `copilot help config`.
       const res = await execFileImpl(harnessBin, ['help', 'config'], {
         env,
         timeoutMs: 15_000,
@@ -2314,10 +2712,11 @@ async function discoverCliModelsUncached(
         };
       }
       const models = parseCopilotConfigModels(res.stdout);
+      const reason = acpOutcome.detail ? `${acpOutcome.detail}; ` : '';
       return {
         models,
         requiresAuth: false,
-        detail: `Discovered ${models.length} model(s) from copilot CLI`,
+        detail: `${reason}fell back to static copilot config: discovered ${models.length} model(s)`,
       };
     }
 

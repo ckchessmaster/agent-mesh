@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { applyAuthVaultBundle, computeAuthBundleHash, getAuthVaultScopeDir } from './auth-bundle.js';
@@ -13,12 +14,14 @@ import {
   clearAipContextWindowCache,
   clearDiscoveredModelContextWindowCache,
   discoverCliModels,
+  discoverCopilotModelsViaAcp,
   extractContextWindowTokens,
   getDiscoveredModelContextWindow,
   parseAgyModelsOutput,
   parseApiModelsPayload,
   parseCodexModelsOutput,
   parseCompanionModelsOutput,
+  parseCopilotAcpModels,
   parseCopilotConfigModels,
   recordDiscoveredModelContextWindows,
   resolveAipModelContextWindows,
@@ -29,14 +32,43 @@ import {
   type ExecFileFn,
 } from './cli-discovery.js';
 
+async function writeCrossPlatformNodeStub(
+  dir: string,
+  name: string,
+  jsBody: string,
+): Promise<string> {
+  if (process.platform === 'win32') {
+    const scriptPath = path.join(dir, `${name}.cjs`);
+    const cmdPath = path.join(dir, `${name}.cmd`);
+    await fs.writeFile(scriptPath, jsBody, 'utf8');
+    await fs.writeFile(
+      cmdPath,
+      `@echo off\r\n"${process.execPath}" "%~dp0\\${name}.cjs" %*\r\n`,
+      'utf8',
+    );
+    return cmdPath;
+  }
+  const binPath = path.join(dir, name);
+  await fs.writeFile(binPath, `#!${process.execPath}\n${jsBody}`, {
+    encoding: 'utf8',
+    mode: 0o755,
+  });
+  await fs.chmod(binPath, 0o755);
+  return binPath;
+}
+
 describe('CLI auth status, model discovery & interactive login specs', () => {
   let rootDir: string;
   let stateDir: string;
   let fakeHomeDir: string;
+  // Stub binaries must live outside the repo: the workspace package.json sets
+  // `"type": "module"`, which would force CJS `require`-based stubs into ESM scope.
+  let stubTmpDirs: string[] = [];
 
   beforeEach(async () => {
     clearAipContextWindowCache();
     clearDiscoveredModelContextWindowCache();
+    stubTmpDirs = [];
     rootDir = path.resolve(
       process.cwd(),
       `.test-tmp-cli-discovery-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -51,6 +83,9 @@ describe('CLI auth status, model discovery & interactive login specs', () => {
 
   afterEach(async () => {
     await fs.rm(rootDir, { recursive: true, force: true });
+    await Promise.all(
+      stubTmpDirs.map((dir) => fs.rm(dir, { recursive: true, force: true })),
+    );
   });
 
   it('buildHarnessAuthEnv builds per-harness auth/profile isolation matching adapters', async () => {
@@ -487,7 +522,7 @@ describe('CLI auth status, model discovery & interactive login specs', () => {
     expect(discovered.models.map((m) => m.id)).toEqual(['gpt-5.3-codex', 'gpt-5.1-codex-mini']);
   });
 
-  it('parses copilot help config model section and prepends deduplicated auto', async () => {
+  it('parses copilot help config model section and prepends deduplicated auto (static fallback when ACP is unavailable)', async () => {
     const helpOutput = `
 Configuration options:
 
@@ -523,6 +558,11 @@ Configuration options:
     const discovered = await discoverCliModels({
       harness: 'copilot',
       stateRoot: stateDir,
+      discoverCopilotModelsAcpImpl: async () => ({
+        models: [],
+        requiresAuth: false,
+        detail: 'copilot ACP unavailable',
+      }),
       execFileImpl: async (cmd, args) => {
         expect(cmd).toBe('copilot');
         expect(args).toEqual(['help', 'config']);
@@ -535,6 +575,295 @@ Configuration options:
       'gpt-5.2',
       'gemini-2.5-pro',
     ]);
+    expect(discovered.detail).toContain('fell back to static copilot config');
+  });
+
+  it('parseCopilotAcpModels normalizes availableModels, filters disabled entries, dedupes auto, and falls back to configOptions', async () => {
+    const sessionResult = {
+      models: {
+        currentModelId: 'claude-sonnet-4.5',
+        availableModels: [
+          {
+            modelId: 'auto',
+            name: 'Auto',
+            description: 'Auto',
+            _meta: { copilotEnablement: 'enabled' },
+          },
+          {
+            modelId: 'auto',
+            name: 'Auto',
+            description: 'Let Copilot pick the best model for your prompt',
+            _meta: { copilotEnablement: 'enabled' },
+          },
+          {
+            modelId: 'claude-sonnet-4.5',
+            name: 'Claude Sonnet 4.5',
+            description: 'Versatile · Medium cost',
+          },
+          {
+            modelId: 'gemini-helium',
+            name: 'Gemini Helium',
+            description: 'Versatile · Medium cost',
+          },
+          {
+            modelId: 'retired-model',
+            name: 'Retired Model',
+            _meta: { copilotEnablement: 'disabled' },
+          },
+        ],
+      },
+    };
+
+    const parsed = parseCopilotAcpModels(sessionResult);
+    expect(parsed.map((m) => m.id)).toEqual(['auto', 'claude-sonnet-4.5', 'gemini-helium']);
+    expect(parsed[0]).toEqual({
+      id: 'auto',
+      displayName: 'Auto',
+      description: 'Let Copilot pick the best model for your prompt',
+      source: 'cli',
+    });
+    expect(parsed[2]).toEqual({
+      id: 'gemini-helium',
+      displayName: 'Gemini Helium',
+      description: 'Versatile · Medium cost',
+      source: 'cli',
+    });
+
+    // `auto` moves to the front even when the catalog lists it last, and a
+    // missing `name` falls back to the `Auto` display name.
+    const autoLast = parseCopilotAcpModels({
+      models: {
+        availableModels: [
+          { modelId: 'gpt-5.2', name: 'GPT-5.2' },
+          { modelId: 'auto' },
+        ],
+      },
+    });
+    expect(autoLast.map((m) => m.id)).toEqual(['auto', 'gpt-5.2']);
+    expect(autoLast[0]!.displayName).toBe('Auto');
+
+    // configOptions fallback when `models.availableModels` is missing
+    const fallback = parseCopilotAcpModels({
+      configOptions: [
+        { id: 'model', name: 'Model', currentValue: 'auto' },
+        {
+          id: 'model',
+          name: 'Model',
+          options: [
+            { value: 'gpt-5.2-codex', name: 'GPT-5.2 Codex' },
+            { value: 'auto' },
+          ],
+        },
+      ],
+    });
+    expect(fallback.map((m) => m.id)).toEqual(['auto', 'gpt-5.2-codex']);
+    expect(fallback[0]!.displayName).toBe('Auto');
+
+    expect(parseCopilotAcpModels(null)).toEqual([]);
+    expect(parseCopilotAcpModels({ models: { availableModels: [] } })).toEqual([]);
+  });
+
+  it('discoverCliModels returns live copilot ACP models without invoking help config', async () => {
+    const discovered = await discoverCliModels({
+      harness: 'copilot',
+      stateRoot: stateDir,
+      discoverCopilotModelsAcpImpl: async (opts) => {
+        expect(opts.harnessBin).toBe('copilot');
+        expect(opts.timeoutMs).toBeGreaterThan(0);
+        return {
+          models: parseCopilotAcpModels({
+            models: {
+              availableModels: [
+                { modelId: 'auto', name: 'Auto' },
+                {
+                  modelId: 'gemini-helium',
+                  name: 'Gemini Helium',
+                  description: 'Versatile · Medium cost',
+                },
+              ],
+            },
+          }),
+          requiresAuth: false,
+          detail: 'Discovered 2 model(s) from copilot ACP',
+        };
+      },
+      execFileImpl: async () => {
+        throw new Error('help config fallback should not run when ACP succeeds');
+      },
+    });
+    expect(discovered.requiresAuth).toBe(false);
+    expect(discovered.models.map((m) => m.id)).toEqual(['auto', 'gemini-helium']);
+    expect(discovered.detail).toBe('Discovered 2 model(s) from copilot ACP');
+  });
+
+  it('discoverCliModels surfaces copilot ACP auth errors without falling back to help config', async () => {
+    const discovered = await discoverCliModels({
+      harness: 'copilot',
+      stateRoot: stateDir,
+      discoverCopilotModelsAcpImpl: async () => ({
+        models: [],
+        requiresAuth: true,
+        detail: 'Authentication required',
+      }),
+      execFileImpl: async () => {
+        throw new Error('help config fallback should not run when ACP reports auth required');
+      },
+    });
+    expect(discovered.models).toEqual([]);
+    expect(discovered.requiresAuth).toBe(true);
+    expect(discovered.detail).toBe('Authentication required');
+  });
+
+  it('discoverCliModels falls back to copilot help config when ACP fails for non-auth reasons', async () => {
+    const discovered = await discoverCliModels({
+      harness: 'copilot',
+      stateRoot: stateDir,
+      discoverCopilotModelsAcpImpl: async () => ({
+        models: [],
+        requiresAuth: false,
+        detail: 'copilot ACP request "session/new" timed out after 15000ms',
+      }),
+      execFileImpl: async (cmd, args) => {
+        expect(cmd).toBe('copilot');
+        expect(args).toEqual(['help', 'config']);
+        return {
+          exitCode: 0,
+          stdout: [
+            '  `model`: AI model to use for Copilot CLI',
+            '    - "claude-sonnet-4.5"',
+            '    - "gpt-5.2"',
+          ].join('\n'),
+          stderr: '',
+        };
+      },
+    });
+    expect(discovered.requiresAuth).toBe(false);
+    expect(discovered.models.map((m) => m.id)).toEqual(['auto', 'claude-sonnet-4.5', 'gpt-5.2']);
+    expect(discovered.detail).toContain('timed out');
+    expect(discovered.detail).toContain('fell back to static copilot config');
+  });
+
+  it('discoverCliModels returns immediately when the copilot binary is missing', async () => {
+    const discovered = await discoverCliModels({
+      harness: 'copilot',
+      stateRoot: stateDir,
+      discoverCopilotModelsAcpImpl: async () => ({
+        models: [],
+        requiresAuth: false,
+        binaryMissing: true,
+        detail: 'copilot CLI not found on PATH',
+      }),
+      execFileImpl: async () => {
+        throw new Error('help config should not run when the copilot binary is missing');
+      },
+    });
+    expect(discovered.models).toEqual([]);
+    expect(discovered.requiresAuth).toBe(false);
+    expect(discovered.detail).toBe('copilot CLI not found on PATH');
+  });
+
+  it('discoverCopilotModelsViaAcp completes the initialize/session/new handshake against a fake ACP binary', async () => {
+    const stubDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-copilot-acp-stub-'));
+    stubTmpDirs.push(stubDir);
+    const capturePath = path.join(stubDir, 'copilot-acp-capture.json');
+    const stubBin = await writeCrossPlatformNodeStub(
+      stubDir,
+      'fake-copilot-acp',
+      `
+      const fs = require('node:fs');
+      const readline = require('node:readline');
+
+      const capturePath = ${JSON.stringify(capturePath)};
+      const recorded = { argv: process.argv.slice(2), methods: [] };
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        let msg;
+        try { msg = JSON.parse(line); } catch { return; }
+        if (msg.method) recorded.methods.push(msg.method);
+
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === 'session/new') {
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId: 'sess-copilot-1',
+              models: {
+                currentModelId: 'gemini-helium',
+                availableModels: [
+                  { modelId: 'auto', name: 'Auto' },
+                  { modelId: 'gemini-helium', name: 'Gemini Helium', description: 'Versatile · Medium cost' },
+                  { modelId: 'retired-model', name: 'Retired', _meta: { copilotEnablement: 'disabled' } },
+                ],
+              },
+            },
+          });
+        } else if (msg.method === 'session/close') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+          fs.writeFileSync(capturePath, JSON.stringify(recorded));
+          process.exit(0);
+        }
+      });
+      `,
+    );
+
+    const outcome = await discoverCopilotModelsViaAcp({
+      harnessBin: stubBin,
+      env: { ...process.env },
+      timeoutMs: 10_000,
+    });
+
+    expect(outcome.requiresAuth).toBe(false);
+    expect(outcome.binaryMissing).toBeUndefined();
+    expect(outcome.models.map((m) => m.id)).toEqual(['auto', 'gemini-helium']);
+    expect(outcome.detail).toContain('copilot ACP');
+
+    const capture = JSON.parse(await fs.readFile(capturePath, 'utf8')) as {
+      argv: string[];
+      methods: string[];
+    };
+    expect(capture.argv).toEqual(['--acp', '--no-auto-update']);
+    expect(capture.methods).toEqual(['initialize', 'session/new', 'session/close']);
+  });
+
+  it('discoverCopilotModelsViaAcp maps JSON-RPC auth errors to requiresAuth', async () => {
+    const stubDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-copilot-acp-stub-'));
+    stubTmpDirs.push(stubDir);
+    const stubBin = await writeCrossPlatformNodeStub(
+      stubDir,
+      'fake-copilot-acp-unauth',
+      `
+      const readline = require('node:readline');
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        let msg;
+        try { msg = JSON.parse(line); } catch { return; }
+        if (msg.id !== undefined) {
+          send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } });
+          if (msg.method === 'initialize') {
+            setTimeout(() => process.exit(0), 10);
+          }
+        }
+      });
+      `,
+    );
+
+    const outcome = await discoverCopilotModelsViaAcp({
+      harnessBin: stubBin,
+      env: { ...process.env },
+      timeoutMs: 10_000,
+    });
+
+    expect(outcome.models).toEqual([]);
+    expect(outcome.requiresAuth).toBe(true);
+    expect(outcome.detail).toBe('Authentication required');
   });
 
   it('discovers claude aliases and merges Anthropic API models when apiKey is supplied', async () => {
@@ -1122,6 +1451,10 @@ Configuration options:
       harness: 'copilot',
       stateRoot: stateDir,
       binaryOverrides: { copilot: 'C:\\npm\\copilot.cmd' },
+      discoverCopilotModelsAcpImpl: async (opts) => {
+        expect(opts.harnessBin).toBe('C:\\npm\\copilot.cmd');
+        return { models: [], requiresAuth: false, detail: 'copilot ACP unavailable' };
+      },
       execFileImpl: async (cmd) => {
         seenCommands.push(cmd);
         return { exitCode: 0, stdout: '  `model`:\n    - "gpt-6.2-sol"\n', stderr: '' };
