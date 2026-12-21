@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   EyeOff,
   Loader2,
   RefreshCw,
@@ -62,6 +63,7 @@ export function ProjectSecurityTab({
   const [fixingIds, setFixingIds] = useState<Set<string>>(new Set());
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
+  const [expandedScanId, setExpandedScanId] = useState<string | null>(null);
 
   const [repoFilter, setRepoFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
@@ -97,6 +99,11 @@ export function ProjectSecurityTab({
         data?.scans.some((s) => s.status === 'queued' || s.status === 'running'),
       ),
     [data],
+  );
+
+  const expandedScan = useMemo(
+    () => data?.scans.find((s) => s.id === expandedScanId) ?? null,
+    [data, expandedScanId],
   );
 
   useEffect(() => {
@@ -273,13 +280,44 @@ export function ProjectSecurityTab({
                   {scan.status} · {formatRelativeTime(scan.completedAt ?? scan.createdAt)}
                 </span>
                 {scan.errorMessage && (
-                  <span className="text-rose-600 dark:text-rose-400" title={scan.errorMessage}>
-                    ({scan.errorMessage.slice(0, 40)})
-                  </span>
+                  <button
+                    type="button"
+                    aria-expanded={expandedScanId === scan.id}
+                    onClick={() =>
+                      setExpandedScanId((prev) => (prev === scan.id ? null : scan.id))
+                    }
+                    className="inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-rose-600 hover:bg-rose-500/10 hover:underline dark:text-rose-400"
+                  >
+                    <span>Tap to view error</span>
+                    <ChevronDown
+                      className={`h-3 w-3 transition-transform ${
+                        expandedScanId === scan.id ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
                 )}
               </div>
             ))}
           </div>
+          {expandedScan?.errorMessage && (
+            <div className="mt-2 rounded-xl border border-rose-600/35 bg-rose-500/10 p-3">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-rose-600 dark:text-rose-400">
+                  Scan error{expandedScan.repoSlug ? ` · ${expandedScan.repoSlug}` : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setExpandedScanId(null)}
+                  className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  Hide
+                </button>
+              </div>
+              <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-rose-700 dark:text-rose-300">
+                {expandedScan.errorMessage}
+              </pre>
+            </div>
+          )}
         </div>
       )}
 
