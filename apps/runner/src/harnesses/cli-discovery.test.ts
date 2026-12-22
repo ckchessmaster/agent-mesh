@@ -1605,7 +1605,8 @@ Configuration options:
       companionVaultKeys: [companionUuid, 'SpenceAI', 'aip'],
       allowedWrapperBinaries: ['aip'],
       stateRoot: stateDir,
-      baseEnv: { HOME: fakeHomeDir },
+      // Simulate K8s runner container where XDG_CONFIG_HOME is always set
+      baseEnv: { HOME: fakeHomeDir, XDG_CONFIG_HOME: '/home/node/.config' },
       execFileImpl: async (_cmd, _args, opts) => {
         seenEnv = opts?.env;
         return {

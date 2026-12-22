@@ -706,6 +706,7 @@ export interface RunnerHubOptions {
     reports: ProviderHealthReportItem[],
   ) => Promise<void> | void;
   onRunnerConnected?: (runnerId: string) => Promise<void> | void;
+  onCompanionAuthUpdated?: (companionId: string) => Promise<void> | void;
   onStrataStateChange?: (
     runnerId: string,
     prev: RunnerStrataStatus | null,
@@ -905,6 +906,7 @@ export class RunnerHub implements RunnerDispatcher {
   private onStrataTelemetrySample?: RunnerHubOptions['onStrataTelemetrySample'];
   private onStrataRequestRecord?: RunnerHubOptions['onStrataRequestRecord'];
   private onStrataJobProgress?: RunnerHubOptions['onStrataJobProgress'];
+  private onCompanionAuthUpdated?: RunnerHubOptions['onCompanionAuthUpdated'];
   private readonly turnEventListeners = new Map<
     string,
     (event: RunnerTurnEvent) => void | Promise<void>
@@ -991,6 +993,7 @@ export class RunnerHub implements RunnerDispatcher {
     this.pendingUpdateTtlMs = options.pendingUpdateTtlMs ?? 5 * 60 * 1000;
     this.onProviderHealthReports = options.onProviderHealthReports;
     this.onRunnerConnected = options.onRunnerConnected;
+    this.onCompanionAuthUpdated = options.onCompanionAuthUpdated;
     this.onStrataStateChange = options.onStrataStateChange;
     this.onStrataTelemetrySample = options.onStrataTelemetrySample;
     this.onStrataRequestRecord = options.onStrataRequestRecord;
@@ -1023,6 +1026,10 @@ export class RunnerHub implements RunnerDispatcher {
 
   setOnRunnerConnected(handler: RunnerHubOptions['onRunnerConnected']): void {
     this.onRunnerConnected = handler;
+  }
+
+  setOnCompanionAuthUpdated(handler: RunnerHubOptions['onCompanionAuthUpdated']): void {
+    this.onCompanionAuthUpdated = handler;
   }
 
   setOnStrataStateChange(handler: RunnerHubOptions['onStrataStateChange']): void {
@@ -1782,6 +1789,8 @@ export class RunnerHub implements RunnerDispatcher {
               : {}),
             authSyncEnabled: message.authSyncEnabled ?? true,
             authBundleHashes: message.authBundleHashes ?? {},
+            authBundleVersions: message.authBundleVersions ?? {},
+            authSyncErrors: message.authSyncErrors ?? {},
             ...(message.totalMemoryMb !== undefined ? { totalMemoryMb: message.totalMemoryMb } : {}),
             maxConcurrentTurns: effectiveMaxConcurrentTurns,
             ...(reportedMaxConcurrentTurns !== undefined
@@ -2159,6 +2168,11 @@ export class RunnerHub implements RunnerDispatcher {
         const runner = this.runners.get(message.runnerId || boundRunnerId || '');
         if (runner) {
           runner.info.authBundleHashes = message.appliedHashes;
+          if (message.appliedVersions) {
+            runner.info.authBundleVersions = message.appliedVersions;
+          }
+          // Always overwrite (defaulting to `{}`) so cleared runner errors disappear from the UI.
+          runner.info.authSyncErrors = message.syncErrors ?? {};
         }
         if (message.requestId) {
           const pending = this.pendingAuthVaultSyncs.get(message.requestId);
@@ -2522,6 +2536,9 @@ export class RunnerHub implements RunnerDispatcher {
 
     this.runners.delete(runnerId);
     this.pumpRunnerWaiters();
+    if (this.cliAuthVaultStore) {
+      void this.reconcileAuthVaultAuthorities().catch(() => undefined);
+    }
     const removedReports = this.runnerHealthReports.get(runnerId);
     this.runnerHealthReports.delete(runnerId);
     if (this.quotaHealth && removedReports && removedReports.size > 0) {
@@ -4165,6 +4182,73 @@ export class RunnerHub implements RunnerDispatcher {
     return { runnerId: runner.info.runnerId, update };
   }
 
+  /**
+   * Elects a single online runner as the periodic refresh authority for each
+   * companion bundle key (prefers pooled + linux, then pooled, then lowest runnerId)
+   * so multiple runners don't race rotating OAuth refresh tokens concurrently.
+   */
+  async computeAuthVaultAuthorities(): Promise<Record<string, string | null>> {
+    const out: Record<string, string | null> = {};
+    if (!this.cliAuthVaultStore) return out;
+    const metas = await this.cliAuthVaultStore.listMetadata();
+    const online = Array.from(this.runners.values())
+      .filter((r) => r.socket.readyState === WS_OPEN && r.info.authSyncEnabled !== false)
+      .sort((a, b) => {
+        const aPooled = a.info.role === 'pooled' ? 0 : 1;
+        const bPooled = b.info.role === 'pooled' ? 0 : 1;
+        if (aPooled !== bPooled) return aPooled - bPooled;
+        const aLinux = a.info.platform === 'linux' ? 0 : 1;
+        const bLinux = b.info.platform === 'linux' ? 0 : 1;
+        if (aLinux !== bLinux) return aLinux - bLinux;
+        return a.info.runnerId.localeCompare(b.info.runnerId);
+      });
+    const elected = online[0]?.info.runnerId ?? null;
+    for (const meta of metas) {
+      if (meta.scopeType !== 'companion') continue;
+      const key = formatAuthVaultBundleKey(meta.scopeType, meta.scopeKey, meta.cliProfile);
+      out[key] = elected;
+    }
+    return out;
+  }
+
+  private async reconcileAuthVaultAuthorities(excludeRunnerId?: string): Promise<Record<string, string[]>> {
+    const authorityByKey = await this.computeAuthVaultAuthorities();
+    const keysByRunner = new Map<string, string[]>();
+    for (const [key, runnerId] of Object.entries(authorityByKey)) {
+      if (!runnerId) continue;
+      const list = keysByRunner.get(runnerId) ?? [];
+      list.push(key);
+      keysByRunner.set(runnerId, list);
+    }
+
+    const result: Record<string, string[]> = {};
+    for (const runner of this.runners.values()) {
+      if (runner.socket.readyState !== WS_OPEN || runner.info.authSyncEnabled === false) {
+        continue;
+      }
+      const nextKeys = (keysByRunner.get(runner.info.runnerId) ?? []).sort();
+      result[runner.info.runnerId] = nextKeys;
+      const prevKeys = [...(runner.info.authoritativeKeys ?? [])].sort();
+      const changed =
+        prevKeys.length !== nextKeys.length ||
+        prevKeys.some((val, idx) => val !== nextKeys[idx]);
+      runner.info.authoritativeKeys = nextKeys;
+      if (changed && runner.info.runnerId !== excludeRunnerId) {
+        try {
+          this.sendToRunner(runner, {
+            type: 'auth_vault_sync',
+            upserts: [],
+            deletes: [],
+            authoritativeKeys: nextKeys,
+          });
+        } catch {
+          // ignore send errors on closing socket
+        }
+      }
+    }
+    return result;
+  }
+
   async pushAuthVaultToRunners(runnerId?: string): Promise<{
     runnerIds: string[];
     bundleCount: number;
@@ -4172,7 +4256,10 @@ export class RunnerHub implements RunnerDispatcher {
     if (!this.cliAuthVaultStore) {
       return { runnerIds: [], bundleCount: 0 };
     }
-    const bundles = await this.cliAuthVaultStore.listDecryptedBundles();
+    const [bundles, authorityByKey] = await Promise.all([
+      this.cliAuthVaultStore.listDecryptedBundles(),
+      this.computeAuthVaultAuthorities(),
+    ]);
     const targets = runnerId
       ? ([this.resolveRunner(runnerId)].filter(Boolean) as ConnectedRunner[])
       : Array.from(this.runners.values()).filter(
@@ -4182,11 +4269,17 @@ export class RunnerHub implements RunnerDispatcher {
     const syncedIds: string[] = [];
     for (const runner of targets) {
       if (runner.info.authSyncEnabled === false) continue;
+      const authKeys = Object.entries(authorityByKey)
+        .filter(([, owner]) => owner === runner.info.runnerId)
+        .map(([key]) => key)
+        .sort();
+      runner.info.authoritativeKeys = authKeys;
       try {
         this.sendToRunner(runner, {
           type: 'auth_vault_sync',
           upserts: bundles,
           deletes: [],
+          authoritativeKeys: authKeys,
         });
         syncedIds.push(runner.info.runnerId);
       } catch {
@@ -4205,6 +4298,12 @@ export class RunnerHub implements RunnerDispatcher {
       if (runner.info.authBundleHashes && key in runner.info.authBundleHashes) {
         delete runner.info.authBundleHashes[key];
       }
+      if (runner.info.authBundleVersions && key in runner.info.authBundleVersions) {
+        delete runner.info.authBundleVersions[key];
+      }
+      if (runner.info.authSyncErrors && key in runner.info.authSyncErrors) {
+        delete runner.info.authSyncErrors[key];
+      }
       try {
         this.sendToRunner(runner, {
           type: 'auth_vault_sync',
@@ -4215,6 +4314,7 @@ export class RunnerHub implements RunnerDispatcher {
         // ignore send errors on closing socket
       }
     }
+    void this.reconcileAuthVaultAuthorities().catch(() => undefined);
   }
 
   private async syncRunnerAuthVaultOnHello(
@@ -4222,16 +4322,25 @@ export class RunnerHub implements RunnerDispatcher {
     runnerHashes: Record<string, string>,
   ): Promise<void> {
     if (!this.cliAuthVaultStore || runner.info.authSyncEnabled === false) return;
-    const bundles = await this.cliAuthVaultStore.listDecryptedBundles();
+    const [bundles, keysByRunner] = await Promise.all([
+      this.cliAuthVaultStore.listDecryptedBundles(),
+      this.reconcileAuthVaultAuthorities(runner.info.runnerId),
+    ]);
+    const authKeys = keysByRunner[runner.info.runnerId] ?? [];
+    runner.info.authoritativeKeys = authKeys;
+    const hasCompanionBundles = bundles.some((bundle) => bundle.scopeType === 'companion');
     const upserts = bundles.filter((bundle) => {
       const key = formatAuthVaultBundleKey(bundle.scopeType, bundle.scopeKey, bundle.cliProfile);
       return runnerHashes[key] !== bundle.contentHash;
     });
-    if (upserts.length === 0) return;
+    // Always notify connecting runners of `authoritativeKeys` (even `[]`) when
+    // companion bundles exist so non-authority peers with matching hashes stay passive.
+    if (upserts.length === 0 && authKeys.length === 0 && !hasCompanionBundles) return;
     this.sendToRunner(runner, {
       type: 'auth_vault_sync',
       upserts,
       deletes: [],
+      authoritativeKeys: authKeys,
     });
   }
 
@@ -4241,8 +4350,12 @@ export class RunnerHub implements RunnerDispatcher {
   ): Promise<void> {
     const runnerId = message.runnerId || boundRunnerId || 'unknown';
     const runner = this.runners.get(runnerId);
+    const forceOverwrite = message.reason === 'login' || message.reason === 'capture';
 
     const changedPayloads: AuthVaultBundlePayload[] = [];
+    const staleRejects: AuthVaultBundleScopeRef[] = [];
+    const updatedCompanionIds = new Set<string>();
+
     if (this.cliAuthVaultStore && message.bundles.length > 0) {
       for (const bundle of message.bundles) {
         try {
@@ -4255,22 +4368,57 @@ export class RunnerHub implements RunnerDispatcher {
             sourceRunnerId: runnerId,
             sourcePlatform: runner?.info.platform ?? null,
             accountHint: bundle.accountHint ?? null,
+            expectedVersion: bundle.baseVersion ?? null,
+            force: forceOverwrite,
           });
+          if (result.rejectedReason === 'stale_version') {
+            this.logger?.warn(
+              {
+                runnerId,
+                reason: message.reason,
+                scopeType: bundle.scopeType,
+                scopeKey: bundle.scopeKey,
+                baseVersion: bundle.baseVersion ?? null,
+                currentVersion: result.metadata.version,
+              },
+              'auth_vault_stale_refresh_rejected',
+            );
+            staleRejects.push({
+              scopeType: bundle.scopeType,
+              scopeKey: bundle.scopeKey,
+              cliProfile: bundle.cliProfile,
+            });
+            continue;
+          }
           if (runner) {
-            runner.info.authBundleHashes = {
-              ...(runner.info.authBundleHashes ?? {}),
-              [formatAuthVaultBundleKey(
-                bundle.scopeType,
-                bundle.scopeKey,
-                bundle.cliProfile,
-              )]: bundle.contentHash,
-            };
+            const key = formatAuthVaultBundleKey(
+              bundle.scopeType,
+              bundle.scopeKey,
+              bundle.cliProfile,
+            );
+            const hasSyncError = Boolean(runner.info.authSyncErrors && key in runner.info.authSyncErrors);
+            if (forceOverwrite || result.changed || !hasSyncError) {
+              runner.info.authBundleHashes = {
+                ...(runner.info.authBundleHashes ?? {}),
+                [key]: bundle.contentHash,
+              };
+              runner.info.authBundleVersions = {
+                ...(runner.info.authBundleVersions ?? {}),
+                [key]: result.metadata.version,
+              };
+              if (hasSyncError && (forceOverwrite || result.changed)) {
+                delete runner.info.authSyncErrors![key];
+              }
+            }
           }
           if (result.changed) {
             changedPayloads.push({
               ...bundle,
               version: result.metadata.version,
             });
+            if (forceOverwrite && bundle.scopeType === 'companion') {
+              updatedCompanionIds.add(bundle.scopeKey);
+            }
           }
         } catch (err) {
           this.logger?.warn(
@@ -4286,7 +4434,34 @@ export class RunnerHub implements RunnerDispatcher {
       }
     }
 
+    // Push authoritative newer bundles back to a runner whose stale refresh was rejected
+    if (staleRejects.length > 0 && runner && this.cliAuthVaultStore && runner.socket.readyState === WS_OPEN) {
+      const authoritativeBundles: AuthVaultBundlePayload[] = [];
+      for (const ref of staleRejects) {
+        const current = await this.cliAuthVaultStore.getDecryptedBundle(
+          ref.scopeType,
+          ref.scopeKey,
+          ref.cliProfile,
+        );
+        if (current) authoritativeBundles.push(current);
+      }
+      if (authoritativeBundles.length > 0) {
+        try {
+          this.sendToRunner(runner, {
+            type: 'auth_vault_sync',
+            upserts: authoritativeBundles,
+            deletes: [],
+          });
+        } catch {
+          // ignore send errors on closing socket
+        }
+      }
+    }
+
     if (changedPayloads.length > 0) {
+      const keysByRunner: Record<string, string[]> = await this.reconcileAuthVaultAuthorities().catch(
+        () => ({} as Record<string, string[]>),
+      );
       const fanoutPeerIds: string[] = [];
       for (const peer of this.runners.values()) {
         if (
@@ -4301,6 +4476,9 @@ export class RunnerHub implements RunnerDispatcher {
             type: 'auth_vault_sync',
             upserts: changedPayloads,
             deletes: [],
+            ...(keysByRunner[peer.info.runnerId]
+              ? { authoritativeKeys: keysByRunner[peer.info.runnerId] }
+              : {}),
           });
           fanoutPeerIds.push(peer.info.runnerId);
         } catch {
@@ -4318,6 +4496,12 @@ export class RunnerHub implements RunnerDispatcher {
         },
         'auth_vault_update_persisted_and_fanned_out',
       );
+    }
+
+    if (updatedCompanionIds.size > 0 && this.onCompanionAuthUpdated) {
+      for (const companionId of updatedCompanionIds) {
+        void Promise.resolve(this.onCompanionAuthUpdated(companionId)).catch(() => undefined);
+      }
     }
 
     if (message.requestId) {

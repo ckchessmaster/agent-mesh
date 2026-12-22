@@ -431,6 +431,15 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       quotaHealth,
       releaseResolver: runnerReleaseResolver,
       webPushService,
+      onCompanionAuthUpdated: async (companionId) => {
+        const allProviders = await providerStore.list();
+        const linkedIds = allProviders
+          .filter((p) => p.companionId === companionId)
+          .map((p) => p.id);
+        if (linkedIds.length > 0) {
+          await quotaHealth.clearAuthFailureCooldowns(linkedIds);
+        }
+      },
       onStrataTelemetrySample: (runnerId, instanceId, sample) => {
         strataTelemetryStore.recordSample(runnerId, instanceId, sample);
       },

@@ -1445,6 +1445,8 @@ export const AuthVaultBundlePayloadSchema = z.object({
   cliProfile: z.string().default(''),
   contentHash: z.string().min(1),
   version: z.number().int().positive().default(1),
+  /** Version this payload was derived from (used for optimistic CAS on `reason: 'refresh'`). */
+  baseVersion: z.number().int().positive().nullable().optional(),
   accountHint: z.string().nullable().optional(),
   files: z.array(AuthVaultBundleFileSchema).default([]),
 });

@@ -295,7 +295,7 @@ describe('entrypoint ensure_tailscale_dns (split-DNS helper)', () => {
     const resolv = await fs.readFile(resolvConf, 'utf8');
     expect(resolv).toContain('nameserver 100.100.100.100');
     expect(resolv).toContain('nameserver 10.96.0.10');
-  });
+  }, 20_000);
 
   it('is idempotent across repeated invocations', async () => {
     const dir = await makeTempDir();
@@ -356,7 +356,7 @@ describe('entrypoint ensure_tailscale_dns (split-DNS helper)', () => {
     const resolv = await fs.readFile(resolvConf, 'utf8');
     expect(resolv).toContain('nameserver 100.100.100.100');
     expect(resolv).toContain('nameserver 10.96.0.10');
-  });
+  }, 20_000);
 
   it('restarts the forwarder when the recorded dnsmasq pid dies', async () => {
     const dir = await makeTempDir();

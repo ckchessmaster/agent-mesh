@@ -72,6 +72,13 @@ export interface CompanionMonitorOptions {
   /** Optional resolver mapping a companion binary name to auth-vault lookup keys (e.g. companion ID, name, binary). */
   resolveCompanionVaultKeys?: (binary: string) => readonly string[];
   /**
+   * Optional predicate deciding whether this runner should run periodic command
+   * health probes (e.g. `aip status`) for a companion binary. Returning `false`
+   * lets peer runners stay passive while a single elected authority runner
+   * probes and refreshes rotating OAuth tokens.
+   */
+  shouldProbeCompanionCommand?: (companionBinary: string) => boolean;
+  /**
    * Called after a companion command health probe (e.g. `aip status`) completes.
    * The probe may rotate OAuth credentials in the local vault dir, so the daemon
    * uses this to rehash applied companion bundles and push refreshes to peers.
@@ -234,6 +241,7 @@ export class CompanionMonitor {
   private readonly fetchImpl?: typeof fetch;
   private readonly getAllowedWrapperBinaries?: () => readonly string[];
   private readonly resolveCompanionVaultKeys?: (binary: string) => readonly string[];
+  private readonly shouldProbeCompanionCommand?: (companionBinary: string) => boolean;
   private readonly onCommandProbeComplete?: (
     companionBinary: string,
     probe: CustomEndpointProbeResult,
@@ -265,6 +273,7 @@ export class CompanionMonitor {
     this.fetchImpl = options.fetchImpl;
     this.getAllowedWrapperBinaries = options.getAllowedWrapperBinaries;
     this.resolveCompanionVaultKeys = options.resolveCompanionVaultKeys;
+    this.shouldProbeCompanionCommand = options.shouldProbeCompanionCommand;
     this.onCommandProbeComplete = options.onCommandProbeComplete;
     this.execImpl = options.execImpl;
     this.stateRoot = options.stateRoot;
@@ -492,6 +501,13 @@ export class CompanionMonitor {
             const companionKey = binary
               ? stripWindowsExecutableExtension(path.basename(binary))
               : '';
+            if (
+              this.shouldProbeCompanionCommand &&
+              companionKey &&
+              !this.shouldProbeCompanionCommand(companionKey)
+            ) {
+              return;
+            }
             const cmdEnv =
               this.stateRoot && companionKey
                 ? await buildCompanionVaultEnv(

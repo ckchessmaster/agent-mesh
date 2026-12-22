@@ -3223,7 +3223,11 @@ export class SessionOrchestrator {
           lastFailoverReason =
             result.error ||
             result.errorCode ||
-            (failureKind === 'rate_limit' ? '429 rate limited' : '503 service unavailable');
+            (failureKind === 'rate_limit'
+              ? '429 rate limited'
+              : failureKind === 'auth_failure'
+                ? 'Authentication failed — switched to fallback provider'
+                : '503 service unavailable');
 
           this.deps.logger?.warn(
             {
@@ -3253,7 +3257,13 @@ export class SessionOrchestrator {
             fromHarness: provider.harnessType,
             toHarness: peekNext.selected?.harnessType ?? null,
             reason: lastFailoverReason,
-            httpStatus: result.httpStatus ?? (failureKind === 'rate_limit' ? 429 : 503),
+            httpStatus:
+              result.httpStatus ??
+              (failureKind === 'rate_limit'
+                ? 429
+                : failureKind === 'auth_failure'
+                  ? 401
+                  : 503),
             cooldownSeconds: recorded.cooldownSeconds,
             attempt: failoverAttempt,
           });

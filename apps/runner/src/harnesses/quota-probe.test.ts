@@ -676,7 +676,8 @@ describe('probeProviderQuotas', () => {
         },
       ],
       stateRoot: stateDir,
-      baseEnv: {},
+      // Simulate K8s runner container where XDG_CONFIG_HOME is always set
+      baseEnv: { XDG_CONFIG_HOME: '/home/node/.config' },
       allowedWrapperBinaries: ['aip'],
       execFileImpl: execMock,
       now: () => fixedNow,
@@ -738,7 +739,8 @@ describe('probeProviderQuotas', () => {
         },
       ],
       stateRoot: stateDir,
-      baseEnv: {},
+      // Simulate K8s runner container where XDG_CONFIG_HOME is always set
+      baseEnv: { XDG_CONFIG_HOME: '/home/node/.config' },
       allowedWrapperBinaries: ['aip'],
       resolveCompanionVaultKeys: (binary) =>
         binary === 'aip' ? [companionUuid, 'SpenceAI', 'aip'] : [binary],

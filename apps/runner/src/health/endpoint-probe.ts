@@ -223,6 +223,12 @@ const COMMAND_TRANSPORT_ERROR_RE =
  */
 const COMMAND_AUTH_REFUSAL_RE =
   /\b(identity\s+request\s+refused|credential\s+(?:revoked|invalid|expired|rejected|refused)|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused)|token\s+(?:revoked|rejected|refused)|session\s+(?:expired|invalid|revoked))\b/i;
+/**
+ * Upstream identity/DNS/Tailscale outages (e.g. `aip: credential identity request
+ * unavailable`) are transport failures — NOT missing/revoked credentials.
+ * Prompting the user to re-login won't fix these until connectivity recovers.
+ */
+const COMMAND_IDENTITY_UNAVAILABLE_RE = /\bcredential\s+identity\s+request\s+unavailable\b/i;
 
 function isBinaryAllowed(binary: string, allowedBinaries?: readonly string[]): boolean {
   if (!allowedBinaries || allowedBinaries.length === 0) {
@@ -359,13 +365,29 @@ export async function probeCompanionHealthCommand(
         .join(' | ')
         .slice(0, 240) || (res.timedOut ? `timed out after ${timeoutMs}ms` : `exit code ${res.exitCode}`);
 
+    if (!res.timedOut && COMMAND_IDENTITY_UNAVAILABLE_RE.test(combined)) {
+      return {
+        reachable: false,
+        healthState: 'cooldown',
+        httpStatus: 503,
+        cooldownSeconds: 45,
+        authFailure: false,
+        detail: `Companion identity service unreachable (${cmdLabel} — check network/Tailscale DNS on this runner): ${summaryLine}`,
+        probedUrl: cmdLabel,
+        checkedAt: doneAt,
+      };
+    }
+
     if (!res.timedOut && COMMAND_AUTH_ERROR_RE.test(combined) && !COMMAND_TRANSPORT_ERROR_RE.test(combined)) {
+      const storageHint = /unsafe\s+or\s+unavailable\s+storage/i.test(combined)
+        ? ' — check directory permissions/ACLs'
+        : '';
       return {
         reachable: true,
         healthState: 'degraded',
         httpStatus: 401,
         authFailure: true,
-        detail: `Companion authentication required (${cmdLabel}): ${summaryLine}`,
+        detail: `Companion authentication required (${cmdLabel}${storageHint}): ${summaryLine}`,
         probedUrl: cmdLabel,
         checkedAt: doneAt,
       };

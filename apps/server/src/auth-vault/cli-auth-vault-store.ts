@@ -20,11 +20,16 @@ export interface UpsertCliAuthBundleInput {
   sourceRunnerId?: string | null;
   sourcePlatform?: string | null;
   accountHint?: string | null;
+  /** Optimistic CAS: when provided and `!force`, reject if stored version !== expectedVersion. */
+  expectedVersion?: number | null;
+  /** Force overwrite regardless of version (used for explicit user `login` and `capture`). */
+  force?: boolean;
 }
 
 export interface UpsertCliAuthBundleResult {
   metadata: AuthVaultBundleMetadata;
   changed: boolean;
+  rejectedReason?: 'stale_version' | null;
 }
 
 export interface CliAuthVaultStore {
@@ -188,7 +193,21 @@ export class DrizzleCliAuthVaultStore implements CliAuthVaultStore {
     const existing = existingRows[0];
 
     if (existing && existing.contentHash === input.contentHash) {
-      return { metadata: rowToMetadata(existing), changed: false };
+      return { metadata: rowToMetadata(existing), changed: false, rejectedReason: null };
+    }
+
+    if (
+      existing &&
+      !input.force &&
+      input.expectedVersion !== undefined &&
+      input.expectedVersion !== null &&
+      input.expectedVersion !== existing.version
+    ) {
+      return {
+        metadata: rowToMetadata(existing),
+        changed: false,
+        rejectedReason: 'stale_version',
+      };
     }
 
     const encryptedBundle = encryptJson<EncryptedVaultPayload>(
@@ -197,6 +216,9 @@ export class DrizzleCliAuthVaultStore implements CliAuthVaultStore {
     );
 
     if (existing) {
+      const whereClause = input.force
+        ? eq(cliAuthBundles.id, existing.id)
+        : and(eq(cliAuthBundles.id, existing.id), eq(cliAuthBundles.version, existing.version));
       const updated = await this.db
         .update(cliAuthBundles)
         .set({
@@ -209,9 +231,17 @@ export class DrizzleCliAuthVaultStore implements CliAuthVaultStore {
           fileCount: input.files.length,
           updatedAt: now,
         })
-        .where(eq(cliAuthBundles.id, existing.id))
+        .where(whereClause)
         .returning();
-      return { metadata: rowToMetadata(updated[0]!), changed: true };
+      if (!updated[0]) {
+        const latest = await this.getMetadataById(existing.id);
+        return {
+          metadata: latest ?? rowToMetadata(existing),
+          changed: false,
+          rejectedReason: 'stale_version',
+        };
+      }
+      return { metadata: rowToMetadata(updated[0]!), changed: true, rejectedReason: null };
     }
 
     const inserted = await this.db
@@ -335,7 +365,21 @@ export class InMemoryCliAuthVaultStore implements CliAuthVaultStore {
     }
 
     if (existing && existing.contentHash === input.contentHash) {
-      return { metadata: rowToMetadata(existing), changed: false };
+      return { metadata: rowToMetadata(existing), changed: false, rejectedReason: null };
+    }
+
+    if (
+      existing &&
+      !input.force &&
+      input.expectedVersion !== undefined &&
+      input.expectedVersion !== null &&
+      input.expectedVersion !== existing.version
+    ) {
+      return {
+        metadata: rowToMetadata(existing),
+        changed: false,
+        rejectedReason: 'stale_version',
+      };
     }
 
     const encryptedBundle = encryptJson<EncryptedVaultPayload>(
@@ -356,7 +400,7 @@ export class InMemoryCliAuthVaultStore implements CliAuthVaultStore {
         updatedAt: now,
       };
       this.rows.set(existing.id, updated);
-      return { metadata: rowToMetadata(updated), changed: true };
+      return { metadata: rowToMetadata(updated), changed: true, rejectedReason: null };
     }
 
     const id = randomUUID();

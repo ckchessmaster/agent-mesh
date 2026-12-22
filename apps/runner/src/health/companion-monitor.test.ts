@@ -719,4 +719,44 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('classifies credential identity request unavailable as 503 cooldown with authFailure=false', async () => {
+    const res = await probeCompanionHealthCommand(['aip', 'status'], {
+      allowedBinaries: ['aip'],
+      execImpl: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'aip: credential identity request unavailable',
+        timedOut: false,
+        aborted: false,
+      }),
+    });
+    expect(res.httpStatus).toBe(503);
+    expect(res.healthState).toBe('cooldown');
+    expect(res.authFailure).toBe(false);
+    expect(res.detail).toMatch(/Tailscale DNS/i);
+  });
+
+  it('skips periodic companion command probes when shouldProbeCompanionCommand returns false', async () => {
+    let execCalls = 0;
+    const monitor = new CompanionMonitor({
+      runnerId: 'peer-passive',
+      intervalMs: 60_000,
+      probeOnStart: false,
+      detectCapabilities: async () => [],
+      getAllowedWrapperBinaries: () => ['aip'],
+      shouldProbeCompanionCommand: () => false,
+      execImpl: async () => {
+        execCalls += 1;
+        return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false, aborted: false };
+      },
+      sendReport: () => {},
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    monitor.setProviderTargets([
+      { accountId: 'prov-aip', name: 'AIP', harness: 'codex', healthCheckCommand: ['aip', 'status'] },
+    ]);
+    await monitor.probeOnce();
+    expect(execCalls).toBe(0);
+  });
 });

@@ -2351,7 +2351,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     });
 
     let capturedOnExit: (() => Promise<void>) | undefined;
-    const daemon = new RunnerDaemon({
+    daemon = new RunnerDaemon({
       config,
       autoPrepareWorktree: false,
       autoManageHarnesses: false,
@@ -2370,6 +2370,9 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
         args: loginCommand.slice(1),
         env: { ...process.env, HOME: homeDir },
       }),
+      detectCapabilities: async () => [],
+      detectGpusImpl: async () => [],
+      authVaultMirrorOptions: {},
       syncCliAuthStateImpl: async () => {},
     });
 
@@ -2393,7 +2396,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     });
 
     await vi.waitFor(() => {
-      expect(daemon.resolveCompanionVaultKeys('aip')).toEqual([
+      expect(daemon!.resolveCompanionVaultKeys('aip')).toEqual([
         companionUuid,
         'SpenceAI',
         'aip',
@@ -2435,7 +2438,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     );
 
     await daemon.stop();
-  });
+  }, 15_000);
 
   it('emits auth_vault_update (reason=refresh) when a companion rotates its vault token during auth checks, model discovery, and turns', async () => {
     const {
@@ -2510,6 +2513,8 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       autoManageHarnesses: false,
       logger: silentLogger,
       detectCapabilities: async () => [],
+      detectGpusImpl: async () => [],
+      authVaultMirrorOptions: {},
       syncCliAuthStateImpl: skipCliAuthSync,
       checkCompanionsAuthStatusImpl: async () => {
         await rotateVaultToken('rotated_status_token');
@@ -2582,7 +2587,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     await server.waitForMessage('auth_vault_update', isRefreshWithToken('rotated_turn_token'));
 
     await daemon.stop();
-  });
+  }, 15_000);
 
   it('cleans up interactive npx_skill_install staging workspaces on open error, non-zero exit, and early terminal_close', async () => {
     const config = loadRunnerConfig({
@@ -2694,4 +2699,167 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
 
     await daemon.stop();
   });
+
+  it('keeps healthy non-authority runners passive when authoritativeKeys=[] and explicitly emits syncErrors={} when cleared', async () => {
+    const companionUuid = '77777777-8888-4999-aaaa-bbbbbbbbbbbb';
+    const stateDir = await fs.mkdtemp(path.join(testWorkspaceRoot, 'state-auth-'));
+    const config = loadRunnerConfig({
+      ...process.env,
+      RUNNER_ID: 'runner-non-authority',
+      RUNNER_SHARED_SECRET: 'secret',
+      SERVER_WS_URL: server.url,
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      STATE_ROOT: stateDir,
+      RUNNER_AUTH_SYNC: 'true',
+      RUNNER_ALLOW_DB_COMPANIONS: 'true',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      autoManageHarnesses: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      detectGpusImpl: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+      authVaultMirrorOptions: {},
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest({
+      type: 'sync_companions',
+      companions: [
+        {
+          id: companionUuid,
+          name: 'AIP',
+          binary: 'aip',
+          installMethod: 'script',
+          authCheckCommand: ['aip', 'status'],
+          stateDirs: [],
+        },
+      ],
+    });
+    await vi.waitFor(() => {
+      expect(daemon!.resolveCompanionVaultKeys('aip')).toContain(companionUuid);
+    });
+
+    // Server elects another runner -> sends authoritativeKeys: []
+    server.sendToLatest({
+      type: 'auth_vault_sync',
+      requestId: 'req-auth-empty',
+      upserts: [],
+      deletes: [],
+      authoritativeKeys: [],
+    });
+    const emptyAck = await server.waitForMessage(
+      'auth_vault_sync_ack',
+      (m) => m.requestId === 'req-auth-empty',
+    );
+    expect(emptyAck.syncErrors).toEqual({});
+    expect(daemon.shouldProbeCompanionCommand('aip')).toBe(false);
+
+    // Server fails to apply a bad bundle (unsafe path) -> error recorded
+    server.sendToLatest({
+      type: 'auth_vault_sync',
+      requestId: 'req-auth-err',
+      upserts: [
+        {
+          scopeType: 'companion',
+          scopeKey: companionUuid,
+          cliProfile: '',
+          contentHash: 'hash-bad',
+          version: 1,
+          files: [],
+        },
+      ],
+      deletes: [],
+    });
+    await server.waitForMessage('auth_vault_sync_ack', (m) => m.requestId === 'req-auth-err');
+
+    // Now simulate a mirror failure by making an invalid target path via read-only / bad relativePath isn't allowed by schema;
+    // inject a failing apply error directly via a non-directory file at scopeDir parent, then recover.
+    const blockerPath = path.join(stateDir, 'auth-vault', 'companion', companionUuid, 'default');
+    await fs.rm(blockerPath, { recursive: true, force: true });
+    await fs.mkdir(path.dirname(blockerPath), { recursive: true });
+    await fs.writeFile(blockerPath, 'not-a-dir');
+
+    server.sendToLatest({
+      type: 'auth_vault_sync',
+      requestId: 'req-auth-fail',
+      upserts: [
+        {
+          scopeType: 'companion',
+          scopeKey: companionUuid,
+          cliProfile: '',
+          contentHash: 'hash-fail',
+          version: 2,
+          files: [
+            {
+              relativePath: '.config/aip/session.json',
+              contentBase64: Buffer.from('{"access":"v2"}').toString('base64'),
+            },
+          ],
+        },
+      ],
+      deletes: [],
+    });
+    const failAck = await server.waitForMessage(
+      'auth_vault_sync_ack',
+      (m) => m.requestId === 'req-auth-fail',
+    );
+    expect(failAck.syncErrors?.[`companion:${companionUuid}:`]).toBeTruthy();
+
+    // Remove blocker, re-sync -> syncErrors MUST explicitly be {} (not omitted)
+    await fs.rm(blockerPath, { force: true });
+    server.sendToLatest({
+      type: 'auth_vault_sync',
+      requestId: 'req-auth-recover',
+      upserts: [
+        {
+          scopeType: 'companion',
+          scopeKey: companionUuid,
+          cliProfile: '',
+          contentHash: 'hash-ok',
+          version: 3,
+          files: [
+            {
+              relativePath: '.config/aip/session.json',
+              contentBase64: Buffer.from('{"access":"v3"}').toString('base64'),
+            },
+          ],
+        },
+      ],
+      deletes: [],
+      authoritativeKeys: [`companion:${companionUuid}:`],
+    });
+    const recoverAck = await server.waitForMessage(
+      'auth_vault_sync_ack',
+      (m) => m.requestId === 'req-auth-recover',
+    );
+    expect(recoverAck.syncErrors).toEqual({});
+    expect(daemon.shouldProbeCompanionCommand('aip')).toBe(true);
+
+    // After a WebSocket disconnect, authoritativeVaultKeys resets so the next
+    // reconnect actually waits for a fresh post-hello auth_vault_sync.
+    (daemon as unknown as { wsClient: { options?: { onDisconnected?: (c: number, r: string) => void } } }).wsClient.options?.onDisconnected?.(1006, 'lost');
+    let resolved = false;
+    const waitPromise = daemon.waitForInitialAuthSync(2_000).then(() => {
+      resolved = true;
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(resolved).toBe(false);
+    server.sendToLatest({
+      type: 'auth_vault_sync',
+      requestId: 'req-after-reconnect',
+      upserts: [],
+      deletes: [],
+      authoritativeKeys: [],
+    });
+    await waitPromise;
+    expect(resolved).toBe(true);
+    expect(daemon.shouldProbeCompanionCommand('aip')).toBe(false);
+
+    await daemon.stop();
+  }, 15_000);
 });

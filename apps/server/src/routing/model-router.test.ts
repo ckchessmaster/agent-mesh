@@ -11,6 +11,7 @@ import { InMemoryProviderAccountStore } from './provider-store.js';
 import type { ProviderAccountDto } from './provider-store.js';
 import {
   classifyProviderFailure,
+  isFailoverEligibleFailure,
   normalizeBaseUrl,
   OpenRouterBalancePoller,
   QuotaHealthTracker,
@@ -1066,14 +1067,109 @@ describe('selectProvider per-provider concurrency capacity', () => {
         errorMessage: 'Custom endpoint rate-limited',
       }),
     ).toBe('rate_limit');
-    // Runtime CLI auth_failed remains non-failover
+    // Runtime CLI auth_failed is now classified as auth_failure (failover-eligible)
     expect(
       classifyProviderFailure({
         errorCode: 'auth_failed',
         httpStatus: 401,
         errorMessage: 'Unauthorized',
       }),
-    ).toBe('other');
+    ).toBe('auth_failure');
+    expect(
+      isFailoverEligibleFailure({
+        errorCode: 'auth_failed',
+        httpStatus: 401,
+        errorMessage: 'Unauthorized',
+      }),
+    ).toBe(true);
+    // `credential identity request unavailable` is a DNS/Tailscale transport outage, not auth_failure
+    expect(
+      classifyProviderFailure({
+        errorMessage: 'aip: credential identity request unavailable',
+      }),
+    ).toBe('service_unavailable');
+    expect(
+      classifyProviderFailure({
+        errorMessage: 'aip: credential identity request refused',
+      }),
+    ).toBe('auth_failure');
+  });
+
+  it('cools down providers on auth_failure / 401 probes for failover and clears only auth cooldowns on fresh login', async () => {
+    const store = new InMemoryProviderAccountStore(randomBytes(32));
+    const aip = await store.create({
+      id: 'aip-codex',
+      name: 'AIP Codex',
+      kind: 'custom',
+      harnessType: 'codex',
+      modelId: 'gpt-5',
+      enabled: true,
+    });
+    const tracker = new QuotaHealthTracker(store);
+    const t0 = new Date('2026-07-15T14:00:00Z');
+
+    // Scoped 401 probe puts provider into short auth-failure cooldown
+    await tracker.applyRunnerHealthReport(
+      {
+        accountId: aip.id,
+        harness: 'codex',
+        healthState: 'degraded',
+        httpStatus: 401,
+        detail: 'Companion authentication required (aip status): login required',
+        checkedAt: t0.toISOString(),
+      },
+      t0,
+    );
+    const cooled = await store.getById(aip.id);
+    expect(cooled?.healthState).toBe('cooldown');
+    expect(cooled?.cooldownUntil).not.toBeNull();
+
+    // Fresh login clears auth-failure cooldown immediately
+    const cleared = await tracker.clearAuthFailureCooldowns([aip.id]);
+    expect(cleared).toHaveLength(1);
+    const restored = await store.getById(aip.id);
+    expect(restored?.healthState).toBe('healthy');
+    expect(restored?.cooldownUntil).toBeNull();
+
+    // 429 cooldown must NOT be cleared by clearAuthFailureCooldowns
+    await tracker.recordFailure(restored!, { httpStatus: 429, errorCode: 'rate_limited' }, t0);
+    const stillCooled = await tracker.clearAuthFailureCooldowns([aip.id]);
+    expect(stillCooled).toHaveLength(0);
+    expect((await store.getById(aip.id))?.healthState).toBe('cooldown');
+
+    // HTTP 401/403 fallback error strings and generic 401 probe details must classify and clear
+    expect(classifyProviderFailure({ errorMessage: 'HTTP 401' })).toBe('auth_failure');
+    expect(classifyProviderFailure({ errorMessage: 'HTTP 403' })).toBe('auth_failure');
+    await tracker.recordFailure(restored!, { httpStatus: 401 }, t0);
+    expect((await store.getById(aip.id))?.lastError).toBe('HTTP 401');
+    expect(await tracker.clearAuthFailureCooldowns([aip.id])).toHaveLength(1);
+    expect((await store.getById(aip.id))?.healthState).toBe('healthy');
+
+    // Generic 401 probe detail with no auth keyword clears on healthy scoped probe
+    await tracker.applyRunnerHealthReport(
+      {
+        accountId: aip.id,
+        harness: 'codex',
+        healthState: 'degraded',
+        httpStatus: 401,
+        detail: 'Companion check returned status 401',
+        checkedAt: t0.toISOString(),
+      },
+      t0,
+    );
+    expect((await store.getById(aip.id))?.healthState).toBe('cooldown');
+    await tracker.applyRunnerHealthReport(
+      {
+        accountId: aip.id,
+        harness: 'codex',
+        healthState: 'healthy',
+        httpStatus: 200,
+        detail: 'ok',
+        checkedAt: t0.toISOString(),
+      },
+      t0,
+    );
+    expect((await store.getById(aip.id))?.healthState).toBe('healthy');
   });
 
   it('allows autoStartableProviderIds to bypass unreachable cooldowns without bypassing 429, disabled, or excludeTargets', () => {

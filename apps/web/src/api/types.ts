@@ -898,11 +898,15 @@ export interface RunnerAuthSyncSummary {
   authSyncEnabled: boolean;
   syncedKeys: string[];
   staleKeys: string[];
+  appliedVersions?: Record<string, number>;
+  syncErrors?: Record<string, string>;
+  authoritativeKeys?: string[];
 }
 
 export interface AuthVaultListResponse {
   bundles: import('@agentmesh/shared').AuthVaultBundleMetadata[];
   runners: RunnerAuthSyncSummary[];
+  authoritativeRunnerByKey?: Record<string, string | null>;
 }
 
 export interface CaptureAuthVaultResponse {

@@ -701,6 +701,37 @@ export function CliLoginModal({
           ? 'border-rose-600/35 dark:border-rose-500/35 bg-rose-500/15 text-rose-700 dark:text-rose-400'
           : 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-300';
 
+  const diagnosticBanner = (() => {
+    const plain = stripAnsi(fallbackOutput || '');
+    if (!plain) return null;
+    if (/\bcredential\s+identity\s+request\s+unavailable\b/i.test(plain)) {
+      return {
+        tone: 'amber' as const,
+        message:
+          'Cannot reach the aip credential/identity service (check network/Tailscale DNS on this runner). Re-logging in will not fix this until connectivity is restored.',
+      };
+    }
+    if (/\bcredential\s+unsafe\s+or\s+unavailable\s+storage\b/i.test(plain)) {
+      return {
+        tone: 'amber' as const,
+        message:
+          'Credential directory permissions/ACLs were rejected by aip. Check ownership/ACLs on ~/.config/aip (Linux) or %APPDATA%\\aip (Windows).',
+      };
+    }
+    if (
+      /\b(identity\s+request\s+refused|refresh\s+token\s+(?:revoked|invalid|expired)|credential\s+revoked)\b/i.test(
+        plain,
+      )
+    ) {
+      return {
+        tone: 'indigo' as const,
+        message:
+          'The stored aip session was revoked or rotated. Complete sign-in to push a fresh token to all runners.',
+      };
+    }
+    return null;
+  })();
+
   const canSendInput = status === 'running';
 
   return (
@@ -767,6 +798,20 @@ export function CliLoginModal({
             <div className="flex items-center gap-2 rounded-xl border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-400">
               <ShieldAlert className="h-4 w-4 shrink-0" />
               <span className="break-words">{errorMessage}</span>
+            </div>
+          )}
+
+          {diagnosticBanner && (
+            <div
+              role="alert"
+              className={`flex items-start gap-2 rounded-xl border px-3 py-2 text-xs ${
+                diagnosticBanner.tone === 'amber'
+                  ? 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                  : 'border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+              }`}
+            >
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="break-words">{diagnosticBanner.message}</span>
             </div>
           )}
 

@@ -78,4 +78,50 @@ describe('CliAuthVaultStore', () => {
     expect(await store.listMetadata()).toHaveLength(0);
     expect(await store.deleteBundle('non-existent')).toBeNull();
   });
+
+  it('rejects stale refresh upserts via optimistic CAS unless force=true', async () => {
+    const store = new InMemoryCliAuthVaultStore(randomBytes(32));
+    const v1 = await store.upsertBundle({
+      scopeType: 'companion',
+      scopeKey: 'aip',
+      contentHash: 'h1',
+      files: [{ relativePath: '.config/aip/session.json', contentBase64: Buffer.from('v1').toString('base64') }],
+    });
+    expect(v1.metadata.version).toBe(1);
+
+    const v2 = await store.upsertBundle({
+      scopeType: 'companion',
+      scopeKey: 'aip',
+      contentHash: 'h2',
+      expectedVersion: 1,
+      files: [{ relativePath: '.config/aip/session.json', contentBase64: Buffer.from('v2').toString('base64') }],
+    });
+    expect(v2.changed).toBe(true);
+    expect(v2.metadata.version).toBe(2);
+
+    // Stale refresh claiming baseVersion=1 must be rejected
+    const stale = await store.upsertBundle({
+      scopeType: 'companion',
+      scopeKey: 'aip',
+      contentHash: 'h-stale',
+      expectedVersion: 1,
+      files: [{ relativePath: '.config/aip/session.json', contentBase64: Buffer.from('stale').toString('base64') }],
+    });
+    expect(stale.changed).toBe(false);
+    expect(stale.rejectedReason).toBe('stale_version');
+    expect(stale.metadata.version).toBe(2);
+
+    // Explicit login/capture (force=true) always wins
+    const forced = await store.upsertBundle({
+      scopeType: 'companion',
+      scopeKey: 'aip',
+      contentHash: 'h-login',
+      expectedVersion: 1,
+      force: true,
+      files: [{ relativePath: '.config/aip/session.json', contentBase64: Buffer.from('fresh').toString('base64') }],
+    });
+    expect(forced.changed).toBe(true);
+    expect(forced.rejectedReason).toBeNull();
+    expect(forced.metadata.version).toBe(3);
+  });
 });

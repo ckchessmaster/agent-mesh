@@ -1319,8 +1319,10 @@ export async function probeProviderQuotas(
           const vaultKeys = binaryKey
             ? (options.resolveCompanionVaultKeys?.(binaryKey) ?? [binaryKey])
             : [];
+          // Always resolve companion vault env regardless of process.env.XDG_CONFIG_HOME
+          // (K8s runner containers always set XDG_CONFIG_HOME=/home/node/.config).
           const companionEnv =
-            vaultKeys.length > 0 && !baseEnv.XDG_CONFIG_HOME
+            vaultKeys.length > 0
               ? await buildCompanionVaultEnv(options.stateRoot, vaultKeys, baseEnv)
               : baseEnv;
           pending = probeCompanionQuotaRaw(
