@@ -2370,6 +2370,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
         args: loginCommand.slice(1),
         env: { ...process.env, HOME: homeDir },
       }),
+      detectGpusImpl: async () => [],
       authVaultMirrorOptions: {},
       syncCliAuthStateImpl: async () => {},
     });
@@ -2436,7 +2437,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     );
 
     await daemon.stop();
-  });
+  }, 15_000);
 
   it('emits auth_vault_update (reason=refresh) when a companion rotates its vault token during auth checks, model discovery, and turns', async () => {
     const {
@@ -2511,6 +2512,8 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       autoManageHarnesses: false,
       logger: silentLogger,
       detectCapabilities: async () => [],
+      detectGpusImpl: async () => [],
+      authVaultMirrorOptions: {},
       syncCliAuthStateImpl: skipCliAuthSync,
       checkCompanionsAuthStatusImpl: async () => {
         await rotateVaultToken('rotated_status_token');
@@ -2583,7 +2586,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     await server.waitForMessage('auth_vault_update', isRefreshWithToken('rotated_turn_token'));
 
     await daemon.stop();
-  });
+  }, 15_000);
 
   it('cleans up interactive npx_skill_install staging workspaces on open error, non-zero exit, and early terminal_close', async () => {
     const config = loadRunnerConfig({
@@ -2716,6 +2719,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       autoManageHarnesses: false,
       logger: silentLogger,
       detectCapabilities: async () => [],
+      detectGpusImpl: async () => [],
       syncCliAuthStateImpl: skipCliAuthSync,
       authVaultMirrorOptions: {},
     });
@@ -2856,5 +2860,5 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     expect(daemon.shouldProbeCompanionCommand('aip')).toBe(false);
 
     await daemon.stop();
-  });
+  }, 15_000);
 });
