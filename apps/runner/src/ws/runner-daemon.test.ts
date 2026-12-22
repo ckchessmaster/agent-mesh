@@ -2351,7 +2351,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     });
 
     let capturedOnExit: (() => Promise<void>) | undefined;
-    const daemon = new RunnerDaemon({
+    daemon = new RunnerDaemon({
       config,
       autoPrepareWorktree: false,
       autoManageHarnesses: false,
@@ -2370,6 +2370,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
         args: loginCommand.slice(1),
         env: { ...process.env, HOME: homeDir },
       }),
+      detectCapabilities: async () => [],
       detectGpusImpl: async () => [],
       authVaultMirrorOptions: {},
       syncCliAuthStateImpl: async () => {},
@@ -2395,7 +2396,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     });
 
     await vi.waitFor(() => {
-      expect(daemon.resolveCompanionVaultKeys('aip')).toEqual([
+      expect(daemon!.resolveCompanionVaultKeys('aip')).toEqual([
         companionUuid,
         'SpenceAI',
         'aip',
