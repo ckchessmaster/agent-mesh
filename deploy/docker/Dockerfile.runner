@@ -33,8 +33,19 @@ ARG TRIVY_VERSION="0.69.3"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     NODE_ENV=production \
-    PATH="/root/.local/bin:/usr/local/go/bin:/usr/local/bin:${PATH}" \
+    HOME="/home/node" \
+    npm_config_prefix="/workspaces/.state/.npm-global" \
+    npm_config_cache="/tmp/npm-cache" \
+    TMPDIR="/tmp" \
+    UV_CACHE_DIR="/tmp/uv-cache" \
+    GOPATH="/tmp/go" \
+    GOMODCACHE="/tmp/go/pkg/mod" \
+    XDG_CACHE_HOME="/home/node/.cache" \
+    XDG_CONFIG_HOME="/home/node/.config" \
+    XDG_DATA_HOME="/home/node/.local/share" \
+    PATH="/workspaces/.state/.npm-global/bin:/home/node/.local/bin:/usr/local/go/bin:/usr/local/bin:${PATH}" \
     DOTNET_ROOT="/usr/share/dotnet" \
+    DOTNET_CLI_HOME="/home/node" \
     DOTNET_CLI_TELEMETRY_OPTOUT="1" \
     DOTNET_NOLOGO="1" \
     TERM="xterm-256color" \
@@ -75,7 +86,7 @@ RUN printf 'Acquire::ForceIPv4 "true";\nAcquire::Retries "5";\nAcquire::http::Ti
     && KUBECTL_VERSION="$(curl -4fsSL --retry 5 --retry-all-errors https://dl.k8s.io/release/stable.txt)" \
     && curl -4fsSL --retry 5 --retry-all-errors "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" -o /usr/local/bin/kubectl \
     && chmod 0755 /usr/local/bin/kubectl \
-    && npm install -g \
+    && npm install -g --prefix /usr/local \
         @anthropic-ai/claude-code \
         @github/copilot \
         @openai/codex \
@@ -99,7 +110,8 @@ RUN echo "==> apt: build tools + Python tooling" \
     && rm -rf /var/lib/apt/lists/* \
     && echo "==> uv" \
     && curl -4fsSL --retry 5 --retry-all-errors https://astral.sh/uv/install.sh \
-        | env UV_INSTALL_DIR="/root/.local/bin" bash \
+        | env UV_INSTALL_DIR="/usr/local/bin" bash \
+    && chmod 0755 /usr/local/bin/uv \
     && ARCH="$(dpkg --print-architecture)" \
     && echo "==> Go" \
     && GO_VERSION="${GO_VERSION:-$(curl -4fsSL --retry 5 --retry-all-errors 'https://go.dev/VERSION?m=text' | head -1 | tr -d '[:space:]')}" \
@@ -152,12 +164,12 @@ RUN mkdir -p /opt/playwright \
 
 # 3. Copy compiled runner daemon and production dependencies
 WORKDIR /app
-COPY --from=builder /app/package.json ./package.json
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/packages/shared/package.json ./packages/shared/package.json
-COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
-COPY --from=builder /app/apps/runner/package.json ./apps/runner/package.json
-COPY --from=builder /app/apps/runner/dist ./apps/runner/dist
+COPY --from=builder --chown=node:node /app/package.json ./package.json
+COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/packages/shared/package.json ./packages/shared/package.json
+COPY --from=builder --chown=node:node /app/packages/shared/dist ./packages/shared/dist
+COPY --from=builder --chown=node:node /app/apps/runner/package.json ./apps/runner/package.json
+COPY --from=builder --chown=node:node /app/apps/runner/dist ./apps/runner/dist
 
 # 4. Install read-only Homelab diagnostic helpers & runner entrypoint
 COPY deploy/docker/bin/homelab-pods /usr/local/bin/homelab-pods
@@ -173,19 +185,29 @@ RUN chmod 0755 \
     && mkdir -p \
         /workspaces \
         /workspaces/.state \
-        /root/.gemini/antigravity-cli \
-        /root/.claude \
-        /root/.copilot \
-        /root/.codex \
-        /root/.aip \
-        /root/.config \
-        /root/.local/bin \
-    && printf '{"storeTokenPlaintext":true}\n' > /root/.copilot/settings.json \
-    && chmod 600 /root/.copilot/settings.json \
-    && git config --global --add safe.directory '*'
+        /workspaces/.state/.npm-global/bin \
+        /workspaces/.state/.npm-global/lib/node_modules \
+        /home/node/.gemini/antigravity-cli \
+        /home/node/.claude \
+        /home/node/.copilot \
+        /home/node/.codex \
+        /home/node/.aip \
+        /home/node/.agents \
+        /home/node/.config \
+        /home/node/.local/bin \
+        /home/node/.local/share \
+        /home/node/.cache \
+    && printf '{"storeTokenPlaintext":true}\n' > /home/node/.copilot/settings.json \
+    && chmod 600 /home/node/.copilot/settings.json \
+    && chown -R node:node /home/node /workspaces \
+    && git config --system --add safe.directory '*'
 
 ARG RUNNER_VERSION="3.0.0"
 ENV RUNNER_VERSION="${RUNNER_VERSION}"
+
+# Run as the unprivileged built-in `node` user (UID/GID 1000), matching
+# Dockerfile.server and the hardened Helm pod/container security contexts.
+USER node
 
 WORKDIR /workspaces
 

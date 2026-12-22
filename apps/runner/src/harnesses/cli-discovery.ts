@@ -572,13 +572,15 @@ export async function tightenAipCredentialDirs(
 }
 
 /**
- * Best-effort copy of CLI auth state from `/root/.{gemini,copilot,claude,codex,config}`
+ * Best-effort copy of CLI auth state from `$HOME/.{gemini,copilot,claude,codex,config}`
  * into `stateRoot`, skipping ephemeral `antigravity-cli/{log,crashes,cache}` directories.
- * Safely no-ops if `sourceHome` does not exist (e.g. local dev/tests).
+ * `sourceHome` defaults to the current user's home directory (the runner image runs as
+ * the non-root `node` user with HOME=/home/node). Safely no-ops if `sourceHome` does
+ * not exist (e.g. local dev/tests).
  */
 export async function syncCliAuthState(
   stateRoot: string,
-  sourceHome = '/root',
+  sourceHome = process.env.HOME || os.homedir(),
   extraStateDirs?: readonly string[],
 ): Promise<void> {
   const resolvedSource = path.resolve(sourceHome);
@@ -654,11 +656,13 @@ export async function syncCliAuthState(
 
 /**
  * Restores dynamic companion dotdirs from `stateRoot/<dir>` into `targetHome/<dir>`.
+ * `targetHome` defaults to the current user's home directory (the runner image runs as
+ * the non-root `node` user with HOME=/home/node).
  */
 export async function restoreExtraStateDirs(
   stateRoot: string,
   extraStateDirs?: readonly string[],
-  targetHome = '/root',
+  targetHome = process.env.HOME || os.homedir(),
 ): Promise<void> {
   const dirs = sanitizeStateDirs(extraStateDirs);
   if (dirs.length === 0) return;
