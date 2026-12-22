@@ -1539,6 +1539,76 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(chatPrompt).toBe('Quick question');
   });
 
+  it('syncs fresh agy brain plan.md/spec.md artifacts, skips stale/unrelated files, and lets inline artifacts take precedence', async () => {
+    const agyHome = path.join(rootDir, 'agy-home');
+    const brainDir = path.join(agyHome, '.gemini', 'antigravity-cli', 'brain', 'agy-conv-sync');
+    await fs.mkdir(brainDir, { recursive: true });
+
+    // Stale plan file (should be ignored)
+    const stalePlanPath = path.join(brainDir, 'plan.md');
+    await fs.writeFile(stalePlanPath, '# Stale Plan', 'utf8');
+    const oldTime = new Date(Date.now() - 60_000);
+    await fs.utimes(stalePlanPath, oldTime, oldTime);
+
+    // Unrelated markdown file (should be ignored)
+    await fs.writeFile(path.join(brainDir, 'walkthrough.md'), '# Walkthrough', 'utf8');
+
+    const stubAgy = await writeStubCli(
+      binDir,
+      'fake-agy-brain-sync',
+      `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const dir = ${JSON.stringify(brainDir)};
+      fs.writeFileSync(path.join(dir, 'design_spec.md'), '# Fresh Spec\\nDetails here.', 'utf8');
+      process.stdout.write(JSON.stringify({ event: 'init', conversation_id: 'agy-conv-sync' }) + '\\n');
+      process.stdout.write(JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: 'agy-conv-sync',
+          status: 'SUCCESS',
+          response: 'Done.\\n\\n<agentmesh_artifact name="plan.md">\\n# Inline Plan\\nWins.\\n</agentmesh_artifact>',
+        },
+      }) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { agy: stubAgy },
+      baseEnv: {
+        ...process.env,
+        HOME: agyHome,
+        AGENTMESH_AUTH_SYNC: 'false',
+        AGENTMESH_AGY_TRANSPORT: 'stream-json',
+      },
+    });
+
+    const events: RunnerTurnEvent[] = [];
+    const res = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'agy',
+        mode: 'plan',
+        phase: 'grill_me',
+        env: { HOME: agyHome, AGENTMESH_AGY_TRANSPORT: 'stream-json' },
+      }),
+      (e) => events.push(e),
+      new AbortController().signal,
+    );
+
+    expect(res.status).toBe('completed');
+    const artifacts = events.filter((e) => e.type === 'artifact_updated');
+    expect(artifacts).toHaveLength(2);
+    expect(artifacts.find((a) => a.kind === 'plan')).toMatchObject({
+      title: 'plan.md',
+      content: '# Inline Plan\nWins.',
+    });
+    expect(artifacts.find((a) => a.kind === 'spec')).toMatchObject({
+      title: 'spec.md',
+      content: '# Fresh Spec\nDetails here.',
+    });
+  });
+
   it('classifies missing native conversation/session errors as session_not_found only when resuming', () => {
     const agyMissing = classifyHarnessError({
       exitCode: 1,

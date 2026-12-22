@@ -1,3 +1,6 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
 import { killProcessTree, spawnInProcessGroup } from '../process/kill-tree.js';
 import type { TurnEventCallback } from '../runner-daemon.js';
@@ -109,6 +112,326 @@ const PLAN_MODE_ALLOWED_ACP_TOOL_KINDS = new Set([
 ]);
 const MAX_TOOL_ERROR_SUMMARY_CHARS = 500;
 
+export function isSafeAgySessionSegment(
+  sessionId: string | null | undefined,
+): string | null {
+  if (!sessionId) return null;
+  const trimmed = sessionId.trim();
+  if (!trimmed) return null;
+  if (
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('\0')
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function resolveAgyBrainArtifactDir(
+  env: NodeJS.ProcessEnv,
+  sessionId: string | null | undefined,
+): string | null {
+  const safeId = isSafeAgySessionSegment(sessionId);
+  if (!safeId) return null;
+  const agyHome =
+    env.HOME?.trim() ||
+    (process.platform === 'win32' ? env.USERPROFILE?.trim() : undefined) ||
+    os.homedir();
+  if (!agyHome) return null;
+  return path.join(agyHome, '.gemini', 'antigravity-cli', 'brain', safeId);
+}
+
+export function isPathInsideDir(
+  targetPath: string,
+  rootDir: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+  const trimmedTarget = targetPath.trim();
+  const trimmedRoot = rootDir.trim();
+  if (!trimmedTarget || !trimmedRoot) return false;
+  if (!pathImpl.isAbsolute(trimmedTarget) || !pathImpl.isAbsolute(trimmedRoot)) {
+    return false;
+  }
+  const resolvedRoot = pathImpl.resolve(trimmedRoot);
+  const resolvedTarget = pathImpl.resolve(trimmedTarget);
+  const cmpRoot = platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+  const cmpTarget = platform === 'win32' ? resolvedTarget.toLowerCase() : resolvedTarget;
+  const rel = pathImpl.relative(cmpRoot, cmpTarget);
+  return (
+    rel.length > 0 &&
+    rel !== '..' &&
+    !rel.startsWith(`..${pathImpl.sep}`) &&
+    !pathImpl.isAbsolute(rel)
+  );
+}
+
+export function extractAcpPermissionTargetPath(
+  params: JsonRecord | null,
+): string | undefined {
+  const toolCallRec = asRecord(params?.toolCall);
+  if (!toolCallRec) return undefined;
+  const rawInput = asRecord(toolCallRec.rawInput);
+  const fromInput =
+    asNonEmptyString(rawInput?.Path) ??
+    asNonEmptyString(rawInput?.path) ??
+    asNonEmptyString(rawInput?.file_path) ??
+    asNonEmptyString(rawInput?.filePath) ??
+    asNonEmptyString(rawInput?.TargetFile) ??
+    asNonEmptyString(rawInput?.target_file) ??
+    asNonEmptyString(rawInput?.targetFile);
+  if (fromInput) return fromInput;
+
+  const locations = Array.isArray(toolCallRec.locations) ? toolCallRec.locations : [];
+  for (const loc of locations) {
+    const locPath = asNonEmptyString(asRecord(loc)?.path);
+    if (locPath) return locPath;
+  }
+  return undefined;
+}
+
+export function isAllowedAgyPlanArtifactWrite(
+  targetPath: string | undefined,
+  planArtifactDir: string | null | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!targetPath || !planArtifactDir) return false;
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+  const trimmedTarget = targetPath.trim();
+  if (!isPathInsideDir(trimmedTarget, planArtifactDir, platform)) {
+    return false;
+  }
+  return pathImpl.extname(trimmedTarget).toLowerCase() === '.md';
+}
+
+async function resolveCanonicalPathWithTail(targetPath: string): Promise<string | null> {
+  let current = path.resolve(targetPath);
+  const tailSegments: string[] = [];
+  for (;;) {
+    try {
+      const resolved = await fs.realpath(current);
+      return tailSegments.length > 0
+        ? path.join(resolved, ...tailSegments.reverse())
+        : resolved;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return null;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return null;
+      }
+      tailSegments.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+export async function verifyNoSymlinkEscape(
+  targetPath: string,
+  allowedRoot: string,
+): Promise<boolean> {
+  try {
+    const stat = await fs.lstat(targetPath);
+    if (stat.isSymbolicLink()) {
+      return false;
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      return false;
+    }
+  }
+
+  const canonicalRoot = await resolveCanonicalPathWithTail(allowedRoot);
+  const canonicalTarget = await resolveCanonicalPathWithTail(targetPath);
+  if (!canonicalRoot || !canonicalTarget) {
+    return false;
+  }
+  return isPathInsideDir(canonicalTarget, canonicalRoot);
+}
+
+export interface SelectPermissionOutcomeOptions {
+  planArtifactDir?: string | null;
+  platform?: NodeJS.Platform;
+}
+
+export interface PermissionDecision {
+  response: Record<string, unknown>;
+  allowed: boolean;
+  toolKind?: string;
+  toolLabel: string;
+  targetPath?: string;
+  planArtifactCandidate: boolean;
+}
+
+function buildRejectOutcome(parsedOptions: JsonRecord[]): Record<string, unknown> {
+  const rejectPreferred =
+    parsedOptions.find((o) => o.kind === 'reject_once') ??
+    parsedOptions.find((o) => o.kind === 'reject_always') ??
+    parsedOptions.find((o) => {
+      const id = asString(o.optionId)?.toLowerCase() ?? '';
+      const kind = asString(o.kind)?.toLowerCase() ?? '';
+      return id.includes('reject') || id.includes('deny') || kind.includes('reject');
+    });
+  const rejectOptionId = asNonEmptyString(rejectPreferred?.optionId);
+  if (rejectOptionId) {
+    return { outcome: { outcome: 'selected', optionId: rejectOptionId } };
+  }
+  return { outcome: { outcome: 'cancelled' } };
+}
+
+function parsePermissionOptions(params: JsonRecord | null): JsonRecord[] {
+  const options = Array.isArray(params?.options) ? params.options : [];
+  return options
+    .map((entry) => asRecord(entry))
+    .filter((entry): entry is JsonRecord => entry !== null);
+}
+
+export function selectPermissionDecision(
+  params: JsonRecord | null,
+  autopilot: boolean,
+  opts?: SelectPermissionOutcomeOptions,
+): PermissionDecision {
+  const parsedOptions = parsePermissionOptions(params);
+  const toolCallRec = asRecord(params?.toolCall);
+  const toolKind = asString(toolCallRec?.kind)?.trim().toLowerCase() || undefined;
+  const targetPath = extractAcpPermissionTargetPath(params);
+  const baseTitle =
+    asNonEmptyString(toolCallRec?.title) ??
+    asNonEmptyString(toolCallRec?.toolName) ??
+    asNonEmptyString(toolCallRec?.name) ??
+    toolKind ??
+    'tool';
+  const toolLabel = targetPath ? `${baseTitle} (${targetPath})` : baseTitle;
+
+  if (autopilot) {
+    const preferred =
+      parsedOptions.find((o) => o.kind === 'allow_always') ??
+      parsedOptions.find((o) => o.kind === 'allow_once') ??
+      parsedOptions.find((o) => {
+        const id = asString(o.optionId)?.toLowerCase() ?? '';
+        const kind = asString(o.kind)?.toLowerCase() ?? '';
+        return id.includes('allow') || kind.includes('allow');
+      }) ??
+      parsedOptions[0];
+    const optionId = asNonEmptyString(preferred?.optionId);
+    if (optionId) {
+      return {
+        response: { outcome: { outcome: 'selected', optionId } },
+        allowed: true,
+        toolKind,
+        toolLabel,
+        targetPath,
+        planArtifactCandidate: false,
+      };
+    }
+    return {
+      response: { outcome: { outcome: 'cancelled' } },
+      allowed: false,
+      toolKind,
+      toolLabel,
+      targetPath,
+      planArtifactCandidate: false,
+    };
+  }
+
+  const isAllowedKind = Boolean(toolKind && PLAN_MODE_ALLOWED_ACP_TOOL_KINDS.has(toolKind));
+  const isPlanArtifactCandidate =
+    toolKind === 'edit' &&
+    isAllowedAgyPlanArtifactWrite(targetPath, opts?.planArtifactDir, opts?.platform);
+
+  if (isAllowedKind || isPlanArtifactCandidate) {
+    const allowPreferred =
+      parsedOptions.find((o) => o.kind === 'allow_once') ??
+      parsedOptions.find((o) => o.kind === 'allow_always') ??
+      parsedOptions.find((o) => {
+        const id = asString(o.optionId)?.toLowerCase() ?? '';
+        const kind = asString(o.kind)?.toLowerCase() ?? '';
+        return id.includes('allow') || kind.includes('allow');
+      });
+    const allowOptionId = asNonEmptyString(allowPreferred?.optionId);
+    if (allowOptionId) {
+      return {
+        response: { outcome: { outcome: 'selected', optionId: allowOptionId } },
+        allowed: true,
+        toolKind,
+        toolLabel,
+        targetPath,
+        planArtifactCandidate: isPlanArtifactCandidate,
+      };
+    }
+  }
+
+  return {
+    response: buildRejectOutcome(parsedOptions),
+    allowed: false,
+    toolKind,
+    toolLabel,
+    targetPath,
+    planArtifactCandidate: false,
+  };
+}
+
+function parsePromptUsage(promptRec: JsonRecord | null): TurnUsageSummary | undefined {
+  const metaRec = asRecord(promptRec?._meta);
+  const agyMetaRec = asRecord(metaRec?.antigravity);
+  const usageRec =
+    asRecord(promptRec?.usage) ??
+    asRecord(metaRec?.usage) ??
+    asRecord(agyMetaRec?.usage);
+  if (!usageRec) return undefined;
+  return {
+    inputTokens: Math.floor(asNumber(usageRec.input_tokens ?? usageRec.inputTokens)),
+    outputTokens: Math.floor(asNumber(usageRec.output_tokens ?? usageRec.outputTokens)),
+    cacheReadTokens: Math.floor(
+      asNumber(
+        usageRec.cache_read_tokens ??
+          usageRec.cached_tokens ??
+          usageRec.cacheReadTokens ??
+          usageRec.cachedReadTokens,
+      ),
+    ),
+    cacheWriteTokens: Math.floor(
+      asNumber(
+        usageRec.cache_write_tokens ??
+          usageRec.cacheWriteTokens ??
+          usageRec.cachedWriteTokens,
+      ),
+    ),
+    estimatedCostUsd: asNumber(usageRec.estimated_cost_usd ?? usageRec.cost_usd ?? usageRec.cost),
+  };
+}
+
+function mergeUsageSummaries(
+  prev: TurnUsageSummary | undefined,
+  next: TurnUsageSummary | undefined,
+): TurnUsageSummary | undefined {
+  if (!prev) return next;
+  if (!next) return prev;
+  return {
+    inputTokens: prev.inputTokens + next.inputTokens,
+    outputTokens: prev.outputTokens + next.outputTokens,
+    cacheReadTokens: prev.cacheReadTokens + next.cacheReadTokens,
+    cacheWriteTokens: prev.cacheWriteTokens + next.cacheWriteTokens,
+    estimatedCostUsd: prev.estimatedCostUsd + next.estimatedCostUsd,
+    ...(next.contextTokens !== undefined
+      ? { contextTokens: next.contextTokens }
+      : prev.contextTokens !== undefined
+        ? { contextTokens: prev.contextTokens }
+        : {}),
+    ...(next.contextWindowTokens !== undefined
+      ? { contextWindowTokens: next.contextWindowTokens }
+      : prev.contextWindowTokens !== undefined
+        ? { contextWindowTokens: prev.contextWindowTokens }
+        : {}),
+  };
+}
+
 function summarizeErrorText(raw: string): string | undefined {
   const collapsed = raw.replace(/\s+/g, ' ').trim();
   if (!collapsed) return undefined;
@@ -141,59 +464,9 @@ export function extractToolError(update: JsonRecord): string | undefined {
 export function selectPermissionOutcome(
   params: JsonRecord | null,
   autopilot: boolean,
+  opts?: SelectPermissionOutcomeOptions,
 ): Record<string, unknown> {
-  const options = Array.isArray(params?.options) ? params.options : [];
-  const parsedOptions = options
-    .map((entry) => asRecord(entry))
-    .filter((entry): entry is JsonRecord => entry !== null);
-
-  if (autopilot) {
-    const preferred =
-      parsedOptions.find((o) => o.kind === 'allow_always') ??
-      parsedOptions.find((o) => o.kind === 'allow_once') ??
-      parsedOptions.find((o) => {
-        const id = asString(o.optionId)?.toLowerCase() ?? '';
-        const kind = asString(o.kind)?.toLowerCase() ?? '';
-        return id.includes('allow') || kind.includes('allow');
-      }) ??
-      parsedOptions[0];
-    const optionId = asNonEmptyString(preferred?.optionId);
-    if (optionId) {
-      return { outcome: { outcome: 'selected', optionId } };
-    }
-    return { outcome: { outcome: 'cancelled' } };
-  }
-
-  const toolCallRec = asRecord(params?.toolCall);
-  const toolKind = asString(toolCallRec?.kind)?.trim().toLowerCase();
-  if (toolKind && PLAN_MODE_ALLOWED_ACP_TOOL_KINDS.has(toolKind)) {
-    const allowPreferred =
-      parsedOptions.find((o) => o.kind === 'allow_once') ??
-      parsedOptions.find((o) => o.kind === 'allow_always') ??
-      parsedOptions.find((o) => {
-        const id = asString(o.optionId)?.toLowerCase() ?? '';
-        const kind = asString(o.kind)?.toLowerCase() ?? '';
-        return id.includes('allow') || kind.includes('allow');
-      });
-    const allowOptionId = asNonEmptyString(allowPreferred?.optionId);
-    if (allowOptionId) {
-      return { outcome: { outcome: 'selected', optionId: allowOptionId } };
-    }
-  }
-
-  const rejectPreferred =
-    parsedOptions.find((o) => o.kind === 'reject_once') ??
-    parsedOptions.find((o) => o.kind === 'reject_always') ??
-    parsedOptions.find((o) => {
-      const id = asString(o.optionId)?.toLowerCase() ?? '';
-      const kind = asString(o.kind)?.toLowerCase() ?? '';
-      return id.includes('reject') || id.includes('deny') || kind.includes('reject');
-    });
-  const rejectOptionId = asNonEmptyString(rejectPreferred?.optionId);
-  if (rejectOptionId) {
-    return { outcome: { outcome: 'selected', optionId: rejectOptionId } };
-  }
-  return { outcome: { outcome: 'cancelled' } };
+  return selectPermissionDecision(params, autopilot, opts).response;
 }
 
 async function applyAcpModelConfig(
@@ -385,6 +658,13 @@ export async function executeAgyAcpTurn(
   let errorMessage: string | null = null;
   let promptCompleted = false;
   let usageProbeText = '';
+  const deniedPlanModeTools: string[] = [];
+  let planArtifactDir: string | null = null;
+  const autopilot = isAutopilotMode(request.mode);
+
+  const hasAssistantText = () =>
+    currentStepChunks.join('').trim().length > 0 ||
+    completedSteps.some((s) => s.trim().length > 0);
 
   const commitCurrentStep = () => {
     if (currentStepChunks.length > 0) {
@@ -671,11 +951,31 @@ export async function executeAgyAcpTurn(
 
     if (hasId && method) {
       if (method === 'session/request_permission') {
-        const outcome = selectPermissionOutcome(
-          asRecord(msg.params),
-          isAutopilotMode(request.mode),
-        );
-        sendResponse(msg.id, outcome);
+        const reqParams = asRecord(msg.params);
+        const decision = selectPermissionDecision(reqParams, autopilot, {
+          planArtifactDir,
+        });
+        if (decision.planArtifactCandidate && decision.targetPath && planArtifactDir) {
+          const allowedRoot = planArtifactDir;
+          const targetPath = decision.targetPath;
+          void verifyNoSymlinkEscape(targetPath, allowedRoot)
+            .catch(() => false)
+            .then((safe) => {
+              if (safe) {
+                sendResponse(msg.id, decision.response);
+                return;
+              }
+              if (!autopilot) {
+                deniedPlanModeTools.push(decision.toolLabel);
+              }
+              sendResponse(msg.id, buildRejectOutcome(parsePermissionOptions(reqParams)));
+            });
+          return;
+        }
+        if (!autopilot && !decision.allowed) {
+          deniedPlanModeTools.push(decision.toolLabel);
+        }
+        sendResponse(msg.id, decision.response);
       } else {
         sendRaw({
           jsonrpc: '2.0',
@@ -783,8 +1083,8 @@ export async function executeAgyAcpTurn(
     if (!sessionId) {
       throw new Error('agy acp did not return a sessionId');
     }
+    planArtifactDir = resolveAgyBrainArtifactDir(env, sessionId);
 
-    const autopilot = isAutopilotMode(request.mode);
     const resolvedModeId = resolveAcpModeId(sessionRec, autopilot);
     try {
       await sendRequest('session/set_mode', {
@@ -815,35 +1115,7 @@ export async function executeAgyAcpTurn(
     });
 
     const promptRec = asRecord(promptRaw);
-    const metaRec = asRecord(promptRec?._meta);
-    const agyMetaRec = asRecord(metaRec?.antigravity);
-    const usageRec =
-      asRecord(promptRec?.usage) ??
-      asRecord(metaRec?.usage) ??
-      asRecord(agyMetaRec?.usage);
-
-    if (usageRec) {
-      promptUsage = {
-        inputTokens: Math.floor(asNumber(usageRec.input_tokens ?? usageRec.inputTokens)),
-        outputTokens: Math.floor(asNumber(usageRec.output_tokens ?? usageRec.outputTokens)),
-        cacheReadTokens: Math.floor(
-          asNumber(
-            usageRec.cache_read_tokens ??
-              usageRec.cached_tokens ??
-              usageRec.cacheReadTokens ??
-              usageRec.cachedReadTokens,
-          ),
-        ),
-        cacheWriteTokens: Math.floor(
-          asNumber(
-            usageRec.cache_write_tokens ??
-              usageRec.cacheWriteTokens ??
-              usageRec.cachedWriteTokens,
-          ),
-        ),
-        estimatedCostUsd: asNumber(usageRec.estimated_cost_usd ?? usageRec.cost_usd ?? usageRec.cost),
-      };
-    }
+    promptUsage = mergeUsageSummaries(promptUsage, parsePromptUsage(promptRec));
 
     if (promptRec?.error) {
       const errRec = asRecord(promptRec.error);
@@ -855,6 +1127,38 @@ export async function executeAgyAcpTurn(
       errorMessage = 'Agy refused the prompt';
     } else {
       promptCompleted = true;
+    }
+
+    // One-shot recovery nudge when agy ends a Plan-mode turn silently after a
+    // denied write (often caused by agy's built-in /plan prompt instructing it
+    // to write plan.md to a path outside its session artifact directory).
+    if (
+      promptCompleted &&
+      !autopilot &&
+      deniedPlanModeTools.length > 0 &&
+      !hasAssistantText() &&
+      !signal.aborted
+    ) {
+      const deniedLabel = [...new Set(deniedPlanModeTools)].join(', ');
+      const nudgePrompt = `Your previous file-write tool call (${deniedLabel}) was blocked because AgentMesh is in read-only Plan mode. Do NOT call write_file to edit repository files or .system_generated/logs/. Reply directly in text with your questions or final plan, and include the full Markdown inside an <agentmesh_artifact name="plan.md">...</agentmesh_artifact> block so AgentMesh saves it to the Spec tab.`;
+      promptCompleted = false;
+      try {
+        const nudgeRaw = await sendRequest('session/prompt', {
+          sessionId,
+          prompt: [{ type: 'text', text: nudgePrompt }],
+        });
+        const nudgeRec = asRecord(nudgeRaw);
+        promptUsage = mergeUsageSummaries(promptUsage, parsePromptUsage(nudgeRec));
+        const nudgeStop = asString(nudgeRec?.stopReason)?.toLowerCase();
+        if (!nudgeRec?.error && nudgeStop !== 'refusal' && hasAssistantText()) {
+          promptCompleted = true;
+        }
+      } catch {
+        // Handled by fallback errorMessage below
+      }
+      if (!promptCompleted && !signal.aborted && !errorMessage) {
+        errorMessage = `Plan mode blocked ${deniedLabel} because the session is read-only (only .md artifacts inside agy's session artifact directory are writable), and the model ended the turn without a text response. Retry or ask it to reply inline with <agentmesh_artifact name="plan.md">.`;
+      }
     }
 
     // Best-effort zero-LLM-cost /usage refresh on the same ACP process to get

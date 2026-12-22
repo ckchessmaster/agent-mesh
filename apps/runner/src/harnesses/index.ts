@@ -31,6 +31,7 @@ import type {
   TurnExecutionResult,
   TurnExecutor,
 } from '../runner-daemon.js';
+import { resolveAgyBrainArtifactDir } from './agy-acp-client.js';
 import { AgyHarnessAdapter } from './agy-adapter.js';
 import { buildCompanionVaultEnv } from './auth-bundle.js';
 import {
@@ -1252,6 +1253,91 @@ export class HarnessTurnExecutor implements TurnExecutor {
         }
       } catch {
         // No Copilot session-state plan.md created this turn
+      }
+    }
+
+    // Sync Antigravity CLI's internal brain/session plan & spec markdown artifacts if created/updated during this turn
+    if (req.harness === 'agy' && summary.externalSessionId) {
+      const agyBrainDir = resolveAgyBrainArtifactDir(
+        invocation.env,
+        summary.externalSessionId,
+      );
+      if (agyBrainDir) {
+        try {
+          const entries = await fs.readdir(agyBrainDir);
+          const bestByTarget = new Map<
+            string,
+            {
+              targetName: string;
+              kind: 'plan' | 'spec';
+              exact: boolean;
+              mtimeMs: number;
+              content: string;
+            }
+          >();
+          for (const entry of entries) {
+            const lower = entry.toLowerCase();
+            if (!lower.endsWith('.md')) continue;
+            let targetName: string | null = null;
+            let kind: 'plan' | 'spec' | null = null;
+            let exact = false;
+            if (lower === 'spec.md' || lower.includes('spec')) {
+              targetName = 'spec.md';
+              kind = 'spec';
+              exact = lower === 'spec.md';
+            } else if (lower === 'plan.md' || lower.includes('plan')) {
+              targetName = 'plan.md';
+              kind = 'plan';
+              exact = lower === 'plan.md';
+            }
+            if (!targetName || !kind || emittedArtifactNames.has(targetName)) {
+              continue;
+            }
+            const fullPath = path.join(agyBrainDir, entry);
+            try {
+              const lstat = await fs.lstat(fullPath);
+              if (lstat.isSymbolicLink() || !lstat.isFile()) continue;
+              if (lstat.mtimeMs < startedAt - 1_000) continue;
+              const content = (await fs.readFile(fullPath, 'utf8')).trim();
+              if (!content) continue;
+              const existing = bestByTarget.get(targetName);
+              const shouldReplace =
+                !existing ||
+                (exact && !existing.exact) ||
+                (exact === existing.exact && lstat.mtimeMs > existing.mtimeMs);
+              if (shouldReplace) {
+                bestByTarget.set(targetName, {
+                  targetName,
+                  kind,
+                  exact,
+                  mtimeMs: lstat.mtimeMs,
+                  content,
+                });
+              }
+            } catch {
+              // Ignore unreadable artifact file
+            }
+          }
+          for (const chosen of bestByTarget.values()) {
+            emittedArtifactNames.add(chosen.targetName);
+            const versionKey = `${req.sessionId}:${chosen.kind}`;
+            const nextVersion = (this.artifactVersions.get(versionKey) ?? 0) + 1;
+            this.artifactVersions.set(versionKey, nextVersion);
+            emit({
+              type: 'artifact_updated',
+              sessionId: req.sessionId,
+              turnId: req.turnId,
+              artifactId: `${req.sessionId}:${chosen.kind}`,
+              kind: chosen.kind,
+              title: chosen.targetName,
+              content: chosen.content,
+              version: nextVersion,
+              timestamp: new Date().toISOString(),
+            });
+          }
+        } catch {
+          // No agy brain artifact directory created this turn
+        }
       }
     }
 
