@@ -88,6 +88,8 @@ export interface ShipRunnerOptions {
   branchUpdatePropagationGraceMs?: number;
   /** Factory for creating GitHub API clients (injectable in unit tests). */
   githubClientFactory?: (pat: string) => GitHubClient;
+  /** Best-effort hook invoked the first time a ship run transitions to merged. */
+  onPrMerged?: (session: SessionDto, run: ShipRunDto) => Promise<void> | void;
   /** Clock provider (injectable in unit tests). */
   now?: () => Date;
   logger?: ShipRunnerLogger;
@@ -2987,6 +2989,7 @@ export class ShipRunner {
     repo: RepoDto,
     policy: ShipPolicy,
   ): Promise<ShipRunDto> {
+    const isFirstMerge = run.mergedAt === null;
     const mergedAt = run.mergedAt ?? this.getNow().toISOString();
     const clearedDetails: ShipPipelineDetails | undefined = run.pipelineDetails?.mergeDeferredSince
       ? {
@@ -3004,6 +3007,15 @@ export class ShipRunner {
           status: 'releasing',
           lastError: null,
         })) ?? run;
+      if (isFirstMerge && this.deps.onPrMerged) {
+        try {
+          await this.deps.onPrMerged(session, releasing);
+        } catch (err) {
+          this.deps.logger?.warn?.(
+            `[ship] onPrMerged hook failed for run ${releasing.id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
       this.emitShipUpdated(
         releasing,
         `PR #${run.prNumber} merged; cutting ${policy.releaseBump} release.`,
@@ -3020,6 +3032,15 @@ export class ShipRunner {
       })) ?? run;
 
     await this.deps.sessionStore.update(session.id, { status: 'idle', phase: 'qa' });
+    if (isFirstMerge && this.deps.onPrMerged) {
+      try {
+        await this.deps.onPrMerged(session, completed);
+      } catch (err) {
+        this.deps.logger?.warn?.(
+          `[ship] onPrMerged hook failed for run ${completed.id}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
     this.emitShipUpdated(completed, `PR #${run.prNumber} merged successfully.`);
     await this.postChatSummary(session.id, formatMergedMessage(completed));
     await this.notifyPush(session, {

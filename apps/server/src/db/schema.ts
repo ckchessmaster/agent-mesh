@@ -11,7 +11,7 @@ import {
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import type {
   ArtifactKind,
   Attachment,
@@ -53,6 +53,7 @@ import type {
   QuotaConfig,
   ScheduleWindow,
   SecurityFindingCategory,
+  SecurityFindingResolutionReason,
   SecurityFindingSeverity,
   SecurityFindingStatus,
   SecurityScanStatus,
@@ -787,6 +788,8 @@ export const securityFindings = pgTable(
       onDelete: 'set null',
     }),
     sessionId: text('session_id'),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+    resolvedReason: text('resolved_reason').$type<SecurityFindingResolutionReason>(),
     firstSeenAt: timestamp('first_seen_at', { withTimezone: true }).notNull().defaultNow(),
     lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -801,6 +804,9 @@ export const securityFindings = pgTable(
       table.severity,
     ),
     index('idx_security_findings_project_repo').on(table.projectId, table.repoId),
+    index('idx_security_findings_session_status')
+      .on(table.sessionId, table.status)
+      .where(sql`${table.sessionId} is not null`),
   ],
 );
 

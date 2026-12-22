@@ -29,6 +29,11 @@ export const SecurityFindingStatusSchema = z.enum([
 ]);
 export type SecurityFindingStatus = z.infer<typeof SecurityFindingStatusSchema>;
 
+export const SecurityFindingResolutionReasonSchema = z.enum(['scan', 'manual']);
+export type SecurityFindingResolutionReason = z.infer<
+  typeof SecurityFindingResolutionReasonSchema
+>;
+
 export const SecuritySummarySchema = z.object({
   critical: z.number().int().nonnegative().default(0),
   high: z.number().int().nonnegative().default(0),
@@ -77,13 +82,15 @@ export const SecurityFindingSchema = z.object({
   redactedSnippet: z.string().nullable().optional(),
   lastScanId: z.string().min(1).nullable().optional(),
   sessionId: z.string().min(1).nullable().optional(),
+  resolvedAt: z.string().datetime().nullable().optional(),
+  resolvedReason: SecurityFindingResolutionReasonSchema.nullable().optional(),
   firstSeenAt: z.string().datetime(),
   lastSeenAt: z.string().datetime(),
 });
 export type SecurityFinding = z.infer<typeof SecurityFindingSchema>;
 
 export const UpdateSecurityFindingStatusInputSchema = z.object({
-  status: z.enum(['open', 'ignored']),
+  status: z.enum(['open', 'ignored', 'resolved']),
 });
 export type UpdateSecurityFindingStatusInput = z.infer<
   typeof UpdateSecurityFindingStatusInputSchema

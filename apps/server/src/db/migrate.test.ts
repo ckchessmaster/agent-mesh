@@ -90,7 +90,10 @@ describe('Postgres SQL migration runner', () => {
       '0030_api_keys.sql',
       '0031_security_audits.sql',
       '0032_mcp_servers.sql',
+      '0033_security_finding_resolution.sql',
     ]);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "resolved_at"'))).toBe(true);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "resolved_reason"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "skill_packages"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "companion_files"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "install_command_windows"'))).toBe(true);
@@ -258,7 +261,10 @@ describe('Postgres SQL migration runner', () => {
       '0030_api_keys.sql',
       '0031_security_audits.sql',
       '0032_mcp_servers.sql',
+      '0033_security_finding_resolution.sql',
     ]);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "resolved_at"'))).toBe(true);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "resolved_reason"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "skill_packages"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "companion_files"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "install_command_windows"'))).toBe(true);

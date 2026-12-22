@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type {
   SecurityFinding,
   SecurityFindingCategory,
+  SecurityFindingResolutionReason,
   SecurityFindingSeverity,
   SecurityFindingStatus,
   SecurityScan,
@@ -9,7 +10,7 @@ import type {
   SecuritySummary,
   SecurityTriggerType,
 } from '@agentmesh/shared';
-import { and, desc, eq, inArray, ne } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, ne, or } from 'drizzle-orm';
 import type { Database } from '../db/index.js';
 import {
   securityFindings,
@@ -46,6 +47,11 @@ export interface ListSecurityFindingsFilter {
   status?: SecurityFindingStatus;
 }
 
+export interface UpdateSecurityFindingStatusOptions {
+  resolvedReason?: SecurityFindingResolutionReason | null;
+  clearSessionId?: boolean;
+}
+
 export interface SecurityAuditStore {
   createScan(input: CreateSecurityScanInput): Promise<SecurityScan>;
   updateScan(scanId: string, patch: UpdateSecurityScanInput): Promise<SecurityScan | null>;
@@ -74,12 +80,15 @@ export interface SecurityAuditStore {
     projectId: string,
     findingId: string,
     status: SecurityFindingStatus,
+    options?: UpdateSecurityFindingStatusOptions,
   ): Promise<SecurityFinding | null>;
   markFindingsInProgress(
     projectId: string,
     findingIds: string[],
     sessionId: string,
   ): Promise<void>;
+  listInProgressFindingsBySession(sessionId: string): Promise<SecurityFinding[]>;
+  releaseInProgressFindingsBySession(sessionId: string): Promise<number>;
   countOpenSummary(projectId: string): Promise<SecuritySummary>;
 }
 
@@ -122,6 +131,8 @@ function findingRowToDto(row: SecurityFindingRow): SecurityFinding {
     redactedSnippet: row.redactedSnippet ?? null,
     lastScanId: row.lastScanId ?? null,
     sessionId: row.sessionId ?? null,
+    resolvedAt: row.resolvedAt ? row.resolvedAt.toISOString() : null,
+    resolvedReason: row.resolvedReason ?? null,
     firstSeenAt: row.firstSeenAt.toISOString(),
     lastSeenAt: row.lastSeenAt.toISOString(),
   };
@@ -272,6 +283,9 @@ export class DrizzleSecurityAuditStore implements SecurityAuditStore {
             fixedVer: f.fixedVer,
             redactedSnippet: f.redactedSnippet,
             lastScanId: params.scanId,
+            ...(nextStatus === 'open'
+              ? { resolvedAt: null, resolvedReason: null }
+              : {}),
             lastSeenAt: now,
           },
         });
@@ -285,8 +299,11 @@ export class DrizzleSecurityAuditStore implements SecurityAuditStore {
   }): Promise<number> {
     const conditions = [
       eq(securityFindings.projectId, params.projectId),
-      eq(securityFindings.status, 'open'),
-      ne(securityFindings.lastScanId, params.currentScanId),
+      inArray(securityFindings.status, ['open', 'in_progress']),
+      or(
+        isNull(securityFindings.lastScanId),
+        ne(securityFindings.lastScanId, params.currentScanId),
+      )!,
     ];
     if (params.repoId) {
       conditions.push(eq(securityFindings.repoId, params.repoId));
@@ -294,7 +311,11 @@ export class DrizzleSecurityAuditStore implements SecurityAuditStore {
 
     const updated = await this.db
       .update(securityFindings)
-      .set({ status: 'resolved' })
+      .set({
+        status: 'resolved',
+        resolvedAt: new Date(),
+        resolvedReason: 'scan',
+      })
       .where(and(...conditions))
       .returning({ id: securityFindings.id });
     return updated.length;
@@ -354,10 +375,23 @@ export class DrizzleSecurityAuditStore implements SecurityAuditStore {
     projectId: string,
     findingId: string,
     status: SecurityFindingStatus,
+    options?: UpdateSecurityFindingStatusOptions,
   ): Promise<SecurityFinding | null> {
+    const set: Partial<typeof securityFindings.$inferInsert> = { status };
+    if (status === 'resolved') {
+      set.resolvedAt = new Date();
+      set.resolvedReason = options?.resolvedReason ?? 'manual';
+    } else {
+      set.resolvedAt = null;
+      set.resolvedReason = null;
+      if (status === 'open' && options?.clearSessionId) {
+        set.sessionId = null;
+      }
+    }
+
     const rows = await this.db
       .update(securityFindings)
-      .set({ status })
+      .set(set)
       .where(
         and(
           eq(securityFindings.projectId, projectId),
@@ -376,13 +410,50 @@ export class DrizzleSecurityAuditStore implements SecurityAuditStore {
     if (findingIds.length === 0) return;
     await this.db
       .update(securityFindings)
-      .set({ status: 'in_progress', sessionId })
+      .set({
+        status: 'in_progress',
+        sessionId,
+        resolvedAt: null,
+        resolvedReason: null,
+      })
       .where(
         and(
           eq(securityFindings.projectId, projectId),
           inArray(securityFindings.id, findingIds),
         ),
       );
+  }
+
+  async listInProgressFindingsBySession(sessionId: string): Promise<SecurityFinding[]> {
+    const rows = await this.db
+      .select()
+      .from(securityFindings)
+      .where(
+        and(
+          eq(securityFindings.sessionId, sessionId),
+          eq(securityFindings.status, 'in_progress'),
+        ),
+      );
+    return sortFindings(rows.map(findingRowToDto));
+  }
+
+  async releaseInProgressFindingsBySession(sessionId: string): Promise<number> {
+    const updated = await this.db
+      .update(securityFindings)
+      .set({
+        status: 'open',
+        sessionId: null,
+        resolvedAt: null,
+        resolvedReason: null,
+      })
+      .where(
+        and(
+          eq(securityFindings.sessionId, sessionId),
+          eq(securityFindings.status, 'in_progress'),
+        ),
+      )
+      .returning({ id: securityFindings.id });
+    return updated.length;
   }
 
   async countOpenSummary(projectId: string): Promise<SecuritySummary> {
@@ -504,6 +575,9 @@ export class InMemorySecurityAuditStore implements SecurityAuditStore {
           fixedVer: f.fixedVer,
           redactedSnippet: f.redactedSnippet,
           lastScanId: params.scanId,
+          ...(nextStatus === 'open'
+            ? { resolvedAt: null, resolvedReason: null }
+            : {}),
           lastSeenAt: now,
         });
       } else {
@@ -527,6 +601,8 @@ export class InMemorySecurityAuditStore implements SecurityAuditStore {
           redactedSnippet: f.redactedSnippet,
           lastScanId: params.scanId,
           sessionId: null,
+          resolvedAt: null,
+          resolvedReason: null,
           firstSeenAt: now,
           lastSeenAt: now,
         });
@@ -539,15 +615,21 @@ export class InMemorySecurityAuditStore implements SecurityAuditStore {
     repoId: string | null;
     currentScanId: string;
   }): Promise<number> {
+    const now = new Date().toISOString();
     let count = 0;
     for (const [id, f] of this.findings.entries()) {
       if (
         f.projectId === params.projectId &&
         (!params.repoId || f.repoId === params.repoId) &&
-        f.status === 'open' &&
+        (f.status === 'open' || f.status === 'in_progress') &&
         f.lastScanId !== params.currentScanId
       ) {
-        this.findings.set(id, { ...f, status: 'resolved' });
+        this.findings.set(id, {
+          ...f,
+          status: 'resolved',
+          resolvedAt: now,
+          resolvedReason: 'scan',
+        });
         count += 1;
       }
     }
@@ -592,10 +674,27 @@ export class InMemorySecurityAuditStore implements SecurityAuditStore {
     projectId: string,
     findingId: string,
     status: SecurityFindingStatus,
+    options?: UpdateSecurityFindingStatusOptions,
   ): Promise<SecurityFinding | null> {
     const f = this.findings.get(findingId);
     if (!f || f.projectId !== projectId) return null;
-    const updated = { ...f, status };
+    const updated: SecurityFinding =
+      status === 'resolved'
+        ? {
+            ...f,
+            status,
+            resolvedAt: new Date().toISOString(),
+            resolvedReason: options?.resolvedReason ?? 'manual',
+          }
+        : {
+            ...f,
+            status,
+            resolvedAt: null,
+            resolvedReason: null,
+            ...(status === 'open' && options?.clearSessionId
+              ? { sessionId: null }
+              : {}),
+          };
     this.findings.set(findingId, updated);
     return structuredClone(updated);
   }
@@ -608,9 +707,39 @@ export class InMemorySecurityAuditStore implements SecurityAuditStore {
     for (const id of findingIds) {
       const f = this.findings.get(id);
       if (f && f.projectId === projectId) {
-        this.findings.set(id, { ...f, status: 'in_progress', sessionId });
+        this.findings.set(id, {
+          ...f,
+          status: 'in_progress',
+          sessionId,
+          resolvedAt: null,
+          resolvedReason: null,
+        });
       }
     }
+  }
+
+  async listInProgressFindingsBySession(sessionId: string): Promise<SecurityFinding[]> {
+    const items = Array.from(this.findings.values()).filter(
+      (f) => f.sessionId === sessionId && f.status === 'in_progress',
+    );
+    return sortFindings(items).map((f) => structuredClone(f));
+  }
+
+  async releaseInProgressFindingsBySession(sessionId: string): Promise<number> {
+    let count = 0;
+    for (const [id, f] of this.findings.entries()) {
+      if (f.sessionId === sessionId && f.status === 'in_progress') {
+        this.findings.set(id, {
+          ...f,
+          status: 'open',
+          sessionId: null,
+          resolvedAt: null,
+          resolvedReason: null,
+        });
+        count += 1;
+      }
+    }
+    return count;
   }
 
   async countOpenSummary(projectId: string): Promise<SecuritySummary> {
