@@ -2171,9 +2171,8 @@ export class RunnerHub implements RunnerDispatcher {
           if (message.appliedVersions) {
             runner.info.authBundleVersions = message.appliedVersions;
           }
-          if (message.syncErrors) {
-            runner.info.authSyncErrors = message.syncErrors;
-          }
+          // Always overwrite (defaulting to `{}`) so cleared runner errors disappear from the UI.
+          runner.info.authSyncErrors = message.syncErrors ?? {};
         }
         if (message.requestId) {
           const pending = this.pendingAuthVaultSyncs.get(message.requestId);
@@ -4329,11 +4328,14 @@ export class RunnerHub implements RunnerDispatcher {
     ]);
     const authKeys = keysByRunner[runner.info.runnerId] ?? [];
     runner.info.authoritativeKeys = authKeys;
+    const hasCompanionBundles = bundles.some((bundle) => bundle.scopeType === 'companion');
     const upserts = bundles.filter((bundle) => {
       const key = formatAuthVaultBundleKey(bundle.scopeType, bundle.scopeKey, bundle.cliProfile);
       return runnerHashes[key] !== bundle.contentHash;
     });
-    if (upserts.length === 0 && authKeys.length === 0) return;
+    // Always notify connecting runners of `authoritativeKeys` (even `[]`) when
+    // companion bundles exist so non-authority peers with matching hashes stay passive.
+    if (upserts.length === 0 && authKeys.length === 0 && !hasCompanionBundles) return;
     this.sendToRunner(runner, {
       type: 'auth_vault_sync',
       upserts,

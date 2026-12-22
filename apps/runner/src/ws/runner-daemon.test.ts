@@ -2695,4 +2695,146 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
 
     await daemon.stop();
   });
+
+  it('keeps healthy non-authority runners passive when authoritativeKeys=[] and explicitly emits syncErrors={} when cleared', async () => {
+    const companionUuid = '77777777-8888-4999-aaaa-bbbbbbbbbbbb';
+    const stateDir = await fs.mkdtemp(path.join(testWorkspaceRoot, 'state-auth-'));
+    const config = loadRunnerConfig({
+      ...process.env,
+      RUNNER_ID: 'runner-non-authority',
+      RUNNER_SHARED_SECRET: 'secret',
+      SERVER_WS_URL: server.url,
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      STATE_ROOT: stateDir,
+      RUNNER_AUTH_SYNC: 'true',
+      RUNNER_ALLOW_DB_COMPANIONS: 'true',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      autoManageHarnesses: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+      authVaultMirrorOptions: {},
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest({
+      type: 'sync_companions',
+      companions: [
+        {
+          id: companionUuid,
+          name: 'AIP',
+          binary: 'aip',
+          installMethod: 'script',
+          authCheckCommand: ['aip', 'status'],
+          stateDirs: [],
+        },
+      ],
+    });
+    await vi.waitFor(() => {
+      expect(daemon!.resolveCompanionVaultKeys('aip')).toContain(companionUuid);
+    });
+
+    // Server elects another runner -> sends authoritativeKeys: []
+    server.sendToLatest({
+      type: 'auth_vault_sync',
+      requestId: 'req-auth-empty',
+      upserts: [],
+      deletes: [],
+      authoritativeKeys: [],
+    });
+    const emptyAck = await server.waitForMessage(
+      'auth_vault_sync_ack',
+      (m) => m.requestId === 'req-auth-empty',
+    );
+    expect(emptyAck.syncErrors).toEqual({});
+    expect(daemon.shouldProbeCompanionCommand('aip')).toBe(false);
+
+    // Server fails to apply a bad bundle (unsafe path) -> error recorded
+    server.sendToLatest({
+      type: 'auth_vault_sync',
+      requestId: 'req-auth-err',
+      upserts: [
+        {
+          scopeType: 'companion',
+          scopeKey: companionUuid,
+          cliProfile: '',
+          contentHash: 'hash-bad',
+          version: 1,
+          files: [],
+        },
+      ],
+      deletes: [],
+    });
+    await server.waitForMessage('auth_vault_sync_ack', (m) => m.requestId === 'req-auth-err');
+
+    // Now simulate a mirror failure by making an invalid target path via read-only / bad relativePath isn't allowed by schema;
+    // inject a failing apply error directly via a non-directory file at scopeDir parent, then recover.
+    const blockerPath = path.join(stateDir, 'auth-vault', 'companion', companionUuid, 'default');
+    await fs.rm(blockerPath, { recursive: true, force: true });
+    await fs.mkdir(path.dirname(blockerPath), { recursive: true });
+    await fs.writeFile(blockerPath, 'not-a-dir');
+
+    server.sendToLatest({
+      type: 'auth_vault_sync',
+      requestId: 'req-auth-fail',
+      upserts: [
+        {
+          scopeType: 'companion',
+          scopeKey: companionUuid,
+          cliProfile: '',
+          contentHash: 'hash-fail',
+          version: 2,
+          files: [
+            {
+              relativePath: '.config/aip/session.json',
+              contentBase64: Buffer.from('{"access":"v2"}').toString('base64'),
+            },
+          ],
+        },
+      ],
+      deletes: [],
+    });
+    const failAck = await server.waitForMessage(
+      'auth_vault_sync_ack',
+      (m) => m.requestId === 'req-auth-fail',
+    );
+    expect(failAck.syncErrors?.[`companion:${companionUuid}:`]).toBeTruthy();
+
+    // Remove blocker, re-sync -> syncErrors MUST explicitly be {} (not omitted)
+    await fs.rm(blockerPath, { force: true });
+    server.sendToLatest({
+      type: 'auth_vault_sync',
+      requestId: 'req-auth-recover',
+      upserts: [
+        {
+          scopeType: 'companion',
+          scopeKey: companionUuid,
+          cliProfile: '',
+          contentHash: 'hash-ok',
+          version: 3,
+          files: [
+            {
+              relativePath: '.config/aip/session.json',
+              contentBase64: Buffer.from('{"access":"v3"}').toString('base64'),
+            },
+          ],
+        },
+      ],
+      deletes: [],
+      authoritativeKeys: [`companion:${companionUuid}:`],
+    });
+    const recoverAck = await server.waitForMessage(
+      'auth_vault_sync_ack',
+      (m) => m.requestId === 'req-auth-recover',
+    );
+    expect(recoverAck.syncErrors).toEqual({});
+    expect(daemon.shouldProbeCompanionCommand('aip')).toBe(true);
+
+    await daemon.stop();
+  });
 });

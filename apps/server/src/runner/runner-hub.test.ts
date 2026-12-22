@@ -1458,7 +1458,14 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
   async function connectRawRunner(
     wsUrl: string,
     runnerId: string,
-    opts?: { activeTurnIds?: string[] },
+    opts?: {
+      activeTurnIds?: string[];
+      role?: 'pooled' | 'local';
+      platform?: string;
+      authSyncEnabled?: boolean;
+      authBundleHashes?: Record<string, string>;
+      authSyncErrors?: Record<string, string>;
+    },
   ) {
     const ws = new WebSocket(wsUrl, {
       headers: { Authorization: 'Bearer legacy-shared-secret' },
@@ -1476,10 +1483,13 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
         type: 'runner_hello',
         runnerId,
         hostname: runnerId,
-        platform: 'linux',
+        platform: opts?.platform ?? 'linux',
         version: '3.6.3',
-        role: 'pooled',
+        role: opts?.role ?? 'pooled',
         labels: [],
+        ...(opts?.authSyncEnabled !== undefined ? { authSyncEnabled: opts.authSyncEnabled } : {}),
+        ...(opts?.authBundleHashes !== undefined ? { authBundleHashes: opts.authBundleHashes } : {}),
+        ...(opts?.authSyncErrors !== undefined ? { authSyncErrors: opts.authSyncErrors } : {}),
         capabilities: [
           { harness: 'claude', available: true },
           { harness: 'codex', available: true },
@@ -1875,6 +1885,72 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
     expect(
       winRunner.received.filter((m) => m.type === 'auth_vault_sync' && m.upserts.length > 0).length,
     ).toBe(winPrevBeforeStale);
+  });
+
+  it('sends authoritativeKeys=[] on hello when companion hashes match and clears authSyncErrors on empty/omitted ack', async () => {
+    const vaultStore = new InMemoryCliAuthVaultStore();
+    const companionId = 'comp-aip-1';
+    const vaultKey = `companion:${companionId}:`;
+    await vaultStore.upsertBundle({
+      scopeType: 'companion',
+      scopeKey: companionId,
+      cliProfile: '',
+      contentHash: 'hash-aip-v1',
+      files: [{ relativePath: '.config/aip/session.json', contentBase64: 'e30=' }],
+    });
+
+    const { app, wsUrl } = await startHubApp();
+    app.ctx.runnerHub.setCliAuthVaultStore(vaultStore);
+
+    // Authority runner (pooled linux)
+    const authRunner = await connectRawRunner(wsUrl, 'aaa-pooled-linux', {
+      role: 'pooled',
+      platform: 'linux',
+      authSyncEnabled: true,
+      authBundleHashes: { [vaultKey]: 'hash-aip-v1' },
+    });
+    await waitForRunnerRegistered(app, 'aaa-pooled-linux');
+    await waitForReceived(
+      authRunner,
+      (m) =>
+        m.type === 'auth_vault_sync' &&
+        Array.isArray(m.authoritativeKeys) &&
+        m.authoritativeKeys.includes(vaultKey),
+    );
+
+    // Non-authority runner whose hashes ALREADY match and starts with a stale syncError
+    const peerRunner = await connectRawRunner(wsUrl, 'zzz-local-win', {
+      role: 'local',
+      platform: 'win32',
+      authSyncEnabled: true,
+      authBundleHashes: { [vaultKey]: 'hash-aip-v1' },
+      authSyncErrors: { [vaultKey]: 'EACCES: old mirror error' },
+    });
+    await waitForRunnerRegistered(app, 'zzz-local-win');
+    await waitForReceived(
+      peerRunner,
+      (m) =>
+        m.type === 'auth_vault_sync' &&
+        m.upserts.length === 0 &&
+        Array.isArray(m.authoritativeKeys) &&
+        m.authoritativeKeys.length === 0,
+    );
+    expect(
+      app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'zzz-local-win')?.authSyncErrors,
+    ).toEqual({ [vaultKey]: 'EACCES: old mirror error' });
+
+    // Ack omitting syncErrors (or sending {}) must wipe stale authSyncErrors on the server
+    peerRunner.send({
+      type: 'auth_vault_sync_ack',
+      runnerId: 'zzz-local-win',
+      appliedHashes: { [vaultKey]: 'hash-aip-v1' },
+      results: [],
+      timestamp: new Date().toISOString(),
+    });
+    await vi.waitFor(() => {
+      const info = app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'zzz-local-win');
+      expect(info?.authSyncErrors).toEqual({});
+    });
   });
 
   it('forwards POST /api/runners/:runnerId/clear-memory to runner and updates freeMemoryMb', async () => {

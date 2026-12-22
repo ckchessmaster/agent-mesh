@@ -962,19 +962,9 @@ export class RunnerDaemon {
       return keys.some((k) => cands.includes(k.trim().toLowerCase()));
     });
     if (matchingCompanions.length === 0) return true;
-    for (const c of matchingCompanions) {
-      const vaultKey = formatAuthVaultBundleKey('companion', c.id, '');
-      if (this.authoritativeVaultKeys.has(vaultKey)) {
-        return true;
-      }
-    }
-    // If no authority key is assigned for any matched companion yet (e.g. first login
-    // before a bundle exists in the vault), allow probing as usual.
-    const anyTracked = matchingCompanions.some((c) => {
-      const vaultKey = formatAuthVaultBundleKey('companion', c.id, '');
-      return this.lastAuthSyncErrors.has(vaultKey);
-    });
-    return this.authoritativeVaultKeys.size === 0 && !anyTracked ? true : false;
+    return matchingCompanions.some((c) =>
+      this.authoritativeVaultKeys!.has(formatAuthVaultBundleKey('companion', c.id, '')),
+    );
   }
 
   /**
@@ -1345,10 +1335,9 @@ export class RunnerDaemon {
           readAuthVaultVersions(this.config.stateRoot).catch(() => ({})),
         ])
       : [{}, {}];
-    const authSyncErrors =
-      this.config.authSyncEnabled && this.lastAuthSyncErrors.size > 0
-        ? Object.fromEntries(this.lastAuthSyncErrors.entries())
-        : undefined;
+    const authSyncErrors = this.config.authSyncEnabled
+      ? Object.fromEntries(this.lastAuthSyncErrors.entries())
+      : undefined;
     const [npxAvailable, trivyProbe] = await Promise.all([
       this.refreshNpxAvailable(true),
       this.refreshTrivyCapability(true, { allowAutoInstall: true }),
@@ -4001,17 +3990,14 @@ export class RunnerDaemon {
       readAuthVaultHashes(this.config.stateRoot).catch(() => ({})),
       readAuthVaultVersions(this.config.stateRoot).catch(() => ({})),
     ]);
-    const syncErrors =
-      this.lastAuthSyncErrors.size > 0
-        ? Object.fromEntries(this.lastAuthSyncErrors.entries())
-        : undefined;
+    const syncErrors = Object.fromEntries(this.lastAuthSyncErrors.entries());
     this.wsClient.send({
       type: 'auth_vault_sync_ack',
       runnerId: this.config.runnerId,
       ...(message.requestId ? { requestId: message.requestId } : {}),
       appliedHashes,
       appliedVersions,
-      ...(syncErrors ? { syncErrors } : {}),
+      syncErrors,
       results,
       timestamp: new Date().toISOString(),
     });
