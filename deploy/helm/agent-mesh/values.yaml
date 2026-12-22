@@ -139,6 +139,7 @@ runner:
     runAsUser: 1000
     runAsGroup: 1000
     fsGroup: 1000
+    fsGroupChangePolicy: OnRootMismatch
   securityContext:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
@@ -168,6 +169,7 @@ runner:
       runAsUser: 0
       runAsGroup: 0
       fsGroup: 1000
+      fsGroupChangePolicy: OnRootMismatch
     runnerSecurityContext:
       allowPrivilegeEscalation: false
       readOnlyRootFilesystem: false

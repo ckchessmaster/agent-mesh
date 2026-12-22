@@ -195,6 +195,71 @@ describe('installOrUpdateHarness', () => {
     expect(calls[0]!.args.at(-1)).toContain('https://antigravity.google/cli/install.ps1');
   });
 
+  it('updates existing agy via `agy update` (POSIX & Windows), stops on unreachable, and fails if fallback installer skips existing binary', async () => {
+    const winCalls: Array<{ cmd: string; args: readonly string[] }> = [];
+    const winOk = await installOrUpdateHarness({
+      harness: 'agy',
+      action: 'update',
+      existingBinaryPath: 'C:\\Users\\chris\\AppData\\Local\\agy\\bin\\agy.exe',
+      platform: 'win32',
+      homeDir: 'C:\\Users\\chris',
+      execFileImpl: async (cmd, args) => {
+        winCalls.push({ cmd, args });
+        return { exitCode: 0, stdout: 'Already up to date', stderr: '' };
+      },
+    });
+    expect(winOk.ok).toBe(true);
+    expect(winOk.upToDate).toBe(true);
+    expect(winOk.method).toBe('native');
+    expect(winCalls).toEqual([
+      { cmd: 'C:\\Users\\chris\\AppData\\Local\\agy\\bin\\agy.exe', args: ['update'] },
+    ]);
+
+    // POSIX `agy update` network failure must NOT fall back to install.sh
+    const netCalls: string[] = [];
+    const netRes = await installOrUpdateHarness({
+      harness: 'agy',
+      action: 'update',
+      existingBinaryPath: '/home/dev/.local/bin/agy',
+      platform: 'linux',
+      homeDir: '/home/dev',
+      execFileImpl: async (cmd) => {
+        netCalls.push(cmd);
+        return { exitCode: 1, stdout: '', stderr: 'ENOTFOUND antigravity.google' };
+      },
+    });
+    expect(netRes.ok).toBe(false);
+    expect(netRes.unreachable).toBe(true);
+    expect(netCalls).toEqual(['/home/dev/.local/bin/agy']);
+
+    // Non-network failure falls back to installer; if installer skips existing binary, report failure instead of false success
+    const fallbackCalls: string[] = [];
+    const skippedRes = await installOrUpdateHarness({
+      harness: 'agy',
+      action: 'update',
+      existingBinaryPath: 'C:\\Users\\chris\\AppData\\Local\\agy\\bin\\agy.exe',
+      platform: 'win32',
+      homeDir: 'C:\\Users\\chris',
+      execFileImpl: async (cmd) => {
+        fallbackCalls.push(cmd);
+        if (cmd.endsWith('agy.exe')) {
+          return { exitCode: 2, stdout: '', stderr: 'unknown subcommand: update' };
+        }
+        return {
+          exitCode: 0,
+          stdout: "Notice: 'agy.exe' is already installed at C:\\Users\\chris\\AppData\\Local\\agy\\bin\\agy.exe.",
+          stderr: '',
+        };
+      },
+    });
+    expect(skippedRes.ok).toBe(false);
+    expect(skippedRes.error).toContain('already present');
+    expect(fallbackCalls).toEqual([
+      'C:\\Users\\chris\\AppData\\Local\\agy\\bin\\agy.exe',
+      'powershell.exe',
+    ]);
+  });
+
   it('updates existing native claude via `claude update` and falls back to install.sh only on non-network failure', async () => {
     const calls: Array<{ cmd: string; args: readonly string[] }> = [];
     const okRes = await installOrUpdateHarness({

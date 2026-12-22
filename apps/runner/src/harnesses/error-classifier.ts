@@ -150,6 +150,8 @@ function extractHttpStatus(text: string): number | null {
   return null;
 }
 
+const CLI_USAGE_HEADER_RE = /^\s*(?:usage(?:\s+of\b|:)|available\s+(?:sub)?commands:|commands:)/i;
+
 function summarizeErrorMessage(input: ClassifyHarnessErrorInput): string {
   if (input.aborted) {
     if (typeof input.abortReason === 'string' && input.abortReason.trim()) {
@@ -166,6 +168,11 @@ function summarizeErrorMessage(input: ClassifyHarnessErrorInput): string {
   const stderrTrimmed = input.stderr.trim();
   if (stderrTrimmed) {
     const lines = stderrTrimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const usageIndex = lines.findIndex((l) => CLI_USAGE_HEADER_RE.test(l));
+    if (usageIndex >= 0) {
+      const start = usageIndex <= 3 ? 0 : Math.max(0, usageIndex - 2);
+      return lines.slice(start, start + 6).join('\n').slice(0, 600);
+    }
     return lines.slice(-6).join('\n').slice(0, 600);
   }
   const stdoutTrimmed = input.stdout.trim();

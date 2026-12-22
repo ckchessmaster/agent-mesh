@@ -2544,25 +2544,6 @@ export class SessionOrchestrator {
       let result: RunnerTurnResultMessage;
       const attemptStartMs = this.getNow().getTime();
 
-      this.deps.logger?.info(
-        {
-          event: 'turn_dispatch',
-          sessionId: session.id,
-          turnId: work.turnId,
-          providerId: provider.id,
-          providerName: provider.name,
-          harness: provider.harnessType,
-          model: effectiveModel,
-          tier: effectiveTier,
-          phase: session.phase,
-          baseUrl: effectiveBaseUrl,
-          resuming: Boolean(externalSessionId),
-          pinnedProvider: Boolean(selection.pinnedProvider),
-          failoverAttempt,
-        },
-        'turn_dispatch',
-      );
-
       const effectiveRequiredLabels = computeEffectiveRequiredLabels(project, session);
       const strataProxySecret =
         this.deps.strataProxyTokenSecret ?? this.deps.memoryTurnTokenSecret ?? null;
@@ -2685,6 +2666,26 @@ export class SessionOrchestrator {
             return 'cancelled';
           }
         }
+
+        this.deps.logger?.info(
+          {
+            event: 'turn_dispatch',
+            sessionId: session.id,
+            turnId: work.turnId,
+            runnerId: runnerLease?.runnerId ?? null,
+            providerId: provider.id,
+            providerName: provider.name,
+            harness: provider.harnessType,
+            model: effectiveModel,
+            tier: effectiveTier,
+            phase: session.phase,
+            baseUrl: effectiveBaseUrl,
+            resuming: Boolean(externalSessionId),
+            pinnedProvider: Boolean(selection.pinnedProvider),
+            failoverAttempt,
+          },
+          'turn_dispatch',
+        );
 
         try {
           result = await this.deps.runnerDispatcher.dispatchTurn(
@@ -3162,6 +3163,7 @@ export class SessionOrchestrator {
           event: 'turn_failed_attempt',
           sessionId: session.id,
           turnId: work.turnId,
+          runnerId: runnerLease?.runnerId ?? null,
           providerId: provider.id,
           providerName: provider.name,
           harness: provider.harnessType,
@@ -3282,6 +3284,7 @@ export class SessionOrchestrator {
           event: 'turn_unrecoverable_failure',
           sessionId: session.id,
           turnId: work.turnId,
+          runnerId: runnerLease?.runnerId ?? null,
           providerId: provider.id,
           providerName: provider.name,
           harness: provider.harnessType,
