@@ -3539,10 +3539,12 @@ process.exit(1);
       process.exit(1);
       `,
     );
+    const testBaseEnv: NodeJS.ProcessEnv = { ...process.env, HOME: fakeHome };
+    delete testBaseEnv.COPILOT_HOME;
     const executor = new HarnessTurnExecutor({
       stateRoot: stateDir,
       binaryOverrides: { copilot: stubCopilot },
-      baseEnv: { ...process.env, HOME: fakeHome },
+      baseEnv: testBaseEnv,
     });
     const res = await executor.executeTurn(
       makeTurnRequest(worktreeDir, {

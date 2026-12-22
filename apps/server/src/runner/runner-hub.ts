@@ -1034,7 +1034,7 @@ export class RunnerHub implements RunnerDispatcher {
   }
 
   /**
-   * Registers `/ws/runner` WebSocket endpoint, `GET /api/runners`, and `PUT /api/runners/:runnerId/accepting`.
+   * Registers `/ws/runner` WebSocket endpoint and `GET /api/runners`.
    */
   registerRoutes(app: FastifyInstance): void {
     app.get('/ws/runner', { websocket: true }, (socket, request) => {
