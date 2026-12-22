@@ -322,12 +322,16 @@ export class SecurityAuditService {
         ? `Fix ${findings[0]!.ruleId}: ${findings[0]!.title}`.slice(0, 80)
         : `Fix ${findings.length} ${firstCategory} security findings`.slice(0, 80);
 
+    // Vulnerability remediation starts in read-only Plan mode (grill_me) so the
+    // agent investigates and drafts a plan.md first. Implementation only begins
+    // after the user approves the plan ("Approve & Execute" flips the session to
+    // autopilot/implement with the plan artifact embedded).
     const { session } = await this.deps.orchestrator.createSession({
       projectId,
       repoId: firstRepoId,
       title,
-      mode: 'autopilot',
-      phase: 'implement',
+      mode: 'grill_me',
+      phase: 'grill_me',
       initialMessage: prompt,
       routingOverride: project.defaultRoutingPreset ?? undefined,
     });
@@ -349,8 +353,8 @@ export class SecurityAuditService {
 function buildRemediationPrompt(findings: SecurityFinding[]): string {
   const header =
     findings.length === 1
-      ? `Remediate the following security finding on a new branch, run the project's test suite, and stop for human PR review:`
-      : `Remediate the following ${findings.length} ${findings[0]!.category} security findings together on a single branch, run the project's test suite, and stop for human PR review:`;
+      ? `Draft a remediation plan for the following security finding. This is a read-only planning session: investigate and plan now; code changes happen only after the plan is approved:`
+      : `Draft a remediation plan for the following ${findings.length} ${findings[0]!.category} security findings together. This is a read-only planning session: investigate and plan now; code changes happen only after the plan is approved:`;
 
   const items = findings.map((f, idx) => {
     const lines = [
@@ -372,6 +376,6 @@ function buildRemediationPrompt(findings: SecurityFinding[]): string {
     '',
     ...items,
     '',
-    'After applying the fixes and verifying tests pass, summarize the changes made and do not auto-merge.',
+    'Investigate the affected code read-only (root cause, blast radius, candidate fix versions or approaches), then present the plan as a plan.md artifact covering: the concrete change per finding (files, packages, version bumps), validation steps (project tests plus a re-run security scan), and risks or trade-offs. Ask about unresolved choices (for example upgrade target or version pinning) before finalizing. Once approved, implementation runs the plan on a new branch, verifies tests, and stops for human PR review without auto-merging.',
   ].join('\n');
 }

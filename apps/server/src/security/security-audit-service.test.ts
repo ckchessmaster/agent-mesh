@@ -98,7 +98,7 @@ describe('SecurityAuditService', () => {
         projectId: project.id,
         repoId: input.repoId ?? null,
         title: input.title ?? 'Fix',
-        mode: 'autopilot',
+        mode: 'grill_me',
       },
     }));
 
@@ -147,7 +147,8 @@ describe('SecurityAuditService', () => {
       service.fixFindings(project.id, [repoAHigh.id, repoBHigh.id]),
     ).rejects.toThrow(/same repository/i);
 
-    // Single/same-repo fix creates autopilot session with project's defaultRoutingPreset
+    // Single/same-repo fix creates a read-only Plan (grill_me) session so the
+    // agent drafts plan.md first; implementation starts only after approval.
     const fixRes = await service.fixFindings(project.id, [repoBHigh.id]);
     expect(fixRes.session.id).toBe('sess-fix-1');
     expect(fixRes.findings[0]!.status).toBe('in_progress');
@@ -156,7 +157,9 @@ describe('SecurityAuditService', () => {
       expect.objectContaining({
         projectId: project.id,
         repoId: repoB.id,
-        mode: 'autopilot',
+        mode: 'grill_me',
+        phase: 'grill_me',
+        initialMessage: expect.stringContaining('Draft a remediation plan'),
         routingOverride: 'high',
       }),
     );
