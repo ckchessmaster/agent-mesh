@@ -117,6 +117,26 @@ done
 mkdir -p "${STATE_ROOT}/.local/bin"
 chmod 700 "${STATE_ROOT}/.local" 2>/dev/null || true
 
+# 1a. Harden credential-storage ancestor directories for the `aip` CLI.
+# Kubernetes mounts the emptyDir HOME (2777) and the PVC workspaces root (2775)
+# with permissive modes, and fsGroup + setgid inheritance leaves auth-vault
+# subdirectories at 2770. `aip` refuses to read or write credentials when ANY
+# ancestor of $XDG_CONFIG_HOME/aip is group- or world-writable without the
+# sticky bit ("aip: credential unsafe or unavailable storage"). Use `g-s`
+# explicitly: plain `chmod 0755` in GNU coreutils can preserve an existing
+# setgid bit on directories. Best-effort only, so a mount we do not own (local
+# or CI test mounts) never breaks startup. ${STATE_ROOT}/tailscale is
+# deliberately left untouched (it belongs to the tailscale sidecar).
+harden_credential_ancestors() {
+    chmod u=rwx,go=rx,g-s "$HOME_DIR" 2>/dev/null || true
+    chmod u=rwx,go=rx,g-s "$WORKSPACES_ROOT" 2>/dev/null || true
+    local vault_dir="${STATE_ROOT}/auth-vault"
+    if [[ -d "$vault_dir" ]]; then
+        find "$vault_dir" -type d -exec chmod u=rwx,go=,g-s {} + 2>/dev/null || true
+    fi
+}
+harden_credential_ancestors
+
 # 1b. Safe SQLite backup & startup corruption quarantine helpers.
 # Raw `cp -au` on live SQLite files + -wal/-shm sidecars produces torn snapshots on the PVC.
 backup_sqlite_file() {
