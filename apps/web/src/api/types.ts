@@ -616,6 +616,8 @@ export interface SecurityFindingDto {
   redactedSnippet: string | null;
   lastScanId: string | null;
   sessionId: string | null;
+  resolvedAt?: string | null;
+  resolvedReason?: 'scan' | 'manual' | null;
   firstSeenAt: string;
   lastSeenAt: string;
 }

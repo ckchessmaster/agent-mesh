@@ -213,4 +213,373 @@ describe('SecurityAuditService', () => {
     expect(scans).toHaveLength(1);
     expect(scans[0]!.triggerType).toBe('scheduled');
   });
+
+  it('auto-resolves in_progress findings on clean scan, preserves sessionId, and clears metadata on regression', async () => {
+    const patStore = new InMemoryGitHubPatStore(TEST_KEY);
+    const repoStore = new InMemoryRepoStore(TEST_KEY, patStore);
+    const projectStore = new InMemoryProjectStore(TEST_KEY);
+    const securityStore = new InMemorySecurityAuditStore();
+
+    const repo = await repoStore.create({
+      slug: 'org/app',
+      name: 'app',
+      cloneUrl: 'https://github.com/org/app.git',
+    });
+    const project = await projectStore.create({
+      name: 'App',
+      repoIds: [repo.id],
+    });
+
+    let round = 1;
+    const runnerHub = {
+      hasTrivyRunner: vi.fn(() => true),
+      requestSecurityScan: vi.fn(async (req: { scanId: string }) => {
+        const sarifJson =
+          round === 1
+            ? makeSarif([
+                { id: 'CVE-2025-1001', severity: 'CRITICAL', pkg: 'pkg-a' },
+                { id: 'CVE-2025-1002', severity: 'HIGH', pkg: 'pkg-b' },
+              ])
+            : round === 2
+              ? makeSarif([{ id: 'CVE-2025-1002', severity: 'HIGH', pkg: 'pkg-b' }])
+              : makeSarif([{ id: 'CVE-2025-1001', severity: 'CRITICAL', pkg: 'pkg-a' }]);
+        return {
+          type: 'security_scan_result' as const,
+          scanId: req.scanId,
+          runnerId: 'runner-1',
+          status: 'completed' as const,
+          sarifJson,
+        };
+      }),
+    };
+
+    const service = new SecurityAuditService({
+      securityStore,
+      projectStore,
+      repoStore,
+      runnerHub: runnerHub as never,
+      orchestrator: {
+        createSession: vi.fn(async () => ({
+          session: { id: 'sess-rem-1', projectId: project.id, repoId: repo.id, title: 'Fix' },
+        })),
+      } as never,
+    });
+
+    // Round 1: both findings open
+    await service.triggerProjectScan(project.id, 'manual', { awaitCompletion: true });
+    const f1 = (await securityStore.listFindingsByProject(project.id)).find(
+      (f) => f.ruleId === 'CVE-2025-1001',
+    )!;
+    const f2 = (await securityStore.listFindingsByProject(project.id)).find(
+      (f) => f.ruleId === 'CVE-2025-1002',
+    )!;
+
+    await service.fixFindings(project.id, [f1.id, f2.id]);
+
+    // Round 2: f1 gone -> resolved (scan) with sessionId kept; f2 still present -> stays in_progress
+    round = 2;
+    await service.triggerProjectScan(project.id, 'manual', { awaitCompletion: true });
+
+    const after2 = await securityStore.listFindingsByProject(project.id);
+    const f1After2 = after2.find((f) => f.id === f1.id)!;
+    const f2After2 = after2.find((f) => f.id === f2.id)!;
+    expect(f1After2.status).toBe('resolved');
+    expect(f1After2.resolvedReason).toBe('scan');
+    expect(f1After2.resolvedAt).toBeTruthy();
+    expect(f1After2.sessionId).toBe('sess-rem-1');
+    expect(f2After2.status).toBe('in_progress');
+    expect(f2After2.resolvedAt).toBeNull();
+    expect(f2After2.resolvedReason).toBeNull();
+
+    // Round 3: f1 reappears -> reopens to open and clears resolution metadata
+    round = 3;
+    await service.triggerProjectScan(project.id, 'manual', { awaitCompletion: true });
+    const f1After3 = (await securityStore.getFindingById(project.id, f1.id))!;
+    expect(f1After3.status).toBe('open');
+    expect(f1After3.resolvedAt).toBeNull();
+    expect(f1After3.resolvedReason).toBeNull();
+  });
+
+  it('auto-resolves findings whose lastScanId is null', async () => {
+    const securityStore = new InMemorySecurityAuditStore();
+    const scan1 = await securityStore.createScan({
+      projectId: 'proj-1',
+      repoId: 'repo-1',
+      triggerType: 'manual',
+      status: 'completed',
+    });
+    const scan2 = await securityStore.createScan({
+      projectId: 'proj-1',
+      repoId: 'repo-1',
+      triggerType: 'manual',
+      status: 'completed',
+    });
+    await securityStore.upsertParsedFindings({
+      projectId: 'proj-1',
+      repoId: 'repo-1',
+      scanId: scan1.id,
+      findings: [
+        {
+          fingerprint: 'fp-null-scan',
+          category: 'vuln',
+          severity: 'high',
+          ruleId: 'CVE-2025-9999',
+          title: 'Null scan test',
+          description: null,
+          filePath: 'package.json',
+          startLine: 1,
+          packageName: 'demo',
+          installedVer: '1.0.0',
+          fixedVer: '1.0.1',
+          redactedSnippet: null,
+        },
+      ],
+    });
+    const [finding] = await securityStore.listFindingsByProject('proj-1');
+    // Simulate ON DELETE SET NULL on last_scan_id
+    const internalFindings = (securityStore as unknown as {
+      findings: Map<string, { lastScanId: string | null }>;
+    }).findings;
+    internalFindings.get(finding!.id)!.lastScanId = null;
+
+    const resolvedCount = await securityStore.autoResolveMissingFindings({
+      projectId: 'proj-1',
+      repoId: 'repo-1',
+      currentScanId: scan2.id,
+    });
+    expect(resolvedCount).toBe(1);
+    const reloaded = await securityStore.getFindingById('proj-1', finding!.id);
+    expect(reloaded?.status).toBe('resolved');
+    expect(reloaded?.resolvedReason).toBe('scan');
+  });
+
+  it('supports manual resolved/reopen/ignore transitions and session-delete cleanup', async () => {
+    const { buildApp } = await import('../app.js');
+    const { loadConfig } = await import('../config.js');
+    const securityStore = new InMemorySecurityAuditStore();
+    const config = loadConfig({
+      NODE_ENV: 'test',
+      STATIC_API_KEY: 'test-api-key',
+      MASTER_ENCRYPTION_KEY: TEST_KEY.repeat(2),
+    });
+    const headers = { authorization: 'Bearer test-api-key' };
+    const app = await buildApp({ config, securityStore, startShipPoller: false });
+    await app.ready();
+
+    try {
+      const repo = await app.ctx.repoStore.create({
+        slug: 'org/sec-app',
+        name: 'sec-app',
+        cloneUrl: 'https://github.com/org/sec-app.git',
+      });
+      const project = await app.ctx.projectStore.create({
+        name: 'Sec Project',
+        repoIds: [repo.id],
+      });
+
+      const scan = await securityStore.createScan({
+        projectId: project.id,
+        repoId: repo.id,
+        triggerType: 'manual',
+        status: 'completed',
+      });
+      await securityStore.upsertParsedFindings({
+        projectId: project.id,
+        repoId: repo.id,
+        scanId: scan.id,
+        findings: [
+          {
+            fingerprint: 'fp-1',
+            category: 'vuln',
+            severity: 'high',
+            ruleId: 'CVE-1',
+            title: 'One',
+            description: null,
+            filePath: 'a.json',
+            startLine: 1,
+            packageName: 'a',
+            installedVer: '1.0.0',
+            fixedVer: '1.0.1',
+            redactedSnippet: null,
+          },
+          {
+            fingerprint: 'fp-2',
+            category: 'vuln',
+            severity: 'medium',
+            ruleId: 'CVE-2',
+            title: 'Two',
+            description: null,
+            filePath: 'b.json',
+            startLine: 2,
+            packageName: 'b',
+            installedVer: '1.0.0',
+            fixedVer: '1.0.1',
+            redactedSnippet: null,
+          },
+        ],
+      });
+      const all = await securityStore.listFindingsByProject(project.id);
+      const f1 = all.find((f) => f.ruleId === 'CVE-1')!;
+      const f2 = all.find((f) => f.ruleId === 'CVE-2')!;
+
+      const sess1 = await app.ctx.sessionStore.create({
+        projectId: project.id,
+        repoId: repo.id,
+        title: 'Fix 1',
+      });
+      await securityStore.markFindingsInProgress(project.id, [f1.id, f2.id], sess1.id);
+
+      // Manual resolve keeps sessionId and sets resolvedReason: 'manual'
+      const resolveRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/projects/${project.id}/security/findings/${f1.id}`,
+        headers,
+        payload: { status: 'resolved' },
+      });
+      expect(resolveRes.statusCode).toBe(200);
+      expect(resolveRes.json().finding).toMatchObject({
+        id: f1.id,
+        status: 'resolved',
+        resolvedReason: 'manual',
+        sessionId: sess1.id,
+      });
+      expect(resolveRes.json().finding.resolvedAt).toBeTruthy();
+
+      // Archiving the session must leave in_progress f2 untouched
+      const archRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/sessions/${sess1.id}`,
+        headers,
+        payload: { archivedAt: new Date().toISOString() },
+      });
+      expect(archRes.statusCode).toBe(200);
+      expect((await securityStore.getFindingById(project.id, f2.id))?.status).toBe(
+        'in_progress',
+      );
+
+      // Deleting the session resets in_progress f2 -> open (clears sessionId), leaves resolved f1 intact
+      const delRes = await app.inject({
+        method: 'DELETE',
+        url: `/api/sessions/${sess1.id}`,
+        headers,
+      });
+      expect(delRes.statusCode).toBe(204);
+      const f1AfterDel = await securityStore.getFindingById(project.id, f1.id);
+      const f2AfterDel = await securityStore.getFindingById(project.id, f2.id);
+      expect(f1AfterDel?.status).toBe('resolved');
+      expect(f1AfterDel?.resolvedReason).toBe('manual');
+      expect(f2AfterDel?.status).toBe('open');
+      expect(f2AfterDel?.sessionId).toBeNull();
+
+      // Manual reopen on resolved f1 clears sessionId + resolution metadata
+      const reopenRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/projects/${project.id}/security/findings/${f1.id}`,
+        headers,
+        payload: { status: 'open' },
+      });
+      expect(reopenRes.statusCode).toBe(200);
+      expect(reopenRes.json().finding).toMatchObject({
+        id: f1.id,
+        status: 'open',
+        sessionId: null,
+        resolvedAt: null,
+        resolvedReason: null,
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('triggerRescanForMergedSession skips unrelated/offline cases and auto-resolves linked findings when online', async () => {
+    const patStore = new InMemoryGitHubPatStore(TEST_KEY);
+    const repoStore = new InMemoryRepoStore(TEST_KEY, patStore);
+    const projectStore = new InMemoryProjectStore(TEST_KEY);
+    const securityStore = new InMemorySecurityAuditStore();
+
+    const repo = await repoStore.create({
+      slug: 'org/merged',
+      name: 'merged',
+      cloneUrl: 'https://github.com/org/merged.git',
+    });
+    const project = await projectStore.create({
+      name: 'Merged Project',
+      repoIds: [repo.id],
+    });
+
+    let trivyOnline = false;
+    const runnerHub = {
+      hasTrivyRunner: vi.fn(() => trivyOnline),
+      requestSecurityScan: vi.fn(async (req: { scanId: string }) => ({
+        type: 'security_scan_result' as const,
+        scanId: req.scanId,
+        runnerId: 'runner-1',
+        status: 'completed' as const,
+        sarifJson: makeSarif([]),
+      })),
+    };
+
+    const service = new SecurityAuditService({
+      securityStore,
+      projectStore,
+      repoStore,
+      runnerHub: runnerHub as never,
+      orchestrator: { createSession: vi.fn() } as never,
+    });
+
+    // No in_progress findings -> no-op
+    expect(
+      await service.triggerRescanForMergedSession('sess-none', { awaitCompletion: true }),
+    ).toEqual([]);
+    expect(runnerHub.requestSecurityScan).not.toHaveBeenCalled();
+
+    const initialScan = await securityStore.createScan({
+      projectId: project.id,
+      repoId: repo.id,
+      triggerType: 'manual',
+      status: 'completed',
+    });
+    await securityStore.upsertParsedFindings({
+      projectId: project.id,
+      repoId: repo.id,
+      scanId: initialScan.id,
+      findings: [
+        {
+          fingerprint: 'fp-merge-1',
+          category: 'vuln',
+          severity: 'high',
+          ruleId: 'CVE-MERGE-1',
+          title: 'Merged finding',
+          description: null,
+          filePath: 'package-lock.json',
+          startLine: 5,
+          packageName: 'axios',
+          installedVer: '1.0.0',
+          fixedVer: '1.1.0',
+          redactedSnippet: null,
+        },
+      ],
+    });
+    const [finding] = await securityStore.listFindingsByProject(project.id);
+    await securityStore.markFindingsInProgress(project.id, [finding!.id], 'sess-merge-1');
+
+    // No Trivy runner online -> graceful skip
+    expect(
+      await service.triggerRescanForMergedSession('sess-merge-1', { awaitCompletion: true }),
+    ).toEqual([]);
+    expect(runnerHub.requestSecurityScan).not.toHaveBeenCalled();
+
+    // Online -> runs single-repo scan and resolves finding
+    trivyOnline = true;
+    const scans = await service.triggerRescanForMergedSession('sess-merge-1', {
+      awaitCompletion: true,
+    });
+    expect(scans).toHaveLength(1);
+    expect(runnerHub.requestSecurityScan).toHaveBeenCalledTimes(1);
+
+    const updated = await securityStore.getFindingById(project.id, finding!.id);
+    expect(updated?.status).toBe('resolved');
+    expect(updated?.resolvedReason).toBe('scan');
+    expect(updated?.sessionId).toBe('sess-merge-1');
+  });
 });

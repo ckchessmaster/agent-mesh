@@ -73,6 +73,10 @@ export function registerSecurityRoutes(
         request.params.id,
         request.params.findingId,
         parsed.status,
+        {
+          resolvedReason: parsed.status === 'resolved' ? 'manual' : null,
+          clearSessionId: parsed.status === 'open',
+        },
       );
       if (!updated) {
         return reply

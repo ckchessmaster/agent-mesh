@@ -165,6 +165,69 @@ export class SecurityAuditService {
     return createdScans;
   }
 
+  async triggerRescanForMergedSession(
+    sessionId: string,
+    options?: { awaitCompletion?: boolean },
+  ): Promise<SecurityScan[]> {
+    const inProgress = await this.deps.securityStore.listInProgressFindingsBySession(sessionId);
+    if (inProgress.length === 0) return [];
+
+    const targets = new Map<string, { projectId: string; repoId: string }>();
+    for (const finding of inProgress) {
+      if (!finding.repoId) continue;
+      targets.set(`${finding.projectId}:${finding.repoId}`, {
+        projectId: finding.projectId,
+        repoId: finding.repoId,
+      });
+    }
+    if (targets.size === 0) return [];
+
+    const createdScans: SecurityScan[] = [];
+    const runPromises: Promise<void>[] = [];
+
+    for (const { projectId, repoId } of targets.values()) {
+      const project = await this.deps.projectStore.getById(projectId);
+      if (!project) continue;
+      if (!this.deps.runnerHub.hasTrivyRunner(project.requiredLabels)) {
+        this.deps.logger?.info?.(
+          `[security-audit] Skipping post-merge rescan for project ${projectId} repo ${repoId}: no online Trivy runner`,
+        );
+        continue;
+      }
+      const repo = await this.deps.repoStore.getById(repoId);
+      if (!repo) continue;
+
+      const scan = await this.deps.securityStore.createScan({
+        projectId,
+        repoId: repo.id,
+        triggerType: 'manual',
+        status: 'queued',
+      });
+      createdScans.push(scan);
+
+      const job = this.executeSingleRepoScan({
+        scanId: scan.id,
+        projectId,
+        repoId: repo.id,
+        cloneUrl: repo.cloneUrl,
+        baseBranch: repo.defaultBranch,
+        githubPat: await this.deps.repoStore.getDecryptedGithubPat(repo.id),
+        requiredLabels: project.requiredLabels,
+      }).catch((err) => {
+        this.deps.logger?.warn?.(
+          `[security-audit] Post-merge scan ${scan.id} failed unexpectedly: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+      runPromises.push(job);
+    }
+
+    if (options?.awaitCompletion) {
+      await Promise.all(runPromises);
+    }
+
+    return createdScans;
+  }
+
   private async executeSingleRepoScan(params: {
     scanId: string;
     projectId: string;

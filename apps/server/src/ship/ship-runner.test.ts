@@ -105,6 +105,7 @@ async function createTestHarness(options?: {
   maxBranchUpdateAttempts?: number;
   maxMergeDeferralMs?: number;
   branchUpdatePropagationGraceMs?: number;
+  onPrMerged?: (session: { id: string }, run: { id: string; mergedAt: string | null }) => Promise<void> | void;
 }): Promise<HarnessContext> {
   const encryptionKey = randomBytes(32);
   const repoStore = new InMemoryRepoStore(encryptionKey);
@@ -389,6 +390,7 @@ async function createTestHarness(options?: {
     ...(options?.branchUpdatePropagationGraceMs !== undefined
       ? { branchUpdatePropagationGraceMs: options.branchUpdatePropagationGraceMs }
       : {}),
+    ...(options?.onPrMerged ? { onPrMerged: options.onPrMerged } : {}),
     releaseLookupRetryDelayMs: options?.releaseLookupRetryDelayMs ?? 0,
     githubClientFactory: () => githubMock as unknown as GitHubClient,
   });
@@ -2725,5 +2727,57 @@ describe('ShipRunner durable state machine', () => {
 
     const messages = await h.sessionStore.listMessages(h.sessionId);
     expect(messages.at(-1)?.content).toContain('merged-only');
+  });
+
+  it('invokes onPrMerged once on first merge transition (including merge_and_release) and ignores hook errors', async () => {
+    const mergedCalls: Array<{ sessionId: string; runId: string; mergedAt: string | null }> = [];
+    const h = await createTestHarness({
+      onPrMerged: async (session, run) => {
+        mergedCalls.push({ sessionId: session.id, runId: run.id, mergedAt: run.mergedAt });
+        throw new Error('simulated scan trigger failure');
+      },
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'auto_merge' });
+    const merging = await h.shipRunner.tickRun(started);
+    const completed = await h.shipRunner.tickRun(merging);
+    expect(completed.status).toBe('completed');
+    expect(completed.mergedAt).toBeTruthy();
+    expect(mergedCalls).toHaveLength(1);
+    expect(mergedCalls[0]).toMatchObject({
+      sessionId: h.sessionId,
+      runId: completed.id,
+    });
+    expect(mergedCalls[0]!.mergedAt).toBeTruthy();
+
+    // Calling handleAlreadyMerged on a run that already has mergedAt should not fire again
+    const privateRunner = h.shipRunner as unknown as {
+      handleAlreadyMerged: (
+        run: typeof completed,
+        session: NonNullable<Awaited<ReturnType<typeof h.sessionStore.getById>>>,
+        repo: NonNullable<Awaited<ReturnType<typeof h.repoStore.getById>>>,
+        policy: ReturnType<typeof Object>,
+      ) => Promise<typeof completed>;
+    };
+    const session = (await h.sessionStore.getById(h.sessionId))!;
+    const repo = (await h.repoStore.getById(session.repoId!))!;
+    await privateRunner.handleAlreadyMerged(completed, session, repo, {
+      mode: 'auto_merge',
+    });
+    expect(mergedCalls).toHaveLength(1);
+
+    // merge_and_release path also fires onPrMerged on first merge
+    const relCalls: string[] = [];
+    const h2 = await createTestHarness({
+      onPrMerged: (s) => {
+        relCalls.push(s.id);
+      },
+    });
+    const started2 = await h2.shipRunner.startShip(h2.sessionId, { mode: 'merge_and_release' });
+    const merging2 = await h2.shipRunner.tickRun(started2);
+    const releasing2 = await h2.shipRunner.tickRun(merging2);
+    expect(releasing2.status).toBe('releasing');
+    expect(releasing2.mergedAt).toBeTruthy();
+    expect(relCalls).toEqual([h2.sessionId]);
   });
 });

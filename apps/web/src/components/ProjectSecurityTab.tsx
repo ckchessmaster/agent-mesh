@@ -61,6 +61,7 @@ export function ProjectSecurityTab({
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
   const [fixingIds, setFixingIds] = useState<Set<string>>(new Set());
+  const [updatingIds, setUpdatingIds] = useState<Set<string>>(new Set());
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
   const [expandedScanId, setExpandedScanId] = useState<string | null>(null);
@@ -127,8 +128,15 @@ export function ProjectSecurityTab({
     }
   };
 
-  const handleToggleIgnore = async (finding: SecurityFindingDto) => {
-    const nextStatus = finding.status === 'ignored' ? 'open' : 'ignored';
+  const handleUpdateStatus = async (
+    finding: SecurityFindingDto,
+    nextStatus: 'open' | 'ignored' | 'resolved',
+  ) => {
+    setUpdatingIds((prev) => {
+      const next = new Set(prev);
+      next.add(finding.id);
+      return next;
+    });
     setError(null);
     try {
       await apiClient.updateSecurityFindingStatus(projectId, finding.id, nextStatus);
@@ -140,6 +148,12 @@ export function ProjectSecurityTab({
       await fetchSecurity();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update finding');
+    } finally {
+      setUpdatingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(finding.id);
+        return next;
+      });
     }
   };
 
@@ -403,6 +417,7 @@ export function ProjectSecurityTab({
                 (selectedAnchor.repoId === (finding.repoId ?? null) &&
                   selectedAnchor.category === finding.category));
             const isFixingThis = fixingIds.has(finding.id);
+            const isUpdatingThis = updatingIds.has(finding.id);
 
             return (
               <div
@@ -463,11 +478,24 @@ export function ProjectSecurityTab({
                           {finding.fixedVer ? ` → ${finding.fixedVer}` : ''}
                         </span>
                       )}
+                      {finding.status === 'resolved' &&
+                        (finding.resolvedReason || finding.resolvedAt) && (
+                          <span className="text-emerald-700 dark:text-emerald-300">
+                            {finding.resolvedReason === 'scan'
+                              ? 'Resolved by scan'
+                              : finding.resolvedReason === 'manual'
+                                ? 'Resolved manually'
+                                : 'Resolved'}
+                            {finding.resolvedAt
+                              ? ` · ${formatRelativeTime(finding.resolvedAt)}`
+                              : ''}
+                          </span>
+                        )}
                     </div>
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                   {finding.sessionId && (
                     <button
                       type="button"
@@ -480,7 +508,7 @@ export function ProjectSecurityTab({
                   {finding.status === 'open' && (
                     <button
                       type="button"
-                      disabled={isFixingThis}
+                      disabled={isFixingThis || isUpdatingThis}
                       onClick={() => void handleFix([finding.id])}
                       className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
                     >
@@ -492,23 +520,39 @@ export function ProjectSecurityTab({
                       <span>Fix with Agent</span>
                     </button>
                   )}
-                  {(finding.status === 'open' || finding.status === 'ignored') && (
+                  {(finding.status === 'open' || finding.status === 'in_progress') && (
                     <button
                       type="button"
-                      onClick={() => void handleToggleIgnore(finding)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      disabled={isUpdatingThis}
+                      onClick={() => void handleUpdateStatus(finding, 'resolved')}
+                      className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
                     >
-                      {finding.status === 'ignored' ? (
-                        <>
-                          <RotateCcw className="h-3 w-3" />
-                          <span>Reopen</span>
-                        </>
-                      ) : (
-                        <>
-                          <EyeOff className="h-3 w-3" />
-                          <span>Ignore</span>
-                        </>
-                      )}
+                      <CheckCircle2 className="h-3 w-3" />
+                      <span>Mark Resolved</span>
+                    </button>
+                  )}
+                  {(finding.status === 'in_progress' ||
+                    finding.status === 'ignored' ||
+                    finding.status === 'resolved') && (
+                    <button
+                      type="button"
+                      disabled={isUpdatingThis}
+                      onClick={() => void handleUpdateStatus(finding, 'open')}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>Reopen</span>
+                    </button>
+                  )}
+                  {(finding.status === 'open' || finding.status === 'in_progress') && (
+                    <button
+                      type="button"
+                      disabled={isUpdatingThis}
+                      onClick={() => void handleUpdateStatus(finding, 'ignored')}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                    >
+                      <EyeOff className="h-3 w-3" />
+                      <span>Ignore</span>
                     </button>
                   )}
                 </div>

@@ -377,7 +377,7 @@ export class ApiClient {
   async updateSecurityFindingStatus(
     projectId: string,
     findingId: string,
-    status: 'open' | 'ignored',
+    status: 'open' | 'ignored' | 'resolved',
   ): Promise<SecurityFindingDto> {
     const res = await this.request<{ finding: SecurityFindingDto }>(
       `/api/projects/${encodeURIComponent(projectId)}/security/findings/${encodeURIComponent(findingId)}`,

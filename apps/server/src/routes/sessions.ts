@@ -28,6 +28,7 @@ import {
 } from '../sessions/session-orchestrator.js';
 import type { SessionOrchestrator } from '../sessions/session-orchestrator.js';
 import type { SessionStore } from '../sessions/session-store.js';
+import type { SecurityAuditStore } from '../security/security-audit-store.js';
 
 const CreateSessionBodySchema = z.object({
   projectId: z.string().min(1).nullable().optional(),
@@ -143,6 +144,11 @@ export interface SessionRoutesDeps {
   eventBus: SessionEventBus;
   sseHeartbeatMs?: number;
   /**
+   * Used to reopen orphaned `in_progress` security findings when a linked
+   * remediation session is deleted.
+   */
+  securityStore?: SecurityAuditStore;
+  /**
    * Used to tear down persistent Playwright browsers when a computer-use
    * session is archived or deleted, and for the manual close-browser endpoint.
    */
@@ -252,6 +258,13 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
     const deleted = await deps.sessionStore.delete(request.params.id);
     if (!deleted) {
       return reply.code(404).send({ error: 'not_found', message: 'Session not found' });
+    }
+    if (deps.securityStore) {
+      try {
+        await deps.securityStore.releaseInProgressFindingsBySession(request.params.id);
+      } catch {
+        // Best-effort cleanup; session deletion already succeeded.
+      }
     }
     closeSessionBrowser(request.params.id);
     return reply.code(204).send();

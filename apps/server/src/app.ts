@@ -541,6 +541,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       : new InMemoryMcpServerStore(config.masterEncryptionKey));
 
   let shipRunnerRef: ShipRunner | undefined = deps.shipRunner;
+  let securityServiceRef: SecurityAuditService | undefined = deps.securityService;
   const resolvedRunnerDispatcher = deps.runnerDispatcher ?? runnerHub;
 
   const providerConcurrency =
@@ -591,6 +592,13 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       sessionOrchestrator,
       eventBus: sessionEventBus,
       webPushService,
+      onPrMerged: (session) => {
+        void securityServiceRef?.triggerRescanForMergedSession(session.id).catch((err) => {
+          app.log.warn(
+            `[security-audit] Post-merge rescan failed for session ${session.id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      },
       now: deps.now,
     });
   shipRunnerRef = shipRunner;
@@ -632,6 +640,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       orchestrator: sessionOrchestrator,
       logger: app.log,
     });
+  securityServiceRef = securityService;
 
   const ctx: AppContext = {
     config,
@@ -828,6 +837,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     orchestrator: sessionOrchestrator,
     eventBus: sessionEventBus,
     sseHeartbeatMs: deps.sseHeartbeatMs,
+    securityStore,
     runnerHub,
   });
   registerShipRoutes(app, {
