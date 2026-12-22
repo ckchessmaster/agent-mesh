@@ -27,10 +27,27 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if .Values.runner.tailscale.enabled }}
+      # Tailscale split-DNS mode: ensure_tailscale_dns() runs dnsmasq (--user=root,
+      # port 53) and rewrites /etc/resolv.conf, so the runner pod must stay UID 0
+      # with a writable rootfs. See runner.tailscale.runnerPodSecurityContext.
+      securityContext:
+        {{- toYaml .Values.runner.tailscale.runnerPodSecurityContext | nindent 8 }}
+      {{- else }}
+      securityContext:
+        {{- toYaml .Values.runner.podSecurityContext | nindent 8 }}
+      {{- end }}
       containers:
         - name: runner
           image: "{{ .Values.runner.image.repository }}:{{ .Values.runner.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.runner.image.pullPolicy }}
+          {{- if .Values.runner.tailscale.enabled }}
+          securityContext:
+            {{- toYaml .Values.runner.tailscale.runnerSecurityContext | nindent 12 }}
+          {{- else }}
+          securityContext:
+            {{- toYaml .Values.runner.securityContext | nindent 12 }}
+          {{- end }}
           env:
             - name: SERVER_WS_URL
               value: "ws://{{ include "agent-mesh.serverServiceName" . }}:{{ .Values.server.port }}/ws/runner"
@@ -40,6 +57,31 @@ spec:
               value: "/workspaces"
             - name: STATE_ROOT
               value: "/workspaces/.state"
+            # Read-only rootfs support: point HOME, temp dirs, and tool caches at
+            # the writable emptyDir (/tmp, /home/node) and PVC (/workspaces/.state)
+            # mounts rendered below. Also baked into the runner image ENV.
+            - name: HOME
+              value: "/home/node"
+            - name: TMPDIR
+              value: "/tmp"
+            - name: npm_config_prefix
+              value: "/workspaces/.state/.npm-global"
+            - name: npm_config_cache
+              value: "/tmp/npm-cache"
+            - name: UV_CACHE_DIR
+              value: "/tmp/uv-cache"
+            - name: GOPATH
+              value: "/tmp/go"
+            - name: GOMODCACHE
+              value: "/tmp/go/pkg/mod"
+            - name: DOTNET_CLI_HOME
+              value: "/home/node"
+            - name: XDG_CACHE_HOME
+              value: "/home/node/.cache"
+            - name: XDG_CONFIG_HOME
+              value: "/home/node/.config"
+            - name: XDG_DATA_HOME
+              value: "/home/node/.local/share"
             - name: MAX_CONCURRENT_TURNS
               value: {{ .Values.runner.maxConcurrentTurns | quote }}
             - name: WORKTREE_TTL_HOURS
@@ -117,6 +159,12 @@ spec:
           volumeMounts:
             - name: workspaces
               mountPath: /workspaces
+            - name: tmp
+              mountPath: /tmp
+            - name: runner-home
+              mountPath: /home/node
+            - name: dshm
+              mountPath: /dev/shm
           resources:
             {{- toYaml .Values.runner.resources | nindent 12 }}
         {{- if .Values.runner.tailscale.enabled }}
@@ -176,6 +224,14 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        - name: tmp
+          emptyDir: {}
+        - name: runner-home
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 256Mi
         {{- if and .Values.runner.tailscale.enabled (not .Values.runner.storage.enabled) }}
         - name: tailscale-state
           emptyDir: {}

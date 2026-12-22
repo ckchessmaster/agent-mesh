@@ -1,7 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="/root/.local/bin:/usr/local/bin:${PATH}"
+# The runner image runs as the unprivileged `node` user (1000:1000) with
+# HOME=/home/node backed by a writable emptyDir in Kubernetes. Never hardcode
+# /root here: the same script also runs as UID 0 in the Tailscale split-DNS
+# mode, where HOME stays /home/node but every path must resolve via $HOME.
+HOME_DIR="${HOME:-/home/node}"
+export HOME="$HOME_DIR"
+
+WORKSPACES_ROOT="${WORKSPACES_ROOT:-/workspaces}"
+STATE_ROOT="${STATE_ROOT:-${WORKSPACES_ROOT}/.state}"
+export WORKSPACES_ROOT STATE_ROOT
+
+# Persistent npm global prefix on the PVC so `npm install -g` harness updates
+# survive pod restarts and never need a writable /usr/local (read-only rootfs).
+npm_config_prefix="${npm_config_prefix:-${STATE_ROOT}/.npm-global}"
+export npm_config_prefix
+
+export PATH="${npm_config_prefix}/bin:${HOME_DIR}/.local/bin:/usr/local/bin:${PATH}"
 export REMOTE_CONTAINERS="${REMOTE_CONTAINERS:-true}"
 
 # Allow direct shell execution when invoked with bash or sh (e.g. debugging)
@@ -9,11 +25,18 @@ if [[ "${1:-}" = "bash" || "${1:-}" = "sh" || "${1:-}" = "/bin/bash" || "${1:-}"
     exec "$@"
 fi
 
-WORKSPACES_ROOT="${WORKSPACES_ROOT:-/workspaces}"
-STATE_ROOT="${STATE_ROOT:-${WORKSPACES_ROOT}/.state}"
-export WORKSPACES_ROOT STATE_ROOT
-
-mkdir -p "$WORKSPACES_ROOT" "$STATE_ROOT"
+# Kubernetes mounts empty emptyDirs at /home/node (and the rootfs is read-only),
+# so recreate the home scaffolding and npm global prefix at every startup.
+mkdir -p \
+    "$WORKSPACES_ROOT" \
+    "$STATE_ROOT" \
+    "${npm_config_prefix}/bin" \
+    "${npm_config_prefix}/lib/node_modules" \
+    "${HOME_DIR}/.cache" \
+    "${HOME_DIR}/.config" \
+    "${HOME_DIR}/.local/bin" \
+    "${HOME_DIR}/.local/share" \
+    "${HOME_DIR}/.agentmesh"
 cd "$WORKSPACES_ROOT"
 git config --global --add safe.directory '*' 2>/dev/null || true
 
@@ -238,15 +261,15 @@ PY
 # so startup state restore skips them and never copies hundreds of MB of session history.
 log_step "Linking persistent session directories onto ${STATE_ROOT}..."
 report_startup_stage "linking_state" "Linking persistent session directories" 20
-mkdir -p /root/.agentmesh /root/.local/bin
-chmod 700 /root/.agentmesh 2>/dev/null || true
+mkdir -p "${HOME_DIR}/.agentmesh" "${HOME_DIR}/.local/bin"
+chmod 700 "${HOME_DIR}/.agentmesh" 2>/dev/null || true
 
 for d in "${STATE_DIRS[@]}"; do
-    if [[ -L "/root/${d}" ]]; then
-        rm -f "/root/${d}"
+    if [[ -L "${HOME_DIR}/${d}" ]]; then
+        rm -f "${HOME_DIR}/${d}"
     fi
-    mkdir -p "/root/${d}"
-    chmod 700 "/root/${d}" 2>/dev/null || true
+    mkdir -p "${HOME_DIR}/${d}"
+    chmod 700 "${HOME_DIR}/${d}" 2>/dev/null || true
 done
 
 link_persistent_subdir() {
@@ -270,13 +293,13 @@ link_persistent_subdir() {
     ln -s "$dst_dir" "$src_dir"
 }
 
-link_persistent_subdir /root/.gemini/antigravity-cli/conversations "${STATE_ROOT}/.gemini/antigravity-cli/conversations"
-link_persistent_subdir /root/.gemini/antigravity-cli/brain "${STATE_ROOT}/.gemini/antigravity-cli/brain"
-link_persistent_subdir /root/.gemini/antigravity-cli/implicit "${STATE_ROOT}/.gemini/antigravity-cli/implicit"
-link_persistent_subdir /root/.gemini/antigravity-cli/annotations "${STATE_ROOT}/.gemini/antigravity-cli/annotations"
-link_persistent_subdir /root/.claude/projects "${STATE_ROOT}/.claude/projects"
-link_persistent_subdir /root/.codex/sessions "${STATE_ROOT}/.codex/sessions"
-link_persistent_subdir /root/.copilot/session-state "${STATE_ROOT}/.copilot/session-state"
+link_persistent_subdir "${HOME_DIR}/.gemini/antigravity-cli/conversations" "${STATE_ROOT}/.gemini/antigravity-cli/conversations"
+link_persistent_subdir "${HOME_DIR}/.gemini/antigravity-cli/brain" "${STATE_ROOT}/.gemini/antigravity-cli/brain"
+link_persistent_subdir "${HOME_DIR}/.gemini/antigravity-cli/implicit" "${STATE_ROOT}/.gemini/antigravity-cli/implicit"
+link_persistent_subdir "${HOME_DIR}/.gemini/antigravity-cli/annotations" "${STATE_ROOT}/.gemini/antigravity-cli/annotations"
+link_persistent_subdir "${HOME_DIR}/.claude/projects" "${STATE_ROOT}/.claude/projects"
+link_persistent_subdir "${HOME_DIR}/.codex/sessions" "${STATE_ROOT}/.codex/sessions"
+link_persistent_subdir "${HOME_DIR}/.copilot/session-state" "${STATE_ROOT}/.copilot/session-state"
 
 # 2b. Fast single-pass restore of small CLI auth/config files (skipping symlinked session
 # subdirs and ephemeral bloat directories such as tmp/.tmp/logs/crashes/cache/corrupt-backups).
@@ -285,7 +308,7 @@ report_startup_stage "restoring_state" "Restoring CLI auth and config files" 45
 
 restore_runner_state() {
     if command -v python3 >/dev/null 2>&1; then
-        python3 - "$STATE_ROOT" "/root" "${STATE_DIRS[@]}" <<'PY' || true
+        python3 - "$STATE_ROOT" "$HOME_DIR" "${STATE_DIRS[@]}" <<'PY' || true
 import os
 import shutil
 import sys
@@ -362,12 +385,12 @@ PY
     else
         for d in "${STATE_DIRS[@]}"; do
             if [[ -d "${STATE_ROOT}/${d}" ]]; then
-                cp -a "${STATE_ROOT}/${d}/." "/root/${d}/" 2>/dev/null || true
+                cp -a "${STATE_ROOT}/${d}/." "${HOME_DIR}/${d}/" 2>/dev/null || true
             fi
         done
         if [[ -d "${STATE_ROOT}/.local/bin" ]]; then
-            cp -a "${STATE_ROOT}/.local/bin/." /root/.local/bin/ 2>/dev/null || true
-            chmod 755 /root/.local/bin/* 2>/dev/null || true
+            cp -a "${STATE_ROOT}/.local/bin/." "${HOME_DIR}/.local/bin/" 2>/dev/null || true
+            chmod 755 "${HOME_DIR}/.local/bin/"* 2>/dev/null || true
         fi
     fi
 }
@@ -375,28 +398,28 @@ PY
 restore_runner_state
 
 for d in "${STATE_DIRS[@]}"; do
-    quarantine_corrupt_sqlite_dbs "/root/${d}" "${STATE_ROOT}/${d}" || true
+    quarantine_corrupt_sqlite_dbs "${HOME_DIR}/${d}" "${STATE_ROOT}/${d}" || true
 done
 
 # 3. Seed Google AI Pro (agy) OAuth token if mounted or provided via environment
-if [[ -f /etc/agentmesh-creds/antigravity-oauth-token && ! -s /root/.gemini/antigravity-cli/antigravity-oauth-token ]]; then
-    mkdir -p /root/.gemini/antigravity-cli
-    cp /etc/agentmesh-creds/antigravity-oauth-token /root/.gemini/antigravity-cli/antigravity-oauth-token
-    chmod 600 /root/.gemini/antigravity-cli/antigravity-oauth-token
-elif [[ -n "${ANTIGRAVITY_OAUTH_TOKEN:-}" && ! -s /root/.gemini/antigravity-cli/antigravity-oauth-token ]]; then
-    mkdir -p /root/.gemini/antigravity-cli
-    printf '%s\n' "$ANTIGRAVITY_OAUTH_TOKEN" > /root/.gemini/antigravity-cli/antigravity-oauth-token
-    chmod 600 /root/.gemini/antigravity-cli/antigravity-oauth-token
+if [[ -f /etc/agentmesh-creds/antigravity-oauth-token && ! -s "${HOME_DIR}/.gemini/antigravity-cli/antigravity-oauth-token" ]]; then
+    mkdir -p "${HOME_DIR}/.gemini/antigravity-cli"
+    cp /etc/agentmesh-creds/antigravity-oauth-token "${HOME_DIR}/.gemini/antigravity-cli/antigravity-oauth-token"
+    chmod 600 "${HOME_DIR}/.gemini/antigravity-cli/antigravity-oauth-token"
+elif [[ -n "${ANTIGRAVITY_OAUTH_TOKEN:-}" && ! -s "${HOME_DIR}/.gemini/antigravity-cli/antigravity-oauth-token" ]]; then
+    mkdir -p "${HOME_DIR}/.gemini/antigravity-cli"
+    printf '%s\n' "$ANTIGRAVITY_OAUTH_TOKEN" > "${HOME_DIR}/.gemini/antigravity-cli/antigravity-oauth-token"
+    chmod 600 "${HOME_DIR}/.gemini/antigravity-cli/antigravity-oauth-token"
 fi
 
 # 4. Configure GitHub PAT for git & gh CLI (strictly separate from Copilot OAuth!)
 RUNNER_GH_TOKEN="${AGENTMESH_GITHUB_TOKEN:-${GH_TOKEN:-${GITHUB_TOKEN:-}}}"
 if [[ -n "$RUNNER_GH_TOKEN" ]]; then
     export AGENTMESH_GITHUB_TOKEN="$RUNNER_GH_TOKEN"
-    mkdir -p /root/.agentmesh /root/.config/gh
-    printf '%s\n' "$RUNNER_GH_TOKEN" > /root/.agentmesh/github-pat
-    chmod 600 /root/.agentmesh/github-pat
-    cat <<EOF > /root/.config/gh/hosts.yml
+    mkdir -p "${HOME_DIR}/.agentmesh" "${HOME_DIR}/.config/gh"
+    printf '%s\n' "$RUNNER_GH_TOKEN" > "${HOME_DIR}/.agentmesh/github-pat"
+    chmod 600 "${HOME_DIR}/.agentmesh/github-pat"
+    cat <<EOF > "${HOME_DIR}/.config/gh/hosts.yml"
 github.com:
     users:
         git:
@@ -405,7 +428,7 @@ github.com:
     user: git
     git_protocol: https
 EOF
-    chmod 600 /root/.config/gh/hosts.yml
+    chmod 600 "${HOME_DIR}/.config/gh/hosts.yml"
     env -u GITHUB_TOKEN -u GH_TOKEN gh auth setup-git 2>/dev/null || gh auth setup-git 2>/dev/null || true
 fi
 
@@ -419,7 +442,7 @@ fi
 
 # Ensure storeTokenPlaintext: true in ~/.copilot/settings.json (headless container has no OS keyring).
 # Deliberately never rewrites ~/.copilot/config.json (owned by Copilot CLI native OAuth login).
-for cp_settings in /root/.copilot/settings.json "${STATE_ROOT}/.copilot/settings.json"; do
+for cp_settings in "${HOME_DIR}/.copilot/settings.json" "${STATE_ROOT}/.copilot/settings.json"; do
     mkdir -p "$(dirname "$cp_settings")"
     if [[ -s "$cp_settings" ]] && command -v jq >/dev/null 2>&1; then
         tmp_set="${cp_settings}.tmp.$$"
@@ -442,10 +465,10 @@ if [[ -n "${GIT_AUTHOR_EMAIL:-}" ]]; then
     git config --global user.email "$GIT_AUTHOR_EMAIL" 2>/dev/null || true
 fi
 
-# 6. Helper to incrementally sync /root CLI auth state back to persistent $STATE_ROOT
+# 6. Helper to incrementally sync $HOME_DIR CLI auth state back to persistent $STATE_ROOT
 sync_runner_state() {
     if command -v python3 >/dev/null 2>&1; then
-        python3 - "/root" "$STATE_ROOT" "${STATE_DIRS[@]}" <<'PY' || true
+        python3 - "$HOME_DIR" "$STATE_ROOT" "${STATE_DIRS[@]}" <<'PY' || true
 import os
 import shutil
 import sqlite3
@@ -578,7 +601,7 @@ PY
 
     for d in .config .aip .claude .copilot .codex; do
         mkdir -p "${STATE_ROOT}/${d}"
-        cp -au "/root/${d}/." "${STATE_ROOT}/${d}/" 2>/dev/null || true
+        cp -au "${HOME_DIR}/${d}/." "${STATE_ROOT}/${d}/" 2>/dev/null || true
     done
     chmod 700 "$STATE_ROOT" 2>/dev/null || true
 }
@@ -806,23 +829,23 @@ if [[ "${SIDECAR_ENABLED:-false}" = "true" ]]; then
 fi
 
 # 8. Configure interactive ~/.bashrc for safe `kubectl exec` logins (e.g. `copilot login`)
-touch /root/.bashrc
-sed -i '/^export COPILOT_GITHUB_TOKEN=/d;/^export AGENTMESH_GITHUB_TOKEN=/d;/^export GH_TOKEN=/d;/^export GITHUB_TOKEN=/d' /root/.bashrc 2>/dev/null || true
+touch "${HOME_DIR}/.bashrc"
+sed -i '/^export COPILOT_GITHUB_TOKEN=/d;/^export AGENTMESH_GITHUB_TOKEN=/d;/^export GH_TOKEN=/d;/^export GITHUB_TOKEN=/d' "${HOME_DIR}/.bashrc" 2>/dev/null || true
 
-if ! grep -q '/root/.local/bin' /root/.bashrc 2>/dev/null; then
-    echo 'export PATH="/root/.local/bin:/usr/local/bin:$PATH"' >> /root/.bashrc
+if ! grep -qF "${npm_config_prefix}/bin" "${HOME_DIR}/.bashrc" 2>/dev/null; then
+    echo "export PATH=\"${npm_config_prefix}/bin:${HOME_DIR}/.local/bin:/usr/local/bin:\$PATH\"" >> "${HOME_DIR}/.bashrc"
 fi
-if ! grep -q 'REMOTE_CONTAINERS' /root/.bashrc 2>/dev/null; then
-    echo 'export REMOTE_CONTAINERS="true"' >> /root/.bashrc
+if ! grep -q 'REMOTE_CONTAINERS' "${HOME_DIR}/.bashrc" 2>/dev/null; then
+    echo 'export REMOTE_CONTAINERS="true"' >> "${HOME_DIR}/.bashrc"
 fi
 if [[ -n "${COPILOT_GITHUB_TOKEN:-}" ]]; then
-    echo "export COPILOT_GITHUB_TOKEN=\"${COPILOT_GITHUB_TOKEN}\"" >> /root/.bashrc
+    echo "export COPILOT_GITHUB_TOKEN=\"${COPILOT_GITHUB_TOKEN}\"" >> "${HOME_DIR}/.bashrc"
 fi
 if [[ -n "${AGENTMESH_GITHUB_TOKEN:-}" ]]; then
-    echo "export AGENTMESH_GITHUB_TOKEN=\"${AGENTMESH_GITHUB_TOKEN}\"" >> /root/.bashrc
+    echo "export AGENTMESH_GITHUB_TOKEN=\"${AGENTMESH_GITHUB_TOKEN}\"" >> "${HOME_DIR}/.bashrc"
 fi
-if ! grep -q '# agentmesh-v3-copilot-wrapper' /root/.bashrc 2>/dev/null; then
-    cat <<'EOF' >> /root/.bashrc
+if ! grep -q '# agentmesh-v3-copilot-wrapper' "${HOME_DIR}/.bashrc" 2>/dev/null; then
+    cat <<'EOF' >> "${HOME_DIR}/.bashrc"
 # agentmesh-v3-copilot-wrapper
 copilot() {
     if [ "${1:-}" = "login" ]; then
