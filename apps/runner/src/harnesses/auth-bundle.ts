@@ -292,9 +292,10 @@ async function mirrorCompanionAipFiles(
 
   if (platform === 'win32') {
     const tightened = await tightenWin32DirAcl(targetDir, { platform, execFn });
-    if (!tightened) {
-      // Surface ACL failures when explicitly running on Windows with an icacls execFn
-      // or in production environments where icacls fails to lock down %APPDATA%\aip.
+    // Enforce ACL failure propagation on real Windows hosts or when an explicit
+    // `execFn` is injected (tests simulating ACL denial). When win32 is merely
+    // simulated on a POSIX host without `execFn`, `icacls`/USERDOMAIN are absent.
+    if (!tightened && (process.platform === 'win32' || execFn !== undefined)) {
       throw new Error(`Failed to tighten NTFS ACLs on ${targetDir}`);
     }
   }

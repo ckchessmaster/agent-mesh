@@ -3392,11 +3392,16 @@ export class RunnerDaemon {
       // its refresh token there. Push any rotation back to the control plane,
       // skipping companions that failed auth or are unavailable so revoked
       // state is never fanned out to peers.
+      const hasFailedCompanion = companions.some(
+        (c) => !c.available || c.authenticated === false,
+      );
       const healthyCompanionKeys = companions
         .filter((c) => c.available && c.authenticated !== false)
         .flatMap((c) => [c.id, c.name, c.binary].filter((v): v is string => Boolean(v?.trim())));
       if (healthyCompanionKeys.length > 0) {
         await this.refreshAppliedCompanionBundles(healthyCompanionKeys).catch(() => undefined);
+      } else if (!hasFailedCompanion) {
+        await this.refreshAppliedCompanionBundles().catch(() => undefined);
       }
     } catch (err) {
       this.wsClient.send({
