@@ -493,4 +493,17 @@ describe('entrypoint ensure_tailscale_dns (split-DNS helper)', () => {
     // would make cleanupLeftoverDaemons kill it via its own spawnedPids pass.
     if (decoy.pid !== undefined) spawnedPids.push(decoy.pid);
   });
+
+  it('passes --user=root and --group=root to dnsmasq so dropped CAP_SETGID does not fail on dip', async () => {
+    const source = await fs.readFile(scriptPath, 'utf8');
+    const dnsFn = extractShellFunction(source, 'ensure_tailscale_dns');
+    expect(dnsFn).toContain('--user=root');
+    expect(dnsFn).toContain('--group=root');
+  });
+
+  it('tightens restored non-executable state files to 0o600 so aip rejects no group-writable credentials', async () => {
+    const source = await fs.readFile(scriptPath, 'utf8');
+    expect(source).toContain('os.chmod(dst_file, 0o755 if chmod_exec else 0o600)');
+    expect(source).toContain('find "$aip_dir" -maxdepth 1 -type f -exec chmod 600 {} +');
+  });
 });

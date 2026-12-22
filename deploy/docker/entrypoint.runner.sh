@@ -372,8 +372,7 @@ def restore_tree(src_root, dst_root, chmod_exec=False):
                 continue
             try:
                 shutil.copy2(src_file, dst_file)
-                if chmod_exec:
-                    os.chmod(dst_file, 0o755)
+                os.chmod(dst_file, 0o755 if chmod_exec else 0o600)
             except OSError:
                 pass
 
@@ -386,6 +385,7 @@ PY
         for d in "${STATE_DIRS[@]}"; do
             if [[ -d "${STATE_ROOT}/${d}" ]]; then
                 cp -a "${STATE_ROOT}/${d}/." "${HOME_DIR}/${d}/" 2>/dev/null || true
+                find "${HOME_DIR}/${d}" -type f -exec chmod 600 {} + 2>/dev/null || true
             fi
         done
         if [[ -d "${STATE_ROOT}/.local/bin" ]]; then
@@ -396,6 +396,14 @@ PY
 }
 
 restore_runner_state
+
+# Tighten existing group-writable aip credential files on the PVC (fsGroup: 1000
+# sets 0660, which aip rejects as unsafe credential storage).
+for aip_dir in "${STATE_ROOT}/.config/aip" "${STATE_ROOT}/.aip"; do
+    if [[ -d "$aip_dir" ]]; then
+        find "$aip_dir" -maxdepth 1 -type f -exec chmod 600 {} + 2>/dev/null || true
+    fi
+done
 
 for d in "${STATE_DIRS[@]}"; do
     quarantine_corrupt_sqlite_dbs "${HOME_DIR}/${d}" "${STATE_ROOT}/${d}" || true
@@ -699,6 +707,7 @@ ensure_tailscale_dns() {
 
         local -a dnsmasq_args=(
             --user=root
+            --group=root
             "--pid-file=${pid_file}"
             --port=53
             --listen-address=127.0.0.1

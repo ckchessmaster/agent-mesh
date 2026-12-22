@@ -1705,6 +1705,32 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     expect(generic400.httpStatus).toBeNull();
   });
 
+  it('preserves leading error lines when stderr contains a CLI usage/help dump', () => {
+    const classified = classifyHarnessError({
+      exitCode: 2,
+      signal: null,
+      aborted: false,
+      stdout: '',
+      stderr: [
+        'flag provided but not defined: -effort',
+        'Usage of agy:',
+        '  --model  Model for the current CLI session',
+        '  --mode   Execution mode',
+        'Available subcommands:',
+        '  help     Show help for subcommands',
+        '  install  Configure environment paths and shell settings',
+        '  models   List available models',
+        '  plugin   Manage plugins',
+        '  plugins  Alias for plugin',
+        '  update   Update CLI',
+      ].join('\n'),
+    });
+    expect(classified.errorCode).toBe('process_error');
+    expect(classified.message).toContain('flag provided but not defined: -effort');
+    expect(classified.message).toContain('Usage of agy:');
+    expect(classified.message).not.toContain('update   Update CLI');
+  });
+
   it('detects standalone quota/rate-limit assistant text as quota_exhausted (429) while guarding against normal replies', () => {
     const agyQuotaNotice =
       '⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 50h21m18s.';

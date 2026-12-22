@@ -481,6 +481,35 @@ export async function installOrUpdateHarness(
 
   switch (options.harness) {
     case 'agy': {
+      if (options.action === 'update' && !versionPin && options.existingBinaryPath?.trim()) {
+        const nativeUpdateRes = await execFileImpl(options.existingBinaryPath.trim(), ['update'], {
+          env,
+          timeoutMs,
+        });
+        const output = truncateOutput(nativeUpdateRes.stdout, nativeUpdateRes.stderr);
+        if (nativeUpdateRes.exitCode === 0) {
+          result = {
+            ok: true,
+            upToDate: /up[- ]to[- ]date|already/i.test(output),
+            method: 'native',
+            exitCode: 0,
+            output,
+          };
+          break;
+        }
+        const classification = classifyInstallFailure(
+          nativeUpdateRes.exitCode,
+          nativeUpdateRes.stdout,
+          nativeUpdateRes.stderr,
+          nativeUpdateRes.errorCode,
+        );
+        if (classification.unreachable) {
+          result = buildFailureResult('native', nativeUpdateRes, 'agy update failed');
+          break;
+        }
+        // Non-network failure from `agy update` -> fall through to native installer
+      }
+
       if (platform === 'win32') {
         result = await runPowerShellCommand(
           'irm https://antigravity.google/cli/install.ps1 | iex',
@@ -506,6 +535,19 @@ export async function installOrUpdateHarness(
           execFileImpl,
           'native',
         );
+      }
+      // Upstream install.sh/install.ps1 exit 0 without replacing an existing binary.
+      if (
+        options.action === 'update' &&
+        result.ok &&
+        /\bis\s+already\s+installed\b/i.test(result.output)
+      ) {
+        result = {
+          ...result,
+          ok: false,
+          error:
+            'agy installer skipped because an existing binary is already present; run `agy update` manually or remove the binary before reinstalling',
+        };
       }
       break;
     }
