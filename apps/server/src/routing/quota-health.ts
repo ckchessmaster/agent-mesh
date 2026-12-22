@@ -202,7 +202,7 @@ const AUTH_FAILURE_CODES = new Set([
 ]);
 
 const AUTH_FAILURE_MESSAGE_RE =
-  /\b(unauthorized|authentication\s+failed|authentication\s+required|re-?authentication\s+required|invalid[_\s-]?api[_\s-]?key|invalid[_\s-]?token|not\s+logged\s+in|not\s+authenticated|no\s+authentication\s+information|token\s+(?:expired|revoked|rejected|refused)|expired\s+token|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused)|identity\s+request\s+refused|credential\s+(?:revoked|invalid|expired|rejected|refused|unsafe\s+or\s+unavailable\s+storage)|classic\s+personal\s+access\s+token|bad\s+credentials|login\s+required|forbidden)\b/i;
+  /\b(?:http(?:\s+status)?\s*[:/]?\s*(?:401|403)|status(?:\s+code)?\s*[:=]?\s*(?:401|403)|unauthorized|authentication\s+failed|authentication\s+required|re-?authentication\s+required|invalid[_\s-]?api[_\s-]?key|invalid[_\s-]?token|not\s+logged\s+in|not\s+authenticated|no\s+authentication\s+information|token\s+(?:expired|revoked|rejected|refused)|expired\s+token|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused)|identity\s+request\s+refused|credential\s+(?:revoked|invalid|expired|rejected|refused|unsafe\s+or\s+unavailable\s+storage)|classic\s+personal\s+access\s+token|bad\s+credentials|login\s+required|forbidden)\b/i;
 
 export function classifyProviderFailure(input: ProviderFailureInput): ProviderFailureKind {
   const code = input.errorCode?.trim().toLowerCase() ?? '';
@@ -405,8 +405,16 @@ export function evaluateQuotaStatus(
  */
 export class QuotaHealthTracker {
   private readonly consecutive503Counts = new Map<string, number>();
+  private readonly authFailureProviderIds = new Set<string>();
 
   constructor(private readonly providerStore: ProviderAccountStore) {}
+
+  private isAuthFailureCooldown(provider: Pick<ProviderAccountDto, 'id' | 'lastError'>): boolean {
+    return (
+      this.authFailureProviderIds.has(provider.id) ||
+      classifyProviderFailure({ errorMessage: provider.lastError }) === 'auth_failure'
+    );
+  }
 
   getConsecutive503Count(providerId: string): number {
     return this.consecutive503Counts.get(providerId) ?? 0;
@@ -424,6 +432,7 @@ export class QuotaHealthTracker {
       (failure.httpStatus ? `HTTP ${failure.httpStatus}` : 'Provider error');
 
     if (kind === 'service_unavailable') {
+      this.authFailureProviderIds.delete(provider.id);
       const nextCount = (this.consecutive503Counts.get(provider.id) ?? 0) + 1;
       this.consecutive503Counts.set(provider.id, nextCount);
 
@@ -451,6 +460,7 @@ export class QuotaHealthTracker {
     }
 
     if (kind === 'rate_limit') {
+      this.authFailureProviderIds.delete(provider.id);
       // Prefer an explicit reset duration from the provider error message
       // (e.g. "Resets in 50h21m18s") over the fixed default cooldown.
       const parsedResetSeconds = parseResetDelaySeconds(failure.errorMessage);
@@ -478,6 +488,7 @@ export class QuotaHealthTracker {
     }
 
     if (kind === 'auth_failure') {
+      this.authFailureProviderIds.add(provider.id);
       const cooldownSeconds = DEFAULT_COOLDOWN_AUTH_FAILURE_SECONDS;
       const cooldownUntil = new Date(now.getTime() + cooldownSeconds * 1000);
 
@@ -518,6 +529,7 @@ export class QuotaHealthTracker {
 
   async recordSuccess(providerId: string): Promise<void> {
     this.consecutive503Counts.delete(providerId);
+    this.authFailureProviderIds.delete(providerId);
     const provider = await this.providerStore.getById(providerId);
     if (!provider) return;
     if (provider.healthState !== 'healthy' || provider.cooldownUntil || provider.lastError) {
@@ -527,6 +539,7 @@ export class QuotaHealthTracker {
 
   async resetHealth(providerId: string): Promise<ProviderAccountDto | null> {
     this.consecutive503Counts.delete(providerId);
+    this.authFailureProviderIds.delete(providerId);
     return this.providerStore.resetHealth(providerId);
   }
 
@@ -542,11 +555,13 @@ export class QuotaHealthTracker {
       const provider = await this.providerStore.getById(providerId);
       if (!provider || provider.healthState === 'disabled') continue;
       if (provider.healthState === 'healthy' && !provider.cooldownUntil && !provider.lastError) {
+        this.authFailureProviderIds.delete(providerId);
         continue;
       }
-      if (classifyProviderFailure({ errorMessage: provider.lastError }) !== 'auth_failure') {
+      if (!this.isAuthFailureCooldown(provider)) {
         continue;
       }
+      this.authFailureProviderIds.delete(providerId);
       const res = await this.providerStore.resetHealth(providerId);
       if (res) updated.push(res);
     }
@@ -612,12 +627,11 @@ export class QuotaHealthTracker {
         // Backoff counters (`consecutive503Counts`) are only cleared on a real successful
         // turn (`recordSuccess`) or explicit `resetHealth`.
         if (isProviderInCooldown(provider, now)) {
-          const isAuthCooldown =
-            classifyProviderFailure({ errorMessage: provider.lastError }) === 'auth_failure';
-          if (!isAuthCooldown) {
+          if (!this.isAuthFailureCooldown(provider)) {
             continue;
           }
         }
+        this.authFailureProviderIds.delete(provider.id);
 
         if (
           provider.healthState !== 'healthy' ||
@@ -645,6 +659,7 @@ export class QuotaHealthTracker {
         });
         if (res) updated.push(res);
       } else if (report.healthState === 'cooldown') {
+        this.authFailureProviderIds.delete(provider.id);
         const cooldownSeconds =
           report.cooldownSeconds ??
           (report.httpStatus === 429
@@ -671,6 +686,7 @@ export class QuotaHealthTracker {
             errorMessage: report.detail,
           }) === 'auth_failure';
         if (isAuthFailure && !isHarnessWideCapabilityReport) {
+          this.authFailureProviderIds.add(provider.id);
           const cooldownSeconds = DEFAULT_COOLDOWN_AUTH_FAILURE_SECONDS;
           const cooldownUntil = new Date(now.getTime() + cooldownSeconds * 1000);
           const res = await this.providerStore.updateHealth(provider.id, {

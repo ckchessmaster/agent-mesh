@@ -784,6 +784,9 @@ export class RunnerDaemon {
         options.onConnected?.();
       },
       onDisconnected: (code, reason) => {
+        // Clear cached authority keys so the next reconnect waits for a fresh
+        // post-hello `auth_vault_sync` instead of probing immediately with stale state.
+        this.authoritativeVaultKeys = null;
         this.strataLogTailer.stop();
         options.onDisconnected?.(code, reason);
       },
@@ -3971,6 +3974,7 @@ export class RunnerDaemon {
             del.scopeType,
             del.scopeKey,
             del.cliProfile,
+            this.getAuthVaultMirrorOptions(),
           );
         });
         this.lastAuthSyncErrors.delete(key);

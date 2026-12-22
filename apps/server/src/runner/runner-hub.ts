@@ -4396,16 +4396,19 @@ export class RunnerHub implements RunnerDispatcher {
               bundle.scopeKey,
               bundle.cliProfile,
             );
-            runner.info.authBundleHashes = {
-              ...(runner.info.authBundleHashes ?? {}),
-              [key]: bundle.contentHash,
-            };
-            runner.info.authBundleVersions = {
-              ...(runner.info.authBundleVersions ?? {}),
-              [key]: result.metadata.version,
-            };
-            if (runner.info.authSyncErrors && key in runner.info.authSyncErrors) {
-              delete runner.info.authSyncErrors[key];
+            const hasSyncError = Boolean(runner.info.authSyncErrors && key in runner.info.authSyncErrors);
+            if (forceOverwrite || result.changed || !hasSyncError) {
+              runner.info.authBundleHashes = {
+                ...(runner.info.authBundleHashes ?? {}),
+                [key]: bundle.contentHash,
+              };
+              runner.info.authBundleVersions = {
+                ...(runner.info.authBundleVersions ?? {}),
+                [key]: result.metadata.version,
+              };
+              if (hasSyncError && (forceOverwrite || result.changed)) {
+                delete runner.info.authSyncErrors![key];
+              }
             }
           }
           if (result.changed) {

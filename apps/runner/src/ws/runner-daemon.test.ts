@@ -2835,6 +2835,26 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     expect(recoverAck.syncErrors).toEqual({});
     expect(daemon.shouldProbeCompanionCommand('aip')).toBe(true);
 
+    // After a WebSocket disconnect, authoritativeVaultKeys resets so the next
+    // reconnect actually waits for a fresh post-hello auth_vault_sync.
+    (daemon as unknown as { wsClient: { options?: { onDisconnected?: (c: number, r: string) => void } } }).wsClient.options?.onDisconnected?.(1006, 'lost');
+    let resolved = false;
+    const waitPromise = daemon.waitForInitialAuthSync(2_000).then(() => {
+      resolved = true;
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(resolved).toBe(false);
+    server.sendToLatest({
+      type: 'auth_vault_sync',
+      requestId: 'req-after-reconnect',
+      upserts: [],
+      deletes: [],
+      authoritativeKeys: [],
+    });
+    await waitPromise;
+    expect(resolved).toBe(true);
+    expect(daemon.shouldProbeCompanionCommand('aip')).toBe(false);
+
     await daemon.stop();
   });
 });

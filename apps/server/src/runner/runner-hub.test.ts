@@ -1951,6 +1951,43 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
       const info = app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'zzz-local-win');
       expect(info?.authSyncErrors).toEqual({});
     });
+
+    // An unchanged `reason: 'refresh'` update must NOT clear an active authSyncError
+    peerRunner.send({
+      type: 'auth_vault_sync_ack',
+      runnerId: 'zzz-local-win',
+      appliedHashes: { [vaultKey]: 'hash-aip-v1' },
+      syncErrors: { [vaultKey]: 'Failed to tighten NTFS ACLs' },
+      results: [],
+      timestamp: new Date().toISOString(),
+    });
+    await vi.waitFor(() => {
+      const info = app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'zzz-local-win');
+      expect(info?.authSyncErrors?.[vaultKey]).toContain('NTFS ACLs');
+    });
+    peerRunner.send({
+      type: 'auth_vault_update',
+      runnerId: 'zzz-local-win',
+      reason: 'refresh',
+      bundles: [
+        {
+          scopeType: 'companion',
+          scopeKey: companionId,
+          cliProfile: '',
+          contentHash: 'hash-aip-v1',
+          version: 1,
+          files: [{ relativePath: '.config/aip/session.json', contentBase64: 'e30=' }],
+        },
+      ],
+      nonPortable: [],
+      timestamp: new Date().toISOString(),
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(
+      app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'zzz-local-win')?.authSyncErrors?.[
+        vaultKey
+      ],
+    ).toContain('NTFS ACLs');
   });
 
   it('forwards POST /api/runners/:runnerId/clear-memory to runner and updates freeMemoryMb', async () => {

@@ -1136,6 +1136,40 @@ describe('selectProvider per-provider concurrency capacity', () => {
     const stillCooled = await tracker.clearAuthFailureCooldowns([aip.id]);
     expect(stillCooled).toHaveLength(0);
     expect((await store.getById(aip.id))?.healthState).toBe('cooldown');
+
+    // HTTP 401/403 fallback error strings and generic 401 probe details must classify and clear
+    expect(classifyProviderFailure({ errorMessage: 'HTTP 401' })).toBe('auth_failure');
+    expect(classifyProviderFailure({ errorMessage: 'HTTP 403' })).toBe('auth_failure');
+    await tracker.recordFailure(restored!, { httpStatus: 401 }, t0);
+    expect((await store.getById(aip.id))?.lastError).toBe('HTTP 401');
+    expect(await tracker.clearAuthFailureCooldowns([aip.id])).toHaveLength(1);
+    expect((await store.getById(aip.id))?.healthState).toBe('healthy');
+
+    // Generic 401 probe detail with no auth keyword clears on healthy scoped probe
+    await tracker.applyRunnerHealthReport(
+      {
+        accountId: aip.id,
+        harness: 'codex',
+        healthState: 'degraded',
+        httpStatus: 401,
+        detail: 'Companion check returned status 401',
+        checkedAt: t0.toISOString(),
+      },
+      t0,
+    );
+    expect((await store.getById(aip.id))?.healthState).toBe('cooldown');
+    await tracker.applyRunnerHealthReport(
+      {
+        accountId: aip.id,
+        harness: 'codex',
+        healthState: 'healthy',
+        httpStatus: 200,
+        detail: 'ok',
+        checkedAt: t0.toISOString(),
+      },
+      t0,
+    );
+    expect((await store.getById(aip.id))?.healthState).toBe('healthy');
   });
 
   it('allows autoStartableProviderIds to bypass unreachable cooldowns without bypassing 429, disabled, or excludeTargets', () => {
