@@ -589,6 +589,10 @@ export const RunnerHelloMessageSchema = z.object({
   authSyncEnabled: z.boolean().optional(),
   /** Map of `${scopeType}:${scopeKey}:${cliProfile}` -> SHA-256 contentHash currently applied locally. */
   authBundleHashes: z.record(z.string(), z.string()).optional(),
+  /** Map of `${scopeType}:${scopeKey}:${cliProfile}` -> applied bundle version currently on disk. */
+  authBundleVersions: z.record(z.string(), z.number().int().nonnegative()).optional(),
+  /** Map of `${scopeType}:${scopeKey}:${cliProfile}` -> last local apply/mirror error message. */
+  authSyncErrors: z.record(z.string(), z.string()).optional(),
   /** Total physical system RAM in MiB. */
   totalMemoryMb: z.number().nonnegative().optional(),
   /** Maximum concurrent agent turns supported by this runner. */
@@ -645,6 +649,9 @@ export const RunnerInfoSchema = z.object({
   trivyVersion: z.string().nullable().optional(),
   authSyncEnabled: z.boolean().optional(),
   authBundleHashes: z.record(z.string(), z.string()).optional(),
+  authBundleVersions: z.record(z.string(), z.number().int().nonnegative()).optional(),
+  authSyncErrors: z.record(z.string(), z.string()).optional(),
+  authoritativeKeys: z.array(z.string().min(1)).optional(),
   /** Effective maximum concurrent agent turns (server override > runner-reported). */
   maxConcurrentTurns: RunnerMaxConcurrentTurnsSchema.optional(),
   /** Concurrency limit reported by the runner in runner_hello. */
@@ -1283,6 +1290,8 @@ export const RunnerAuthVaultSyncAckMessageSchema = z.object({
   runnerId: z.string().min(1),
   requestId: z.string().min(1).optional(),
   appliedHashes: z.record(z.string(), z.string()).default({}),
+  appliedVersions: z.record(z.string(), z.number().int().nonnegative()).optional(),
+  syncErrors: z.record(z.string(), z.string()).optional(),
   results: z.array(RunnerAuthVaultSyncAckItemSchema).default([]),
   timestamp: z.string().datetime(),
 });
@@ -2006,6 +2015,8 @@ export const ServerAuthVaultSyncMessageSchema = z.object({
   requestId: z.string().min(1).optional(),
   upserts: z.array(AuthVaultBundlePayloadSchema).default([]),
   deletes: z.array(AuthVaultBundleScopeRefSchema).default([]),
+  /** Companion bundle keys for which this runner is the elected periodic refresh authority. */
+  authoritativeKeys: z.array(z.string().min(1)).optional(),
 });
 export type ServerAuthVaultSyncMessage = z.infer<typeof ServerAuthVaultSyncMessageSchema>;
 
@@ -2014,6 +2025,8 @@ export const AuthVaultCaptureTargetSchema = z.object({
   scopeKey: z.string().min(1),
   cliProfile: z.string().default(''),
   stateDirs: z.array(z.string().min(1)).optional(),
+  /** Prefer reading the runner's live native login directory (`'native'`) vs vault (`'vault'`). */
+  forceSource: z.enum(['native', 'vault']).optional(),
 });
 export type AuthVaultCaptureTarget = z.infer<typeof AuthVaultCaptureTargetSchema>;
 

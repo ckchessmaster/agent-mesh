@@ -729,4 +729,95 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     expect(calls[0]![4]).toMatch(/:\(OI\)\(CI\)F$/);
     expect(applied.applied).toBe(true);
   });
+
+  it('prefers %APPDATA%\\aip over stale ~/.config/aip on win32 native capture and emits baseVersion on rehash', async () => {
+    const root = await makeTempDir('am-auth-native-win-');
+    const homeDir = path.join(root, 'home');
+    const stateRoot = path.join(root, 'state');
+    const appDataDir = path.join(root, 'appdata');
+
+    // Both stale ~/.config/aip and fresh %APPDATA%\aip exist
+    await fs.mkdir(path.join(homeDir, '.config', 'aip'), { recursive: true });
+    await fs.writeFile(
+      path.join(homeDir, '.config', 'aip', 'session.json'),
+      '{"access":"stale_dot_config"}',
+    );
+    await fs.mkdir(path.join(appDataDir, 'aip'), { recursive: true });
+    await fs.writeFile(
+      path.join(appDataDir, 'aip', 'session.json'),
+      '{"access":"fresh_appdata"}',
+    );
+
+    const extracted = await extractCompanionAuthBundle({
+      scopeKey: 'aip-uuid',
+      stateDirs: ['.aip'],
+      stateRoot,
+      homeDir,
+      binary: 'aip',
+      platform: 'win32',
+      sourcePreference: 'native',
+      appDataDir,
+    });
+    expect(extracted.ok).toBe(true);
+    if (!extracted.ok) return;
+    const text = Buffer.from(extracted.bundle.files[0]!.contentBase64, 'base64').toString('utf8');
+    expect(text).toContain('fresh_appdata');
+
+    // Applying with explicit xdgConfigHome mirrors on Linux and tracks baseVersion on rehash
+    const xdgDir = path.join(root, 'xdg');
+    const applied = await applyAuthVaultBundle(
+      stateRoot,
+      { ...extracted.bundle, version: 4 },
+      { platform: 'linux', xdgConfigHome: xdgDir },
+    );
+    expect(await fs.readFile(path.join(xdgDir, 'aip', 'session.json'), 'utf8')).toContain(
+      'fresh_appdata',
+    );
+    await fs.writeFile(
+      path.join(applied.dir, '.config', 'aip', 'session.json'),
+      '{"access":"rotated_v5"}',
+    );
+    const refreshed = await rehashAppliedVaultBundle(
+      stateRoot,
+      'companion',
+      'aip-uuid',
+      '',
+      ['.aip'],
+      { companionBinary: 'aip', platform: 'linux' },
+    );
+    expect(refreshed?.baseVersion).toBe(4);
+    expect(refreshed?.version).toBe(5);
+  });
+
+  it('surfaces win32 mirror ACL failures instead of silently marking synced', async () => {
+    const root = await makeTempDir('am-auth-win-acl-fail-');
+    const stateRoot = path.join(root, 'state');
+    const appDataDir = path.join(root, 'appdata');
+    const files = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from('{"access":"tok"}').toString('base64'),
+        mode: 0o600,
+      },
+    ];
+    await expect(
+      applyAuthVaultBundle(
+        stateRoot,
+        {
+          scopeType: 'companion',
+          scopeKey: 'aip-1',
+          cliProfile: '',
+          contentHash: computeAuthBundleHash(files),
+          version: 1,
+          files,
+        },
+        {
+          platform: 'win32',
+          appDataDir,
+          execFn: async () => ({ exitCode: 1, stderr: 'access denied' }),
+        },
+      ),
+    ).rejects.toThrow(/Failed to tighten NTFS ACLs/);
+    expect(await readAuthVaultHashes(stateRoot)).toEqual({});
+  });
 });

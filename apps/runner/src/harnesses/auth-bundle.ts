@@ -58,6 +58,13 @@ export interface StoredAuthVaultHashEntry {
    * rollouts) written directly into the vault scope dir is never deleted.
    */
   managedFiles?: string[];
+  /**
+   * Companion `.config/aip/*` relative paths (relative to the native mirror dir)
+   * mirrored by the last `applyAuthVaultBundle()` call so stale mirrored files
+   * can be pruned cleanly on both Linux (`$XDG_CONFIG_HOME/aip`) and Windows
+   * (`%APPDATA%\aip`).
+   */
+  mirroredFiles?: string[];
 }
 
 export type ExtractAuthBundleResult =
@@ -144,12 +151,44 @@ async function writeHashesRecord(
   await fs.rename(tmpPath, hashesPath);
 }
 
+let hashesLockChain: Promise<void> = Promise.resolve();
+
+/**
+ * Serializes all `.hashes.json` read-modify-write sequences in-process so
+ * concurrent `applyAuthVaultBundle`, `removeAuthVaultBundle`, and
+ * `rehashAppliedVaultBundle` calls never clobber each other's updates.
+ */
+async function withHashesLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = hashesLockChain;
+  let release!: () => void;
+  hashesLockChain = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
 export async function readAuthVaultHashes(stateRoot: string): Promise<Record<string, string>> {
   const record = await readHashesRecord(stateRoot);
   const out: Record<string, string> = {};
   for (const [key, entry] of Object.entries(record)) {
     if (entry && typeof entry.contentHash === 'string' && entry.contentHash.length > 0) {
       out[key] = entry.contentHash;
+    }
+  }
+  return out;
+}
+
+export async function readAuthVaultVersions(stateRoot: string): Promise<Record<string, number>> {
+  const record = await readHashesRecord(stateRoot);
+  const out: Record<string, number> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    if (entry && typeof entry.version === 'number' && Number.isFinite(entry.version) && entry.version >= 0) {
+      out[key] = Math.floor(entry.version);
     }
   }
   return out;
@@ -189,7 +228,78 @@ export interface ApplyAuthVaultBundleOptions {
   platform?: NodeJS.Platform;
   /** Windows `%APPDATA%` directory used to mirror companion `.config/aip/*` bundles. */
   appDataDir?: string;
+  /** Linux/macOS XDG config home override used to mirror companion `.config/aip/*` bundles. */
+  xdgConfigHome?: string;
+  /** Home directory override used when resolving the default native mirror dir. */
+  homeDir?: string;
   execFn?: Win32AclExecFn;
+}
+
+/**
+ * Mirrors companion `.config/aip/*` files into the OS native directory
+ * (`%APPDATA%\aip` on Windows, `$XDG_CONFIG_HOME/aip` or `~/.config/aip` on
+ * POSIX), prunes previously mirrored files dropped by the new bundle, and
+ * enforces strict owner-only permissions. Throws on write/rename failures so
+ * callers never falsely report the bundle as applied.
+ */
+async function mirrorCompanionAipFiles(
+  targetDir: string,
+  aipFiles: readonly AuthVaultBundleFile[],
+  previousMirroredFiles: readonly string[] | null,
+  options: { platform: NodeJS.Platform; execFn?: Win32AclExecFn },
+): Promise<string[]> {
+  const { platform, execFn } = options;
+  await fs.mkdir(targetDir, { recursive: true, ...(platform !== 'win32' ? { mode: 0o700 } : {}) });
+  if (platform !== 'win32') {
+    const parentDir = path.dirname(targetDir);
+    await fs.chmod(parentDir, 0o700).catch(() => undefined);
+    await fs.chmod(targetDir, 0o700);
+  }
+  const resolvedTarget = path.resolve(targetDir);
+  const nextMirrored = new Set<string>();
+
+  for (const file of aipFiles) {
+    const rel = file.relativePath.replace(/\\/g, '/').slice('.config/aip/'.length);
+    if (!isSafeRelativeVaultPath(rel)) continue;
+    const targetPath = path.resolve(targetDir, rel);
+    if (!targetPath.startsWith(resolvedTarget + path.sep)) continue;
+    await fs.mkdir(path.dirname(targetPath), {
+      recursive: true,
+      ...(platform !== 'win32' ? { mode: 0o700 } : {}),
+    });
+    const tmpPath = `${targetPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+    await fs.writeFile(
+      tmpPath,
+      Buffer.from(file.contentBase64, 'base64'),
+      platform !== 'win32' ? { mode: file.mode ?? 0o600 } : undefined,
+    );
+    await fs.rename(tmpPath, targetPath);
+    if (platform !== 'win32') {
+      await fs.chmod(targetPath, file.mode ?? 0o600);
+    }
+    nextMirrored.add(rel);
+  }
+
+  if (previousMirroredFiles) {
+    for (const rawRel of previousMirroredFiles) {
+      const rel = rawRel.replace(/\\/g, '/');
+      if (!isSafeRelativeVaultPath(rel) || nextMirrored.has(rel)) continue;
+      const stalePath = path.resolve(targetDir, rel);
+      if (!stalePath.startsWith(resolvedTarget + path.sep)) continue;
+      await fs.rm(stalePath, { force: true });
+    }
+  }
+
+  if (platform === 'win32') {
+    const tightened = await tightenWin32DirAcl(targetDir, { platform, execFn });
+    if (!tightened) {
+      // Surface ACL failures when explicitly running on Windows with an icacls execFn
+      // or in production environments where icacls fails to lock down %APPDATA%\aip.
+      throw new Error(`Failed to tighten NTFS ACLs on ${targetDir}`);
+    }
+  }
+
+  return [...nextMirrored].sort();
 }
 
 export async function applyAuthVaultBundle(
@@ -250,69 +360,85 @@ export async function applyAuthVaultBundle(
     }
   }
 
-  // Prune stale files that a previous bundle managed but this bundle no longer
-  // includes. Only files recorded in `managedFiles` are ever deleted: CLI
-  // runtime state written directly into the vault scope dir (Copilot
-  // `session-state/<id>/events.jsonl`, Claude `.jsonl` transcripts, Codex
-  // rollouts) must survive auth syncs, or `--resume <id>` fails with
-  // "Session '<id>' was found but could not be loaded".
-  const hashes = await readHashesRecord(stateRoot);
-  const key = formatAuthVaultBundleKey(bundle.scopeType, bundle.scopeKey, bundle.cliProfile);
-  const previousManagedFiles = Array.isArray(hashes[key]?.managedFiles)
-    ? (hashes[key]!.managedFiles as string[])
-    : null;
-  if (previousManagedFiles) {
-    for (const rawRel of previousManagedFiles) {
-      const normalizedRel = rawRel.replace(/\\/g, '/');
-      if (!isSafeRelativeVaultPath(normalizedRel) || expectedRelPaths.has(normalizedRel)) {
-        continue;
+  return withHashesLock(async () => {
+    const hashes = await readHashesRecord(stateRoot);
+    const key = formatAuthVaultBundleKey(bundle.scopeType, bundle.scopeKey, bundle.cliProfile);
+    const previousManagedFiles = Array.isArray(hashes[key]?.managedFiles)
+      ? (hashes[key]!.managedFiles as string[])
+      : null;
+    const previousMirroredFiles = Array.isArray(hashes[key]?.mirroredFiles)
+      ? (hashes[key]!.mirroredFiles as string[])
+      : null;
+
+    // Prune stale files that a previous bundle managed but this bundle no longer
+    // includes. Only files recorded in `managedFiles` are ever deleted: CLI
+    // runtime state written directly into the vault scope dir must survive.
+    if (previousManagedFiles) {
+      for (const rawRel of previousManagedFiles) {
+        const normalizedRel = rawRel.replace(/\\/g, '/');
+        if (!isSafeRelativeVaultPath(normalizedRel) || expectedRelPaths.has(normalizedRel)) {
+          continue;
+        }
+        const stalePath = path.resolve(scopeDir, normalizedRel);
+        if (!stalePath.startsWith(resolvedScopeRoot + path.sep)) continue;
+        await fs.rm(stalePath, { force: true }).catch(() => undefined);
       }
-      const stalePath = path.resolve(scopeDir, normalizedRel);
-      if (!stalePath.startsWith(resolvedScopeRoot + path.sep)) continue;
-      await fs.rm(stalePath, { force: true }).catch(() => undefined);
     }
-  }
 
-  hashes[key] = {
-    contentHash: bundle.contentHash,
-    version: bundle.version,
-    accountHint: bundle.accountHint ?? null,
-    updatedAt: new Date().toISOString(),
-    managedFiles: [...expectedRelPaths].sort(),
-  };
-  await writeHashesRecord(stateRoot, hashes);
-
-  // Windows: `aip.exe` reads credentials from %APPDATA%\aip, not the vault.
-  // Mirror companion `.config/aip/*` bundles there (without overriding APPDATA
-  // for child tools) and tighten the NTFS ACLs so `aip` accepts the store.
-  if (platform === 'win32') {
-    const appData = (options.appDataDir ?? process.env.APPDATA ?? '').trim();
+    // Symmetric native mirroring for companion `.config/aip/*` bundles:
+    // - Windows: `%APPDATA%\aip` (with NTFS ACL tightening + pruning + error propagation)
+    // - Linux/POSIX: `$XDG_CONFIG_HOME/aip` or `~/.config/aip` (when explicitly requested
+    //   via options or running with a real home dir outside isolated temp tests)
+    let nextMirroredFiles: string[] | undefined;
     const aipFiles = bundle.files.filter((file) =>
       file.relativePath.replace(/\\/g, '/').startsWith('.config/aip/'),
     );
-    if (appData && aipFiles.length > 0 && bundle.scopeType === 'companion') {
-      const appDataAipDir = path.join(appData, 'aip');
-      await fs.mkdir(appDataAipDir, { recursive: true });
-      const resolvedAppDataAip = path.resolve(appDataAipDir);
-      for (const file of aipFiles) {
-        const rel = file.relativePath.replace(/\\/g, '/').slice('.config/aip/'.length);
-        if (!isSafeRelativeVaultPath(rel)) continue;
-        const targetPath = path.resolve(appDataAipDir, rel);
-        if (!targetPath.startsWith(resolvedAppDataAip + path.sep)) continue;
-        await fs.mkdir(path.dirname(targetPath), { recursive: true });
-        const tmpPath = `${targetPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-        await fs.writeFile(tmpPath, Buffer.from(file.contentBase64, 'base64')).catch(
-          () => undefined,
-        );
-        await fs.rename(tmpPath, targetPath).catch(() => undefined);
+    if (bundle.scopeType === 'companion' && aipFiles.length > 0) {
+      if (platform === 'win32') {
+        const appData = (options.appDataDir ?? process.env.APPDATA ?? '').trim();
+        if (appData) {
+          nextMirroredFiles = await mirrorCompanionAipFiles(
+            path.join(appData, 'aip'),
+            aipFiles,
+            previousMirroredFiles,
+            { platform, execFn: options.execFn },
+          );
+        }
+      } else {
+        const explicitXdg = options.xdgConfigHome?.trim();
+        const explicitHome = options.homeDir?.trim();
+        const nativeConfigBase = explicitXdg
+          ? explicitXdg
+          : explicitHome
+            ? path.join(explicitHome, '.config')
+            : '';
+        if (nativeConfigBase) {
+          nextMirroredFiles = await mirrorCompanionAipFiles(
+            path.join(nativeConfigBase, 'aip'),
+            aipFiles,
+            previousMirroredFiles,
+            { platform },
+          );
+        }
       }
-      await tightenWin32DirAcl(appDataAipDir, { platform, execFn: options.execFn }).catch(
-        () => undefined,
-      );
     }
-  }
 
-  return { applied: true, dir: scopeDir };
+    hashes[key] = {
+      contentHash: bundle.contentHash,
+      version: bundle.version,
+      accountHint: bundle.accountHint ?? null,
+      updatedAt: new Date().toISOString(),
+      managedFiles: [...expectedRelPaths].sort(),
+      ...(nextMirroredFiles !== undefined
+        ? { mirroredFiles: nextMirroredFiles }
+        : previousMirroredFiles
+          ? { mirroredFiles: previousMirroredFiles }
+          : {}),
+    };
+    await writeHashesRecord(stateRoot, hashes);
+
+    return { applied: true, dir: scopeDir };
+  });
 }
 
 export async function removeAuthVaultBundle(
@@ -324,14 +450,16 @@ export async function removeAuthVaultBundle(
   const scopeDir = getAuthVaultScopeDir(stateRoot, scopeType, scopeKey, cliProfile);
   await fs.rm(scopeDir, { recursive: true, force: true }).catch(() => undefined);
 
-  const hashes = await readHashesRecord(stateRoot);
-  const key = formatAuthVaultBundleKey(scopeType, scopeKey, cliProfile);
-  const existed = key in hashes;
-  if (existed) {
-    delete hashes[key];
-    await writeHashesRecord(stateRoot, hashes);
-  }
-  return existed;
+  return withHashesLock(async () => {
+    const hashes = await readHashesRecord(stateRoot);
+    const key = formatAuthVaultBundleKey(scopeType, scopeKey, cliProfile);
+    const existed = key in hashes;
+    if (existed) {
+      delete hashes[key];
+      await writeHashesRecord(stateRoot, hashes);
+    }
+    return existed;
+  });
 }
 
 async function readFileWithinLimit(filePath: string): Promise<Buffer | null> {
@@ -769,6 +897,10 @@ export interface ExtractCompanionAuthBundleOptions {
   binary?: string;
   homeDir?: string;
   sourceDir?: string;
+  /** Prefer reading live native login directories (`'native'`) vs existing vault dir (`'vault'`). */
+  sourcePreference?: 'native' | 'vault';
+  /** Explicit XDG_CONFIG_HOME directory to check for `.config/aip/*` on POSIX. */
+  xdgConfigHome?: string;
   platform?: NodeJS.Platform;
   /** Windows `%APPDATA%` directory; used to normalize `%APPDATA%\aip` into `.config/aip/*`. */
   appDataDir?: string;
@@ -813,10 +945,12 @@ export async function extractCompanionAuthBundle(
   options: ExtractCompanionAuthBundleOptions,
 ): Promise<ExtractAuthBundleResult> {
   const homeDir = options.homeDir ?? os.homedir();
-  const baseDir =
-    options.sourceDir ??
-    (await resolveVaultAuthDir(options.stateRoot, 'companion', options.scopeKey, '')) ??
-    homeDir;
+  const platform = options.platform ?? process.platform;
+  const preferNative = options.sourcePreference === 'native';
+  const vaultDir = preferNative
+    ? null
+    : await resolveVaultAuthDir(options.stateRoot, 'companion', options.scopeKey, '');
+  const baseDir = options.sourceDir ?? vaultDir ?? homeDir;
 
   const files: AuthVaultBundleFile[] = [];
   const budget = { remainingBytes: MAX_VAULT_BUNDLE_BYTES };
@@ -837,25 +971,51 @@ export async function extractCompanionAuthBundle(
     dirs.add('.config/aip');
   }
 
-  for (const dirRel of dirs) {
-    await walkCompanionStateDir(path.join(baseDir, dirRel), dirRel, files, budget);
+  const appDataDir = options.appDataDir ?? (platform === 'win32' ? process.env.APPDATA : undefined);
+  const trimmedAppData = appDataDir?.trim();
+
+  // On Windows native capture, read `%APPDATA%\aip` FIRST so a stale
+  // `~/.config/aip` copy never masks a fresh `aip.exe login`.
+  if (isAipScope && platform === 'win32' && preferNative && trimmedAppData) {
+    await walkCompanionStateDir(
+      path.join(trimmedAppData, 'aip'),
+      '.config/aip',
+      files,
+      budget,
+    );
   }
 
-  // Windows: `aip.exe` stores credentials in %APPDATA%\aip instead of
-  // ~/.config/aip. Normalize those files into `.config/aip/*` so the portable
-  // bundle format is shared across Linux/macOS and Windows runners.
-  if (isAipScope && !files.some((f) => f.relativePath.startsWith('.config/aip/'))) {
-    const platform = options.platform ?? process.platform;
-    const appDataDir = options.appDataDir ?? (platform === 'win32' ? process.env.APPDATA : undefined);
-    const trimmedAppData = appDataDir?.trim();
-    if (trimmedAppData) {
+  const hasAipConfigFiles = () => files.some((f) => f.relativePath.startsWith('.config/aip/'));
+  const xdgConfigHome = options.xdgConfigHome?.trim();
+
+  for (const dirRel of dirs) {
+    if (dirRel === '.config/aip' && hasAipConfigFiles()) {
+      continue;
+    }
+    if (dirRel === '.config/aip' && preferNative && xdgConfigHome) {
       await walkCompanionStateDir(
-        path.join(trimmedAppData, 'aip'),
+        path.join(xdgConfigHome, 'aip'),
         '.config/aip',
         files,
         budget,
       );
+      if (hasAipConfigFiles()) {
+        continue;
+      }
     }
+    await walkCompanionStateDir(path.join(baseDir, dirRel), dirRel, files, budget);
+  }
+
+  // Windows fallback: `aip.exe` stores credentials in %APPDATA%\aip instead of
+  // ~/.config/aip. Normalize those files into `.config/aip/*` so the portable
+  // bundle format is shared across Linux/macOS and Windows runners.
+  if (isAipScope && !hasAipConfigFiles() && trimmedAppData) {
+    await walkCompanionStateDir(
+      path.join(trimmedAppData, 'aip'),
+      '.config/aip',
+      files,
+      budget,
+    );
   }
 
   // Filter out ephemeral lock/update-check files
@@ -1002,61 +1162,69 @@ export async function rehashAppliedVaultBundle(
   const vaultDir = await resolveVaultAuthDir(stateRoot, scopeType, scopeKey, profile);
   if (!vaultDir) return null;
 
-  const hashes = await readHashesRecord(stateRoot);
-  const key = formatAuthVaultBundleKey(scopeType, scopeKey, profile);
-  const previousHash = hashes[key]?.contentHash;
-  if (!previousHash) return null;
+  return withHashesLock(async () => {
+    const hashes = await readHashesRecord(stateRoot);
+    const key = formatAuthVaultBundleKey(scopeType, scopeKey, profile);
+    const previousEntry = hashes[key];
+    const previousHash = previousEntry?.contentHash;
+    if (!previousHash) return null;
+    const baseVersion = previousEntry?.version ?? null;
 
-  let extracted: ExtractAuthBundleResult;
-  if (scopeType === 'harness') {
-    extracted = await extractHarnessAuthBundle({
-      harness: scopeKey as HarnessType,
-      cliProfile: profile,
-      stateRoot,
-      sourceDir: vaultDir,
-    });
-  } else {
-    // Windows: read rotated `aip.exe` credentials from %APPDATA%\aip back into
-    // the vault dir before hashing, so the refresh syncs to peer runners.
-    const platform = options.platform ?? process.platform;
-    const appDataDir =
-      options.appDataDir?.trim() ||
-      (platform === 'win32' ? process.env.APPDATA?.trim() : undefined);
-    const normalizedBinary = options.companionBinary
-      ? stripWindowsExecutableExtension(path.basename(options.companionBinary.trim())).toLowerCase()
-      : '';
-    const isAipScope =
-      normalizedBinary === 'aip' || scopeKey.toLowerCase() === 'aip';
-    if (platform === 'win32' && appDataDir && isAipScope) {
-      await syncWin32AipAppDataIntoVault(vaultDir, appDataDir).catch(() => undefined);
+    let extracted: ExtractAuthBundleResult;
+    if (scopeType === 'harness') {
+      extracted = await extractHarnessAuthBundle({
+        harness: scopeKey as HarnessType,
+        cliProfile: profile,
+        stateRoot,
+        sourceDir: vaultDir,
+      });
+    } else {
+      // Windows: read rotated `aip.exe` credentials from %APPDATA%\aip back into
+      // the vault dir before hashing, so the refresh syncs to peer runners.
+      const platform = options.platform ?? process.platform;
+      const appDataDir =
+        options.appDataDir?.trim() ||
+        (platform === 'win32' ? process.env.APPDATA?.trim() : undefined);
+      const normalizedBinary = options.companionBinary
+        ? stripWindowsExecutableExtension(path.basename(options.companionBinary.trim())).toLowerCase()
+        : '';
+      const isAipScope =
+        normalizedBinary === 'aip' || scopeKey.toLowerCase() === 'aip';
+      if (platform === 'win32' && appDataDir && isAipScope) {
+        await syncWin32AipAppDataIntoVault(vaultDir, appDataDir).catch(() => undefined);
+      }
+      extracted = await extractCompanionAuthBundle({
+        scopeKey,
+        stateDirs: companionStateDirs ?? [],
+        stateRoot,
+        sourceDir: vaultDir,
+        sourcePreference: 'vault',
+        binary: options.companionBinary,
+        platform: options.platform,
+        appDataDir: platform === 'win32' ? appDataDir : undefined,
+      });
     }
-    extracted = await extractCompanionAuthBundle({
-      scopeKey,
-      stateDirs: companionStateDirs ?? [],
-      stateRoot,
-      sourceDir: vaultDir,
-      binary: options.companionBinary,
-      platform: options.platform,
-      appDataDir: platform === 'win32' ? appDataDir : undefined,
-    });
-  }
 
-  if (!extracted.ok) return null;
-  if (extracted.bundle.contentHash === previousHash) return null;
+    if (!extracted.ok) return null;
+    if (extracted.bundle.contentHash === previousHash) return null;
 
-  hashes[key] = {
-    contentHash: extracted.bundle.contentHash,
-    version: (hashes[key]?.version ?? 0) + 1,
-    accountHint: extracted.bundle.accountHint ?? hashes[key]?.accountHint ?? null,
-    updatedAt: new Date().toISOString(),
-    // Preserve the vault-managed file set so subsequent syncs still know which
-    // auth files to prune after an in-place OAuth token refresh.
-    managedFiles: hashes[key]?.managedFiles,
-  };
-  await writeHashesRecord(stateRoot, hashes);
+    const nextVersion = (previousEntry?.version ?? 0) + 1;
+    hashes[key] = {
+      contentHash: extracted.bundle.contentHash,
+      version: nextVersion,
+      accountHint: extracted.bundle.accountHint ?? previousEntry?.accountHint ?? null,
+      updatedAt: new Date().toISOString(),
+      // Preserve the vault-managed and mirrored file sets so subsequent syncs
+      // still know which auth files to prune after an in-place OAuth refresh.
+      managedFiles: previousEntry?.managedFiles,
+      mirroredFiles: previousEntry?.mirroredFiles,
+    };
+    await writeHashesRecord(stateRoot, hashes);
 
-  return {
-    ...extracted.bundle,
-    version: hashes[key]!.version,
-  };
+    return {
+      ...extracted.bundle,
+      version: nextVersion,
+      ...(baseVersion !== null ? { baseVersion } : {}),
+    };
+  });
 }

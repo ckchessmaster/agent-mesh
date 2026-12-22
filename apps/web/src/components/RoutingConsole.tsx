@@ -926,7 +926,7 @@ export function RoutingConsole({
                 disabled={authVaultBusy !== null || !cliAuthStatus?.runnerOnline}
                 onClick={() => void handleCaptureAuthVault()}
                 className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-45"
-                title="Capture existing CLI logins from the selected runner into the encrypted Auth Vault"
+                title="Capture live CLI logins from the selected runner's native config directory into the encrypted Auth Vault"
               >
                 {authVaultBusy === 'capture' ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1255,6 +1255,101 @@ export function RoutingConsole({
                             {st.detail}
                           </div>
                         )}
+                        {(() => {
+                          const companionId = db?.id ?? st?.id;
+                          const vaultBundle = companionId
+                            ? authVault?.bundles.find(
+                                (b) =>
+                                  b.scopeType === 'companion' &&
+                                  b.scopeKey === companionId &&
+                                  b.cliProfile === '',
+                              )
+                            : undefined;
+                          if (!vaultBundle) return null;
+                          const bundleKey = formatAuthVaultBundleKey(
+                            'companion',
+                            vaultBundle.scopeKey,
+                            '',
+                          );
+                          const syncCapableRunners =
+                            authVault?.runners.filter((r) => r.authSyncEnabled) ?? [];
+                          const syncedCount = syncCapableRunners.filter((r) =>
+                            r.syncedKeys.includes(bundleKey),
+                          ).length;
+                          const authorityRunnerId =
+                            authVault?.authoritativeRunnerByKey?.[bundleKey] ?? null;
+                          const runnerErrors = syncCapableRunners
+                            .map((r) => ({
+                              runnerId: r.runnerId,
+                              error: r.syncErrors?.[bundleKey],
+                            }))
+                            .filter((e): e is { runnerId: string; error: string } =>
+                              Boolean(e.error),
+                            );
+                          const staleRunners = syncCapableRunners.filter(
+                            (r) => !r.syncedKeys.includes(bundleKey),
+                          );
+                          return (
+                            <div
+                              className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px] text-indigo-700 dark:text-indigo-300"
+                              title={`Source: ${vaultBundle.sourceRunnerId ?? 'unknown'} (${vaultBundle.sourcePlatform ?? '?'})`}
+                            >
+                              <span className="inline-flex items-center gap-0.5 rounded bg-indigo-500/15 px-1.5 py-0.5 font-medium">
+                                <Cloud className="h-2.5 w-2.5" />
+                                Vault v{vaultBundle.version}
+                              </span>
+                              {syncCapableRunners.length > 0 && (
+                                <span
+                                  className={`text-[9px] ${
+                                    staleRunners.length > 0
+                                      ? 'font-medium text-amber-700 dark:text-amber-400'
+                                      : 'text-[var(--text-muted)]'
+                                  }`}
+                                  title={
+                                    staleRunners.length > 0
+                                      ? `Out of sync: ${staleRunners.map((r) => `${r.runnerId} (v${r.appliedVersions?.[bundleKey] ?? 0})`).join(', ')}`
+                                      : 'All sync-enabled runners match current vault version'
+                                  }
+                                >
+                                  {syncedCount}/{syncCapableRunners.length} runners
+                                </span>
+                              )}
+                              {authorityRunnerId && (
+                                <span
+                                  className="rounded bg-[var(--bg-surface)] px-1 py-0.5 font-mono text-[9px] text-[var(--text-secondary)]"
+                                  title="Single runner elected to run periodic token-refreshing health probes"
+                                >
+                                  Refresher: {authorityRunnerId}
+                                </span>
+                              )}
+                              {runnerErrors.map((entry) => (
+                                <span
+                                  key={entry.runnerId}
+                                  className="rounded border border-rose-600/35 dark:border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[9px] text-rose-700 dark:text-rose-400"
+                                  title={entry.error}
+                                >
+                                  {entry.runnerId}: {entry.error.slice(0, 48)}
+                                </span>
+                              ))}
+                              <button
+                                type="button"
+                                disabled={authVaultBusy !== null}
+                                onClick={() =>
+                                  void handleDeleteAuthVaultBundle(
+                                    vaultBundle.id,
+                                    displayName,
+                                  )
+                                }
+                                title={`Clear Synced Auth for ${displayName}`}
+                                aria-label={`Clear Synced Auth for ${displayName}`}
+                                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-400 disabled:opacity-45"
+                              >
+                                <Trash2 className="h-2.5 w-2.5" />
+                                Clear Vault
+                              </button>
+                            </div>
+                          );
+                        })()}
                       </div>
                       <span
                         className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badgeClass}`}

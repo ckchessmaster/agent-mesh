@@ -1883,10 +1883,12 @@ describe('Visual benchmark presets, artifact extractor, and capture RPC schemas'
       cliProfile: 'work',
       contentHash: 'abc123',
       version: 2,
+      baseVersion: 1,
       accountHint: 'user@example.com',
       files: [{ relativePath: '.credentials.json', contentBase64: 'e30=', mode: 0o600 }],
     });
     expect(bundle.files).toHaveLength(1);
+    expect(bundle.baseVersion).toBe(1);
 
     expect(() =>
       AuthVaultBundlePayloadSchema.parse({
@@ -1926,25 +1928,36 @@ describe('Visual benchmark presets, artifact extractor, and capture RPC schemas'
       capabilities: [],
       authSyncEnabled: true,
       authBundleHashes: { 'harness:claude:': 'hash1' },
+      authBundleVersions: { 'harness:claude:': 2 },
+      authSyncErrors: { 'companion:aip:': 'EACCES: mirror failed' },
       timestamp: now,
     });
     expect(hello.authSyncEnabled).toBe(true);
     expect(hello.authBundleHashes?.['harness:claude:']).toBe('hash1');
+    expect(hello.authBundleVersions?.['harness:claude:']).toBe(2);
+    expect(hello.authSyncErrors?.['companion:aip:']).toContain('EACCES');
 
     const syncMsg = ServerToRunnerMessageSchema.parse({
       type: 'auth_vault_sync',
       requestId: 'sync-1',
       upserts: [bundle],
       deletes: [{ scopeType: 'harness', scopeKey: 'codex', cliProfile: '' }],
+      authoritativeKeys: ['companion:aip:'],
     });
     expect(syncMsg.type).toBe('auth_vault_sync');
+    if (syncMsg.type === 'auth_vault_sync') {
+      expect(syncMsg.authoritativeKeys).toEqual(['companion:aip:']);
+    }
 
     const captureReq = ServerToRunnerMessageSchema.parse({
       type: 'auth_vault_capture_request',
       requestId: 'cap-1',
-      targets: [{ scopeType: 'harness', scopeKey: 'claude', cliProfile: '' }],
+      targets: [{ scopeType: 'harness', scopeKey: 'claude', cliProfile: '', forceSource: 'native' }],
     });
     expect(captureReq.type).toBe('auth_vault_capture_request');
+    if (captureReq.type === 'auth_vault_capture_request') {
+      expect(captureReq.targets?.[0]?.forceSource).toBe('native');
+    }
 
     const updateMsg = RunnerToServerMessageSchema.parse({
       type: 'auth_vault_update',
@@ -1961,10 +1974,16 @@ describe('Visual benchmark presets, artifact extractor, and capture RPC schemas'
       runnerId: 'win-1',
       requestId: 'sync-1',
       appliedHashes: { 'harness:claude:work': 'abc123' },
+      appliedVersions: { 'harness:claude:work': 2 },
+      syncErrors: { 'companion:aip:': 'permission denied' },
       results: [{ key: 'harness:claude:work', status: 'applied' }],
       timestamp: now,
     });
     expect(ackMsg.type).toBe('auth_vault_sync_ack');
+    if (ackMsg.type === 'auth_vault_sync_ack') {
+      expect(ackMsg.appliedVersions?.['harness:claude:work']).toBe(2);
+      expect(ackMsg.syncErrors?.['companion:aip:']).toBe('permission denied');
+    }
   });
 
   it('parses PolyStrata workload, GPU, lifecycle, and catalog/install RPC schemas', () => {

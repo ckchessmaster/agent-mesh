@@ -40,8 +40,10 @@ import {
   extractCompanionAuthBundle,
   extractHarnessAuthBundle,
   readAuthVaultHashes,
+  readAuthVaultVersions,
   rehashAppliedVaultBundle,
   removeAuthVaultBundle,
+  type ApplyAuthVaultBundleOptions,
 } from './harnesses/auth-bundle.js';
 import {
   HarnessTurnExecutor,
@@ -303,6 +305,8 @@ export interface RunnerDaemonOptions {
   buildCliLoginLaunchSpecImpl?: typeof buildCliLoginLaunchSpec;
   buildCompanionLoginLaunchSpecImpl?: typeof buildCompanionLoginLaunchSpec;
   syncCliAuthStateImpl?: typeof syncCliAuthState;
+  /** Override native mirror options passed to `applyAuthVaultBundle` (defaults to host env). */
+  authVaultMirrorOptions?: ApplyAuthVaultBundleOptions;
   discoverRunnerSkillsImpl?: typeof discoverRunnerSkills;
   /** Automatically ensure bare mirror + session worktree before running a turn (default true). */
   autoPrepareWorktree?: boolean;
@@ -577,6 +581,15 @@ export class RunnerDaemon {
   private readonly executionLocks = new Map<string, Promise<void>>();
   /** Per-companion guard so concurrent probes cannot race the same rehash/emit. */
   private readonly companionRefreshInFlight = new Set<string>();
+  /** Per-bundle lock serializing `handleAuthVaultSync` with `refreshAppliedCompanionBundles`. */
+  private readonly authScopeLocks = new Map<string, Promise<void>>();
+  /** Companion bundle keys for which this runner is the elected periodic refresh authority. */
+  private authoritativeVaultKeys: Set<string> | null = null;
+  /** Per-bundle last apply/mirror error surfaced in `runner_hello` and `auth_vault_sync_ack`. */
+  private readonly lastAuthSyncErrors = new Map<string, string>();
+  /** Resolvers notified when the initial post-connect `auth_vault_sync` finishes. */
+  private initialAuthSyncWaiters: Array<() => void> = [];
+  private readonly authVaultMirrorOptions?: ApplyAuthVaultBundleOptions;
   private syncedCompanions: CompanionProbeSpec[] = [];
   private cachedCapabilities: RunnerCapability[] | null = null;
   private capabilitiesCachedAt = 0;
@@ -638,6 +651,7 @@ export class RunnerDaemon {
     this.buildCompanionLoginLaunchSpecImpl =
       options.buildCompanionLoginLaunchSpecImpl ?? buildCompanionLoginLaunchSpec;
     this.syncCliAuthStateImpl = options.syncCliAuthStateImpl ?? syncCliAuthState;
+    this.authVaultMirrorOptions = options.authVaultMirrorOptions;
     this.discoverRunnerSkillsImpl =
       options.discoverRunnerSkillsImpl ?? discoverRunnerSkills;
     this.autoPrepareWorktree = options.autoPrepareWorktree ?? true;
@@ -903,14 +917,102 @@ export class RunnerDaemon {
     return Array.from(keys).filter(Boolean);
   }
 
+  private getAuthVaultMirrorOptions(): ApplyAuthVaultBundleOptions {
+    if (this.authVaultMirrorOptions) {
+      return this.authVaultMirrorOptions;
+    }
+    return {
+      platform: process.platform,
+      appDataDir: process.env.APPDATA,
+      xdgConfigHome: process.env.XDG_CONFIG_HOME,
+      homeDir: os.homedir(),
+    };
+  }
+
+  private async withAuthScopeLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.authScopeLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.authScopeLocks.set(key, next);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.authScopeLocks.get(key) === next) {
+        this.authScopeLocks.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Returns whether this runner should run proactive periodic command health
+   * probes (e.g. `aip status`) for `binaryOrName`. When the server has elected
+   * refresh authorities (`authoritativeVaultKeys !== null`), only the elected
+   * authority probes proactively so peers don't race rotating refresh tokens.
+   */
+  shouldProbeCompanionCommand(binaryOrName: string): boolean {
+    if (!this.config.authSyncEnabled) return true;
+    if (this.authoritativeVaultKeys === null) return true;
+    const keys = this.resolveCompanionVaultKeys(binaryOrName);
+    const matchingCompanions = this.syncedCompanions.filter((c) => {
+      const cands = [c.id, c.name, c.binary].map((v) => v?.trim().toLowerCase());
+      return keys.some((k) => cands.includes(k.trim().toLowerCase()));
+    });
+    if (matchingCompanions.length === 0) return true;
+    for (const c of matchingCompanions) {
+      const vaultKey = formatAuthVaultBundleKey('companion', c.id, '');
+      if (this.authoritativeVaultKeys.has(vaultKey)) {
+        return true;
+      }
+    }
+    // If no authority key is assigned for any matched companion yet (e.g. first login
+    // before a bundle exists in the vault), allow probing as usual.
+    const anyTracked = matchingCompanions.some((c) => {
+      const vaultKey = formatAuthVaultBundleKey('companion', c.id, '');
+      return this.lastAuthSyncErrors.has(vaultKey);
+    });
+    return this.authoritativeVaultKeys.size === 0 && !anyTracked ? true : false;
+  }
+
+  /**
+   * Waits briefly for the initial post-connect `auth_vault_sync` so waking
+   * runners don't run a proactive probe with a stale token before sync arrives.
+   */
+  async waitForInitialAuthSync(timeoutMs = 5_000): Promise<void> {
+    if (!this.config.authSyncEnabled || this.authoritativeVaultKeys !== null) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        this.initialAuthSyncWaiters = this.initialAuthSyncWaiters.filter((w) => w !== done);
+        resolve();
+      }, timeoutMs);
+      timer.unref?.();
+      this.initialAuthSyncWaiters.push(done);
+    });
+  }
+
+  private resolveInitialAuthSyncWaiters(): void {
+    if (this.initialAuthSyncWaiters.length === 0) return;
+    const waiters = this.initialAuthSyncWaiters.splice(0);
+    for (const waiter of waiters) {
+      waiter();
+    }
+  }
+
   /**
    * Re-hashes applied companion vault bundles (e.g. `aip`) after any invocation
    * that may rotate OAuth credentials in-place (`aip status` probes, `aip
    * models`, quota probes, turns wrapped via a companion). When a bundle's
-   * content hash changed, emits `auth_vault_update` (`reason: 'refresh'`) so the
-   * control plane persists the rotated token and fans it out to peer runners —
-   * otherwise each runner keeps using its stale local copy and the session is
-   * invalidated on the next refresh.
+   * content hash changed, emits `auth_vault_update` (`reason: 'refresh'`) with
+   * `baseVersion` so the control plane enforces optimistic CAS before fanning out.
    */
   async refreshAppliedCompanionBundles(companionKeys?: readonly string[]): Promise<void> {
     if (!this.config.authSyncEnabled) return;
@@ -928,32 +1030,35 @@ export class RunnerDaemon {
     for (const companion of companions) {
       const scopeKey = companion.id?.trim();
       if (!scopeKey) continue;
+      const bundleKey = formatAuthVaultBundleKey('companion', scopeKey, '');
       if (this.companionRefreshInFlight.has(scopeKey)) continue;
       this.companionRefreshInFlight.add(scopeKey);
       try {
-        const stateDirs = this.getEffectiveCompanionStateDirs(
-          companion.stateDirs,
-          companion.binary,
-        );
-        const refreshed = await rehashAppliedVaultBundle(
-          this.config.stateRoot,
-          'companion',
-          scopeKey,
-          '',
-          stateDirs,
-          { companionBinary: companion.binary },
-        ).catch(() => null);
-        if (!refreshed) continue;
-        this.logger?.info?.(
-          `[runner] Companion auth bundle refreshed (${scopeKey}, binary=${companion.binary || 'unknown'}); emitting auth_vault_update reason=refresh`,
-        );
-        this.wsClient.send({
-          type: 'auth_vault_update',
-          runnerId: this.config.runnerId,
-          reason: 'refresh',
-          bundles: [refreshed],
-          nonPortable: [],
-          timestamp: new Date().toISOString(),
+        await this.withAuthScopeLock(bundleKey, async () => {
+          const stateDirs = this.getEffectiveCompanionStateDirs(
+            companion.stateDirs,
+            companion.binary,
+          );
+          const refreshed = await rehashAppliedVaultBundle(
+            this.config.stateRoot,
+            'companion',
+            scopeKey,
+            '',
+            stateDirs,
+            { companionBinary: companion.binary },
+          ).catch(() => null);
+          if (!refreshed) return;
+          this.logger?.info?.(
+            `[runner] Companion auth bundle refreshed (${scopeKey}, binary=${companion.binary || 'unknown'}, baseVersion=${refreshed.baseVersion ?? 'none'}); emitting auth_vault_update reason=refresh`,
+          );
+          this.wsClient.send({
+            type: 'auth_vault_update',
+            runnerId: this.config.runnerId,
+            reason: 'refresh',
+            bundles: [refreshed],
+            nonPortable: [],
+            timestamp: new Date().toISOString(),
+          });
         });
       } finally {
         this.companionRefreshInFlight.delete(scopeKey);
@@ -1234,9 +1339,16 @@ export class RunnerDaemon {
     ]);
     const gpuInference = this.config.gpuInference ?? gpus.length > 0;
     const strata = strataInstances.find((entry) => entry.instanceId === 'default') ?? null;
-    const authBundleHashes = this.config.authSyncEnabled
-      ? await readAuthVaultHashes(this.config.stateRoot).catch(() => ({}))
-      : {};
+    const [authBundleHashes, authBundleVersions] = this.config.authSyncEnabled
+      ? await Promise.all([
+          readAuthVaultHashes(this.config.stateRoot).catch(() => ({})),
+          readAuthVaultVersions(this.config.stateRoot).catch(() => ({})),
+        ])
+      : [{}, {}];
+    const authSyncErrors =
+      this.config.authSyncEnabled && this.lastAuthSyncErrors.size > 0
+        ? Object.fromEntries(this.lastAuthSyncErrors.entries())
+        : undefined;
     const [npxAvailable, trivyProbe] = await Promise.all([
       this.refreshNpxAvailable(true),
       this.refreshTrivyCapability(true, { allowAutoInstall: true }),
@@ -1268,6 +1380,8 @@ export class RunnerDaemon {
       trivyVersion: trivyProbe.version,
       authSyncEnabled: this.config.authSyncEnabled,
       authBundleHashes,
+      authBundleVersions,
+      ...(authSyncErrors ? { authSyncErrors } : {}),
       totalMemoryMb,
       maxConcurrentTurns: this.config.maxConcurrentTurns,
       harnessSyncStatus: this.harnessManager.getStatus(),
@@ -2579,7 +2693,20 @@ export class RunnerDaemon {
         // Companion (e.g. `aip`) invocations wrapped via commandPrefix rotate
         // their OAuth tokens in the vault's local .config dir too — sync those
         // back to the control plane so peer runners don't reuse a stale token.
-        await this.refreshAppliedCompanionBundles().catch(() => undefined);
+        // Skip refresh on auth/offline/refusal failures so revoked state is
+        // never fanned out to healthy peers.
+        const isAuthOrTransportFailure =
+          outcome.errorCode === 'auth_failed' ||
+          outcome.errorCode === 'companion_offline' ||
+          Boolean(
+            outcome.error &&
+              /\b(identity\s+request\s+(?:refused|unavailable)|credential\s+(?:revoked|invalid|expired|rejected|refused|unsafe)|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused))\b/i.test(
+                outcome.error,
+              ),
+          );
+        if (!isAuthOrTransportFailure) {
+          await this.refreshAppliedCompanionBundles().catch(() => undefined);
+        }
       }
 
       if (finalStatus === 'cancelled' && !emittedCancelledEvent && !record.supersededOrTimedOut) {
@@ -3262,8 +3389,15 @@ export class RunnerDaemon {
 
       // The companion auth checks above run `<companion> status` with
       // XDG_CONFIG_HOME pointed at the local vault dir; aip may have rotated
-      // its refresh token there. Push any rotation back to the control plane.
-      await this.refreshAppliedCompanionBundles().catch(() => undefined);
+      // its refresh token there. Push any rotation back to the control plane,
+      // skipping companions that failed auth or are unavailable so revoked
+      // state is never fanned out to peers.
+      const healthyCompanionKeys = companions
+        .filter((c) => c.available && c.authenticated !== false)
+        .flatMap((c) => [c.id, c.name, c.binary].filter((v): v is string => Boolean(v?.trim())));
+      if (healthyCompanionKeys.length > 0) {
+        await this.refreshAppliedCompanionBundles(healthyCompanionKeys).catch(() => undefined);
+      }
     } catch (err) {
       this.wsClient.send({
         type: 'cli_auth_status_result',
@@ -3307,8 +3441,12 @@ export class RunnerDaemon {
       });
 
       // `<companion> models` runs against the local vault .config dir; sync any
-      // in-place token rotation back to the control plane.
-      if (companionVaultKeys && companionVaultKeys.length > 0) {
+      // in-place token rotation back to the control plane, skipping auth failures.
+      if (
+        companionVaultKeys &&
+        companionVaultKeys.length > 0 &&
+        !result.requiresAuth
+      ) {
         await this.refreshAppliedCompanionBundles(companionVaultKeys).catch(() => undefined);
       }
     } catch (err) {
@@ -3340,8 +3478,18 @@ export class RunnerDaemon {
       });
 
       // Companion-backed quota probes read the local vault .config dir; sync
-      // any in-place token rotation back to the control plane.
-      await this.refreshAppliedCompanionBundles().catch(() => undefined);
+      // any in-place token rotation back to the control plane, skipping any
+      // snapshots that reported auth or availability errors.
+      const quotaAuthFailed = snapshots.some(
+        (s) =>
+          s.error &&
+          /\b(401|403|unauthorized|not\s+logged\s+in|login\s+required|identity\s+request\s+(?:refused|unavailable)|credential\s+(?:revoked|invalid|expired|rejected|refused|unsafe)|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused))\b/i.test(
+            s.error,
+          ),
+      );
+      if (!quotaAuthFailed) {
+        await this.refreshAppliedCompanionBundles().catch(() => undefined);
+      }
     } catch (err) {
       this.wsClient.send({
         type: 'provider_quota_result',
@@ -3653,6 +3801,7 @@ export class RunnerDaemon {
           resolvedBinary: resolvedLoginBin,
           baseEnv: process.env,
         });
+        await tightenAipCredentialDirs(launchSpec.env);
         const matchedCompanion =
           (message.cliLoginCompanionId
             ? this.syncedCompanions.find((c) => c.id === message.cliLoginCompanionId)
@@ -3791,16 +3940,30 @@ export class RunnerDaemon {
       return;
     }
 
+    if (message.authoritativeKeys !== undefined) {
+      this.authoritativeVaultKeys = new Set(message.authoritativeKeys);
+      this.resolveInitialAuthSyncWaiters();
+    }
+
     for (const bundle of message.upserts) {
       const key = formatAuthVaultBundleKey(bundle.scopeType, bundle.scopeKey, bundle.cliProfile);
       try {
-        await applyAuthVaultBundle(this.config.stateRoot, bundle);
+        await this.withAuthScopeLock(key, async () => {
+          await applyAuthVaultBundle(
+            this.config.stateRoot,
+            bundle,
+            this.getAuthVaultMirrorOptions(),
+          );
+        });
+        this.lastAuthSyncErrors.delete(key);
         results.push({ key, status: 'applied' });
       } catch (err) {
+        const errorText = err instanceof Error ? err.message : String(err);
+        this.lastAuthSyncErrors.set(key, errorText);
         results.push({
           key,
           status: 'error',
-          error: err instanceof Error ? err.message : String(err),
+          error: errorText,
         });
       }
     }
@@ -3808,28 +3971,42 @@ export class RunnerDaemon {
     for (const del of message.deletes) {
       const key = formatAuthVaultBundleKey(del.scopeType, del.scopeKey, del.cliProfile);
       try {
-        await removeAuthVaultBundle(
-          this.config.stateRoot,
-          del.scopeType,
-          del.scopeKey,
-          del.cliProfile,
-        );
+        await this.withAuthScopeLock(key, async () => {
+          await removeAuthVaultBundle(
+            this.config.stateRoot,
+            del.scopeType,
+            del.scopeKey,
+            del.cliProfile,
+          );
+        });
+        this.lastAuthSyncErrors.delete(key);
         results.push({ key, status: 'deleted' });
       } catch (err) {
+        const errorText = err instanceof Error ? err.message : String(err);
+        this.lastAuthSyncErrors.set(key, errorText);
         results.push({
           key,
           status: 'error',
-          error: err instanceof Error ? err.message : String(err),
+          error: errorText,
         });
       }
     }
 
-    const appliedHashes = await readAuthVaultHashes(this.config.stateRoot).catch(() => ({}));
+    const [appliedHashes, appliedVersions] = await Promise.all([
+      readAuthVaultHashes(this.config.stateRoot).catch(() => ({})),
+      readAuthVaultVersions(this.config.stateRoot).catch(() => ({})),
+    ]);
+    const syncErrors =
+      this.lastAuthSyncErrors.size > 0
+        ? Object.fromEntries(this.lastAuthSyncErrors.entries())
+        : undefined;
     this.wsClient.send({
       type: 'auth_vault_sync_ack',
       runnerId: this.config.runnerId,
       ...(message.requestId ? { requestId: message.requestId } : {}),
       appliedHashes,
+      appliedVersions,
+      ...(syncErrors ? { syncErrors } : {}),
       results,
       timestamp: new Date().toISOString(),
     });
@@ -3875,7 +4052,11 @@ export class RunnerDaemon {
             stateRoot: this.config.stateRoot,
           });
           if (res.ok) {
-            await applyAuthVaultBundle(this.config.stateRoot, res.bundle).catch(() => undefined);
+            await applyAuthVaultBundle(
+              this.config.stateRoot,
+              res.bundle,
+              this.getAuthVaultMirrorOptions(),
+            ).catch(() => undefined);
             bundles.push(res.bundle);
           } else if (!res.portable) {
             nonPortable.push({
@@ -3899,9 +4080,17 @@ export class RunnerDaemon {
             stateDirs,
             stateRoot: this.config.stateRoot,
             binary: companion?.binary,
+            sourcePreference: target.forceSource ?? 'native',
+            xdgConfigHome: process.env.XDG_CONFIG_HOME,
+            platform: process.platform,
+            appDataDir: process.env.APPDATA,
           });
           if (res.ok) {
-            await applyAuthVaultBundle(this.config.stateRoot, res.bundle).catch(() => undefined);
+            await applyAuthVaultBundle(
+              this.config.stateRoot,
+              res.bundle,
+              this.getAuthVaultMirrorOptions(),
+            ).catch(() => undefined);
             bundles.push(res.bundle);
           }
         }
@@ -3927,6 +4116,7 @@ export class RunnerDaemon {
       scopeKey: string;
       cliProfile: string;
       stateDirs?: string[];
+      forceSource?: 'native' | 'vault';
     }>
   > {
     const targets: Array<{
@@ -3934,6 +4124,7 @@ export class RunnerDaemon {
       scopeKey: string;
       cliProfile: string;
       stateDirs?: string[];
+      forceSource?: 'native' | 'vault';
     }> = [];
 
     for (const harness of HarnessTypeSchema.options) {
@@ -3986,6 +4177,13 @@ export class RunnerDaemon {
     companionBinary?: string,
   ): Promise<void> {
     try {
+      const loginHome = loginEnv.HOME || os.homedir();
+      const loginXdg =
+        loginEnv.XDG_CONFIG_HOME &&
+        (loginEnv.HOME === process.env.HOME ||
+          path.resolve(loginEnv.XDG_CONFIG_HOME).startsWith(path.resolve(loginHome)))
+          ? loginEnv.XDG_CONFIG_HOME
+          : undefined;
       const res =
         scopeType === 'harness'
           ? await extractHarnessAuthBundle({
@@ -3999,11 +4197,19 @@ export class RunnerDaemon {
               stateDirs: companionStateDirs ?? [],
               stateRoot: this.config.stateRoot,
               binary: companionBinary,
-              sourceDir: loginEnv.HOME || os.homedir(),
+              sourceDir: loginHome,
+              sourcePreference: 'native',
+              xdgConfigHome: loginXdg,
+              platform: process.platform,
+              appDataDir: loginEnv.APPDATA ?? process.env.APPDATA,
             });
 
       if (res.ok) {
-        await applyAuthVaultBundle(this.config.stateRoot, res.bundle).catch(() => undefined);
+        await applyAuthVaultBundle(
+          this.config.stateRoot,
+          res.bundle,
+          this.getAuthVaultMirrorOptions(),
+        ).catch(() => undefined);
         this.wsClient.send({
           type: 'auth_vault_update',
           runnerId: this.config.runnerId,

@@ -105,9 +105,10 @@ export function buildProviderHealthProbeTargets(
 
 export const BACKOFF_503_SECONDS = [30, 120, 300] as const;
 export const DEFAULT_COOLDOWN_429_SECONDS = 900; // 15 minutes
+export const DEFAULT_COOLDOWN_AUTH_FAILURE_SECONDS = 120; // 2 minutes (cleared immediately on fresh login)
 export const DEFAULT_OPENROUTER_AUTH_KEY_URL = 'https://openrouter.ai/api/v1/auth/key';
 
-export type ProviderFailureKind = 'rate_limit' | 'service_unavailable' | 'other';
+export type ProviderFailureKind = 'rate_limit' | 'service_unavailable' | 'auth_failure' | 'other';
 
 export interface ProviderFailureInput {
   httpStatus?: number | null;
@@ -188,12 +189,34 @@ export function normalizeBaseUrl(url: string): string {
   }
 }
 
+const IDENTITY_UNAVAILABLE_RE = /\bcredential\s+identity\s+request\s+unavailable\b/i;
+
+const AUTH_FAILURE_CODES = new Set([
+  '401',
+  '403',
+  'auth_failed',
+  'unauthorized',
+  'authentication_failed',
+  'invalid_api_key',
+  'invalid_token',
+]);
+
+const AUTH_FAILURE_MESSAGE_RE =
+  /\b(unauthorized|authentication\s+failed|authentication\s+required|re-?authentication\s+required|invalid[_\s-]?api[_\s-]?key|invalid[_\s-]?token|not\s+logged\s+in|not\s+authenticated|no\s+authentication\s+information|token\s+(?:expired|revoked|rejected|refused)|expired\s+token|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused)|identity\s+request\s+refused|credential\s+(?:revoked|invalid|expired|rejected|refused|unsafe\s+or\s+unavailable\s+storage)|classic\s+personal\s+access\s+token|bad\s+credentials|login\s+required|forbidden)\b/i;
+
 export function classifyProviderFailure(input: ProviderFailureInput): ProviderFailureKind {
   const code = input.errorCode?.trim().toLowerCase() ?? '';
   const msg = input.errorMessage?.trim().toLowerCase() ?? '';
 
   if (code === 'preflight_unreachable') {
     return input.httpStatus === 429 ? 'rate_limit' : 'service_unavailable';
+  }
+
+  // `aip: credential identity request unavailable` is a DNS/Tailscale/transport
+  // outage, NOT a revoked/missing login. Treat as service_unavailable so it
+  // uses 503 backoff & failover without prompting the user to re-login.
+  if (IDENTITY_UNAVAILABLE_RE.test(msg)) {
+    return 'service_unavailable';
   }
 
   if (
@@ -216,6 +239,15 @@ export function classifyProviderFailure(input: ProviderFailureInput): ProviderFa
       ))
   ) {
     return 'service_unavailable';
+  }
+
+  if (
+    input.httpStatus === 401 ||
+    input.httpStatus === 403 ||
+    AUTH_FAILURE_CODES.has(code) ||
+    AUTH_FAILURE_MESSAGE_RE.test(msg)
+  ) {
+    return 'auth_failure';
   }
 
   return 'other';
@@ -279,7 +311,7 @@ export function parseResetDelaySeconds(text: string | null | undefined): number 
 
 export function isFailoverEligibleFailure(input: ProviderFailureInput): boolean {
   const kind = classifyProviderFailure(input);
-  return kind === 'rate_limit' || kind === 'service_unavailable';
+  return kind === 'rate_limit' || kind === 'service_unavailable' || kind === 'auth_failure';
 }
 
 /**
@@ -445,6 +477,27 @@ export class QuotaHealthTracker {
       };
     }
 
+    if (kind === 'auth_failure') {
+      const cooldownSeconds = DEFAULT_COOLDOWN_AUTH_FAILURE_SECONDS;
+      const cooldownUntil = new Date(now.getTime() + cooldownSeconds * 1000);
+
+      await this.providerStore.updateHealth(provider.id, {
+        healthState: 'cooldown',
+        cooldownUntil,
+        lastError: errorSummary,
+      });
+
+      return {
+        kind,
+        failoverEligible: true,
+        cooldownSeconds,
+        cooldownUntil,
+        healthState: 'cooldown',
+        outcome: 'error',
+        consecutive503Count: this.getConsecutive503Count(provider.id),
+      };
+    }
+
     // Other non-failover error: record lastError without putting provider into cooldown
     await this.providerStore.updateHealth(provider.id, {
       healthState: provider.healthState === 'disabled' ? 'disabled' : 'degraded',
@@ -475,6 +528,29 @@ export class QuotaHealthTracker {
   async resetHealth(providerId: string): Promise<ProviderAccountDto | null> {
     this.consecutive503Counts.delete(providerId);
     return this.providerStore.resetHealth(providerId);
+  }
+
+  /**
+   * Immediately clears cooldowns caused by authentication failures (leaving
+   * active 429/503 cooldowns intact) after a fresh login or auth capture.
+   */
+  async clearAuthFailureCooldowns(providerIds: readonly string[]): Promise<ProviderAccountDto[]> {
+    const uniqueIds = new Set(providerIds.filter(Boolean));
+    if (uniqueIds.size === 0) return [];
+    const updated: ProviderAccountDto[] = [];
+    for (const providerId of uniqueIds) {
+      const provider = await this.providerStore.getById(providerId);
+      if (!provider || provider.healthState === 'disabled') continue;
+      if (provider.healthState === 'healthy' && !provider.cooldownUntil && !provider.lastError) {
+        continue;
+      }
+      if (classifyProviderFailure({ errorMessage: provider.lastError }) !== 'auth_failure') {
+        continue;
+      }
+      const res = await this.providerStore.resetHealth(providerId);
+      if (res) updated.push(res);
+    }
+    return updated;
   }
 
   /**
@@ -529,13 +605,18 @@ export class QuotaHealthTracker {
           continue;
         }
 
-        // Scoped probe reports (by accountId or baseUrl) must NOT wipe active cooldowns
-        // (neither 429 rate-limit nor 503/outage cooldowns, since companion probes like
-        // `aip status` only verify gateway auth and not backend model serving).
+        // Scoped probe reports (by accountId or baseUrl) must NOT wipe active 429/503
+        // cooldowns (since companion probes like `aip status` only verify gateway auth
+        // and not backend model serving). Auth-failure cooldowns *can* be cleared when
+        // the scoped auth probe reports healthy again.
         // Backoff counters (`consecutive503Counts`) are only cleared on a real successful
         // turn (`recordSuccess`) or explicit `resetHealth`.
         if (isProviderInCooldown(provider, now)) {
-          continue;
+          const isAuthCooldown =
+            classifyProviderFailure({ errorMessage: provider.lastError }) === 'auth_failure';
+          if (!isAuthCooldown) {
+            continue;
+          }
         }
 
         if (
@@ -580,13 +661,32 @@ export class QuotaHealthTracker {
         });
         if (res) updated.push(res);
       } else {
-        // degraded
-        const res = await this.providerStore.updateHealth(provider.id, {
-          healthState: 'degraded',
-          cooldownUntil: null,
-          lastError: report.detail ?? 'Degraded',
-        });
-        if (res) updated.push(res);
+        // degraded: when a scoped companion probe reports HTTP 401 / auth failure,
+        // apply a short auth-failure cooldown so model-router skips the provider and
+        // fails over instead of routing turns into a wall.
+        const isAuthFailure =
+          report.httpStatus === 401 ||
+          classifyProviderFailure({
+            httpStatus: report.httpStatus,
+            errorMessage: report.detail,
+          }) === 'auth_failure';
+        if (isAuthFailure && !isHarnessWideCapabilityReport) {
+          const cooldownSeconds = DEFAULT_COOLDOWN_AUTH_FAILURE_SECONDS;
+          const cooldownUntil = new Date(now.getTime() + cooldownSeconds * 1000);
+          const res = await this.providerStore.updateHealth(provider.id, {
+            healthState: 'cooldown',
+            cooldownUntil,
+            lastError: report.detail ?? 'Authentication required',
+          });
+          if (res) updated.push(res);
+        } else {
+          const res = await this.providerStore.updateHealth(provider.id, {
+            healthState: 'degraded',
+            cooldownUntil: null,
+            lastError: report.detail ?? 'Degraded',
+          });
+          if (res) updated.push(res);
+        }
       }
     }
 

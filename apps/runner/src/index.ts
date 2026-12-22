@@ -106,6 +106,8 @@ export function createRunnerRuntime(
       daemonRef?.getEffectiveAllowedWrapperBinaries() ?? config.allowedWrapperBinaries,
     resolveCompanionVaultKeys: (binary) =>
       daemonRef?.resolveCompanionVaultKeys(binary) ?? [binary],
+    shouldProbeCompanionCommand: (binary) =>
+      daemonRef?.shouldProbeCompanionCommand(binary) ?? true,
     onCommandProbeComplete: (binary, probe) => {
       if (probe?.authFailure) {
         // The backend rejected the companion's credentials (e.g. aip's
@@ -140,7 +142,15 @@ export function createRunnerRuntime(
     shipActionHandler: options.shipActionHandler ?? createRunnerShipHandler(),
     onConnected: () => {
       options.onConnected?.();
-      void companionMonitor.probeOnce();
+      const d = daemonRef;
+      if (d) {
+        void d
+          .waitForInitialAuthSync(5_000)
+          .catch(() => undefined)
+          .then(() => companionMonitor.probeOnce());
+      } else {
+        void companionMonitor.probeOnce();
+      }
     },
     onSyncProviderProbes: (targets, syncOptions) => {
       options.onSyncProviderProbes?.(targets, syncOptions);

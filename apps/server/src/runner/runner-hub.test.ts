@@ -1805,8 +1805,10 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
         m.type === 'auth_vault_sync' &&
         m.upserts.some((u) => u.scopeType === 'companion' && u.scopeKey === companionUuid),
     );
-    // Source runner is not re-synced with its own update
-    expect(k8sRunner.received.filter((m) => m.type === 'auth_vault_sync').length).toBe(0);
+    // Source runner is not re-synced with its own bundle upsert (it may receive authoritativeKeys assignment)
+    expect(
+      k8sRunner.received.filter((m) => m.type === 'auth_vault_sync' && m.upserts.length > 0).length,
+    ).toBe(0);
     expect(prevWinSyncCount).toBeGreaterThanOrEqual(0);
 
     // A second update with the same content hash is not re-fanned out
@@ -1834,8 +1836,45 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
     });
     await new Promise((r) => setTimeout(r, 50));
     expect(
-      winRunner.received.filter((m) => m.type === 'auth_vault_sync').length,
+      winRunner.received.filter((m) => m.type === 'auth_vault_sync' && m.upserts.length > 0).length,
     ).toBe(prevWinSyncCount + 1);
+
+    // A stale refresh (baseVersion=1 when server is already at v2) is rejected and pushed back authoritative v2
+    const winPrevBeforeStale = winRunner.received.filter(
+      (m) => m.type === 'auth_vault_sync' && m.upserts.length > 0,
+    ).length;
+    k8sRunner.send({
+      type: 'auth_vault_update',
+      runnerId: 'k8s-refresh-1',
+      reason: 'refresh',
+      bundles: [
+        {
+          scopeType: 'companion',
+          scopeKey: companionUuid,
+          cliProfile: '',
+          contentHash: 'hash-aip-stale',
+          version: 2,
+          baseVersion: 99,
+          files: [
+            {
+              relativePath: '.config/aip/session.json',
+              contentBase64: Buffer.from('{"access":"stale"}').toString('base64'),
+            },
+          ],
+        },
+      ],
+      nonPortable: [],
+      timestamp: new Date().toISOString(),
+    });
+    await waitForReceived(
+      k8sRunner,
+      (m) =>
+        m.type === 'auth_vault_sync' &&
+        m.upserts.some((u) => u.contentHash === 'hash-aip-refreshed'),
+    );
+    expect(
+      winRunner.received.filter((m) => m.type === 'auth_vault_sync' && m.upserts.length > 0).length,
+    ).toBe(winPrevBeforeStale);
   });
 
   it('forwards POST /api/runners/:runnerId/clear-memory to runner and updates freeMemoryMb', async () => {

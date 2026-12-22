@@ -2370,6 +2370,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
         args: loginCommand.slice(1),
         env: { ...process.env, HOME: homeDir },
       }),
+      authVaultMirrorOptions: {},
       syncCliAuthStateImpl: async () => {},
     });
 

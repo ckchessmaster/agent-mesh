@@ -26,6 +26,7 @@ const CaptureAuthVaultBodySchema = z.object({
         scopeKey: z.string().min(1),
         cliProfile: z.string().default(''),
         stateDirs: z.array(z.string().min(1)).optional(),
+        forceSource: z.enum(['native', 'vault']).optional(),
       }),
     )
     .optional(),
@@ -43,6 +44,9 @@ export interface RunnerAuthSyncSummary {
   authSyncEnabled: boolean;
   syncedKeys: string[];
   staleKeys: string[];
+  appliedVersions: Record<string, number>;
+  syncErrors: Record<string, string>;
+  authoritativeKeys: string[];
 }
 
 function buildRunnerSyncSummaries(
@@ -70,6 +74,9 @@ function buildRunnerSyncSummaries(
       authSyncEnabled: r.authSyncEnabled !== false,
       syncedKeys,
       staleKeys,
+      appliedVersions: r.authBundleVersions ?? {},
+      syncErrors: r.authSyncErrors ?? {},
+      authoritativeKeys: r.authoritativeKeys ?? [],
     };
   });
 }
@@ -79,17 +86,24 @@ export function registerAuthVaultRoutes(
   deps: AuthVaultRoutesDeps,
 ): void {
   app.get('/api/auth-vault', async () => {
-    const bundles = await deps.cliAuthVaultStore.listMetadata();
+    const [bundles, authoritativeRunnerByKey] = await Promise.all([
+      deps.cliAuthVaultStore.listMetadata(),
+      deps.runnerHub.computeAuthVaultAuthorities(),
+    ]);
     const runners = buildRunnerSyncSummaries(bundles, deps.runnerHub);
-    return { bundles, runners };
+    return { bundles, runners, authoritativeRunnerByKey };
   });
 
   app.post('/api/auth-vault/capture', async (request, reply) => {
     const parsed = CaptureAuthVaultBodySchema.parse(request.body ?? {});
     try {
+      const targets = parsed.targets?.map((t) => ({
+        ...t,
+        forceSource: t.forceSource ?? ('native' as const),
+      }));
       const { runnerId, update } = await deps.runnerHub.captureAuthFromRunner({
         runnerId: parsed.runnerId,
-        targets: parsed.targets,
+        targets,
       });
       const bundles = await deps.cliAuthVaultStore.listMetadata();
       return {
