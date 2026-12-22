@@ -21,6 +21,14 @@ export interface EnsureWorktreeOptions {
   branchName?: string;
   worktreePath?: string;
   pat?: string;
+  /** When true, create/re-enter the worktree in detached HEAD mode so it never locks `branchName`. */
+  detached?: boolean;
+  /** Optional git ref/SHA to check out when `detached` is true. */
+  startRef?: string;
+  /** When true, allow detaching an inactive managed sibling worktree even if it has uncommitted changes. */
+  forceDetachBranch?: boolean;
+  /** Active session IDs on this runner (used to avoid detaching a worktree mid-turn). */
+  activeSessionIds?: ReadonlySet<string>;
 }
 
 export interface WorktreeInfo {
@@ -97,6 +105,41 @@ export interface DirectCheckoutInfo {
   baseBranch: string;
   headCommit: string;
   created: boolean;
+}
+
+export type WorktreeBranchLockReason = 'active' | 'dirty' | 'external';
+
+export class WorktreeBranchLockedError extends Error {
+  readonly code = 'WORKTREE_BRANCH_LOCKED';
+  readonly branchName: string;
+  readonly conflictPath: string;
+  readonly conflictSessionId: string | null;
+  readonly reason: WorktreeBranchLockReason;
+
+  constructor(params: {
+    branchName: string;
+    conflictPath: string;
+    conflictSessionId?: string | null;
+    reason: WorktreeBranchLockReason;
+  }) {
+    const ownerLabel = params.conflictSessionId
+      ? `session "${params.conflictSessionId}"`
+      : `worktree "${params.conflictPath}"`;
+    const reasonDetail =
+      params.reason === 'active'
+        ? `${ownerLabel} is actively running a turn`
+        : params.reason === 'dirty'
+          ? `${ownerLabel} has uncommitted changes (use "Release Branch Lock & Retry" to detach it without losing files)`
+          : `it is checked out outside AgentMesh's managed sessions directory at "${params.conflictPath}"`;
+    super(
+      `Branch '${params.branchName}' is already checked out at '${params.conflictPath}': ${reasonDetail}.`,
+    );
+    this.name = 'WorktreeBranchLockedError';
+    this.branchName = params.branchName;
+    this.conflictPath = params.conflictPath;
+    this.conflictSessionId = params.conflictSessionId ?? null;
+    this.reason = params.reason;
+  }
 }
 
 export class DirectCheckoutDirtyError extends Error {
@@ -402,6 +445,9 @@ export class GitWorktreeManager {
   /**
    * Creates or non-destructively re-enters a per-session isolated git worktree.
    * Existing worktrees are never reset or overwritten (`checkout -B` is never used).
+   *
+   * When `options.detached` is true, the worktree is checked out in detached HEAD mode
+   * so it never locks `refs/heads/<branchName>` (used by read-only `pr_review` sessions).
    */
   async ensureWorktree(options: EnsureWorktreeOptions): Promise<WorktreeInfo> {
     const mirrorPath = await this.ensureMirror(options.repoSlug, options.cloneUrl, options.pat);
@@ -409,6 +455,7 @@ export class GitWorktreeManager {
     const worktreePath = options.worktreePath
       ? path.resolve(options.worktreePath)
       : this.getSessionWorktreePath(options.sessionId);
+    const detached = options.detached === true;
 
     return this.withRepoLock(mirrorPath, async () => {
       await fs.mkdir(path.dirname(worktreePath), { recursive: true });
@@ -428,7 +475,7 @@ export class GitWorktreeManager {
           repoSlug: options.repoSlug,
           mirrorPath,
           worktreePath,
-          branchName: currentBranch,
+          branchName: detached ? currentBranch : currentBranch,
           baseBranch: options.baseBranch,
           headCommit,
           created: false,
@@ -440,6 +487,38 @@ export class GitWorktreeManager {
         await fs.rm(worktreePath, { recursive: true, force: true });
       }
 
+      if (detached) {
+        const targetRef = await this.resolveDetachedStartRef(
+          mirrorPath,
+          options.startRef,
+          branchName,
+          options.baseBranch,
+        );
+        await this.runGit([
+          '--git-dir',
+          mirrorPath,
+          'worktree',
+          'add',
+          '--detach',
+          worktreePath,
+          targetRef,
+        ]);
+        const headCommit = (
+          await this.runGit(['-C', worktreePath, 'rev-parse', 'HEAD'])
+        ).stdout.trim();
+
+        return {
+          sessionId: options.sessionId,
+          repoSlug: options.repoSlug,
+          mirrorPath,
+          worktreePath,
+          branchName: 'HEAD',
+          baseBranch: options.baseBranch,
+          headCommit,
+          created: true,
+        };
+      }
+
       const branchExists =
         (
           await this.runGit(
@@ -449,6 +528,13 @@ export class GitWorktreeManager {
         ).exitCode === 0;
 
       if (branchExists) {
+        await this.releaseBranchLockIfSafe({
+          mirrorPath,
+          branchName,
+          targetWorktreePath: worktreePath,
+          forceDetach: options.forceDetachBranch === true,
+          activeSessionIds: options.activeSessionIds,
+        });
         await this.runGit(['--git-dir', mirrorPath, 'worktree', 'add', worktreePath, branchName]);
       } else {
         const startRef = await this.resolveStartRef(mirrorPath, options.baseBranch);
@@ -479,6 +565,137 @@ export class GitWorktreeManager {
         created: true,
       };
     });
+  }
+
+  /**
+   * Resolves the best ref to check out in detached HEAD mode:
+   * explicit `startRef` -> `origin/<branchName>` -> `refs/heads/<branchName>` -> `resolveStartRef(baseBranch)`.
+   */
+  private async resolveDetachedStartRef(
+    mirrorPath: string,
+    startRef: string | undefined,
+    branchName: string,
+    baseBranch: string,
+  ): Promise<string> {
+    const candidates: string[] = [];
+    if (startRef?.trim()) {
+      candidates.push(startRef.trim());
+    }
+    if (branchName) {
+      candidates.push(`refs/remotes/origin/${branchName}`, `refs/heads/${branchName}`);
+    }
+    for (const ref of candidates) {
+      const verify = await this.runGit(
+        ['--git-dir', mirrorPath, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`],
+        { allowNonZero: true },
+      );
+      if (verify.exitCode === 0) {
+        return ref;
+      }
+    }
+    return this.resolveStartRef(mirrorPath, baseBranch);
+  }
+
+  /**
+   * Checks `git worktree list --porcelain` for another worktree holding `refs/heads/<branchName>`.
+   * - If the conflicting path no longer exists on disk, prunes stale worktree entries.
+   * - If it is a managed sibling worktree under `this.sessionsDir`, inactive, and either clean
+   *   or `forceDetach` is set, detaches its HEAD (`checkout --detach`) preserving all files.
+   * - Otherwise throws `WorktreeBranchLockedError`.
+   */
+  private async releaseBranchLockIfSafe(params: {
+    mirrorPath: string;
+    branchName: string;
+    targetWorktreePath: string;
+    forceDetach: boolean;
+    activeSessionIds?: ReadonlySet<string>;
+  }): Promise<void> {
+    const listRes = await this.runGit(
+      ['--git-dir', params.mirrorPath, 'worktree', 'list', '--porcelain'],
+      { allowNonZero: true },
+    );
+    if (listRes.exitCode !== 0) return;
+
+    const targetRef = `refs/heads/${params.branchName}`;
+    const resolvedTarget = path.resolve(params.targetWorktreePath);
+    const resolvedSessionsDir = path.resolve(this.sessionsDir);
+
+    let currentPath: string | null = null;
+    let currentBranch: string | null = null;
+    const conflicts: string[] = [];
+
+    const flush = () => {
+      if (
+        currentPath &&
+        currentBranch === targetRef &&
+        path.resolve(currentPath) !== resolvedTarget
+      ) {
+        conflicts.push(path.resolve(currentPath));
+      }
+      currentPath = null;
+      currentBranch = null;
+    };
+
+    for (const rawLine of listRes.stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) {
+        flush();
+        continue;
+      }
+      if (line.startsWith('worktree ')) {
+        currentPath = line.slice('worktree '.length).trim();
+      } else if (line.startsWith('branch ')) {
+        currentBranch = line.slice('branch '.length).trim();
+      }
+    }
+    flush();
+
+    for (const conflictPath of conflicts) {
+      if (!(await pathExists(conflictPath))) {
+        await this.runGit(['--git-dir', params.mirrorPath, 'worktree', 'prune'], {
+          allowNonZero: true,
+        });
+        continue;
+      }
+
+      const rel = path.relative(resolvedSessionsDir, conflictPath);
+      const isManagedSibling =
+        rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
+
+      if (!isManagedSibling) {
+        throw new WorktreeBranchLockedError({
+          branchName: params.branchName,
+          conflictPath,
+          reason: 'external',
+        });
+      }
+
+      const conflictSessionId = rel.split(path.sep)[0] ?? null;
+      if (conflictSessionId && params.activeSessionIds?.has(conflictSessionId)) {
+        throw new WorktreeBranchLockedError({
+          branchName: params.branchName,
+          conflictPath,
+          conflictSessionId,
+          reason: 'active',
+        });
+      }
+
+      if (!params.forceDetach) {
+        const statusRes = await this.runGit(['-C', conflictPath, 'status', '--porcelain'], {
+          allowNonZero: true,
+        });
+        if (statusRes.exitCode === 0 && statusRes.stdout.trim().length > 0) {
+          throw new WorktreeBranchLockedError({
+            branchName: params.branchName,
+            conflictPath,
+            conflictSessionId,
+            reason: 'dirty',
+          });
+        }
+      }
+
+      await this.runGit(['-C', conflictPath, 'checkout', '--detach']);
+    }
   }
 
   /**

@@ -319,6 +319,30 @@ async function mirrorCompanionAipFiles(
   return [...nextMirrored].sort();
 }
 
+/**
+ * Tightens the full directory chain from the auth-vault root down to `scopeDir`
+ * (`auth-vault/<scopeType>/<scopeKey>/<profile>`) to 0700. Kubernetes mounts
+ * the PVC workspaces root at 2775 and `fsGroup` + setgid inheritance creates
+ * new vault directories at 2770; `aip` rejects credential storage whenever ANY
+ * ancestor of `$XDG_CONFIG_HOME/aip` is group- or world-writable without the
+ * sticky bit (`aip: credential unsafe or unavailable storage`). Hardening on
+ * every apply means freshly synced companion directories pass `aip`'s ancestor
+ * check without waiting for a pod restart (the entrypoint handles the boot-time
+ * pass over pre-existing vault state). POSIX only.
+ */
+async function hardenVaultDirChain(stateRoot: string, scopeDir: string): Promise<void> {
+  const vaultRoot = path.resolve(getAuthVaultRoot(stateRoot));
+  let cur = path.resolve(scopeDir);
+  while (true) {
+    await fs.chmod(cur, 0o700).catch(() => undefined);
+    if (cur === vaultRoot) break;
+    if (!cur.startsWith(vaultRoot + path.sep)) break;
+    const next = path.dirname(cur);
+    if (next === cur) break;
+    cur = next;
+  }
+}
+
 export async function applyAuthVaultBundle(
   stateRoot: string,
   bundle: AuthVaultBundlePayload,
@@ -403,6 +427,9 @@ export async function applyAuthVaultBundle(
     }
 
     await fs.mkdir(scopeDir, { recursive: true, mode: 0o700 });
+    if (platform !== 'win32') {
+      await hardenVaultDirChain(stateRoot, scopeDir);
+    }
     for (const file of validatedFiles) {
       const parentDir = path.dirname(file.targetPath);
       await fs.mkdir(parentDir, { recursive: true, mode: 0o700 });

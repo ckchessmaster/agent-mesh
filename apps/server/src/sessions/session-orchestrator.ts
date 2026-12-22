@@ -2727,6 +2727,7 @@ export class SessionOrchestrator {
                 (repo ? `/workspaces/sessions/${session.id}` : `/scratch/${session.id}`),
               branchName: repo ? (session.branchName ?? `agentmesh/${session.id.slice(0, 8)}`) : null,
               baseBranch: repo ? repo.defaultBranch : null,
+              ...(session.sessionKind === 'pr_review' ? { detachedHead: true } : {}),
               harness: provider.harnessType,
               accountId: provider.id,
               model: effectiveModel,

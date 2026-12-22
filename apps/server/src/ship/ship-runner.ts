@@ -2332,7 +2332,6 @@ export class ShipRunner {
       phase: 'pr_review',
       status: 'idle',
       branchName: session.branchName,
-      worktreePath: session.worktreePath?.trim() || `/workspaces/sessions/${session.id}`,
       requiredLabels: session.requiredLabels,
     });
 

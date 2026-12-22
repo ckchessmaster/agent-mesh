@@ -912,4 +912,57 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     });
     await expect(fs.stat(path.join(xdgDir, 'aip', 'session.json'))).rejects.toThrow();
   });
+
+  it('hardens setgid/group-writable auth-vault ancestor dirs to 0700 on apply', async () => {
+    if (process.platform === 'win32') return;
+    const root = await makeTempDir('am-auth-harden-');
+    const stateRoot = path.join(root, 'state');
+    const vaultRoot = path.join(stateRoot, 'auth-vault');
+    const companionDir = path.join(vaultRoot, 'companion');
+    const scopeDir = getAuthVaultScopeDir(stateRoot, 'companion', 'aip-hardening', '');
+
+    // Simulate the Kubernetes fsGroup mount pathology: the PVC state root is
+    // group-writable (2775) and setgid inheritance leaves the pre-existing
+    // auth-vault chain group-writable at 2770. `aip` rejects credential
+    // storage when any ancestor is group/world-writable without the sticky
+    // bit, so every dir in the vault chain must end up 0700 after apply.
+    await fs.mkdir(companionDir, { recursive: true });
+    await fs.chmod(stateRoot, 0o2775);
+    await fs.chmod(vaultRoot, 0o2770);
+    await fs.chmod(companionDir, 0o2770);
+
+    const files = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from('{"access":"tok"}').toString('base64'),
+        mode: 0o600,
+      },
+    ];
+    const applied = await applyAuthVaultBundle(stateRoot, {
+      scopeType: 'companion',
+      scopeKey: 'aip-hardening',
+      cliProfile: '',
+      contentHash: computeAuthBundleHash(files),
+      version: 1,
+      files,
+    });
+    expect(applied.dir).toBe(scopeDir);
+
+    const chainDirs = [
+      vaultRoot,
+      companionDir,
+      scopeDir,
+      path.join(scopeDir, '.config'),
+      path.join(scopeDir, '.config', 'aip'),
+    ];
+    for (const dir of chainDirs) {
+      const st = await fs.stat(dir);
+      // 0o7777 also catches a lingering setgid (0o2000) bit.
+      expect(st.mode & 0o7777, `dir mode for ${dir}`).toBe(0o700);
+    }
+
+    // Credential file modes from the bundle are preserved (0600, not 0700).
+    const fileSt = await fs.stat(path.join(scopeDir, '.config', 'aip', 'session.json'));
+    expect(fileSt.mode & 0o777).toBe(0o600);
+  });
 });

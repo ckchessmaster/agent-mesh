@@ -31,6 +31,7 @@ import {
 import { PlaywrightSessionManager } from './desktop/playwright-session-manager.js';
 import {
   DirectCheckoutDirtyError,
+  WorktreeBranchLockedError,
   GitWorktreeManager,
   deriveRepoSlug,
   sanitizeRepoSlug,
@@ -2584,6 +2585,12 @@ export class RunnerDaemon {
               message.sessionId,
               message.worktreePath,
             );
+            const activeSessionIds = new Set<string>();
+            for (const active of this.activeTurns.values()) {
+              if (active.sessionId && active.sessionId !== message.sessionId) {
+                activeSessionIds.add(active.sessionId);
+              }
+            }
             const wt = await this.worktreeManager.ensureWorktree({
               sessionId: message.sessionId,
               repoSlug,
@@ -2592,6 +2599,12 @@ export class RunnerDaemon {
               branchName: message.branchName ?? `agentmesh/${message.sessionId.slice(0, 8)}`,
               worktreePath: targetWorktreePath,
               pat,
+              ...(message.detachedHead !== undefined ? { detached: message.detachedHead } : {}),
+              ...(message.startRef !== undefined ? { startRef: message.startRef } : {}),
+              ...(message.forceDetachBranch !== undefined
+                ? { forceDetachBranch: message.forceDetachBranch }
+                : {}),
+              activeSessionIds,
             });
             resolvedWorktreePath = wt.worktreePath;
             resolvedBranchName = wt.branchName;
@@ -2763,7 +2776,7 @@ export class RunnerDaemon {
           : errMessage,
         errorCode: wasAborted
           ? 'TURN_CANCELLED'
-          : err instanceof DirectCheckoutDirtyError
+          : err instanceof DirectCheckoutDirtyError || err instanceof WorktreeBranchLockedError
             ? err.code
             : 'TURN_EXECUTION_ERROR',
         durationMs,
