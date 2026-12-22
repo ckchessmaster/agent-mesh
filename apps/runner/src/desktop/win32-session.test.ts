@@ -44,30 +44,13 @@ describe('Win32SessionMonitor & keep-awake policy', () => {
   it('computes keep-awake state accurately for every RUNNER_KEEP_AWAKE policy', () => {
     expect(
       computeShouldKeepAwake({
-        policy: 'accepting_work',
-        acceptingWork: true,
-        computerUseActive: false,
-      }),
-    ).toBe(true);
-    expect(
-      computeShouldKeepAwake({
-        policy: 'accepting_work',
-        acceptingWork: false,
-        computerUseActive: true,
-      }),
-    ).toBe(false);
-
-    expect(
-      computeShouldKeepAwake({
         policy: 'computer_use',
-        acceptingWork: true,
         computerUseActive: false,
       }),
     ).toBe(false);
     expect(
       computeShouldKeepAwake({
         policy: 'computer_use',
-        acceptingWork: false,
         computerUseActive: true,
       }),
     ).toBe(true);
@@ -75,14 +58,12 @@ describe('Win32SessionMonitor & keep-awake policy', () => {
     expect(
       computeShouldKeepAwake({
         policy: 'always',
-        acceptingWork: false,
         computerUseActive: false,
       }),
     ).toBe(true);
     expect(
       computeShouldKeepAwake({
         policy: 'off',
-        acceptingWork: true,
         computerUseActive: true,
       }),
     ).toBe(false);

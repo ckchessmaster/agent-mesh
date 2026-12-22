@@ -1380,17 +1380,6 @@ export class ApiClient {
     });
   }
 
-  async setRunnerAccepting(runnerId: string, acceptingWork: boolean): Promise<RunnerDto> {
-    const res = await this.request<{ runner: RunnerDto }>(
-      `/api/runners/${encodeURIComponent(runnerId)}/accepting`,
-      {
-        method: 'PUT',
-        body: JSON.stringify({ acceptingWork }),
-      },
-    );
-    return res.runner;
-  }
-
   async setRunnerConcurrency(
     runnerId: string,
     maxConcurrentTurns: number | null,

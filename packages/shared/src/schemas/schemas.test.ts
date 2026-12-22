@@ -104,8 +104,6 @@ import {
   ServerDispatchTurnMessageSchema,
   ServerToRunnerMessageSchema,
   SessionSchema,
-  SetRunnerAcceptingInputSchema,
-  SetRunnerAcceptingResponseSchema,
   ShipPipelineDetailsSchema,
   ShipPolicySchema,
   shouldCheckOpenRouterBalance,
@@ -877,7 +875,6 @@ describe('shared Zod contracts', () => {
       version: '3.6.3',
       role: 'local',
       labels: ['godot'],
-      acceptingWork: false,
       authTokenId: 'desktop-win',
       capabilities: [],
       activeTurnIds: [],
@@ -886,8 +883,6 @@ describe('shared Zod contracts', () => {
       diskFreeMb: 80_000,
     });
     expect(RunnerListResponseSchema.parse({ runners: [runnerInfo] }).runners).toHaveLength(1);
-    expect(SetRunnerAcceptingInputSchema.parse({ acceptingWork: true }).acceptingWork).toBe(true);
-    expect(SetRunnerAcceptingResponseSchema.parse({ runner: runnerInfo }).runner.acceptingWork).toBe(false);
 
     const tokenDto = RunnerTokenSchema.parse({
       id: 'rtok_1',
@@ -1036,7 +1031,6 @@ describe('shared Zod contracts', () => {
       version: '3.6.3',
       role: 'local',
       labels: ['windows'],
-      acceptingWork: true,
       capabilities: [],
       activeTurnIds: [],
       connectedAt: now,
@@ -1172,7 +1166,6 @@ describe('shared Zod contracts', () => {
       arch: 'x64',
       version: '3.6.3',
       role: 'local',
-      acceptingWork: true,
       capabilities: [],
       connectedAt: now,
       lastHeartbeatAt: now,
@@ -1195,7 +1188,6 @@ describe('shared Zod contracts', () => {
 
     const syncState = ServerToRunnerMessageSchema.parse({
       type: 'sync_runner_state',
-      acceptingWork: false,
     });
     expect(syncState.type).toBe('sync_runner_state');
 
@@ -1645,7 +1637,6 @@ describe('memory schemas', () => {
       platform: 'win32',
       version: '3.14.0',
       role: 'local',
-      acceptingWork: true,
       capabilities: [],
       connectedAt: now,
       lastHeartbeatAt: now,
@@ -2036,7 +2027,6 @@ describe('Visual benchmark presets, artifact extractor, and capture RPC schemas'
       platform: 'win32',
       version: '3.20.0',
       role: 'local',
-      acceptingWork: true,
       capabilities: [],
       connectedAt: now,
       lastHeartbeatAt: now,
@@ -2227,7 +2217,6 @@ describe('Visual benchmark presets, artifact extractor, and capture RPC schemas'
       platform: 'win32',
       version: '3.23.5',
       role: 'local',
-      acceptingWork: true,
       capabilities: [],
       connectedAt: now,
       lastHeartbeatAt: now,
@@ -2266,7 +2255,6 @@ describe('Visual benchmark presets, artifact extractor, and capture RPC schemas'
 
     const stateMsg = ServerSyncRunnerStateMessageSchema.parse({
       type: 'sync_runner_state',
-      acceptingWork: true,
       agentExecution: false,
       labels: ['gpu-host'],
     });
@@ -2344,7 +2332,6 @@ describe('Visual benchmark presets, artifact extractor, and capture RPC schemas'
       platform: 'linux',
       version: '3.7.0',
       role: 'pooled',
-      acceptingWork: true,
       capabilities: [],
       connectedAt: now,
       lastHeartbeatAt: now,

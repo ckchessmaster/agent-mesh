@@ -145,7 +145,7 @@ function WorkspaceShell() {
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
   const [rightDrawerOpen, setRightDrawerOpen] = useState(false);
-  const [rightDrawerTab, setRightDrawerTab] = useState<DrawerTab>('spec');
+  const [rightDrawerTab, setRightDrawerTab] = useState<DrawerTab>('ship');
 
   // Global server data
   const [serverHealthy, setServerHealthy] = useState(true);
@@ -293,16 +293,6 @@ function WorkspaceShell() {
       // keep existing runners snapshot on transient poll errors
     }
   }, []);
-
-  const handleToggleRunnerAccepting = useCallback(
-    async (runnerId: string, acceptingWork: boolean) => {
-      const updated = await apiClient.setRunnerAccepting(runnerId, acceptingWork);
-      setRunners((prev) =>
-        prev.map((r) => (r.runnerId === updated.runnerId ? updated : r)),
-      );
-    },
-    [],
-  );
 
   const handleUpdateRunnerConcurrency = useCallback(
     async (runnerId: string, maxConcurrentTurns: number | null) => {
@@ -1485,7 +1475,6 @@ function WorkspaceShell() {
             runners={runners}
             bootingRunners={bootingRunners}
             latestRunnerRelease={latestRunnerRelease}
-            onToggleRunnerAccepting={handleToggleRunnerAccepting}
             onUpdateRunnerConcurrency={handleUpdateRunnerConcurrency}
             onTriggerRunnerUpdate={handleTriggerRunnerUpdate}
             onControlRunnerStrata={handleControlRunnerStrata}

@@ -619,7 +619,6 @@ export const RunnerInfoSchema = z.object({
   reportedDedicated: z.boolean().optional(),
   prioritySource: z.enum(['runner', 'token']).optional(),
   dedicatedSource: z.enum(['runner', 'token']).optional(),
-  acceptingWork: z.boolean(),
   authTokenId: z.string().min(1).nullable().optional(),
   capabilities: z.array(RunnerCapabilitySchema),
   activeTurnIds: z.array(z.string().min(1)).default([]),
@@ -774,16 +773,6 @@ export const RunnerListResponseSchema = z.object({
   runners: z.array(RunnerInfoSchema),
 });
 export type RunnerListResponse = z.infer<typeof RunnerListResponseSchema>;
-
-export const SetRunnerAcceptingInputSchema = z.object({
-  acceptingWork: z.boolean(),
-});
-export type SetRunnerAcceptingInput = z.infer<typeof SetRunnerAcceptingInputSchema>;
-
-export const SetRunnerAcceptingResponseSchema = z.object({
-  runner: RunnerInfoSchema,
-});
-export type SetRunnerAcceptingResponse = z.infer<typeof SetRunnerAcceptingResponseSchema>;
 
 export const SetRunnerConcurrencyInputSchema = z.object({
   maxConcurrentTurns: RunnerMaxConcurrentTurnsSchema.nullable(),
@@ -1826,7 +1815,6 @@ export const ServerUpdateRunnerMessageSchema = z.object({
 
 export const ServerSyncRunnerStateMessageSchema = z.object({
   type: z.literal('sync_runner_state'),
-  acceptingWork: z.boolean(),
   agentExecution: z.boolean().optional(),
   labels: z.array(RunnerLabelSchema).optional(),
 });

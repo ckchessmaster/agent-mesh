@@ -253,14 +253,11 @@ class PowerShellSessionTransport implements Win32SessionTransport {
 
 export function computeShouldKeepAwake(opts: {
   policy: RunnerKeepAwakePolicy;
-  acceptingWork: boolean;
   computerUseActive: boolean;
 }): boolean {
   switch (opts.policy) {
     case 'always':
       return true;
-    case 'accepting_work':
-      return opts.acceptingWork;
     case 'computer_use':
       return opts.computerUseActive;
     case 'off':

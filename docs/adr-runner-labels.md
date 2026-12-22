@@ -21,7 +21,7 @@ With the introduction of `computer-use` desktop and browser automation, users ne
    - Updating a token via `PATCH /api/runner-tokens/:id` calls `RunnerHub.applyTokenLabelsOverride(tokenId, labels)`, updating every connected runner authenticated by that token immediately without dropping its WebSocket or restarting the runner process.
 3. **`computer-use` Session Routing**:
    - When a session has `computerUse: true`, `SessionOrchestrator` merges `'computer-use'` into `requiredLabels` at dispatch time alongside any project `requiredLabels`.
-   - Combined with the local runner's paused-by-default `acceptingWork: false` state, computer-use turns can only land on explicitly labeled, un-paused workstation runners.
+   - Combined with explicit `computer-use` runner labeling, computer-use turns can only land on explicitly labeled workstation runners.
 
 ## Consequences
 

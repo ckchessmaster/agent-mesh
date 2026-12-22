@@ -156,6 +156,39 @@ function extractMcpImagesFromOutput(
   return images;
 }
 
+function collectInlineImageSources(activity: readonly MessageActivityItem[]): Set<string> {
+  const sources = new Set<string>();
+  for (const item of activity) {
+    if (item.kind !== 'tool') continue;
+    for (const img of extractMcpImagesFromOutput(item.output)) {
+      sources.add(img.src);
+    }
+  }
+  return sources;
+}
+
+function parsePersistedNotice(msg: MessageDto): LiveNotice | null {
+  if (msg.role !== 'system') return null;
+  const content = msg.content.trim();
+  const isFailover = content.startsWith('Auto-switched ');
+  const isModelSwitch = content.startsWith('Switched model ');
+  if (!isFailover && !isModelSwitch) return null;
+  const sepIdx = content.indexOf(' · ');
+  const summary = sepIdx >= 0 ? content.slice(0, sepIdx) : content;
+  const detail = sepIdx >= 0 ? content.slice(sepIdx + 3) : undefined;
+  return {
+    id: msg.id,
+    kind: isFailover ? 'failover' : 'model_switched',
+    summary,
+    detail,
+    timestamp: msg.createdAt,
+  };
+}
+
+function isScreenshotArtifact(artifact: SessionArtifactDto): boolean {
+  return artifact.kind === 'screenshot' || artifact.content.startsWith('data:image/');
+}
+
 function deriveLiveActivity(streamState: LiveStreamState): MessageActivityItem[] {
   if (streamState.activity.length > 0) {
     return streamState.activity;
@@ -886,6 +919,71 @@ export function ChatView({
   const showLiveStreamingBubble = isRunning && !completedAlreadyRendered;
   const liveActivity = deriveLiveActivity(streamState);
 
+  const persistedNoticeSummaries = new Set<string>();
+  for (const msg of messages) {
+    const parsed = parsePersistedNotice(msg);
+    if (parsed) {
+      persistedNoticeSummaries.add(parsed.summary);
+    } else if (msg.role === 'system') {
+      const trimmed = msg.content.trim();
+      const sepIdx = trimmed.indexOf(' · ');
+      persistedNoticeSummaries.add(sepIdx >= 0 ? trimmed.slice(0, sepIdx) : trimmed);
+      persistedNoticeSummaries.add(trimmed);
+    }
+  }
+
+  const unpersistedNotices = streamState.notices.filter(
+    (notice) => !persistedNoticeSummaries.has(notice.summary),
+  );
+
+  type TimelineEntry =
+    | { kind: 'message'; id: string; sortMs: number; order: number; message: MessageDto }
+    | { kind: 'notice'; id: string; sortMs: number; order: number; notice: LiveNotice };
+
+  const timelineEntries: TimelineEntry[] = [
+    ...messages.map((message, idx) => ({
+      kind: 'message' as const,
+      id: message.id,
+      sortMs: Date.parse(message.createdAt) || 0,
+      order: idx,
+      message,
+    })),
+    ...unpersistedNotices.map((notice, idx) => ({
+      kind: 'notice' as const,
+      id: `live-notice-${notice.id}`,
+      sortMs: Date.parse(notice.timestamp) || 0,
+      order: messages.length + idx,
+      notice,
+    })),
+  ].sort((a, b) => (a.sortMs !== b.sortMs ? a.sortMs - b.sortMs : a.order - b.order));
+
+  const assistantMessages = messages
+    .filter((m) => m.role === 'assistant')
+    .map((m) => ({ msg: m, timeMs: Date.parse(m.createdAt) || 0 }))
+    .sort((a, b) => a.timeMs - b.timeMs);
+
+  const screenshotArtifacts = artifacts.filter(isScreenshotArtifact);
+  const screenshotsByMessageId = new Map<string, SessionArtifactDto[]>();
+  const liveScreenshots: SessionArtifactDto[] = [];
+  const turnStartMs = streamState.turnStartedAt ? Date.parse(streamState.turnStartedAt) || 0 : 0;
+
+  for (const shot of screenshotArtifacts) {
+    const shotMs = Date.parse(shot.updatedAt) || 0;
+    if (showLiveStreamingBubble && turnStartMs > 0 && shotMs >= turnStartMs) {
+      liveScreenshots.push(shot);
+      continue;
+    }
+    const owner =
+      assistantMessages.find((entry) => entry.timeMs >= shotMs) ??
+      assistantMessages[assistantMessages.length - 1];
+    if (!owner) continue;
+    const inlineSources = collectInlineImageSources(resolveMessageActivity(owner.msg));
+    if (inlineSources.has(shot.content)) continue;
+    const list = screenshotsByMessageId.get(owner.msg.id) ?? [];
+    list.push(shot);
+    screenshotsByMessageId.set(owner.msg.id, list);
+  }
+
   return (
     <div
       ref={scrollContainerRef}
@@ -960,12 +1058,21 @@ export function ChatView({
           </div>
         )}
 
-        {/* Message History */}
-        {messages.map((msg) => {
+        {/* Chronological Message & Notice Timeline */}
+        {timelineEntries.map((entry) => {
+          if (entry.kind === 'notice') {
+            return <NoticePill key={entry.id} notice={entry.notice} />;
+          }
+
+          const msg = entry.message;
           const isUser = msg.role === 'user';
           const isSystem = msg.role === 'system' || msg.role === 'handoff';
 
           if (isSystem) {
+            const parsedNotice = parsePersistedNotice(msg);
+            if (parsedNotice) {
+              return <NoticePill key={msg.id} notice={parsedNotice} />;
+            }
             return (
               <div key={msg.id} className="flex justify-center">
                 <div className="max-w-xl rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs text-[var(--text-secondary)]">
@@ -1008,7 +1115,11 @@ export function ChatView({
           }
 
           const messageActivity = resolveMessageActivity(msg);
-          const hasBubbleContent = msg.content.trim().length > 0 || msg.attachments.length > 0;
+          const turnScreenshots = screenshotsByMessageId.get(msg.id) ?? [];
+          const hasBubbleContent =
+            msg.content.trim().length > 0 ||
+            msg.attachments.length > 0 ||
+            turnScreenshots.length > 0;
           const providerLabel = resolveProviderName(msg.providerId, providerNameById, 'Assistant');
 
           return (
@@ -1039,7 +1150,7 @@ export function ChatView({
 
                 {hasBubbleContent && (
                   <div className="rounded-2xl rounded-tl-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-[var(--text-primary)] shadow-xs">
-                    <MarkdownContent content={msg.content} />
+                    {msg.content.trim().length > 0 && <MarkdownContent content={msg.content} />}
                     {msg.attachments.length > 0 && (
                       <div className="mt-3 flex flex-wrap gap-2">
                         {msg.attachments.map((att) => (
@@ -1053,17 +1164,36 @@ export function ChatView({
                         ))}
                       </div>
                     )}
+                    {turnScreenshots.length > 0 && (
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {turnScreenshots.map((shot) => (
+                          <button
+                            key={shot.id}
+                            type="button"
+                            onClick={() =>
+                              setLightboxImage({ src: shot.content, filename: shot.name })
+                            }
+                            className="group overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-left transition hover:border-indigo-500/60"
+                            title={shot.name}
+                          >
+                            <img
+                              src={shot.content}
+                              alt={shot.name}
+                              className="h-28 w-44 object-cover"
+                            />
+                            <div className="max-w-[176px] truncate px-2 py-1 font-mono text-[10px] text-[var(--text-secondary)]">
+                              {shot.name}
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
             </div>
           );
         })}
-
-        {/* Inline Model Switch & Auto-Failover Notices */}
-        {streamState.notices.map((notice) => (
-          <NoticePill key={notice.id} notice={notice} />
-        ))}
 
         {/* Live Streaming Assistant Turn */}
         {showLiveStreamingBubble && (
@@ -1108,47 +1238,36 @@ export function ChatView({
                     <span>Working in worktree…</span>
                   </div>
                 )}
+                {liveScreenshots.length > 0 && (
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {liveScreenshots
+                      .filter((shot) => !collectInlineImageSources(liveActivity).has(shot.content))
+                      .map((shot) => (
+                        <button
+                          key={shot.id}
+                          type="button"
+                          onClick={() =>
+                            setLightboxImage({ src: shot.content, filename: shot.name })
+                          }
+                          className="group overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-left transition hover:border-indigo-500/60"
+                          title={shot.name}
+                        >
+                          <img
+                            src={shot.content}
+                            alt={shot.name}
+                            className="h-28 w-44 object-cover"
+                          />
+                          <div className="max-w-[176px] truncate px-2 py-1 font-mono text-[10px] text-[var(--text-secondary)]">
+                            {shot.name}
+                          </div>
+                        </button>
+                      ))}
+                  </div>
+                )}
               </div>
             </div>
           </div>
         )}
-
-        {/* Captured Screenshot Artifacts */}
-        {(() => {
-          const screenshotArtifacts = artifacts.filter(
-            (a) => a.kind === 'screenshot' || a.content.startsWith('data:image/'),
-          );
-          if (screenshotArtifacts.length === 0) return null;
-          return (
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-              <div className="mb-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                <span>Captured Screenshots ({screenshotArtifacts.length})</span>
-              </div>
-              <div className="flex flex-wrap gap-2.5">
-                {screenshotArtifacts.map((shot) => (
-                  <button
-                    key={shot.id}
-                    type="button"
-                    onClick={() =>
-                      setLightboxImage({ src: shot.content, filename: shot.name })
-                    }
-                    className="group overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-left transition hover:border-indigo-500/60"
-                    title={shot.name}
-                  >
-                    <img
-                      src={shot.content}
-                      alt={shot.name}
-                      className="h-28 w-44 object-cover"
-                    />
-                    <div className="max-w-[176px] truncate px-2 py-1 font-mono text-[10px] text-[var(--text-secondary)]">
-                      {shot.name}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </div>
-          );
-        })()}
 
         {/* Queued mid-flight steering prompts */}
         {session.queuedPrompts.length > 0 && (

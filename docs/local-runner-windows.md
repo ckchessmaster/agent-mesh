@@ -53,9 +53,7 @@ Notes:
 2. Open the AgentMesh web UI -> **Routing Console** -> **Runners** panel.
 3. Verify your Windows runner appears with:
    - `LOCAL` role badge, `win32` platform, version (e.g. `v3.0.0`), free disk space, and your configured labels (`godot`, `windows`).
-4. Toggle **Accepting work** ON.
-   - Local runners default to **Paused** (`acceptingWork: false`) when they first connect (and after a server restart) so your personal machine does not unexpectedly pick up background turns until you enable it.
-5. Open your game project -> **Context & Settings**:
+4. Open your game project -> **Context & Settings**:
    - Add `godot` (and/or `windows`) to **Required runner labels**.
    - Turn **Use git worktrees** **Off** so agents edit a single persistent directory that you can keep open in Godot.
 
@@ -83,7 +81,6 @@ When `agentmesh-runner-win32-x64.exe` runs with `RUNNER_ROLE=local`, it **automa
 - **Single-instance lock & rotating logs**:
   - `<runner-dir>\runner.lock` prevents duplicate runner processes from starting.
   - `<runner-dir>\runner.log` captures timestamped output in background/headless mode (rotates at 5 MB, keeping up to 3 backups `runner.log.1`..`.3`; override path with `RUNNER_LOG_FILE`).
-- **Still starts Paused**: Auto-started runners connect with `acceptingWork: false` until you enable **Accepting work** in **Runners**.
 
 ### Managing Auto-Start via CLI
 
@@ -120,11 +117,11 @@ Standalone compiled runners (`agentmesh-runner-win32-x64.exe`) support remote up
 1. The server resolves the latest GitHub Release (`agentmesh-runner-win32-x64.exe` and its `.sha256` checksum).
 2. When a newer version is available, an **Update to vX.Y.Z** button appears next to the runner.
 3. Clicking **Update** safely:
-   - Pauses `acceptingWork` and waits for any in-flight turns to finish (`draining`).
+   - Stops dispatching new turns (`draining`) and waits for any in-flight turns to finish.
    - Streams the release binary to `<exe>.new.exe` and enforces mandatory SHA-256 verification.
    - Spawns a detached `--apply-update` helper from the staged binary, cleanly exits the old runner (`exit 0`), rotates the previous binary to `.bak`, swaps the new executable into place (preserving `.env`), and relaunches in the same directory/session.
    - Automatically rolls back to `.bak` if the new binary crashes during its 5-second startup health window.
-   - Restores the runner's previous `acceptingWork` state once it reconnects on the new version.
+   - Resumes accepting turns once it reconnects on the new version.
 
 ### Manual Updates
 
@@ -145,7 +142,7 @@ AgentMesh v3 can optionally let an agent inspect and control your native Windows
    - Either add `computer-use` to `RUNNER_LABELS` in your runner `.env` (for example `RUNNER_LABELS=computer-use,windows,godot`), **or**
    - Edit the token's labels remotely in the web UI: **Routing Console -> Runners -> Local Runner Tokens -> Edit labels** and add `computer-use` (takes effect immediately for connected runners without restarting the `.exe`; see [ADR: Runner Label System](./adr-runner-labels.md)).
 2. **Project routing**: Optionally add `computer-use` to **Required runner labels** in a project's **Context & Settings**. Any session with **Computer Use** enabled automatically appends `computer-use` to `requiredLabels` at dispatch time.
-3. **Un-pause the runner (Double Gate)**: Local runners always connect **Paused** (`acceptingWork: false`). Desktop/browser turns will not execute until you toggle **Accepting work** ON in **Runners** *and* enable **Computer Use** on the session (in New Session, Composer, or the Inspector **Context** tab).
+3. **Enable Computer Use on the session**: Desktop/browser turns will only execute when **Computer Use** is enabled on the session (in New Session, Composer, or the Inspector **Context** tab).
 
 ### How Desktop & Browser Tools Work
 
@@ -159,9 +156,9 @@ When a session has **Computer Use** enabled:
   - `click_at` (coordinate fallback for canvas/game viewports without UIA trees) requires an explicit `fallbackReason` and can be disabled entirely by setting `RUNNER_DESKTOP_ALLOW_VISION_FALLBACK=false` in `.env`.
 - **Keep-Awake & Windows Lock Screen Handling**:
   - `RUNNER_KEEP_AWAKE` controls Win32 `SetThreadExecutionState` (`ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED`) on a persistent worker thread:
-    - `accepting_work` *(default for `win32` `local` runners)*: prevents idle display/sleep locks while **Accepting work** is enabled, and releases the request immediately when paused or stopped (manual `Win+L` and GPO inactivity locks are always respected).
+    - `always` *(default for `win32` `local` runners)*: prevents idle display/sleep locks while the runner is running (manual `Win+L` and GPO inactivity locks are always respected). Legacy `accepting_work` values are automatically mapped to `always`.
     - `computer_use`: only holds keep-awake while a `computerUse` turn is executing.
-    - `always` / `off`: always hold or never hold keep-awake.
+    - `off`: never holds keep-awake.
   - When Windows is locked, the runner reports `desktopLocked: true` (shown as a **Desktop Locked** badge in **Runners**), `agentmesh-desktop` returns a structured `DESKTOP_SESSION_LOCKED` error instead of raw GDI exceptions, and `computerUse` turns trigger a rate-limited Web Push alert reminding you to unlock Windows.
 - **Browser Automation (`playwright` MCP)**:
   - Launches `@playwright/mcp` against an isolated persistent automation profile under `<STATE_ROOT>\browser-profiles\<sessionId>` (never your personal Edge/Chrome profile).

@@ -28,7 +28,6 @@ export interface FleetViewProps {
   runners?: RunnerDto[];
   bootingRunners?: RunnerStartupStatus[];
   latestRunnerRelease?: RunnerReleaseInfo | null;
-  onToggleRunnerAccepting?: (runnerId: string, acceptingWork: boolean) => Promise<void>;
   onUpdateRunnerConcurrency?: (
     runnerId: string,
     maxConcurrentTurns: number | null,
@@ -249,7 +248,6 @@ export function FleetView({
   runners = [],
   bootingRunners = [],
   latestRunnerRelease,
-  onToggleRunnerAccepting,
   onUpdateRunnerConcurrency,
   onTriggerRunnerUpdate,
   onControlRunnerStrata,
@@ -367,7 +365,6 @@ export function FleetView({
         runners={runners}
         bootingRunners={bootingRunners}
         latestRelease={latestRunnerRelease}
-        onToggleAccepting={onToggleRunnerAccepting}
         onUpdateConcurrency={onUpdateRunnerConcurrency}
         onTriggerRunnerUpdate={onTriggerRunnerUpdate}
         onRefresh={onRefreshRunners}
