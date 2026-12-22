@@ -619,6 +619,9 @@ describe('shared Zod contracts', () => {
     const wrapped = buildPlanModePrompt('Show remaining quota');
     expect(wrapped).toContain('AgentMesh Plan Mode (grill-me)');
     expect(wrapped).toContain('Do NOT call ask_user');
+    expect(wrapped).toContain('Do NOT write or edit repository worktree files');
+    expect(wrapped).toContain('.system_generated/logs/plan.md');
+    expect(wrapped).toContain('Never end a turn silently after a denied tool call');
     expect(wrapped).toContain('Show remaining quota');
 
     const extracted = extractAgentMeshArtifactsFromText(

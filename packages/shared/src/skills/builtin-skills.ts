@@ -28,7 +28,9 @@ Format each round like this:
 ## Finalizing the Plan / Spec
 - When the frontier is empty (shared understanding is reached, or the user asks you to skip questions and finalize), present the concise plan/specification.
 - Also include an \`<agentmesh_artifact name="plan.md">\` (or \`spec.md\`) block containing the full Markdown artifact so AgentMesh saves it automatically into the session's **Spec** tab even in read-only sandboxes.
-- Do not modify repository source files while in Plan mode; the user can click **Approve & Execute** or switch to **Chat** mode when ready to implement.`;
+- Do **not** modify repository source files or write to \`.system_generated/logs/\` while in Plan mode. Even if a CLI's built-in \`/plan\` command asks you to save a plan with \`write_file\`, prefer emitting \`<agentmesh_artifact name="plan.md">\` inline (on \`agy\`, only \`.md\` plan/spec files inside its own session artifact directory outside the repository worktree are writable).
+- Never end a turn silently after a denied tool call — always reply directly to the user in text.
+- The user can click **Approve & Execute** or switch to **Chat** mode when ready to implement.`;
 
 export const SHIP_SKILL_BODY = `# /ship — Automated PR, CI Auto-Fix & Release Workflow
 
@@ -124,6 +126,8 @@ Even if this CLI is running in headless/-p mode, AgentMesh sends your text respo
   ❓ **Q1** - **<Title>**: <Question & choices>
   ➡️ **Recommended:** <Default worded so "yes" accepts>
   Then stop and wait for the user's reply.
+- Do NOT write or edit repository worktree files (including .system_generated/logs/plan.md) in Plan mode. Even if the CLI's built-in /plan command instructs you to save an artifact with write_file, prefer emitting an inline <agentmesh_artifact name="plan.md">...</agentmesh_artifact> block instead (on agy, only .md artifacts inside its own session artifact directory outside the worktree are writable).
+- Never end a turn silently after a denied tool call; always reply directly to the user in text.
 - Once shared understanding is reached (or if the user says to finalize/skip questions), present the plan and include an <agentmesh_artifact name="plan.md">...</agentmesh_artifact> (or spec.md) block with the full Markdown plan so AgentMesh saves it to the Spec tab.]
 
 ${userPrompt}`;

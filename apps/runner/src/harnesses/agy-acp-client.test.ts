@@ -4,9 +4,14 @@ import path from 'node:path';
 import { RunnerTurnEventSchema, type RunnerTurnEvent } from '@agentmesh/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  extractAcpPermissionTargetPath,
   extractToolError,
+  isAllowedAgyPlanArtifactWrite,
+  isPathInsideDir,
   resolveAcpModeId,
+  resolveAgyBrainArtifactDir,
   selectPermissionOutcome,
+  verifyNoSymlinkEscape,
 } from './agy-acp-client.js';
 import { HarnessTurnExecutor } from './index.js';
 import type { HarnessTurnRequest } from './types.js';
@@ -771,5 +776,443 @@ describe('agy-acp-client Plan Mode permissions, mode resolution, and tool error 
       }),
     ).toBe('Failed to inspect attachment: ENOENT');
     expect(extractToolError({})).toBeUndefined();
+  });
+
+  it('narrowly allows edit tool permission for .md files inside agy brain artifact dir and blocks everything else', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-agy-perm-'));
+    try {
+      const brainDir = path.join(tmpRoot, 'home', '.gemini', 'antigravity-cli', 'brain', 'sess-1');
+      const otherBrainDir = path.join(tmpRoot, 'home', '.gemini', 'antigravity-cli', 'brain', 'sess-2');
+      const worktreeDir = path.join(tmpRoot, 'worktree');
+      const outsideDir = path.join(tmpRoot, 'outside');
+      await fs.mkdir(brainDir, { recursive: true });
+      await fs.mkdir(otherBrainDir, { recursive: true });
+      await fs.mkdir(worktreeDir, { recursive: true });
+      await fs.mkdir(outsideDir, { recursive: true });
+
+      expect(
+        resolveAgyBrainArtifactDir({ HOME: path.join(tmpRoot, 'home') }, 'sess-1'),
+      ).toBe(brainDir);
+      expect(resolveAgyBrainArtifactDir({ HOME: path.join(tmpRoot, 'home') }, '../evil')).toBeNull();
+      expect(resolveAgyBrainArtifactDir({ HOME: path.join(tmpRoot, 'home') }, 'a/b')).toBeNull();
+
+      expect(
+        extractAcpPermissionTargetPath({
+          toolCall: { rawInput: { Path: path.join(brainDir, 'plan.md') } },
+        }),
+      ).toBe(path.join(brainDir, 'plan.md'));
+      expect(
+        extractAcpPermissionTargetPath({
+          toolCall: { locations: [{ path: path.join(brainDir, 'spec.md') }] },
+        }),
+      ).toBe(path.join(brainDir, 'spec.md'));
+
+      expect(isPathInsideDir(path.join(brainDir, 'plan.md'), brainDir)).toBe(true);
+      expect(isPathInsideDir(path.join(brainDir, '..', 'sess-2', 'plan.md'), brainDir)).toBe(false);
+      expect(isPathInsideDir('relative/plan.md', brainDir)).toBe(false);
+
+      expect(isAllowedAgyPlanArtifactWrite(path.join(brainDir, 'plan.md'), brainDir)).toBe(true);
+      expect(
+        isAllowedAgyPlanArtifactWrite(path.join(brainDir, 'implementation_plan.md'), brainDir),
+      ).toBe(true);
+      expect(isAllowedAgyPlanArtifactWrite(path.join(brainDir, 'script.sh'), brainDir)).toBe(false);
+      expect(isAllowedAgyPlanArtifactWrite(path.join(otherBrainDir, 'plan.md'), brainDir)).toBe(
+        false,
+      );
+
+      // selectPermissionOutcome allows edit to brain .md file only when planArtifactDir is set
+      const planMdInBrain = path.join(brainDir, 'implementation_plan.md');
+      expect(
+        selectPermissionOutcome(
+          {
+            toolCall: { kind: 'edit', rawInput: { Path: planMdInBrain } },
+            options,
+          },
+          false,
+          { planArtifactDir: brainDir },
+        ),
+      ).toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow-once' },
+      });
+
+      // Rejected when planArtifactDir is omitted
+      expect(
+        selectPermissionOutcome(
+          {
+            toolCall: { kind: 'edit', rawInput: { Path: planMdInBrain } },
+            options,
+          },
+          false,
+        ),
+      ).toEqual({
+        outcome: { outcome: 'selected', optionId: 'reject-once' },
+      });
+
+      // Rejected for worktree .system_generated/logs/plan.md, traversal, non-.md, delete/move
+      for (const badCall of [
+        {
+          kind: 'edit',
+          rawInput: { Path: path.join(worktreeDir, '.system_generated', 'logs', 'plan.md') },
+        },
+        { kind: 'edit', rawInput: { Path: path.join(brainDir, '..', 'sess-2', 'plan.md') } },
+        { kind: 'edit', rawInput: { Path: path.join(brainDir, 'notes.ts') } },
+        { kind: 'edit', rawInput: {} },
+        { kind: 'delete', rawInput: { Path: planMdInBrain } },
+        { kind: 'move', rawInput: { Path: planMdInBrain } },
+      ]) {
+        expect(
+          selectPermissionOutcome({ toolCall: badCall, options }, false, {
+            planArtifactDir: brainDir,
+          }),
+        ).toEqual({
+          outcome: { outcome: 'selected', optionId: 'reject-once' },
+        });
+      }
+
+      // Symlink escape detection
+      const outsideFile = path.join(outsideDir, 'target.md');
+      await fs.writeFile(outsideFile, '# Outside', 'utf8');
+      const symlinkFile = path.join(brainDir, 'escape.md');
+      await fs.symlink(outsideFile, symlinkFile);
+      expect(await verifyNoSymlinkEscape(symlinkFile, brainDir)).toBe(false);
+
+      const symlinkDir = path.join(brainDir, 'linked');
+      await fs.symlink(outsideDir, symlinkDir);
+      expect(await verifyNoSymlinkEscape(path.join(symlinkDir, 'plan.md'), brainDir)).toBe(false);
+      expect(await verifyNoSymlinkEscape(planMdInBrain, brainDir)).toBe(true);
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('approves Plan-mode write_file to agy brain dir and syncs implementation_plan.md to artifact_updated', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-agy-brain-sync-'));
+    try {
+      const homeDir = path.join(tmpRoot, 'home');
+      const worktreeDir = path.join(tmpRoot, 'worktree');
+      const stateDir = path.join(tmpRoot, 'state');
+      const binDir = path.join(tmpRoot, 'bin');
+      await Promise.all([
+        fs.mkdir(homeDir, { recursive: true }),
+        fs.mkdir(worktreeDir, { recursive: true }),
+        fs.mkdir(stateDir, { recursive: true }),
+        fs.mkdir(binDir, { recursive: true }),
+      ]);
+
+      const stubBin = await writeCrossPlatformNodeStub(
+        binDir,
+        'fake-agy-acp-brain-write',
+        `
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const readline = require('node:readline');
+        const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+        const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+        const brainFile = path.join(process.env.HOME, '.gemini', 'antigravity-cli', 'brain', 'agy-brain-1', 'implementation_plan.md');
+        let lastPromptId = null;
+        rl.on('line', (line) => {
+          if (!line.trim()) return;
+          const msg = JSON.parse(line);
+          if (msg.method === 'initialize') {
+            send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+          } else if (msg.method === 'session/new') {
+            send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-brain-1' } });
+          } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_config_option') {
+            send({ jsonrpc: '2.0', id: msg.id, result: {} });
+          } else if (msg.method === 'session/prompt') {
+            lastPromptId = msg.id;
+            send({
+              jsonrpc: '2.0',
+              id: 7001,
+              method: 'session/request_permission',
+              params: {
+                sessionId: 'agy-brain-1',
+                toolCall: { kind: 'edit', title: 'write_file', rawInput: { Path: brainFile } },
+                options: [
+                  { optionId: 'allow-once', kind: 'allow_once', name: 'Allow' },
+                  { optionId: 'reject-once', kind: 'reject_once', name: 'Reject' },
+                ],
+              },
+            });
+          } else if (msg.id === 7001) {
+            if (msg.result?.outcome?.optionId === 'allow-once') {
+              fs.mkdirSync(path.dirname(brainFile), { recursive: true });
+              fs.writeFileSync(brainFile, '# Brain Plan\\nSaved cleanly.', 'utf8');
+              send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: 'agy-brain-1',
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Plan saved to artifact dir.' } },
+                },
+              });
+            }
+            send({ jsonrpc: '2.0', id: lastPromptId, result: { stopReason: 'end_turn' } });
+          } else if (msg.method === 'session/close') {
+            send({ jsonrpc: '2.0', id: msg.id, result: {} });
+            process.exit(0);
+          }
+        });
+        `,
+      );
+
+      const executor = new HarnessTurnExecutor({
+        stateRoot: stateDir,
+        binaryOverrides: { agy: stubBin },
+        baseEnv: { ...process.env, HOME: homeDir, AGENTMESH_AUTH_SYNC: 'false' },
+      });
+
+      const events: RunnerTurnEvent[] = [];
+      const result = await executor.executeTurn(
+        makeTurnRequest(worktreeDir, { mode: 'plan', model: '', env: { HOME: homeDir } }),
+        (ev) => events.push(ev),
+        new AbortController().signal,
+      );
+
+      expect(result.status).toBe('completed');
+      expect(result.finalText).toBe('Plan saved to artifact dir.');
+      const artifactEv = events.find((e) => e.type === 'artifact_updated');
+      expect(artifactEv).toMatchObject({
+        type: 'artifact_updated',
+        kind: 'plan',
+        title: 'plan.md',
+        content: '# Brain Plan\nSaved cleanly.',
+      });
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers via a single ACP nudge when agy ends silently after a denied Plan-mode write and merges usage', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-agy-nudge-ok-'));
+    try {
+      const worktreeDir = path.join(tmpRoot, 'worktree');
+      const stateDir = path.join(tmpRoot, 'state');
+      const binDir = path.join(tmpRoot, 'bin');
+      const capturePath = path.join(tmpRoot, 'capture.json');
+      await Promise.all([
+        fs.mkdir(worktreeDir, { recursive: true }),
+        fs.mkdir(stateDir, { recursive: true }),
+        fs.mkdir(binDir, { recursive: true }),
+      ]);
+
+      const stubBin = await writeCrossPlatformNodeStub(
+        binDir,
+        'fake-agy-acp-nudge-ok',
+        `
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const readline = require('node:readline');
+        const capturePath = ${JSON.stringify(capturePath)};
+        const worktreeDir = ${JSON.stringify(worktreeDir)};
+        const prompts = [];
+        const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+        const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+        let lastPromptId = null;
+        rl.on('line', (line) => {
+          if (!line.trim()) return;
+          const msg = JSON.parse(line);
+          if (msg.method === 'initialize') {
+            send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+          } else if (msg.method === 'session/new') {
+            send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-nudge-1' } });
+          } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_config_option') {
+            send({ jsonrpc: '2.0', id: msg.id, result: {} });
+          } else if (msg.method === 'session/prompt') {
+            lastPromptId = msg.id;
+            const text = msg.params?.prompt?.[0]?.text ?? '';
+            prompts.push(text);
+            if (prompts.length === 1) {
+              send({
+                jsonrpc: '2.0',
+                id: 8001,
+                method: 'session/request_permission',
+                params: {
+                  sessionId: 'agy-nudge-1',
+                  toolCall: {
+                    kind: 'edit',
+                    title: 'write_file',
+                    rawInput: { Path: path.join(worktreeDir, '.system_generated', 'logs', 'plan.md') },
+                  },
+                  options: [
+                    { optionId: 'allow-once', kind: 'allow_once', name: 'Allow' },
+                    { optionId: 'reject-once', kind: 'reject_once', name: 'Reject' },
+                  ],
+                },
+              });
+            } else {
+              send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: 'agy-nudge-1',
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    content: { type: 'text', text: 'Recovered.\\n\\n<agentmesh_artifact name="plan.md">\\n# Inline Plan\\nStep 1\\n</agentmesh_artifact>' },
+                  },
+                },
+              });
+              send({
+                jsonrpc: '2.0',
+                id: lastPromptId,
+                result: { stopReason: 'end_turn', usage: { input_tokens: 40, output_tokens: 20 } },
+              });
+            }
+          } else if (msg.id === 8001) {
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: 'agy-nudge-1',
+                update: {
+                  sessionUpdate: 'tool_call',
+                  toolCallId: 'tc-deny-1',
+                  title: 'write_file',
+                  status: 'failed',
+                  error: 'user denied permission',
+                },
+              },
+            });
+            // End first prompt with empty text
+            send({
+              jsonrpc: '2.0',
+              id: lastPromptId,
+              result: { stopReason: 'end_turn', usage: { input_tokens: 100, output_tokens: 5 } },
+            });
+          } else if (msg.method === 'session/close') {
+            fs.writeFileSync(capturePath, JSON.stringify({ prompts }), 'utf8');
+            send({ jsonrpc: '2.0', id: msg.id, result: {} });
+            process.exit(0);
+          }
+        });
+        `,
+      );
+
+      const executor = new HarnessTurnExecutor({
+        stateRoot: stateDir,
+        binaryOverrides: { agy: stubBin },
+        baseEnv: { ...process.env, AGENTMESH_AUTH_SYNC: 'false' },
+      });
+
+      const events: RunnerTurnEvent[] = [];
+      const result = await executor.executeTurn(
+        makeTurnRequest(worktreeDir, { mode: 'plan', model: '' }),
+        (ev) => events.push(ev),
+        new AbortController().signal,
+      );
+
+      expect(result.status).toBe('completed');
+      expect(result.finalText).toBe('Recovered.');
+      expect(result.usage).toMatchObject({ inputTokens: 140, outputTokens: 25 });
+
+      const captured = JSON.parse(await fs.readFile(capturePath, 'utf8')) as { prompts: string[] };
+      expect(captured.prompts).toHaveLength(2);
+      expect(captured.prompts[1]).toContain('read-only Plan mode');
+      expect(captured.prompts[1]).toContain('<agentmesh_artifact name="plan.md">');
+
+      const artifactEv = events.find((e) => e.type === 'artifact_updated');
+      expect(artifactEv).toMatchObject({
+        type: 'artifact_updated',
+        kind: 'plan',
+        title: 'plan.md',
+        content: '# Inline Plan\nStep 1',
+      });
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('fails with a clear Plan-mode error when both initial prompt and single nudge stay empty after denial', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-agy-nudge-fail-'));
+    try {
+      const worktreeDir = path.join(tmpRoot, 'worktree');
+      const stateDir = path.join(tmpRoot, 'state');
+      const binDir = path.join(tmpRoot, 'bin');
+      const capturePath = path.join(tmpRoot, 'capture.json');
+      await Promise.all([
+        fs.mkdir(worktreeDir, { recursive: true }),
+        fs.mkdir(stateDir, { recursive: true }),
+        fs.mkdir(binDir, { recursive: true }),
+      ]);
+
+      const stubBin = await writeCrossPlatformNodeStub(
+        binDir,
+        'fake-agy-acp-nudge-fail',
+        `
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const readline = require('node:readline');
+        const capturePath = ${JSON.stringify(capturePath)};
+        const worktreeDir = ${JSON.stringify(worktreeDir)};
+        const prompts = [];
+        const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+        const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+        let lastPromptId = null;
+        rl.on('line', (line) => {
+          if (!line.trim()) return;
+          const msg = JSON.parse(line);
+          if (msg.method === 'initialize') {
+            send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+          } else if (msg.method === 'session/new') {
+            send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-nudge-2' } });
+          } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_config_option') {
+            send({ jsonrpc: '2.0', id: msg.id, result: {} });
+          } else if (msg.method === 'session/prompt') {
+            lastPromptId = msg.id;
+            prompts.push(msg.params?.prompt?.[0]?.text ?? '');
+            if (prompts.length === 1) {
+              send({
+                jsonrpc: '2.0',
+                id: 8002,
+                method: 'session/request_permission',
+                params: {
+                  sessionId: 'agy-nudge-2',
+                  toolCall: {
+                    kind: 'edit',
+                    title: 'write_file',
+                    rawInput: { Path: path.join(worktreeDir, '.system_generated', 'logs', 'plan.md') },
+                  },
+                  options: [
+                    { optionId: 'allow-once', kind: 'allow_once', name: 'Allow' },
+                    { optionId: 'reject-once', kind: 'reject_once', name: 'Reject' },
+                  ],
+                },
+              });
+            } else {
+              send({ jsonrpc: '2.0', id: lastPromptId, result: { stopReason: 'end_turn' } });
+            }
+          } else if (msg.id === 8002) {
+            send({ jsonrpc: '2.0', id: lastPromptId, result: { stopReason: 'end_turn' } });
+          } else if (msg.method === 'session/close') {
+            fs.writeFileSync(capturePath, JSON.stringify({ prompts }), 'utf8');
+            send({ jsonrpc: '2.0', id: msg.id, result: {} });
+            process.exit(0);
+          }
+        });
+        `,
+      );
+
+      const executor = new HarnessTurnExecutor({
+        stateRoot: stateDir,
+        binaryOverrides: { agy: stubBin },
+        baseEnv: { ...process.env, AGENTMESH_AUTH_SYNC: 'false' },
+      });
+
+      const result = await executor.executeTurn(
+        makeTurnRequest(worktreeDir, { mode: 'plan', model: '' }),
+        () => {},
+        new AbortController().signal,
+      );
+
+      expect(result.status).toBe('failed');
+      expect(result.error).toContain('Plan mode blocked');
+      expect(result.error).toContain('write_file');
+      expect(result.error).not.toContain('Turn ended without a response after tool failure');
+
+      const captured = JSON.parse(await fs.readFile(capturePath, 'utf8')) as { prompts: string[] };
+      expect(captured.prompts).toHaveLength(2);
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
