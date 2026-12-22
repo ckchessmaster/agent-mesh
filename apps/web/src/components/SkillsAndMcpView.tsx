@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { BookOpen, Puzzle } from 'lucide-react';
+import { BookOpen, KeyRound, Puzzle } from 'lucide-react';
 import type { ProjectDto, SkillInfo, SkillsListResponse } from '../api/types';
+import { McpKeysPanel } from './McpKeysPanel';
 import { McpServersView } from './McpServersView';
 import { SkillsView } from './SkillsView';
 
@@ -12,7 +13,7 @@ export interface SkillsAndMcpViewProps {
   onSkillsChanged?: () => void;
 }
 
-type SkillsMcpTab = 'skills' | 'mcp';
+type SkillsMcpTab = 'skills' | 'mcp' | 'mcp-keys';
 
 /**
  * Global "Skills & MCP" workspace: Skills and MCP Servers as separate tabs
@@ -30,6 +31,7 @@ export function SkillsAndMcpView({
   const tabs: Array<{ id: SkillsMcpTab; label: string; icon: typeof BookOpen }> = [
     { id: 'skills', label: 'Skills', icon: BookOpen },
     { id: 'mcp', label: 'MCP Servers', icon: Puzzle },
+    { id: 'mcp-keys', label: 'MCP Keys', icon: KeyRound },
   ];
 
   return (
@@ -65,8 +67,10 @@ export function SkillsAndMcpView({
             onStartWithSkill={onStartWithSkill}
             onSkillsChanged={onSkillsChanged}
           />
-        ) : (
+        ) : tab === 'mcp' ? (
           <McpServersView projects={projects} />
+        ) : (
+          <McpKeysPanel projects={projects} />
         )}
       </div>
     </div>

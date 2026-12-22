@@ -31,6 +31,8 @@ import type {
   CreateCliCompanionInput,
   CreateCustomSkillInput,
   CreateGitHubPatInput,
+  CreateMcpKeyInput,
+  CreateMcpKeyResponse,
   CreateMcpServerInput,
   CreateMemoryInput,
   CreateProjectInput,
@@ -106,6 +108,8 @@ import type {
   TriggerRunnerUpdateInput,
   TriggerRunnerUpdateResponse,
   UpdateApiKeyInput,
+  UpdateMcpKeyInput,
+  McpKeyDto,
   UpdateBenchmarkReviewInput,
   UpdateBenchmarkSuiteInput,
   UpdateCliCompanionInput,
@@ -1518,6 +1522,38 @@ export class ApiClient {
 
   async deleteApiKey(id: string): Promise<void> {
     await this.request<void>(`/api/api-keys/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // ---- Inbound MCP keys (amm_...) for the stateless /mcp endpoint ----
+
+  async listMcpKeys(): Promise<McpKeyDto[]> {
+    const res = await this.request<{ mcpKeys: McpKeyDto[] }>('/api/mcp-keys');
+    return res.mcpKeys;
+  }
+
+  /** Creates a key; the raw `amm_...` value is returned once and never again. */
+  async createMcpKey(input: CreateMcpKeyInput): Promise<CreateMcpKeyResponse> {
+    return this.request<CreateMcpKeyResponse>('/api/mcp-keys', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  async updateMcpKey(id: string, input: UpdateMcpKeyInput): Promise<McpKeyDto> {
+    const res = await this.request<{ mcpKey: McpKeyDto }>(
+      `/api/mcp-keys/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.mcpKey;
+  }
+
+  async deleteMcpKey(id: string): Promise<void> {
+    await this.request<void>(`/api/mcp-keys/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
   }
