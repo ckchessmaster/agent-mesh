@@ -157,8 +157,12 @@ function serverRowToDto(
   };
 }
 
-function isUniqueViolation(err: unknown): boolean {
-  return typeof err === 'object' && err !== null && (err as { code?: string }).code === '23505';
+export function isUniqueViolation(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  // drizzle-orm >= 0.44 wraps driver errors in DrizzleQueryError, moving the
+  // pg SQLSTATE onto `err.cause.code` — check both (matches repo-service.ts).
+  const candidate = err as { code?: unknown; cause?: { code?: unknown } };
+  return candidate.code === '23505' || candidate.cause?.code === '23505';
 }
 
 /** Drizzle transaction handle type inferred from the shared `Database` type. */

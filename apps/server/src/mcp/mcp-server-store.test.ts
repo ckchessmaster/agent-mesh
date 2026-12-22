@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   assertEntryUpdatesValid,
   InMemoryMcpServerStore,
+  isUniqueViolation,
   McpServerConflictError,
   McpServerError,
 } from './mcp-server-store.js';
@@ -354,5 +355,25 @@ describe('InMemoryMcpServerStore', () => {
     const b = await store.create({ name: 'bbb', transport: 'stdio', command: 'npx' });
     await expect(store.update(a.id, { name: 'bbb' })).rejects.toThrow(McpServerConflictError);
     await expect(store.update(b.id, { name: 'agentmesh-skills' })).rejects.toThrow(/reserved/i);
+  });
+});
+
+describe('isUniqueViolation (drizzle-orm >= 0.44 error wrapping)', () => {
+  it('detects a direct pg unique-violation code', () => {
+    expect(isUniqueViolation(Object.assign(new Error('dup'), { code: '23505' }))).toBe(true);
+  });
+
+  it('detects a unique violation wrapped in DrizzleQueryError (err.cause.code)', () => {
+    const pgErr = Object.assign(new Error('dup key'), { code: '23505' });
+    const wrapped = new Error('query failed', { cause: pgErr });
+    expect(isUniqueViolation(wrapped)).toBe(true);
+  });
+
+  it('ignores other error codes and non-object inputs', () => {
+    expect(isUniqueViolation(Object.assign(new Error('x'), { code: '23503' }))).toBe(false);
+    expect(isUniqueViolation(new Error('plain'))).toBe(false);
+    expect(isUniqueViolation(null)).toBe(false);
+    expect(isUniqueViolation(undefined)).toBe(false);
+    expect(isUniqueViolation('23505')).toBe(false);
   });
 });

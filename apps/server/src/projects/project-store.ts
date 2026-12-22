@@ -305,10 +305,12 @@ function inferProjectArtifactKind(name: string): ArtifactKind {
   return 'custom';
 }
 
-function isUniqueViolation(err: unknown): boolean {
+export function isUniqueViolation(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
-  const code = (err as { code?: unknown }).code;
-  return code === '23505';
+  // drizzle-orm >= 0.44 wraps driver errors in DrizzleQueryError, moving the
+  // pg SQLSTATE onto `err.cause.code` — check both (matches repo-service.ts).
+  const candidate = err as { code?: unknown; cause?: { code?: unknown } };
+  return candidate.code === '23505' || candidate.cause?.code === '23505';
 }
 
 export class DrizzleProjectStore implements ProjectStore {
