@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { OpenRouterBalancePoller } from '../routing/quota-health.js';
+import { isUniqueViolation } from './project-store.js';
 import type {
   DispatchTurnOptions,
   RunnerCommandResultMessage,
@@ -461,5 +462,25 @@ describe('Projects API, context delivery, and repo-less sessions', () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe('isUniqueViolation (drizzle-orm >= 0.44 error wrapping)', () => {
+  it('detects a direct pg unique-violation code', () => {
+    expect(isUniqueViolation(Object.assign(new Error('dup'), { code: '23505' }))).toBe(true);
+  });
+
+  it('detects a unique violation wrapped in DrizzleQueryError (err.cause.code)', () => {
+    const pgErr = Object.assign(new Error('dup key'), { code: '23505' });
+    const wrapped = new Error('query failed', { cause: pgErr });
+    expect(isUniqueViolation(wrapped)).toBe(true);
+  });
+
+  it('ignores other error codes and non-object inputs', () => {
+    expect(isUniqueViolation(Object.assign(new Error('x'), { code: '23503' }))).toBe(false);
+    expect(isUniqueViolation(new Error('plain'))).toBe(false);
+    expect(isUniqueViolation(null)).toBe(false);
+    expect(isUniqueViolation(undefined)).toBe(false);
+    expect(isUniqueViolation('23505')).toBe(false);
   });
 });
