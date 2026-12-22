@@ -1592,6 +1592,15 @@ export const ServerDispatchTurnMessageSchema = z.object({
   homelabNamespaces: z.array(z.string()).default([]),
   requiredLabels: z.array(RunnerLabelSchema).optional(),
   useWorktrees: z.boolean().optional(),
+  /** When true, create/re-enter the session worktree in detached HEAD mode so it never locks `branchName`. */
+  detachedHead: z.boolean().optional(),
+  /** Optional git ref/SHA to check out when `detachedHead` is true. */
+  startRef: z.string().min(1).optional(),
+  /**
+   * When true, allow `ensureWorktree()` to detach an inactive managed sibling worktree
+   * even if it has uncommitted changes (files remain untouched on detached HEAD).
+   */
+  forceDetachBranch: z.boolean().optional(),
   computerUse: z.boolean().optional(),
   httpTimeoutMs: ProviderHttpTimeoutMsSchema.nullable().optional(),
   preflightRequired: z.boolean().optional(),
