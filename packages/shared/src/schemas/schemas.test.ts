@@ -38,6 +38,14 @@ import {
   CreateRunnerTokenInputSchema,
   CreateRunnerTokenResponseSchema,
   CreateMemoryInputSchema,
+  CreateMcpKeyInputSchema,
+  UpdateMcpKeyInputSchema,
+  MCP_KEY_PREFIX,
+  MCP_KEY_SCOPES,
+  MCP_KEY_PRESET_SCOPES,
+  McpKeyScopeSchema,
+  mcpKeyPresetScopes,
+  mcpKeyScopesToPreset,
   CreateSessionInputSchema,
   CustomSkillSchema,
   MEMORY_TAGS_MAX_COUNT,
@@ -2590,5 +2598,56 @@ describe('MCP server schemas', () => {
       tools: [{ name: 'a' }, { name: 'b', description: '' }],
     });
     expect(RunnerToServerMessageSchema.parse(testResult).type).toBe('test_mcp_server_result');
+  });
+});
+
+describe('MCP key schemas', () => {
+  it('exposes the amm_ prefix and the full scope enum', () => {
+    expect(MCP_KEY_PREFIX).toBe('amm_');
+    expect(MCP_KEY_SCOPES).toEqual([
+      'memories:read',
+      'memories:write',
+      'memories:delete',
+      'skills:read',
+      'skills:write',
+      'projects:read',
+      'sessions:read',
+      'sessions:write',
+      'mcp_servers:read',
+      'mcp_servers:write',
+    ]);
+    expect(McpKeyScopeSchema.parse('memories:read')).toBe('memories:read');
+    expect(() => McpKeyScopeSchema.parse('memories:nuke')).toThrow();
+  });
+
+  it('maps permission presets to scope sets', () => {
+    expect(mcpKeyPresetScopes('read_only')).toEqual([
+      'memories:read',
+      'skills:read',
+      'projects:read',
+      'sessions:read',
+      'mcp_servers:read',
+    ]);
+    expect(mcpKeyPresetScopes('agent')).toContain('memories:write');
+    expect(mcpKeyPresetScopes('agent')).toContain('sessions:write');
+    expect(mcpKeyPresetScopes('agent')).not.toContain('skills:write');
+    expect(mcpKeyPresetScopes('full')).toHaveLength(MCP_KEY_SCOPES.length);
+    expect(mcpKeyPresetScopes('custom')).toBeNull();
+
+    expect(mcpKeyScopesToPreset([...MCP_KEY_PRESET_SCOPES.read_only])).toBe('read_only');
+    expect(mcpKeyScopesToPreset([...MCP_KEY_PRESET_SCOPES.full])).toBe('full');
+    expect(mcpKeyScopesToPreset(['memories:read'])).toBe('custom');
+  });
+
+  it('rejects empty scope lists on create and update', () => {
+    expect(() => CreateMcpKeyInputSchema.parse({ name: 'No scopes', scopes: [] })).toThrow();
+    expect(() => CreateMcpKeyInputSchema.parse({ name: 'Missing scopes' })).toThrow();
+    expect(() => UpdateMcpKeyInputSchema.parse({ scopes: [] })).toThrow();
+    expect(
+      CreateMcpKeyInputSchema.parse({ name: 'Ok', scopes: ['memories:read'] }).scopes,
+    ).toEqual(['memories:read']);
+    expect(() =>
+      CreateMcpKeyInputSchema.parse({ name: 'Ok', scopes: ['memories:read', 'bogus:scope'] }),
+    ).toThrow();
   });
 });

@@ -40,6 +40,7 @@ import type {
   MemoryCategory,
   MemoryScope,
   MemorySource,
+  McpKeyScope,
   McpServerEntryKind,
   McpServerScope,
   McpTransport,
@@ -553,6 +554,33 @@ export const apiKeys = pgTable(
   (table) => [index('idx_api_keys_key_hash').on(table.keyHash)],
 );
 
+/**
+ * Inbound MCP keys (`amm_...`) for the stateless Streamable HTTP MCP endpoint
+ * (`POST /mcp`). Keys are SHA-256 hashed at rest (like `apiKeys`); the raw key
+ * is returned exactly once at creation. `scopes` is a non-empty capability
+ * subset; `allowedProjectIds` is an optional project allowlist (`null` = all
+ * projects and global resources); `expiresAt` optionally caps the key's
+ * lifetime. Never accepted on `/v1/*` or `/api/*` surfaces.
+ */
+export const mcpKeys = pgTable(
+  'mcp_keys',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull().unique(),
+    keyHash: text('key_hash').notNull().unique(),
+    keyPrefix: text('key_prefix').notNull(),
+    enabled: boolean('enabled').notNull().default(true),
+    scopes: jsonb('scopes').$type<McpKeyScope[]>().notNull(),
+    allowedProjectIds: jsonb('allowed_project_ids').$type<string[] | null>(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_mcp_keys_key_hash').on(table.keyHash)],
+);
+
 export const runnerSettings = pgTable('runner_settings', {
   runnerId: text('runner_id').primaryKey(),
   maxConcurrentTurns: integer('max_concurrent_turns'),
@@ -813,6 +841,7 @@ export const securityFindings = pgTable(
 export const schema = {
   githubPats,
   apiKeys,
+  mcpKeys,
   runnerTokens,
   runnerSettings,
   cliAuthBundles,
@@ -883,6 +912,8 @@ export type RunnerTokenRow = typeof runnerTokens.$inferSelect;
 export type NewRunnerTokenRow = typeof runnerTokens.$inferInsert;
 export type ApiKeyRow = typeof apiKeys.$inferSelect;
 export type NewApiKeyRow = typeof apiKeys.$inferInsert;
+export type McpKeyRow = typeof mcpKeys.$inferSelect;
+export type NewMcpKeyRow = typeof mcpKeys.$inferInsert;
 export type RunnerSettingsRow = typeof runnerSettings.$inferSelect;
 export type NewRunnerSettingsRow = typeof runnerSettings.$inferInsert;
 export type SkillPackageRow = typeof skillPackages.$inferSelect;

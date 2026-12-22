@@ -159,6 +159,13 @@ import {
   type McpServerStore,
 } from './mcp/mcp-server-store.js';
 import { registerMcpServerRoutes } from './routes/mcp-servers.js';
+import {
+  DrizzleMcpKeyStore,
+  InMemoryMcpKeyStore,
+  type McpKeyStore,
+} from './security/mcp-key-store.js';
+import { registerMcpKeyRoutes } from './routes/mcp-keys.js';
+import { MCP_ENDPOINT_PATH, registerMcpEndpointRoutes } from './routes/mcp-endpoint.js';
 
 export interface AppContext {
   config: AppConfig;
@@ -172,6 +179,7 @@ export interface AppContext {
   webPushService: WebPushService;
   authVerifier: AuthVerifier;
   apiKeyStore: ApiKeyStore;
+  mcpKeyStore: McpKeyStore;
   companionStore: CliCompanionStore;
   providerStore: ProviderAccountStore;
   policyStore: RoutingPolicyStore;
@@ -215,6 +223,7 @@ export interface AppDependencies {
   authVerifier?: AuthVerifier;
   authOptions?: CreateAuthVerifierOptions;
   apiKeyStore?: ApiKeyStore;
+  mcpKeyStore?: McpKeyStore;
   companionStore?: CliCompanionStore;
   providerStore?: ProviderAccountStore;
   policyStore?: RoutingPolicyStore;
@@ -330,6 +339,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     deps.apiKeyStore ??
     (deps.db ? new DrizzleApiKeyStore(deps.db) : new InMemoryApiKeyStore());
 
+  const mcpKeyStore =
+    deps.mcpKeyStore ??
+    (deps.db ? new DrizzleMcpKeyStore(deps.db) : new InMemoryMcpKeyStore());
+
   const authVerifier =
     deps.authVerifier ??
     createAuthVerifier(
@@ -350,6 +363,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
         publicPathPrefixes: [
           ...(deps.authOptions?.publicPathPrefixes ?? DEFAULT_PUBLIC_PATHS),
           RUNNER_MEMORY_PUBLIC_PATH,
+          // Inbound MCP endpoint: bypasses the global hook; the /mcp route
+          // plugin authenticates exclusively against `amm_...` MCP keys.
+          MCP_ENDPOINT_PATH,
           // Strata inference proxy: guarded by scoped HMAC proxy tokens.
           RUNNER_STRATA_PROXY_PUBLIC_PATH,
           // Runner startup telemetry: guarded directly by RUNNER_SHARED_SECRET / RUNNER_TOKENS.
@@ -654,6 +670,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     webPushService,
     authVerifier,
     apiKeyStore,
+    mcpKeyStore,
     companionStore,
     providerStore,
     policyStore,
@@ -791,6 +808,21 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   });
   registerApiKeyRoutes(app, {
     apiKeyStore,
+  });
+  registerMcpKeyRoutes(app, {
+    mcpKeyStore,
+  });
+  // Inbound stateless Streamable HTTP MCP endpoint. Public path for the global
+  // auth hook; the plugin authenticates exclusively against `amm_...` keys.
+  registerMcpEndpointRoutes(app, {
+    mcpKeyStore,
+    memoryStore,
+    customSkillStore,
+    projectStore,
+    repoStore,
+    sessionStore,
+    sessionOrchestrator,
+    mcpServerStore,
   });
   // OpenAI-compatible external API for on-prem Strata providers. Authenticated
   // by the global auth hook (external `am_...` keys, STATIC_API_KEY, or OIDC).

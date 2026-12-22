@@ -44,6 +44,8 @@ import type {
   CreateBenchmarkRunInput,
   CreateBenchmarkSuiteInput,
   CreateCustomSkillInput,
+  CreateMcpKeyInput,
+  CreateMcpKeyResponse,
   CreateMcpServerInput,
   CreateMemoryInput,
   CreateRunnerTokenResponse,
@@ -69,6 +71,9 @@ import type {
   MemoryScope,
   MemorySearchQuery,
   MemorySource,
+  McpKey,
+  McpKeyPermissionPreset,
+  McpKeyScope,
   McpServerDto,
   McpServerEntryDto,
   McpServerEntryKind,
@@ -150,6 +155,7 @@ import type {
   UpdateBenchmarkSuiteInput,
   UpdateApiKeyInput,
   UpdateApiKeyResponse,
+  UpdateMcpKeyInput,
   UpdateCustomSkillInput,
   UpdateMcpServerInput,
   UpdateMemoryInput,
@@ -205,9 +211,12 @@ export type {
   TriggerBenchmarkJudgeInput,
   UpdateApiKeyInput,
   UpdateApiKeyResponse,
+  UpdateMcpKeyInput,
   UpdateBenchmarkReviewInput,
   UpdateBenchmarkSuiteInput,
   CreateCustomSkillInput,
+  CreateMcpKeyInput,
+  CreateMcpKeyResponse,
   CreateMcpServerInput,
   CreateMemoryInput,
   CreateRunnerTokenResponse,
@@ -218,6 +227,9 @@ export type {
   DiscoveredModel,
   FleetHarnessSyncResponse,
   FleetHarnessSyncRunnerResult,
+  McpKey,
+  McpKeyPermissionPreset,
+  McpKeyScope,
   McpServerDto,
   McpServerEntryDto,
   McpServerEntryKind,
@@ -295,6 +307,9 @@ export type {
 export type RunnerDto = RunnerInfo;
 export type RunnerTokenDto = RunnerToken;
 export type ApiKeyDto = ApiKey;
+
+/** Inbound MCP key (`amm_...`) for the stateless Streamable HTTP `/mcp` endpoint. */
+export type McpKeyDto = McpKey;
 
 /** A Strata instance reported by a connected runner (fleet overview card). */
 export interface StrataInstanceDto extends RunnerStrataInstanceStatus {

@@ -43,6 +43,7 @@ import {
   computeOverriddenGlobalNames,
   serverSummary,
 } from './McpServersView';
+import { McpKeysPanel } from './McpKeysPanel';
 import { McpServerModal } from './McpServerModal';
 import { SkillsAndMcpView } from './SkillsAndMcpView';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
@@ -5235,7 +5236,7 @@ describe('MCP servers UI', () => {
     expect(editHtml).not.toContain('super-secret');
   });
 
-  it('renders the Skills & MCP workspace with both tabs', () => {
+  it('renders the Skills & MCP workspace with all three tabs', () => {
     const html = renderToStaticMarkup(
       <SkillsAndMcpView
         projects={[mcpProject]}
@@ -5260,8 +5261,17 @@ describe('MCP servers UI', () => {
     );
     expect(html).toContain('Skills');
     expect(html).toContain('MCP Servers');
+    expect(html).toContain('MCP Keys');
     expect(html).toContain('grill-me');
     // Skills tab is active by default; the MCP list is one click away.
     expect(html).toContain('Skills &amp; Workflows');
+  });
+
+  it('renders the McpKeysPanel with endpoint guidance and New Key action', () => {
+    const html = renderToStaticMarkup(<McpKeysPanel projects={[mcpProject]} />);
+    expect(html).toContain('MCP Keys');
+    expect(html).toContain('/mcp');
+    expect(html).toContain('amm_...');
+    expect(html).toContain('New Key');
   });
 });
