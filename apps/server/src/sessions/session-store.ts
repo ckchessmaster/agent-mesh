@@ -136,6 +136,7 @@ export interface AppendMessageInput {
   toolEvents?: ToolEvent[];
   activity?: MessageActivityItem[];
   turnDurationMs?: number | null;
+  createdAt?: Date;
 }
 
 export interface UpsertArtifactInput {
@@ -519,7 +520,7 @@ export class DrizzleSessionStore implements SessionStore {
         toolEvents: stripNullBytes(input.toolEvents ?? []),
         activity: stripNullBytes(input.activity ?? []),
         turnDurationMs: input.turnDurationMs ?? null,
-        createdAt: new Date(),
+        createdAt: input.createdAt ?? new Date(),
       })
       .returning();
 
@@ -793,7 +794,7 @@ export class InMemorySessionStore implements SessionStore {
       toolEvents: input.toolEvents ? [...input.toolEvents] : [],
       activity: input.activity ? structuredClone(input.activity) : [],
       turnDurationMs: input.turnDurationMs ?? null,
-      createdAt: new Date().toISOString(),
+      createdAt: (input.createdAt ?? new Date()).toISOString(),
     };
     const list = this.messageRows.get(input.sessionId) ?? [];
     list.push(msg);

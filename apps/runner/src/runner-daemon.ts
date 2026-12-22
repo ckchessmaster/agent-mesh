@@ -593,7 +593,6 @@ export class RunnerDaemon {
   private syncedCompanions: CompanionProbeSpec[] = [];
   private cachedCapabilities: RunnerCapability[] | null = null;
   private capabilitiesCachedAt = 0;
-  private serverAcceptingWork: boolean;
   private effectiveAgentExecution: boolean;
   private effectiveLabels: string[];
   readonly harnessManager: HarnessManager;
@@ -664,7 +663,6 @@ export class RunnerDaemon {
     this.spawnDetachedApplyHelperImpl =
       options.spawnDetachedApplyHelperImpl ?? spawnDetachedApplyHelper;
     this.exitProcessImpl = options.exitProcessImpl ?? ((code: number) => process.exit(code));
-    this.serverAcceptingWork = this.config.role !== 'local';
     this.effectiveAgentExecution = this.config.agentExecution;
     this.effectiveLabels = [...this.config.labels];
     this.onSyncProviderProbes = options.onSyncProviderProbes;
@@ -1087,7 +1085,6 @@ export class RunnerDaemon {
   private async reconcileKeepAwake(): Promise<void> {
     const enabled = computeShouldKeepAwake({
       policy: this.config.keepAwakePolicy,
-      acceptingWork: this.serverAcceptingWork,
       computerUseActive: this.activeComputerUseTurnIds.size > 0,
     });
     await this.sessionMonitor.setKeepAwake(enabled).catch(() => {});
@@ -1557,7 +1554,6 @@ export class RunnerDaemon {
         void this.handleInstallCompanion(message);
         break;
       case 'sync_runner_state':
-        this.serverAcceptingWork = message.acceptingWork;
         if (message.agentExecution !== undefined) {
           this.effectiveAgentExecution = message.agentExecution;
         }

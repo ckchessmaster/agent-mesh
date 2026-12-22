@@ -2454,7 +2454,6 @@ describe('UI component render checks', () => {
         priority: 100,
         dedicated: false,
         agentExecution: true,
-        acceptingWork: true,
         capabilities: [{ harness: 'claude', available: true }],
         activeTurnIds: ['turn-1'],
         connectedAt: '2026-12-01T00:00:00.000Z',
@@ -2474,7 +2473,6 @@ describe('UI component render checks', () => {
         priority: 10,
         dedicated: false,
         agentExecution: true,
-        acceptingWork: false,
         authTokenId: 'desktop-win',
         capabilities: [{ harness: 'claude', available: true }],
         activeTurnIds: [],
@@ -2490,7 +2488,6 @@ describe('UI component render checks', () => {
     const panelHtml = renderToStaticMarkup(
       <RunnersPanel
         runners={runners}
-        onToggleAccepting={vi.fn(async () => {})}
         runnerTokens={[
           {
             id: 'rtok_1',
@@ -2547,9 +2544,9 @@ describe('UI component render checks', () => {
     expect(panelHtml).toContain('800 MB free');
     // No matching token row for this runner, so the raw token name badge remains
     expect(panelHtml).toContain('token:desktop-win');
-    expect(panelHtml).toContain('role="switch"');
-    expect(panelHtml).toContain('Paused');
-    expect(panelHtml).toContain('Accepting work');
+    expect(panelHtml).not.toContain('role="switch"');
+    expect(panelHtml).not.toContain('Paused');
+    expect(panelHtml).not.toContain('Accepting work');
     // Unified list: the standalone "Local Runner Tokens" section is gone; the
     // unconnected token renders as an offline runner card in the same list.
     expect(panelHtml).not.toContain('Local Runner Tokens');
@@ -2577,7 +2574,6 @@ describe('UI component render checks', () => {
       priority: 10,
       dedicated: false,
       agentExecution: true,
-      acceptingWork: true,
       authTokenId: 'laptop-token',
       capabilities: [{ harness: 'claude', available: true }],
       activeTurnIds: [],
@@ -2692,7 +2688,6 @@ describe('UI component render checks', () => {
         priority: 100,
         dedicated: false,
         agentExecution: true,
-        acceptingWork: true,
         capabilities: [
           {
             harness: 'claude',
@@ -2719,7 +2714,6 @@ describe('UI component render checks', () => {
         priority: 100,
         dedicated: false,
         agentExecution: true,
-        acceptingWork: true,
         capabilities: [],
         activeTurnIds: [],
         connectedAt: '2026-12-01T00:00:00.000Z',
@@ -2738,7 +2732,6 @@ describe('UI component render checks', () => {
         priority: 100,
         dedicated: false,
         agentExecution: false,
-        acceptingWork: true,
         capabilities: [],
         activeTurnIds: [],
         connectedAt: '2026-12-01T00:00:00.000Z',
@@ -2777,7 +2770,6 @@ describe('UI component render checks', () => {
             prioritySource: 'token',
             dedicated: true,
             agentExecution: true,
-            acceptingWork: true,
             authTokenId: 'win-cu-pc',
             capabilities: [{ harness: 'claude', available: true }],
             activeTurnIds: [],
@@ -2879,13 +2871,34 @@ describe('UI component render checks', () => {
     );
     expect(specScreenshotHtml).toContain('<img src="data:image/png;base64,iVBORw0KGgo="');
     expect(specScreenshotHtml).toContain('Download');
+    // Verify tab order: Ship -> Artifacts -> Changes -> Context
+    const shipIdx = specScreenshotHtml.indexOf('>Ship<');
+    const artifactsIdx = specScreenshotHtml.indexOf('>Artifacts<');
+    const changesIdx = specScreenshotHtml.indexOf('>Changes<');
+    const contextIdx = specScreenshotHtml.indexOf('>Context<');
+    expect(shipIdx).toBeGreaterThan(-1);
+    expect(artifactsIdx).toBeGreaterThan(shipIdx);
+    expect(changesIdx).toBeGreaterThan(artifactsIdx);
+    expect(contextIdx).toBeGreaterThan(changesIdx);
 
     const chatHtml = renderToStaticMarkup(
       <ChatView
         session={cuSession}
         repo={sampleRepo}
         reposCount={1}
-        messages={[]}
+        messages={[
+          {
+            id: 'msg-shot-1',
+            sessionId: cuSession.id,
+            role: 'assistant',
+            content: 'Took a screenshot.',
+            attachments: [],
+            providerId: 'acct-1',
+            modelId: 'gpt-5',
+            toolEvents: [],
+            createdAt: '2026-12-06T12:00:05.000Z',
+          },
+        ]}
         artifacts={[screenshotArtifact]}
         streamState={createInitialStreamState()}
         loading={false}
@@ -2894,7 +2907,7 @@ describe('UI component render checks', () => {
         onOpenNewRepo={vi.fn()}
       />,
     );
-    expect(chatHtml).toContain('Captured Screenshots (1)');
+    expect(chatHtml).not.toContain('Captured Screenshots (1)');
     expect(chatHtml).toContain('screenshots/notepad.png');
   });
 
@@ -2915,7 +2928,6 @@ describe('UI component render checks', () => {
             dedicatedSource: 'token',
             reportedPriority: 10,
             agentExecution: true,
-            acceptingWork: true,
             authTokenId: 'desktop-token',
             capabilities: [{ harness: 'claude', available: true }],
             activeTurnIds: [],
@@ -2935,7 +2947,6 @@ describe('UI component render checks', () => {
             priority: 100,
             dedicated: false,
             agentExecution: true,
-            acceptingWork: true,
             capabilities: [{ harness: 'claude', available: true }],
             activeTurnIds: [],
             connectedAt: '2026-12-01T00:00:00.000Z',
@@ -2994,7 +3005,6 @@ describe('UI component render checks', () => {
             priority: 10,
             dedicated: false,
             agentExecution: true,
-            acceptingWork: true,
             capabilities: [],
             activeTurnIds: [],
             connectedAt: '2026-12-01T00:00:00.000Z',
@@ -3016,7 +3026,6 @@ describe('UI component render checks', () => {
             priority: 10,
             dedicated: false,
             agentExecution: true,
-            acceptingWork: false,
             capabilities: [],
             activeTurnIds: ['turn-1'],
             connectedAt: '2026-12-01T00:00:00.000Z',
@@ -3043,7 +3052,6 @@ describe('UI component render checks', () => {
             priority: 10,
             dedicated: false,
             agentExecution: true,
-            acceptingWork: true,
             capabilities: [],
             activeTurnIds: [],
             connectedAt: '2026-12-01T00:00:00.000Z',
@@ -3096,7 +3104,6 @@ describe('UI component render checks', () => {
             priority: 10,
             dedicated: false,
             agentExecution: true,
-            acceptingWork: true,
             capabilities: [],
             activeTurnIds: [],
             connectedAt: '2026-12-01T00:00:00.000Z',
@@ -3131,7 +3138,6 @@ describe('UI component render checks', () => {
             priority: 10,
             dedicated: false,
             agentExecution: true,
-            acceptingWork: true,
             capabilities: [],
             activeTurnIds: [],
             connectedAt: '2026-12-01T00:00:00.000Z',
@@ -3315,7 +3321,6 @@ describe('UI component render checks', () => {
       priority: 10,
       dedicated: false,
       agentExecution: true,
-      acceptingWork: true,
       capabilities: [],
       activeTurnIds: [],
       connectedAt: '2026-12-10T00:00:00.000Z',
@@ -3364,7 +3369,6 @@ describe('UI component render checks', () => {
       priority: 100,
       dedicated: false,
       agentExecution: true,
-      acceptingWork: true,
       capabilities: [],
       activeTurnIds: [],
       connectedAt: '2026-12-10T00:00:00.000Z',
@@ -4429,7 +4433,6 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
         priority: 100,
         dedicated: false,
         agentExecution: true,
-        acceptingWork: true,
         capabilities: [{ harness: 'copilot', available: true }],
         activeTurnIds: [],
         connectedAt: '2026-12-11T14:00:00.000Z',
@@ -4448,7 +4451,6 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
         priority: 10,
         dedicated: false,
         agentExecution: true,
-        acceptingWork: false,
         capabilities: [{ harness: 'copilot', available: true }],
         activeTurnIds: [],
         connectedAt: '2026-12-11T14:00:00.000Z',
@@ -4508,7 +4510,6 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
       priority: 10,
       dedicated: false,
       agentExecution: true,
-      acceptingWork: true,
       capabilities: [{ harness: 'copilot', available: true }],
       activeTurnIds: [],
       connectedAt: '2026-12-15T00:00:00.000Z',
@@ -4588,7 +4589,6 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
       priority: 10,
       dedicated: false,
       agentExecution: true,
-      acceptingWork: true,
       capabilities: [{ harness: 'copilot', available: true }],
       activeTurnIds: [],
       connectedAt: '2026-12-15T00:00:00.000Z',
@@ -4715,7 +4715,6 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
         priority: 100,
         dedicated: false,
         agentExecution: true,
-        acceptingWork: true,
         capabilities: [{ harness: 'claude', available: true, version: '2.1.0' }],
         activeTurnIds: [],
         connectedAt: '2026-12-16T00:00:00.000Z',
@@ -4751,7 +4750,6 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
         priority: 10,
         dedicated: false,
         agentExecution: true,
-        acceptingWork: true,
         capabilities: [{ harness: 'claude', available: true }],
         activeTurnIds: ['turn-1'],
         connectedAt: '2026-12-16T00:00:00.000Z',
@@ -4776,7 +4774,6 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
         priority: 10,
         dedicated: false,
         agentExecution: false,
-        acceptingWork: true,
         capabilities: [],
         activeTurnIds: [],
         connectedAt: '2026-12-16T00:00:00.000Z',

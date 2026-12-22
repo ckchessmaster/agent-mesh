@@ -499,6 +499,34 @@ export function selectMessagesForActiveNativeSession(
   return messages.slice(startIndex);
 }
 
+function formatTimelineNoticeContent(
+  event: Extract<
+    RunnerTurnEvent,
+    { type: 'failover_notice' | 'model_switched' | 'session_notice' }
+  >,
+): string {
+  switch (event.type) {
+    case 'failover_notice': {
+      const target = event.toAccountId ?? 'fallback';
+      const statusPart = event.httpStatus ? ` (${event.httpStatus})` : '';
+      const cooldownPart =
+        event.cooldownSeconds && event.cooldownSeconds > 0
+          ? ` · ${event.cooldownSeconds}s cooldown`
+          : '';
+      const summary = `Auto-switched ${event.fromAccountId} → ${target}${statusPart}`;
+      const detail = `${event.reason}${cooldownPart}`;
+      return detail ? `${summary} · ${detail}` : summary;
+    }
+    case 'model_switched': {
+      const from = event.fromAccountId ?? event.fromModel ?? 'auto';
+      const summary = `Switched model ${from} → ${event.toAccountId} (${event.toModel})`;
+      return event.reason ? `${summary} · ${event.reason}` : summary;
+    }
+    case 'session_notice':
+      return event.detail ? `${event.summary} · ${event.detail}` : event.summary;
+  }
+}
+
 export class SessionOrchestrator {
   private readonly activeRuns = new Map<string, Promise<void>>();
   private readonly activeTurnIds = new Map<string, string>();
@@ -1179,7 +1207,7 @@ export class SessionOrchestrator {
             ? await this.deps.providerStore.getById(existing.activeProviderId)
             : null;
           if (targetProvider.id !== existing.activeProviderId || targetModel !== (prevProvider?.modelId ?? '')) {
-            this.deps.eventBus.publish(sessionId, {
+            this.emitNotice(sessionId, {
               type: 'model_switched',
               sessionId,
               turnId: this.activeTurnIds.get(sessionId) ?? `switch-${randomUUID().slice(0, 8)}`,
@@ -1262,7 +1290,7 @@ export class SessionOrchestrator {
       })) ?? existing;
 
     if (compactRequested) {
-      this.deps.eventBus.publish(sessionId, {
+      this.emitNotice(sessionId, {
         type: 'session_notice',
         sessionId,
         turnId: `retry-${randomUUID().slice(0, 8)}`,
@@ -1478,7 +1506,7 @@ export class SessionOrchestrator {
         // released before starting the new turn.
         const settled = await this.awaitCancelledRunTeardown(sessionId, this.teardownTimeoutMs);
         if (!settled) {
-          this.deps.eventBus.publish(sessionId, {
+          this.emitNotice(sessionId, {
             type: 'session_notice',
             sessionId,
             turnId: work.turnId,
@@ -1499,7 +1527,7 @@ export class SessionOrchestrator {
         })) ?? latest;
 
       if (interruptedPreviousTurn) {
-        this.deps.eventBus.publish(sessionId, {
+        this.emitNotice(sessionId, {
           type: 'session_notice',
           sessionId,
           turnId: work.turnId,
@@ -2011,7 +2039,7 @@ export class SessionOrchestrator {
         const strataHostname = strataTarget?.hostname ?? matchedStrataRunner!.hostname;
         const modelLabel = targetModel ?? strataAutoStartStatus?.preset ?? 'default';
         const controlAction = needsModelSwitch ? 'switch_model' : 'start';
-        this.deps.eventBus.publish(sessionId, {
+        this.emitNotice(sessionId, {
           type: 'session_notice',
           sessionId: session.id,
           turnId: work.turnId,
@@ -2047,7 +2075,7 @@ export class SessionOrchestrator {
 
         if (startOk && startBindOk) {
           await this.deps.quotaHealth.resetHealth(provider.id);
-          this.deps.eventBus.publish(sessionId, {
+          this.emitNotice(sessionId, {
             type: 'session_notice',
             sessionId: session.id,
             turnId: work.turnId,
@@ -2096,7 +2124,7 @@ export class SessionOrchestrator {
               lastAttemptProvider = provider;
               lastAttemptModel = effectiveModel;
               lastFailoverReason = detail;
-              this.deps.eventBus.publish(sessionId, {
+              this.emitNotice(sessionId, {
                 type: 'failover_notice',
                 sessionId: session.id,
                 turnId: work.turnId,
@@ -2172,7 +2200,7 @@ export class SessionOrchestrator {
             lastAttemptProvider = provider;
             lastAttemptModel = effectiveModel;
             lastFailoverReason = detail;
-            this.deps.eventBus.publish(sessionId, {
+            this.emitNotice(sessionId, {
               type: 'failover_notice',
               sessionId: session.id,
               turnId: work.turnId,
@@ -2224,7 +2252,7 @@ export class SessionOrchestrator {
           },
           'turn_failover',
         );
-        this.deps.eventBus.publish(sessionId, {
+        this.emitNotice(sessionId, {
           type: 'failover_notice',
           sessionId: session.id,
           turnId: work.turnId,
@@ -2327,7 +2355,7 @@ export class SessionOrchestrator {
           return 'cancelled';
         }
 
-        this.deps.eventBus.publish(sessionId, {
+        this.emitNotice(sessionId, {
           type: 'model_switched',
           sessionId,
           turnId: work.turnId,
@@ -2608,7 +2636,7 @@ export class SessionOrchestrator {
                   slotRelease = null;
                   onQueuedDone = (async () => {
                     await this.deps.sessionStore.update(session.id, { status: 'queued' });
-                    this.deps.eventBus.publish(session.id, {
+                    this.emitNotice(session.id, {
                       type: 'session_notice',
                       sessionId: session.id,
                       turnId: work.turnId,
@@ -2777,7 +2805,6 @@ export class SessionOrchestrator {
           err instanceof RunnerUnavailableError &&
           err.reason &&
           (err.reason === 'missing_labels' ||
-            err.reason === 'not_accepting_work' ||
             err.reason === 'missing_harness' ||
             err.reason === 'insufficient_disk')
         ) {
@@ -3005,7 +3032,7 @@ export class SessionOrchestrator {
         slotRelease?.();
         slotRelease = null;
         await this.deps.sessionStore.update(session.id, { status: 'queued' });
-        this.deps.eventBus.publish(session.id, {
+        this.emitNotice(session.id, {
           type: 'session_notice',
           sessionId: session.id,
           turnId: work.turnId,
@@ -3055,7 +3082,7 @@ export class SessionOrchestrator {
             : 'Corrupt runner SQLite state was quarantined; retrying turn cleanly.'
           : 'Previous runner conversation was missing or corrupted; resumed from session history.';
 
-        this.deps.eventBus.publish(sessionId, {
+        this.emitNotice(sessionId, {
           type: 'session_notice',
           sessionId: session.id,
           turnId: work.turnId,
@@ -3091,7 +3118,7 @@ export class SessionOrchestrator {
           nativeSessionMap: clearedNativeMap,
         });
 
-        this.deps.eventBus.publish(sessionId, {
+        this.emitNotice(sessionId, {
           type: 'session_notice',
           sessionId: session.id,
           turnId: work.turnId,
@@ -3247,7 +3274,7 @@ export class SessionOrchestrator {
             'turn_failover',
           );
 
-          this.deps.eventBus.publish(sessionId, {
+          this.emitNotice(sessionId, {
             type: 'failover_notice',
             sessionId: session.id,
             turnId: work.turnId,
@@ -3356,7 +3383,7 @@ export class SessionOrchestrator {
       );
       const snapshot = this.providerConcurrency.getSnapshot(primary.provider.id, primaryMax);
       await this.deps.sessionStore.update(session.id, { status: 'queued' });
-      this.deps.eventBus.publish(session.id, {
+      this.emitNotice(session.id, {
         type: 'session_notice',
         sessionId: session.id,
         turnId: work.turnId,
@@ -3527,6 +3554,28 @@ export class SessionOrchestrator {
     };
   }
 
+  private emitNotice(
+    sessionId: string,
+    event: Extract<
+      RunnerTurnEvent,
+      { type: 'failover_notice' | 'model_switched' | 'session_notice' }
+    >,
+  ): void {
+    this.deps.eventBus.publish(sessionId, event);
+    const content = formatTimelineNoticeContent(event);
+    const parsedTime = new Date(event.timestamp);
+    void this.deps.sessionStore
+      .appendMessage({
+        sessionId,
+        role: 'system',
+        content,
+        createdAt: Number.isNaN(parsedTime.getTime()) ? this.getNow() : parsedTime,
+      })
+      .catch(() => {
+        // Best-effort persistence: never fail a turn because a notice write failed
+      });
+  }
+
   /**
    * Resolves the context-window fields persisted with a usage-ledger row:
    * the runner-reported context fill (when present) plus the effective
@@ -3584,6 +3633,12 @@ export class SessionOrchestrator {
       let reasoningChars = 0;
       let toolIoChars = 0;
       for (const msg of messages) {
+        if (
+          msg.role === 'system' &&
+          (msg.content.startsWith('Auto-switched ') || msg.content.startsWith('Switched model '))
+        ) {
+          continue;
+        }
         messageChars += msg.content.length;
         const hasToolEvents = (msg.toolEvents?.length ?? 0) > 0;
         for (const item of msg.activity ?? []) {

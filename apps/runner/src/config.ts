@@ -79,7 +79,6 @@ const optionalBooleanUnsetDefault = z.preprocess((value) => {
 }, z.boolean().optional());
 
 export const RunnerKeepAwakePolicySchema = z.enum([
-  'accepting_work',
   'computer_use',
   'always',
   'off',
@@ -150,7 +149,16 @@ export const RunnerEnvSchema = z.object({
   ),
   RUNNER_DESKTOP_ALLOW_VISION_FALLBACK: optionalBooleanTrueDefault,
   RUNNER_KEEP_AWAKE: z.preprocess(
-    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+    (value) => {
+      if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (trimmed === '') return undefined;
+        // Map legacy accepting_work policy to always so existing configs continue to boot.
+        if (trimmed === 'accepting_work') return 'always';
+        return trimmed;
+      }
+      return value;
+    },
     RunnerKeepAwakePolicySchema.optional(),
   ),
   RUNNER_UPDATE_ALLOWED_HOSTS: optionalNonEmptyString,
@@ -397,7 +405,7 @@ export function loadRunnerConfig(
 
   const keepAwakePolicy: RunnerKeepAwakePolicy =
     parsed.RUNNER_KEEP_AWAKE ??
-    (platform === 'win32' && parsed.RUNNER_ROLE === 'local' ? 'accepting_work' : 'off');
+    (platform === 'win32' && parsed.RUNNER_ROLE === 'local' ? 'always' : 'off');
   const autoStart =
     parsed.RUNNER_AUTO_START ??
     (platform === 'win32' && isStandalone && parsed.RUNNER_ROLE === 'local');

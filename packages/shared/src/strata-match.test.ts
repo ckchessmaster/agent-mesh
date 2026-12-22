@@ -44,7 +44,6 @@ function makeRunner(overrides: Partial<RunnerInfo> = {}): RunnerInfo {
     labels: [],
     priority: 10,
     dedicated: false,
-    acceptingWork: true,
     capabilities: [],
     activeTurnIds: [],
     connectedAt: NOW,

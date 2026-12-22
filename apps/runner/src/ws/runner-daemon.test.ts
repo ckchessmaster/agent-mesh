@@ -1715,7 +1715,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       RUNNER_SHARED_SECRET: 'secret',
       RUNNER_ID: 'runner-update-1',
       RUNNER_ROLE: 'local',
-      RUNNER_KEEP_AWAKE: 'accepting_work',
+      RUNNER_KEEP_AWAKE: 'always',
       WORKSPACES_ROOT: testWorkspaceRoot,
       HEARTBEAT_INTERVAL_MS: '60000',
     });
@@ -1777,8 +1777,8 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     expect(hello.desktopLocked).toBe(true);
     expect(hello.arch).toBe(process.arch);
 
-    // Server enables acceptingWork -> keep-awake enabled
-    server.sendToLatest({ type: 'sync_runner_state', acceptingWork: true });
+    // Server syncs runner state -> keep-awake enabled for 'always' policy
+    server.sendToLatest({ type: 'sync_runner_state' });
     await new Promise((r) => setTimeout(r, 30));
     expect(keepAwakeCalls).toContain(true);
 
@@ -2296,7 +2296,6 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     // Server flips agentExecution to false -> disabled
     server.sendToLatest({
       type: 'sync_runner_state',
-      acceptingWork: true,
       agentExecution: false,
       labels: ['gpu-only'],
     });

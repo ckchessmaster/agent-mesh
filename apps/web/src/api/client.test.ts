@@ -468,7 +468,7 @@ describe('ApiClient', () => {
     expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('/api/projects/proj-1?deleteSessions=true');
   });
 
-  it('calls listRunners and setRunnerAccepting endpoints', async () => {
+  it('calls listRunners and setRunnerConcurrency endpoints', async () => {
     const sampleRunner = {
       runnerId: 'win-godot-1',
       hostname: 'DESKTOP-GODOT',
@@ -476,7 +476,6 @@ describe('ApiClient', () => {
       version: '3.6.3',
       role: 'local',
       labels: ['godot', 'windows'],
-      acceptingWork: true,
       capabilities: [],
       activeTurnIds: [],
       connectedAt: '2026-12-01T00:00:00.000Z',
@@ -486,11 +485,7 @@ describe('ApiClient', () => {
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
       const url = String(input);
       if (url.endsWith('/api/runners') && (!init?.method || init.method === 'GET')) {
-        return mockJsonResponse({ runners: [{ ...sampleRunner, acceptingWork: false }] });
-      }
-      if (url.endsWith('/api/runners/win-godot-1/accepting') && init?.method === 'PUT') {
-        expect(init.body).toBe(JSON.stringify({ acceptingWork: true }));
-        return mockJsonResponse({ runner: sampleRunner });
+        return mockJsonResponse({ runners: [sampleRunner] });
       }
       if (url.endsWith('/api/runners/win-godot-1/concurrency') && init?.method === 'PUT') {
         expect(init.body).toBe(JSON.stringify({ maxConcurrentTurns: 12 }));
@@ -502,10 +497,6 @@ describe('ApiClient', () => {
     const client = new ApiClient({ fetchImpl: fetchMock });
     const runners = await client.listRunners();
     expect(runners).toHaveLength(1);
-    expect(runners[0]?.acceptingWork).toBe(false);
-
-    const toggled = await client.setRunnerAccepting('win-godot-1', true);
-    expect(toggled.acceptingWork).toBe(true);
 
     const updatedConcurrency = await client.setRunnerConcurrency('win-godot-1', 12);
     expect(updatedConcurrency.maxConcurrentTurns).toBe(12);
@@ -682,7 +673,6 @@ describe('ApiClient', () => {
       labels: [],
       priority: 10,
       dedicated: false,
-      acceptingWork: true,
       capabilities: [],
       activeTurnIds: [],
       connectedAt: '2026-12-10T00:00:00.000Z',

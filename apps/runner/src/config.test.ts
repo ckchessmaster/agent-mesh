@@ -173,8 +173,12 @@ describe('loadRunnerConfig', () => {
       RUNNER_ROLE: 'local',
     });
     expect(localDefault.keepAwakePolicy).toBe(
-      process.platform === 'win32' ? 'accepting_work' : 'off',
+      process.platform === 'win32' ? 'always' : 'off',
     );
+    const legacy = loadRunnerConfig({
+      RUNNER_KEEP_AWAKE: 'accepting_work',
+    });
+    expect(legacy.keepAwakePolicy).toBe('always');
   });
 
   it('parses RUNNER_STRATA_* and RUNNER_WORKLOAD_MODE config defaults and overrides', () => {

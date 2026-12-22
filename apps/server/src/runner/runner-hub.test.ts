@@ -202,7 +202,7 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
     return { app, wsUrl, headers: { authorization: 'Bearer web-admin-key' } };
   }
 
-  it('defaults local runners to acceptingWork=false and pooled runners to acceptingWork=true, and routes by all requiredLabels', async () => {
+  it('routes local and pooled runners immediately by all requiredLabels without acceptingWork gating', async () => {
     const { app, wsUrl, headers } = await startHubApp();
 
     const pooled = await connectTestRunner(wsUrl, {
@@ -230,17 +230,14 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       runnerId: string;
       role: string;
       labels: string[];
-      acceptingWork: boolean;
     }>;
     expect(runners.find((r) => r.runnerId === 'homelab-pooled-1')).toMatchObject({
       role: 'pooled',
       labels: ['linux', 'k8s'],
-      acceptingWork: true,
     });
     expect(runners.find((r) => r.runnerId === 'win-godot-1')).toMatchObject({
       role: 'local',
       labels: ['godot', 'windows'],
-      acceptingWork: false,
     });
 
     // Missing label must hard-error with missing_labels (no silent fallback to pooled)
@@ -254,43 +251,7 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       message: expect.stringContaining('No online runner with labels [godot, unreal]'),
     });
 
-    // Local runner matches labels but is paused -> not_accepting_work
-    await expect(
-      app.ctx.runnerHub.dispatchTurn(
-        makeDispatchInput({ requiredLabels: ['godot', 'windows'] }),
-      ),
-    ).rejects.toMatchObject({
-      name: 'RunnerUnavailableError',
-      reason: 'not_accepting_work',
-    });
-
-    // PUT /api/runners/:runnerId/accepting requires auth
-    const unauthToggle = await app.inject({
-      method: 'PUT',
-      url: '/api/runners/win-godot-1/accepting',
-      payload: { acceptingWork: true },
-    });
-    expect(unauthToggle.statusCode).toBe(401);
-
-    // Unknown runner -> 404
-    const missingToggle = await app.inject({
-      method: 'PUT',
-      url: '/api/runners/does-not-exist/accepting',
-      headers,
-      payload: { acceptingWork: true },
-    });
-    expect(missingToggle.statusCode).toBe(404);
-
-    // Enable accepting work on local runner -> dispatch succeeds on win-godot-1
-    const enableRes = await app.inject({
-      method: 'PUT',
-      url: '/api/runners/win-godot-1/accepting',
-      headers,
-      payload: { acceptingWork: true },
-    });
-    expect(enableRes.statusCode).toBe(200);
-    expect(enableRes.json().runner.acceptingWork).toBe(true);
-
+    // Local runner matches labels -> dispatch succeeds immediately on win-godot-1
     const okResult = await app.ctx.runnerHub.dispatchTurn(
       makeDispatchInput({ requiredLabels: ['godot', 'windows'], useWorktrees: false }),
     );
@@ -367,39 +328,6 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
     expect(runners.find((r) => r.runnerId === 'runner-shared')?.authTokenId).toBeNull();
     // Raw token must never leak in API response
     expect(JSON.stringify(runners)).not.toContain('token-alpha');
-  });
-
-  it('preserves acceptingWork toggle across runner reconnects', async () => {
-    const { app, wsUrl, headers } = await startHubApp();
-
-    const firstConn = await connectTestRunner(wsUrl, {
-      secret: 'legacy-shared-secret',
-      runnerId: 'win-reconnect-1',
-      role: 'local',
-      labels: ['godot'],
-    });
-    await new Promise((r) => setTimeout(r, 40));
-
-    await app.inject({
-      method: 'PUT',
-      url: '/api/runners/win-reconnect-1/accepting',
-      headers,
-      payload: { acceptingWork: true },
-    });
-    await firstConn.close();
-
-    const secondConn = await connectTestRunner(wsUrl, {
-      secret: 'legacy-shared-secret',
-      runnerId: 'win-reconnect-1',
-      role: 'local',
-      labels: ['godot'],
-    });
-    cleanups.push(() => secondConn.close());
-    await new Promise((r) => setTimeout(r, 40));
-
-    const runners = app.ctx.runnerHub.listRunners();
-    expect(runners.find((r) => r.runnerId === 'win-reconnect-1')?.acceptingWork).toBe(true);
-    expect(RunnerUnavailableError).toBeDefined();
   });
 
   it('supports UI-managed DB runner tokens: create, list without leaking, authenticate WS, track usage, and revoke immediately', async () => {
@@ -552,13 +480,7 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       labelSource: 'token',
     });
 
-    // Enable accepting work and verify dispatch with requiredLabels: ['computer-use'] succeeds
-    await app.inject({
-      method: 'PUT',
-      url: '/api/runners/win-cu-1/accepting',
-      headers,
-      payload: { acceptingWork: true },
-    });
+    // Computer use dispatch routes immediately to win-cu-1
     const cuResult = await app.ctx.runnerHub.dispatchTurn(
       makeDispatchInput({ requiredLabels: ['computer-use'], computerUse: true }),
     );
@@ -723,17 +645,6 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
     });
     await new Promise((r) => setTimeout(r, 30));
 
-    await app.inject({
-      method: 'PUT',
-      url: '/api/runners/win-standalone/accepting',
-      headers,
-      payload: { acceptingWork: true },
-    });
-    await new Promise((r) => setTimeout(r, 30));
-    expect(localWin.received.some((m) => m.type === 'sync_runner_state' && m.acceptingWork === true)).toBe(
-      true,
-    );
-
     // Desktop lock alert triggers Web Push (and is rate-limited)
     localWin.ws.send(
       JSON.stringify({
@@ -759,7 +670,7 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'win-standalone')?.desktopLocked,
     ).toBe(true);
 
-    // Trigger remote update -> pauses acceptingWork, emits update_runner
+    // Trigger remote update -> marks runner draining internally and emits update_runner
     const updateRes = await app.inject({
       method: 'POST',
       url: '/api/runners/win-standalone/update',
@@ -768,7 +679,6 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
     });
     expect(updateRes.statusCode).toBe(200);
     expect(updateRes.json().targetVersion).toBe('3.6.4');
-    expect(updateRes.json().runner.acceptingWork).toBe(false);
     expect(updateRes.json().runner.updateStatus.state).toBe('downloading');
 
     await new Promise((r) => setTimeout(r, 30));
@@ -803,7 +713,7 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       'draining',
     );
 
-    // Simulate disconnect and reconnect on new version -> clears updateStatus and restores acceptingWork=true
+    // Simulate disconnect and reconnect on new version -> clears updateStatus and draining state
     await localWin.close();
     const updatedWin = await connectTestRunner(wsUrl, {
       secret: 'legacy-shared-secret',
@@ -824,7 +734,6 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       .listRunners()
       .find((r) => r.runnerId === 'win-standalone');
     expect(reconnected?.version).toBe('3.6.4');
-    expect(reconnected?.acceptingWork).toBe(true);
     expect(reconnected?.updateStatus).toBeNull();
   });
 
@@ -951,12 +860,6 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
     });
 
     // The dedicated runner has the highest priority but must never win an untagged dispatch.
-    await app.inject({
-      method: 'PUT',
-      url: '/api/runners/chris-desktop/accepting',
-      headers,
-      payload: { acceptingWork: true },
-    });
     const untagged = await app.ctx.runnerHub.dispatchTurn(makeDispatchInput({ useWorktrees: false }));
     expect(untagged.finalText).toBe('ok from pooled-high');
     expect(dedicated.received.filter((m) => m.type === 'dispatch_turn')).toHaveLength(0);
@@ -991,12 +894,6 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
     );
 
     // With the matching label the dedicated runner becomes eligible again.
-    await app.inject({
-      method: 'PUT',
-      url: '/api/runners/only-dedicated/accepting',
-      headers: { authorization: 'Bearer web-admin-key' },
-      payload: { acceptingWork: true },
-    });
     const tagged = await app.ctx.runnerHub.dispatchTurn(
       makeDispatchInput({ requiredLabels: ['godot'], useWorktrees: false }),
     );
@@ -2347,7 +2244,7 @@ describe('RunnerHub stale socket guards and WebSocket ping/pong liveness', () =>
     expect(newSock.sent.some((m) => m.type === 'update_runner')).toBe(true);
   });
 
-  it('filters non-open sockets in listRunners, setRunnerAcceptingWork, and attachSocket', () => {
+  it('filters non-open sockets in listRunners and attachSocket', () => {
     const hub = new RunnerHub({ pingIntervalMs: 0, idleStopCheckIntervalMs: 0 });
     cleanups.push(() => hub.closeAll());
 
@@ -2365,7 +2262,6 @@ describe('RunnerHub stale socket guards and WebSocket ping/pong liveness', () =>
 
     staleSock.readyState = 3;
     expect(hub.listRunners()).toHaveLength(0);
-    expect(hub.setRunnerAcceptingWork('stale-runner', true)).toBeNull();
   });
 
   it('keeps pong-responsive runners alive and evicts unresponsive runners after maxMissedPongs', async () => {
@@ -2481,14 +2377,6 @@ describe('RunnerHub heartbeat capability refresh and missing_harness diagnostics
     cleanups.push(() => runner.close());
     await new Promise((r) => setTimeout(r, 60));
 
-    const toggle = await app.inject({
-      method: 'PUT',
-      url: '/api/runners/win-claude-only/accepting',
-      headers: { authorization: 'Bearer web-admin-key' },
-      payload: { acceptingWork: true },
-    });
-    expect(toggle.statusCode).toBe(200);
-
     await expect(
       app.ctx.runnerHub.dispatchTurn(
         makeDispatchInput({ harness: 'codex', requiredLabels: ['windows', 'computer-use'] }),
@@ -2555,7 +2443,7 @@ describe('RunnerHub heartbeat capability refresh and missing_harness diagnostics
     await new Promise((r) => setTimeout(r, 40));
     expect((await app.ctx.providerStore.getById(provider.id))?.healthState).toBe('healthy');
 
-    // Paused local runner reports cooldown — ignored because acceptingWork=false
+    // While the pooled runner still reports healthy, the local runner's cooldown must not override it.
     winLocal.ws.send(
       JSON.stringify({
         type: 'provider_health_report',
@@ -2575,13 +2463,7 @@ describe('RunnerHub heartbeat capability refresh and missing_harness diagnostics
     await new Promise((r) => setTimeout(r, 40));
     expect((await app.ctx.providerStore.getById(provider.id))?.healthState).toBe('healthy');
 
-    // Even if local runner starts accepting work, pooled runner still reports healthy -> stays healthy!
-    await app.inject({
-      method: 'PUT',
-      url: `/api/runners/${encodeURIComponent('Chris Desktop')}/accepting`,
-      headers: { authorization: 'Bearer web-admin-key' },
-      payload: { acceptingWork: true },
-    });
+    // Even when the local runner reports cooldown, pooled runner still reports healthy -> stays healthy!
     winLocal.ws.send(
       JSON.stringify({
         type: 'provider_health_report',
@@ -2787,7 +2669,6 @@ describe('RunnerHub heartbeat capability refresh and missing_harness diagnostics
       const helloState = agentRunner.received.find((m) => m.type === 'sync_runner_state');
       expect(helloState).toMatchObject({
         type: 'sync_runner_state',
-        acceptingWork: true,
         agentExecution: true,
         labels: ['tailscale'],
       });

@@ -47,7 +47,6 @@ import {
   matchProviderToStrataRunner,
   RunnerStartupStatusInputSchema,
   RunnerToServerMessageSchema,
-  SetRunnerAcceptingInputSchema,
   SetRunnerConcurrencyInputSchema,
   StrataControlInputSchema,
   TriggerHarnessSyncInputSchema,
@@ -199,7 +198,6 @@ export type RunnerConnectionInfo = RunnerInfo;
 export interface SelectRunnerOptions {
   harness?: HarnessType;
   requiredLabels?: readonly string[];
-  requireAcceptingWork?: boolean;
   minFreeDiskMb?: number;
 }
 
@@ -246,13 +244,12 @@ export interface RunnerDispatcher {
   listRunners(): RunnerConnectionInfo[];
   hasOnlineRunner(harness?: HarnessType, requiredLabels?: readonly string[]): boolean;
   /**
-   * Union of CLI harnesses available across online, work-accepting runners
-   * matching `requiredLabels`. Returns `null` when no runner matches or when
+   * Union of CLI harnesses available across online runners matching
+   * `requiredLabels`. Returns `null` when no runner matches or when
    * matching runners report no capabilities (older runner binaries), meaning
    * "unknown" rather than "none" so routing stays unconstrained.
    */
   getAvailableHarnesses?(requiredLabels?: readonly string[]): ReadonlySet<HarnessType> | null;
-  setRunnerAcceptingWork?(runnerId: string, acceptingWork: boolean): RunnerConnectionInfo | null;
   acquireRunnerSlot?(options: AcquireRunnerSlotOptions): Promise<RunnerSlotLease>;
   dispatchTurn(
     input: ServerDispatchTurnInput,
@@ -497,7 +494,6 @@ export interface RunnerDispatcher {
 export type RunnerUnavailableReason =
   | 'no_runner'
   | 'missing_labels'
-  | 'not_accepting_work'
   | 'insufficient_disk'
   | 'missing_harness'
   | 'disconnected';
@@ -932,11 +928,8 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly timedOutRequestIds = new Set<string>();
   private readonly terminalRunnerMap = new Map<string, string>();
   private readonly terminalListeners = new Map<string, Set<TerminalEventListener>>();
-  /**
-   * In-memory per-runner accepting-work toggle (single-user; resets on server restart).
-   * Pooled runners default to `true`; local runners default to `false` until toggled on.
-   */
-  private readonly acceptingWorkMap = new Map<string, boolean>();
+  /** Runners temporarily draining in-flight turns for a remote self-update. */
+  private readonly drainingRunnerIds = new Set<string>();
 
   private readonly runnerSharedSecret?: string;
   private readonly runnerTokens: RunnerTokenConfig[];
@@ -973,7 +966,7 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly bootingRunners = new Map<string, RunnerStartupStatus>();
   private readonly pendingUpdateTargets = new Map<
     string,
-    { targetVersion: string; priorAcceptingWork: boolean; startedAt: number }
+    { targetVersion: string; startedAt: number }
   >();
   private readonly lastLockAlertAt = new Map<string, number>();
 
@@ -1199,21 +1192,6 @@ export class RunnerHub implements RunnerDispatcher {
           });
         }
         return result.payload;
-      },
-    );
-
-    app.put<{ Params: { runnerId: string } }>(
-      '/api/runners/:runnerId/accepting',
-      async (request, reply) => {
-        const parsed = SetRunnerAcceptingInputSchema.parse(request.body);
-        const updated = this.setRunnerAcceptingWork(request.params.runnerId, parsed.acceptingWork);
-        if (!updated) {
-          return reply.code(404).send({
-            error: 'not_found',
-            message: `Runner "${request.params.runnerId}" is not connected`,
-          });
-        }
-        return { runner: updated };
       },
     );
 
@@ -1571,7 +1549,6 @@ export class RunnerHub implements RunnerDispatcher {
     try {
       this.sendToRunner(runner, {
         type: 'sync_runner_state',
-        acceptingWork: runner.info.acceptingWork,
         agentExecution: runner.info.agentExecution,
         labels: runner.info.labels,
       });
@@ -1686,8 +1663,8 @@ export class RunnerHub implements RunnerDispatcher {
         const pendingUpdate = this.pendingUpdateTargets.get(message.runnerId);
         if (pendingUpdate) {
           this.pendingUpdateTargets.delete(message.runnerId);
+          this.drainingRunnerIds.delete(message.runnerId);
           if (Date.now() - pendingUpdate.startedAt <= this.pendingUpdateTtlMs) {
-            this.acceptingWorkMap.set(message.runnerId, pendingUpdate.priorAcceptingWork);
             const matchedTarget =
               compareSemver(message.version, pendingUpdate.targetVersion) === 0 ||
               message.version.trim().replace(/^v/i, '') ===
@@ -1704,11 +1681,6 @@ export class RunnerHub implements RunnerDispatcher {
             }
           }
         }
-
-        const acceptingWork = this.acceptingWorkMap.has(message.runnerId)
-          ? this.acceptingWorkMap.get(message.runnerId)!
-          : role !== 'local';
-        this.acceptingWorkMap.set(message.runnerId, acceptingWork);
 
         const activeTurns = new Set(message.activeTurnIds);
         const reportedMaxConcurrentTurns = message.maxConcurrentTurns;
@@ -1763,7 +1735,6 @@ export class RunnerHub implements RunnerDispatcher {
             gpuInferenceSource: scheduling.gpuInferenceSource,
             gpus: reportedGpus,
             strataInstances,
-            acceptingWork,
             authTokenId,
             capabilities: message.capabilities,
             activeTurnIds: Array.from(activeTurns),
@@ -1894,7 +1865,6 @@ export class RunnerHub implements RunnerDispatcher {
             dedicated: scheduling.dedicated,
             prioritySource: scheduling.prioritySource,
             dedicatedSource: scheduling.dedicatedSource,
-            acceptingWork,
             selfUpdateSupported: message.selfUpdateSupported ?? false,
             desktopLocked: message.desktopLocked,
             authTokenId,
@@ -2010,9 +1980,8 @@ export class RunnerHub implements RunnerDispatcher {
           const pendingUpdate = this.pendingUpdateTargets.get(message.runnerId);
           if (pendingUpdate) {
             this.pendingUpdateTargets.delete(message.runnerId);
-            this.acceptingWorkMap.set(message.runnerId, pendingUpdate.priorAcceptingWork);
-            runner.info.acceptingWork = pendingUpdate.priorAcceptingWork;
-            this.sendSyncRunnerState(runner);
+            this.drainingRunnerIds.delete(message.runnerId);
+            this.pumpRunnerWaiters();
           }
         }
         break;
@@ -2188,10 +2157,10 @@ export class RunnerHub implements RunnerDispatcher {
       case 'provider_health_report': {
         const runnerId = message.runnerId || boundRunnerId || 'unknown';
         const runner = this.runners.get(runnerId);
-        // Ignore health reports from paused or inference-only runners so a
+        // Ignore health reports from inference-only runners so a
         // local desktop lacking a companion or harness cannot clobber global
-        // provider health reported by work-accepting pooled runners.
-        if (!runner || !runner.info.acceptingWork || runner.info.agentExecution === false) {
+        // provider health reported by agent-capable runners.
+        if (!runner || runner.info.agentExecution === false) {
           break;
         }
         let perRunner = this.runnerHealthReports.get(runnerId);
@@ -2717,7 +2686,6 @@ export class RunnerHub implements RunnerDispatcher {
       if (
         !candidateRunner ||
         candidateRunner.socket.readyState !== WS_OPEN ||
-        !candidateRunner.info.acceptingWork ||
         candidateRunner.info.agentExecution === false
       ) {
         continue;
@@ -2787,26 +2755,6 @@ export class RunnerHub implements RunnerDispatcher {
       .catch(() => {
         // Isolate background aggregation failures
       });
-  }
-
-  setRunnerAcceptingWork(runnerId: string, acceptingWork: boolean): RunnerConnectionInfo | null {
-    const runner = this.runners.get(runnerId);
-    if (!runner || runner.socket.readyState !== WS_OPEN) {
-      return null;
-    }
-    this.acceptingWorkMap.set(runnerId, acceptingWork);
-    runner.info.acceptingWork = acceptingWork;
-    this.sendSyncRunnerState(runner);
-    const runnerReports = this.runnerHealthReports.get(runnerId);
-    if (this.quotaHealth && runnerReports && runnerReports.size > 0) {
-      this.enqueueHealthAggregation(runnerId, runnerReports, {
-        onlyIfRemaining: !acceptingWork,
-      });
-    }
-    if (acceptingWork) {
-      this.pumpRunnerWaiters();
-    }
-    return this.buildRunnerInfoSnapshot(runner);
   }
 
   async setRunnerConcurrency(
@@ -3012,15 +2960,12 @@ export class RunnerHub implements RunnerDispatcher {
       };
     }
 
-    const priorAcceptingWork = runner.info.acceptingWork;
     const requestId = randomUUID();
     const nowIso = new Date().toISOString();
 
-    this.acceptingWorkMap.set(runnerId, false);
-    runner.info.acceptingWork = false;
+    this.drainingRunnerIds.add(runnerId);
     this.pendingUpdateTargets.set(runnerId, {
       targetVersion: resolved.release.version,
-      priorAcceptingWork,
       startedAt: Date.now(),
     });
     runner.info.updateStatus = {
@@ -3031,12 +2976,6 @@ export class RunnerHub implements RunnerDispatcher {
 
     try {
       this.sendToRunner(runner, {
-        type: 'sync_runner_state',
-        acceptingWork: false,
-        agentExecution: runner.info.agentExecution,
-        labels: runner.info.labels,
-      });
-      this.sendToRunner(runner, {
         type: 'update_runner',
         requestId,
         targetVersion: resolved.release.version,
@@ -3046,8 +2985,7 @@ export class RunnerHub implements RunnerDispatcher {
       });
     } catch {
       this.pendingUpdateTargets.delete(runnerId);
-      this.acceptingWorkMap.set(runnerId, priorAcceptingWork);
-      runner.info.acceptingWork = priorAcceptingWork;
+      this.drainingRunnerIds.delete(runnerId);
       runner.info.updateStatus = null;
       return {
         ok: false,
@@ -3075,7 +3013,6 @@ export class RunnerHub implements RunnerDispatcher {
       this.selectLeastLoadedRunner({
         harness,
         requiredLabels,
-        requireAcceptingWork: false,
       }) !== null
     );
   }
@@ -3087,7 +3024,7 @@ export class RunnerHub implements RunnerDispatcher {
       if (runner.socket.readyState !== WS_OPEN) continue;
       // Strata-only inference hosts never receive agent turns.
       if (runner.info.agentExecution === false) continue;
-      if (!runner.info.acceptingWork) continue;
+      if (this.drainingRunnerIds.has(runner.info.runnerId)) continue;
       // Dedicated (label-only) runners are never eligible for untagged dispatches.
       if (runner.info.dedicated && labels.length === 0) continue;
       if (!this.runnerHasLabels(runner, labels)) continue;
@@ -3156,8 +3093,7 @@ export class RunnerHub implements RunnerDispatcher {
   ): boolean {
     if (runner.socket.readyState !== WS_OPEN) return false;
     if (runner.info.agentExecution === false) return false;
-    const requireAcceptingWork = opts.requireAcceptingWork ?? true;
-    if (requireAcceptingWork && !runner.info.acceptingWork) return false;
+    if (this.drainingRunnerIds.has(runner.info.runnerId)) return false;
     const requiredLabels = (opts.requiredLabels ?? []).map((l) => l.trim()).filter(Boolean);
     if (runner.info.dedicated && requiredLabels.length === 0) return false;
     if (!this.runnerHasLabels(runner, requiredLabels)) return false;
@@ -3257,25 +3193,12 @@ export class RunnerHub implements RunnerDispatcher {
       }
     }
 
-    const requireAccepting = opts.requireAcceptingWork ?? true;
-    const acceptingMatches = requireAccepting
-      ? labelMatches.filter((r) => r.info.acceptingWork)
-      : labelMatches;
-    if (requireAccepting && acceptingMatches.length === 0) {
-      const labelSuffix =
-        requiredLabels.length > 0 ? ` with labels [${requiredLabels.join(', ')}]` : '';
-      return new RunnerUnavailableError(
-        `No runner${labelSuffix} is currently accepting work — enable "Accepting work" in Runners`,
-        'not_accepting_work',
-      );
-    }
-
-    const harnessMatches = acceptingMatches.filter((r) => this.runnerHasHarness(r, opts.harness));
+    const harnessMatches = labelMatches.filter((r) => this.runnerHasHarness(r, opts.harness));
     if (opts.harness && harnessMatches.length === 0) {
       const labelSuffix =
         requiredLabels.length > 0 ? ` with labels [${requiredLabels.join(', ')}]` : '';
       const available = new Set<HarnessType>();
-      for (const runner of acceptingMatches) {
+      for (const runner of labelMatches) {
         for (const cap of runner.info.capabilities) {
           if (cap.available) available.add(cap.harness);
         }
@@ -3346,7 +3269,6 @@ export class RunnerHub implements RunnerDispatcher {
     const selectOpts: SelectRunnerOptions = {
       harness: input.harness,
       requiredLabels: input.requiredLabels,
-      requireAcceptingWork: true,
       minFreeDiskMb: this.getRequiredDiskForCheckout(
         Boolean(input.repoRemoteUrl || input.repoLocalPath),
         input.useWorktrees,
@@ -3587,7 +3509,6 @@ export class RunnerHub implements RunnerDispatcher {
     const selectOpts: SelectRunnerOptions = {
       harness: options.harness,
       requiredLabels: options.requiredLabels,
-      requireAcceptingWork: true,
       minFreeDiskMb: options.minFreeDiskMb,
     };
 
@@ -3709,12 +3630,12 @@ export class RunnerHub implements RunnerDispatcher {
         if (!opts.requireEligibleForNewTurn) {
           return { runner: pinned, pinnedRunnerId };
         }
-        const acceptOk = !(selectOpts.requireAcceptingWork ?? true) || pinned.info.acceptingWork;
+        const drainingOk = !this.drainingRunnerIds.has(pinned.info.runnerId);
         const dedicatedOk = !pinned.info.dedicated || requiredLabels.length > 0;
         const harnessOk = this.runnerHasHarness(pinned, selectOpts.harness);
         const diskOk = this.runnerHasDiskSpace(pinned, selectOpts.minFreeDiskMb);
         const slotOk = !opts.requireFreeSlot || this.hasFreeSlot(pinned);
-        if (acceptOk && dedicatedOk && harnessOk && diskOk && slotOk) {
+        if (drainingOk && dedicatedOk && harnessOk && diskOk && slotOk) {
           return { runner: pinned, pinnedRunnerId };
         }
       }
@@ -3783,7 +3704,6 @@ export class RunnerHub implements RunnerDispatcher {
   ): Promise<RunnerDiffResultMessage> {
     const selectOpts: SelectRunnerOptions = {
       requiredLabels: input.requiredLabels,
-      requireAcceptingWork: false,
     };
     const { runner: selectedRunner, pinnedRunnerId } = this.selectSessionPinnedRunner(
       input.sessionId,
@@ -3836,7 +3756,6 @@ export class RunnerHub implements RunnerDispatcher {
   ): Promise<RunnerCommandResultMessage> {
     const selectOpts: SelectRunnerOptions = {
       requiredLabels: input.requiredLabels,
-      requireAcceptingWork: true,
     };
     const { runner: selectedRunner, pinnedRunnerId } = this.selectSessionPinnedRunner(
       input.sessionId,
@@ -3947,8 +3866,6 @@ export class RunnerHub implements RunnerDispatcher {
         return true;
       })
       .sort((a, b) => {
-        const acceptDiff = Number(b.info.acceptingWork) - Number(a.info.acceptingWork);
-        if (acceptDiff !== 0) return acceptDiff;
         const prioDiff = (b.info.priority ?? 0) - (a.info.priority ?? 0);
         if (prioDiff !== 0) return prioDiff;
         return a.activeTurns.size - b.activeTurns.size;
@@ -4034,11 +3951,7 @@ export class RunnerHub implements RunnerDispatcher {
       // extraction hops.
       const visualRunners = Array.from(this.runners.values())
         .filter((r) => r.socket.readyState === WS_OPEN && r.info.visualCaptureAvailable)
-        .sort((a, b) => {
-          const acceptDiff = Number(b.info.acceptingWork) - Number(a.info.acceptingWork);
-          if (acceptDiff !== 0) return acceptDiff;
-          return a.activeTurns.size - b.activeTurns.size;
-        });
+        .sort((a, b) => a.activeTurns.size - b.activeTurns.size);
       runner = visualRunners[0] ?? (input.worktreePath ? this.selectLeastLoadedRunner() : null);
     }
 
@@ -4522,10 +4435,7 @@ export class RunnerHub implements RunnerDispatcher {
       }
       return null;
     }
-    return (
-      this.selectLeastLoadedRunner({ harness, requireAcceptingWork: true }) ??
-      this.selectLeastLoadedRunner({ harness, requireAcceptingWork: false })
-    );
+    return this.selectLeastLoadedRunner({ harness });
   }
 
   async requestCliAuthStatus(
@@ -5827,9 +5737,8 @@ export class RunnerHub implements RunnerDispatcher {
   }> {
     const runner = params.runnerId
       ? this.resolveRunner(params.runnerId)
-      : (this.selectLeastLoadedRunner({ harness: params.harness, requireAcceptingWork: true }) ??
-        this.selectLeastLoadedRunner({ harness: params.harness, requireAcceptingWork: false }) ??
-        this.selectLeastLoadedRunner({ requireAcceptingWork: false }));
+      : (this.selectLeastLoadedRunner({ harness: params.harness }) ??
+        this.selectLeastLoadedRunner({}));
     if (!runner) {
       throw new RunnerUnavailableError('No online runner available for model discovery');
     }
@@ -6035,7 +5944,6 @@ export class RunnerHub implements RunnerDispatcher {
   ): Promise<RunnerBranchPreparedResultMessage> {
     const selectOpts: SelectRunnerOptions = {
       requiredLabels: input.requiredLabels,
-      requireAcceptingWork: true,
       minFreeDiskMb: this.getRequiredDiskForCheckout(true, input.useWorktrees),
     };
     const { runner } = this.selectSessionPinnedRunner(input.sessionId, selectOpts);
@@ -6086,11 +5994,7 @@ export class RunnerHub implements RunnerDispatcher {
           r.info.role === 'pooled' &&
           r.info.npxAvailable === true,
       )
-      .sort((a, b) => {
-        const acceptDiff = Number(b.info.acceptingWork) - Number(a.info.acceptingWork);
-        if (acceptDiff !== 0) return acceptDiff;
-        return a.activeTurns.size - b.activeTurns.size;
-      });
+      .sort((a, b) => a.activeTurns.size - b.activeTurns.size);
     return candidates[0] ?? null;
   }
 

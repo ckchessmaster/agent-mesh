@@ -310,9 +310,9 @@ export function SideDrawer({
         <div className="flex items-center justify-between gap-2 px-3 py-2.5">
           <div className="no-scrollbar inline-flex min-w-0 items-center overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
             {[
-              { id: 'spec' as const, label: 'Spec', icon: FileText },
-              { id: 'changes' as const, label: 'Changes', icon: FileCode2 },
               { id: 'ship' as const, label: 'Ship', icon: Rocket },
+              { id: 'spec' as const, label: 'Artifacts', icon: FileText },
+              { id: 'changes' as const, label: 'Changes', icon: FileCode2 },
               { id: 'context' as const, label: 'Context', icon: FolderKanban },
             ].map((tab) => {
               const Icon = tab.icon;
@@ -417,7 +417,9 @@ export function SideDrawer({
               <div className="flex flex-wrap gap-1">
                 {['spec.md', 'plan.md', ...artifacts.map((a) => a.name).filter((n) => n !== 'spec.md' && n !== 'plan.md')].map(
                   (name) => {
-                    const exists = artifacts.some((a) => a.name === name);
+                    const found = artifacts.find((a) => a.name === name);
+                    const exists = Boolean(found);
+                    const isShot = found ? isScreenshotArtifact(found) : false;
                     const active = selectedArtifactName === name;
                     return (
                       <button
@@ -425,11 +427,10 @@ export function SideDrawer({
                         type="button"
                         onClick={() => {
                           setSelectedArtifactName(name);
-                          const found = artifacts.find((a) => a.name === name);
                           setDraftContent(found?.content ?? '');
                           setEditingArtifact(!found);
                         }}
-                        className={`rounded-lg px-2 py-1 font-mono text-[11px] transition ${
+                        className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] transition ${
                           active
                             ? 'bg-indigo-500/20 font-semibold text-indigo-700 dark:text-indigo-400'
                             : exists
@@ -437,7 +438,8 @@ export function SideDrawer({
                               : 'border border-dashed border-[var(--border-strong)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                         }`}
                       >
-                        {exists ? name : `+ ${name}`}
+                        {isShot && <Eye className="h-3 w-3 shrink-0" />}
+                        <span>{exists ? name : `+ ${name}`}</span>
                       </button>
                     );
                   },
@@ -1591,7 +1593,7 @@ export function SideDrawer({
                 <div className="mt-2 flex items-start gap-2 rounded-xl border border-amber-600/35 dark:border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
                   <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                   <span>
-                    Warning: The agent can view your screen and control native desktop apps and an isolated browser window. Local runners also require <strong>Accepting work</strong> to be enabled.
+                    Warning: The agent can view your screen and control native desktop apps and an isolated browser window.
                   </span>
                 </div>
               )}

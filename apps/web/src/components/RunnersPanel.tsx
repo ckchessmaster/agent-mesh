@@ -90,7 +90,6 @@ export function workloadModeToFlags(mode: RunnerWorkloadMode): {
 export interface RunnersPanelProps {
   runners: RunnerDto[];
   bootingRunners?: RunnerStartupStatus[];
-  onToggleAccepting?: (runnerId: string, acceptingWork: boolean) => Promise<void>;
   onUpdateConcurrency?: (
     runnerId: string,
     maxConcurrentTurns: number | null,
@@ -361,7 +360,6 @@ export function buildRunnerEnvSnippet(params: {
 export function RunnersPanel({
   runners,
   bootingRunners = [],
-  onToggleAccepting,
   onUpdateConcurrency,
   onRefresh,
   onClearMemory,
@@ -375,7 +373,6 @@ export function RunnersPanel({
   onDeleteRunnerToken,
   initialRevealedToken = null,
 }: RunnersPanelProps) {
-  const [togglingId, setTogglingId] = useState<string | null>(null);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [syncingCliId, setSyncingCliId] = useState<string | null>(null);
   const [syncingAllClis, setSyncingAllClis] = useState(false);
@@ -525,22 +522,6 @@ export function RunnersPanel({
       agentExecution: null,
       gpuInference: null,
     });
-  };
-
-  const handleToggle = async (runner: RunnerDto) => {
-    if (!onToggleAccepting) return;
-    setTogglingId(runner.runnerId);
-    setError(null);
-    try {
-      await onToggleAccepting(runner.runnerId, !runner.acceptingWork);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update runner state');
-      if (isRunnerDisconnectError(err)) {
-        void onRefresh?.();
-      }
-    } finally {
-      setTogglingId(null);
-    }
   };
 
   const handleSaveConcurrency = async (runner: RunnerDto) => {
@@ -1196,8 +1177,7 @@ export function RunnersPanel({
                     On Windows, <code className="font-mono">agentmesh-runner-win32-x64.exe</code>{' '}
                     automatically registers a logon auto-start task on first run (set{' '}
                     <code className="font-mono">RUNNER_AUTO_START=false</code> or run{' '}
-                    <code className="font-mono">--uninstall-autostart</code> to disable) and
-                    connects Paused until you toggle Accepting work ON.
+                    <code className="font-mono">--uninstall-autostart</code> to disable).
                   </p>
                 </div>
               </div>
@@ -1304,7 +1284,7 @@ export function RunnersPanel({
               )}
             </h3>
             <p className="text-xs text-[var(--text-secondary)]">
-              Pooled cluster and local workstation runners. Local runners start paused until enabled.
+              Pooled cluster and local workstation runners.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1440,7 +1420,6 @@ export function RunnersPanel({
               const matchedToken = runner.authTokenId
                 ? tokenByName.get(runner.authTokenId) ?? null
                 : null;
-              const busy = togglingId === runner.runnerId;
               const updateStatus = runner.updateStatus ?? null;
               const isUpdating =
                 updatingId === runner.runnerId ||
@@ -1466,15 +1445,11 @@ export function RunnersPanel({
                     <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
-                        className={`inline-block h-2 w-2 shrink-0 rounded-full ${
-                          runner.acceptingWork ? 'bg-emerald-400' : 'bg-amber-400'
-                        }`}
+                        className="inline-block h-2 w-2 shrink-0 rounded-full bg-emerald-400"
                         title={
                           runner.agentExecution === false
                             ? 'Online (Strata-only)'
-                            : runner.acceptingWork
-                              ? 'Online & accepting work'
-                              : 'Online (paused)'
+                            : 'Online'
                         }
                       />
                       {isLocal ? (
@@ -1820,30 +1795,9 @@ export function RunnersPanel({
                         </button>
                       )
                     )}
-                    {runner.agentExecution === false ? (
+                    {runner.agentExecution === false && (
                       <span className="rounded-xl border border-cyan-600/35 dark:border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-700 dark:text-cyan-300">
                         GPU-only
-                      </span>
-                    ) : isLocal ? (
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={runner.acceptingWork}
-                        aria-label={`Accepting work for ${runner.hostname}`}
-                        disabled={busy || isUpdating || !onToggleAccepting}
-                        onClick={() => void handleToggle(runner)}
-                        className={`inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition ${
-                          runner.acceptingWork
-                            ? 'border-emerald-600/40 dark:border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25'
-                            : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                        } disabled:opacity-50`}
-                      >
-                        {busy && <Loader2 className="h-3 w-3 animate-spin" />}
-                        <span>{runner.acceptingWork ? 'Accepting work' : 'Paused'}</span>
-                      </button>
-                    ) : (
-                      <span className="rounded-xl border border-emerald-600/35 dark:border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                        {runner.acceptingWork ? 'Accepting work' : 'Paused'}
                       </span>
                     )}
                     {matchedToken && (
