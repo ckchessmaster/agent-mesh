@@ -1,0 +1,9 @@
+# KSV-01010: ConfigMap 'agent-mesh-server-config' flags:
+# - VAPID_SUBJECT ("mailto:...") which is a non-secret RFC 8292 contact URI
+# - PORT ("5000") and RUNNER_MIN_FREE_DISK_MB ("2048") which are false positives
+#   from Trivy's passport/IBAN regex ^[A-Z0-9<]{3,20}$
+KSV-01010
+
+# KSV-0125: Trivy's default trusted registry list only covers azurecr.io, AWS ECR,
+# and gcr.io. AgentMesh images are intentionally published to ghcr.io/ckchessmaster/*.
+KSV-0125
