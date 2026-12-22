@@ -56,6 +56,20 @@ server:
       subject: "mailto:admin@local.chriskingdon.com"
   # Extra plain environment variables injected into the server container
   env: {}
+  # Hardened pod/container security contexts. readOnlyRootFilesystem requires
+  # the /tmp emptyDir mounted by deployment-server.yaml (server writes nothing
+  # to local disk; attachments go to S3 or in-memory storage).
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
 
 web:
   replicas: 1
@@ -113,6 +127,24 @@ runner:
   # Optional comma-separated allowlist of wrapper binaries permitted in provider commandPrefix (e.g. "aip").
   # When set, acts as an explicit restriction even for DB companions.
   allowedWrapperBinaries: ""
+  # Hardened pod/container security contexts for the default (non-Tailscale) runner.
+  # The runner image runs as the non-root `node` user (1000:1000) with a read-only
+  # root filesystem; writable state lives on the /workspaces PVC plus the /tmp,
+  # /home/node, and /dev/shm emptyDir mounts rendered by deployment-runner.yaml.
+  # UPGRADE NOTE: existing root-owned PVC data needs a one-time
+  # `chown -R 1000:1000 /workspaces` (see NOTES.txt); fsGroup: 1000 alone only
+  # fixes group ownership of files created after the upgrade.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
   # Optional Tailscale connectivity sidecar for reaching homelab/Spence GPU endpoints over tailnet.
   # When `enabled: true`, `authKeySecretKey` (`TS_AUTHKEY`) MUST exist in `secrets.existingSecret`
   # or the sidecar will fail with CreateContainerConfigError.
@@ -126,6 +158,25 @@ runner:
     extraArgs: ""
     # Key inside secrets.existingSecret holding the reusable Tailscale auth key (required when enabled: true)
     authKeySecretKey: "TS_AUTHKEY"
+    # Security contexts used for the runner pod/container ONLY when tailscale.enabled=true.
+    # ensure_tailscale_dns() runs dnsmasq (--user=root, port 53) and rewrites /etc/resolv.conf,
+    # so the runner must stay UID 0 with a writable rootfs in this mode. Consequence: Trivy
+    # scans of a `--set runner.tailscale.enabled=true` render still report KSV-0014/KSV-0118
+    # on the runner (and on the tailscale sidecar when userspaceMode=false) by design.
+    runnerPodSecurityContext:
+      runAsNonRoot: false
+      runAsUser: 0
+      runAsGroup: 0
+      fsGroup: 1000
+    runnerSecurityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: false
+      capabilities:
+        drop:
+          - ALL
+        add:
+          - NET_BIND_SERVICE
+          - DAC_OVERRIDE
     resources:
       requests:
         cpu: 50m

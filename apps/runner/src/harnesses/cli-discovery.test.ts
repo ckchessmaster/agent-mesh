@@ -289,6 +289,39 @@ describe('CLI auth status, model discovery & interactive login specs', () => {
     ).resolves.toBeUndefined();
   });
 
+  it('syncCliAuthState and restoreExtraStateDirs default to process.env.HOME instead of hardcoded /root', async () => {
+    const previousHome = process.env.HOME;
+    process.env.HOME = fakeHomeDir;
+    try {
+      await fs.mkdir(path.join(fakeHomeDir, '.copilot'), { recursive: true });
+      await fs.writeFile(
+        path.join(fakeHomeDir, '.copilot', 'config.json'),
+        JSON.stringify({ oauth_token: 'home_default_token' }),
+      );
+
+      // syncCliAuthState(stateRoot) with no sourceHome syncs from process.env.HOME
+      await syncCliAuthState(stateDir);
+      expect(
+        await fs.readFile(path.join(stateDir, '.copilot', 'config.json'), 'utf8'),
+      ).toContain('home_default_token');
+
+      // restoreExtraStateDirs(stateRoot, dirs) with no targetHome restores into process.env.HOME
+      await fs.rm(path.join(fakeHomeDir, '.copilot'), { recursive: true, force: true });
+      await fs.mkdir(path.join(stateDir, '.codex'), { recursive: true });
+      await fs.writeFile(path.join(stateDir, '.codex', 'config.toml'), 'model = "gpt-5"');
+      await restoreExtraStateDirs(stateDir, ['.codex']);
+      expect(await fs.readFile(path.join(fakeHomeDir, '.codex', 'config.toml'), 'utf8')).toContain(
+        'gpt-5',
+      );
+    } finally {
+      if (previousHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = previousHome;
+      }
+    }
+  });
+
   it('checkCliAuthStatus parses Copilot JSONC config.json comments and buildCliLoginLaunchSpec clears agy token on reauthenticate', async () => {
     await fs.mkdir(path.join(fakeHomeDir, '.copilot'), { recursive: true });
     await fs.writeFile(

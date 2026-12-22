@@ -294,7 +294,10 @@ async function isPosixNpmGlobalWritable(
   execFileImpl: ExecFileFn,
   checkWritableDirImpl: (dir: string) => Promise<boolean>,
 ): Promise<boolean> {
-  const prefixEnv = env.npm_config_prefix?.trim();
+  // npm reads both the lowercase `npm_config_*` and uppercase `NPM_CONFIG_*`
+  // spellings; the runner image exports `npm_config_prefix` (pointing at the
+  // writable PVC prefix) while operators sometimes set the uppercase form.
+  const prefixEnv = (env.npm_config_prefix?.trim() || env.NPM_CONFIG_PREFIX?.trim()) || undefined;
   if (prefixEnv) {
     return checkWritableDirImpl(path.posix.join(prefixEnv, 'lib', 'node_modules')).catch(
       () => false,

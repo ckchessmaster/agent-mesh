@@ -16,4 +16,36 @@ Verify server readiness and connected runner:
 Authenticate CLI harnesses inside the warm runner pod (persisted under /workspaces/.state):
   kubectl -n {{ .Release.Namespace }} exec -it deploy/{{ include "agent-mesh.runnerName" . }} -c runner -- bash
   # Inside the pod: copilot login | claude auth | codex login | agy login
+
+{{- if not .Values.runner.tailscale.enabled }}
+IMPORTANT — one-time PVC ownership migration when upgrading from the previous root-based runner:
+files under /workspaces created by the old image are owned by root:root (0700/0600), but the
+runner now runs as the non-root `node` user (1000:1000) with a read-only root filesystem.
+fsGroup: 1000 only fixes group ownership of files created after the upgrade, so run a one-time
+chown against the runner PVC. The PVC is ReadWriteOnce, so scale the runner down first:
+
+  kubectl -n {{ .Release.Namespace }} scale deploy/{{ include "agent-mesh.runnerName" . }} --replicas=0
+  kubectl -n {{ .Release.Namespace }} apply -f - <<'EOF'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: runner-pvc-chown
+  spec:
+    restartPolicy: Never
+    containers:
+      - name: chown
+        image: busybox
+        command: ["chown", "-R", "1000:1000", "/workspaces"]
+        volumeMounts:
+          - name: workspaces
+            mountPath: /workspaces
+    volumes:
+      - name: workspaces
+        persistentVolumeClaim:
+          claimName: {{ include "agent-mesh.runnerPvcName" . }}
+  EOF
+  kubectl -n {{ .Release.Namespace }} wait --for=jsonpath='{.status.phase}'=Succeeded pod/runner-pvc-chown --timeout=600s
+  kubectl -n {{ .Release.Namespace }} delete pod runner-pvc-chown --ignore-not-found
+  kubectl -n {{ .Release.Namespace }} scale deploy/{{ include "agent-mesh.runnerName" . }} --replicas={{ .Values.runner.replicas }}
+{{- end }}
 {{- end }}

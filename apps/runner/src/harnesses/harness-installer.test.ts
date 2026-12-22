@@ -137,6 +137,46 @@ describe('installOrUpdateHarness', () => {
     expect(calls[0]!.env?.ANTIGRAVITY_INSTALL_DIR).toBe(path.posix.join(tmpHome, '.local', 'bin'));
   });
 
+  it('uses NPM_CONFIG_PREFIX/npm_config_prefix global installs when the default npm prefix is read-only', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'npm-prefix-'));
+    tempDirs.push(tmpRoot);
+    const writablePrefix = path.join(tmpRoot, 'state', '.npm-global');
+    await fs.mkdir(path.join(writablePrefix, 'lib', 'node_modules'), { recursive: true });
+
+    for (const prefixKey of ['NPM_CONFIG_PREFIX', 'npm_config_prefix'] as const) {
+      const checkedDirs: string[] = [];
+      const calls: Array<{ cmd: string; args: readonly string[] }> = [];
+      const res = await installOrUpdateHarness({
+        harness: 'claude',
+        action: 'install',
+        platform: 'linux',
+        homeDir: tmpRoot,
+        baseEnv: { [prefixKey]: writablePrefix },
+        findExecutableImpl: async (bin) => (bin === 'npm' ? '/usr/local/bin/npm' : null),
+        // Simulates a read-only /usr/local: only the PVC-backed prefix is writable.
+        checkWritableDirImpl: async (dir) => {
+          checkedDirs.push(dir);
+          return dir === path.posix.join(writablePrefix, 'lib', 'node_modules');
+        },
+        execFileImpl: async (cmd, args) => {
+          calls.push({ cmd, args });
+          if (args[0] === 'prefix') {
+            // `npm prefix -g` must never be probed when a prefix env var is set,
+            // and the read-only default prefix must not be inferred as writable.
+            return { exitCode: 1, stdout: '', stderr: 'EACCES: permission denied' };
+          }
+          return { exitCode: 0, stdout: 'added 1 package', stderr: '' };
+        },
+      });
+
+      expect(res.ok, `${prefixKey} should enable npm global installs`).toBe(true);
+      expect(res.method).toBe('npm');
+      expect(checkedDirs).toContain(path.posix.join(writablePrefix, 'lib', 'node_modules'));
+      expect(calls.every((call) => call.args[0] === 'install')).toBe(true);
+      expect(calls[0]!.args).toEqual(['install', '-g', '@anthropic-ai/claude-code@latest']);
+    }
+  });
+
   it('installs agy via PowerShell on Windows', async () => {
     const calls: Array<{ cmd: string; args: readonly string[] }> = [];
     const res = await installOrUpdateHarness({
