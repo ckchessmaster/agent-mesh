@@ -64,6 +64,8 @@ server:
     runAsUser: 1000
     runAsGroup: 1000
     fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
   securityContext:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
@@ -140,6 +142,8 @@ runner:
     runAsGroup: 1000
     fsGroup: 1000
     fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
   securityContext:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
@@ -170,6 +174,8 @@ runner:
       runAsGroup: 0
       fsGroup: 1000
       fsGroupChangePolicy: OnRootMismatch
+      seccompProfile:
+        type: RuntimeDefault
     runnerSecurityContext:
       allowPrivilegeEscalation: false
       readOnlyRootFilesystem: false
