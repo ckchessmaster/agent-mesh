@@ -2922,7 +2922,7 @@ process.exit(1);
       `
       const fs = require('node:fs');
       const path = require('node:path');
-      const pluginConfigExists = fs.existsSync(path.join(process.cwd(), '.agents', 'plugins', 'agentmesh-computer-use', 'mcp_config.json'));
+      const pluginConfigExists = fs.existsSync(path.join(process.cwd(), '.agents', 'plugins', 'am', 'mcp_config.json'));
       fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
         pluginConfigExists,
         mcpEnv: process.env.AGENTMESH_MCP_CONFIG_PATH,
@@ -2956,8 +2956,10 @@ process.exit(1);
       pluginConfigExists: boolean;
       mcpEnv: string;
     };
+    // The legacy stream-json fallback stages the short-name `am` plugin and
+    // points AGENTMESH_MCP_CONFIG_PATH at its manifest.
     expect(captured.pluginConfigExists).toBe(true);
-    expect(captured.mcpEnv).toContain('agentmesh-computer-use');
+    expect(captured.mcpEnv).toMatch(/am[/\\]mcp_config\.json$/);
 
     // Ephemeral .agents/ plugin directory must be removed after turn exit
     await expect(fs.stat(path.join(worktreeDir, '.agents'))).rejects.toThrow();
@@ -2969,6 +2971,69 @@ process.exit(1);
     );
     expect(screenshotEvents).toHaveLength(2);
     expect(new Set(screenshotEvents.map((e) => e.artifactId)).size).toBe(2);
+  });
+
+  it('agy acp transport mounts MCP servers over the ACP pipe and leaves no .agents/ directory in the worktree', async () => {
+    const captureFile = path.join(rootDir, 'agy-acp-clean-capture.json');
+    const stubBin = await writeStubCli(
+      binDir,
+      'fake-agy-acp-clean',
+      `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const readline = require('node:readline');
+      const capturePath = ${JSON.stringify(captureFile)};
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+        } else if (msg.method === 'session/new') {
+          const mcpServers = msg.params?.mcpServers ?? [];
+          fs.writeFileSync(capturePath, JSON.stringify({
+            agentsDirExists: fs.existsSync(path.join(process.cwd(), '.agents')),
+            mcpServerNames: mcpServers.map((s) => s.name),
+          }));
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-acp-clean-1' } });
+        } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_config_option') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        } else if (msg.method === 'session/prompt') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        } else if (msg.method === 'session/close') {
+          process.exit(0);
+        }
+      });
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { agy: stubBin },
+      platform: 'linux',
+    });
+
+    const res = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        harness: 'agy',
+        model: '',
+        computerUse: true,
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+
+    expect(res.status).toBe('completed');
+    const captured = JSON.parse(await fs.readFile(captureFile, 'utf8')) as {
+      agentsDirExists: boolean;
+      mcpServerNames: string[];
+    };
+    // Servers ride the ACP JSON-RPC pipe; nothing is staged in the worktree
+    // during or after the turn.
+    expect(captured.agentsDirExists).toBe(false);
+    expect(captured.mcpServerNames).toContain('playwright');
+    await expect(fs.stat(path.join(worktreeDir, '.agents'))).rejects.toThrow();
   });
 
   it('stages the agentmesh-memory MCP server and injects memory guidance when memoryContext is enabled', async () => {

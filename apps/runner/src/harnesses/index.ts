@@ -1023,6 +1023,12 @@ export class HarnessTurnExecutor implements TurnExecutor {
           messageId,
           signal,
           killGraceMs: this.killGraceMs,
+          platform: this.platform,
+          onWarning: (message: string) => {
+            this.logger.warn(
+              `[runner] turn warning session=${req.sessionId} turn=${req.turnId} harness=${req.harness}: ${message}`,
+            );
+          },
         });
         summary = customResult.summary;
         exitCode = customResult.exitCode;

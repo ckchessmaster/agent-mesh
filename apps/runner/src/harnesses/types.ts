@@ -96,6 +96,17 @@ export interface HarnessCustomExecuteContext {
   messageId: string;
   signal: AbortSignal;
   killGraceMs: number;
+  /**
+   * Surfaces non-fatal turn warnings (e.g. MCP servers not mounted into an
+   * `agy acp` session) to the runner log.
+   */
+  onWarning?: (message: string) => void;
+  /**
+   * Executor-configured platform override; adapters should forward it to any
+   * subprocess wiring that picks platform-specific launchers (e.g. `npx.cmd`
+   * for `mcp-remote` bridges) instead of falling back to `process.platform`.
+   */
+  platform?: NodeJS.Platform;
 }
 
 export interface HarnessCustomExecuteResult {

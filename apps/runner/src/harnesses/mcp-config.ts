@@ -55,8 +55,35 @@ export function buildPlaywrightRemoteMcpSpec(
   };
 }
 
+/**
+ * Short plugin name for the legacy `agy -p --output-format stream-json` MCP
+ * fallback plugin (`.agents/plugins/am/`). `agy` prefixes MCP tool names with
+ * `mcp_<plugin>_<server>_` and enforces a 64-char cap on the full tool name,
+ * silently dropping tools whose prefixed name exceeds it. The old
+ * `agentmesh-computer-use` name produced 43-44 char prefixes; `am` keeps
+ * `mcp_am_<server>_` prefixes at 23-24 chars, leaving 40+ chars for tool names.
+ */
+export const AGY_FALLBACK_PLUGIN_NAME = 'am';
+
+/** Lazily staged `.agents/plugins/am/` MCP plugin for the agy stream-json fallback. */
+export interface AgyPluginFallback {
+  /** Absolute path to the staged `mcp_config.json` manifest. */
+  configPath: string;
+  /** Removes the staged plugin files, header files, and empty directories. */
+  cleanup: () => Promise<void>;
+}
+
 export interface StagedMcpConfig {
   servers: Record<string, McpServerSpec>;
+  /**
+   * Snapshot of all staged servers (built-ins, `agentmesh-memory`,
+   * `agentmesh-skills`, the raw persistent Playwright streamable-HTTP URL when
+   * set, and user-configured custom servers with decrypted headers) taken
+   * BEFORE any `--header-file` bridge rewriting. Transports that can carry
+   * native MCP directly (e.g. `agy acp` via `session/new` `params.mcpServers`)
+   * mount these instead of the bridged `servers` map.
+   */
+  nativeServers: Record<string, McpServerSpec>;
   /**
    * User-configured custom MCP servers merged into `servers` (name plus their
    * Plan Mode allowlist flag). Built-in servers are never listed here.
@@ -67,7 +94,26 @@ export interface StagedMcpConfig {
   claudeConfigPath: string | null;
   copilotConfigPath: string | null;
   codexConfigArgs: string[];
+  /**
+   * Always null: normal `agy acp` turns deliver MCP servers over the ACP
+   * JSON-RPC pipe (`nativeServers`) and never write `.agents/plugins/` into
+   * the repo worktree. The legacy plugin manifest is staged lazily by
+   * `stageAgyPluginFallback()` only for the `stream-json` fallback transport.
+   */
   agyMcpConfigPath: string | null;
+  /**
+   * Lazily stages `.agents/plugins/am/{plugin.json,mcp_config.json}` in the
+   * repo worktree for the legacy `agy` stream-json fallback transport, and
+   * returns its manifest path plus a cleanup callback (idempotent; safe to
+   * call alongside the main `cleanup()`). Only present for `harness: 'agy'`.
+   */
+  stageAgyPluginFallback?: () => Promise<AgyPluginFallback>;
+  /**
+   * Stages a per-turn 0600 header file (deleted by `cleanup()`) for an
+   * `mcp-remote --header-file` stdio bridge that cannot carry headers
+   * natively (SSE remotes or agents without MCP HTTP capability).
+   */
+  createHeaderFile?: (name: string, headers: Record<string, string>) => Promise<string>;
   cleanup: () => Promise<void>;
 }
 
@@ -501,6 +547,98 @@ export function buildMcpRemoteBridgeSpec(
   };
 }
 
+/** One entry of the ACP `session/new` / `session/resume` `params.mcpServers` array. */
+export interface AgyAcpMcpServer {
+  name: string;
+  /** stdio transport launch command (omitted for native `http` entries). */
+  command?: string;
+  args?: string[];
+  env?: { name: string; value: string }[];
+  /** Set for native streamable-HTTP entries (`type: 'http'`). */
+  type?: 'http';
+  url?: string;
+  headers?: { name: string; value: string }[];
+}
+
+export interface BuildAgyAcpMcpServersOptions {
+  servers: Record<string, McpServerSpec>;
+  /** True when `agy acp` advertised `mcpCapabilities.http` on `initialize`. */
+  supportsHttp: boolean;
+  /**
+   * Stages a 0600 header file for `mcp-remote --header-file` bridges. Only
+   * needed when a header-bearing remote must be bridged; omitted helpers make
+   * such bridges fail loudly instead of leaking secrets into argv.
+   */
+  createHeaderFile?: (name: string, headers: Record<string, string>) => Promise<string>;
+  platform?: NodeJS.Platform;
+}
+
+function toAcpNameValueArray(
+  map: Record<string, string> | undefined,
+): { name: string; value: string }[] {
+  return Object.entries(map ?? {}).map(([name, value]) => ({ name, value }));
+}
+
+/**
+ * Converts staged MCP server specs into the ACP `params.mcpServers` wire shape
+ * for `agy acp` `session/new` / `session/resume`:
+ * - stdio specs map 1:1 (`env` becomes a `[{ name, value }]` array).
+ * - streamable-HTTP remotes map to native `{ type: 'http', url, headers }`
+ *   entries when the agent advertises MCP HTTP capability; headers travel over
+ *   the ACP JSON-RPC stdin pipe, never argv or disk.
+ * - SSE remotes (or any remote when the agent lacks HTTP capability) fall back
+ *   to an `npx mcp-remote@latest <url>` stdio bridge; header values go through
+ *   a staged 0600 `--header-file` so secrets never appear in `ps` /
+ *   `/proc/<pid>/cmdline`.
+ */
+export async function buildAgyAcpMcpServers(
+  opts: BuildAgyAcpMcpServersOptions,
+): Promise<AgyAcpMcpServer[]> {
+  const result: AgyAcpMcpServer[] = [];
+  for (const [name, spec] of Object.entries(opts.servers)) {
+    if (isRemoteMcpServerSpec(spec)) {
+      const url = spec.url!.trim();
+      if (!url) continue;
+      const headers = spec.headers ?? {};
+      const hasHeaders = Object.keys(headers).length > 0;
+      if (spec.transport !== 'sse' && opts.supportsHttp) {
+        result.push({
+          type: 'http',
+          name,
+          url,
+          headers: toAcpNameValueArray(headers),
+        });
+        continue;
+      }
+      const args = ['-y', 'mcp-remote@latest', url];
+      if (hasHeaders) {
+        if (!opts.createHeaderFile) {
+          throw new Error(
+            `MCP server "${name}" requires a header-file bridge but no header-file helper was provided`,
+          );
+        }
+        const headerFilePath = await opts.createHeaderFile(name, headers);
+        args.push('--header-file', headerFilePath);
+      }
+      result.push({
+        name,
+        command: (opts.platform ?? process.platform) === 'win32' ? 'npx.cmd' : 'npx',
+        args,
+        env: [],
+      });
+      continue;
+    }
+    if (!spec.command) continue;
+    result.push({
+      name,
+      command: spec.command,
+      args: spec.args ?? [],
+      env: toAcpNameValueArray(spec.env),
+    });
+  }
+  return result;
+}
+
 /**
  * Stages per-turn MCP configuration files and returns harness-specific invocation
  * flags plus a `cleanup` callback that removes temporary manifests (and any
@@ -544,6 +682,7 @@ export async function stageMcpConfigForTurn(
   if (Object.keys(servers).length === 0 && !hasSkills) {
     return {
       servers: {},
+      nativeServers: {},
       customServers: [],
       browserProfileDir: null,
       skillsFilePath: null,
@@ -585,26 +724,48 @@ export async function stageMcpConfigForTurn(
     };
   }
 
-  // codex/agy cannot carry remote MCP headers through their native config
-  // without putting secret values in the process argv (`-c http_headers=...`
-  // / `mcp-remote --header`). Rewrite header-bearing remote specs into an
-  // `mcp-remote --header-file` stdio bridge backed by a staged 0600 file so
-  // secrets never appear in `ps` / `/proc/<pid>/cmdline`. claude/copilot keep
-  // native remote specs (headers live in their staged JSON config files).
-  if (opts.harness === 'codex' || opts.harness === 'agy') {
+  // Snapshot the pre-bridge specs for transports that can carry native MCP
+  // directly (`agy acp` `params.mcpServers`): header-bearing remotes keep their
+  // decrypted headers (they travel over the ACP JSON-RPC stdin pipe) and the
+  // persistent Playwright server keeps its raw streamable-HTTP URL even though
+  // the bridged `servers` map uses the stdio mcp-remote bridge for the legacy
+  // `agy` plugin / codex paths.
+  const nativeServers: Record<string, McpServerSpec> = { ...servers };
+  if (persistentPlaywrightUrl && servers.playwright && opts.harness === 'agy') {
+    nativeServers.playwright = { url: persistentPlaywrightUrl, transport: 'http' };
+  }
+
+  const createHeaderFile = async (
+    name: string,
+    headers: Record<string, string>,
+  ): Promise<string> => {
+    const headerFilePath = path.join(
+      mcpRootDir,
+      `${filePrefix}-headers-${sanitizeProfileSegment(name)}.txt`,
+    );
+    await fs.writeFile(headerFilePath, formatMcpHeaderFile(headers), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    createdFiles.push(headerFilePath);
+    return headerFilePath;
+  };
+
+  // codex cannot carry remote MCP headers through its native config without
+  // putting secret values in the process argv (`-c http_headers=...`). Rewrite
+  // header-bearing remote specs into an `mcp-remote --header-file` stdio bridge
+  // backed by a staged 0600 file so secrets never appear in
+  // `ps` / `/proc/<pid>/cmdline`. claude/copilot keep native remote specs
+  // (headers live in their staged JSON config files). `agy` keeps native
+  // remote specs here: its default ACP transport sends headers over the stdin
+  // pipe (`buildAgyAcpMcpServers`), and the stream-json fallback stages header
+  // files lazily via `stageAgyPluginFallback()` only when it actually runs.
+  if (opts.harness === 'codex') {
     for (const [name, spec] of Object.entries(servers)) {
       if (!isRemoteMcpServerSpec(spec)) continue;
       const headers = spec.headers;
       if (!headers || Object.keys(headers).length === 0) continue;
-      const headerFilePath = path.join(
-        mcpRootDir,
-        `${filePrefix}-headers-${sanitizeProfileSegment(name)}.txt`,
-      );
-      await fs.writeFile(headerFilePath, formatMcpHeaderFile(headers), {
-        encoding: 'utf8',
-        mode: 0o600,
-      });
-      createdFiles.push(headerFilePath);
+      const headerFilePath = await createHeaderFile(name, headers);
       servers[name] = buildMcpRemoteBridgeSpec(spec, headerFilePath, opts.platform);
     }
   }
@@ -670,42 +831,79 @@ export async function stageMcpConfigForTurn(
     createdFiles.push(copilotConfigPath);
   }
 
-  if (opts.harness === 'agy') {
-    const agentsDir = path.join(opts.worktreePath, '.agents');
-    const pluginsDir = path.join(agentsDir, 'plugins');
-    const pluginDir = path.join(pluginsDir, 'agentmesh-computer-use');
+  // `agy` MCP delivery: normal turns mount servers over the ACP JSON-RPC pipe
+  // (`nativeServers`) and never touch the repo worktree. The legacy
+  // `.agents/plugins/am/` plugin is staged lazily here, only when the
+  // stream-json fallback transport actually runs, and is removed by `cleanup()`
+  // (the adapter also invokes the returned cleanup in a `finally` block).
+  let agyFallbackStaged = false;
+  const stageAgyPluginFallback =
+    opts.harness === 'agy'
+      ? async (): Promise<AgyPluginFallback> => {
+          const agentsDir = path.join(opts.worktreePath, '.agents');
+          const pluginsDir = path.join(agentsDir, 'plugins');
+          const pluginDir = path.join(pluginsDir, AGY_FALLBACK_PLUGIN_NAME);
 
-    const agentsExisted = await pathExists(agentsDir);
-    const pluginsExisted = await pathExists(pluginsDir);
-    const pluginExisted = await pathExists(pluginDir);
+          if (agyFallbackStaged) {
+            return { configPath: agyMcpConfigPath!, cleanup: cleanup };
+          }
 
-    await fs.mkdir(pluginDir, { recursive: true });
-    const pluginJsonPath = path.join(pluginDir, 'plugin.json');
-    agyMcpConfigPath = path.join(pluginDir, 'mcp_config.json');
+          const agentsExisted = await pathExists(agentsDir);
+          const pluginsExisted = await pathExists(pluginsDir);
+          const pluginExisted = await pathExists(pluginDir);
 
-    const agyServers: Record<string, unknown> = {};
-    for (const [name, spec] of Object.entries(servers)) {
-      // Header-bearing remote specs were already rewritten into stdio bridge
-      // specs (with a staged --header-file) above; only header-free remotes
-      // reach the native `serverUrl` form here.
-      agyServers[name] = isRemoteMcpServerSpec(spec) ? { serverUrl: spec.url } : spec;
-    }
-    await fs.writeFile(
-      pluginJsonPath,
-      JSON.stringify({ name: 'agentmesh-computer-use' }, null, 2),
-      'utf8',
-    );
-    await fs.writeFile(
-      agyMcpConfigPath,
-      JSON.stringify({ mcpServers: agyServers }, null, 2),
-      'utf8',
-    );
+          await fs.mkdir(pluginDir, { recursive: true });
+          // Register cleanup targets as soon as they exist so a mid-staging
+          // failure (header-file staging, manifest write) still leaves the
+          // worktree clean.
+          if (!pluginExisted) createdDirsToPruneIfEmpty.push(pluginDir);
+          if (!pluginsExisted) createdDirsToPruneIfEmpty.push(pluginsDir);
+          if (!agentsExisted) createdDirsToPruneIfEmpty.push(agentsDir);
 
-    createdFiles.push(pluginJsonPath, agyMcpConfigPath);
-    if (!pluginExisted) createdDirsToPruneIfEmpty.push(pluginDir);
-    if (!pluginsExisted) createdDirsToPruneIfEmpty.push(pluginsDir);
-    if (!agentsExisted) createdDirsToPruneIfEmpty.push(agentsDir);
-  }
+          const pluginJsonPath = path.join(pluginDir, 'plugin.json');
+          agyMcpConfigPath = path.join(pluginDir, 'mcp_config.json');
+          createdFiles.push(pluginJsonPath, agyMcpConfigPath);
+
+          const agyServers: Record<string, unknown> = {};
+          for (const [name, spec] of Object.entries(servers)) {
+            if (isRemoteMcpServerSpec(spec)) {
+              const headers = spec.headers;
+              if (headers && Object.keys(headers).length > 0) {
+                // Secrets stay in a staged 0600 --header-file, never in the
+                // manifest or the process argv.
+                const headerFilePath = await createHeaderFile(name, headers);
+                agyServers[name] = buildMcpRemoteBridgeSpec(
+                  spec,
+                  headerFilePath,
+                  opts.platform,
+                );
+              } else {
+                agyServers[name] = { url: spec.url };
+              }
+              continue;
+            }
+            agyServers[name] = spec;
+          }
+          await fs.writeFile(
+            pluginJsonPath,
+            JSON.stringify(
+              { name: AGY_FALLBACK_PLUGIN_NAME, version: '1.0.0' },
+              null,
+              2,
+            ),
+            'utf8',
+          );
+          await fs.writeFile(
+            agyMcpConfigPath,
+            JSON.stringify({ mcpServers: agyServers }, null, 2),
+            'utf8',
+          );
+
+          agyFallbackStaged = true;
+
+          return { configPath: agyMcpConfigPath, cleanup: cleanup };
+        }
+      : undefined;
 
   const cleanup = async () => {
     for (const file of createdFiles) {
@@ -721,17 +919,25 @@ export async function stageMcpConfigForTurn(
         // Ignore missing/non-empty dirs
       }
     }
+    // Allow a later `stageAgyPluginFallback()` call to re-stage from scratch
+    // instead of handing back a deleted path.
+    agyFallbackStaged = false;
   };
 
   return {
     servers,
+    nativeServers,
     customServers: customServerMeta,
     browserProfileDir,
     skillsFilePath,
     claudeConfigPath,
     copilotConfigPath,
     codexConfigArgs,
-    agyMcpConfigPath,
+    // Always null: the legacy plugin manifest is staged lazily by
+    // `stageAgyPluginFallback()` (agy stream-json fallback) only.
+    agyMcpConfigPath: null,
+    ...(stageAgyPluginFallback ? { stageAgyPluginFallback } : {}),
+    createHeaderFile,
     cleanup,
   };
 }
