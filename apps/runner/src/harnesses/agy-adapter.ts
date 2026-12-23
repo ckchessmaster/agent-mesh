@@ -4,6 +4,7 @@ import { agyEffortArg, isAutopilotMode, type TurnUsageSummary } from '@agentmesh
 import { killProcessTree, spawnInProcessGroup } from '../process/kill-tree.js';
 import { AcpNotSupportedError, executeAgyAcpTurn } from './agy-acp-client.js';
 import { resolveVaultAuthDir } from './auth-bundle.js';
+import { getPlanModeAllowedMcpServers } from './mcp-config.js';
 import {
   STDIN_PROMPT_THRESHOLD_CHARS,
   sanitizeProfileSegment,
@@ -55,7 +56,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
   readonly defaultBinary = 'agy';
 
   async buildInvocation(ctx: HarnessInvocationContext): Promise<HarnessInvocation> {
-    const { request, prompt, stateRoot, baseEnv, binaryOverride, mcpConfig } = ctx;
+    const { request, prompt, stateRoot, baseEnv, binaryOverride } = ctx;
     const command = binaryOverride ?? request.env?.AGY_BIN ?? this.defaultBinary;
 
     const args: string[] = [];
@@ -94,9 +95,11 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
       AGENTMESH_TURN_ID: request.turnId,
       AGENTMESH_ACCOUNT_ID: request.accountId,
       AGENTMESH_HARNESS: this.harness,
-      ...(mcpConfig?.agyMcpConfigPath
-        ? { AGENTMESH_MCP_CONFIG_PATH: mcpConfig.agyMcpConfigPath }
-        : {}),
+      // NOTE: no AGENTMESH_MCP_CONFIG_PATH here. Normal turns run `agy acp`
+      // and mount MCP servers over the ACP JSON-RPC pipe (nothing staged on
+      // disk); only the stream-json fallback injects the lazily staged
+      // `.agents/plugins/am/mcp_config.json` path (see
+      // executeStreamJsonTurnWithPluginFallback).
     };
 
     const authSyncEnabled =
@@ -742,20 +745,58 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
           messageId: ctx.messageId,
           signal: ctx.signal,
           killGraceMs: ctx.killGraceMs,
+          // Native ACP MCP delivery: pre-bridge specs (headers included) go
+          // over the JSON-RPC stdin pipe; nothing is staged in the worktree.
+          mcpServers: ctx.mcpConfig?.nativeServers,
+          allowedPlanModeMcpServers: getPlanModeAllowedMcpServers(ctx.mcpConfig),
+          createMcpHeaderFile: ctx.mcpConfig?.createHeaderFile,
+          onWarning: ctx.onWarning,
         });
       } catch (err) {
         if (!(err instanceof AcpNotSupportedError) || ctx.signal.aborted) {
           throw err;
         }
         // Fall through to legacy `agy -p --output-format stream-json` for older binaries
+        ctx.onWarning?.(
+          'agy acp is unavailable on this agy binary; falling back to the legacy stream-json transport with a lazily staged .agents/plugins MCP plugin',
+        );
       }
     }
 
-    return this.executeStreamJsonTurn(ctx);
+    return this.executeStreamJsonTurnWithPluginFallback(ctx);
+  }
+
+  /**
+   * Runs the legacy `agy -p --output-format stream-json` transport, lazily
+   * staging the `.agents/plugins/am/` MCP plugin only when MCP servers are
+   * configured, and always removing it (files + header files + empty dirs)
+   * once the turn exits.
+   */
+  private async executeStreamJsonTurnWithPluginFallback(
+    ctx: HarnessCustomExecuteContext,
+  ): Promise<HarnessCustomExecuteResult> {
+    const fallback = ctx.mcpConfig?.stageAgyPluginFallback
+      ? await ctx.mcpConfig.stageAgyPluginFallback()
+      : null;
+    if (!fallback) {
+      return this.executeStreamJsonTurn(ctx, ctx.invocation);
+    }
+    try {
+      return await this.executeStreamJsonTurn(ctx, {
+        ...ctx.invocation,
+        env: {
+          ...ctx.invocation.env,
+          AGENTMESH_MCP_CONFIG_PATH: fallback.configPath,
+        },
+      });
+    } finally {
+      await fallback.cleanup().catch(() => undefined);
+    }
   }
 
   private async executeStreamJsonTurn(
     ctx: HarnessCustomExecuteContext,
+    invocation: HarnessInvocation = ctx.invocation,
   ): Promise<HarnessCustomExecuteResult> {
     const parser = this.createOutputParser({
       request: ctx.request,
@@ -772,15 +813,15 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
     let spawnError: Error | null = null;
     let killPromise: Promise<unknown> | null = null;
 
-    const child = spawnInProcessGroup(ctx.invocation.command, ctx.invocation.args, {
-      cwd: ctx.invocation.cwd,
-      env: ctx.invocation.env,
-      stdio: [ctx.invocation.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    const child = spawnInProcessGroup(invocation.command, invocation.args, {
+      cwd: invocation.cwd,
+      env: invocation.env,
+      stdio: [invocation.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
 
-    if (ctx.invocation.stdin !== undefined && child.stdin) {
+    if (invocation.stdin !== undefined && child.stdin) {
       child.stdin.on('error', () => {});
-      child.stdin.write(ctx.invocation.stdin);
+      child.stdin.write(invocation.stdin);
       child.stdin.end();
     }
 

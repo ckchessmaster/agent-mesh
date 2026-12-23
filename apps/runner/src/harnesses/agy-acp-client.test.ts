@@ -7,6 +7,7 @@ import {
   extractAcpPermissionTargetPath,
   extractToolError,
   isAllowedAgyPlanArtifactWrite,
+  isAllowedPlanModeMcpTool,
   isPathInsideDir,
   resolveAcpModeId,
   resolveAgyBrainArtifactDir,
@@ -693,6 +694,273 @@ describe('AgyHarnessAdapter ACP execution', () => {
       contextWindowTokens: 1048576,
     });
   });
+
+  function makeMinimalAcpStub(
+    capturePath: string,
+    opts: {
+      mcpCapabilities?: Record<string, unknown> | null;
+      rejectMcpServers?: boolean;
+    } = {},
+  ): string {
+    const capsJson =
+      opts.mcpCapabilities === null || opts.mcpCapabilities === undefined
+        ? ''
+        : `, agentCapabilities: { mcpCapabilities: ${JSON.stringify(opts.mcpCapabilities)} }`;
+    const rejectCheck = opts.rejectMcpServers
+      ? `if ((msg.params?.mcpServers ?? []).length > 0) {
+            send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'invalid mcpServers entry' } });
+            return;
+          }`
+      : '';
+    return `
+      const fs = require('node:fs');
+      const readline = require('node:readline');
+      const capturePath = ${JSON.stringify(capturePath)};
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1${capsJson} } });
+        } else if (msg.method === 'session/new') {
+          ${rejectCheck}
+          fs.writeFileSync(capturePath, JSON.stringify({
+            mcpServers: msg.params?.mcpServers ?? [],
+            agentsDirExists: fs.existsSync('.agents'),
+          }));
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-mcp-1' } });
+        } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_config_option') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        } else if (msg.method === 'session/prompt') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        } else if (msg.method === 'session/close') {
+          process.exit(0);
+        }
+      });
+    `;
+  }
+
+  it('mounts staged stdio MCP servers on session/new params.mcpServers and leaves the worktree clean', async () => {
+    const capturePath = path.join(rootDir, 'acp-mcp-stdio.json');
+    const stubBin = await writeCrossPlatformNodeStub(
+      binDir,
+      'fake-agy-acp-mcp-stdio',
+      makeMinimalAcpStub(capturePath, { mcpCapabilities: { http: true } }),
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { agy: stubBin },
+      platform: 'linux',
+    });
+
+    const result = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, { model: '', computerUse: true }),
+      () => {},
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('completed');
+    const captured = JSON.parse(await fs.readFile(capturePath, 'utf8')) as {
+      mcpServers: Array<Record<string, unknown>>;
+      agentsDirExists: boolean;
+    };
+    expect(captured.agentsDirExists).toBe(false);
+    expect(captured.mcpServers).toHaveLength(1);
+    expect(captured.mcpServers[0]).toMatchObject({
+      name: 'playwright',
+      command: 'npx',
+      env: [],
+    });
+    expect((captured.mcpServers[0]!.args as string[])).toContain('@playwright/mcp@latest');
+    // Normal agy acp turns never stage .agents/ in the repo worktree.
+    await expect(fs.stat(path.join(worktreeDir, '.agents'))).rejects.toThrow();
+  });
+
+  it('sends native HTTP MCP entries with headers over the ACP pipe and writes no header file', async () => {
+    const capturePath = path.join(rootDir, 'acp-mcp-http.json');
+    const stubBin = await writeCrossPlatformNodeStub(
+      binDir,
+      'fake-agy-acp-mcp-http',
+      makeMinimalAcpStub(capturePath, { mcpCapabilities: { http: true } }),
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { agy: stubBin },
+      platform: 'linux',
+    });
+
+    const result = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        model: '',
+        mcpServers: [
+          {
+            name: 'homelab-manager',
+            transport: 'http',
+            url: 'https://mcp.example.com/mcp',
+            headers: { 'X-ControlPlane-Key': 'secret-pat' },
+            allowInPlanMode: false,
+          },
+        ],
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('completed');
+    const captured = JSON.parse(await fs.readFile(capturePath, 'utf8')) as {
+      mcpServers: Array<Record<string, unknown>>;
+    };
+    expect(captured.mcpServers).toEqual([
+      {
+        type: 'http',
+        name: 'homelab-manager',
+        url: 'https://mcp.example.com/mcp',
+        headers: [{ name: 'X-ControlPlane-Key', value: 'secret-pat' }],
+      },
+    ]);
+    // Headers ride the stdin pipe: no 0600 header file is ever staged.
+    const mcpStateDir = path.join(stateDir, 'mcp');
+    const stagedEntries = await fs
+      .readdir(mcpStateDir)
+      .catch(() => [] as string[]);
+    expect(stagedEntries.filter((entry) => entry.includes('-headers-'))).toEqual([]);
+  });
+
+  it('falls back to the mcp-remote --header-file bridge with a warning when agy acp lacks HTTP capability', async () => {
+    const capturePath = path.join(rootDir, 'acp-mcp-bridge.json');
+    const stubBin = await writeCrossPlatformNodeStub(
+      binDir,
+      'fake-agy-acp-mcp-bridge',
+      `
+      const fs = require('node:fs');
+      const readline = require('node:readline');
+      const capturePath = ${JSON.stringify(capturePath)};
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          // Old agy: advertises MCP but NOT streamable-HTTP capability.
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: false } } } });
+        } else if (msg.method === 'session/new') {
+          const servers = msg.params?.mcpServers ?? [];
+          const headerEntry = servers.find((s) => s.name === 'homelab-manager');
+          const args = headerEntry?.args ?? [];
+          const headerFilePath = args[args.indexOf('--header-file') + 1];
+          let headerFileContent = null;
+          let headerFileMode = null;
+          if (headerFilePath) {
+            headerFileContent = fs.readFileSync(headerFilePath, 'utf8');
+            headerFileMode = fs.statSync(headerFilePath).mode & 0o777;
+          }
+          fs.writeFileSync(capturePath, JSON.stringify({ servers, headerFileContent, headerFileMode }));
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-mcp-bridge-1' } });
+        } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_config_option') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        } else if (msg.method === 'session/prompt') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        } else if (msg.method === 'session/close') {
+          process.exit(0);
+        }
+      });
+    `,
+    );
+
+    const warnings: string[] = [];
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { agy: stubBin },
+      platform: 'linux',
+      logger: {
+        info() {},
+        warn(message) {
+          warnings.push(message);
+        },
+        error() {},
+      },
+    });
+
+    const result = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        model: '',
+        mcpServers: [
+          {
+            name: 'homelab-manager',
+            transport: 'http',
+            url: 'https://mcp.example.com/mcp',
+            headers: { 'X-ControlPlane-Key': 'secret-pat' },
+            allowInPlanMode: false,
+          },
+        ],
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('completed');
+    expect(
+      warnings.some((w) => w.includes('did not advertise MCP streamable-HTTP capability')),
+    ).toBe(true);
+
+    const captured = JSON.parse(await fs.readFile(capturePath, 'utf8')) as {
+      servers: Array<{ name: string; command?: string; args?: string[] }>;
+      headerFileContent: string | null;
+      headerFileMode: number | null;
+    };
+    const bridge = captured.servers.find((s) => s.name === 'homelab-manager');
+    expect(bridge?.args).toContain('mcp-remote@latest');
+    expect(bridge?.args).toContain('https://mcp.example.com/mcp');
+    expect(bridge?.args).toContain('--header-file');
+    expect(bridge?.args).not.toContain('secret-pat');
+    expect(captured.headerFileContent).toBe('X-ControlPlane-Key: secret-pat\n');
+    expect(captured.headerFileMode).toBe(0o600);
+
+    // Turn-end cleanup removes the staged secret header file.
+    const headerFilePath = bridge!.args![bridge!.args!.indexOf('--header-file') + 1]!;
+    await expect(fs.stat(headerFilePath)).rejects.toThrow();
+  });
+
+  it('warns with the failing server names and surfaces the error when session/new rejects mcpServers', async () => {
+    const capturePath = path.join(rootDir, 'acp-mcp-reject.json');
+    const stubBin = await writeCrossPlatformNodeStub(
+      binDir,
+      'fake-agy-acp-mcp-reject',
+      makeMinimalAcpStub(capturePath, {
+        mcpCapabilities: { http: true },
+        rejectMcpServers: true,
+      }),
+    );
+
+    const warnings: string[] = [];
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { agy: stubBin },
+      platform: 'linux',
+      logger: {
+        info() {},
+        warn(message) {
+          warnings.push(message);
+        },
+        error() {},
+      },
+    });
+
+    const result = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, { model: '', computerUse: true }),
+      () => {},
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('invalid mcpServers entry');
+    expect(
+      warnings.some((w) => w.includes('rejected session/new') && w.includes('playwright')),
+    ).toBe(true);
+  });
 });
 
 describe('agy-acp-client Plan Mode permissions, mode resolution, and tool error extraction', () => {
@@ -720,6 +988,89 @@ describe('agy-acp-client Plan Mode permissions, mode resolution, and tool error 
     expect(selectPermissionOutcome({ toolCall: { kind: 'edit' }, options }, true)).toEqual({
       outcome: { outcome: 'selected', optionId: 'allow-always' },
     });
+  });
+
+  it('auto-approves allowlisted MCP server tools in Plan Mode across naming patterns and denies the rest', () => {
+    const allowed = ['agentmesh-memory', 'agentmesh-skills', 'plan-safe'];
+
+    // isAllowedPlanModeMcpTool matches toolName / name / title against every
+    // agy naming pattern for an allowlisted server.
+    expect(
+      isAllowedPlanModeMcpTool({ toolName: 'agentmesh-memory' }, allowed),
+    ).toBe(true);
+    expect(
+      isAllowedPlanModeMcpTool({ toolName: 'mcp_agentmesh-memory_memory_search' }, allowed),
+    ).toBe(true);
+    expect(
+      isAllowedPlanModeMcpTool({ toolName: 'mcp_am_agentmesh-memory_memory_save' }, allowed),
+    ).toBe(true);
+    expect(
+      isAllowedPlanModeMcpTool({ name: 'mcp__agentmesh-memory__memory_get' }, allowed),
+    ).toBe(true);
+    expect(
+      isAllowedPlanModeMcpTool({ title: 'agentmesh-skills/skill_get' }, allowed),
+    ).toBe(true);
+    expect(
+      isAllowedPlanModeMcpTool({ toolName: 'agentmesh-memory_memory_search' }, allowed),
+    ).toBe(true);
+    // Non-allowlisted servers and prefix-lookalikes stay denied.
+    expect(
+      isAllowedPlanModeMcpTool({ toolName: 'mcp_playwright_browser_click' }, allowed),
+    ).toBe(false);
+    expect(
+      isAllowedPlanModeMcpTool({ toolName: 'playwright_navigate' }, allowed),
+    ).toBe(false);
+    expect(
+      isAllowedPlanModeMcpTool({ toolName: 'agentmesh-desktop_screenshot' }, allowed),
+    ).toBe(false);
+    expect(
+      isAllowedPlanModeMcpTool({ toolName: 'mcp__exec-only__run' }, ['plan-safe']),
+    ).toBe(false);
+    expect(isAllowedPlanModeMcpTool({ toolName: 'mcp_agentmesh-memory_x' }, [])).toBe(false);
+    expect(isAllowedPlanModeMcpTool(null, allowed)).toBe(false);
+    expect(isAllowedPlanModeMcpTool({}, allowed)).toBe(false);
+
+    // Wired into selectPermissionOutcome: MCP tools of allowlisted servers are
+    // approved in Plan Mode even when their tool kind is not read-only.
+    for (const toolName of [
+      'agentmesh-memory',
+      'mcp_agentmesh-memory_memory_search',
+      'mcp_am_agentmesh-memory_memory_save',
+      'mcp__agentmesh-memory__memory_get',
+      'agentmesh-skills/skill_get',
+      'plan-safe_query',
+    ]) {
+      expect(
+        selectPermissionOutcome(
+          { toolCall: { kind: 'other', toolName }, options },
+          false,
+          { allowedMcpServers: allowed },
+        ),
+      ).toEqual({ outcome: { outcome: 'selected', optionId: 'allow-once' } });
+    }
+    for (const toolName of [
+      'playwright_navigate',
+      'mcp_playwright_browser_click',
+      'mcp__playwright__navigate',
+      'agentmesh-desktop_screenshot',
+      'exec-only_run',
+    ]) {
+      expect(
+        selectPermissionOutcome(
+          { toolCall: { kind: 'other', toolName }, options },
+          false,
+          { allowedMcpServers: allowed },
+        ),
+      ).toEqual({ outcome: { outcome: 'selected', optionId: 'reject-once' } });
+    }
+
+    // Without an allowlist the name-based shortcut does not apply at all.
+    expect(
+      selectPermissionOutcome(
+        { toolCall: { kind: 'other', toolName: 'mcp_agentmesh-memory_memory_search' }, options },
+        false,
+      ),
+    ).toEqual({ outcome: { outcome: 'selected', optionId: 'reject-once' } });
   });
 
   it('resolveAcpModeId picks advertised modes appropriately for autopilot and plan modes', () => {

@@ -4,6 +4,12 @@ import path from 'node:path';
 import { isAutopilotMode, type TurnUsageSummary } from '@agentmesh/shared';
 import { killProcessTree, spawnInProcessGroup } from '../process/kill-tree.js';
 import type { TurnEventCallback } from '../runner-daemon.js';
+import {
+  buildAgyAcpMcpServers,
+  isRemoteMcpServerSpec,
+  type AgyAcpMcpServer,
+  type McpServerSpec,
+} from './mcp-config.js';
 import type {
   HarnessCustomExecuteResult,
   HarnessParseSummary,
@@ -82,6 +88,27 @@ export interface ExecuteAgyAcpTurnOptions {
   initTimeoutMs?: number;
   usageTimeoutMs?: number;
   closeTimeoutMs?: number;
+  /**
+   * Staged native MCP server specs (pre-bridge snapshot from
+   * `StagedMcpConfig.nativeServers`) mounted into the session via
+   * `session/new` / `session/resume` `params.mcpServers`.
+   */
+  mcpServers?: Record<string, McpServerSpec>;
+  /**
+   * MCP server names whose tools auto-approve in read-only Plan Mode
+   * (`getPlanModeAllowedMcpServers`); everything else still falls through to
+   * the tool-kind / plan-artifact checks.
+   */
+  allowedPlanModeMcpServers?: readonly string[];
+  /**
+   * Stages per-turn 0600 header files for `mcp-remote --header-file` stdio
+   * bridges (SSE remotes, or remotes when the agent lacks MCP HTTP
+   * capability). Required when any staged remote carries headers and cannot
+   * be mounted natively.
+   */
+  createMcpHeaderFile?: (serverName: string, headers: Record<string, string>) => Promise<string>;
+  /** Surfaces MCP mounting warnings (missing HTTP capability, bridge fallback, rejected servers). */
+  onWarning?: (message: string) => void;
 }
 
 interface PendingRpc {
@@ -258,6 +285,51 @@ export async function verifyNoSymlinkEscape(
 export interface SelectPermissionOutcomeOptions {
   planArtifactDir?: string | null;
   platform?: NodeJS.Platform;
+  /** MCP server names allowed to auto-approve in Plan Mode (name-based match). */
+  allowedMcpServers?: readonly string[];
+}
+
+/**
+ * True when an ACP permission `toolCall` belongs to one of the allowlisted MCP
+ * servers, matching the tool-naming patterns `agy` may expose:
+ * `mcp_<server>_*` (ACP prefix), `mcp_am_<server>_*` (legacy fallback plugin
+ * prefix), `mcp__<server>__*` (claude-style), `<server>/*`, `<server>_*`, or
+ * the bare server name. Checks `toolCall.toolName`, `toolCall.name`, and
+ * `toolCall.title` so any of the shapes agy emits can match.
+ */
+export function isAllowedPlanModeMcpTool(
+  toolCallRec: JsonRecord | null | undefined,
+  allowedMcpServers: readonly string[] | undefined,
+): boolean {
+  if (!toolCallRec || !allowedMcpServers || allowedMcpServers.length === 0) {
+    return false;
+  }
+  const candidates = [
+    asNonEmptyString(toolCallRec.toolName),
+    asNonEmptyString(toolCallRec.name),
+    asNonEmptyString(toolCallRec.title),
+  ].filter((value): value is string => Boolean(value));
+  if (candidates.length === 0) {
+    return false;
+  }
+  for (const server of allowedMcpServers) {
+    const trimmedServer = server.trim();
+    if (!trimmedServer) continue;
+    for (const candidate of candidates) {
+      if (candidate === trimmedServer) return true;
+      const prefixes = [
+        `mcp_${trimmedServer}_`,
+        `mcp_am_${trimmedServer}_`,
+        `mcp__${trimmedServer}__`,
+        `${trimmedServer}/`,
+        `${trimmedServer}_`,
+      ];
+      if (prefixes.some((prefix) => candidate.startsWith(prefix))) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export interface PermissionDecision {
@@ -341,11 +413,12 @@ export function selectPermissionDecision(
   }
 
   const isAllowedKind = Boolean(toolKind && PLAN_MODE_ALLOWED_ACP_TOOL_KINDS.has(toolKind));
+  const isAllowedMcpTool = isAllowedPlanModeMcpTool(toolCallRec, opts?.allowedMcpServers);
   const isPlanArtifactCandidate =
     toolKind === 'edit' &&
     isAllowedAgyPlanArtifactWrite(targetPath, opts?.planArtifactDir, opts?.platform);
 
-  if (isAllowedKind || isPlanArtifactCandidate) {
+  if (isAllowedKind || isAllowedMcpTool || isPlanArtifactCandidate) {
     const allowPreferred =
       parsedOptions.find((o) => o.kind === 'allow_once') ??
       parsedOptions.find((o) => o.kind === 'allow_always') ??
@@ -629,6 +702,12 @@ export async function executeAgyAcpTurn(
     initTimeoutMs = 15_000,
     usageTimeoutMs = 5_000,
     closeTimeoutMs = 1_000,
+  } = options;
+  const {
+    mcpServers: stagedMcpServers,
+    allowedPlanModeMcpServers,
+    createMcpHeaderFile,
+    onWarning,
   } = options;
 
   let capturedStdout = '';
@@ -954,6 +1033,7 @@ export async function executeAgyAcpTurn(
         const reqParams = asRecord(msg.params);
         const decision = selectPermissionDecision(reqParams, autopilot, {
           planArtifactDir,
+          allowedMcpServers: allowedPlanModeMcpServers,
         });
         if (decision.planArtifactCandidate && decision.targetPath && planArtifactDir) {
           const allowedRoot = planArtifactDir;
@@ -1029,14 +1109,17 @@ export async function executeAgyAcpTurn(
   });
 
   try {
+    let initResult: JsonRecord | null = null;
     try {
-      await sendRequest(
-        'initialize',
-        {
-          protocolVersion: 1,
-          clientInfo: { name: 'agentmesh-runner', version: '3.0.0' },
-        },
-        initTimeoutMs,
+      initResult = asRecord(
+        await sendRequest(
+          'initialize',
+          {
+            protocolVersion: 1,
+            clientInfo: { name: 'agentmesh-runner', version: '3.0.0' },
+          },
+          initTimeoutMs,
+        ),
       );
       initialized = true;
     } catch (initErr) {
@@ -1066,17 +1149,82 @@ export async function executeAgyAcpTurn(
       throw new Error('Turn cancelled');
     }
 
+    // Mount staged MCP servers natively over the ACP JSON-RPC pipe. Header
+    // values travel inside the stdin pipe (never argv or disk) for native
+    // streamable-HTTP servers; SSE remotes (or remotes when the agent did not
+    // advertise `mcpCapabilities.http`) fall back to an `mcp-remote` stdio
+    // bridge backed by a staged 0600 --header-file.
+    const agentCapsRec =
+      asRecord(initResult?.agentCapabilities) ?? asRecord(initResult?.agent_capabilities);
+    const mcpCapsRec =
+      asRecord(agentCapsRec?.mcpCapabilities) ?? asRecord(agentCapsRec?.mcp_capabilities);
+    const supportsHttp = mcpCapsRec?.http === true;
+
+    const acpMcpServers: AgyAcpMcpServer[] = [];
+    if (stagedMcpServers && Object.keys(stagedMcpServers).length > 0) {
+      if (!createMcpHeaderFile) {
+        onWarning?.(
+          'Staged MCP servers were not mounted: no header-file helper was provided for mcp-remote bridges',
+        );
+      } else {
+        const remoteNames = Object.entries(stagedMcpServers)
+          .filter(([name, spec]) => isRemoteMcpServerSpec(spec))
+          .map(([name]) => name);
+        const remoteHttpNames = Object.entries(stagedMcpServers)
+          .filter(
+            ([, spec]) => isRemoteMcpServerSpec(spec) && (spec.transport ?? 'http') !== 'sse',
+          )
+          .map(([name]) => name);
+        if (remoteHttpNames.length > 0 && !supportsHttp) {
+          onWarning?.(
+            `agy acp did not advertise MCP streamable-HTTP capability; falling back to the mcp-remote stdio bridge for remote MCP server(s): ${remoteHttpNames.join(', ')}`,
+          );
+        }
+        try {
+          const built = await buildAgyAcpMcpServers({
+            servers: stagedMcpServers,
+            supportsHttp,
+            createHeaderFile: createMcpHeaderFile,
+          });
+          acpMcpServers.push(...built);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          onWarning?.(`Failed to build agy acp MCP server list (servers left unmounted): ${msg}`);
+        }
+        if (remoteNames.length > 0 && acpMcpServers.length === 0) {
+          onWarning?.(
+            `No MCP servers were mounted into the agy acp session (staged: ${remoteNames.join(', ')})`,
+          );
+        }
+      }
+    }
+
     const resumeId = request.externalSessionId?.trim();
-    const sessionRaw = resumeId
-      ? await sendRequest('session/resume', {
-          sessionId: resumeId,
-          cwd,
-          mcpServers: [],
-        })
-      : await sendRequest('session/new', {
-          cwd,
-          mcpServers: [],
-        });
+    const sessionMethod = resumeId ? 'session/resume' : 'session/new';
+    let sessionRaw: unknown;
+    try {
+      sessionRaw = resumeId
+        ? await sendRequest(sessionMethod, {
+            sessionId: resumeId,
+            cwd,
+            mcpServers: acpMcpServers,
+          })
+        : await sendRequest(sessionMethod, {
+            cwd,
+            mcpServers: acpMcpServers,
+          });
+    } catch (err) {
+      // Never silently retry with an empty server list: surface which servers
+      // were rejected, then propagate so the turn fails loudly.
+      if (acpMcpServers.length > 0 && !signal.aborted) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const names = acpMcpServers.map((server) => server.name).join(', ');
+        onWarning?.(
+          `agy acp rejected ${sessionMethod} with ${acpMcpServers.length} MCP server(s) mounted (${names}): ${msg}`,
+        );
+      }
+      throw err;
+    }
 
     const sessionRec = asRecord(sessionRaw);
     sessionId = asNonEmptyString(sessionRec?.sessionId) ?? resumeId ?? null;

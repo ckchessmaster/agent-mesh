@@ -96,6 +96,11 @@ export interface HarnessCustomExecuteContext {
   messageId: string;
   signal: AbortSignal;
   killGraceMs: number;
+  /**
+   * Surfaces non-fatal turn warnings (e.g. MCP servers not mounted into an
+   * `agy acp` session) to the runner log.
+   */
+  onWarning?: (message: string) => void;
 }
 
 export interface HarnessCustomExecuteResult {

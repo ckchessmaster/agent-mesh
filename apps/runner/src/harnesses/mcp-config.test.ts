@@ -13,6 +13,8 @@ import {
   CopilotHarnessAdapter,
   formatCodexMcpConfigOverrides,
   formatMcpHeaderFile,
+  AGY_FALLBACK_PLUGIN_NAME,
+  buildAgyAcpMcpServers,
   getPlanModeAllowedMcpServers,
   memoryApiBaseUrlFromServerUrl,
   resolveDesktopMcpCommand,
@@ -243,7 +245,9 @@ describe('MCP config injection for computerUse', () => {
     expect(copilotInv.args).toContain(`@${copilotStaged.copilotConfigPath}`);
     await copilotStaged.cleanup();
 
-    // Agy (stages ephemeral .agents/plugins/agentmesh-computer-use and cleans up completely)
+    // Agy: normal `agy acp` turns stage nothing in the worktree (servers ride
+    // the ACP JSON-RPC pipe via nativeServers); the legacy plugin manifest is
+    // staged lazily under .agents/plugins/am/ and cleaned up completely.
     const agyStaged = await stageMcpConfigForTurn({
       computerUse: true,
       harness: 'agy',
@@ -253,9 +257,12 @@ describe('MCP config injection for computerUse', () => {
       worktreePath: worktree,
       platform: 'win32',
     });
-    expect(agyStaged.agyMcpConfigPath).toBe(
-      path.join(worktree, '.agents', 'plugins', 'agentmesh-computer-use', 'mcp_config.json'),
-    );
+    expect(agyStaged.agyMcpConfigPath).toBeNull();
+    await expect(fs.stat(path.join(worktree, '.agents'))).rejects.toThrow();
+    expect(Object.keys(agyStaged.nativeServers).sort()).toEqual([
+      'agentmesh-desktop',
+      'playwright',
+    ]);
     const agyInv = await new AgyHarnessAdapter().buildInvocation({
       request: makeBaseRequest(worktree, { harness: 'agy' }),
       prompt: 'test',
@@ -264,7 +271,27 @@ describe('MCP config injection for computerUse', () => {
       baseEnv: {},
       mcpConfig: agyStaged,
     });
-    expect(agyInv.env.AGENTMESH_MCP_CONFIG_PATH).toBe(agyStaged.agyMcpConfigPath);
+    expect(agyInv.env.AGENTMESH_MCP_CONFIG_PATH).toBeUndefined();
+
+    const agyFallback = await agyStaged.stageAgyPluginFallback!();
+    expect(agyFallback.configPath).toBe(
+      path.join(worktree, '.agents', 'plugins', AGY_FALLBACK_PLUGIN_NAME, 'mcp_config.json'),
+    );
+    const agyPluginJson = JSON.parse(
+      await fs.readFile(
+        path.join(worktree, '.agents', 'plugins', AGY_FALLBACK_PLUGIN_NAME, 'plugin.json'),
+        'utf8',
+      ),
+    ) as { name: string; version: string };
+    expect(agyPluginJson).toEqual({ name: AGY_FALLBACK_PLUGIN_NAME, version: '1.0.0' });
+    const agyManifest = JSON.parse(await fs.readFile(agyFallback.configPath, 'utf8')) as {
+      mcpServers: Record<string, unknown>;
+    };
+    expect(Object.keys(agyManifest.mcpServers).sort()).toEqual([
+      'agentmesh-desktop',
+      'playwright',
+    ]);
+    await agyFallback.cleanup();
     await agyStaged.cleanup();
     await expect(fs.stat(path.join(worktree, '.agents'))).rejects.toThrow();
 
@@ -714,7 +741,8 @@ describe('persistent Playwright MCP wiring', () => {
     expect(codexJoined).not.toContain('@playwright/mcp');
     await codexStaged.cleanup();
 
-    // agy: stdio bridge spec in the ephemeral plugin mcp_config.json
+    // agy: native streamable-HTTP spec for `agy acp` (nativeServers), stdio
+    // bridge only in the lazily staged legacy plugin manifest
     const agyStaged = await stageMcpConfigForTurn({
       computerUse: true,
       harness: 'agy',
@@ -725,11 +753,18 @@ describe('persistent Playwright MCP wiring', () => {
       platform: 'linux',
       playwrightServerUrl: PERSISTENT_URL,
     });
+    expect(agyStaged.agyMcpConfigPath).toBeNull();
+    expect(agyStaged.nativeServers.playwright).toEqual({
+      url: PERSISTENT_URL,
+      transport: 'http',
+    });
+    const agyFallback = await agyStaged.stageAgyPluginFallback!();
     const agyJson = JSON.parse(
-      await fs.readFile(agyStaged.agyMcpConfigPath!, 'utf8'),
+      await fs.readFile(agyFallback.configPath, 'utf8'),
     ) as { mcpServers: Record<string, { command?: string; args?: string[] }> };
     expect(agyJson.mcpServers.playwright?.args).toContain('mcp-remote@latest');
     expect(agyJson.mcpServers.playwright?.args).toContain(PERSISTENT_URL);
+    await agyFallback.cleanup();
     await agyStaged.cleanup();
   });
 
@@ -955,8 +990,10 @@ describe('user-configured custom MCP servers', () => {
     // cleanup() removes the staged header file (decrypted secret material).
     await expect(fs.stat(codexHeaderPath!)).rejects.toThrow();
 
-    // agy: same --header-file bridge; the plugin manifest must not contain
-    // the secret either (only the staged file path).
+    // agy: staging itself writes nothing to the worktree and keeps the raw
+    // headers in nativeServers (they ride the ACP JSON-RPC stdin pipe); the
+    // lazily staged legacy plugin manifest uses the --header-file bridge and
+    // must not contain the secret either (only the staged file path).
     const agyStaged = await stageMcpConfigForTurn({
       computerUse: false,
       harness: 'agy',
@@ -967,10 +1004,17 @@ describe('user-configured custom MCP servers', () => {
       platform: 'linux',
       customServers,
     });
-    const agyManifestText = await fs.readFile(agyStaged.agyMcpConfigPath!, 'utf8');
+    expect(agyStaged.agyMcpConfigPath).toBeNull();
+    await expect(fs.stat(path.join(root, 'worktree', '.agents'))).rejects.toThrow();
+    expect(agyStaged.nativeServers['remote-tools']?.headers).toEqual({
+      Authorization: 'Bearer secret-token',
+    });
+    // No 0600 header file is written eagerly for agy native ACP delivery.
+    const agyFallback = await agyStaged.stageAgyPluginFallback!();
+    const agyManifestText = await fs.readFile(agyFallback.configPath, 'utf8');
     expect(agyManifestText).not.toContain('secret-token');
     const agyJson = JSON.parse(agyManifestText) as {
-      mcpServers: Record<string, { command?: string; args?: string[]; serverUrl?: string }>;
+      mcpServers: Record<string, { command?: string; args?: string[]; url?: string }>;
     };
     expect(agyJson.mcpServers['remote-tools']?.command).toBe('npx');
     expect(agyJson.mcpServers['remote-tools']?.args).toContain('mcp-remote@latest');
@@ -980,11 +1024,14 @@ describe('user-configured custom MCP servers', () => {
     const agyHeaderPath = agyArgs[agyArgs.indexOf('--header-file') + 1];
     expect(agyHeaderPath).toBeTruthy();
     expect(await fs.readFile(agyHeaderPath!, 'utf8')).toBe('Authorization: Bearer secret-token\n');
+    const agyHeaderStat = await fs.stat(agyHeaderPath!);
+    expect(agyHeaderStat.mode & 0o777).toBe(0o600);
+    await agyFallback.cleanup();
     await agyStaged.cleanup();
     await expect(fs.stat(agyHeaderPath!)).rejects.toThrow();
   });
 
-  it('uses native serverUrl for agy remote servers without headers', async () => {
+  it('uses canonical url (not legacy serverUrl) for agy remote servers without headers', async () => {
     const root = await makeTempRoot();
     const staged = await stageMcpConfigForTurn({
       computerUse: false,
@@ -1003,12 +1050,15 @@ describe('user-configured custom MCP servers', () => {
         },
       ],
     });
+    const agyFallback = await staged.stageAgyPluginFallback!();
     const agyJson = JSON.parse(
-      await fs.readFile(staged.agyMcpConfigPath!, 'utf8'),
-    ) as { mcpServers: Record<string, { serverUrl?: string }> };
+      await fs.readFile(agyFallback.configPath, 'utf8'),
+    ) as { mcpServers: Record<string, { url?: string; serverUrl?: string }> };
     expect(agyJson.mcpServers['plain-remote']).toEqual({
-      serverUrl: 'https://mcp.example.com/sse',
+      url: 'https://mcp.example.com/sse',
     });
+    expect(agyJson.mcpServers['plain-remote']?.serverUrl).toBeUndefined();
+    await agyFallback.cleanup();
     await staged.cleanup();
   });
 
@@ -1061,5 +1111,126 @@ describe('user-configured custom MCP servers', () => {
     const joined = args.join(' ');
     expect(joined).not.toContain('secret-token');
     expect(joined).not.toContain('http_headers');
+  });
+});
+
+describe('agy ACP native MCP server conversion (buildAgyAcpMcpServers)', () => {
+  it('maps stdio specs with env maps to ACP name/value arrays', async () => {
+    const servers = await buildAgyAcpMcpServers({
+      servers: {
+        'agentmesh-memory': {
+          command: '/usr/bin/node',
+          args: ['--memory-mcp-server'],
+          env: { AGENTMESH_MEMORY_TURN_TOKEN: 'tok-1', AGENTMESH_MEMORY_API_URL: 'http://x' },
+        },
+        playwright: { command: 'npx', args: ['-y', '@playwright/mcp@latest'] },
+      },
+      supportsHttp: true,
+      createHeaderFile: async () => {
+        throw new Error('createHeaderFile must not be called for stdio servers');
+      },
+    });
+    expect(servers).toEqual([
+      {
+        name: 'agentmesh-memory',
+        command: '/usr/bin/node',
+        args: ['--memory-mcp-server'],
+        env: [
+          { name: 'AGENTMESH_MEMORY_TURN_TOKEN', value: 'tok-1' },
+          { name: 'AGENTMESH_MEMORY_API_URL', value: 'http://x' },
+        ],
+      },
+      {
+        name: 'playwright',
+        command: 'npx',
+        args: ['-y', '@playwright/mcp@latest'],
+        env: [],
+      },
+    ]);
+  });
+
+  it('maps streamable-HTTP specs to native http entries with headers and writes no header file', async () => {
+    const servers = await buildAgyAcpMcpServers({
+      servers: {
+        'homelab-manager': {
+          url: 'https://mcp.example.com/mcp',
+          transport: 'http',
+          headers: { 'X-ControlPlane-Key': 'secret-pat' },
+        },
+      },
+      supportsHttp: true,
+      createHeaderFile: async () => {
+        throw new Error('createHeaderFile must not be called for native HTTP servers');
+      },
+    });
+    expect(servers).toEqual([
+      {
+        type: 'http',
+        name: 'homelab-manager',
+        url: 'https://mcp.example.com/mcp',
+        headers: [{ name: 'X-ControlPlane-Key', value: 'secret-pat' }],
+      },
+    ]);
+  });
+
+  it('bridges SSE and HTTP(S) remotes through mcp-remote --header-file when HTTP is unsupported', async () => {
+    const headerRequests: { name: string; headers: Record<string, string> }[] = [];
+    const createHeaderFile = async (name: string, headers: Record<string, string>) => {
+      headerRequests.push({ name, headers });
+      return `/tmp/state/mcp/${name}-headers.txt`;
+    };
+    const servers = await buildAgyAcpMcpServers({
+      servers: {
+        'homelab-manager': {
+          url: 'https://mcp.example.com/mcp',
+          transport: 'http',
+          headers: { 'X-ControlPlane-Key': 'secret-pat' },
+        },
+        'plain-sse': {
+          url: 'https://mcp.example.com/sse',
+          transport: 'sse',
+        },
+      },
+      supportsHttp: false,
+      createHeaderFile,
+      platform: 'linux',
+    });
+    expect(servers).toEqual([
+      {
+        name: 'homelab-manager',
+        command: 'npx',
+        args: [
+          '-y',
+          'mcp-remote@latest',
+          'https://mcp.example.com/mcp',
+          '--header-file',
+          '/tmp/state/mcp/homelab-manager-headers.txt',
+        ],
+        env: [],
+      },
+      {
+        name: 'plain-sse',
+        command: 'npx',
+        args: ['-y', 'mcp-remote@latest', 'https://mcp.example.com/sse'],
+        env: [],
+      },
+    ]);
+    // The secret must never appear in argv; it only lives in the staged
+    // 0600 header file handed to mcp-remote.
+    for (const server of servers) {
+      expect(server.args).not.toContain('secret-pat');
+    }
+    expect(headerRequests).toEqual([
+      { name: 'homelab-manager', headers: { 'X-ControlPlane-Key': 'secret-pat' } },
+    ]);
+  });
+
+  it('skips specs without a command or url', async () => {
+    const servers = await buildAgyAcpMcpServers({
+      servers: { broken: {} },
+      supportsHttp: true,
+      createHeaderFile: async () => '/tmp/unused',
+    });
+    expect(servers).toEqual([]);
   });
 });
