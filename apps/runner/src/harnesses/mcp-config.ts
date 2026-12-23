@@ -564,8 +564,12 @@ export interface BuildAgyAcpMcpServersOptions {
   servers: Record<string, McpServerSpec>;
   /** True when `agy acp` advertised `mcpCapabilities.http` on `initialize`. */
   supportsHttp: boolean;
-  /** Stages a 0600 header file for `mcp-remote --header-file` bridges. */
-  createHeaderFile: (name: string, headers: Record<string, string>) => Promise<string>;
+  /**
+   * Stages a 0600 header file for `mcp-remote --header-file` bridges. Only
+   * needed when a header-bearing remote must be bridged; omitted helpers make
+   * such bridges fail loudly instead of leaking secrets into argv.
+   */
+  createHeaderFile?: (name: string, headers: Record<string, string>) => Promise<string>;
   platform?: NodeJS.Platform;
 }
 
@@ -608,6 +612,11 @@ export async function buildAgyAcpMcpServers(
       }
       const args = ['-y', 'mcp-remote@latest', url];
       if (hasHeaders) {
+        if (!opts.createHeaderFile) {
+          throw new Error(
+            `MCP server "${name}" requires a header-file bridge but no header-file helper was provided`,
+          );
+        }
         const headerFilePath = await opts.createHeaderFile(name, headers);
         args.push('--header-file', headerFilePath);
       }
@@ -844,8 +853,16 @@ export async function stageMcpConfigForTurn(
           const pluginExisted = await pathExists(pluginDir);
 
           await fs.mkdir(pluginDir, { recursive: true });
+          // Register cleanup targets as soon as they exist so a mid-staging
+          // failure (header-file staging, manifest write) still leaves the
+          // worktree clean.
+          if (!pluginExisted) createdDirsToPruneIfEmpty.push(pluginDir);
+          if (!pluginsExisted) createdDirsToPruneIfEmpty.push(pluginsDir);
+          if (!agentsExisted) createdDirsToPruneIfEmpty.push(agentsDir);
+
           const pluginJsonPath = path.join(pluginDir, 'plugin.json');
           agyMcpConfigPath = path.join(pluginDir, 'mcp_config.json');
+          createdFiles.push(pluginJsonPath, agyMcpConfigPath);
 
           const agyServers: Record<string, unknown> = {};
           for (const [name, spec] of Object.entries(servers)) {
@@ -882,10 +899,6 @@ export async function stageMcpConfigForTurn(
             'utf8',
           );
 
-          createdFiles.push(pluginJsonPath, agyMcpConfigPath);
-          if (!pluginExisted) createdDirsToPruneIfEmpty.push(pluginDir);
-          if (!pluginsExisted) createdDirsToPruneIfEmpty.push(pluginsDir);
-          if (!agentsExisted) createdDirsToPruneIfEmpty.push(agentsDir);
           agyFallbackStaged = true;
 
           return { configPath: agyMcpConfigPath, cleanup: cleanup };
@@ -906,6 +919,9 @@ export async function stageMcpConfigForTurn(
         // Ignore missing/non-empty dirs
       }
     }
+    // Allow a later `stageAgyPluginFallback()` call to re-stage from scratch
+    // instead of handing back a deleted path.
+    agyFallbackStaged = false;
   };
 
   return {

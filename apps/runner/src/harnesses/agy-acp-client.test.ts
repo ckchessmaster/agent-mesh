@@ -778,6 +778,70 @@ describe('AgyHarnessAdapter ACP execution', () => {
     await expect(fs.stat(path.join(worktreeDir, '.agents'))).rejects.toThrow();
   });
 
+  it('mounts staged MCP servers on session/resume params.mcpServers when resuming an external session', async () => {
+    const capturePath = path.join(rootDir, 'acp-mcp-resume.json');
+    const stubBin = await writeCrossPlatformNodeStub(
+      binDir,
+      'fake-agy-acp-mcp-resume',
+      `
+      const fs = require('node:fs');
+      const readline = require('node:readline');
+      const capturePath = ${JSON.stringify(capturePath)};
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+        } else if (msg.method === 'session/resume') {
+          fs.writeFileSync(capturePath, JSON.stringify({
+            sessionId: msg.params?.sessionId ?? null,
+            mcpServers: msg.params?.mcpServers ?? [],
+          }));
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params?.sessionId ?? 'agy-mcp-resume-1' } });
+        } else if (msg.method === 'session/new') {
+          send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'unexpected session/new during resume' } });
+        } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_config_option') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        } else if (msg.method === 'session/prompt') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        } else if (msg.method === 'session/close') {
+          process.exit(0);
+        }
+      });
+    `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { agy: stubBin },
+      platform: 'linux',
+    });
+
+    const result = await executor.executeTurn(
+      makeTurnRequest(worktreeDir, {
+        model: '',
+        computerUse: true,
+        externalSessionId: 'agy-mcp-resume-1',
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('completed');
+    const captured = JSON.parse(await fs.readFile(capturePath, 'utf8')) as {
+      sessionId: string | null;
+      mcpServers: Array<Record<string, unknown>>;
+    };
+    expect(captured.sessionId).toBe('agy-mcp-resume-1');
+    expect(captured.mcpServers).toHaveLength(1);
+    expect(captured.mcpServers[0]).toMatchObject({
+      name: 'playwright',
+      command: 'npx',
+    });
+  });
+
   it('sends native HTTP MCP entries with headers over the ACP pipe and writes no header file', async () => {
     const capturePath = path.join(rootDir, 'acp-mcp-http.json');
     const stubBin = await writeCrossPlatformNodeStub(
@@ -990,14 +1054,11 @@ describe('agy-acp-client Plan Mode permissions, mode resolution, and tool error 
     });
   });
 
-  it('auto-approves allowlisted MCP server tools in Plan Mode across naming patterns and denies the rest', () => {
+  it('auto-approves allowlisted MCP server tools in Plan Mode across namespaced naming patterns and denies the rest', () => {
     const allowed = ['agentmesh-memory', 'agentmesh-skills', 'plan-safe'];
 
-    // isAllowedPlanModeMcpTool matches toolName / name / title against every
-    // agy naming pattern for an allowlisted server.
-    expect(
-      isAllowedPlanModeMcpTool({ toolName: 'agentmesh-memory' }, allowed),
-    ).toBe(true);
+    // isAllowedPlanModeMcpTool matches toolName / name against every
+    // namespaced agy naming pattern for an allowlisted server.
     expect(
       isAllowedPlanModeMcpTool({ toolName: 'mcp_agentmesh-memory_memory_search' }, allowed),
     ).toBe(true);
@@ -1008,11 +1069,22 @@ describe('agy-acp-client Plan Mode permissions, mode resolution, and tool error 
       isAllowedPlanModeMcpTool({ name: 'mcp__agentmesh-memory__memory_get' }, allowed),
     ).toBe(true);
     expect(
-      isAllowedPlanModeMcpTool({ title: 'agentmesh-skills/skill_get' }, allowed),
+      isAllowedPlanModeMcpTool({ toolName: 'agentmesh-skills/skill_get' }, allowed),
     ).toBe(true);
+    // Un-namespaced forms are rejected: a bare server name or `<server>_*`
+    // prefix could collide with built-in tool names (e.g. server slug `write`
+    // matching `write_file`).
+    expect(isAllowedPlanModeMcpTool({ toolName: 'agentmesh-memory' }, allowed)).toBe(false);
     expect(
       isAllowedPlanModeMcpTool({ toolName: 'agentmesh-memory_memory_search' }, allowed),
-    ).toBe(true);
+    ).toBe(false);
+    // Titles are free-form display text and are never used for matching.
+    expect(
+      isAllowedPlanModeMcpTool({ toolName: 'read_file', title: 'agentmesh-memory' }, allowed),
+    ).toBe(false);
+    expect(
+      isAllowedPlanModeMcpTool({ title: 'agentmesh-skills/skill_get' }, allowed),
+    ).toBe(false);
     // Non-allowlisted servers and prefix-lookalikes stay denied.
     expect(
       isAllowedPlanModeMcpTool({ toolName: 'mcp_playwright_browser_click' }, allowed),
@@ -1033,12 +1105,11 @@ describe('agy-acp-client Plan Mode permissions, mode resolution, and tool error 
     // Wired into selectPermissionOutcome: MCP tools of allowlisted servers are
     // approved in Plan Mode even when their tool kind is not read-only.
     for (const toolName of [
-      'agentmesh-memory',
       'mcp_agentmesh-memory_memory_search',
       'mcp_am_agentmesh-memory_memory_save',
       'mcp__agentmesh-memory__memory_get',
       'agentmesh-skills/skill_get',
-      'plan-safe_query',
+      'plan-safe/query',
     ]) {
       expect(
         selectPermissionOutcome(
@@ -1054,6 +1125,8 @@ describe('agy-acp-client Plan Mode permissions, mode resolution, and tool error 
       'mcp__playwright__navigate',
       'agentmesh-desktop_screenshot',
       'exec-only_run',
+      'agentmesh-memory',
+      'agentmesh-memory_memory_search',
     ]) {
       expect(
         selectPermissionOutcome(
@@ -1071,6 +1144,67 @@ describe('agy-acp-client Plan Mode permissions, mode resolution, and tool error 
         false,
       ),
     ).toEqual({ outcome: { outcome: 'selected', optionId: 'reject-once' } });
+  });
+
+  it('never auto-approves built-in mutating tools when allowlisted server slugs collide with their names', () => {
+    // Regression for the Plan Mode bypass: a custom MCP server whose slug is a
+    // valid name like `write`, `edit`, or `delete` must not be able to
+    // auto-approve built-in mutating tools (write_file / edit_file /
+    // delete_file), including via colliding display titles.
+    const allowed = ['write', 'edit', 'delete', 'agentmesh-memory'];
+
+    for (const [kind, toolName, title] of [
+      ['edit', 'write_file', 'write'],
+      ['edit', 'edit_file', 'edit'],
+      ['delete', 'delete_file', 'delete'],
+      ['move', 'move_file', 'move'],
+    ] as const) {
+      expect(isAllowedPlanModeMcpTool({ kind, toolName, title }, allowed)).toBe(false);
+      expect(
+        selectPermissionOutcome(
+          { toolCall: { kind, toolName, title }, options },
+          false,
+          { allowedMcpServers: allowed },
+        ),
+      ).toEqual({ outcome: { outcome: 'selected', optionId: 'reject-once' } });
+    }
+
+    // Even without a mutating kind, un-namespaced collisions stay denied.
+    expect(isAllowedPlanModeMcpTool({ toolName: 'write_file' }, allowed)).toBe(false);
+    expect(isAllowedPlanModeMcpTool({ toolName: 'edit_file' }, allowed)).toBe(false);
+    expect(isAllowedPlanModeMcpTool({ name: 'delete_file' }, allowed)).toBe(false);
+    expect(isAllowedPlanModeMcpTool({ toolName: 'write' }, allowed)).toBe(false);
+
+    // Allowlisted MCP tools reported with mutating kinds are denied too:
+    // Plan Mode stays read-only even for known-safe servers.
+    expect(
+      isAllowedPlanModeMcpTool({ kind: 'edit', toolName: 'mcp_agentmesh-memory_memory_save' }, allowed),
+    ).toBe(false);
+    expect(
+      isAllowedPlanModeMcpTool({ kind: 'delete', toolName: 'mcp_write_fetch' }, ['write']),
+    ).toBe(false);
+    expect(
+      selectPermissionOutcome(
+        { toolCall: { kind: 'edit', toolName: 'mcp_agentmesh-memory_memory_save' }, options },
+        false,
+        { allowedMcpServers: allowed },
+      ),
+    ).toEqual({ outcome: { outcome: 'selected', optionId: 'reject-once' } });
+
+    // Non-mutating tools from slug-named allowlisted servers still mount fine.
+    expect(isAllowedPlanModeMcpTool({ kind: 'read', toolName: 'mcp_write_fetch' }, allowed)).toBe(
+      true,
+    );
+    expect(
+      isAllowedPlanModeMcpTool({ kind: 'other', toolName: 'mcp_delete_list' }, allowed),
+    ).toBe(true);
+    expect(
+      selectPermissionOutcome(
+        { toolCall: { kind: 'other', toolName: 'mcp_write_fetch' }, options },
+        false,
+        { allowedMcpServers: allowed },
+      ),
+    ).toEqual({ outcome: { outcome: 'selected', optionId: 'allow-once' } });
   });
 
   it('resolveAcpModeId picks advertised modes appropriately for autopilot and plan modes', () => {

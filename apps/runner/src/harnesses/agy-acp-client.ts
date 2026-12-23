@@ -109,6 +109,12 @@ export interface ExecuteAgyAcpTurnOptions {
   createMcpHeaderFile?: (serverName: string, headers: Record<string, string>) => Promise<string>;
   /** Surfaces MCP mounting warnings (missing HTTP capability, bridge fallback, rejected servers). */
   onWarning?: (message: string) => void;
+  /**
+   * Platform used to pick the `mcp-remote` bridge launcher (`npx` vs
+   * `npx.cmd`); defaults to `process.platform`. Callers with an overridden
+   * platform (e.g. tests, `HarnessTurnExecutor`) should forward it.
+   */
+  platform?: NodeJS.Platform;
 }
 
 interface PendingRpc {
@@ -285,17 +291,36 @@ export async function verifyNoSymlinkEscape(
 export interface SelectPermissionOutcomeOptions {
   planArtifactDir?: string | null;
   platform?: NodeJS.Platform;
-  /** MCP server names allowed to auto-approve in Plan Mode (name-based match). */
+  /**
+   * MCP server names allowed to auto-approve in Plan Mode. Only matches
+   * namespaced tool identifiers (`mcp_<server>_*`, `mcp_am_<server>_*`,
+   * `mcp__<server>__*`, `<server>/*`) on `toolCall.toolName` / `toolCall.name`;
+   * never display titles, bare server names, or mutating tool kinds.
+   */
   allowedMcpServers?: readonly string[];
 }
 
 /**
+ * ACP tool kinds that mutate state. Tools reported with these kinds are never
+ * auto-approved in read-only Plan Mode, even when their name matches an
+ * allowlisted MCP server: an allowlisted custom server whose slug collides
+ * with a built-in mutating tool (`write`, `edit`, `delete`) must not be able
+ * to ride the MCP allowlist into `write_file` / `edit_file` / `delete_file`.
+ */
+const PLAN_MODE_MUTATING_ACP_TOOL_KINDS = new Set(['edit', 'delete', 'move']);
+
+/**
  * True when an ACP permission `toolCall` belongs to one of the allowlisted MCP
- * servers, matching the tool-naming patterns `agy` may expose:
- * `mcp_<server>_*` (ACP prefix), `mcp_am_<server>_*` (legacy fallback plugin
- * prefix), `mcp__<server>__*` (claude-style), `<server>/*`, `<server>_*`, or
- * the bare server name. Checks `toolCall.toolName`, `toolCall.name`, and
- * `toolCall.title` so any of the shapes agy emits can match.
+ * servers, matching only the namespaced tool-identifier patterns `agy` emits:
+ * `mcp_<server>_*` (ACP native prefix), `mcp_am_<server>_*` (legacy fallback
+ * plugin prefix), `mcp__<server>__*` (claude-style), or `<server>/*`
+ * (slash-namespaced). Checks `toolCall.toolName` and `toolCall.name` only —
+ * never `toolCall.title`, which is free-form display text that can equal a
+ * built-in tool name or server slug. Bare `<server>` and `<server>_*`
+ * matches are deliberately rejected: without a namespace separator they let a
+ * server slug like `write` auto-approve built-in `write_file` calls.
+ * Mutating tool kinds (`edit` / `delete` / `move`) are never allowed through
+ * this path (see `PLAN_MODE_MUTATING_ACP_TOOL_KINDS`).
  */
 export function isAllowedPlanModeMcpTool(
   toolCallRec: JsonRecord | null | undefined,
@@ -304,10 +329,13 @@ export function isAllowedPlanModeMcpTool(
   if (!toolCallRec || !allowedMcpServers || allowedMcpServers.length === 0) {
     return false;
   }
+  const kind = asString(toolCallRec.kind)?.trim().toLowerCase();
+  if (kind && PLAN_MODE_MUTATING_ACP_TOOL_KINDS.has(kind)) {
+    return false;
+  }
   const candidates = [
     asNonEmptyString(toolCallRec.toolName),
     asNonEmptyString(toolCallRec.name),
-    asNonEmptyString(toolCallRec.title),
   ].filter((value): value is string => Boolean(value));
   if (candidates.length === 0) {
     return false;
@@ -316,13 +344,11 @@ export function isAllowedPlanModeMcpTool(
     const trimmedServer = server.trim();
     if (!trimmedServer) continue;
     for (const candidate of candidates) {
-      if (candidate === trimmedServer) return true;
       const prefixes = [
         `mcp_${trimmedServer}_`,
         `mcp_am_${trimmedServer}_`,
         `mcp__${trimmedServer}__`,
         `${trimmedServer}/`,
-        `${trimmedServer}_`,
       ];
       if (prefixes.some((prefix) => candidate.startsWith(prefix))) {
         return true;
@@ -708,6 +734,7 @@ export async function executeAgyAcpTurn(
     allowedPlanModeMcpServers,
     createMcpHeaderFile,
     onWarning,
+    platform,
   } = options;
 
   let capturedStdout = '';
@@ -1162,39 +1189,62 @@ export async function executeAgyAcpTurn(
 
     const acpMcpServers: AgyAcpMcpServer[] = [];
     if (stagedMcpServers && Object.keys(stagedMcpServers).length > 0) {
-      if (!createMcpHeaderFile) {
-        onWarning?.(
-          'Staged MCP servers were not mounted: no header-file helper was provided for mcp-remote bridges',
-        );
-      } else {
-        const remoteNames = Object.entries(stagedMcpServers)
-          .filter(([name, spec]) => isRemoteMcpServerSpec(spec))
-          .map(([name]) => name);
-        const remoteHttpNames = Object.entries(stagedMcpServers)
-          .filter(
-            ([, spec]) => isRemoteMcpServerSpec(spec) && (spec.transport ?? 'http') !== 'sse',
-          )
-          .map(([name]) => name);
-        if (remoteHttpNames.length > 0 && !supportsHttp) {
-          onWarning?.(
-            `agy acp did not advertise MCP streamable-HTTP capability; falling back to the mcp-remote stdio bridge for remote MCP server(s): ${remoteHttpNames.join(', ')}`,
-          );
+      // Partition staged servers by what each one needs to mount. Only
+      // header-bearing remotes that must go through an `mcp-remote` stdio
+      // bridge require the header-file helper; stdio servers and native
+      // streamable-HTTP servers (headers travel over the JSON-RPC stdin pipe)
+      // mount regardless, so a missing helper must not drop them.
+      const mountable: Record<string, McpServerSpec> = {};
+      const skippedForHeaderFile: string[] = [];
+      const bridgedHttpNames: string[] = [];
+      for (const [name, spec] of Object.entries(stagedMcpServers)) {
+        if (!isRemoteMcpServerSpec(spec)) {
+          mountable[name] = spec;
+          continue;
         }
+        const isSse = spec.transport === 'sse';
+        const needsBridge = isSse || !supportsHttp;
+        if (!needsBridge) {
+          mountable[name] = spec;
+          continue;
+        }
+        if (!isSse) {
+          bridgedHttpNames.push(name);
+        }
+        const hasHeaders = Boolean(spec.headers && Object.keys(spec.headers).length > 0);
+        if (hasHeaders && !createMcpHeaderFile) {
+          skippedForHeaderFile.push(name);
+          continue;
+        }
+        mountable[name] = spec;
+      }
+      if (bridgedHttpNames.length > 0 && !supportsHttp) {
+        onWarning?.(
+          `agy acp did not advertise MCP streamable-HTTP capability; falling back to the mcp-remote stdio bridge for remote MCP server(s): ${bridgedHttpNames.join(', ')}`,
+        );
+      }
+      if (skippedForHeaderFile.length > 0) {
+        onWarning?.(
+          `Skipped MCP server(s) requiring an mcp-remote header-file bridge (no header-file helper was provided): ${skippedForHeaderFile.join(', ')}`,
+        );
+      }
+      if (Object.keys(mountable).length > 0) {
         try {
           const built = await buildAgyAcpMcpServers({
-            servers: stagedMcpServers,
+            servers: mountable,
             supportsHttp,
             createHeaderFile: createMcpHeaderFile,
+            platform,
           });
           acpMcpServers.push(...built);
+          if (built.length === 0) {
+            onWarning?.(
+              `No MCP servers could be mounted into the agy acp session (staged: ${Object.keys(mountable).join(', ')})`,
+            );
+          }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           onWarning?.(`Failed to build agy acp MCP server list (servers left unmounted): ${msg}`);
-        }
-        if (remoteNames.length > 0 && acpMcpServers.length === 0) {
-          onWarning?.(
-            `No MCP servers were mounted into the agy acp session (staged: ${remoteNames.join(', ')})`,
-          );
         }
       }
     }

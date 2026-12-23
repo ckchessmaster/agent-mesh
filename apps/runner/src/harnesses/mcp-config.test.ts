@@ -1233,4 +1233,37 @@ describe('agy ACP native MCP server conversion (buildAgyAcpMcpServers)', () => {
     });
     expect(servers).toEqual([]);
   });
+
+  it('bridges header-free remotes without a header-file helper but fails loudly for header-bearing ones', async () => {
+    // No createHeaderFile helper: a header-free SSE remote still bridges fine,
+    // but a header-bearing remote must reject instead of silently dropping the
+    // secret into argv.
+    const servers = await buildAgyAcpMcpServers({
+      servers: { 'plain-sse': { url: 'https://mcp.example.com/sse', transport: 'sse' } },
+      supportsHttp: false,
+      platform: 'linux',
+    });
+    expect(servers).toEqual([
+      {
+        name: 'plain-sse',
+        command: 'npx',
+        args: ['-y', 'mcp-remote@latest', 'https://mcp.example.com/sse'],
+        env: [],
+      },
+    ]);
+
+    await expect(
+      buildAgyAcpMcpServers({
+        servers: {
+          'homelab-manager': {
+            url: 'https://mcp.example.com/mcp',
+            transport: 'http',
+            headers: { 'X-ControlPlane-Key': 'secret-pat' },
+          },
+        },
+        supportsHttp: false,
+        platform: 'linux',
+      }),
+    ).rejects.toThrow(/header-file helper/i);
+  });
 });

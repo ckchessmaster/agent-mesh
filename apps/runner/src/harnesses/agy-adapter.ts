@@ -751,6 +751,7 @@ export class AgyHarnessAdapter implements CliHarnessAdapter {
           allowedPlanModeMcpServers: getPlanModeAllowedMcpServers(ctx.mcpConfig),
           createMcpHeaderFile: ctx.mcpConfig?.createHeaderFile,
           onWarning: ctx.onWarning,
+          platform: ctx.platform,
         });
       } catch (err) {
         if (!(err instanceof AcpNotSupportedError) || ctx.signal.aborted) {
