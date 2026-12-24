@@ -203,6 +203,143 @@ function extractScopes(payload: JWTPayload): string[] | undefined {
   return undefined;
 }
 
+export function extractGroupAndRoleClaims(payload: Record<string, unknown> | undefined): string[] {
+  if (!payload) return [];
+  const seen = new Set<string>();
+  for (const key of ['groups', 'roles'] as const) {
+    const raw = payload[key];
+    if (!Array.isArray(raw)) continue;
+    for (const item of raw) {
+      if (typeof item === 'string') {
+        const trimmed = item.trim();
+        if (trimmed) seen.add(trimmed);
+      }
+    }
+  }
+  return Array.from(seen);
+}
+
+export interface OidcTokenVerifierConfig {
+  issuer: string;
+  audience?: string;
+  jwksUri?: string;
+  allowedGroups?: string[];
+  allowedEmails?: string[];
+  /** When true, email allowlist checks also require `email_verified === true`. */
+  requireEmailVerified?: boolean;
+}
+
+export interface CreateOidcTokenVerifierOptions {
+  /** Optional custom JWKS resolver (useful for unit tests or custom key sets). */
+  jwks?: JWTVerifyGetKey;
+  /** Optional custom fetch implementation for OIDC discovery. */
+  fetchFn?: typeof fetch;
+}
+
+export type OidcTokenVerificationResult =
+  | { ok: true; user: AuthenticatedUser }
+  | { ok: false; reason: 'invalid' | 'forbidden'; message: string };
+
+export interface OidcTokenVerifier {
+  verify(token: string): Promise<OidcTokenVerificationResult>;
+}
+
+/**
+ * Creates a standalone OIDC JWT verifier with its own JWKS cache, issuer,
+ * audience, and allowlist rules. Used both by the Web UI verifier and by the
+ * dedicated `/mcp` OAuth verifier so their trust roots never mingle.
+ */
+export function createOidcTokenVerifier(
+  config: OidcTokenVerifierConfig,
+  options: CreateOidcTokenVerifierOptions = {},
+): OidcTokenVerifier {
+  const issuer = config.issuer;
+  const audience = config.audience;
+  const jwksUri = config.jwksUri;
+  const allowedGroups = config.allowedGroups;
+  const allowedEmails = config.allowedEmails?.map((e) => e.toLowerCase());
+  const requireEmailVerified = config.requireEmailVerified ?? false;
+  const fetchFn = options.fetchFn ?? fetch;
+
+  let jwksPromise: Promise<JWTVerifyGetKey> | null = options.jwks
+    ? Promise.resolve(options.jwks)
+    : null;
+
+  const getJwks = async (): Promise<JWTVerifyGetKey> => {
+    if (!jwksPromise) {
+      jwksPromise = resolveOidcJwks(issuer, jwksUri, fetchFn).catch((err) => {
+        jwksPromise = null;
+        throw err;
+      });
+    }
+    return jwksPromise;
+  };
+
+  const verify = async (token: string): Promise<OidcTokenVerificationResult> => {
+    let payload: JWTPayload;
+    try {
+      const jwks = await getJwks();
+      const verifyOptions: Parameters<typeof jwtVerify>[2] = {
+        issuer,
+        ...(audience ? { audience } : {}),
+      };
+      ({ payload } = await jwtVerify(token, jwks, verifyOptions));
+    } catch {
+      return { ok: false, reason: 'invalid', message: 'Invalid or expired OAuth token.' };
+    }
+
+    if (allowedEmails && allowedEmails.length > 0) {
+      const email =
+        typeof payload['email'] === 'string' ? payload['email'].toLowerCase() : null;
+      if (requireEmailVerified && payload['email_verified'] !== true) {
+        return {
+          ok: false,
+          reason: 'forbidden',
+          message: 'Authenticated email address must be verified.',
+        };
+      }
+      if (!email || !allowedEmails.includes(email)) {
+        return {
+          ok: false,
+          reason: 'forbidden',
+          message: 'Authenticated user is not allowed to access this resource.',
+        };
+      }
+    }
+
+    if (allowedGroups && allowedGroups.length > 0) {
+      const groups = extractGroupAndRoleClaims(payload as Record<string, unknown>);
+      if (!groups.some((g) => allowedGroups.includes(g))) {
+        return {
+          ok: false,
+          reason: 'forbidden',
+          message: 'Authenticated user is not in an allowed group.',
+        };
+      }
+    }
+
+    const subject = typeof payload.sub === 'string' && payload.sub.length > 0 ? payload.sub : 'oidc-user';
+    return {
+      ok: true,
+      user: {
+        subject,
+        authMethod: 'oidc_jwt',
+        email: typeof payload['email'] === 'string' ? payload['email'] : undefined,
+        name:
+          typeof payload['name'] === 'string'
+            ? payload['name']
+            : typeof payload['preferred_username'] === 'string'
+              ? payload['preferred_username']
+              : undefined,
+        scopes: extractScopes(payload),
+        claims: payload as Record<string, unknown>,
+      },
+    };
+  };
+
+  return { verify };
+}
+
 async function resolveOidcJwks(
   issuer: string,
   explicitJwksUri: string | undefined,
@@ -257,22 +394,22 @@ export function createAuthVerifier(
       pathname === NPX_SKILL_INSTALL_WS_PATH);
   const fetchFn = options.fetchFn ?? fetch;
 
-  let jwksPromise: Promise<JWTVerifyGetKey> | null = options.jwks
-    ? Promise.resolve(options.jwks)
+  const oidcVerifier = oidcIssuer
+    ? createOidcTokenVerifier(
+        {
+          issuer: oidcIssuer,
+          audience: oidcAudience,
+          jwksUri: oidcJwksUri,
+          allowedGroups: oidcAllowedGroups,
+          allowedEmails: oidcAllowedEmails,
+          requireEmailVerified: false,
+        },
+        {
+          jwks: options.jwks,
+          fetchFn,
+        },
+      )
     : null;
-
-  const getJwks = async (): Promise<JWTVerifyGetKey> => {
-    if (!oidcIssuer) {
-      throw new Error('OIDC is not configured');
-    }
-    if (!jwksPromise) {
-      jwksPromise = resolveOidcJwks(oidcIssuer, oidcJwksUri, fetchFn).catch((err) => {
-        jwksPromise = null;
-        throw err;
-      });
-    }
-    return jwksPromise;
-  };
 
   const verifyStaticKey = (candidate: string): AuthenticatedUser | null => {
     if (!staticApiKey) return null;
@@ -314,46 +451,9 @@ export function createAuthVerifier(
   };
 
   const verifyOidcJwt = async (token: string): Promise<AuthenticatedUser | null> => {
-    if (!oidcIssuer) return null;
-    try {
-      const jwks = await getJwks();
-      const verifyOptions: Parameters<typeof jwtVerify>[2] = {
-        issuer: oidcIssuer,
-        ...(oidcAudience ? { audience: oidcAudience } : {}),
-      };
-      const { payload } = await jwtVerify(token, jwks, verifyOptions);
-      if (oidcAllowedEmails && oidcAllowedEmails.length > 0) {
-        const email =
-          typeof payload['email'] === 'string' ? payload['email'].toLowerCase() : null;
-        if (!email || !oidcAllowedEmails.includes(email)) {
-          return null;
-        }
-      }
-      if (oidcAllowedGroups && oidcAllowedGroups.length > 0) {
-        const groups = Array.isArray(payload['groups'])
-          ? payload['groups'].filter((g): g is string => typeof g === 'string')
-          : [];
-        if (!groups.some((g) => oidcAllowedGroups.includes(g))) {
-          return null;
-        }
-      }
-      const subject = typeof payload.sub === 'string' && payload.sub.length > 0 ? payload.sub : 'oidc-user';
-      return {
-        subject,
-        authMethod: 'oidc_jwt',
-        email: typeof payload['email'] === 'string' ? payload['email'] : undefined,
-        name:
-          typeof payload['name'] === 'string'
-            ? payload['name']
-            : typeof payload['preferred_username'] === 'string'
-              ? payload['preferred_username']
-              : undefined,
-        scopes: extractScopes(payload),
-        claims: payload as Record<string, unknown>,
-      };
-    } catch {
-      return null;
-    }
+    if (!oidcVerifier) return null;
+    const result = await oidcVerifier.verify(token);
+    return result.ok ? result.user : null;
   };
 
   const verifyToken = async (token: string): Promise<AuthenticatedUser | null> => {

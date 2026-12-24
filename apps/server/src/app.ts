@@ -104,7 +104,14 @@ import {
   InMemoryRunnerSettingsStore,
   type RunnerSettingsStore,
 } from './runner/runner-settings-store.js';
-import { createAuthVerifier, registerAuthHook, DEFAULT_PUBLIC_PATHS } from './security/auth.js';
+import {
+  createAuthVerifier,
+  createOidcTokenVerifier,
+  registerAuthHook,
+  DEFAULT_PUBLIC_PATHS,
+  type CreateOidcTokenVerifierOptions,
+  type OidcTokenVerifier,
+} from './security/auth.js';
 import { deriveSubkey } from './security/crypto.js';
 import { RateLimiter } from './security/rate-limiter.js';
 import {
@@ -167,7 +174,11 @@ import {
   type McpKeyStore,
 } from './security/mcp-key-store.js';
 import { registerMcpKeyRoutes } from './routes/mcp-keys.js';
-import { MCP_ENDPOINT_PATH, registerMcpEndpointRoutes } from './routes/mcp-endpoint.js';
+import {
+  MCP_ENDPOINT_PATH,
+  MCP_PROTECTED_RESOURCE_METADATA_PATH,
+  registerMcpEndpointRoutes,
+} from './routes/mcp-endpoint.js';
 
 export interface AppContext {
   config: AppConfig;
@@ -223,6 +234,8 @@ export interface AppDependencies {
   pushSubscriptionStore?: PushSubscriptionStore;
   webPushService?: WebPushService;
   authVerifier?: AuthVerifier;
+  mcpOAuthVerifier?: OidcTokenVerifier;
+  mcpOAuthOptions?: CreateOidcTokenVerifierOptions;
   authOptions?: CreateAuthVerifierOptions;
   apiKeyStore?: ApiKeyStore;
   mcpKeyStore?: McpKeyStore;
@@ -387,8 +400,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
           ...(deps.authOptions?.publicPathPrefixes ?? DEFAULT_PUBLIC_PATHS),
           RUNNER_MEMORY_PUBLIC_PATH,
           // Inbound MCP endpoint: bypasses the global hook; the /mcp route
-          // plugin authenticates exclusively against `amm_...` MCP keys.
+          // plugin authenticates against `amm_...` MCP keys or dedicated MCP OAuth JWTs.
           MCP_ENDPOINT_PATH,
+          // RFC 9728 Protected Resource Metadata discovery for OAuth MCP clients.
+          MCP_PROTECTED_RESOURCE_METADATA_PATH,
           // Strata inference proxy: guarded by scoped HMAC proxy tokens.
           RUNNER_STRATA_PROXY_PUBLIC_PATH,
           // Runner startup telemetry: guarded directly by RUNNER_SHARED_SECRET / RUNNER_TOKENS.
@@ -849,7 +864,23 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     mcpKeyStore,
   });
   // Inbound stateless Streamable HTTP MCP endpoint. Public path for the global
-  // auth hook; the plugin authenticates exclusively against `amm_...` keys.
+  // auth hook; authenticates against `amm_...` keys and (when enabled) a
+  // dedicated MCP OAuth2/OpenID provider with separate issuer/audience.
+  const mcpOAuthVerifier =
+    config.mcpOAuthEnabled && config.mcpOAuthIssuer
+      ? (deps.mcpOAuthVerifier ??
+        createOidcTokenVerifier(
+          {
+            issuer: config.mcpOAuthIssuer,
+            audience: config.mcpOAuthAudience,
+            jwksUri: config.mcpOAuthJwksUri,
+            allowedGroups: config.mcpOAuthAllowedGroups,
+            allowedEmails: config.mcpOAuthAllowedEmails,
+            requireEmailVerified: true,
+          },
+          deps.mcpOAuthOptions,
+        ))
+      : undefined;
   registerMcpEndpointRoutes(app, {
     mcpKeyStore,
     memoryStore,
@@ -870,6 +901,20 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       ipRateLimitMax: config.mcpIpRateLimitMax,
       authFailRateLimitMax: config.mcpAuthFailRateLimitMax,
     },
+    ...(mcpOAuthVerifier && config.mcpOAuthIssuer
+      ? {
+          oauth: {
+            enabled: true,
+            issuer: config.mcpOAuthIssuer,
+            resourceUrl: config.mcpOAuthResourceUrl,
+            verifier: mcpOAuthVerifier,
+            defaultScopes: config.mcpOAuthDefaultScopes,
+            readOnlyGroups: config.mcpOAuthReadOnlyGroups,
+            agentGroups: config.mcpOAuthAgentGroups,
+            adminGroups: config.mcpOAuthAdminGroups,
+          },
+        }
+      : {}),
   });
   // OpenAI-compatible external API for on-prem Strata providers. Authenticated
   // by the global auth hook (external `am_...` keys, STATIC_API_KEY, or OIDC).

@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, describe, expect, it } from 'vitest';
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { MCP_KEY_PRESET_SCOPES, MCP_KEY_SCOPES } from '@agentmesh/shared';
@@ -824,5 +825,318 @@ describe('inbound MCP endpoint (POST /mcp)', () => {
     expect(f2.statusCode).toBe(401);
     expect(f3.statusCode).toBe(429);
     expect(verifyCalls).toBe(2);
+  });
+});
+
+describe('dedicated OAuth 2.1 support on /mcp', () => {
+  const apps: FastifyInstance[] = [];
+  const WEB_ISSUER = 'https://auth.example.com/application/o/agent-mesh/';
+  const WEB_AUDIENCE = 'web-client-id';
+  const MCP_ISSUER = 'https://auth.example.com/application/o/agent-mesh-mcp/';
+  const MCP_AUDIENCE = 'mcp-client-id';
+
+  let webPriv: Awaited<ReturnType<typeof generateKeyPair>>['privateKey'];
+  let webJwks: ReturnType<typeof createLocalJWKSet>;
+  let mcpPriv: Awaited<ReturnType<typeof generateKeyPair>>['privateKey'];
+  let mcpJwks: ReturnType<typeof createLocalJWKSet>;
+
+  beforeAll(async () => {
+    const webPair = await generateKeyPair('RS256');
+    webPriv = webPair.privateKey;
+    const webPub = await exportJWK(webPair.publicKey);
+    webPub.kid = 'web-key-1';
+    webPub.alg = 'RS256';
+    webPub.use = 'sig';
+    webJwks = createLocalJWKSet({ keys: [webPub] });
+
+    const mcpPair = await generateKeyPair('RS256');
+    mcpPriv = mcpPair.privateKey;
+    const mcpPub = await exportJWK(mcpPair.publicKey);
+    mcpPub.kid = 'mcp-key-1';
+    mcpPub.alg = 'RS256';
+    mcpPub.use = 'sig';
+    mcpJwks = createLocalJWKSet({ keys: [mcpPub] });
+  });
+
+  afterEach(async () => {
+    while (apps.length > 0) {
+      const app = apps.pop();
+      if (app) await app.close();
+    }
+  });
+
+  async function signJwt(
+    privateKey: Awaited<ReturnType<typeof generateKeyPair>>['privateKey'],
+    kid: string,
+    issuer: string,
+    audience: string,
+    claims: Record<string, unknown> = {},
+  ): Promise<string> {
+    return new SignJWT(claims)
+      .setProtectedHeader({ alg: 'RS256', kid })
+      .setIssuer(issuer)
+      .setAudience(audience)
+      .setSubject(typeof claims['sub'] === 'string' ? claims['sub'] : 'user-1')
+      .setIssuedAt()
+      .setExpirationTime('1h')
+      .sign(privateKey);
+  }
+
+  async function buildOAuthApp(overrides: Partial<NodeJS.ProcessEnv> = {}) {
+    const config = createTestConfig({
+      OIDC_ISSUER: WEB_ISSUER,
+      OIDC_CLIENT_ID: WEB_AUDIENCE,
+      MCP_OAUTH_ENABLED: 'true',
+      MCP_OAUTH_ISSUER: MCP_ISSUER,
+      MCP_OAUTH_AUDIENCE: MCP_AUDIENCE,
+      MCP_OAUTH_RESOURCE_URL: 'https://mcp.example.com/mcp',
+      ...overrides,
+    });
+    const app = await buildApp({
+      config,
+      authOptions: { jwks: webJwks },
+      mcpOAuthOptions: { jwks: mcpJwks },
+    });
+    apps.push(app);
+    return app;
+  }
+
+  it('validates dedicated MCP OAuth config and rejects reusing the Web UI provider', () => {
+    expect(() =>
+      createTestConfig({
+        MCP_OAUTH_ENABLED: 'true',
+        MCP_OAUTH_AUDIENCE: MCP_AUDIENCE,
+      }),
+    ).toThrow(/MCP_OAUTH_ISSUER/);
+
+    expect(() =>
+      createTestConfig({
+        MCP_OAUTH_ENABLED: 'true',
+        MCP_OAUTH_ISSUER: MCP_ISSUER,
+      }),
+    ).toThrow(/MCP_OAUTH_AUDIENCE/);
+
+    expect(() =>
+      createTestConfig({
+        OIDC_ISSUER: WEB_ISSUER,
+        OIDC_CLIENT_ID: WEB_AUDIENCE,
+        MCP_OAUTH_ENABLED: 'true',
+        MCP_OAUTH_ISSUER: WEB_ISSUER.replace(/\/$/, ''),
+        MCP_OAUTH_AUDIENCE: WEB_AUDIENCE,
+      }),
+    ).toThrow(/must differ from the Web UI OIDC provider/);
+
+    expect(() =>
+      createTestConfig({
+        OIDC_ISSUER: WEB_ISSUER,
+        MCP_OAUTH_ENABLED: 'true',
+        MCP_OAUTH_ISSUER: WEB_ISSUER.replace(/\/$/, ''),
+        MCP_OAUTH_AUDIENCE: MCP_AUDIENCE,
+      }),
+    ).toThrow(/OIDC_AUDIENCE or OIDC_CLIENT_ID must be configured/);
+
+    const presetCfg = createTestConfig({ MCP_OAUTH_DEFAULT_SCOPES: 'agent' });
+    expect(presetCfg.mcpOAuthDefaultScopes).toEqual([...MCP_KEY_PRESET_SCOPES.agent]);
+
+    const csvCfg = createTestConfig({
+      MCP_OAUTH_DEFAULT_SCOPES: 'memories:read, sessions:read, memories:read',
+    });
+    expect(csvCfg.mcpOAuthDefaultScopes).toEqual(['memories:read', 'sessions:read']);
+
+    expect(() => createTestConfig({ MCP_OAUTH_DEFAULT_SCOPES: 'memories:nuke' })).toThrow(
+      /Invalid MCP_OAUTH_DEFAULT_SCOPES/,
+    );
+  });
+
+  it('serves RFC 9728 metadata when enabled, returns 404 when disabled, and advertises resource_metadata on 401', async () => {
+    const disabledApp = await buildApp({ config: createTestConfig() });
+    apps.push(disabledApp);
+    const off1 = await disabledApp.inject({
+      method: 'GET',
+      url: '/.well-known/oauth-protected-resource',
+    });
+    const off2 = await disabledApp.inject({
+      method: 'GET',
+      url: '/.well-known/oauth-protected-resource/mcp',
+    });
+    expect(off1.statusCode).toBe(404);
+    expect(off2.statusCode).toBe(404);
+
+    const enabledApp = await buildOAuthApp();
+    for (const url of [
+      '/.well-known/oauth-protected-resource',
+      '/.well-known/oauth-protected-resource/mcp',
+    ]) {
+      const res = await enabledApp.inject({ method: 'GET', url });
+      expect(res.statusCode).toBe(200);
+      expect(res.headers['cache-control']).toBe('public, max-age=300');
+      expect(res.json()).toEqual({
+        resource: 'https://mcp.example.com/mcp',
+        authorization_servers: [MCP_ISSUER],
+        scopes_supported: [...MCP_KEY_SCOPES],
+        bearer_methods_supported: ['header'],
+      });
+    }
+
+    const challenge = await enabledApp.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { host: 'evil.example.net' },
+      payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
+    });
+    expect(challenge.statusCode).toBe(401);
+    expect(challenge.headers['www-authenticate']).toContain(
+      'resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"',
+    );
+  });
+
+  it('enforces hard cross-token isolation between Web UI JWTs, MCP JWTs, and prefixed keys', async () => {
+    const app = await buildOAuthApp();
+    const webToken = await signJwt(webPriv, 'web-key-1', WEB_ISSUER, WEB_AUDIENCE, {
+      email: 'alice@example.com',
+      email_verified: true,
+    });
+    const mcpToken = await signJwt(mcpPriv, 'mcp-key-1', MCP_ISSUER, MCP_AUDIENCE, {
+      email: 'alice@example.com',
+      email_verified: true,
+    });
+
+    // Web UI JWT works on /api/repos, rejected on /mcp.
+    const webOnApi = await app.inject({
+      method: 'GET',
+      url: '/api/repos',
+      headers: { authorization: `Bearer ${webToken}` },
+    });
+    expect(webOnApi.statusCode).toBe(200);
+
+    const webOnMcp = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${webToken}` },
+      payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
+    });
+    expect(webOnMcp.statusCode).toBe(401);
+
+    // MCP JWT works on /mcp, rejected on /api/repos.
+    const mcpOnMcp = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${mcpToken}` },
+      payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
+    });
+    expect(mcpOnMcp.statusCode).toBe(200);
+
+    const mcpOnApi = await app.inject({
+      method: 'GET',
+      url: '/api/repos',
+      headers: { authorization: `Bearer ${mcpToken}` },
+    });
+    expect(mcpOnApi.statusCode).toBe(401);
+
+    // am_... and amr_... tokens remain rejected even when OAuth is enabled.
+    for (const bad of ['am_fake_inference_key', 'amr_fake_runner_token']) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { authorization: `Bearer ${bad}` },
+        payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
+      });
+      expect(res.statusCode).toBe(401);
+    }
+
+    // Existing amm_... keys continue working alongside OAuth.
+    const keyRes = await app.inject({
+      method: 'POST',
+      url: '/api/mcp-keys',
+      headers: { authorization: 'Bearer test-api-key' },
+      payload: { name: 'Legacy Key', scopes: ['memories:read'] },
+    });
+    const ammKey = (keyRes.json() as { key: string }).key;
+    const ammOnMcp = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${ammKey}` },
+      payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+    });
+    expect(ammOnMcp.statusCode).toBe(200);
+  });
+
+  it('maps Authentik groups and roles to MCP presets (default read_only, agent, full, union)', async () => {
+    const app = await buildOAuthApp({
+      MCP_OAUTH_DEFAULT_SCOPES: 'read_only',
+      MCP_OAUTH_READ_ONLY_GROUPS: 'mcp-ro',
+      MCP_OAUTH_AGENT_GROUPS: 'mcp-agent',
+      MCP_OAUTH_ADMIN_GROUPS: 'mcp-admin',
+    });
+
+    const listTools = async (claims: Record<string, unknown>) => {
+      const token = await signJwt(mcpPriv, 'mcp-key-1', MCP_ISSUER, MCP_AUDIENCE, claims);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { authorization: `Bearer ${token}` },
+        payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+      });
+      expect(res.statusCode).toBe(200);
+      return ((res.json() as JsonRpcResponse).result?.tools ?? []).map((t) => t.name);
+    };
+
+    const defaultTools = await listTools({ sub: 'u-default' });
+    expect(defaultTools).toContain('memory_search');
+    expect(defaultTools).not.toContain('memory_save');
+    expect(defaultTools).not.toContain('mcp_server_create');
+
+    const agentTools = await listTools({ sub: 'u-agent', roles: ['mcp-agent'] });
+    expect(agentTools).toContain('memory_save');
+    expect(agentTools).not.toContain('mcp_server_create');
+
+    const adminTools = await listTools({ sub: 'u-admin', groups: ['mcp-ro', 'mcp-admin'] });
+    expect(adminTools).toContain('memory_save');
+    expect(adminTools).toContain('mcp_server_create');
+  });
+
+  it('returns 403 for unverified emails and disallowed groups without triggering auth-fail lockout', async () => {
+    const app = await buildOAuthApp({
+      MCP_OAUTH_ALLOWED_EMAILS: 'alice@example.com',
+      MCP_OAUTH_ALLOWED_GROUPS: 'allowed-group',
+      MCP_AUTH_FAIL_RATE_LIMIT_MAX: '2',
+    });
+
+    const unverified = await signJwt(mcpPriv, 'mcp-key-1', MCP_ISSUER, MCP_AUDIENCE, {
+      email: 'alice@example.com',
+      email_verified: false,
+      groups: ['allowed-group'],
+    });
+    const wrongGroup = await signJwt(mcpPriv, 'mcp-key-1', MCP_ISSUER, MCP_AUDIENCE, {
+      email: 'alice@example.com',
+      email_verified: true,
+      groups: ['other-group'],
+    });
+    const valid = await signJwt(mcpPriv, 'mcp-key-1', MCP_ISSUER, MCP_AUDIENCE, {
+      email: 'alice@example.com',
+      email_verified: true,
+      groups: ['allowed-group'],
+    });
+
+    // Repeated 403 denials must NOT exhaust authFailLimiter (max 2).
+    for (const token of [unverified, wrongGroup, unverified]) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/mcp',
+        remoteAddress: '198.51.100.77',
+        headers: { authorization: `Bearer ${token}` },
+        payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
+      });
+      expect(res.statusCode).toBe(403);
+    }
+
+    const ok = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      remoteAddress: '198.51.100.77',
+      headers: { authorization: `Bearer ${valid}` },
+      payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
+    });
+    expect(ok.statusCode).toBe(200);
   });
 });
