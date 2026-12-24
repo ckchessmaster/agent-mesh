@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { BookOpen, KeyRound, Puzzle } from 'lucide-react';
+import { BookOpen, KeyRound, Puzzle, ShieldCheck } from 'lucide-react';
 import type { ProjectDto, SkillInfo, SkillsListResponse } from '../api/types';
 import { McpKeysPanel } from './McpKeysPanel';
+import { McpOAuthClientsPanel } from './McpOAuthClientsPanel';
 import { McpServersView } from './McpServersView';
 import { SkillsView } from './SkillsView';
 
@@ -13,7 +14,7 @@ export interface SkillsAndMcpViewProps {
   onSkillsChanged?: () => void;
 }
 
-type SkillsMcpTab = 'skills' | 'mcp' | 'mcp-keys';
+type SkillsMcpTab = 'skills' | 'mcp' | 'mcp-keys' | 'oauth-clients';
 
 /**
  * Global "Skills & MCP" workspace: Skills and MCP Servers as separate tabs
@@ -32,6 +33,7 @@ export function SkillsAndMcpView({
     { id: 'skills', label: 'Skills', icon: BookOpen },
     { id: 'mcp', label: 'MCP Servers', icon: Puzzle },
     { id: 'mcp-keys', label: 'MCP Keys', icon: KeyRound },
+    { id: 'oauth-clients', label: 'OAuth Clients', icon: ShieldCheck },
   ];
 
   return (
@@ -69,8 +71,10 @@ export function SkillsAndMcpView({
           />
         ) : tab === 'mcp' ? (
           <McpServersView projects={projects} />
-        ) : (
+        ) : tab === 'mcp-keys' ? (
           <McpKeysPanel projects={projects} />
+        ) : (
+          <McpOAuthClientsPanel projects={projects} />
         )}
       </div>
     </div>

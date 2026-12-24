@@ -221,6 +221,55 @@ export function parseGitHubOwnerRepo(cloneUrl: string): GitHubOwnerRepo {
   return { owner, repo };
 }
 
+const FAILURE_LOG_MARKER =
+  /(Failed Tests\b|\bFAIL\s+\S|AssertionError\b|TypeError\b|ReferenceError\b|SyntaxError\b|##\[error\]|Error:\s+ENOTEMPTY|\bERR_[A-Z_]+\b|Process completed with exit code [1-9])/;
+
+function extractFailureLogExcerpt(text: string, maxBytes: number): string {
+  const fullBuf = Buffer.from(text, 'utf8');
+  if (fullBuf.byteLength <= maxBytes) {
+    return text;
+  }
+
+  const lines = text.split('\n');
+  const ranges: Array<[number, number]> = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!FAILURE_LOG_MARKER.test(lines[i]!)) continue;
+    const start = Math.max(0, i - 2);
+    const end = Math.min(lines.length - 1, i + 8);
+    const prev = ranges[ranges.length - 1];
+    if (prev && start <= prev[1] + 1) {
+      prev[1] = Math.max(prev[1], end);
+    } else {
+      ranges.push([start, end]);
+    }
+  }
+
+  if (ranges.length === 0) {
+    return tailUtf8Bytes(text, maxBytes);
+  }
+
+  const failureChunks = ranges.map(([start, end]) => lines.slice(start, end + 1).join('\n'));
+  const failureHeader = '...[extracted failure excerpts]...\n';
+  const tailBudget = Math.floor(maxBytes * 0.35);
+  const failureBudget = Math.max(0, maxBytes - tailBudget - Buffer.byteLength('\n\n', 'utf8'));
+  const rawFailureText = `${failureHeader}${failureChunks.join('\n...\n')}`;
+  const failureBuf = Buffer.from(rawFailureText, 'utf8');
+  const failurePart =
+    failureBuf.byteLength <= failureBudget
+      ? rawFailureText
+      : `${failureBuf.subarray(0, Math.max(0, failureBudget - 15)).toString('utf8')}\n...[truncated]`;
+
+  const remainingForTail = Math.max(
+    0,
+    maxBytes - Buffer.byteLength(failurePart, 'utf8') - Buffer.byteLength('\n\n', 'utf8'),
+  );
+  if (remainingForTail < 128) {
+    return failurePart;
+  }
+  const tailPart = tailUtf8Bytes(text, remainingForTail);
+  return `${failurePart}\n\n${tailPart}`;
+}
+
 function tailUtf8Bytes(text: string, maxBytes: number): string {
   const buf = Buffer.from(text, 'utf8');
   if (buf.byteLength <= maxBytes) {
@@ -468,7 +517,7 @@ export class GitHubClient {
       );
     }
 
-    return tailUtf8Bytes(text, maxBytes);
+    return extractFailureLogExcerpt(text, maxBytes);
   }
 
   /**

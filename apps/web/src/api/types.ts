@@ -46,6 +46,12 @@ import type {
   CreateCustomSkillInput,
   CreateMcpKeyInput,
   CreateMcpKeyResponse,
+  CreateMcpOAuthClientInput,
+  CreateMcpOAuthClientResponse,
+  AuthentikGroup,
+  McpOAuthClient,
+  McpOAuthClientsStatus,
+  UpdateMcpOAuthClientInput,
   CreateMcpServerInput,
   CreateMemoryInput,
   CreateRunnerTokenResponse,
@@ -217,6 +223,12 @@ export type {
   CreateCustomSkillInput,
   CreateMcpKeyInput,
   CreateMcpKeyResponse,
+  CreateMcpOAuthClientInput,
+  CreateMcpOAuthClientResponse,
+  AuthentikGroup,
+  McpOAuthClient,
+  McpOAuthClientsStatus,
+  UpdateMcpOAuthClientInput,
   CreateMcpServerInput,
   CreateMemoryInput,
   CreateRunnerTokenResponse,
@@ -310,6 +322,7 @@ export type ApiKeyDto = ApiKey;
 
 /** Inbound MCP key (`amm_...`) for the stateless Streamable HTTP `/mcp` endpoint. */
 export type McpKeyDto = McpKey;
+export type McpOAuthClientDto = McpOAuthClient;
 
 /** A Strata instance reported by a connected runner (fleet overview card). */
 export interface StrataInstanceDto extends RunnerStrataInstanceStatus {

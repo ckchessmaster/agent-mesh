@@ -1,5 +1,6 @@
 export * from './schemas/api-keys.js';
 export * from './schemas/mcp-keys.js';
+export * from './schemas/mcp-oauth-clients.js';
 export * from './schemas/domain.js';
 export * from './schemas/events.js';
 export * from './schemas/runner-rpc.js';

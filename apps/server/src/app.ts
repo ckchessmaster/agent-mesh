@@ -106,12 +106,17 @@ import {
 } from './runner/runner-settings-store.js';
 import {
   createAuthVerifier,
-  createOidcTokenVerifier,
   registerAuthHook,
   DEFAULT_PUBLIC_PATHS,
   type CreateOidcTokenVerifierOptions,
-  type OidcTokenVerifier,
 } from './security/auth.js';
+import { AuthentikAdminClient } from './security/authentik-admin.js';
+import {
+  DrizzleMcpOAuthClientStore,
+  InMemoryMcpOAuthClientStore,
+  type McpOAuthClientStore,
+} from './security/mcp-oauth-client-store.js';
+import { registerMcpOAuthClientRoutes } from './routes/mcp-oauth-clients.js';
 import { deriveSubkey } from './security/crypto.js';
 import { RateLimiter } from './security/rate-limiter.js';
 import {
@@ -193,6 +198,8 @@ export interface AppContext {
   authVerifier: AuthVerifier;
   apiKeyStore: ApiKeyStore;
   mcpKeyStore: McpKeyStore;
+  mcpOAuthClientStore: McpOAuthClientStore;
+  authentikAdmin: AuthentikAdminClient;
   companionStore: CliCompanionStore;
   providerStore: ProviderAccountStore;
   policyStore: RoutingPolicyStore;
@@ -234,11 +241,12 @@ export interface AppDependencies {
   pushSubscriptionStore?: PushSubscriptionStore;
   webPushService?: WebPushService;
   authVerifier?: AuthVerifier;
-  mcpOAuthVerifier?: OidcTokenVerifier;
   mcpOAuthOptions?: CreateOidcTokenVerifierOptions;
   authOptions?: CreateAuthVerifierOptions;
   apiKeyStore?: ApiKeyStore;
   mcpKeyStore?: McpKeyStore;
+  mcpOAuthClientStore?: McpOAuthClientStore;
+  authentikAdmin?: AuthentikAdminClient;
   companionStore?: CliCompanionStore;
   providerStore?: ProviderAccountStore;
   policyStore?: RoutingPolicyStore;
@@ -376,6 +384,27 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   const mcpKeyStore =
     deps.mcpKeyStore ??
     (deps.db ? new DrizzleMcpKeyStore(deps.db) : new InMemoryMcpKeyStore());
+
+  const webUiGuard = {
+    issuer: config.oidcIssuer,
+    audience: config.oidcAudience ?? config.oidcClientId,
+  };
+  const mcpOAuthClientStore =
+    deps.mcpOAuthClientStore ??
+    (deps.db
+      ? new DrizzleMcpOAuthClientStore(deps.db, webUiGuard)
+      : new InMemoryMcpOAuthClientStore(webUiGuard));
+
+  const authentikAdmin =
+    deps.authentikAdmin ??
+    new AuthentikAdminClient({
+      baseUrl: config.authentikBaseUrl,
+      apiToken: config.authentikApiToken,
+      authorizationFlowSlug: config.authentikAuthorizationFlowSlug,
+      invalidationFlowSlug: config.authentikInvalidationFlowSlug,
+      signingKeyName: config.authentikSigningKeyName,
+      propertyMappingNames: config.authentikPropertyMappingNames,
+    });
 
   const authVerifier =
     deps.authVerifier ??
@@ -712,6 +741,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     authVerifier,
     apiKeyStore,
     mcpKeyStore,
+    mcpOAuthClientStore,
+    authentikAdmin,
     companionStore,
     providerStore,
     policyStore,
@@ -863,24 +894,13 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   registerMcpKeyRoutes(app, {
     mcpKeyStore,
   });
+  registerMcpOAuthClientRoutes(app, {
+    mcpOAuthClientStore,
+    authentikAdmin,
+  });
   // Inbound stateless Streamable HTTP MCP endpoint. Public path for the global
-  // auth hook; authenticates against `amm_...` keys and (when enabled) a
-  // dedicated MCP OAuth2/OpenID provider with separate issuer/audience.
-  const mcpOAuthVerifier =
-    config.mcpOAuthEnabled && config.mcpOAuthIssuer
-      ? (deps.mcpOAuthVerifier ??
-        createOidcTokenVerifier(
-          {
-            issuer: config.mcpOAuthIssuer,
-            audience: config.mcpOAuthAudience,
-            jwksUri: config.mcpOAuthJwksUri,
-            allowedGroups: config.mcpOAuthAllowedGroups,
-            allowedEmails: config.mcpOAuthAllowedEmails,
-            requireEmailVerified: true,
-          },
-          deps.mcpOAuthOptions,
-        ))
-      : undefined;
+  // auth hook; authenticates against `amm_...` keys and DB-backed Authentik
+  // OAuth 2.1 MCP clients with separate issuer/audience from the Web UI.
   registerMcpEndpointRoutes(app, {
     mcpKeyStore,
     memoryStore,
@@ -901,20 +921,15 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       ipRateLimitMax: config.mcpIpRateLimitMax,
       authFailRateLimitMax: config.mcpAuthFailRateLimitMax,
     },
-    ...(mcpOAuthVerifier && config.mcpOAuthIssuer
-      ? {
-          oauth: {
-            enabled: true,
-            issuer: config.mcpOAuthIssuer,
-            resourceUrl: config.mcpOAuthResourceUrl,
-            verifier: mcpOAuthVerifier,
-            defaultScopes: config.mcpOAuthDefaultScopes,
-            readOnlyGroups: config.mcpOAuthReadOnlyGroups,
-            agentGroups: config.mcpOAuthAgentGroups,
-            adminGroups: config.mcpOAuthAdminGroups,
-          },
-        }
-      : {}),
+    oauth: {
+      clientStore: mcpOAuthClientStore,
+      authentikBaseUrl: config.authentikBaseUrl,
+      publicResourceUrl: config.mcpPublicResourceUrl,
+      webUiGuard,
+      allowedEmails: config.oidcAllowedEmails,
+      allowedGroups: config.oidcAllowedGroups,
+      verifierOptions: deps.mcpOAuthOptions,
+    },
   });
   // OpenAI-compatible external API for on-prem Strata providers. Authenticated
   // by the global auth hook (external `am_...` keys, STATIC_API_KEY, or OIDC).
