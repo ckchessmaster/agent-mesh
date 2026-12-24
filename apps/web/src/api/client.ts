@@ -1603,6 +1603,23 @@ export class ApiClient {
     return res.client;
   }
 
+  async getMcpOAuthClientSecret(
+    id: string,
+  ): Promise<{ clientId: string; clientSecret: string }> {
+    return this.request<{ clientId: string; clientSecret: string }>(
+      `/api/mcp-oauth-clients/${encodeURIComponent(id)}/secret`,
+    );
+  }
+
+  async regenerateMcpOAuthClientSecret(
+    id: string,
+  ): Promise<{ clientId: string; clientSecret: string }> {
+    return this.request<{ clientId: string; clientSecret: string }>(
+      `/api/mcp-oauth-clients/${encodeURIComponent(id)}/regenerate-secret`,
+      { method: 'POST' },
+    );
+  }
+
   async deleteMcpOAuthClient(id: string, options: { skipAuthentik?: boolean } = {}): Promise<void> {
     const query = options.skipAuthentik ? '?skipAuthentik=true' : '';
     await this.request<void>(`/api/mcp-oauth-clients/${encodeURIComponent(id)}${query}`, {

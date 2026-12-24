@@ -114,4 +114,33 @@ describe('AuthentikAdminClient', () => {
     ).rejects.toThrow(AuthentikAdminError);
     expect(deletedUrls).toEqual(['https://auth.example.com/api/v3/providers/oauth2/77/']);
   });
+
+  it('fetches existing client_secret and regenerates it via PATCH', async () => {
+    let patchedSecret: string | undefined;
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === 'https://auth.example.com/api/v3/providers/oauth2/42/' && method === 'GET') {
+        return jsonResponse({ pk: 42, client_secret: 'existing-secret' });
+      }
+      if (url === 'https://auth.example.com/api/v3/providers/oauth2/42/' && method === 'PATCH') {
+        const body = JSON.parse(String(init?.body)) as { client_secret?: string };
+        patchedSecret = body.client_secret;
+        return jsonResponse({ pk: 42, client_secret: patchedSecret });
+      }
+      return jsonResponse({}, 404);
+    }) as unknown as typeof fetch;
+
+    const client = new AuthentikAdminClient({
+      baseUrl: 'https://auth.example.com',
+      apiToken: 'ak-token',
+      fetchFn,
+    });
+
+    await expect(client.getOAuthClientSecret(42)).resolves.toBe('existing-secret');
+    const regenerated = await client.regenerateOAuthClientSecret(42);
+    expect(regenerated).toBe(patchedSecret);
+    expect(regenerated.length).toBeGreaterThanOrEqual(48);
+    expect(regenerated).not.toBe('existing-secret');
+  });
 });

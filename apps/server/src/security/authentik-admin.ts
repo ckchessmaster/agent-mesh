@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import type { AuthentikGroup } from '@agentmesh/shared';
 
 export interface AuthentikAdminConfig {
@@ -378,5 +379,38 @@ export class AuthentikAdminClient {
         allowNotFound: true,
       });
     }
+  }
+
+  /** Fetches the current client_secret live from Authentik without persisting it in AgentMesh. */
+  async getOAuthClientSecret(providerId: number): Promise<string> {
+    const provider = await this.request<{ client_secret?: string }>(
+      `/api/v3/providers/oauth2/${providerId}/`,
+    );
+    if (!provider || typeof provider.client_secret !== 'string' || !provider.client_secret) {
+      throw new AuthentikAdminError(
+        502,
+        'Authentik did not return a client_secret for this OAuth2 provider.',
+      );
+    }
+    return provider.client_secret;
+  }
+
+  /** Rotates the OAuth2 provider client_secret in Authentik and returns the new secret. */
+  async regenerateOAuthClientSecret(providerId: number): Promise<string> {
+    const newSecret = randomBytes(48).toString('base64url');
+    const provider = await this.request<{ client_secret?: string }>(
+      `/api/v3/providers/oauth2/${providerId}/`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ client_secret: newSecret }),
+      },
+    );
+    if (!provider || typeof provider.client_secret !== 'string' || !provider.client_secret) {
+      throw new AuthentikAdminError(
+        502,
+        'Authentik did not return the regenerated client_secret.',
+      );
+    }
+    return provider.client_secret;
   }
 }

@@ -180,6 +180,66 @@ export function registerMcpOAuthClientRoutes(
     }
   });
 
+  app.get<{ Params: { id: string } }>(
+    '/api/mcp-oauth-clients/:id/secret',
+    async (request, reply) => {
+      const existing = await mcpOAuthClientStore.getById(request.params.id);
+      if (!existing) {
+        return reply.code(404).send({ error: 'not_found', message: 'MCP OAuth client not found' });
+      }
+      if (existing.authentikProviderId === null) {
+        return reply.code(400).send({
+          error: 'validation_error',
+          message: 'This client is not linked to an Authentik OAuth2 provider.',
+        });
+      }
+      try {
+        const clientSecret = await authentikAdmin.getOAuthClientSecret(
+          existing.authentikProviderId,
+        );
+        return { clientId: existing.clientId, clientSecret };
+      } catch (err) {
+        if (err instanceof AuthentikAdminError) {
+          return reply.code(err.statusCode).send({
+            error: err.statusCode === 503 ? 'service_unavailable' : 'authentik_error',
+            message: err.message,
+          });
+        }
+        throw err;
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/mcp-oauth-clients/:id/regenerate-secret',
+    async (request, reply) => {
+      const existing = await mcpOAuthClientStore.getById(request.params.id);
+      if (!existing) {
+        return reply.code(404).send({ error: 'not_found', message: 'MCP OAuth client not found' });
+      }
+      if (existing.authentikProviderId === null) {
+        return reply.code(400).send({
+          error: 'validation_error',
+          message: 'This client is not linked to an Authentik OAuth2 provider.',
+        });
+      }
+      try {
+        const clientSecret = await authentikAdmin.regenerateOAuthClientSecret(
+          existing.authentikProviderId,
+        );
+        return { clientId: existing.clientId, clientSecret };
+      } catch (err) {
+        if (err instanceof AuthentikAdminError) {
+          return reply.code(err.statusCode).send({
+            error: err.statusCode === 503 ? 'service_unavailable' : 'authentik_error',
+            message: err.message,
+          });
+        }
+        throw err;
+      }
+    },
+  );
+
   app.delete<{ Params: { id: string }; Querystring: { skipAuthentik?: string } }>(
     '/api/mcp-oauth-clients/:id',
     async (request, reply) => {
