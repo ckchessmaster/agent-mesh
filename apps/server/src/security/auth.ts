@@ -43,6 +43,8 @@ export interface AuthConfigInput {
   oidcAudience?: string;
   oidcClientId?: string;
   oidcJwksUri?: string;
+  oidcAllowedGroups?: string[];
+  oidcAllowedEmails?: string[];
 }
 
 export interface CreateAuthVerifierOptions {
@@ -142,12 +144,16 @@ export function verifyRunnerAuth(
   options: {
     sharedSecret?: string;
     runnerTokens?: readonly RunnerTokenConfig[];
+    requireAuth?: boolean;
   },
 ): RunnerAuthResult {
   const tokens = (options.runnerTokens ?? []).filter((t) => t.token.length > 0);
   const sharedSecret = options.sharedSecret;
 
   if (!sharedSecret && tokens.length === 0) {
+    if (options.requireAuth) {
+      return { authenticated: false, authMethod: 'none', tokenId: null };
+    }
     return { authenticated: true, authMethod: 'none', tokenId: null };
   }
   if (!providedSecret) {
@@ -235,6 +241,8 @@ export function createAuthVerifier(
   const oidcAudience = config.oidcAudience ?? config.oidcClientId;
   const oidcClientId = config.oidcClientId;
   const oidcJwksUri = config.oidcJwksUri;
+  const oidcAllowedGroups = config.oidcAllowedGroups;
+  const oidcAllowedEmails = config.oidcAllowedEmails?.map((e) => e.toLowerCase());
 
   const isAuthEnabled = Boolean(staticApiKey || oidcIssuer);
   const isDevBypass = !isAuthEnabled;
@@ -314,6 +322,21 @@ export function createAuthVerifier(
         ...(oidcAudience ? { audience: oidcAudience } : {}),
       };
       const { payload } = await jwtVerify(token, jwks, verifyOptions);
+      if (oidcAllowedEmails && oidcAllowedEmails.length > 0) {
+        const email =
+          typeof payload['email'] === 'string' ? payload['email'].toLowerCase() : null;
+        if (!email || !oidcAllowedEmails.includes(email)) {
+          return null;
+        }
+      }
+      if (oidcAllowedGroups && oidcAllowedGroups.length > 0) {
+        const groups = Array.isArray(payload['groups'])
+          ? payload['groups'].filter((g): g is string => typeof g === 'string')
+          : [];
+        if (!groups.some((g) => oidcAllowedGroups.includes(g))) {
+          return null;
+        }
+      }
       const subject = typeof payload.sub === 'string' && payload.sub.length > 0 ? payload.sub : 'oidc-user';
       return {
         subject,
@@ -418,12 +441,23 @@ export function createAuthVerifier(
   };
 }
 
-export function registerAuthHook(app: FastifyInstance, verifier: AuthVerifier): void {
+export interface RegisterAuthHookOptions {
+  /** Optional IP failed-auth limiter applied before touching `apiKeyStore` / Postgres. */
+  authFailLimiter?: Pick<import('./rate-limiter.js').RateLimiter, 'check' | 'consume'>;
+}
+
+export function registerAuthHook(
+  app: FastifyInstance,
+  verifier: AuthVerifier,
+  options: RegisterAuthHookOptions = {},
+): void {
   if (verifier.isDevBypass) {
     app.log.warn(
       'Authentication dev bypass is ACTIVE (neither OIDC_ISSUER nor STATIC_API_KEY is configured). Do NOT expose this server to untrusted networks.',
     );
   }
+
+  const authFailLimiter = options.authFailLimiter;
 
   app.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
     if (request.method === 'OPTIONS') {
@@ -435,10 +469,31 @@ export function registerAuthHook(app: FastifyInstance, verifier: AuthVerifier): 
       return;
     }
 
+    if (authFailLimiter) {
+      const check = authFailLimiter.check(request.ip);
+      if (!check.allowed) {
+        reply.header('Retry-After', String(check.resetAfterSec));
+        if (isOpenAiApiPath(pathname)) {
+          return reply.code(429).send({
+            error: {
+              message: 'Too many failed authentication attempts. Please try again later.',
+              type: 'rate_limit_error',
+              code: 'rate_limit_exceeded',
+            },
+          });
+        }
+        return reply.code(429).send({
+          error: 'too_many_requests',
+          message: 'Too many failed authentication attempts. Please try again later.',
+        });
+      }
+    }
+
     const user = await verifier.verifyRequest(request);
     if (!user) {
+      authFailLimiter?.consume(request.ip);
       // OpenAI-compatible clients expect the `{"error": {...}}` envelope.
-      if (isOpenAiApiPath(getPathname(request.url))) {
+      if (isOpenAiApiPath(pathname)) {
         return reply.code(401).send({
           error: {
             message:

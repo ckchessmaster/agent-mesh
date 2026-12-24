@@ -175,6 +175,57 @@ type McpServerDbTransaction = Parameters<Parameters<Database['transaction']>[0]>
  * for a new entry). Shared by both stores so a rejected update can never
  * leave a server row or its encrypted entries half-updated.
  */
+function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Prevents silent secret exfiltration when an MCP server's destination target
+ * (`url` for remote servers, `command`/`args` for stdio servers) changes:
+ * callers must re-supply or remove any existing `isSecret: true` entries of
+ * the active kind so stored credentials are never redirected silently.
+ */
+export function assertTargetChangeSecretsHandled(
+  existing: Pick<McpServerRow, 'transport' | 'url' | 'command' | 'argsJson'>,
+  merged: Pick<MergedServerState, 'transport' | 'url' | 'command' | 'args'>,
+  existingEntries: ReadonlyArray<{ kind: McpServerEntryKind; key: string; isSecret: boolean }>,
+  envInput: UpdateMcpServerInput['env'],
+  headersInput: UpdateMcpServerInput['headers'],
+): void {
+  const urlChanged = isRemoteMcpTransport(merged.transport) && existing.url !== merged.url;
+  const commandChanged =
+    merged.transport === 'stdio' &&
+    (existing.command !== merged.command ||
+      !arraysEqual(existing.argsJson ?? [], merged.args));
+  if (!urlChanged && !commandChanged) return;
+
+  const activeKind: McpServerEntryKind = isRemoteMcpTransport(merged.transport) ? 'header' : 'env';
+  const secretKeys = existingEntries
+    .filter((e) => e.kind === activeKind && e.isSecret)
+    .map((e) => e.key);
+  if (secretKeys.length === 0) return;
+
+  const supplied = activeKind === 'header' ? headersInput : envInput;
+  if (supplied === undefined) {
+    throw new McpServerError(
+      'Changing the MCP server target (url or command/args) requires re-entering or removing existing secret entries.',
+    );
+  }
+  const secretKeySet = new Set(secretKeys);
+  for (const entry of supplied) {
+    const key = entry.key.trim();
+    if (secretKeySet.has(key) && entry.value === undefined) {
+      throw new McpServerError(
+        `Changing the MCP server target (url or command/args) requires re-entering or removing secret entry "${key}".`,
+      );
+    }
+  }
+}
+
 export function assertEntryUpdatesValid(
   existingEntries: ReadonlyArray<{ kind: McpServerEntryKind; key: string }>,
   envInput: UpdateMcpServerInput['env'],
@@ -446,15 +497,22 @@ export class DrizzleMcpServerStore implements McpServerStore {
     const transportChangedFamily = isRemoteMcpTransport(merged.transport) !==
       isRemoteMcpTransport(existing.transport);
 
-    // Validate entry updates against stored entries BEFORE mutating anything:
-    // a rejected update must not partially apply (server row changed while
-    // encrypted entries fail to insert, or deletions run before inserts fail).
-    if (input.env !== undefined || input.headers !== undefined) {
+    // Validate target-change secret policy and entry updates BEFORE mutating
+    // anything: a rejected update must not partially apply or redirect secrets.
+    const urlChanged = isRemoteMcpTransport(merged.transport) && existing.url !== merged.url;
+    const commandChanged =
+      merged.transport === 'stdio' &&
+      (existing.command !== merged.command ||
+        !arraysEqual(existing.argsJson ?? [], merged.args));
+    if (input.env !== undefined || input.headers !== undefined || urlChanged || commandChanged) {
       const existingEntries = await this.db
         .select()
         .from(mcpServerEntries)
         .where(eq(mcpServerEntries.serverId, id));
-      assertEntryUpdatesValid(existingEntries, input.env, input.headers);
+      assertTargetChangeSecretsHandled(existing, merged, existingEntries, input.env, input.headers);
+      if (input.env !== undefined || input.headers !== undefined) {
+        assertEntryUpdatesValid(existingEntries, input.env, input.headers);
+      }
     }
 
     const now = new Date();
@@ -842,8 +900,9 @@ export class InMemoryMcpServerStore implements McpServerStore {
       throw new McpServerConflictError(`An MCP server named "${merged.name}" already exists.`);
     }
 
-    // Validate entry updates BEFORE mutating the row/entries so a rejected
-    // update leaves the stored server and its encrypted entries untouched.
+    // Validate target-change secret policy and entry updates BEFORE mutating
+    // the row/entries so a rejected update leaves stored state untouched.
+    assertTargetChangeSecretsHandled(existing, merged, record.entries, input.env, input.headers);
     if (input.env !== undefined || input.headers !== undefined) {
       assertEntryUpdatesValid(record.entries, input.env, input.headers);
     }

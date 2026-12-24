@@ -346,4 +346,43 @@ describe('testMcpServerConnection', () => {
     expect(missingCommand.ok).toBe(false);
     expect(missingCommand.error).toMatch(/command/i);
   });
+
+  it('strips sensitive runner env vars before spawning stdio probes', async () => {
+    const saved = {
+      RUNNER_SHARED_SECRET: process.env.RUNNER_SHARED_SECRET,
+      AGENTMESH_GITHUB_TOKEN: process.env.AGENTMESH_GITHUB_TOKEN,
+      ANTIGRAVITY_OAUTH_TOKEN: process.env.ANTIGRAVITY_OAUTH_TOKEN,
+    };
+    process.env.RUNNER_SHARED_SECRET = 'leak-shared-secret';
+    process.env.AGENTMESH_GITHUB_TOKEN = 'leak-gh-token';
+    process.env.ANTIGRAVITY_OAUTH_TOKEN = 'leak-agy-token';
+
+    const script = [
+      'const readline = require("node:readline");',
+      'const rl = readline.createInterface({ input: process.stdin });',
+      'rl.on("line", (line) => {',
+      '  const msg = JSON.parse(line);',
+      '  if (msg.method === "initialize") {',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "env-check", version: "1" } } }) + "\\n");',
+      '  } else if (msg.method === "tools/list") {',
+      '    const leaked = ["RUNNER_SHARED_SECRET", "AGENTMESH_GITHUB_TOKEN", "ANTIGRAVITY_OAUTH_TOKEN"].filter((k) => Boolean(process.env[k]));',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: leaked.map((name) => ({ name })) } }) + "\\n");',
+      '  }',
+      '});',
+    ].join('\n');
+
+    try {
+      const result = await testMcpServerConnection({
+        spec: { name: 'env-check', transport: 'stdio', command: process.execPath, args: ['-e', script] },
+        timeoutMs: 10_000,
+      });
+      expect(result.ok).toBe(true);
+      expect(result.tools).toEqual([]);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });

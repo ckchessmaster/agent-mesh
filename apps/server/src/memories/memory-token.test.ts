@@ -5,6 +5,7 @@ import {
   extractBearerTokenFromHeader,
   verifyMemoryTurnToken,
 } from './memory-token.js';
+import { createStrataProxyToken, verifyStrataProxyToken } from '../strata/strata-proxy-token.js';
 
 const SECRET = 'test-memory-token-secret';
 
@@ -84,5 +85,21 @@ describe('memory turn tokens', () => {
     expect(extractBearerTokenFromHeader('bearer   abc123  ')).toBe('abc123');
     expect(extractBearerTokenFromHeader('Basic abc123')).toBeNull();
     expect(extractBearerTokenFromHeader(undefined)).toBeNull();
+  });
+
+  it('rejects cross-domain replay between memory turn tokens and strata proxy tokens', () => {
+    const nowMs = Date.parse('2026-12-08T12:00:00.000Z');
+    const memToken = createMemoryTurnToken(
+      SECRET,
+      { sessionId: 'sess-1', projectId: 'proj-1', turnId: 'turn-1' },
+      { nowMs },
+    );
+    const strataToken = createStrataProxyToken(
+      SECRET,
+      { runnerId: 'r1', instanceId: 'default', sessionId: 'sess-1', turnId: 'turn-1' },
+      { nowMs },
+    );
+    expect(verifyStrataProxyToken(SECRET, memToken, { nowMs })).toBeNull();
+    expect(verifyMemoryTurnToken(SECRET, strataToken, { nowMs })).toBeNull();
   });
 });

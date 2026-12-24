@@ -120,7 +120,21 @@ interface StdioSession {
  * Runner-process env vars that must never be inherited by probed MCP server
  * subprocesses (the user's explicit `spec.env` entries still win).
  */
-const RUNNER_SECRET_ENV_KEYS = ['RUNNER_SHARED_SECRET', 'RUNNER_TOKEN'] as const;
+const RUNNER_SECRET_ENV_KEYS = [
+  'RUNNER_SHARED_SECRET',
+  'RUNNER_TOKEN',
+  'AGENTMESH_GITHUB_TOKEN',
+  'ANTIGRAVITY_OAUTH_TOKEN',
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'OPENROUTER_API_KEY',
+  'DATABASE_URL',
+  'MASTER_ENCRYPTION_KEY',
+  'S3_SECRET_KEY',
+  'TS_AUTHKEY',
+] as const;
 
 async function openStdioSession(
   spec: TurnMcpServerSpec,

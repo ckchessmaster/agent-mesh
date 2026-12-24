@@ -1,0 +1,73 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "agent-mesh.serverServiceName" . }}-netpol
+  labels:
+    {{- include "agent-mesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "agent-mesh.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.ingressControllerNamespaceSelector | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "agent-mesh.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: web
+        - podSelector:
+            matchLabels:
+              {{- include "agent-mesh.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: runner
+      ports:
+        - protocol: TCP
+          port: {{ .Values.server.port }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "agent-mesh.webServiceName" . }}-netpol
+  labels:
+    {{- include "agent-mesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "agent-mesh.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: web
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.ingressControllerNamespaceSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.web.containerPort }}
+{{- if .Values.runner.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "agent-mesh.runnerName" . }}-netpol
+  labels:
+    {{- include "agent-mesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "agent-mesh.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: runner
+  policyTypes:
+    - Ingress
+  ingress: []
+{{- end }}
+{{- end }}

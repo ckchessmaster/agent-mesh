@@ -4,6 +4,7 @@ import type { AppConfig } from '../config.js';
 import { loadConfig } from '../config.js';
 import { buildApp } from '../app.js';
 import { createMemoryTurnToken } from '../memories/memory-token.js';
+import { deriveSubkey } from '../security/crypto.js';
 import type { FastifyInstance } from 'fastify';
 
 function createTestConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfig {
@@ -31,7 +32,7 @@ function makeTurnToken(
   overrides: { sessionId?: string; projectId?: string | null; turnId?: string; ttlMs?: number } = {},
 ): string {
   return createMemoryTurnToken(
-    config.masterEncryptionKey,
+    deriveSubkey(config.masterEncryptionKey, 'agentmesh-memory-turn-token-v1'),
     {
       sessionId: overrides.sessionId ?? 'sess-runner-1',
       projectId: overrides.projectId === undefined ? 'proj-1' : overrides.projectId,
@@ -372,28 +373,56 @@ describe('Memory routes', () => {
       content: 'Written by the human.',
     });
 
-    // Agent can edit content of pinned/user memories...
+    // Agent CANNOT edit pinned or user-created memories.
     const editPinned = await app.inject({
       method: 'PATCH',
       url: `/api/runner/memories/${pinned['id']}`,
       headers: auth,
       payload: { content: 'Always be careful. (refined by agent)' },
     });
-    expect(editPinned.statusCode).toBe(200);
+    expect(editPinned.statusCode).toBe(403);
+    expect(editPinned.json().message).toMatch(/pinned/i);
+
+    const editUser = await app.inject({
+      method: 'PATCH',
+      url: `/api/runner/memories/${userMem['id']}`,
+      headers: auth,
+      payload: { content: 'Attempted overwrite of user memory' },
+    });
+    expect(editUser.statusCode).toBe(403);
+    expect(editUser.json().message).toMatch(/user-created/i);
+
+    // Agent CAN edit its own non-pinned memories...
+    const agentMem = await app.inject({
+      method: 'POST',
+      url: '/api/runner/memories',
+      headers: auth,
+      payload: { title: 'Agent note', content: 'saved by the model' },
+    });
+    expect(agentMem.statusCode).toBe(201);
+    const agentId = (agentMem.json() as { memory: { id: string } }).memory.id;
+
+    const editAgent = await app.inject({
+      method: 'PATCH',
+      url: `/api/runner/memories/${agentId}`,
+      headers: auth,
+      payload: { content: 'updated by the model' },
+    });
+    expect(editAgent.statusCode).toBe(200);
 
     // ...but cannot unpin
     const unpin = await app.inject({
       method: 'PATCH',
-      url: `/api/runner/memories/${pinned['id']}`,
+      url: `/api/runner/memories/${agentId}`,
       headers: auth,
-      payload: { pinned: false },
+      payload: { pinned: true },
     });
     expect(unpin.statusCode).toBe(403);
 
     // cannot change source
     const changeSource = await app.inject({
       method: 'PATCH',
-      url: `/api/runner/memories/${pinned['id']}`,
+      url: `/api/runner/memories/${agentId}`,
       headers: auth,
       payload: { source: 'user' },
     });
@@ -402,7 +431,7 @@ describe('Memory routes', () => {
     // cannot move scope
     const moveScope = await app.inject({
       method: 'PATCH',
-      url: `/api/runner/memories/${pinned['id']}`,
+      url: `/api/runner/memories/${agentId}`,
       headers: auth,
       payload: { scope: 'global' },
     });
@@ -426,15 +455,6 @@ describe('Memory routes', () => {
     expect(delUser.json().message).toMatch(/user-created/i);
 
     // Agent CAN delete its own non-pinned memories
-    const agentMem = await app.inject({
-      method: 'POST',
-      url: '/api/runner/memories',
-      headers: auth,
-      payload: { title: 'Agent note', content: 'saved by the model' },
-    });
-    expect(agentMem.statusCode).toBe(201);
-    const agentId = (agentMem.json() as { memory: { id: string } }).memory.id;
-
     const delAgent = await app.inject({
       method: 'DELETE',
       url: `/api/runner/memories/${agentId}`,
@@ -448,7 +468,7 @@ describe('Memory routes', () => {
   it('rejects expired turn tokens on runner routes', async () => {
     const { app, config } = await buildTestApp();
     const expired = createMemoryTurnToken(
-      config.masterEncryptionKey,
+      deriveSubkey(config.masterEncryptionKey, 'agentmesh-memory-turn-token-v1'),
       { sessionId: 'sess-1', projectId: 'proj-1', turnId: 'turn-1' },
       { nowMs: Date.now() - 10_000, ttlMs: 1_000 },
     );

@@ -21,14 +21,65 @@ const optionalUrlString = z.preprocess(
   z.string().url().optional(),
 );
 
+function booleanEnv(defaultValue: boolean) {
+  return z.preprocess((value) => {
+    if (value === undefined || value === null) return defaultValue;
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'string') {
+      const normalized = value.trim().toLowerCase();
+      if (normalized === '') return defaultValue;
+      if (['true', '1', 'yes', 'on'].includes(normalized)) return true;
+      if (['false', '0', 'no', 'off'].includes(normalized)) return false;
+    }
+    return value;
+  }, z.boolean());
+}
+
+export type TrustProxyConfig = boolean | number | string[];
+
+export function parseTrustProxyEnv(raw: string | undefined): TrustProxyConfig {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'false' || lower === '0' || lower === 'no' || lower === 'off') {
+    return false;
+  }
+  if (lower === 'true' || lower === 'yes' || lower === 'on') {
+    return true;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    return Number(trimmed);
+  }
+  const parts = trimmed
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts : false;
+}
+
+export function parseCsvListEnv(
+  raw: string | undefined,
+  options: { lowercase?: boolean } = {},
+): string[] {
+  if (!raw) return [];
+  const items = raw
+    .split(',')
+    .map((p) => (options.lowercase ? p.trim().toLowerCase() : p.trim()))
+    .filter(Boolean);
+  return Array.from(new Set(items));
+}
+
 export const EnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   HOST: z.string().min(1).default('0.0.0.0'),
   PORT: z.coerce.number().int().min(1).max(65535).default(5000),
+  TRUST_PROXY: optionalTrimmedString,
 
   DATABASE_URL: optionalTrimmedString,
   MASTER_ENCRYPTION_KEY: optionalTrimmedString,
 
+  ALLOW_INSECURE_DEV_AUTH: booleanEnv(false),
   STATIC_API_KEY: optionalTrimmedString,
   RUNNER_SHARED_SECRET: optionalTrimmedString,
   RUNNER_TOKENS: optionalTrimmedString,
@@ -44,6 +95,18 @@ export const EnvSchema = z.object({
   OIDC_AUDIENCE: optionalTrimmedString,
   OIDC_CLIENT_ID: optionalTrimmedString,
   OIDC_JWKS_URI: optionalUrlString,
+  OIDC_ALLOWED_GROUPS: optionalTrimmedString,
+  OIDC_ALLOWED_EMAILS: optionalTrimmedString,
+
+  MCP_ALLOWED_ORIGINS: optionalTrimmedString,
+  MCP_ALLOW_STDIO_REGISTRATION: booleanEnv(false),
+  MCP_ALLOW_PRIVATE_SERVER_URLS: booleanEnv(false),
+  MCP_ALLOW_SESSION_WRITES: booleanEnv(true),
+  MCP_READ_ONLY: booleanEnv(false),
+  MCP_MAX_BATCH_SIZE: z.coerce.number().int().min(1).max(100).default(20),
+  MCP_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(60),
+  MCP_IP_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(120),
+  MCP_AUTH_FAIL_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(15),
 
   S3_ENDPOINT: optionalUrlString,
   S3_BUCKET: z.string().min(1).default('agentmesh-attachments'),
@@ -84,11 +147,13 @@ export interface AppConfig {
   nodeEnv: 'development' | 'production' | 'test';
   host: string;
   port: number;
+  trustProxy: TrustProxyConfig;
 
   databaseUrl?: string;
   masterEncryptionKey: Buffer;
   usingDevFallbackKey: boolean;
 
+  allowInsecureDevAuth: boolean;
   staticApiKey?: string;
   runnerSharedSecret?: string;
   runnerTokens: RunnerTokenConfig[];
@@ -101,6 +166,18 @@ export interface AppConfig {
   oidcAudience?: string;
   oidcClientId?: string;
   oidcJwksUri?: string;
+  oidcAllowedGroups?: string[];
+  oidcAllowedEmails?: string[];
+
+  mcpAllowedOrigins: string[];
+  mcpAllowStdioRegistration: boolean;
+  mcpAllowPrivateServerUrls: boolean;
+  mcpAllowSessionWrites: boolean;
+  mcpReadOnly: boolean;
+  mcpMaxBatchSize: number;
+  mcpRateLimitMax: number;
+  mcpIpRateLimitMax: number;
+  mcpAuthFailRateLimitMax: number;
 
   s3Endpoint?: string;
   s3Bucket: string;
@@ -114,6 +191,7 @@ export interface AppConfig {
 
   defaultTimezone: string;
   corsOrigin?: string;
+  corsOrigins?: string[];
   maxAttachmentBytes: number;
   turnInactivityTimeoutMs: number;
   turnMaxWallClockMs: number;
@@ -171,18 +249,40 @@ export function loadConfig(
     );
   }
 
+  const runnerTokens = parseRunnerTokensEnv(parsed.RUNNER_TOKENS);
+  const allowInsecureDevAuth = parsed.ALLOW_INSECURE_DEV_AUTH;
+
+  if (parsed.NODE_ENV === 'production' && !allowInsecureDevAuth) {
+    if (!parsed.OIDC_ISSUER && !parsed.STATIC_API_KEY) {
+      throw new Error(
+        'In NODE_ENV=production, either OIDC_ISSUER or STATIC_API_KEY must be configured (set ALLOW_INSECURE_DEV_AUTH=true to override).',
+      );
+    }
+    if (!parsed.RUNNER_SHARED_SECRET && runnerTokens.length === 0) {
+      throw new Error(
+        'In NODE_ENV=production, either RUNNER_SHARED_SECRET or RUNNER_TOKENS must be configured (set ALLOW_INSECURE_DEV_AUTH=true to override).',
+      );
+    }
+  }
+
+  const oidcAllowedGroups = parseCsvListEnv(parsed.OIDC_ALLOWED_GROUPS);
+  const oidcAllowedEmails = parseCsvListEnv(parsed.OIDC_ALLOWED_EMAILS, { lowercase: true });
+  const corsOrigins = parseCsvListEnv(parsed.CORS_ORIGIN);
+
   return {
     nodeEnv: parsed.NODE_ENV,
     host: parsed.HOST,
     port: parsed.PORT,
+    trustProxy: parseTrustProxyEnv(parsed.TRUST_PROXY),
 
     databaseUrl: parsed.DATABASE_URL,
     masterEncryptionKey,
     usingDevFallbackKey,
 
+    allowInsecureDevAuth,
     staticApiKey: parsed.STATIC_API_KEY,
     runnerSharedSecret: parsed.RUNNER_SHARED_SECRET,
-    runnerTokens: parseRunnerTokensEnv(parsed.RUNNER_TOKENS),
+    runnerTokens,
     runnerMinFreeDiskMb: parsed.RUNNER_MIN_FREE_DISK_MB,
     runnerUpdateGithubRepo: parsed.RUNNER_UPDATE_GITHUB_REPO,
     runnerUpdateGithubToken: parsed.RUNNER_UPDATE_GITHUB_TOKEN,
@@ -192,6 +292,18 @@ export function loadConfig(
     oidcAudience: parsed.OIDC_AUDIENCE,
     oidcClientId: parsed.OIDC_CLIENT_ID,
     oidcJwksUri: parsed.OIDC_JWKS_URI,
+    ...(oidcAllowedGroups.length > 0 ? { oidcAllowedGroups } : {}),
+    ...(oidcAllowedEmails.length > 0 ? { oidcAllowedEmails } : {}),
+
+    mcpAllowedOrigins: parseCsvListEnv(parsed.MCP_ALLOWED_ORIGINS),
+    mcpAllowStdioRegistration: parsed.MCP_ALLOW_STDIO_REGISTRATION,
+    mcpAllowPrivateServerUrls: parsed.MCP_ALLOW_PRIVATE_SERVER_URLS,
+    mcpAllowSessionWrites: parsed.MCP_ALLOW_SESSION_WRITES,
+    mcpReadOnly: parsed.MCP_READ_ONLY,
+    mcpMaxBatchSize: parsed.MCP_MAX_BATCH_SIZE,
+    mcpRateLimitMax: parsed.MCP_RATE_LIMIT_MAX,
+    mcpIpRateLimitMax: parsed.MCP_IP_RATE_LIMIT_MAX,
+    mcpAuthFailRateLimitMax: parsed.MCP_AUTH_FAIL_RATE_LIMIT_MAX,
 
     s3Endpoint: parsed.S3_ENDPOINT,
     s3Bucket: parsed.S3_BUCKET,
@@ -205,6 +317,7 @@ export function loadConfig(
 
     defaultTimezone: parsed.DEFAULT_TIMEZONE,
     corsOrigin: parsed.CORS_ORIGIN,
+    ...(corsOrigins.length > 0 ? { corsOrigins } : {}),
     maxAttachmentBytes: parsed.MAX_ATTACHMENT_BYTES,
     turnInactivityTimeoutMs: parsed.TURN_INACTIVITY_TIMEOUT_MS,
     turnMaxWallClockMs: parsed.TURN_MAX_WALL_CLOCK_MS,

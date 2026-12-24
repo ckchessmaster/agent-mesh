@@ -17,6 +17,9 @@ data:
   {{- if .Values.server.config.runnerUpdateGithubRepo }}
   RUNNER_UPDATE_GITHUB_REPO: {{ .Values.server.config.runnerUpdateGithubRepo | quote }}
   {{- end }}
+  {{- if .Values.server.config.trustProxy }}
+  TRUST_PROXY: {{ .Values.server.config.trustProxy | quote }}
+  {{- end }}
   {{- if .Values.server.config.corsOrigin }}
   CORS_ORIGIN: {{ .Values.server.config.corsOrigin | quote }}
   {{- end }}
@@ -31,6 +34,25 @@ data:
   {{- end }}
   {{- if .Values.server.config.oidc.jwksUri }}
   OIDC_JWKS_URI: {{ .Values.server.config.oidc.jwksUri | quote }}
+  {{- end }}
+  {{- if .Values.server.config.oidc.allowedGroups }}
+  OIDC_ALLOWED_GROUPS: {{ .Values.server.config.oidc.allowedGroups | quote }}
+  {{- end }}
+  {{- if .Values.server.config.oidc.allowedEmails }}
+  OIDC_ALLOWED_EMAILS: {{ .Values.server.config.oidc.allowedEmails | quote }}
+  {{- end }}
+  {{- with .Values.server.config.mcp }}
+  {{- if .allowedOrigins }}
+  MCP_ALLOWED_ORIGINS: {{ .allowedOrigins | quote }}
+  {{- end }}
+  MCP_ALLOW_STDIO_REGISTRATION: {{ .allowStdioRegistration | quote }}
+  MCP_ALLOW_PRIVATE_SERVER_URLS: {{ .allowPrivateServerUrls | quote }}
+  MCP_ALLOW_SESSION_WRITES: {{ .allowSessionWrites | quote }}
+  MCP_READ_ONLY: {{ .readOnly | quote }}
+  MCP_MAX_BATCH_SIZE: {{ .maxBatchSize | quote }}
+  MCP_RATE_LIMIT_MAX: {{ .rateLimitMax | quote }}
+  MCP_IP_RATE_LIMIT_MAX: {{ .ipRateLimitMax | quote }}
+  MCP_AUTH_FAIL_RATE_LIMIT_MAX: {{ .authFailRateLimitMax | quote }}
   {{- end }}
   {{- if .Values.server.config.s3.endpoint }}
   S3_ENDPOINT: {{ .Values.server.config.s3.endpoint | quote }}

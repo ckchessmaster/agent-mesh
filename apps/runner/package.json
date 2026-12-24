@@ -15,7 +15,7 @@
   "dependencies": {
     "@agentmesh/shared": "*",
     "ws": "^8.18.1",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/ws": "^8.18.0"

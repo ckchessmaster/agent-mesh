@@ -20,6 +20,27 @@ ingress:
   tlsSecretName: "agent-mesh-tls"
   annotations: {}
 
+# Optional dedicated public Ingress exposing ONLY /mcp and /mcp/ (Exact match).
+mcpIngress:
+  enabled: false
+  className: "nginx"
+  host: "mcp.example.com"
+  clusterIssuer: "letsencrypt-prod"
+  tlsSecretName: "agent-mesh-mcp-tls"
+  proxyBodySize: "1m"
+  proxyTimeout: "120"
+  limitRps: 10
+  limitBurstMultiplier: 3
+  limitConnections: 10
+  whitelistSourceRange: ""
+  annotations: {}
+
+# Optional Kubernetes NetworkPolicies restricting pod-to-pod ingress.
+networkPolicy:
+  enabled: false
+  ingressControllerNamespaceSelector:
+    kubernetes.io/metadata.name: ingress-nginx
+
 server:
   replicas: 1
   image:
@@ -40,6 +61,7 @@ server:
     maxAttachmentBytes: 26214400
     runnerMinFreeDiskMb: 2048
     runnerUpdateGithubRepo: "ckchessmaster/agent-mesh"
+    trustProxy: "loopback,uniquelocal"
     corsOrigin: ""
     oidc:
       # Authentik OIDC issuer URL, e.g. "https://auth.local.chriskingdon.com/application/o/agent-mesh/"
@@ -47,6 +69,18 @@ server:
       audience: ""
       clientId: "agentmesh-web"
       jwksUri: ""
+      allowedGroups: ""
+      allowedEmails: ""
+    mcp:
+      allowedOrigins: ""
+      allowStdioRegistration: false
+      allowPrivateServerUrls: false
+      allowSessionWrites: true
+      readOnly: false
+      maxBatchSize: 20
+      rateLimitMax: 60
+      ipRateLimitMax: 120
+      authFailRateLimitMax: 15
     s3:
       # SeaweedFS S3 endpoint
       endpoint: "http://seaweedfs:8333"

@@ -288,6 +288,19 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: MemoryRoutesDep
           );
         }
 
+        if (existing.pinned) {
+          return forbidden(
+            reply,
+            'Pinned memories are protected from model updates. Ask the user to unpin or edit it.',
+          );
+        }
+        if (existing.source === 'user') {
+          return forbidden(
+            reply,
+            'User-created memories are protected from model updates.',
+          );
+        }
+
         if (parsed.source !== undefined) {
           return forbidden(reply, 'Models cannot change the source of a memory.');
         }

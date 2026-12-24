@@ -56,22 +56,18 @@ export const HttpTimeoutMsSchema = ProviderHttpTimeoutMsSchema;
 
 export const FallbackProviderIdSchema = z.string().trim().min(1).max(100);
 
-export const ProviderCredentialsSchema = z
-  .object({
-    apiKey: z.string().min(1).optional(),
-    cliProfile: z.string().min(1).optional(),
-    env: z.record(z.string(), z.string()).optional(),
-  })
-  .passthrough();
+export const ProviderCredentialsSchema = z.looseObject({
+  apiKey: z.string().min(1).optional(),
+  cliProfile: z.string().min(1).optional(),
+  env: z.record(z.string(), z.string()).optional(),
+});
 
-export const ProviderCredentialsUpdateSchema = z
-  .object({
-    apiKey: z.string().min(1).nullable().optional(),
-    cliProfile: z.string().min(1).nullable().optional(),
-    env: z.record(z.string(), z.string().nullable()).optional(),
-    removeEnvKeys: z.array(z.string().min(1)).optional(),
-  })
-  .passthrough();
+export const ProviderCredentialsUpdateSchema = z.looseObject({
+  apiKey: z.string().min(1).nullable().optional(),
+  cliProfile: z.string().min(1).nullable().optional(),
+  env: z.record(z.string(), z.string().nullable()).optional(),
+  removeEnvKeys: z.array(z.string().min(1)).optional(),
+});
 
 export type ProviderCredentialsUpdate = z.infer<typeof ProviderCredentialsUpdateSchema>;
 

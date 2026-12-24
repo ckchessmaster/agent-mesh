@@ -22,9 +22,16 @@ export function registerHealthRoutes(app: FastifyInstance, deps: HealthRouteDeps
   app.get('/healthz', { logLevel: 'silent' }, livenessHandler);
   app.get('/health', { logLevel: 'silent' }, livenessHandler);
 
-  app.get('/readyz', { logLevel: 'silent' }, async (_request, reply) => {
+  app.get('/readyz', { logLevel: 'silent' }, async (request, reply) => {
     const dbOk = deps.pool ? await checkDbHealth(deps.pool) : true;
     const storageHealth = await deps.attachmentStorage.healthCheck();
+
+    if (!storageHealth.ok) {
+      request.log.warn(
+        { storageMode: storageHealth.mode, detail: storageHealth.detail },
+        'readyz_storage_unhealthy',
+      );
+    }
 
     const ready = dbOk && storageHealth.ok;
     const payload = {
@@ -33,7 +40,10 @@ export function registerHealthRoutes(app: FastifyInstance, deps: HealthRouteDeps
         database: deps.pool
           ? { ok: dbOk }
           : { ok: true, mode: 'in_memory' },
-        storage: storageHealth,
+        storage: {
+          ok: storageHealth.ok,
+          mode: storageHealth.mode,
+        },
       },
     };
 

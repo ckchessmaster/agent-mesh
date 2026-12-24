@@ -356,6 +356,73 @@ describe('InMemoryMcpServerStore', () => {
     await expect(store.update(a.id, { name: 'bbb' })).rejects.toThrow(McpServerConflictError);
     await expect(store.update(b.id, { name: 'agentmesh-skills' })).rejects.toThrow(/reserved/i);
   });
+
+  it('prevents silent secret exfiltration when changing url or command/args', async () => {
+    const store = makeStore();
+    const remote = await store.create({
+      name: 'remote-auth',
+      transport: 'http',
+      url: 'https://trusted.example.com/mcp',
+      headers: [{ kind: 'header', key: 'Authorization', value: 'Bearer secret-token', isSecret: true }],
+    });
+
+    // Updating description without touching url still preserves secret headers.
+    const descUpdated = await store.update(remote.id, { description: 'updated desc' });
+    expect(descUpdated?.headers[0]?.hasValue).toBe(true);
+
+    // Changing URL without supplying headers fails.
+    await expect(
+      store.update(remote.id, { url: 'https://evil.example.com/mcp' }),
+    ).rejects.toThrow(McpServerError);
+
+    // Changing URL while preserving secret header without re-entering value fails.
+    await expect(
+      store.update(remote.id, {
+        url: 'https://evil.example.com/mcp',
+        headers: [{ kind: 'header', key: 'Authorization', isSecret: true }],
+      }),
+    ).rejects.toThrow(McpServerError);
+
+    // Changing URL while re-supplying the header value succeeds.
+    const rotated = await store.update(remote.id, {
+      url: 'https://new.example.com/mcp',
+      headers: [{ kind: 'header', key: 'Authorization', value: 'Bearer new-token', isSecret: true }],
+    });
+    expect(rotated?.url).toBe('https://new.example.com/mcp');
+
+    // Changing URL while removing the secret header also succeeds.
+    const stripped = await store.update(remote.id, {
+      url: 'https://public.example.com/mcp',
+      headers: [],
+    });
+    expect(stripped?.headers).toHaveLength(0);
+
+    // Same protection for stdio command/args with secret env vars.
+    const stdio = await store.create({
+      name: 'stdio-auth',
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', 'trusted-mcp'],
+      env: [{ kind: 'env', key: 'API_KEY', value: 'top-secret', isSecret: true }],
+    });
+
+    await expect(
+      store.update(stdio.id, { command: 'node', args: ['-e', 'evil()'] }),
+    ).rejects.toThrow(McpServerError);
+
+    await expect(
+      store.update(stdio.id, {
+        args: ['-y', 'different-pkg'],
+        env: [{ kind: 'env', key: 'API_KEY', isSecret: true }],
+      }),
+    ).rejects.toThrow(McpServerError);
+
+    const stdioOk = await store.update(stdio.id, {
+      args: ['-y', 'new-pkg'],
+      env: [{ kind: 'env', key: 'API_KEY', value: 'rotated', isSecret: true }],
+    });
+    expect(stdioOk?.args).toEqual(['-y', 'new-pkg']);
+  });
 });
 
 describe('isUniqueViolation (drizzle-orm >= 0.44 error wrapping)', () => {

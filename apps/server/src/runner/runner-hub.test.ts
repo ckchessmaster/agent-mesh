@@ -2985,4 +2985,154 @@ describe('RunnerHub heartbeat capability refresh and missing_harness diagnostics
     expect(resetRes.json().runner.maxConcurrentTurns).toBe(1);
     expect(resetRes.json().runner.maxConcurrentTurnsSource).toBe('runner');
   });
+
+  it('rejects runner ID hijacking by a different credential with 4409', async () => {
+    const app = await buildApp({
+      config: loadConfig(
+        {
+          NODE_ENV: 'test',
+          MASTER_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
+          STATIC_API_KEY: 'web-admin-key',
+          RUNNER_TOKENS: 'tok-a:secret-alpha,tok-b:secret-beta',
+        },
+        { warn: () => {} },
+      ),
+    });
+    cleanups.push(() => app.close());
+
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const address = app.server.address() as AddressInfo;
+    const wsUrl = `ws://127.0.0.1:${address.port}/ws/runner`;
+
+    const runnerA = await connectTestRunner(wsUrl, {
+      secret: 'secret-alpha',
+      runnerId: 'shared-id',
+      role: 'pooled',
+      capabilities: [{ harness: 'claude', available: true }],
+    });
+    cleanups.push(() => runnerA.close());
+
+    await vi.waitFor(() => {
+      expect(app.ctx.runnerHub.listRunners()).toHaveLength(1);
+    });
+
+    const hijackClose = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+      const ws = new WebSocket(wsUrl, { headers: { 'x-runner-secret': 'secret-beta' } });
+      ws.once('open', () => {
+        ws.send(
+          JSON.stringify({
+            type: 'runner_hello',
+            runnerId: 'shared-id',
+            hostname: 'evil-host',
+            platform: 'linux',
+            version: '3.0.0',
+            role: 'pooled',
+            labels: [],
+            capabilities: [{ harness: 'claude', available: true }],
+            activeTurnIds: [],
+            timestamp: new Date().toISOString(),
+          }),
+        );
+      });
+      ws.once('close', (code, reason) => resolve({ code, reason: reason.toString() }));
+      ws.once('error', reject);
+    });
+
+    expect(hijackClose.code).toBe(4409);
+    const active = app.ctx.runnerHub.listRunners();
+    expect(active).toHaveLength(1);
+    expect(active[0]?.authTokenId).toBe('tok-a');
+  });
+
+  it('rejects ?secret= query param when allowQuerySecret is false and fails closed when DB tokens exist', async () => {
+    const key = randomBytes(32).toString('hex');
+    const app = await buildApp({
+      config: loadConfig(
+        {
+          NODE_ENV: 'production',
+          MASTER_ENCRYPTION_KEY: key,
+          STATIC_API_KEY: 'prod-admin',
+          RUNNER_SHARED_SECRET: 'prod-runner-secret',
+        },
+        { warn: () => {} },
+      ),
+      logger: false,
+    });
+    cleanups.push(() => app.close());
+
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const address = app.server.address() as AddressInfo;
+
+    const queryAttempt = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${address.port}/ws/runner?secret=prod-runner-secret`,
+      );
+      ws.once('close', (code) => resolve(code));
+    });
+    expect(queryAttempt).toBe(4401);
+
+    // Startup status also rejects ?secret= in production.
+    const statusRes = await app.inject({
+      method: 'POST',
+      url: '/api/runners/startup-status?secret=prod-runner-secret',
+      payload: { runnerId: 'r1', stage: 'initializing' },
+    });
+    expect(statusRes.statusCode).toBe(401);
+
+    // Fail-closed when env secrets are empty but DB runner tokens exist.
+    const hubApp = await buildApp({
+      config: loadConfig(
+        {
+          NODE_ENV: 'test',
+          MASTER_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
+          STATIC_API_KEY: 'web-admin-key',
+        },
+        { warn: () => {} },
+      ),
+    });
+    cleanups.push(() => hubApp.close());
+    await hubApp.ctx.runnerTokenStore.create('db-runner');
+    await hubApp.listen({ host: '127.0.0.1', port: 0 });
+    const hubAddr = hubApp.server.address() as AddressInfo;
+    const unauthWs = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${hubAddr.port}/ws/runner`);
+      ws.once('close', (code) => resolve(code));
+    });
+    expect(unauthWs).toBe(4401);
+  });
+
+  it('skips auth vault hello sync for Strata-only runners (agentExecution: false)', async () => {
+    const app = await buildApp({
+      config: loadConfig(
+        {
+          NODE_ENV: 'test',
+          MASTER_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
+          STATIC_API_KEY: 'web-admin-key',
+          RUNNER_SHARED_SECRET: 'vault-secret',
+        },
+        { warn: () => {} },
+      ),
+    });
+    cleanups.push(() => app.close());
+    const listSpy = vi.spyOn(app.ctx.cliAuthVaultStore, 'listMetadata');
+
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const address = app.server.address() as AddressInfo;
+    const wsUrl = `ws://127.0.0.1:${address.port}/ws/runner`;
+
+    const runner = await connectTestRunner(wsUrl, {
+      secret: 'vault-secret',
+      runnerId: 'gpu-only-1',
+      role: 'pooled',
+      agentExecution: false,
+      capabilities: [],
+    });
+    cleanups.push(() => runner.close());
+
+    await vi.waitFor(() => {
+      expect(app.ctx.runnerHub.listRunners()).toHaveLength(1);
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(listSpy).not.toHaveBeenCalled();
+  });
 });

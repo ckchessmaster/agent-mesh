@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 
 const ALGORITHM = 'aes-256-gcm';
 const KEY_BYTES = 32;
@@ -124,6 +124,16 @@ export function encryptJson<T>(value: T, key: string | Buffer): string {
 export function decryptJson<T = unknown>(ciphertext: string, key: string | Buffer): T {
   const plaintext = decryptSecret(ciphertext, key);
   return JSON.parse(plaintext) as T;
+}
+
+/**
+ * Derives a domain-separated 32-byte subkey from a master key using HKDF-SHA256.
+ * Use distinct `info` labels per token/purpose so signatures cannot be replayed
+ * across unrelated subsystems.
+ */
+export function deriveSubkey(masterKey: string | Buffer, info: string): Buffer {
+  const keyBuf = parseEncryptionKey(masterKey);
+  return Buffer.from(hkdfSync('sha256', keyBuf, Buffer.alloc(0), info, KEY_BYTES));
 }
 
 /**

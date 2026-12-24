@@ -60,6 +60,7 @@ import type { CliAuthVaultStore } from '../auth-vault/cli-auth-vault-store.js';
 import type { WebPushService } from '../notifications/webpush.js';
 import type { QuotaHealthTracker } from '../routing/quota-health.js';
 import { verifyRunnerAuth, type RunnerTokenConfig } from '../security/auth.js';
+import { RateLimiter } from '../security/rate-limiter.js';
 import type { SessionEventBus } from '../sessions/event-bus.js';
 import { RunnerReleaseError, type RunnerReleaseResolver } from './release-resolver.js';
 import type { RunnerTokenStore } from './runner-token-store.js';
@@ -686,6 +687,12 @@ export interface ServerStructuredLogger {
 export interface RunnerHubOptions {
   runnerSharedSecret?: string;
   runnerTokens?: RunnerTokenConfig[];
+  /** When true, rejects runner connections when no env/DB credentials match (production fail-closed). */
+  requireRunnerAuth?: boolean;
+  /** When false, disables `?secret=` query param auth (recommended in production). */
+  allowQuerySecret?: boolean;
+  /** Max failed runner auth attempts per IP per minute (default 15). */
+  authFailRateLimitMax?: number;
   runnerTokenStore?: RunnerTokenStore;
   runnerSettingsStore?: RunnerSettingsStore;
   cliAuthVaultStore?: CliAuthVaultStore;
@@ -738,7 +745,10 @@ const WS_OPEN = 1;
 /** Max sessions remembered in {@link RunnerHub.sessionRunnerMap} (oldest evicted first). */
 const SESSION_RUNNER_MAP_MAX = 2_000;
 
-function extractRunnerSecret(request: FastifyRequest): string | undefined {
+function extractRunnerSecret(
+  request: FastifyRequest,
+  allowQuerySecret = true,
+): string | undefined {
   const headerSecret = request.headers['x-runner-secret'];
   if (typeof headerSecret === 'string' && headerSecret.trim().length > 0) {
     return headerSecret.trim();
@@ -752,10 +762,12 @@ function extractRunnerSecret(request: FastifyRequest): string | undefined {
     }
   }
 
-  const query = request.query as Record<string, unknown> | undefined;
-  const querySecret = query?.['secret'];
-  if (typeof querySecret === 'string' && querySecret.trim().length > 0) {
-    return querySecret.trim();
+  if (allowQuerySecret) {
+    const query = request.query as Record<string, unknown> | undefined;
+    const querySecret = query?.['secret'];
+    if (typeof querySecret === 'string' && querySecret.trim().length > 0) {
+      return querySecret.trim();
+    }
   }
 
   return undefined;
@@ -933,6 +945,9 @@ export class RunnerHub implements RunnerDispatcher {
 
   private readonly runnerSharedSecret?: string;
   private readonly runnerTokens: RunnerTokenConfig[];
+  private readonly requireRunnerAuth: boolean;
+  private readonly allowQuerySecret: boolean;
+  private readonly authFailLimiter: RateLimiter;
   private readonly runnerTokenStore?: RunnerTokenStore;
   private readonly runnerSettingsStore?: RunnerSettingsStore;
   private readonly runnerConcurrencyOverrides = new Map<string, number>();
@@ -973,6 +988,12 @@ export class RunnerHub implements RunnerDispatcher {
   constructor(options: RunnerHubOptions = {}) {
     this.runnerSharedSecret = options.runnerSharedSecret;
     this.runnerTokens = options.runnerTokens ?? [];
+    this.requireRunnerAuth = options.requireRunnerAuth ?? false;
+    this.allowQuerySecret = options.allowQuerySecret ?? true;
+    this.authFailLimiter = new RateLimiter({
+      windowMs: 60_000,
+      max: options.authFailRateLimitMax ?? 15,
+    });
     this.runnerTokenStore = options.runnerTokenStore;
     this.runnerSettingsStore = options.runnerSettingsStore;
     this.cliAuthVaultStore = options.cliAuthVaultStore;
@@ -1038,16 +1059,26 @@ export class RunnerHub implements RunnerDispatcher {
    */
   registerRoutes(app: FastifyInstance): void {
     app.get('/ws/runner', { websocket: true }, (socket, request) => {
-      const providedSecret = extractRunnerSecret(request);
+      const failCheck = this.authFailLimiter.check(request.ip);
+      if (!failCheck.allowed) {
+        socket.close(4429, 'Too many failed runner authentication attempts');
+        return;
+      }
+
+      const providedSecret = extractRunnerSecret(request, this.allowQuerySecret);
       const authResult = verifyRunnerAuth(providedSecret, {
         sharedSecret: this.runnerSharedSecret,
         runnerTokens: this.runnerTokens,
+        requireAuth: this.requireRunnerAuth,
       });
 
+      const hasEnvSecrets =
+        Boolean(this.runnerSharedSecret) ||
+        this.runnerTokens.some((t) => t.token.length > 0);
+
       if (
-        providedSecret &&
         this.runnerTokenStore &&
-        (!authResult.authenticated || authResult.authMethod === 'none')
+        (!authResult.authenticated || (!hasEnvSecrets && authResult.authMethod === 'none'))
       ) {
         const pendingFrames: RawData[] = [];
         let closedEarly = false;
@@ -1061,9 +1092,24 @@ export class RunnerHub implements RunnerDispatcher {
         socket.once('close', onEarlyClose);
         socket.once('error', onEarlyClose);
 
-        void this.runnerTokenStore
-          .verifyToken(providedSecret)
-          .then((dbToken) => {
+        const verifyAsync = async () => {
+          if (providedSecret) {
+            const dbToken = await this.runnerTokenStore!.verifyToken(providedSecret);
+            if (dbToken) {
+              return { dbToken, mustFailClosed: false };
+            }
+          }
+          if (!hasEnvSecrets && !this.requireRunnerAuth) {
+            const existing = await this.runnerTokenStore!.list();
+            if (existing.length > 0) {
+              return { dbToken: null, mustFailClosed: true };
+            }
+          }
+          return { dbToken: null, mustFailClosed: !authResult.authenticated };
+        };
+
+        void verifyAsync()
+          .then(({ dbToken, mustFailClosed }) => {
             socket.off('message', onPendingMessage);
             socket.off('close', onEarlyClose);
             socket.off('error', onEarlyClose);
@@ -1083,7 +1129,8 @@ export class RunnerHub implements RunnerDispatcher {
               });
               return;
             }
-            if (!authResult.authenticated) {
+            if (mustFailClosed) {
+              this.authFailLimiter.consume(request.ip);
               socket.close(4401, 'Unauthorized runner secret');
               return;
             }
@@ -1104,6 +1151,7 @@ export class RunnerHub implements RunnerDispatcher {
       }
 
       if (!authResult.authenticated) {
+        this.authFailLimiter.consume(request.ip);
         socket.close(4401, 'Unauthorized runner secret');
         return;
       }
@@ -1117,26 +1165,50 @@ export class RunnerHub implements RunnerDispatcher {
     }));
 
     app.post('/api/runners/startup-status', async (request, reply) => {
-      const providedSecret = extractRunnerSecret(request);
+      const failCheck = this.authFailLimiter.check(request.ip);
+      if (!failCheck.allowed) {
+        reply.header('Retry-After', String(failCheck.resetAfterSec));
+        return reply.code(429).send({
+          error: 'too_many_requests',
+          message: 'Too many failed runner authentication attempts',
+        });
+      }
+
+      const providedSecret = extractRunnerSecret(request, this.allowQuerySecret);
       let authResult = verifyRunnerAuth(providedSecret, {
         sharedSecret: this.runnerSharedSecret,
         runnerTokens: this.runnerTokens,
+        requireAuth: this.requireRunnerAuth,
       });
+      const hasEnvSecrets =
+        Boolean(this.runnerSharedSecret) ||
+        this.runnerTokens.some((t) => t.token.length > 0);
       if (
-        providedSecret &&
         this.runnerTokenStore &&
-        (!authResult.authenticated || authResult.authMethod === 'none')
+        (!authResult.authenticated || (!hasEnvSecrets && authResult.authMethod === 'none'))
       ) {
-        const dbToken = await this.runnerTokenStore.verifyToken(providedSecret).catch(() => null);
-        if (dbToken) {
-          authResult = {
-            authenticated: true,
-            authMethod: 'runner_token',
-            tokenId: dbToken.name,
-          };
+        if (providedSecret) {
+          const dbToken = await this.runnerTokenStore.verifyToken(providedSecret).catch(() => null);
+          if (dbToken) {
+            authResult = {
+              authenticated: true,
+              authMethod: 'runner_token',
+              tokenId: dbToken.name,
+            };
+          }
+        }
+        if (!authResult.authenticated || (!hasEnvSecrets && authResult.authMethod === 'none')) {
+          const hasDbTokens = await this.runnerTokenStore
+            .list()
+            .then((rows) => rows.length > 0)
+            .catch(() => true);
+          if (hasDbTokens || this.requireRunnerAuth) {
+            authResult = { authenticated: false, authMethod: 'none', tokenId: null };
+          }
         }
       }
       if (!authResult.authenticated) {
+        this.authFailLimiter.consume(request.ip);
         return reply.code(401).send({
           error: 'unauthorized',
           message: 'Unauthorized runner secret',
@@ -1615,6 +1687,28 @@ export class RunnerHub implements RunnerDispatcher {
         const nowIso = new Date().toISOString();
         const existing = this.runners.get(message.runnerId);
         if (existing && existing.socket !== socket && existing.socket.readyState === WS_OPEN) {
+          const sameCredential =
+            (existing.authTokenDbId ?? null) === (authTokenDbId ?? null) &&
+            (existing.info.authTokenId ?? null) === (authTokenId ?? null);
+          if (!sameCredential) {
+            this.logger?.warn(
+              {
+                event: 'runner_id_hijack_rejected',
+                runnerId: message.runnerId,
+                existingTokenDbId: existing.authTokenDbId ?? null,
+                existingTokenId: existing.info.authTokenId ?? null,
+                incomingTokenDbId: authTokenDbId ?? null,
+                incomingTokenId: authTokenId ?? null,
+              },
+              'runner_id_hijack_rejected',
+            );
+            try {
+              socket.close(4409, 'Runner ID already claimed by another credential');
+            } catch {
+              // ignore
+            }
+            return;
+          }
           try {
             existing.socket.close(1000, 'Replaced by new connection');
           } catch {
@@ -1829,7 +1923,11 @@ export class RunnerHub implements RunnerDispatcher {
           }
         }
 
-        if (this.cliAuthVaultStore && message.authSyncEnabled !== false) {
+        if (
+          this.cliAuthVaultStore &&
+          message.authSyncEnabled !== false &&
+          connectedRunner.info.agentExecution !== false
+        ) {
           void this.syncRunnerAuthVaultOnHello(
             connectedRunner,
             message.authBundleHashes ?? {},

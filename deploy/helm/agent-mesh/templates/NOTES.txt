@@ -6,6 +6,9 @@ AgentMesh v3 has been deployed into namespace "{{ .Release.Namespace }}".
   Port-forward the web UI locally:
     kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "agent-mesh.webServiceName" . }} 8080:{{ .Values.web.servicePort }}
 {{- end }}
+{{- if .Values.mcpIngress.enabled }}
+  Public MCP endpoint (ONLY /mcp & /mcp/ exposed): https://{{ .Values.mcpIngress.host }}/mcp
+{{- end }}
 
 Verify server readiness and connected runner:
   kubectl -n {{ .Release.Namespace }} get pods
