@@ -75,9 +75,19 @@ function deriveRequestOrigin(request: FastifyRequest): string {
   return `${protocol}://${host}`;
 }
 
+function deriveResourceMetadataOrigin(
+  request: FastifyRequest,
+  oauth: McpOAuthEndpointConfig,
+): string {
+  if (oauth.resourceUrl) {
+    return new URL(oauth.resourceUrl).origin;
+  }
+  return deriveRequestOrigin(request);
+}
+
 function buildWwwAuthenticate(request: FastifyRequest, oauth?: McpOAuthEndpointConfig): string {
   if (oauth?.enabled) {
-    const metadataUrl = `${deriveRequestOrigin(request)}${MCP_PROTECTED_RESOURCE_MCP_PATH}`;
+    const metadataUrl = `${deriveResourceMetadataOrigin(request, oauth)}${MCP_PROTECTED_RESOURCE_MCP_PATH}`;
     return `Bearer realm="agentmesh-mcp", resource_metadata="${metadataUrl}"`;
   }
   return 'Bearer realm="agentmesh-mcp"';

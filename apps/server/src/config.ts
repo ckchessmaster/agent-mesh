@@ -343,13 +343,18 @@ export function loadConfig(
     const webUiAudience = parsed.OIDC_AUDIENCE ?? parsed.OIDC_CLIENT_ID;
     if (
       parsed.OIDC_ISSUER &&
-      webUiAudience &&
-      normalizeIssuerUrl(parsed.MCP_OAUTH_ISSUER) === normalizeIssuerUrl(parsed.OIDC_ISSUER) &&
-      parsed.MCP_OAUTH_AUDIENCE === webUiAudience
+      normalizeIssuerUrl(parsed.MCP_OAUTH_ISSUER) === normalizeIssuerUrl(parsed.OIDC_ISSUER)
     ) {
-      throw new Error(
-        'MCP_OAUTH_ISSUER and MCP_OAUTH_AUDIENCE must differ from the Web UI OIDC provider (OIDC_ISSUER / OIDC_AUDIENCE / OIDC_CLIENT_ID) to prevent cross-token reuse.',
-      );
+      if (!webUiAudience) {
+        throw new Error(
+          'OIDC_AUDIENCE or OIDC_CLIENT_ID must be configured when MCP_OAUTH_ENABLED=true and OIDC_ISSUER matches MCP_OAUTH_ISSUER, otherwise the Web UI verifier omits audience validation and would accept MCP JWTs.',
+        );
+      }
+      if (parsed.MCP_OAUTH_AUDIENCE === webUiAudience) {
+        throw new Error(
+          'MCP_OAUTH_ISSUER and MCP_OAUTH_AUDIENCE must differ from the Web UI OIDC provider (OIDC_ISSUER / OIDC_AUDIENCE / OIDC_CLIENT_ID) to prevent cross-token reuse.',
+        );
+      }
     }
   }
 

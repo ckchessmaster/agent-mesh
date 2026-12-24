@@ -926,6 +926,15 @@ describe('dedicated OAuth 2.1 support on /mcp', () => {
       }),
     ).toThrow(/must differ from the Web UI OIDC provider/);
 
+    expect(() =>
+      createTestConfig({
+        OIDC_ISSUER: WEB_ISSUER,
+        MCP_OAUTH_ENABLED: 'true',
+        MCP_OAUTH_ISSUER: WEB_ISSUER.replace(/\/$/, ''),
+        MCP_OAUTH_AUDIENCE: MCP_AUDIENCE,
+      }),
+    ).toThrow(/OIDC_AUDIENCE or OIDC_CLIENT_ID must be configured/);
+
     const presetCfg = createTestConfig({ MCP_OAUTH_DEFAULT_SCOPES: 'agent' });
     expect(presetCfg.mcpOAuthDefaultScopes).toEqual([...MCP_KEY_PRESET_SCOPES.agent]);
 
@@ -972,12 +981,12 @@ describe('dedicated OAuth 2.1 support on /mcp', () => {
     const challenge = await enabledApp.inject({
       method: 'POST',
       url: '/mcp',
-      headers: { host: 'mcp.example.com' },
+      headers: { host: 'evil.example.net' },
       payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
     });
     expect(challenge.statusCode).toBe(401);
     expect(challenge.headers['www-authenticate']).toContain(
-      'resource_metadata="http://mcp.example.com/.well-known/oauth-protected-resource/mcp"',
+      'resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"',
     );
   });
 
