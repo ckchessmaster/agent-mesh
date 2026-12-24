@@ -1133,6 +1133,35 @@ describe('DB-backed multi-client OAuth 2.1 support on /mcp', () => {
     expect(toolNames).toContain('memory_search');
     expect(toolNames).not.toContain('memory_save');
     expect(toolNames).not.toContain('mcp_server_create');
+
+    // Updating allowedGroups via PATCH must take effect immediately (no stale verifier cache).
+    const clients = await app.ctx.mcpOAuthClientStore.list();
+    const clientId = clients[0]!.id;
+    const tighten = await app.inject({
+      method: 'PATCH',
+      url: `/api/mcp-oauth-clients/${clientId}`,
+      headers: { authorization: 'Bearer test-api-key' },
+      payload: { allowedGroups: ['other-group'] },
+    });
+    expect(tighten.statusCode).toBe(200);
+
+    const nowDenied = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      remoteAddress: '198.51.100.78',
+      headers: { authorization: `Bearer ${narrowed}` },
+      payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
+    });
+    expect(nowDenied.statusCode).toBe(403);
+
+    const nowAllowed = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      remoteAddress: '198.51.100.78',
+      headers: { authorization: `Bearer ${wrongGroup}` },
+      payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
+    });
+    expect(nowAllowed.statusCode).toBe(200);
   });
 
   it('rejects creating an OAuth client matching the Web UI provider', async () => {

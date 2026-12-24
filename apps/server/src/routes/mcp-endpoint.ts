@@ -240,7 +240,6 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
         {
           issuer: client.issuer,
           audience: client.clientId,
-          allowedGroups: client.allowedGroups ?? undefined,
           requireEmailVerified: true,
         },
         oauth?.verifierOptions,
@@ -438,6 +437,23 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
               return forbidden(reply, result.message);
             }
             return failAuth('invalid_oauth_token', result.message);
+          }
+
+          if (matchedClient.allowedGroups && matchedClient.allowedGroups.length > 0) {
+            const memberships = extractGroupAndRoleClaims(result.user.claims);
+            if (!memberships.some((g) => matchedClient.allowedGroups!.includes(g))) {
+              const reason = 'Authenticated user is not in an allowed group.';
+              request.log.warn(
+                {
+                  event: 'mcp_oauth_forbidden',
+                  ip: request.ip,
+                  clientId: matchedClient.id,
+                  reason,
+                },
+                'mcp_oauth_forbidden',
+              );
+              return forbidden(reply, reason);
+            }
           }
 
           const scopes = resolveClientEffectiveScopes(result.user.claims, matchedClient);
