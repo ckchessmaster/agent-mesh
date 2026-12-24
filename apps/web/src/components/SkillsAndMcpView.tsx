@@ -39,7 +39,11 @@ export function SkillsAndMcpView({
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 pt-2 sm:px-6">
-        <div className="mx-auto flex max-w-6xl gap-1" role="tablist" aria-label="Skills and MCP">
+        <div
+          className="mx-auto flex max-w-6xl gap-1 overflow-x-auto"
+          role="tablist"
+          aria-label="Skills and MCP"
+        >
           {tabs.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
@@ -47,7 +51,7 @@ export function SkillsAndMcpView({
               role="tab"
               aria-selected={tab === id}
               onClick={() => setTab(id)}
-              className={`inline-flex items-center gap-1.5 rounded-t-lg border-b-2 px-3 py-2 text-xs font-medium transition ${
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-t-lg border-b-2 px-3 py-2 text-xs font-medium transition ${
                 tab === id
                   ? 'border-indigo-500 text-indigo-700 dark:text-indigo-400'
                   : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -72,9 +76,15 @@ export function SkillsAndMcpView({
         ) : tab === 'mcp' ? (
           <McpServersView projects={projects} />
         ) : tab === 'mcp-keys' ? (
-          <McpKeysPanel projects={projects} />
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+            <div className="mx-auto max-w-4xl p-4 sm:p-6">
+              <McpKeysPanel projects={projects} />
+            </div>
+          </div>
         ) : (
-          <McpOAuthClientsPanel projects={projects} />
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+            <McpOAuthClientsPanel projects={projects} />
+          </div>
         )}
       </div>
     </div>

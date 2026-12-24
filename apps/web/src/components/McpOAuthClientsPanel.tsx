@@ -609,7 +609,7 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-muted)]">
                     <span>Client ID:</span>
-                    <code className="text-[var(--text-secondary)]">{client.clientId}</code>
+                    <code className="break-all text-[var(--text-secondary)]">{client.clientId}</code>
                     <button
                       type="button"
                       onClick={() => void handleCopyClientId(client)}
@@ -627,7 +627,7 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
                       )}
                     </button>
                   </div>
-                  <div className="text-xs text-[var(--text-muted)]">
+                  <div className="break-all text-xs text-[var(--text-muted)]">
                     Redirect URIs: {client.redirectUris.join(', ')}
                   </div>
                   {client.allowedGroups && client.allowedGroups.length > 0 && (
