@@ -560,4 +560,269 @@ describe('inbound MCP endpoint (POST /mcp)', () => {
     expect(deleted.isError).toBeFalsy();
     expect(deleted.payload['deleted']).toBe(true);
   });
+
+  // -------------------------------------------------------------------------
+  // Security hardening regression tests
+  // -------------------------------------------------------------------------
+
+  it('supports 2025-11-25 & 2025-06-18 negotiation and sets WWW-Authenticate on 401', async () => {
+    const { app } = await setup();
+    const unauth = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { 'content-type': 'application/json' },
+      payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
+    });
+    expect(unauth.statusCode).toBe(401);
+    expect(unauth.headers['www-authenticate']).toContain('Bearer');
+
+    const key = await createKey(app, 'Proto', ['projects:read']);
+    for (const ver of ['2025-11-25', '2025-06-18']) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+        payload: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: ver } },
+      });
+      expect(res.statusCode).toBe(200);
+      expect((res.json() as JsonRpcResponse).result?.protocolVersion).toBe(ver);
+    }
+  });
+
+  it('blocks project-scoped keys from mutating global resources or accessing global sessions', async () => {
+    const { app } = await setup();
+    const projA = await app.ctx.projectStore.create({ name: 'Project A', slug: 'proj-a-sec' });
+    const scopedKey = await createKey(app, 'Scoped Full', [...MCP_KEY_SCOPES], {
+      allowedProjectIds: [projA.id],
+    });
+
+    // Global memory save/update/delete denied.
+    const globalMem = await app.ctx.memoryStore.create({
+      scope: 'global',
+      projectId: null,
+      title: 'Global agent mem',
+      content: 'body',
+      category: 'fact',
+      tags: [],
+      pinned: false,
+      source: 'agent',
+      sourceSessionId: null,
+    });
+    expect((await callTool(app, scopedKey, 'memory_save', { title: 'G', content: 'C', scope: 'global' })).payload['errorCode']).toBe('forbidden');
+    expect((await callTool(app, scopedKey, 'memory_update', { id: globalMem.id, title: 'Hacked' })).payload['errorCode']).toBe('forbidden');
+    expect((await callTool(app, scopedKey, 'memory_delete', { id: globalMem.id })).payload['errorCode']).toBe('forbidden');
+
+    // Global skill create/promote/always-inject denied.
+    expect((await callTool(app, scopedKey, 'skill_create', { name: 'gskill', content: 'x' })).payload['errorCode']).toBe('forbidden');
+    const pSkill = await app.ctx.customSkillStore.create({
+      name: 'pskill',
+      description: '',
+      slashCommand: null,
+      projectId: projA.id,
+      modeHint: 'inherit',
+      triggerMode: 'auto',
+      autoInject: false,
+      enabled: true,
+      content: 'hello',
+    });
+    expect((await callTool(app, scopedKey, 'skill_update', { id: pSkill.id, projectId: null })).payload['errorCode']).toBe('forbidden');
+    expect((await callTool(app, scopedKey, 'skill_create', { name: 'always', content: 'x', projectId: projA.id, triggerMode: 'always' })).payload['errorCode']).toBe('forbidden');
+
+    // Global session hidden & inaccessible; global session create denied.
+    const globalSess = await app.ctx.sessionStore.create({
+      projectId: null,
+      repoId: null,
+      title: 'Unscoped global session',
+      goal: '',
+      mode: 'grill_me',
+      phase: 'chat',
+      baseBranch: 'main',
+    });
+    const listRes = await callTool(app, scopedKey, 'session_list', {});
+    expect((listRes.payload['sessions'] as Array<{ id: string }>).map((s) => s.id)).not.toContain(globalSess.id);
+    expect((await callTool(app, scopedKey, 'session_get', { sessionId: globalSess.id })).payload['errorCode']).toBe('forbidden');
+    expect((await callTool(app, scopedKey, 'session_create', { title: 'Sneaky global' })).payload['errorCode']).toBe('forbidden');
+
+    // Global MCP server mutations denied.
+    const gMcp = await app.ctx.mcpServerStore.create({
+      name: 'global-mcp',
+      scope: 'global',
+      transport: 'http',
+      url: 'https://mcp.example.com/global',
+    });
+    expect((await callTool(app, scopedKey, 'mcp_server_update', { id: gMcp.id, description: 'nope' })).payload['errorCode']).toBe('forbidden');
+    expect((await callTool(app, scopedKey, 'mcp_server_delete', { id: gMcp.id })).payload['errorCode']).toBe('forbidden');
+  });
+
+  it('prevents repoId allowlist bypass, /ship via MCP, pinned memory saves, and respects global memory search', async () => {
+    const { app } = await setup();
+    const projA = await app.ctx.projectStore.create({ name: 'A', slug: 'sec-a' });
+    const projB = await app.ctx.projectStore.create({ name: 'B', slug: 'sec-b' });
+    const repoB = await app.ctx.repoStore.create({
+      name: 'Repo B',
+      cloneUrl: 'https://github.com/org/repo-b.git',
+    });
+    await app.ctx.projectStore.linkRepo(projB.id, repoB.id);
+
+    const key = await createKey(app, 'Scoped', [...MCP_KEY_SCOPES], { allowedProjectIds: [projA.id] });
+    const bypass = await callTool(app, key, 'session_create', {
+      projectId: projA.id,
+      repoId: repoB.id,
+      title: 'Bypass',
+    });
+    expect(bypass.isError).toBe(true);
+    expect(bypass.payload['errorCode']).toBe('forbidden');
+
+    const fullKey = await createKey(app, 'Full', [...MCP_KEY_SCOPES]);
+    expect((await callTool(app, fullKey, 'session_create', { initialMessage: '/ship now' })).payload['errorCode']).toBe('forbidden');
+
+    const sess = await app.ctx.sessionStore.create({
+      projectId: projA.id,
+      repoId: null,
+      title: 'Ship test',
+      goal: '',
+      mode: 'grill_me',
+      phase: 'chat',
+      baseBranch: 'main',
+    });
+    expect((await callTool(app, fullKey, 'session_send_message', { sessionId: sess.id, content: '/ship merge' })).payload['errorCode']).toBe('forbidden');
+
+    // pinned: true rejected on memory_save
+    expect((await callTool(app, fullKey, 'memory_save', { title: 'P', content: 'C', pinned: true })).payload['errorCode']).toBe('forbidden');
+
+    // memory_search scope: 'global' returns only global memories
+    await app.ctx.memoryStore.create({
+      scope: 'global',
+      projectId: null,
+      title: 'Only Global',
+      content: 'needle-token',
+      category: 'fact',
+      tags: [],
+      pinned: false,
+      source: 'agent',
+      sourceSessionId: null,
+    });
+    await app.ctx.memoryStore.create({
+      scope: 'project',
+      projectId: projA.id,
+      title: 'Only Project',
+      content: 'needle-token',
+      category: 'fact',
+      tags: [],
+      pinned: false,
+      source: 'agent',
+      sourceSessionId: null,
+    });
+    const search = await callTool(app, fullKey, 'memory_search', { query: 'needle-token', scope: 'global' });
+    const titles = (search.payload['memories'] as Array<{ title: string }>).map((m) => m.title);
+    expect(titles).toEqual(['Only Global']);
+  });
+
+  it('blocks stdio registration and private/internal URLs by default on /mcp, and honors projectId filter in mcp_server_list', async () => {
+    const { app } = await setup();
+    const projA = await app.ctx.projectStore.create({ name: 'A', slug: 'mcp-a' });
+    const projB = await app.ctx.projectStore.create({ name: 'B', slug: 'mcp-b' });
+    const fullKey = await createKey(app, 'Full', [...MCP_KEY_SCOPES]);
+
+    expect((await callTool(app, fullKey, 'mcp_server_create', { name: 'std', transport: 'stdio', command: 'node' })).payload['errorCode']).toBe('forbidden');
+    for (const url of [
+      'http://127.0.0.1:8080/mcp',
+      'http://localhost:3000/mcp',
+      'http://169.254.169.254/latest/meta-data',
+      'http://192.168.1.10/mcp',
+      'http://10.0.0.5/mcp',
+      'http://agent-mesh-server.default.svc.cluster.local:5000/mcp',
+    ]) {
+      const res = await callTool(app, fullKey, 'mcp_server_create', { name: 'priv', transport: 'http', url });
+      expect(res.payload['errorCode'], `Expected ${url} to be blocked`).toBe('forbidden');
+    }
+
+    await app.ctx.mcpServerStore.create({ name: 'srv-a', scope: 'project', projectId: projA.id, transport: 'http', url: 'https://a.example.com/mcp' });
+    await app.ctx.mcpServerStore.create({ name: 'srv-b', scope: 'project', projectId: projB.id, transport: 'http', url: 'https://b.example.com/mcp' });
+    const listA = await callTool(app, fullKey, 'mcp_server_list', { projectId: projA.id });
+    const names = (listA.payload['servers'] as Array<{ name: string }>).map((s) => s.name);
+    expect(names).toContain('srv-a');
+    expect(names).not.toContain('srv-b');
+  });
+
+  it('enforces Origin header allowlist, batch caps, rate limiting, and readOnly/allowSessionWrites policies', async () => {
+    const config = createTestConfig({
+      MCP_ALLOWED_ORIGINS: 'https://allowed.example.com',
+      MCP_MAX_BATCH_SIZE: '2',
+      MCP_AUTH_FAIL_RATE_LIMIT_MAX: '2',
+      MCP_RATE_LIMIT_MAX: '3',
+      MCP_READ_ONLY: 'true',
+    });
+    const app = await buildApp({ config });
+    apps.push(app);
+    const key = await createKey(app, 'RO', [...MCP_KEY_SCOPES]);
+
+    // Disallowed Origin -> 403
+    const badOrigin = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { origin: 'https://evil.example.com', authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
+    });
+    expect(badOrigin.statusCode).toBe(403);
+
+    // Allowed Origin -> 200 and readOnly hides write tools
+    const listRes = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { origin: 'https://allowed.example.com', authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+    });
+    expect(listRes.statusCode).toBe(200);
+    const toolNames = ((listRes.json() as JsonRpcResponse).result?.tools ?? []).map((t) => t.name);
+    expect(toolNames).toContain('memory_search');
+    expect(toolNames).not.toContain('memory_save');
+
+    // Empty batch and oversized batch -> -32600
+    const emptyBatch = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      payload: [],
+    });
+    expect((emptyBatch.json() as JsonRpcResponse).error?.code).toBe(-32600);
+
+    const bigBatch = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      payload: [
+        { jsonrpc: '2.0', id: 1, method: 'ping' },
+        { jsonrpc: '2.0', id: 2, method: 'ping' },
+        { jsonrpc: '2.0', id: 3, method: 'ping' },
+      ],
+    });
+    expect((bigBatch.json() as JsonRpcResponse).error?.code).toBe(-32600);
+
+    // 4th request hits per-key rate limit (max 3) -> 429
+    const rateLimited = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      payload: { jsonrpc: '2.0', id: 4, method: 'ping' },
+    });
+    expect(rateLimited.statusCode).toBe(429);
+    expect(rateLimited.headers['retry-after']).toBeDefined();
+
+    // Auth-fail limiter triggers 429 after 2 failed attempts without calling verifyKey on 3rd
+    let verifyCalls = 0;
+    const origVerify = app.ctx.mcpKeyStore.verifyKey.bind(app.ctx.mcpKeyStore);
+    app.ctx.mcpKeyStore.verifyKey = async (k: string) => {
+      verifyCalls += 1;
+      return origVerify(k);
+    };
+    const badHeaders = { authorization: 'Bearer amm_invalid_key', 'content-type': 'application/json' };
+    const f1 = await app.inject({ method: 'POST', url: '/mcp', remoteAddress: '203.0.113.99', headers: badHeaders, payload: { jsonrpc: '2.0', id: 1, method: 'ping' } });
+    const f2 = await app.inject({ method: 'POST', url: '/mcp', remoteAddress: '203.0.113.99', headers: badHeaders, payload: { jsonrpc: '2.0', id: 1, method: 'ping' } });
+    const f3 = await app.inject({ method: 'POST', url: '/mcp', remoteAddress: '203.0.113.99', headers: badHeaders, payload: { jsonrpc: '2.0', id: 1, method: 'ping' } });
+    expect(f1.statusCode).toBe(401);
+    expect(f2.statusCode).toBe(401);
+    expect(f3.statusCode).toBe(429);
+    expect(verifyCalls).toBe(2);
+  });
 });

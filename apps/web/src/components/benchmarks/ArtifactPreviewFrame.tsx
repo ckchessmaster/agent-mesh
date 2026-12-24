@@ -76,7 +76,17 @@ export function ArtifactPreviewFrame({
     [reloadNonce, htmlContent],
   );
 
-  const srcDoc = useMemo(() => buildInstrumentedHtml(htmlContent, token), [htmlContent, token]);
+  const instrumentedHtml = useMemo(
+    () => buildInstrumentedHtml(htmlContent, token),
+    [htmlContent, token],
+  );
+
+  const sendInitToFrame = (frame: HTMLIFrameElement | null) => {
+    frame?.contentWindow?.postMessage(
+      { __agentmeshBenchInit: true, html: instrumentedHtml },
+      '*',
+    );
+  };
 
   useEffect(() => {
     setLiveErrors([]);
@@ -90,9 +100,22 @@ export function ArtifactPreviewFrame({
       if (!fromMain && !fromFull) return;
 
       const data = event.data as
-        | { __agentmeshBench?: boolean; token?: string; level?: string; text?: string }
+        | {
+            __agentmeshBenchReady?: boolean;
+            __agentmeshBench?: boolean;
+            token?: string;
+            level?: string;
+            text?: string;
+          }
         | undefined;
-      if (!data || !data.__agentmeshBench || data.token !== token) return;
+      if (!data) return;
+
+      if (data.__agentmeshBenchReady === true) {
+        sendInitToFrame(fromFull ? fullscreenIframeRef.current : iframeRef.current);
+        return;
+      }
+
+      if (!data.__agentmeshBench || data.token !== token) return;
 
       const level = data.level === 'pageerror' ? 'pageerror' : 'error';
       const entry: BenchmarkConsoleEntry = {
@@ -110,7 +133,7 @@ export function ArtifactPreviewFrame({
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [token, onRuntimeErrorsChange]);
+  }, [token, instrumentedHtml, onRuntimeErrorsChange]);
 
   useEffect(() => {
     if (!fullscreen) return;
@@ -192,10 +215,11 @@ export function ArtifactPreviewFrame({
         {renderToolbar(false)}
         <iframe
           ref={iframeRef}
-          key={`inline-${reloadNonce}`}
+          key={`inline-${token}`}
           title={title}
           sandbox="allow-scripts"
-          srcDoc={srcDoc}
+          src="/artifact-sandbox.html"
+          onLoad={() => sendInitToFrame(iframeRef.current)}
           className={`w-full border-0 bg-[#090d16] ${heightClass}`}
         />
       </div>
@@ -223,10 +247,11 @@ export function ArtifactPreviewFrame({
             {renderToolbar(true)}
             <iframe
               ref={fullscreenIframeRef}
-              key={`full-${reloadNonce}`}
+              key={`full-${token}`}
               title={`${title} (Fullscreen)`}
               sandbox="allow-scripts"
-              srcDoc={srcDoc}
+              src="/artifact-sandbox.html"
+              onLoad={() => sendInitToFrame(fullscreenIframeRef.current)}
               className="w-full flex-1 border-0 bg-[#090d16]"
             />
           </div>

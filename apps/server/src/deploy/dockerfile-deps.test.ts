@@ -55,6 +55,13 @@ describe('package-lock.json nested node_modules layout', () => {
     // drizzle-orm@0.45.4 lives under apps/server/node_modules, not root.
     expect(workspacesWithNestedNodeModules().has('apps/server')).toBe(true);
   });
+
+  it('hoists a single shared copy of zod to root node_modules so instanceof ZodError works across workspaces', () => {
+    const zodEntries = Object.keys(lock.packages).filter(
+      (key) => key === 'node_modules/zod' || key.endsWith('/node_modules/zod'),
+    );
+    expect(zodEntries).toEqual(['node_modules/zod']);
+  });
 });
 
 describe.each([

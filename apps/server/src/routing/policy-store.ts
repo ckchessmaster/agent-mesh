@@ -26,8 +26,8 @@ export const RoutingTierTargetInputSchema = z.object({
   modelId: z
     .string()
     .trim()
-    .optional()
-    .transform((val) => (val && val.length > 0 ? val : undefined)),
+    .transform((val) => (val.length > 0 ? val : undefined))
+    .optional(),
 });
 
 export const RoutingTiersMapSchema = z.object({

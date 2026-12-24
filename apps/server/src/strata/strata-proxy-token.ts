@@ -3,6 +3,7 @@ import { THINKING_LEVELS } from '@agentmesh/shared';
 import type { ThinkingLevel } from '@agentmesh/shared';
 
 export interface StrataProxyTokenPayload {
+  typ?: 'strata_proxy';
   runnerId: string;
   instanceId: string;
   sessionId: string | null;
@@ -44,6 +45,7 @@ export function createStrataProxyToken(
   const nowMs = options.nowMs ?? Date.now();
   const ttlMs = options.ttlMs ?? 4 * 60 * 60 * 1000;
   const full: StrataProxyTokenPayload = {
+    typ: 'strata_proxy',
     runnerId: payload.runnerId,
     instanceId: payload.instanceId,
     sessionId: payload.sessionId,
@@ -85,6 +87,9 @@ export function verifyStrataProxyToken(
   if (!decoded || typeof decoded !== 'object') return null;
 
   const payload = decoded as Partial<StrataProxyTokenPayload>;
+  if (payload.typ !== undefined && payload.typ !== 'strata_proxy') {
+    return null;
+  }
   if (
     typeof payload.runnerId !== 'string' ||
     typeof payload.instanceId !== 'string' ||

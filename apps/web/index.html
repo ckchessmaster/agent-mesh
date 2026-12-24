@@ -16,17 +16,7 @@
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="apple-touch-icon" href="/icon.svg" />
     <title>AgentMesh</title>
-    <script>
-      (() => {
-        try {
-          const saved = localStorage.getItem('agentmesh-theme');
-          const prefersLight = window.matchMedia('(prefers-color-scheme: light)').matches;
-          const theme = saved || (prefersLight ? 'light' : 'dark');
-          document.documentElement.classList.toggle('dark', theme === 'dark');
-          document.documentElement.dataset.theme = theme;
-        } catch {}
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
   </head>
   <body class="bg-[var(--bg-canvas)] text-[var(--text-primary)] antialiased selection:bg-indigo-500/30">
     <div id="root"></div>

@@ -2136,7 +2136,7 @@ export const ServerToRunnerMessageSchema = z
       !msg.installCommandWindows?.trim()
     ) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         message: 'install_companion requires installCommand or installCommandWindows',
       });
     }

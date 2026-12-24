@@ -96,6 +96,158 @@ describe('Config & Fastify App Factory', () => {
     expect(() => loadConfig({ NODE_ENV: 'production' }, { warn: () => {} })).toThrow(
       /MASTER_ENCRYPTION_KEY is required/,
     );
+
+    const key = randomBytes(32).toString('hex');
+    expect(() =>
+      loadConfig({ NODE_ENV: 'production', MASTER_ENCRYPTION_KEY: key }, { warn: () => {} }),
+    ).toThrow(/OIDC_ISSUER or STATIC_API_KEY/);
+
+    expect(() =>
+      loadConfig(
+        {
+          NODE_ENV: 'production',
+          MASTER_ENCRYPTION_KEY: key,
+          STATIC_API_KEY: 'prod-api-key',
+        },
+        { warn: () => {} },
+      ),
+    ).toThrow(/RUNNER_SHARED_SECRET or RUNNER_TOKENS/);
+
+    const allowedProd = loadConfig(
+      {
+        NODE_ENV: 'production',
+        MASTER_ENCRYPTION_KEY: key,
+        STATIC_API_KEY: 'prod-api-key',
+        RUNNER_SHARED_SECRET: 'prod-runner-secret',
+      },
+      { warn: () => {} },
+    );
+    expect(allowedProd.allowInsecureDevAuth).toBe(false);
+    expect(allowedProd.corsOrigins).toBeUndefined();
+
+    const bypassedProd = loadConfig(
+      {
+        NODE_ENV: 'production',
+        MASTER_ENCRYPTION_KEY: key,
+        ALLOW_INSECURE_DEV_AUTH: 'true',
+      },
+      { warn: () => {} },
+    );
+    expect(bypassedProd.allowInsecureDevAuth).toBe(true);
+  });
+
+  it('enforces strict CORS defaults in production and redacts sensitive query params', async () => {
+    const key = randomBytes(32).toString('hex');
+    const prodApp = await buildApp({
+      config: loadConfig(
+        {
+          NODE_ENV: 'production',
+          MASTER_ENCRYPTION_KEY: key,
+          STATIC_API_KEY: 'prod-key',
+          RUNNER_SHARED_SECRET: 'prod-runner-secret',
+        },
+        { warn: () => {} },
+      ),
+      logger: false,
+    });
+    const noCors = await prodApp.inject({
+      method: 'OPTIONS',
+      url: '/api/auth/config',
+      headers: {
+        origin: 'https://evil.example.com',
+        'access-control-request-method': 'GET',
+      },
+    });
+    expect(noCors.headers['access-control-allow-origin']).toBeUndefined();
+    await prodApp.close();
+
+    const allowCorsApp = await buildApp({
+      config: loadConfig(
+        {
+          NODE_ENV: 'production',
+          MASTER_ENCRYPTION_KEY: key,
+          STATIC_API_KEY: 'prod-key',
+          RUNNER_SHARED_SECRET: 'prod-runner-secret',
+          CORS_ORIGIN: 'https://a.example.com, https://b.example.com',
+        },
+        { warn: () => {} },
+      ),
+      logger: false,
+    });
+    const allowed = await allowCorsApp.inject({
+      method: 'OPTIONS',
+      url: '/api/auth/config',
+      headers: {
+        origin: 'https://b.example.com',
+        'access-control-request-method': 'GET',
+      },
+    });
+    expect(allowed.headers['access-control-allow-origin']).toBe('https://b.example.com');
+    const denied = await allowCorsApp.inject({
+      method: 'OPTIONS',
+      url: '/api/auth/config',
+      headers: {
+        origin: 'https://evil.example.com',
+        'access-control-request-method': 'GET',
+      },
+    });
+    expect(denied.headers['access-control-allow-origin']).toBeUndefined();
+    await allowCorsApp.close();
+
+    const { redactSensitiveUrl } = await import('./app.js');
+    const redacted = redactSensitiveUrl(
+      '/ws/runner?secret=s1&key=k1&code=c1&id_token=i1&refresh_token=r1&token=t1&ok=1',
+    );
+    expect(redacted).toBe(
+      '/ws/runner?secret=[REDACTED]&key=[REDACTED]&code=[REDACTED]&id_token=[REDACTED]&refresh_token=[REDACTED]&token=[REDACTED]&ok=1',
+    );
+  });
+
+  it('sanitizes /readyz storage detail from unauthenticated responses', async () => {
+    const app = await buildApp({
+      config: createTestConfig(),
+      attachmentStorage: {
+        mode: 's3',
+        putObject: async () => ({ storageKey: 'k', sizeBytes: 0, sha256: 'x' }),
+        getObject: async () => null,
+        deleteObject: async () => {},
+        healthCheck: async () => ({
+          ok: false,
+          mode: 's3',
+          detail: 'ECONNREFUSED http://internal-seaweedfs:8333 secret-bucket-error',
+        }),
+      } as never,
+    });
+    const res = await app.inject({ method: 'GET', url: '/readyz' });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toEqual({
+      status: 'not_ready',
+      checks: {
+        database: { ok: true, mode: 'in_memory' },
+        storage: { ok: false, mode: 's3' },
+      },
+    });
+    expect(JSON.stringify(res.json())).not.toContain('ECONNREFUSED');
+    await app.close();
+  });
+
+  it('maps @agentmesh/shared ZodError instances to 400 validation_error (single hoisted zod)', async () => {
+    const { CreateProjectInputSchema } = await import('@agentmesh/shared');
+    const app = await buildApp({ config: createTestConfig() });
+    app.post('/__test/shared-zod', async (request) => {
+      CreateProjectInputSchema.parse(request.body);
+      return { ok: true };
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/__test/shared-zod',
+      headers: { authorization: 'Bearer test-api-key' },
+      payload: { name: '' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toBe('validation_error');
+    await app.close();
   });
 
   it('serves /healthz, /readyz, and /api/auth/config publicly', async () => {

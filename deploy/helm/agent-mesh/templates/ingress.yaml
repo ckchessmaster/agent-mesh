@@ -47,6 +47,13 @@ spec:
                 name: {{ include "agent-mesh.serverServiceName" . }}
                 port:
                   number: {{ .Values.server.port }}
+          - path: /mcp
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "agent-mesh.serverServiceName" . }}
+                port:
+                  number: {{ .Values.server.port }}
           - path: /
             pathType: Prefix
             backend:

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   decryptJson,
   decryptSecret,
+  deriveSubkey,
   encryptJson,
   encryptSecret,
   isEncryptedSecret,
@@ -86,5 +87,17 @@ describe('AES-256-GCM secret encryption', () => {
     const encrypted = encryptJson(creds, keyHex);
     expect(encrypted).not.toContain('sk-ant-api03-secret');
     expect(decryptJson<typeof creds>(encrypted, keyB64)).toEqual(creds);
+  });
+
+  it('derives distinct domain-separated 32-byte subkeys via HKDF', () => {
+    const a = deriveSubkey(keyBuf, 'agentmesh-memory-turn-token-v1');
+    const b = deriveSubkey(keyBuf, 'agentmesh-strata-proxy-token-v1');
+    const aAgain = deriveSubkey(keyHex, 'agentmesh-memory-turn-token-v1');
+
+    expect(a.length).toBe(32);
+    expect(b.length).toBe(32);
+    expect(a.equals(b)).toBe(false);
+    expect(a.equals(keyBuf)).toBe(false);
+    expect(a.equals(aAgain)).toBe(true);
   });
 });

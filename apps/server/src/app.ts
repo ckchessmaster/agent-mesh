@@ -105,6 +105,8 @@ import {
   type RunnerSettingsStore,
 } from './runner/runner-settings-store.js';
 import { createAuthVerifier, registerAuthHook, DEFAULT_PUBLIC_PATHS } from './security/auth.js';
+import { deriveSubkey } from './security/crypto.js';
+import { RateLimiter } from './security/rate-limiter.js';
 import {
   DrizzleApiKeyStore,
   InMemoryApiKeyStore,
@@ -267,7 +269,7 @@ declare module 'fastify' {
 }
 
 const SENSITIVE_QUERY_PARAM_RE =
-  /([?&](?:token|access_token|auth_token|api_key)=)[^&]*/gi;
+  /([?&](?:token|access_token|auth_token|api_key|secret|key|code|id_token|refresh_token)=)[^&]*/gi;
 
 export function redactSensitiveUrl(url: string): string {
   return url.replace(SENSITIVE_QUERY_PARAM_RE, '$1[REDACTED]');
@@ -292,9 +294,28 @@ export function createDefaultServerLoggerOptions(): FastifyServerOptions['logger
   };
 }
 
+function toFastifyTrustProxy(
+  cfg: AppConfig['trustProxy'],
+): boolean | string | string[] | ((address: string, hop: number) => boolean) {
+  if (typeof cfg === 'number') {
+    const maxHops = cfg;
+    return (_address: string, hop: number) => hop < maxHops;
+  }
+  return cfg;
+}
+
 export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInstance> {
   const config = deps.config ?? loadConfig();
+  const memoryTurnTokenSecret = deriveSubkey(
+    config.masterEncryptionKey,
+    'agentmesh-memory-turn-token-v1',
+  );
+  const strataProxyTokenSecret = deriveSubkey(
+    config.masterEncryptionKey,
+    'agentmesh-strata-proxy-token-v1',
+  );
   const app = Fastify({
+    trustProxy: toFastifyTrustProxy(config.trustProxy),
     logger:
       deps.logger ??
       (config.nodeEnv !== 'test' ? createDefaultServerLoggerOptions() : false),
@@ -352,6 +373,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
         oidcAudience: config.oidcAudience,
         oidcClientId: config.oidcClientId,
         oidcJwksUri: config.oidcJwksUri,
+        oidcAllowedGroups: config.oidcAllowedGroups,
+        oidcAllowedEmails: config.oidcAllowedEmails,
       },
       {
         ...deps.authOptions,
@@ -437,6 +460,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     new RunnerHub({
       runnerSharedSecret: config.runnerSharedSecret,
       runnerTokens: config.runnerTokens,
+      requireRunnerAuth: config.nodeEnv === 'production' && !config.allowInsecureDevAuth,
+      allowQuerySecret: config.nodeEnv !== 'production',
       runnerTokenStore,
       runnerSettingsStore,
       cliAuthVaultStore,
@@ -583,7 +608,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       customSkillStore,
       mcpServerStore,
       memoryStore,
-      memoryTurnTokenSecret: config.masterEncryptionKey,
+      memoryTurnTokenSecret,
+      strataProxyTokenSecret,
       onShipRequested:
         deps.onShipRequested ??
         (async (session, args) => {
@@ -716,9 +742,15 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   });
 
   // Core Fastify plugins
+  const corsOrigin =
+    config.corsOrigins && config.corsOrigins.length > 0
+      ? config.corsOrigins
+      : config.nodeEnv === 'production'
+        ? false
+        : true;
   await app.register(cors, {
-    origin: config.corsOrigin ?? true,
-    credentials: true,
+    origin: corsOrigin,
+    credentials: corsOrigin !== false,
   });
 
   await app.register(multipart, {
@@ -758,7 +790,11 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   });
 
   // Global authentication hook (public paths bypass automatically)
-  registerAuthHook(app, authVerifier);
+  const apiAuthFailLimiter = new RateLimiter({
+    windowMs: 60_000,
+    max: config.mcpAuthFailRateLimitMax,
+  });
+  registerAuthHook(app, authVerifier, { authFailLimiter: apiAuthFailLimiter });
 
   // Core routes
   registerHealthRoutes(app, {
@@ -796,7 +832,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   registerStrataRoutes(app, {
     runnerHub,
     telemetryStore: strataTelemetryStore,
-    proxyTokenSecret: config.masterEncryptionKey,
+    proxyTokenSecret: strataProxyTokenSecret,
     providerStore,
     quotaHealth,
   });
@@ -823,6 +859,17 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     sessionStore,
     sessionOrchestrator,
     mcpServerStore,
+    security: {
+      allowedOrigins: config.mcpAllowedOrigins,
+      allowStdioRegistration: config.mcpAllowStdioRegistration,
+      allowPrivateServerUrls: config.mcpAllowPrivateServerUrls,
+      allowSessionWrites: config.mcpAllowSessionWrites,
+      readOnly: config.mcpReadOnly,
+      maxBatchSize: config.mcpMaxBatchSize,
+      rateLimitMax: config.mcpRateLimitMax,
+      ipRateLimitMax: config.mcpIpRateLimitMax,
+      authFailRateLimitMax: config.mcpAuthFailRateLimitMax,
+    },
   });
   // OpenAI-compatible external API for on-prem Strata providers. Authenticated
   // by the global auth hook (external `am_...` keys, STATIC_API_KEY, or OIDC).
@@ -885,7 +932,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   });
   registerMemoryRoutes(app, {
     memoryStore,
-    memoryTokenSecret: config.masterEncryptionKey,
+    memoryTokenSecret: memoryTurnTokenSecret,
     projectStore,
     now: deps.now,
   });

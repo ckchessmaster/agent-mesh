@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import type { MemoryDto } from '@agentmesh/shared';
 import {
   CreateCustomSkillSchema,
@@ -36,7 +37,55 @@ export const INBOUND_MCP_SERVER_NAME = 'agentmesh';
 export const INBOUND_MCP_SERVER_VERSION = '3.0.0';
 /** Default negotiated protocol version (matches the runner-side stdio servers). */
 export const INBOUND_MCP_PROTOCOL_VERSION = '2024-11-05';
-export const INBOUND_MCP_SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
+export const INBOUND_MCP_SUPPORTED_PROTOCOL_VERSIONS = [
+  '2025-11-25',
+  '2025-06-18',
+  '2025-03-26',
+  '2024-11-05',
+] as const;
+
+export interface McpPolicyConfig {
+  /** When true, hides and rejects all non-`:read` tools regardless of key scopes. */
+  readOnly?: boolean;
+  /** When false (default), blocks registering or updating `stdio` MCP servers over `/mcp`. */
+  allowStdioRegistration?: boolean;
+  /** When false (default), blocks remote MCP server URLs targeting loopback/private/internal hosts. */
+  allowPrivateServerUrls?: boolean;
+  /** When false, hides and rejects `sessions:write` tools over `/mcp`. */
+  allowSessionWrites?: boolean;
+  /** Maximum JSON-RPC messages permitted in a single batch array (default 20). */
+  maxBatchSize?: number;
+}
+
+export const DEFAULT_MCP_POLICY: Required<McpPolicyConfig> = {
+  readOnly: false,
+  allowStdioRegistration: false,
+  allowPrivateServerUrls: false,
+  allowSessionWrites: true,
+  maxBatchSize: 20,
+};
+
+function resolvePolicy(policy?: McpPolicyConfig): Required<McpPolicyConfig> {
+  return {
+    readOnly: policy?.readOnly ?? DEFAULT_MCP_POLICY.readOnly,
+    allowStdioRegistration:
+      policy?.allowStdioRegistration ?? DEFAULT_MCP_POLICY.allowStdioRegistration,
+    allowPrivateServerUrls:
+      policy?.allowPrivateServerUrls ?? DEFAULT_MCP_POLICY.allowPrivateServerUrls,
+    allowSessionWrites: policy?.allowSessionWrites ?? DEFAULT_MCP_POLICY.allowSessionWrites,
+    maxBatchSize: policy?.maxBatchSize ?? DEFAULT_MCP_POLICY.maxBatchSize,
+  };
+}
+
+function isToolPermittedByPolicy(scope: McpKeyScope, policy: Required<McpPolicyConfig>): boolean {
+  if (policy.readOnly && !scope.endsWith(':read')) {
+    return false;
+  }
+  if (!policy.allowSessionWrites && scope === 'sessions:write') {
+    return false;
+  }
+  return true;
+}
 
 export interface McpToolDeps {
   memoryStore: MemoryStore;
@@ -77,6 +126,11 @@ export class McpToolError extends Error {
 export interface McpToolCallContext {
   key: McpKeyDto;
   deps: McpToolDeps;
+  policy?: McpPolicyConfig;
+  logger?: {
+    error: (obj: unknown, msg?: string) => void;
+    warn?: (obj: unknown, msg?: string) => void;
+  };
 }
 
 export interface McpToolResult {
@@ -110,14 +164,44 @@ export interface McpPayloadOutcome {
 // ---------------------------------------------------------------------------
 
 /**
- * Global resources (projectId === null) are always reachable. Project
- * resources are reachable when the key is unrestricted (`null` allowlist) or
+ * Global resources (projectId === null) are always readable. Project
+ * resources are readable when the key is unrestricted (`null` allowlist) or
  * the project is explicitly allowlisted.
  */
 export function isProjectResourceAllowed(key: McpKeyDto, projectId: string | null): boolean {
   if (projectId === null) return true;
   if (key.allowedProjectIds === null) return true;
   return key.allowedProjectIds.includes(projectId);
+}
+
+/**
+ * Sessions are scoped strictly: a project-restricted key may ONLY access
+ * sessions attached to one of its allowlisted projects (never unscoped global sessions).
+ */
+export function canAccessSession(key: McpKeyDto, projectId: string | null): boolean {
+  if (key.allowedProjectIds === null) return true;
+  if (projectId === null) return false;
+  return key.allowedProjectIds.includes(projectId);
+}
+
+/**
+ * Strict mutation guard: project-restricted keys may ONLY create, update, or
+ * delete resources inside their allowlisted projects — never global resources.
+ */
+export function assertMutationAllowed(key: McpKeyDto, projectId: string | null): void {
+  if (key.allowedProjectIds === null) return;
+  if (projectId === null) {
+    throw new McpToolError(
+      'forbidden',
+      'Project-scoped MCP keys cannot create, modify, or delete global resources.',
+    );
+  }
+  if (!key.allowedProjectIds.includes(projectId)) {
+    throw new McpToolError(
+      'forbidden',
+      `Project "${projectId}" is not in this MCP key's allowed project list.`,
+    );
+  }
 }
 
 function assertProjectAllowed(key: McpKeyDto, projectId: string | null): void {
@@ -128,6 +212,105 @@ function assertProjectAllowed(key: McpKeyDto, projectId: string | null): void {
     );
   }
 }
+
+function assertSessionAllowed(key: McpKeyDto, projectId: string | null): void {
+  if (!canAccessSession(key, projectId)) {
+    throw new McpToolError(
+      'forbidden',
+      projectId === null
+        ? 'Project-scoped MCP keys cannot access unscoped global sessions.'
+        : `Project "${projectId}" is not in this MCP key's allowed project list.`,
+    );
+  }
+}
+
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts as [number, number, number, number];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+function isPrivateIpv6(rawIp: string): boolean {
+  const ip = rawIp.toLowerCase();
+  if (ip === '::' || ip === '::1') return true;
+  // IPv4-mapped IPv6 dotted form: ::ffff:127.0.0.1
+  const dottedMatch = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip);
+  if (dottedMatch?.[1]) {
+    return isPrivateIpv4(dottedMatch[1]);
+  }
+  // IPv4-mapped IPv6 hex form: ::ffff:7f00:1 or 0:0:0:0:0:ffff:7f00:1
+  const hexMatch = /(?:^|:)ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip);
+  if (hexMatch?.[1] && hexMatch[2]) {
+    const hi = parseInt(hexMatch[1], 16);
+    const lo = parseInt(hexMatch[2], 16);
+    return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+  }
+  const firstHextet = ip.split(':')[0] ?? '';
+  if (firstHextet) {
+    const val = parseInt(firstHextet, 16);
+    if (Number.isFinite(val)) {
+      if ((val & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+      if ((val & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+      if ((val & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true if a remote MCP server URL points to loopback, private RFC1918,
+ * link-local/metadata, CGNAT/Tailscale, or internal cluster/local hostnames.
+ */
+export function isPrivateOrInternalMcpUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return true;
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!hostname) return true;
+
+  if (
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname.endsWith('.svc') ||
+    hostname.endsWith('.cluster.local')
+  ) {
+    return true;
+  }
+
+  const ipVersion = isIP(hostname);
+  if (ipVersion === 4) {
+    return isPrivateIpv4(hostname);
+  }
+  if (ipVersion === 6) {
+    return isPrivateIpv6(hostname);
+  }
+
+  // Block single-label hostnames (e.g. `seaweedfs`, `postgres`, `metadata`)
+  if (!hostname.includes('.')) {
+    return true;
+  }
+
+  return false;
+}
+
+const SLASH_SHIP_RE = /^\/ship\b/i;
 
 // ---------------------------------------------------------------------------
 // Tool argument schemas
@@ -279,7 +462,7 @@ async function loadAccessibleSession(ctx: McpToolCallContext, sessionId: string)
   if (!session) {
     throw new McpToolError('not_found', `Session "${sessionId}" not found.`);
   }
-  assertProjectAllowed(ctx.key, session.projectId ?? null);
+  assertSessionAllowed(ctx.key, session.projectId ?? null);
   return session;
 }
 
@@ -333,16 +516,17 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
     },
     async execute(rawArgs, ctx) {
       const args = parseArgs(MemorySearchArgsSchema, rawArgs);
+      const requestedLimit = args.limit ?? 10;
       const result = await ctx.deps.memoryStore.search({
         q: args.query,
-        scope: args.scope === 'project' ? 'project' : 'all',
+        scope: args.scope ?? 'all',
         category: args.category,
         tags: normalizeTags(args.tags),
-        limit: args.limit ?? 10,
+        limit: ctx.key.allowedProjectIds !== null ? 50 : requestedLimit,
       });
-      const memories = result.memories.filter((m) =>
-        isProjectResourceAllowed(ctx.key, m.projectId ?? null),
-      );
+      const memories = result.memories
+        .filter((m) => isProjectResourceAllowed(ctx.key, m.projectId ?? null))
+        .slice(0, requestedLimit);
       return { memories, total: memories.length };
     },
   },
@@ -380,7 +564,6 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
           projectId: { type: 'string', description: 'Required when scope is "project".' },
           category: { type: 'string' },
           tags: { type: 'array', items: { type: 'string' } },
-          pinned: { type: 'boolean', default: false },
         },
         required: ['title', 'content'],
         additionalProperties: false,
@@ -388,7 +571,13 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
     },
     async execute(rawArgs, ctx) {
       const args = parseArgs(MemorySaveArgsSchema, rawArgs);
-      let scope = args.scope ?? (args.projectId ? 'project' : 'global');
+      if (args.pinned === true || (rawArgs && rawArgs['pinned'] === true)) {
+        throw new McpToolError(
+          'forbidden',
+          'MCP key callers cannot create pinned memories.',
+        );
+      }
+      const scope = args.scope ?? (args.projectId ? 'project' : 'global');
       let projectId: string | null = null;
 
       if (scope === 'project') {
@@ -402,6 +591,8 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
         projectId = args.projectId;
       }
 
+      assertMutationAllowed(ctx.key, projectId);
+
       const memory = await ctx.deps.memoryStore.create({
         scope,
         projectId,
@@ -409,7 +600,7 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
         content: args.content,
         category: args.category,
         tags: args.tags,
-        pinned: args.pinned ?? false,
+        pinned: false,
         // Guardrails: MCP-key callers are agent writers, never user-attributed.
         source: 'agent',
         sourceSessionId: null,
@@ -449,6 +640,19 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
         }
       }
       const existing = await loadAccessibleMemory(ctx, args.id);
+      assertMutationAllowed(ctx.key, existing.projectId ?? null);
+      if (existing.pinned) {
+        throw new McpToolError(
+          'forbidden',
+          'Pinned memories are protected from MCP key updates. Ask a user to unpin or edit it.',
+        );
+      }
+      if (existing.source === 'user') {
+        throw new McpToolError(
+          'forbidden',
+          'User-created memories are protected from MCP key updates.',
+        );
+      }
       if (
         args.title === undefined &&
         args.content === undefined &&
@@ -488,6 +692,7 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
     async execute(rawArgs, ctx) {
       const args = parseArgs(IdArgSchema, rawArgs);
       const memory = await loadAccessibleMemory(ctx, args.id);
+      assertMutationAllowed(ctx.key, memory.projectId ?? null);
       if (memory.pinned) {
         throw new McpToolError(
           'forbidden',
@@ -571,8 +776,15 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
     },
     async execute(rawArgs, ctx) {
       const input = parseArgs(CreateCustomSkillSchema, rawArgs);
+      assertMutationAllowed(ctx.key, input.projectId ?? null);
       if (input.projectId) {
         await assertProjectExists(ctx, input.projectId);
+      }
+      if (input.triggerMode === 'always' || input.autoInject === true) {
+        throw new McpToolError(
+          'forbidden',
+          'Always-inject skills (triggerMode="always" / autoInject=true) must be managed in the AgentMesh admin UI.',
+        );
       }
       try {
         const skill = await ctx.deps.customSkillStore.create(input);
@@ -599,13 +811,23 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
     },
     async execute(rawArgs, ctx) {
       const { id, ...rest } = parseArgs(
-        z.object({ id: z.string().trim().min(1) }).passthrough(),
+        z.looseObject({ id: z.string().trim().min(1) }),
         rawArgs,
       );
       const existing = await loadAccessibleSkill(ctx, id);
+      assertMutationAllowed(ctx.key, existing.projectId ?? null);
       const input = parseArgs(UpdateCustomSkillSchema, rest);
-      if (input.projectId !== undefined && input.projectId !== null) {
-        await assertProjectExists(ctx, input.projectId);
+      if (input.projectId !== undefined) {
+        assertMutationAllowed(ctx.key, input.projectId);
+        if (input.projectId !== null) {
+          await assertProjectExists(ctx, input.projectId);
+        }
+      }
+      if (input.triggerMode === 'always' || input.autoInject === true) {
+        throw new McpToolError(
+          'forbidden',
+          'Always-inject skills (triggerMode="always" / autoInject=true) must be managed in the AgentMesh admin UI.',
+        );
       }
       try {
         const skill = await ctx.deps.customSkillStore.update(existing.id, input);
@@ -636,6 +858,7 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
     async execute(rawArgs, ctx) {
       const args = parseArgs(SkillIdArgsSchema, rawArgs);
       const existing = await loadAccessibleSkill(ctx, args.id);
+      assertMutationAllowed(ctx.key, existing.projectId ?? null);
       const deleted = await ctx.deps.customSkillStore.delete(existing.id);
       if (!deleted) {
         throw new McpToolError('not_found', `Custom skill "${args.id}" not found.`);
@@ -740,7 +963,7 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
         includeArchived: args.includeArchived ?? false,
       });
       const visible = sessions
-        .filter((s) => isProjectResourceAllowed(ctx.key, s.projectId ?? null))
+        .filter((s) => canAccessSession(ctx.key, s.projectId ?? null))
         .slice(0, args.limit ?? 100);
       return { sessions: visible, total: visible.length };
     },
@@ -783,9 +1006,44 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
       },
     },
     async execute(rawArgs, ctx) {
+      const policy = resolvePolicy(ctx.policy);
+      if (!policy.allowSessionWrites || policy.readOnly) {
+        throw new McpToolError('forbidden', 'Session write operations are disabled on /mcp.');
+      }
       const args = parseArgs(SessionCreateArgsSchema, rawArgs);
+      assertMutationAllowed(ctx.key, args.projectId ?? null);
       if (args.projectId) {
         await assertProjectExists(ctx, args.projectId);
+      }
+      if (args.initialMessage && SLASH_SHIP_RE.test(args.initialMessage.trim())) {
+        throw new McpToolError(
+          'forbidden',
+          'Triggering /ship via MCP is disabled.',
+        );
+      }
+      if (args.repoId) {
+        if (args.projectId) {
+          const linkedRepoIds = new Set(await ctx.deps.projectStore.listLinkedRepoIds(args.projectId));
+          if (!linkedRepoIds.has(args.repoId)) {
+            throw new McpToolError(
+              'forbidden',
+              `Repository "${args.repoId}" is not linked to project "${args.projectId}".`,
+            );
+          }
+        } else if (ctx.key.allowedProjectIds !== null) {
+          const links = await ctx.deps.projectStore.listAllRepoLinks();
+          const allowedRepoIds = new Set(
+            links
+              .filter((l) => ctx.key.allowedProjectIds!.includes(l.projectId))
+              .map((l) => l.repoId),
+          );
+          if (!allowedRepoIds.has(args.repoId)) {
+            throw new McpToolError(
+              'forbidden',
+              `Repository "${args.repoId}" is not linked to any project allowed for this MCP key.`,
+            );
+          }
+        }
       }
       try {
         const result = await ctx.deps.sessionOrchestrator.createSession({
@@ -821,7 +1079,17 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
       },
     },
     async execute(rawArgs, ctx) {
+      const policy = resolvePolicy(ctx.policy);
+      if (!policy.allowSessionWrites || policy.readOnly) {
+        throw new McpToolError('forbidden', 'Session write operations are disabled on /mcp.');
+      }
       const args = parseArgs(SessionSendMessageArgsSchema, rawArgs);
+      if (SLASH_SHIP_RE.test(args.content.trim())) {
+        throw new McpToolError(
+          'forbidden',
+          'Triggering /ship via MCP is disabled.',
+        );
+      }
       await loadAccessibleSession(ctx, args.sessionId);
       try {
         const result = await ctx.deps.sessionOrchestrator.sendMessage(args.sessionId, {
@@ -857,6 +1125,10 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
       },
     },
     async execute(rawArgs, ctx) {
+      const policy = resolvePolicy(ctx.policy);
+      if (!policy.allowSessionWrites || policy.readOnly) {
+        throw new McpToolError('forbidden', 'Session write operations are disabled on /mcp.');
+      }
       const args = parseArgs(SessionCancelArgsSchema, rawArgs);
       await loadAccessibleSession(ctx, args.sessionId);
       try {
@@ -894,7 +1166,10 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
       if (args.projectId) {
         assertProjectAllowed(ctx.key, args.projectId);
       }
-      const servers = await ctx.deps.mcpServerStore.list({ includeGlobal: true });
+      const servers = await ctx.deps.mcpServerStore.list({
+        ...(args.projectId ? { projectId: args.projectId } : {}),
+        includeGlobal: true,
+      });
       const visible = servers.filter(
         (s) => s.scope === 'global' || isProjectResourceAllowed(ctx.key, s.projectId ?? null),
       );
@@ -913,7 +1188,7 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
           scope: { type: 'string', enum: ['global', 'project'] },
           projectId: { type: 'string' },
           description: { type: 'string' },
-          transport: { type: 'string', enum: ['stdio', 'sse', 'streamable_http'] },
+          transport: { type: 'string', enum: ['stdio', 'sse', 'http'] },
           command: { type: 'string' },
           args: { type: 'array', items: { type: 'string' } },
           url: { type: 'string' },
@@ -927,16 +1202,36 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
       },
     },
     async execute(rawArgs, ctx) {
+      const policy = resolvePolicy(ctx.policy);
       const input = parseArgs(CreateMcpServerInputSchema, rawArgs);
+      const targetProjectId =
+        input.scope === 'project' ? (input.projectId ?? null) : (input.projectId ?? null);
       if (input.scope === 'project' || input.projectId) {
-        const projectId = input.projectId;
-        if (!projectId) {
+        if (!input.projectId) {
           throw new McpToolError(
             'validation_error',
             'Project-scoped MCP servers require a projectId.',
           );
         }
-        await assertProjectExists(ctx, projectId);
+        await assertProjectExists(ctx, input.projectId);
+      }
+      assertMutationAllowed(ctx.key, targetProjectId);
+      if (input.transport === 'stdio' && !policy.allowStdioRegistration) {
+        throw new McpToolError(
+          'forbidden',
+          'Registering stdio MCP servers via /mcp is disabled (MCP_ALLOW_STDIO_REGISTRATION=false).',
+        );
+      }
+      if (
+        input.transport !== 'stdio' &&
+        input.url &&
+        !policy.allowPrivateServerUrls &&
+        isPrivateOrInternalMcpUrl(input.url)
+      ) {
+        throw new McpToolError(
+          'forbidden',
+          'MCP server URLs targeting loopback, private, link-local, or internal hosts are blocked over /mcp.',
+        );
       }
       try {
         const server = await ctx.deps.mcpServerStore.create(input);
@@ -965,12 +1260,36 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
       },
     },
     async execute(rawArgs, ctx) {
+      const policy = resolvePolicy(ctx.policy);
       const { id, ...rest } = parseArgs(
-        z.object({ id: z.string().trim().min(1) }).passthrough(),
+        z.looseObject({ id: z.string().trim().min(1) }),
         rawArgs,
       );
       const existing = await loadAccessibleMcpServer(ctx, id);
+      assertMutationAllowed(
+        ctx.key,
+        existing.scope === 'project' ? (existing.projectId ?? null) : null,
+      );
       const input = parseArgs(UpdateMcpServerInputSchema, rest);
+      const effectiveTransport = input.transport ?? existing.transport;
+      if (effectiveTransport === 'stdio' && !policy.allowStdioRegistration) {
+        throw new McpToolError(
+          'forbidden',
+          'Updating or switching to stdio MCP servers via /mcp is disabled (MCP_ALLOW_STDIO_REGISTRATION=false).',
+        );
+      }
+      const effectiveUrl = input.url !== undefined ? input.url : existing.url;
+      if (
+        effectiveTransport !== 'stdio' &&
+        effectiveUrl &&
+        !policy.allowPrivateServerUrls &&
+        isPrivateOrInternalMcpUrl(effectiveUrl)
+      ) {
+        throw new McpToolError(
+          'forbidden',
+          'MCP server URLs targeting loopback, private, link-local, or internal hosts are blocked over /mcp.',
+        );
+      }
       try {
         const server = await ctx.deps.mcpServerStore.update(existing.id, input);
         if (!server) {
@@ -1003,6 +1322,10 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
     async execute(rawArgs, ctx) {
       const args = parseArgs(McpServerIdArgsSchema, rawArgs);
       const existing = await loadAccessibleMcpServer(ctx, args.id);
+      assertMutationAllowed(
+        ctx.key,
+        existing.scope === 'project' ? (existing.projectId ?? null) : null,
+      );
       const deleted = await ctx.deps.mcpServerStore.delete(existing.id);
       if (!deleted) {
         throw new McpToolError('not_found', `MCP server "${args.id}" not found.`);
@@ -1018,25 +1341,29 @@ export const INBOUND_MCP_TOOLS: readonly McpToolDefinition[] = TOOL_IMPLEMENTATI
   (t) => t.definition,
 );
 
-/** Tool definitions visible to a key: only those whose scope the key carries. */
-export function listToolsForScopes(scopes: readonly string[]): McpToolDefinition[] {
+/** Tool definitions visible to a key: only those whose scope the key carries and policy allows. */
+export function listToolsForScopes(
+  scopes: readonly string[],
+  policy?: McpPolicyConfig,
+): McpToolDefinition[] {
   const allowed = new Set(scopes);
-  return TOOL_IMPLEMENTATIONS.filter((t) => allowed.has(t.definition.scope)).map(
-    (t) => t.definition,
-  );
+  const resolved = resolvePolicy(policy);
+  return TOOL_IMPLEMENTATIONS.filter(
+    (t) => allowed.has(t.definition.scope) && isToolPermittedByPolicy(t.definition.scope, resolved),
+  ).map((t) => t.definition);
 }
 
-function toolResultError(err: unknown): McpToolResult {
+function toolResultError(err: unknown, ctx?: McpToolCallContext): McpToolResult {
   if (err instanceof McpToolError) {
     return {
       isError: true,
       content: [{ type: 'text', text: JSON.stringify({ errorCode: err.errorCode, message: err.message }) }],
     };
   }
-  const message = err instanceof Error ? err.message : String(err);
+  ctx?.logger?.error({ err }, 'mcp_tool_internal_error');
   return {
     isError: true,
-    content: [{ type: 'text', text: JSON.stringify({ errorCode: 'internal_error', message }) }],
+    content: [{ type: 'text', text: JSON.stringify({ errorCode: 'internal_error', message: 'Internal server error' }) }],
   };
 }
 
@@ -1106,25 +1433,32 @@ export async function handleMcpJsonRpcMessage(
     return {
       jsonrpc: '2.0',
       id,
-      result: { tools: listToolsForScopes(ctx.key.scopes) },
+      result: { tools: listToolsForScopes(ctx.key.scopes, ctx.policy) },
     };
   }
 
   if (method === 'tools/call') {
+    const policy = resolvePolicy(ctx.policy);
     const name = typeof params['name'] === 'string' ? params['name'] : '';
     const tool = TOOL_BY_NAME.get(name);
     if (!tool) {
       return jsonRpcError(id, -32602, `Unknown tool: ${name || '(missing name)'}`);
     }
-    if (!ctx.key.scopes.includes(tool.definition.scope)) {
+    if (
+      !ctx.key.scopes.includes(tool.definition.scope) ||
+      !isToolPermittedByPolicy(tool.definition.scope, policy)
+    ) {
       return {
         jsonrpc: '2.0',
         id,
         result: toolResultError(
           new McpToolError(
             'forbidden',
-            `This MCP key does not carry the "${tool.definition.scope}" scope required for ${name}.`,
+            !ctx.key.scopes.includes(tool.definition.scope)
+              ? `This MCP key does not carry the "${tool.definition.scope}" scope required for ${name}.`
+              : `Tool "${name}" is disabled by server MCP policy.`,
           ),
+          ctx,
         ),
       };
     }
@@ -1137,7 +1471,7 @@ export async function handleMcpJsonRpcMessage(
         result: { content: [{ type: 'text', text: JSON.stringify(result ?? null) }] },
       };
     } catch (err) {
-      return { jsonrpc: '2.0', id, result: toolResultError(err) };
+      return { jsonrpc: '2.0', id, result: toolResultError(err, ctx) };
     }
   }
 
@@ -1152,7 +1486,21 @@ export async function handleMcpPayload(
   payload: unknown,
   ctx: McpToolCallContext,
 ): Promise<McpPayloadOutcome> {
+  const policy = resolvePolicy(ctx.policy);
   if (Array.isArray(payload)) {
+    if (payload.length === 0) {
+      return { status: 200, body: jsonRpcError(null, -32600, 'Invalid Request: batch must not be empty') };
+    }
+    if (payload.length > policy.maxBatchSize) {
+      return {
+        status: 200,
+        body: jsonRpcError(
+          null,
+          -32600,
+          `Invalid Request: batch exceeds maximum size of ${policy.maxBatchSize}`,
+        ),
+      };
+    }
     const responses: McpJsonRpcResponse[] = [];
     for (const entry of payload) {
       const response = await handleMcpJsonRpcMessage(entry, ctx);

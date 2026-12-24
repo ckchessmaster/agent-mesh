@@ -12,6 +12,7 @@ import {
   selectMessagesForActiveNativeSession,
 } from './session-orchestrator.js';
 import { verifyMemoryTurnToken } from '../memories/memory-token.js';
+import { deriveSubkey } from '../security/crypto.js';
 import { stripNullBytes } from './session-store.js';
 import type {
   DispatchTurnOptions,
@@ -3568,7 +3569,7 @@ describe('Session memory context dispatch', () => {
     expect(memoryContext!.turnToken).toBeTruthy();
 
     const tokenPayload = verifyMemoryTurnToken(
-      config.masterEncryptionKey,
+      deriveSubkey(config.masterEncryptionKey, 'agentmesh-memory-turn-token-v1'),
       memoryContext!.turnToken!,
     );
     expect(tokenPayload).not.toBeNull();

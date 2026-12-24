@@ -80,7 +80,7 @@ export const RoutingTierInputSchema = z.string().transform((val, ctx) => {
   const normalized = normalizeRoutingTier(val);
   if (!normalized) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       message: `Invalid routing tier "${val}". Expected high, medium, or low.`,
     });
     return z.NEVER;
@@ -1038,7 +1038,7 @@ export const CompanionFileSchema = z
     const decodedBytes = decodeAndMeasureBase64Bytes(val.contentBase64);
     if (decodedBytes === null) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['contentBase64'],
         message: 'contentBase64 must be valid base64 without whitespace.',
       });
@@ -1046,7 +1046,7 @@ export const CompanionFileSchema = z
     }
     if (decodedBytes > MAX_SKILL_COMPANION_FILE_BYTES) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['contentBase64'],
         message: `Companion file exceeds maximum size of ${MAX_SKILL_COMPANION_FILE_BYTES} bytes.`,
       });
@@ -1054,7 +1054,7 @@ export const CompanionFileSchema = z
     }
     if (decodedBytes !== val.sizeBytes) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['sizeBytes'],
         message: `sizeBytes (${val.sizeBytes}) does not match decoded base64 length (${decodedBytes}).`,
       });
@@ -1072,7 +1072,7 @@ export const CompanionFilesArraySchema = z
       totalBytes += decoded;
       if (totalBytes > MAX_SKILL_COMPANION_TOTAL_BYTES) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           message: `Companion files exceed maximum total size of ${MAX_SKILL_COMPANION_TOTAL_BYTES} bytes per skill.`,
         });
         return;
@@ -1187,7 +1187,7 @@ const OptionalSlashCommandSchema = z
       return normalizeSlashCommand(trimmed);
     } catch (err) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         message: err instanceof Error ? err.message : 'Invalid slash command',
       });
       return z.NEVER;
@@ -1598,13 +1598,13 @@ function refineMcpServerFields(
   if (requireName) {
     const name = val.name?.trim();
     if (!name) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['name'], message: 'name is required.' });
+      ctx.addIssue({ code: 'custom', path: ['name'], message: 'name is required.' });
     } else {
       try {
         validateMcpServerName(name);
       } catch (err) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['name'],
           message: err instanceof Error ? err.message : 'Invalid MCP server name',
         });
@@ -1614,14 +1614,14 @@ function refineMcpServerFields(
 
   if (val.scope === 'global' && val.projectId !== null) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['projectId'],
       message: 'Global MCP servers must not have a projectId.',
     });
   }
   if (val.scope === 'project' && !val.projectId) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['projectId'],
       message: 'Project MCP servers require a projectId.',
     });
@@ -1630,21 +1630,21 @@ function refineMcpServerFields(
   if (val.transport === 'stdio') {
     if (!val.command?.trim()) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['command'],
         message: 'stdio MCP servers require a command.',
       });
     }
     if (val.url?.trim()) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['url'],
         message: 'stdio MCP servers must not set a url.',
       });
     }
     if (val.headers && val.headers.length > 0) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['headers'],
         message: 'stdio MCP servers do not accept HTTP headers; use env entries instead.',
       });
@@ -1652,7 +1652,7 @@ function refineMcpServerFields(
     for (const entry of val.env ?? []) {
       if (entry.kind !== 'env') {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['env'],
           message: 'stdio MCP servers only accept env entries.',
         });
@@ -1662,7 +1662,7 @@ function refineMcpServerFields(
     const url = val.url?.trim();
     if (!url) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['url'],
         message: 'Remote MCP servers require a url.',
       });
@@ -1671,7 +1671,7 @@ function refineMcpServerFields(
         validateMcpServerUrl(url);
       } catch (err) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['url'],
           message: err instanceof Error ? err.message : 'Invalid MCP server URL',
         });
@@ -1679,21 +1679,21 @@ function refineMcpServerFields(
     }
     if (val.command?.trim()) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['command'],
         message: 'Remote MCP servers must not set a command.',
       });
     }
     if (val.args && val.args.length > 0) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['args'],
         message: 'Remote MCP servers do not accept command args.',
       });
     }
     if (val.env && val.env.length > 0) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['env'],
         message: 'Remote MCP servers do not accept env entries; use headers instead.',
       });
@@ -1701,7 +1701,7 @@ function refineMcpServerFields(
     for (const entry of val.headers ?? []) {
       if (entry.kind !== 'header') {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['headers'],
           message: 'Remote MCP servers only accept header entries.',
         });
@@ -1714,7 +1714,7 @@ function refineMcpServerFields(
     const dedupeKey = `${entry.kind}:${entry.key}`;
     if (seen.has(dedupeKey)) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         message: `Duplicate entry "${entry.key}".`,
       });
       return;
@@ -1769,7 +1769,7 @@ export const UpdateMcpServerInputSchema = z
         validateMcpServerName(val.name);
       } catch (err) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['name'],
           message: err instanceof Error ? err.message : 'Invalid MCP server name',
         });
@@ -1778,14 +1778,14 @@ export const UpdateMcpServerInputSchema = z
     if (val.transport === 'stdio') {
       if (val.url !== undefined && val.url !== null && val.url.trim()) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['url'],
           message: 'stdio MCP servers must not set a url.',
         });
       }
       if (val.headers !== undefined && val.headers.length > 0) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['headers'],
           message: 'stdio MCP servers do not accept HTTP headers.',
         });
@@ -1796,7 +1796,7 @@ export const UpdateMcpServerInputSchema = z
         for (const entry of val.env) {
           if (entry.kind !== 'env') {
             ctx.addIssue({
-              code: z.ZodIssueCode.custom,
+              code: 'custom',
               path: ['env'],
               message: 'stdio MCP servers only accept env entries.',
             });
@@ -1807,14 +1807,14 @@ export const UpdateMcpServerInputSchema = z
     if (val.transport !== undefined && isRemoteMcpTransport(val.transport)) {
       if (val.command !== undefined && val.command !== null && val.command.trim()) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['command'],
           message: 'Remote MCP servers must not set a command.',
         });
       }
       if (val.env !== undefined && val.env.length > 0) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['env'],
           message: 'Remote MCP servers do not accept env entries.',
         });
@@ -1822,7 +1822,7 @@ export const UpdateMcpServerInputSchema = z
       for (const entry of val.headers ?? []) {
         if (entry.kind !== 'header') {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             path: ['headers'],
             message: 'Remote MCP servers only accept header entries.',
           });
@@ -1834,7 +1834,7 @@ export const UpdateMcpServerInputSchema = z
       const dedupeKey = `${entry.kind}:${entry.key}`;
       if (seen.has(dedupeKey)) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           message: `Duplicate entry "${entry.key}".`,
         });
         return;

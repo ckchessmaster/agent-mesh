@@ -312,6 +312,67 @@ describe('Authentication middleware (dual static API key + Authentik OIDC JWT)',
       tokenId: null,
     });
   });
+
+  it('enforces oidcAllowedEmails and oidcAllowedGroups claims', async () => {
+    const app = await buildProtectedTestApp({
+      oidcIssuer: issuerUrl,
+      oidcAudience: 'agentmesh-web',
+      oidcAllowedEmails: ['alice@example.com'],
+      oidcAllowedGroups: ['admins', 'devs'],
+    });
+
+    const sign = async (claims: Record<string, unknown>) =>
+      new SignJWT(claims)
+        .setProtectedHeader({ alg: 'RS256', kid: keyId })
+        .setIssuer(issuerUrl)
+        .setAudience('agentmesh-web')
+        .setSubject('user-1')
+        .setExpirationTime('10m')
+        .sign(privateKey);
+
+    const allowedToken = await sign({
+      email: 'Alice@Example.com',
+      groups: ['users', 'admins'],
+    });
+    const badEmailToken = await sign({
+      email: 'mallory@example.com',
+      groups: ['admins'],
+    });
+    const badGroupToken = await sign({
+      email: 'alice@example.com',
+      groups: ['guests'],
+    });
+    const missingClaimsToken = await sign({});
+
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/repos', headers: { authorization: `Bearer ${allowedToken}` } })).statusCode,
+    ).toBe(200);
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/repos', headers: { authorization: `Bearer ${badEmailToken}` } })).statusCode,
+    ).toBe(401);
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/repos', headers: { authorization: `Bearer ${badGroupToken}` } })).statusCode,
+    ).toBe(401);
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/repos', headers: { authorization: `Bearer ${missingClaimsToken}` } })).statusCode,
+    ).toBe(401);
+
+    await app.close();
+  });
+
+  it('fails closed in verifyRunnerAuth when requireAuth is true', () => {
+    expect(verifyRunnerAuth(undefined, { requireAuth: true })).toEqual({
+      authenticated: false,
+      authMethod: 'none',
+      tokenId: null,
+    });
+    expect(verifyRunnerAuth('anything', { requireAuth: true })).toEqual({
+      authenticated: false,
+      authMethod: 'none',
+      tokenId: null,
+    });
+    expect(verifyRunnerAuth(undefined, { requireAuth: false }).authenticated).toBe(true);
+  });
 });
 
 describe('External API key authentication (am_... keys on /v1/*)', () => {

@@ -10,14 +10,13 @@ import type { GitHubPatDto, GitHubPatStore } from './github-pat-store.js';
 export const GitHubPatModeSchema = z.enum(['default', 'specific', 'none']);
 
 export const ReleaseConfigSchema = z
-  .object({
+  .looseObject({
     bump: z.enum(['patch', 'minor', 'major']).optional(),
     tagPrefix: z.string().optional(),
     createGithubRelease: z.boolean().optional(),
     releaseBranch: z.string().min(1).optional(),
     changelogPath: z.string().min(1).optional(),
-  })
-  .passthrough();
+  });
 
 export const CreateRepoBodySchema = z.object({
   slug: z

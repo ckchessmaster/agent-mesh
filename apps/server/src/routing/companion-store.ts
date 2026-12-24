@@ -33,7 +33,7 @@ function validateSafeCommandString(value: string, ctx: z.RefinementCtx, label: s
   if (!tokens || tokens.length === 0) return;
   if (tokens.length > 16) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       message: `${label} exceeds maximum of 16 tokens`,
     });
     return;
@@ -41,7 +41,7 @@ function validateSafeCommandString(value: string, ctx: z.RefinementCtx, label: s
   for (const token of tokens) {
     if (!isValidCommandToken(token)) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         message: `Invalid token "${token}" in ${label}`,
       });
       return;
@@ -97,7 +97,7 @@ const optionalRegexSchema = z
         new RegExp(val);
       } catch (err) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           message: `Invalid quotaRegex: ${err instanceof Error ? err.message : String(err)}`,
         });
       }

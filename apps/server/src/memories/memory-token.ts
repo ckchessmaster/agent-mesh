@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
 export interface MemoryTurnTokenPayload {
+  typ?: 'memory_turn';
   sessionId: string;
   projectId: string | null;
   turnId: string;
@@ -32,6 +33,7 @@ export function createMemoryTurnToken(
   const nowMs = options.nowMs ?? Date.now();
   const ttlMs = options.ttlMs ?? 2 * 60 * 60 * 1000;
   const full: MemoryTurnTokenPayload = {
+    typ: 'memory_turn',
     sessionId: payload.sessionId,
     projectId: payload.projectId,
     turnId: payload.turnId,
@@ -71,6 +73,9 @@ export function verifyMemoryTurnToken(
   if (!decoded || typeof decoded !== 'object') return null;
 
   const payload = decoded as Partial<MemoryTurnTokenPayload>;
+  if (payload.typ !== undefined && payload.typ !== 'memory_turn') {
+    return null;
+  }
   if (
     typeof payload.sessionId !== 'string' ||
     typeof payload.turnId !== 'string' ||
