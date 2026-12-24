@@ -60,6 +60,7 @@ const DEFAULT_SCOPE_MAPPING_NAMES = [
   'authentik default OAuth Mapping: OpenID \'openid\'',
   'authentik default OAuth Mapping: OpenID \'email\'',
   'authentik default OAuth Mapping: OpenID \'profile\'',
+  'authentik default OAuth Mapping: OpenID \'offline_access\'',
 ];
 
 export class AuthentikAdminClient {

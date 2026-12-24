@@ -304,9 +304,11 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
     return reply.code(200).send({
       resource,
       authorization_servers: authorizationServers,
-      // Advertise standard OIDC scopes that Authentik accepts; AgentMesh enforces
+      // Advertise standard OIDC scopes that Authentik accepts, including
+      // `offline_access` so Authentik issues a refresh_token for persistent
+      // account linking (e.g. Gemini Connected Apps). AgentMesh enforces
       // granular MCP tool scopes server-side from the DB client and group claims.
-      scopes_supported: ['openid', 'profile', 'email'],
+      scopes_supported: ['openid', 'profile', 'email', 'offline_access'],
       bearer_methods_supported: ['header'],
     });
   };
