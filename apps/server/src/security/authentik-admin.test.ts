@@ -73,7 +73,47 @@ describe('AuthentikAdminClient', () => {
       clientSecret: 'csecret-42',
       issuer: 'https://auth.example.com/application/o/agentmesh-mcp-gemini/',
     });
+    const providerCreateCall = calls.find(
+      (c) => c.url.endsWith('/api/v3/providers/oauth2/') && c.method === 'POST',
+    );
+    expect(providerCreateCall?.body).toMatchObject({
+      client_type: 'confidential',
+      grant_types: ['authorization_code', 'refresh_token'],
+      property_mappings: ['pm-1'],
+    });
     expect(calls.some((c) => c.url.endsWith('/api/v3/policies/bindings/') && c.method === 'POST')).toBe(true);
+  });
+
+  it('includes default grant_types when updating an existing provider', async () => {
+    let patchedBody: unknown;
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === 'https://auth.example.com/api/v3/providers/oauth2/42/' && method === 'PATCH') {
+        patchedBody = JSON.parse(String(init?.body));
+        return jsonResponse({ pk: 42 });
+      }
+      return jsonResponse({}, 404);
+    }) as unknown as typeof fetch;
+
+    const client = new AuthentikAdminClient({
+      baseUrl: 'https://auth.example.com',
+      apiToken: 'ak-token',
+      fetchFn,
+    });
+
+    await client.updateOAuthClient({
+      providerId: 42,
+      appPk: 'app-pk-1',
+      redirectUris: ['https://oauth-redirect.googleusercontent.com/r/test'],
+    });
+
+    expect(patchedBody).toEqual({
+      grant_types: ['authorization_code', 'refresh_token'],
+      redirect_uris: [
+        { matching_mode: 'strict', url: 'https://oauth-redirect.googleusercontent.com/r/test' },
+      ],
+    });
   });
 
   it('rolls back created provider if application creation fails', async () => {
