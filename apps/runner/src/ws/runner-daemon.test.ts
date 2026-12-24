@@ -171,7 +171,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       daemon = null;
     }
     await server.close();
-    await fs.rm(testWorkspaceRoot, { recursive: true, force: true });
+    await fs.rm(testWorkspaceRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   it('authenticates with Bearer secret, sends runner_hello handshake, and emits periodic heartbeats', async () => {

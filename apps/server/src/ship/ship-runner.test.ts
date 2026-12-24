@@ -548,6 +548,30 @@ describe('GitHubClient & URL parsing', () => {
     expect(logs).toContain('truncated');
   });
 
+  it('extracts earlier vitest FAIL blocks from large job logs within maxBytes', async () => {
+    const earlyFailure = [
+      '⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯',
+      ' FAIL  src/ws/runner-daemon.test.ts > keeps healthy non-authority runners passive',
+      'Error: ENOTEMPTY: directory not empty, rmdir .test-tmp-daemon',
+      '⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯',
+    ].join('\n');
+    const trailingPass = Array.from({ length: 400 }, (_, i) => ` ✓ src/other-${i}.test.ts (1 test) 5ms`).join('\n');
+    const bigLog = `start\n${earlyFailure}\n${trailingPass}\nTAIL_SUMMARY_LINE`;
+
+    const fetchMock = vi.fn(async () => new Response(bigLog, { status: 200 }));
+    const client = createGitHubClient({
+      pat: 'ghp_test',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    const logs = await client.getFailedJobLogs('o', 'r', 777, 4096);
+    expect(Buffer.byteLength(logs, 'utf8')).toBeLessThanOrEqual(4096);
+    expect(logs).toContain('extracted failure excerpts');
+    expect(logs).toContain('FAIL  src/ws/runner-daemon.test.ts');
+    expect(logs).toContain('ENOTEMPTY: directory not empty');
+    expect(logs).toContain('TAIL_SUMMARY_LINE');
+  });
+
   it('downgrades self-review APPROVE/REQUEST_CHANGES to COMMENT on HTTP 422', async () => {
     const seenEvents: Array<string | undefined> = [];
     const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
