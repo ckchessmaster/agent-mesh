@@ -1,15 +1,28 @@
-import { MCP_KEY_PREFIX } from '@agentmesh/shared';
+import {
+  API_KEY_PREFIX,
+  MCP_KEY_PREFIX,
+  MCP_KEY_PRESET_SCOPES,
+  MCP_KEY_SCOPES,
+  type McpKeyScope,
+} from '@agentmesh/shared';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   handleMcpPayload,
   type McpPolicyConfig,
   type McpToolDeps,
 } from '../mcp/mcp-http-server.js';
+import {
+  extractGroupAndRoleClaims,
+  type OidcTokenVerifier,
+} from '../security/auth.js';
 import type { McpKeyDto, McpKeyStore } from '../security/mcp-key-store.js';
 import { RateLimiter } from '../security/rate-limiter.js';
 
 /** Stateless Streamable HTTP MCP endpoint (JSON-RPC 2.0 over POST). */
 export const MCP_ENDPOINT_PATH = '/mcp';
+export const MCP_PROTECTED_RESOURCE_METADATA_PATH = '/.well-known/oauth-protected-resource';
+export const MCP_PROTECTED_RESOURCE_MCP_PATH = '/.well-known/oauth-protected-resource/mcp';
+const RUNNER_TOKEN_PREFIX = 'amr_';
 
 const DEFAULT_BODY_LIMIT_BYTES = 1024 * 1024;
 const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -27,9 +40,21 @@ export interface McpEndpointSecurityOptions extends McpPolicyConfig {
   bodyLimitBytes?: number;
 }
 
+export interface McpOAuthEndpointConfig {
+  enabled: boolean;
+  issuer: string;
+  resourceUrl?: string;
+  verifier: OidcTokenVerifier;
+  defaultScopes: readonly McpKeyScope[];
+  readOnlyGroups?: readonly string[];
+  agentGroups?: readonly string[];
+  adminGroups?: readonly string[];
+}
+
 export interface McpEndpointRoutesDeps extends McpToolDeps {
   mcpKeyStore: McpKeyStore;
   security?: McpEndpointSecurityOptions;
+  oauth?: McpOAuthEndpointConfig;
 }
 
 declare module 'fastify' {
@@ -44,14 +69,74 @@ function extractBearerToken(authHeader: string | undefined): string | null {
   return match?.[1]?.trim() || null;
 }
 
+function deriveRequestOrigin(request: FastifyRequest): string {
+  const protocol = request.protocol || 'https';
+  const host = request.host || request.headers.host || 'localhost';
+  return `${protocol}://${host}`;
+}
+
+function buildWwwAuthenticate(request: FastifyRequest, oauth?: McpOAuthEndpointConfig): string {
+  if (oauth?.enabled) {
+    const metadataUrl = `${deriveRequestOrigin(request)}${MCP_PROTECTED_RESOURCE_MCP_PATH}`;
+    return `Bearer realm="agentmesh-mcp", resource_metadata="${metadataUrl}"`;
+  }
+  return 'Bearer realm="agentmesh-mcp"';
+}
+
 /** JSON-RPC-style 401 envelope with WWW-Authenticate challenge. */
-function unauthorized(reply: FastifyReply, message: string) {
-  reply.header('WWW-Authenticate', 'Bearer realm="agentmesh-mcp"');
+function unauthorized(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  message: string,
+  oauth?: McpOAuthEndpointConfig,
+) {
+  reply.header('WWW-Authenticate', buildWwwAuthenticate(request, oauth));
   return reply.code(401).send({
     jsonrpc: '2.0',
     id: null,
     error: { code: -32000, message },
   });
+}
+
+function forbidden(reply: FastifyReply, message: string) {
+  return reply.code(403).send({
+    jsonrpc: '2.0',
+    id: null,
+    error: { code: -32000, message },
+  });
+}
+
+function resolveOAuthScopes(
+  claims: Record<string, unknown> | undefined,
+  oauth: McpOAuthEndpointConfig,
+): McpKeyScope[] {
+  const memberships = new Set(extractGroupAndRoleClaims(claims));
+  const matched = new Set<McpKeyScope>();
+  let anyGroupMatched = false;
+
+  const addPresetIfMatched = (
+    groups: readonly string[] | undefined,
+    preset: keyof typeof MCP_KEY_PRESET_SCOPES,
+  ) => {
+    if (!groups || groups.length === 0) return;
+    if (groups.some((g) => memberships.has(g))) {
+      anyGroupMatched = true;
+      for (const scope of MCP_KEY_PRESET_SCOPES[preset]) {
+        matched.add(scope);
+      }
+    }
+  };
+
+  addPresetIfMatched(oauth.adminGroups, 'full');
+  addPresetIfMatched(oauth.agentGroups, 'agent');
+  addPresetIfMatched(oauth.readOnlyGroups, 'read_only');
+
+  if (anyGroupMatched) {
+    return Array.from(matched);
+  }
+  return oauth.defaultScopes.length > 0
+    ? [...oauth.defaultScopes]
+    : [...MCP_KEY_PRESET_SCOPES.read_only];
 }
 
 function tooManyRequests(reply: FastifyReply, resetAfterSec: number, message: string) {
@@ -96,6 +181,7 @@ function summarizePayload(body: unknown): { methods: string[]; toolsCalled: stri
  */
 export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpointRoutesDeps): void {
   const security = deps.security ?? {};
+  const oauth = deps.oauth?.enabled ? deps.oauth : undefined;
   const allowedOrigins = new Set((security.allowedOrigins ?? []).map((o) => o.trim()).filter(Boolean));
   const ipLimiter = new RateLimiter({
     windowMs: RATE_LIMIT_WINDOW_MS,
@@ -118,6 +204,26 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
     maxBatchSize: security.maxBatchSize,
   };
 
+  // RFC 9728 Protected Resource Metadata discovery routes (public paths).
+  const serveProtectedResourceMetadata = async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!oauth) {
+      return reply.code(404).send({
+        error: 'not_found',
+        message: 'MCP OAuth is not enabled.',
+      });
+    }
+    const resource = oauth.resourceUrl ?? `${deriveRequestOrigin(request)}${MCP_ENDPOINT_PATH}`;
+    reply.header('Cache-Control', 'public, max-age=300');
+    return reply.code(200).send({
+      resource,
+      authorization_servers: [oauth.issuer],
+      scopes_supported: [...MCP_KEY_SCOPES],
+      bearer_methods_supported: ['header'],
+    });
+  };
+  app.get(MCP_PROTECTED_RESOURCE_METADATA_PATH, serveProtectedResourceMetadata);
+  app.get(MCP_PROTECTED_RESOURCE_MCP_PATH, serveProtectedResourceMetadata);
+
   void app.register(
     async (mcpApp) => {
       mcpApp.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
@@ -130,15 +236,11 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
               { event: 'mcp_origin_rejected', ip: request.ip, origin },
               'mcp_origin_rejected',
             );
-            return reply.code(403).send({
-              jsonrpc: '2.0',
-              id: null,
-              error: { code: -32000, message: 'Forbidden origin' },
-            });
+            return forbidden(reply, 'Forbidden origin');
           }
         }
 
-        // 2. Pre-auth IP rate limit & failed-auth lockout (before touching Postgres).
+        // 2. Pre-auth IP rate limit & failed-auth lockout (before touching Postgres / JWKS).
         const ipResult = ipLimiter.consume(request.ip);
         if (!ipResult.allowed) {
           return tooManyRequests(reply, ipResult.resetAfterSec, 'Rate limit exceeded');
@@ -152,7 +254,7 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
           );
         }
 
-        // 3. Extract and validate credential format (only `amm_...` allowed).
+        // 3. Extract and validate credential format.
         const authHeader =
           typeof request.headers.authorization === 'string'
             ? request.headers.authorization
@@ -160,7 +262,8 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
         const headerKey =
           typeof request.headers['x-api-key'] === 'string' ? request.headers['x-api-key'].trim() : '';
         const hasAuthHeader = Boolean(authHeader || headerKey);
-        const rawKey = (extractBearerToken(authHeader) ?? headerKey).trim();
+        const bearerToken = extractBearerToken(authHeader);
+        const rawKey = (bearerToken ?? headerKey).trim();
 
         const failAuth = (reason: string, message: string) => {
           authFailLimiter.consume(request.ip);
@@ -174,38 +277,89 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
             },
             'mcp_auth_failed',
           );
-          return unauthorized(reply, message);
+          return unauthorized(request, reply, message, oauth);
         };
 
         if (!rawKey) {
           return failAuth(
             'missing_key',
-            'Authentication required: provide an AgentMesh MCP key (amm_...) via "Authorization: Bearer <key>" or the "X-Api-Key" header.',
+            oauth
+              ? 'Authentication required: provide a Bearer OAuth token or AgentMesh MCP key (amm_...).'
+              : 'Authentication required: provide an AgentMesh MCP key (amm_...) via "Authorization: Bearer <key>" or the "X-Api-Key" header.',
           );
         }
-        // Strict surface isolation: only `amm_...` keys authenticate here.
-        if (!rawKey.startsWith(MCP_KEY_PREFIX)) {
+
+        // Strict surface isolation: never accept `am_` inference keys or `amr_` runner tokens.
+        if (rawKey.startsWith(API_KEY_PREFIX) || rawKey.startsWith(RUNNER_TOKEN_PREFIX)) {
           return failAuth(
             'wrong_prefix',
-            'Invalid credentials: the /mcp endpoint accepts AgentMesh MCP keys (amm_...) only.',
+            'Invalid credentials: inference keys and runner tokens are not accepted on /mcp.',
           );
         }
 
-        const key = await deps.mcpKeyStore.verifyKey(rawKey);
-        if (!key) {
-          return failAuth('invalid_key', 'Invalid, disabled, revoked, or expired MCP key.');
+        let resolvedKey: McpKeyDto;
+        let recordDbUsage = false;
+
+        if (rawKey.startsWith(MCP_KEY_PREFIX)) {
+          const key = await deps.mcpKeyStore.verifyKey(rawKey);
+          if (!key) {
+            return failAuth('invalid_key', 'Invalid, disabled, revoked, or expired MCP key.');
+          }
+          resolvedKey = key;
+          recordDbUsage = true;
+        } else if (oauth && bearerToken) {
+          const result = await oauth.verifier.verify(bearerToken);
+          if (!result.ok) {
+            if (result.reason === 'forbidden') {
+              request.log.warn(
+                {
+                  event: 'mcp_oauth_forbidden',
+                  ip: request.ip,
+                  reason: result.message,
+                },
+                'mcp_oauth_forbidden',
+              );
+              return forbidden(reply, result.message);
+            }
+            return failAuth('invalid_oauth_token', result.message);
+          }
+          const scopes = resolveOAuthScopes(result.user.claims, oauth);
+          const nowIso = new Date().toISOString();
+          const displayName = result.user.email ?? result.user.name ?? result.user.subject;
+          resolvedKey = {
+            id: `oauth:${result.user.subject}`,
+            name: `oauth:${displayName}`,
+            keyPrefix: 'oauth',
+            enabled: true,
+            scopes,
+            allowedProjectIds: null,
+            expiresAt: null,
+            lastUsedAt: nowIso,
+            revokedAt: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+        } else {
+          return failAuth(
+            'wrong_prefix',
+            oauth
+              ? 'Invalid credentials: provide a Bearer OAuth token or AgentMesh MCP key (amm_...).'
+              : 'Invalid credentials: the /mcp endpoint accepts AgentMesh MCP keys (amm_...) only.',
+          );
         }
 
-        // 4. Post-auth per-key rate limit.
-        const keyResult = keyLimiter.consume(key.id);
+        // 4. Post-auth per-key / per-user rate limit.
+        const keyResult = keyLimiter.consume(resolvedKey.id);
         if (!keyResult.allowed) {
           return tooManyRequests(reply, keyResult.resetAfterSec, 'MCP key rate limit exceeded');
         }
 
-        void deps.mcpKeyStore.recordUsage(key.id).catch(() => {
-          // best-effort telemetry; never fail the request over it
-        });
-        request.mcpKey = key;
+        if (recordDbUsage) {
+          void deps.mcpKeyStore.recordUsage(resolvedKey.id).catch(() => {
+            // best-effort telemetry; never fail the request over it
+          });
+        }
+        request.mcpKey = resolvedKey;
       });
 
       mcpApp.post('/', { bodyLimit }, async (request, reply) => {

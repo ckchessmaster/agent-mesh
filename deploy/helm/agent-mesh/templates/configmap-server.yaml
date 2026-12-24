@@ -53,6 +53,41 @@ data:
   MCP_RATE_LIMIT_MAX: {{ .rateLimitMax | quote }}
   MCP_IP_RATE_LIMIT_MAX: {{ .ipRateLimitMax | quote }}
   MCP_AUTH_FAIL_RATE_LIMIT_MAX: {{ .authFailRateLimitMax | quote }}
+  {{- with .oauth }}
+  MCP_OAUTH_ENABLED: {{ .enabled | quote }}
+  {{- if .issuer }}
+  MCP_OAUTH_ISSUER: {{ .issuer | quote }}
+  {{- end }}
+  {{- if .audience }}
+  MCP_OAUTH_AUDIENCE: {{ .audience | quote }}
+  {{- end }}
+  {{- if .jwksUri }}
+  MCP_OAUTH_JWKS_URI: {{ .jwksUri | quote }}
+  {{- end }}
+  {{- if .resourceUrl }}
+  MCP_OAUTH_RESOURCE_URL: {{ .resourceUrl | quote }}
+  {{- else if and $.Values.mcpIngress.enabled $.Values.mcpIngress.host }}
+  MCP_OAUTH_RESOURCE_URL: {{ printf "https://%s/mcp" $.Values.mcpIngress.host | quote }}
+  {{- end }}
+  {{- if .allowedGroups }}
+  MCP_OAUTH_ALLOWED_GROUPS: {{ .allowedGroups | quote }}
+  {{- end }}
+  {{- if .allowedEmails }}
+  MCP_OAUTH_ALLOWED_EMAILS: {{ .allowedEmails | quote }}
+  {{- end }}
+  {{- if .defaultScopes }}
+  MCP_OAUTH_DEFAULT_SCOPES: {{ .defaultScopes | quote }}
+  {{- end }}
+  {{- if .readOnlyGroups }}
+  MCP_OAUTH_READ_ONLY_GROUPS: {{ .readOnlyGroups | quote }}
+  {{- end }}
+  {{- if .agentGroups }}
+  MCP_OAUTH_AGENT_GROUPS: {{ .agentGroups | quote }}
+  {{- end }}
+  {{- if .adminGroups }}
+  MCP_OAUTH_ADMIN_GROUPS: {{ .adminGroups | quote }}
+  {{- end }}
+  {{- end }}
   {{- end }}
   {{- if .Values.server.config.s3.endpoint }}
   S3_ENDPOINT: {{ .Values.server.config.s3.endpoint | quote }}

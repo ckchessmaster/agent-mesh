@@ -81,6 +81,22 @@ server:
       rateLimitMax: 60
       ipRateLimitMax: 120
       authFailRateLimitMax: 15
+      oauth:
+        enabled: false
+        # Dedicated 2nd Authentik OAuth2/OpenID Provider (MUST differ from server.config.oidc.*)
+        issuer: ""
+        audience: ""
+        jwksUri: ""
+        # Defaults to https://<mcpIngress.host>/mcp when mcpIngress.enabled=true
+        resourceUrl: ""
+        # Optional user allowlist overrides (inherit server.config.oidc.allowed* when empty)
+        allowedGroups: ""
+        allowedEmails: ""
+        # Group/role-to-MCP-scope mapping (preset name or CSV of McpKeyScope values)
+        defaultScopes: "read_only"
+        readOnlyGroups: ""
+        agentGroups: ""
+        adminGroups: ""
     s3:
       # SeaweedFS S3 endpoint
       endpoint: "http://seaweedfs:8333"

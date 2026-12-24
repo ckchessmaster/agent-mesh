@@ -51,4 +51,18 @@ spec:
                 name: {{ include "agent-mesh.serverServiceName" . }}
                 port:
                   number: {{ .Values.server.port }}
+          - path: /.well-known/oauth-protected-resource
+            pathType: Exact
+            backend:
+              service:
+                name: {{ include "agent-mesh.serverServiceName" . }}
+                port:
+                  number: {{ .Values.server.port }}
+          - path: /.well-known/oauth-protected-resource/mcp
+            pathType: Exact
+            backend:
+              service:
+                name: {{ include "agent-mesh.serverServiceName" . }}
+                port:
+                  number: {{ .Values.server.port }}
 {{- end }}
