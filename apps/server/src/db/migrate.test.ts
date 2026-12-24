@@ -92,7 +92,9 @@ describe('Postgres SQL migration runner', () => {
       '0032_mcp_servers.sql',
       '0033_security_finding_resolution.sql',
       '0034_mcp_keys.sql',
+      '0035_mcp_oauth_clients.sql',
     ]);
+    expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "mcp_oauth_clients"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "mcp_keys"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "resolved_at"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "resolved_reason"'))).toBe(true);
@@ -265,7 +267,9 @@ describe('Postgres SQL migration runner', () => {
       '0032_mcp_servers.sql',
       '0033_security_finding_resolution.sql',
       '0034_mcp_keys.sql',
+      '0035_mcp_oauth_clients.sql',
     ]);
+    expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "mcp_oauth_clients"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "mcp_keys"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "resolved_at"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "resolved_reason"'))).toBe(true);
