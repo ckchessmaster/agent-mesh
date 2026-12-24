@@ -1,7 +1,6 @@
 import {
   API_KEY_PREFIX,
   MCP_KEY_PREFIX,
-  MCP_KEY_SCOPES,
   type McpKeyScope,
 } from '@agentmesh/shared';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -305,7 +304,9 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
     return reply.code(200).send({
       resource,
       authorization_servers: authorizationServers,
-      scopes_supported: [...MCP_KEY_SCOPES],
+      // Advertise standard OIDC scopes that Authentik accepts; AgentMesh enforces
+      // granular MCP tool scopes server-side from the DB client and group claims.
+      scopes_supported: ['openid', 'profile', 'email'],
       bearer_methods_supported: ['header'],
     });
   };

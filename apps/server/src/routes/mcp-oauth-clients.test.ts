@@ -41,6 +41,12 @@ describe('/api/mcp-oauth-clients', () => {
       issuer: 'https://auth.example.com/application/o/agentmesh-mcp-gemini/',
     });
     const updateSpy = vi.spyOn(authentikAdmin, 'updateOAuthClient').mockResolvedValue();
+    const getSecretSpy = vi
+      .spyOn(authentikAdmin, 'getOAuthClientSecret')
+      .mockResolvedValue('existing-secret-from-authentik');
+    const regenSecretSpy = vi
+      .spyOn(authentikAdmin, 'regenerateOAuthClientSecret')
+      .mockResolvedValue('rotated-secret-from-authentik');
     const deleteSpy = vi.spyOn(authentikAdmin, 'deleteOAuthClient').mockResolvedValue();
 
     const app = await buildApp({ config: createTestConfig(), authentikAdmin });
@@ -75,6 +81,30 @@ describe('/api/mcp-oauth-clients', () => {
     const listJson = listed.json() as { clients: Array<Record<string, unknown>> };
     expect(listJson.clients).toHaveLength(1);
     expect(listJson.clients[0]!['clientSecret']).toBeUndefined();
+
+    const fetchedSecret = await app.inject({
+      method: 'GET',
+      url: `/api/mcp-oauth-clients/${createdBody.client.id}/secret`,
+      headers,
+    });
+    expect(fetchedSecret.statusCode).toBe(200);
+    expect(fetchedSecret.json()).toEqual({
+      clientId: 'gemini-client-id',
+      clientSecret: 'existing-secret-from-authentik',
+    });
+    expect(getSecretSpy).toHaveBeenCalledWith(101);
+
+    const regenSecret = await app.inject({
+      method: 'POST',
+      url: `/api/mcp-oauth-clients/${createdBody.client.id}/regenerate-secret`,
+      headers,
+    });
+    expect(regenSecret.statusCode).toBe(200);
+    expect(regenSecret.json()).toEqual({
+      clientId: 'gemini-client-id',
+      clientSecret: 'rotated-secret-from-authentik',
+    });
+    expect(regenSecretSpy).toHaveBeenCalledWith(101);
 
     const patched = await app.inject({
       method: 'PATCH',

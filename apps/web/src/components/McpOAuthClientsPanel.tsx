@@ -105,6 +105,10 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
   const [showCreate, setShowCreate] = useState(false);
   const [createdClient, setCreatedClient] = useState<CreatedClientState | null>(null);
   const [copied, setCopied] = useState<'id' | 'secret' | 'url' | null>(null);
+  const [copiedClientAction, setCopiedClientAction] = useState<{
+    id: string;
+    kind: 'id' | 'secret';
+  } | null>(null);
   const [pendingActionId, setPendingActionId] = useState<string | null>(null);
 
   // Create form state
@@ -243,6 +247,75 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
     }
   };
 
+  const handleCopyClientId = async (client: McpOAuthClientDto) => {
+    try {
+      await navigator.clipboard.writeText(client.clientId);
+      setCopiedClientAction({ id: client.id, kind: 'id' });
+      setTimeout(
+        () => setCopiedClientAction((prev) => (prev?.id === client.id && prev.kind === 'id' ? null : prev)),
+        1800,
+      );
+    } catch {
+      // ignore clipboard errors in restricted browsers
+    }
+  };
+
+  const handleCopySecret = async (client: McpOAuthClientDto) => {
+    setPendingActionId(client.id);
+    setError(null);
+    try {
+      const res = await apiClient.getMcpOAuthClientSecret(client.id);
+      try {
+        await navigator.clipboard.writeText(res.clientSecret);
+        setCopiedClientAction({ id: client.id, kind: 'secret' });
+        setTimeout(
+          () =>
+            setCopiedClientAction((prev) =>
+              prev?.id === client.id && prev.kind === 'secret' ? null : prev,
+            ),
+          1800,
+        );
+      } catch {
+        // Fallback: reveal the secret so the user can copy it manually.
+        setCreatedClient({
+          name: client.name,
+          clientId: res.clientId,
+          clientSecret: res.clientSecret,
+          issuer: client.issuer,
+        });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to retrieve client secret.');
+    } finally {
+      setPendingActionId(null);
+    }
+  };
+
+  const handleRegenerateSecret = async (client: McpOAuthClientDto) => {
+    if (
+      !window.confirm(
+        `Regenerate the Client Secret for "${client.name}"? Existing connected apps will need the new secret to re-authenticate.`,
+      )
+    ) {
+      return;
+    }
+    setPendingActionId(client.id);
+    setError(null);
+    try {
+      const res = await apiClient.regenerateMcpOAuthClientSecret(client.id);
+      setCreatedClient({
+        name: client.name,
+        clientId: res.clientId,
+        clientSecret: res.clientSecret,
+        issuer: client.issuer,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to regenerate client secret.');
+    } finally {
+      setPendingActionId(null);
+    }
+  };
+
   const handleDelete = async (client: McpOAuthClientDto) => {
     setPendingActionId(client.id);
     setError(null);
@@ -323,7 +396,8 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
             </button>
           </div>
           <p className="text-xs text-emerald-800/90 dark:text-emerald-200/90">
-            Copy the Client Secret now — AgentMesh does not store it and will not show it again.
+            AgentMesh does not store the Client Secret locally. You can copy it again from Authentik
+            or regenerate it anytime from the client card below.
           </p>
           <div className="grid gap-2">
             {[
@@ -533,8 +607,25 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
                       {PRESET_LABELS[mcpKeyScopesToPreset(client.scopes)]}
                     </span>
                   </div>
-                  <div className="text-xs text-[var(--text-muted)]">
-                    Client ID: <code className="text-[var(--text-secondary)]">{client.clientId}</code>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-muted)]">
+                    <span>Client ID:</span>
+                    <code className="text-[var(--text-secondary)]">{client.clientId}</code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyClientId(client)}
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-elevated)]"
+                      title="Copy Client ID"
+                    >
+                      {copiedClientAction?.id === client.id && copiedClientAction.kind === 'id' ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-600" /> Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" /> Copy
+                        </>
+                      )}
+                    </button>
                   </div>
                   <div className="text-xs text-[var(--text-muted)]">
                     Redirect URIs: {client.redirectUris.join(', ')}
@@ -549,6 +640,35 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
                   </div>
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {!client.revokedAt && status?.authentikConfigured && client.authentikProviderId !== null && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleCopySecret(client)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-xs hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                      >
+                        {copiedClientAction?.id === client.id &&
+                        copiedClientAction.kind === 'secret' ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-emerald-600" /> Copied Secret
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" /> Copy Secret
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleRegenerateSecret(client)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-xs hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" /> Regenerate Secret
+                      </button>
+                    </>
+                  )}
                   {!client.revokedAt && (
                     <>
                       <button

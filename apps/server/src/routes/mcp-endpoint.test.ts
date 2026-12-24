@@ -932,7 +932,7 @@ describe('DB-backed multi-client OAuth 2.1 support on /mcp', () => {
       expect(res.json()).toEqual({
         resource: 'https://mcp.example.com/mcp',
         authorization_servers: [CLIENT_A_ISSUER],
-        scopes_supported: [...MCP_KEY_SCOPES],
+        scopes_supported: ['openid', 'profile', 'email'],
         bearer_methods_supported: ['header'],
       });
     }
