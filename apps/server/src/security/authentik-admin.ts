@@ -63,6 +63,10 @@ const DEFAULT_SCOPE_MAPPING_NAMES = [
   'authentik default OAuth Mapping: OpenID \'offline_access\'',
 ];
 
+// Authentik 2026.5+ defaults OAuth2Provider.grant_types to [] on REST API creation,
+// which causes /application/o/authorize/ to reject code flows with "Invalid grant_type for provider".
+const DEFAULT_GRANT_TYPES = ['authorization_code', 'refresh_token'] as const;
+
 export class AuthentikAdminClient {
   private readonly baseUrl: string | null;
   private readonly apiToken: string | null;
@@ -283,6 +287,7 @@ export class AuthentikAdminClient {
           authorization_flow: authorizationFlow,
           invalidation_flow: invalidationFlow,
           client_type: 'confidential',
+          grant_types: [...DEFAULT_GRANT_TYPES],
           sub_mode: 'hashed_user_id',
           include_claims_in_id_token: true,
           redirect_uris: formatRedirectUris(input.redirectUris),
@@ -341,7 +346,9 @@ export class AuthentikAdminClient {
 
   async updateOAuthClient(input: UpdateAuthentikOAuthClientInput): Promise<void> {
     if (input.providerId !== null && (input.name !== undefined || input.redirectUris !== undefined)) {
-      const patch: Record<string, unknown> = {};
+      const patch: Record<string, unknown> = {
+        grant_types: [...DEFAULT_GRANT_TYPES],
+      };
       if (input.name !== undefined) patch['name'] = `${input.name} (AgentMesh MCP)`;
       if (input.redirectUris !== undefined) patch['redirect_uris'] = formatRedirectUris(input.redirectUris);
       await this.request(`/api/v3/providers/oauth2/${input.providerId}/`, {
