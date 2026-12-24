@@ -3879,7 +3879,8 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     expect(html).not.toContain('allow-same-origin');
     expect(html).toContain('0 errors');
     expect(html).toContain('Truncated output');
-    expect(html).toContain('srcDoc="');
+    expect(html).toContain('src="/artifact-sandbox.html"');
+    expect(html).not.toContain('srcDoc="');
   });
 
   it('renders Comparative Podium, structured Judge Scorecard, and Blind Arena masking in BenchmarkRunDetail', () => {
@@ -5002,6 +5003,38 @@ describe('update-toast deployment config', () => {
 
     for (const conf of [dockerConf, helmConf]) {
       expect(conf).toMatch(/location = \/version\.json \{[\s\S]*?no-cache, no-store, must-revalidate/);
+    }
+  });
+
+  it('keeps strict script-src self on index.html and serves /artifact-sandbox.html with its own preview CSP', () => {
+    const dockerConf = readFileSync(
+      resolve(process.cwd(), '../../deploy/docker/nginx.web.conf'),
+      'utf8',
+    );
+    const helmConf = readFileSync(
+      resolve(process.cwd(), '../../deploy/helm/agent-mesh/templates/configmap-web.yaml'),
+      'utf8',
+    );
+    const sandboxHtml = readFileSync(resolve(process.cwd(), 'public/artifact-sandbox.html'), 'utf8');
+    const sandboxJs = readFileSync(resolve(process.cwd(), 'public/artifact-sandbox.js'), 'utf8');
+
+    expect(sandboxHtml).toContain('<script src="/artifact-sandbox.js"></script>');
+    expect(sandboxJs).toContain('event.source !== window.parent');
+    expect(sandboxJs).toContain('__agentmeshBenchInit');
+
+    for (const conf of [dockerConf, helmConf]) {
+      const indexMatch = conf.match(/location = \/index\.html \{[\s\S]*?\}/);
+      expect(indexMatch?.[0]).toContain("script-src 'self';");
+      expect(indexMatch?.[0]).not.toMatch(/script-src[^;]*unsafe-inline/);
+
+      const sandboxMatch = conf.match(/location = \/artifact-sandbox\.html \{[\s\S]*?\}/);
+      expect(sandboxMatch?.[0]).toContain("script-src 'self' 'unsafe-inline'");
+      expect(sandboxMatch?.[0]).toContain("frame-ancestors 'self'");
+      expect(sandboxMatch?.[0]).toContain("base-uri 'none'");
+      expect(sandboxMatch?.[0]).toContain("form-action 'none'");
+      expect(sandboxMatch?.[0]).toContain('no-cache, no-store, must-revalidate');
+
+      expect(conf).toMatch(/location = \/artifact-sandbox\.js \{[\s\S]*?script-src 'self';/);
     }
   });
 });

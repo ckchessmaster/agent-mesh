@@ -231,6 +231,25 @@ describe('Config & Fastify App Factory', () => {
     await app.close();
   });
 
+  it('maps @agentmesh/shared ZodError instances to 400 validation_error (single hoisted zod)', async () => {
+    const { CreateProjectInputSchema } = await import('@agentmesh/shared');
+    const app = await buildApp({ config: createTestConfig() });
+    app.post('/__test/shared-zod', async (request) => {
+      CreateProjectInputSchema.parse(request.body);
+      return { ok: true };
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/__test/shared-zod',
+      headers: { authorization: 'Bearer test-api-key' },
+      payload: { name: '' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toBe('validation_error');
+    await app.close();
+  });
+
   it('serves /healthz, /readyz, and /api/auth/config publicly', async () => {
     const app = await buildApp({
       config: createTestConfig({
