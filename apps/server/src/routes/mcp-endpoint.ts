@@ -56,6 +56,10 @@ export interface McpOAuthEndpointConfig {
   publicResourceUrl?: string;
   /** Guards against ever accepting tokens issued for the Web UI OIDC provider. */
   webUiGuard?: WebUiOidcGuard;
+  /** Optional server-level email allowlist inherited from `OIDC_ALLOWED_EMAILS`. */
+  allowedEmails?: string[];
+  /** Optional server-level group allowlist inherited from `OIDC_ALLOWED_GROUPS` when a client omits per-client `allowedGroups`. */
+  allowedGroups?: string[];
   /** Optional override options passed to `createOidcTokenVerifier` (e.g. test JWKS). */
   verifierOptions?: CreateOidcTokenVerifierOptions;
 }
@@ -240,6 +244,7 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
         {
           issuer: client.issuer,
           audience: client.clientId,
+          allowedEmails: oauth?.allowedEmails,
           requireEmailVerified: true,
         },
         oauth?.verifierOptions,
@@ -439,9 +444,13 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
             return failAuth('invalid_oauth_token', result.message);
           }
 
-          if (matchedClient.allowedGroups && matchedClient.allowedGroups.length > 0) {
+          const effectiveAllowedGroups =
+            matchedClient.allowedGroups && matchedClient.allowedGroups.length > 0
+              ? matchedClient.allowedGroups
+              : oauth.allowedGroups;
+          if (effectiveAllowedGroups && effectiveAllowedGroups.length > 0) {
             const memberships = extractGroupAndRoleClaims(result.user.claims);
-            if (!memberships.some((g) => matchedClient.allowedGroups!.includes(g))) {
+            if (!memberships.some((g) => effectiveAllowedGroups.includes(g))) {
               const reason = 'Authenticated user is not in an allowed group.';
               request.log.warn(
                 {

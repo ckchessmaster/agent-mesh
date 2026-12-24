@@ -926,6 +926,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       authentikBaseUrl: config.authentikBaseUrl,
       publicResourceUrl: config.mcpPublicResourceUrl,
       webUiGuard,
+      allowedEmails: config.oidcAllowedEmails,
+      allowedGroups: config.oidcAllowedGroups,
       verifierOptions: deps.mcpOAuthOptions,
     },
   });

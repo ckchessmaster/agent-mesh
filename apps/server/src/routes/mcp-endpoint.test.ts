@@ -1164,6 +1164,64 @@ describe('DB-backed multi-client OAuth 2.1 support on /mcp', () => {
     expect(nowAllowed.statusCode).toBe(200);
   });
 
+  it('inherits OIDC_ALLOWED_EMAILS (with email_verified) and OIDC_ALLOWED_GROUPS when a client omits allowedGroups', async () => {
+    const app = await buildOAuthApp({
+      OIDC_ALLOWED_EMAILS: 'alice@example.com',
+      OIDC_ALLOWED_GROUPS: 'global-allowed',
+    });
+    const clientNoGroups = await app.ctx.mcpOAuthClientStore.create({
+      name: 'Client Global Inherit',
+      slug: 'agentmesh-mcp-global',
+      clientId: CLIENT_A_AUD,
+      issuer: CLIENT_A_ISSUER,
+      authentikProviderId: 10,
+      authentikAppPk: 'app-10',
+      redirectUris: ['https://a.example.com/cb'],
+      scopes: ['memories:read'],
+    });
+
+    const callMcp = async (claims: Record<string, unknown>) => {
+      const token = await signJwt(mcpPriv, 'mcp-key-1', CLIENT_A_ISSUER, CLIENT_A_AUD, claims);
+      return app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { authorization: `Bearer ${token}` },
+        payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
+      });
+    };
+
+    // Unverified email matching OIDC_ALLOWED_EMAILS -> 403
+    expect(
+      (await callMcp({ email: 'alice@example.com', email_verified: false, groups: ['global-allowed'] })).statusCode,
+    ).toBe(403);
+    // Verified email not in OIDC_ALLOWED_EMAILS -> 403
+    expect(
+      (await callMcp({ email: 'mallory@example.com', email_verified: true, groups: ['global-allowed'] })).statusCode,
+    ).toBe(403);
+    // Verified allowed email missing OIDC_ALLOWED_GROUPS -> 403
+    expect(
+      (await callMcp({ email: 'alice@example.com', email_verified: true, groups: ['other'] })).statusCode,
+    ).toBe(403);
+    // Verified allowed email in OIDC_ALLOWED_GROUPS -> 200
+    expect(
+      (await callMcp({ email: 'alice@example.com', email_verified: true, groups: ['global-allowed'] })).statusCode,
+    ).toBe(200);
+
+    // Explicit per-client allowedGroups overrides global group list, while email allowlist still applies.
+    await app.ctx.mcpOAuthClientStore.update(clientNoGroups.id, {
+      allowedGroups: ['client-specific'],
+    });
+    expect(
+      (await callMcp({ email: 'alice@example.com', email_verified: true, groups: ['global-allowed'] })).statusCode,
+    ).toBe(403);
+    expect(
+      (await callMcp({ email: 'alice@example.com', email_verified: true, groups: ['client-specific'] })).statusCode,
+    ).toBe(200);
+    expect(
+      (await callMcp({ email: 'mallory@example.com', email_verified: true, groups: ['client-specific'] })).statusCode,
+    ).toBe(403);
+  });
+
   it('rejects creating an OAuth client matching the Web UI provider', async () => {
     const app = await buildOAuthApp();
     await expect(
