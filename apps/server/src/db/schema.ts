@@ -581,6 +581,35 @@ export const mcpKeys = pgTable(
   (table) => [index('idx_mcp_keys_key_hash').on(table.keyHash)],
 );
 
+/**
+ * Managed OAuth 2.1 MCP clients backed by dedicated Authentik OAuth2/OpenID
+ * Providers & Applications. Client secrets are never persisted here.
+ */
+export const mcpOAuthClients = pgTable(
+  'mcp_oauth_clients',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull().unique(),
+    slug: text('slug').notNull().unique(),
+    clientId: text('client_id').notNull().unique(),
+    issuer: text('issuer').notNull(),
+    authentikProviderId: integer('authentik_provider_id'),
+    authentikAppPk: text('authentik_app_pk'),
+    redirectUris: jsonb('redirect_uris').$type<string[]>().notNull(),
+    enabled: boolean('enabled').notNull().default(true),
+    scopes: jsonb('scopes').$type<McpKeyScope[]>().notNull(),
+    allowedProjectIds: jsonb('allowed_project_ids').$type<string[] | null>(),
+    allowedGroups: jsonb('allowed_groups').$type<string[] | null>(),
+    groupScopeOverrides: jsonb('group_scope_overrides').$type<Record<string, McpKeyScope[]> | null>(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_mcp_oauth_clients_client_id').on(table.clientId)],
+);
+
 export const runnerSettings = pgTable('runner_settings', {
   runnerId: text('runner_id').primaryKey(),
   maxConcurrentTurns: integer('max_concurrent_turns'),

@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { MCP_KEY_PRESET_SCOPES, McpKeyScopeSchema, type McpKeyScope } from '@agentmesh/shared';
 import { z } from 'zod';
 import { parseEncryptionKey } from './security/crypto.js';
 import type { RunnerTokenConfig } from './security/auth.js';
@@ -71,41 +70,6 @@ export function parseCsvListEnv(
   return Array.from(new Set(items));
 }
 
-function normalizeIssuerUrl(url: string): string {
-  return url.trim().replace(/\/+$/, '').toLowerCase();
-}
-
-export function parseMcpScopesEnv(raw: string | undefined): McpKeyScope[] {
-  if (!raw || !raw.trim()) {
-    return [...MCP_KEY_PRESET_SCOPES.read_only];
-  }
-  const trimmed = raw.trim();
-  const lower = trimmed.toLowerCase();
-  if (lower === 'read_only' || lower === 'agent' || lower === 'full') {
-    return [...MCP_KEY_PRESET_SCOPES[lower]];
-  }
-  const seen = new Set<string>();
-  const scopes: McpKeyScope[] = [];
-  for (const part of trimmed.split(',')) {
-    const candidate = part.trim();
-    if (!candidate) continue;
-    const parsed = McpKeyScopeSchema.safeParse(candidate);
-    if (!parsed.success) {
-      throw new Error(
-        `Invalid MCP_OAUTH_DEFAULT_SCOPES entry "${candidate}". Expected a preset (read_only, agent, full) or comma-separated MCP key scopes.`,
-      );
-    }
-    if (!seen.has(parsed.data)) {
-      seen.add(parsed.data);
-      scopes.push(parsed.data);
-    }
-  }
-  if (scopes.length === 0) {
-    return [...MCP_KEY_PRESET_SCOPES.read_only];
-  }
-  return scopes;
-}
-
 export const EnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   HOST: z.string().min(1).default('0.0.0.0'),
@@ -143,18 +107,20 @@ export const EnvSchema = z.object({
   MCP_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(60),
   MCP_IP_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(120),
   MCP_AUTH_FAIL_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(15),
+  MCP_PUBLIC_RESOURCE_URL: optionalUrlString,
 
-  MCP_OAUTH_ENABLED: booleanEnv(false),
-  MCP_OAUTH_ISSUER: optionalUrlString,
-  MCP_OAUTH_AUDIENCE: optionalTrimmedString,
-  MCP_OAUTH_JWKS_URI: optionalUrlString,
-  MCP_OAUTH_RESOURCE_URL: optionalUrlString,
-  MCP_OAUTH_ALLOWED_GROUPS: optionalTrimmedString,
-  MCP_OAUTH_ALLOWED_EMAILS: optionalTrimmedString,
-  MCP_OAUTH_DEFAULT_SCOPES: optionalTrimmedString,
-  MCP_OAUTH_READ_ONLY_GROUPS: optionalTrimmedString,
-  MCP_OAUTH_AGENT_GROUPS: optionalTrimmedString,
-  MCP_OAUTH_ADMIN_GROUPS: optionalTrimmedString,
+  AUTHENTIK_BASE_URL: optionalUrlString,
+  AUTHENTIK_API_TOKEN: optionalTrimmedString,
+  AUTHENTIK_AUTHORIZATION_FLOW_SLUG: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+    z.string().trim().min(1).default('default-provider-authorization-implicit-consent'),
+  ),
+  AUTHENTIK_INVALIDATION_FLOW_SLUG: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+    z.string().trim().min(1).default('default-provider-invalidation-flow'),
+  ),
+  AUTHENTIK_SIGNING_KEY_NAME: optionalTrimmedString,
+  AUTHENTIK_PROPERTY_MAPPING_NAMES: optionalTrimmedString,
 
   S3_ENDPOINT: optionalUrlString,
   S3_BUCKET: z.string().min(1).default('agentmesh-attachments'),
@@ -226,18 +192,14 @@ export interface AppConfig {
   mcpRateLimitMax: number;
   mcpIpRateLimitMax: number;
   mcpAuthFailRateLimitMax: number;
+  mcpPublicResourceUrl?: string;
 
-  mcpOAuthEnabled: boolean;
-  mcpOAuthIssuer?: string;
-  mcpOAuthAudience?: string;
-  mcpOAuthJwksUri?: string;
-  mcpOAuthResourceUrl?: string;
-  mcpOAuthAllowedGroups?: string[];
-  mcpOAuthAllowedEmails?: string[];
-  mcpOAuthDefaultScopes: McpKeyScope[];
-  mcpOAuthReadOnlyGroups: string[];
-  mcpOAuthAgentGroups: string[];
-  mcpOAuthAdminGroups: string[];
+  authentikBaseUrl?: string;
+  authentikApiToken?: string;
+  authentikAuthorizationFlowSlug: string;
+  authentikInvalidationFlowSlug: string;
+  authentikSigningKeyName?: string;
+  authentikPropertyMappingNames: string[];
 
   s3Endpoint?: string;
   s3Bucket: string;
@@ -328,48 +290,7 @@ export function loadConfig(
   const oidcAllowedGroups = parseCsvListEnv(parsed.OIDC_ALLOWED_GROUPS);
   const oidcAllowedEmails = parseCsvListEnv(parsed.OIDC_ALLOWED_EMAILS, { lowercase: true });
   const corsOrigins = parseCsvListEnv(parsed.CORS_ORIGIN);
-
-  if (parsed.MCP_OAUTH_ENABLED) {
-    if (!parsed.MCP_OAUTH_ISSUER) {
-      throw new Error(
-        'MCP_OAUTH_ISSUER is required when MCP_OAUTH_ENABLED=true (must point to a dedicated OAuth2/OpenID provider).',
-      );
-    }
-    if (!parsed.MCP_OAUTH_AUDIENCE) {
-      throw new Error(
-        'MCP_OAUTH_AUDIENCE is required when MCP_OAUTH_ENABLED=true (must be the dedicated MCP provider Client ID / audience).',
-      );
-    }
-    const webUiAudience = parsed.OIDC_AUDIENCE ?? parsed.OIDC_CLIENT_ID;
-    if (
-      parsed.OIDC_ISSUER &&
-      normalizeIssuerUrl(parsed.MCP_OAUTH_ISSUER) === normalizeIssuerUrl(parsed.OIDC_ISSUER)
-    ) {
-      if (!webUiAudience) {
-        throw new Error(
-          'OIDC_AUDIENCE or OIDC_CLIENT_ID must be configured when MCP_OAUTH_ENABLED=true and OIDC_ISSUER matches MCP_OAUTH_ISSUER, otherwise the Web UI verifier omits audience validation and would accept MCP JWTs.',
-        );
-      }
-      if (parsed.MCP_OAUTH_AUDIENCE === webUiAudience) {
-        throw new Error(
-          'MCP_OAUTH_ISSUER and MCP_OAUTH_AUDIENCE must differ from the Web UI OIDC provider (OIDC_ISSUER / OIDC_AUDIENCE / OIDC_CLIENT_ID) to prevent cross-token reuse.',
-        );
-      }
-    }
-  }
-
-  const mcpOAuthAllowedGroups =
-    parsed.MCP_OAUTH_ALLOWED_GROUPS !== undefined
-      ? parseCsvListEnv(parsed.MCP_OAUTH_ALLOWED_GROUPS)
-      : oidcAllowedGroups;
-  const mcpOAuthAllowedEmails =
-    parsed.MCP_OAUTH_ALLOWED_EMAILS !== undefined
-      ? parseCsvListEnv(parsed.MCP_OAUTH_ALLOWED_EMAILS, { lowercase: true })
-      : oidcAllowedEmails;
-  const mcpOAuthDefaultScopes = parseMcpScopesEnv(parsed.MCP_OAUTH_DEFAULT_SCOPES);
-  const mcpOAuthReadOnlyGroups = parseCsvListEnv(parsed.MCP_OAUTH_READ_ONLY_GROUPS);
-  const mcpOAuthAgentGroups = parseCsvListEnv(parsed.MCP_OAUTH_AGENT_GROUPS);
-  const mcpOAuthAdminGroups = parseCsvListEnv(parsed.MCP_OAUTH_ADMIN_GROUPS);
+  const authentikPropertyMappingNames = parseCsvListEnv(parsed.AUTHENTIK_PROPERTY_MAPPING_NAMES);
 
   return {
     nodeEnv: parsed.NODE_ENV,
@@ -406,18 +327,14 @@ export function loadConfig(
     mcpRateLimitMax: parsed.MCP_RATE_LIMIT_MAX,
     mcpIpRateLimitMax: parsed.MCP_IP_RATE_LIMIT_MAX,
     mcpAuthFailRateLimitMax: parsed.MCP_AUTH_FAIL_RATE_LIMIT_MAX,
+    mcpPublicResourceUrl: parsed.MCP_PUBLIC_RESOURCE_URL,
 
-    mcpOAuthEnabled: parsed.MCP_OAUTH_ENABLED,
-    mcpOAuthIssuer: parsed.MCP_OAUTH_ISSUER,
-    mcpOAuthAudience: parsed.MCP_OAUTH_AUDIENCE,
-    mcpOAuthJwksUri: parsed.MCP_OAUTH_JWKS_URI,
-    mcpOAuthResourceUrl: parsed.MCP_OAUTH_RESOURCE_URL,
-    ...(mcpOAuthAllowedGroups.length > 0 ? { mcpOAuthAllowedGroups } : {}),
-    ...(mcpOAuthAllowedEmails.length > 0 ? { mcpOAuthAllowedEmails } : {}),
-    mcpOAuthDefaultScopes,
-    mcpOAuthReadOnlyGroups,
-    mcpOAuthAgentGroups,
-    mcpOAuthAdminGroups,
+    authentikBaseUrl: parsed.AUTHENTIK_BASE_URL,
+    authentikApiToken: parsed.AUTHENTIK_API_TOKEN,
+    authentikAuthorizationFlowSlug: parsed.AUTHENTIK_AUTHORIZATION_FLOW_SLUG,
+    authentikInvalidationFlowSlug: parsed.AUTHENTIK_INVALIDATION_FLOW_SLUG,
+    authentikSigningKeyName: parsed.AUTHENTIK_SIGNING_KEY_NAME,
+    authentikPropertyMappingNames,
 
     s3Endpoint: parsed.S3_ENDPOINT,
     s3Bucket: parsed.S3_BUCKET,

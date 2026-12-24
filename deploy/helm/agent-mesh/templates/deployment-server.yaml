@@ -95,6 +95,12 @@ spec:
                   name: {{ include "agent-mesh.secretName" . }}
                   key: VAPID_PRIVATE_KEY
                   optional: true
+            - name: AUTHENTIK_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agent-mesh.secretName" . }}
+                  key: AUTHENTIK_API_TOKEN
+                  optional: true
             {{- range $name, $value := .Values.server.env }}
             - name: {{ $name }}
               value: {{ $value | quote }}

@@ -1,21 +1,28 @@
 import {
   API_KEY_PREFIX,
   MCP_KEY_PREFIX,
-  MCP_KEY_PRESET_SCOPES,
   MCP_KEY_SCOPES,
   type McpKeyScope,
 } from '@agentmesh/shared';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { decodeJwt } from 'jose';
 import {
   handleMcpPayload,
   type McpPolicyConfig,
   type McpToolDeps,
 } from '../mcp/mcp-http-server.js';
 import {
+  createOidcTokenVerifier,
   extractGroupAndRoleClaims,
+  type CreateOidcTokenVerifierOptions,
   type OidcTokenVerifier,
 } from '../security/auth.js';
 import type { McpKeyDto, McpKeyStore } from '../security/mcp-key-store.js';
+import type {
+  McpOAuthClientDto,
+  McpOAuthClientStore,
+  WebUiOidcGuard,
+} from '../security/mcp-oauth-client-store.js';
 import { RateLimiter } from '../security/rate-limiter.js';
 
 /** Stateless Streamable HTTP MCP endpoint (JSON-RPC 2.0 over POST). */
@@ -41,14 +48,16 @@ export interface McpEndpointSecurityOptions extends McpPolicyConfig {
 }
 
 export interface McpOAuthEndpointConfig {
-  enabled: boolean;
-  issuer: string;
-  resourceUrl?: string;
-  verifier: OidcTokenVerifier;
-  defaultScopes: readonly McpKeyScope[];
-  readOnlyGroups?: readonly string[];
-  agentGroups?: readonly string[];
-  adminGroups?: readonly string[];
+  /** DB-backed store of managed Authentik OAuth 2.1 MCP clients. */
+  clientStore: McpOAuthClientStore;
+  /** Optional Authentik base URL advertised when configured but no clients exist yet. */
+  authentikBaseUrl?: string;
+  /** Canonical public MCP resource URL (e.g. https://mcp.chriskingdon.com/mcp). */
+  publicResourceUrl?: string;
+  /** Guards against ever accepting tokens issued for the Web UI OIDC provider. */
+  webUiGuard?: WebUiOidcGuard;
+  /** Optional override options passed to `createOidcTokenVerifier` (e.g. test JWKS). */
+  verifierOptions?: CreateOidcTokenVerifierOptions;
 }
 
 export interface McpEndpointRoutesDeps extends McpToolDeps {
@@ -75,18 +84,51 @@ function deriveRequestOrigin(request: FastifyRequest): string {
   return `${protocol}://${host}`;
 }
 
+function normalizeIssuer(url: string): string {
+  return url.trim().replace(/\/+$/, '').toLowerCase();
+}
+
+function isWebUiToken(iss: string, aud: string, guard?: WebUiOidcGuard): boolean {
+  if (!guard?.issuer) return false;
+  if (normalizeIssuer(iss) !== normalizeIssuer(guard.issuer)) return false;
+  if (!guard.audience) return true;
+  return aud === guard.audience;
+}
+
+function extractJwtIssAud(token: string): { iss: string; audiences: string[] } | null {
+  try {
+    const payload = decodeJwt(token);
+    if (typeof payload.iss !== 'string' || !payload.iss.trim()) return null;
+    const rawAud = payload.aud;
+    const audiences =
+      typeof rawAud === 'string'
+        ? [rawAud]
+        : Array.isArray(rawAud)
+          ? rawAud.filter((a): a is string => typeof a === 'string')
+          : [];
+    if (audiences.length === 0) return null;
+    return { iss: payload.iss, audiences };
+  } catch {
+    return null;
+  }
+}
+
 function deriveResourceMetadataOrigin(
   request: FastifyRequest,
   oauth: McpOAuthEndpointConfig,
 ): string {
-  if (oauth.resourceUrl) {
-    return new URL(oauth.resourceUrl).origin;
+  if (oauth.publicResourceUrl) {
+    return new URL(oauth.publicResourceUrl).origin;
   }
   return deriveRequestOrigin(request);
 }
 
-function buildWwwAuthenticate(request: FastifyRequest, oauth?: McpOAuthEndpointConfig): string {
-  if (oauth?.enabled) {
+function buildWwwAuthenticate(
+  request: FastifyRequest,
+  oauth: McpOAuthEndpointConfig | undefined,
+  oauthActive: boolean,
+): string {
+  if (oauth && oauthActive) {
     const metadataUrl = `${deriveResourceMetadataOrigin(request, oauth)}${MCP_PROTECTED_RESOURCE_MCP_PATH}`;
     return `Bearer realm="agentmesh-mcp", resource_metadata="${metadataUrl}"`;
   }
@@ -98,9 +140,10 @@ function unauthorized(
   request: FastifyRequest,
   reply: FastifyReply,
   message: string,
-  oauth?: McpOAuthEndpointConfig,
+  oauth: McpOAuthEndpointConfig | undefined,
+  oauthActive: boolean,
 ) {
-  reply.header('WWW-Authenticate', buildWwwAuthenticate(request, oauth));
+  reply.header('WWW-Authenticate', buildWwwAuthenticate(request, oauth, oauthActive));
   return reply.code(401).send({
     jsonrpc: '2.0',
     id: null,
@@ -116,37 +159,32 @@ function forbidden(reply: FastifyReply, message: string) {
   });
 }
 
-function resolveOAuthScopes(
+function resolveClientEffectiveScopes(
   claims: Record<string, unknown> | undefined,
-  oauth: McpOAuthEndpointConfig,
+  client: McpOAuthClientDto,
 ): McpKeyScope[] {
+  const overrides = client.groupScopeOverrides;
+  if (!overrides || Object.keys(overrides).length === 0) {
+    return [...client.scopes];
+  }
+  const ceiling = new Set(client.scopes);
   const memberships = new Set(extractGroupAndRoleClaims(claims));
   const matched = new Set<McpKeyScope>();
-  let anyGroupMatched = false;
+  let anyMatched = false;
 
-  const addPresetIfMatched = (
-    groups: readonly string[] | undefined,
-    preset: keyof typeof MCP_KEY_PRESET_SCOPES,
-  ) => {
-    if (!groups || groups.length === 0) return;
-    if (groups.some((g) => memberships.has(g))) {
-      anyGroupMatched = true;
-      for (const scope of MCP_KEY_PRESET_SCOPES[preset]) {
+  for (const [group, scopes] of Object.entries(overrides)) {
+    if (!memberships.has(group)) continue;
+    anyMatched = true;
+    for (const scope of scopes) {
+      if (ceiling.has(scope)) {
         matched.add(scope);
       }
     }
-  };
-
-  addPresetIfMatched(oauth.adminGroups, 'full');
-  addPresetIfMatched(oauth.agentGroups, 'agent');
-  addPresetIfMatched(oauth.readOnlyGroups, 'read_only');
-
-  if (anyGroupMatched) {
-    return Array.from(matched);
   }
-  return oauth.defaultScopes.length > 0
-    ? [...oauth.defaultScopes]
-    : [...MCP_KEY_PRESET_SCOPES.read_only];
+  if (!anyMatched) {
+    return [...client.scopes];
+  }
+  return Array.from(matched);
 }
 
 function tooManyRequests(reply: FastifyReply, resetAfterSec: number, message: string) {
@@ -191,7 +229,36 @@ function summarizePayload(body: unknown): { methods: string[]; toolsCalled: stri
  */
 export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpointRoutesDeps): void {
   const security = deps.security ?? {};
-  const oauth = deps.oauth?.enabled ? deps.oauth : undefined;
+  const oauth = deps.oauth;
+  const verifierCache = new Map<string, OidcTokenVerifier>();
+
+  const getVerifierForClient = (client: McpOAuthClientDto): OidcTokenVerifier => {
+    const cacheKey = `${normalizeIssuer(client.issuer)}|${client.clientId}`;
+    let cached = verifierCache.get(cacheKey);
+    if (!cached) {
+      cached = createOidcTokenVerifier(
+        {
+          issuer: client.issuer,
+          audience: client.clientId,
+          allowedGroups: client.allowedGroups ?? undefined,
+          requireEmailVerified: true,
+        },
+        oauth?.verifierOptions,
+      );
+      verifierCache.set(cacheKey, cached);
+    }
+    return cached;
+  };
+
+  const getActiveAuthorizationServers = async (): Promise<string[]> => {
+    if (!oauth) return [];
+    const active = await oauth.clientStore.listActive();
+    const issuers = Array.from(new Set(active.map((c) => c.issuer)));
+    if (issuers.length > 0) return issuers;
+    if (oauth.authentikBaseUrl) return [oauth.authentikBaseUrl];
+    return [];
+  };
+
   const allowedOrigins = new Set((security.allowedOrigins ?? []).map((o) => o.trim()).filter(Boolean));
   const ipLimiter = new RateLimiter({
     windowMs: RATE_LIMIT_WINDOW_MS,
@@ -222,11 +289,18 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
         message: 'MCP OAuth is not enabled.',
       });
     }
-    const resource = oauth.resourceUrl ?? `${deriveRequestOrigin(request)}${MCP_ENDPOINT_PATH}`;
+    const authorizationServers = await getActiveAuthorizationServers();
+    if (authorizationServers.length === 0) {
+      return reply.code(404).send({
+        error: 'not_found',
+        message: 'No active MCP OAuth clients or Authentik provider configured.',
+      });
+    }
+    const resource = oauth.publicResourceUrl ?? `${deriveRequestOrigin(request)}${MCP_ENDPOINT_PATH}`;
     reply.header('Cache-Control', 'public, max-age=300');
     return reply.code(200).send({
       resource,
-      authorization_servers: [oauth.issuer],
+      authorization_servers: authorizationServers,
       scopes_supported: [...MCP_KEY_SCOPES],
       bearer_methods_supported: ['header'],
     });
@@ -264,6 +338,10 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
           );
         }
 
+        const oauthActive = oauth
+          ? (await getActiveAuthorizationServers()).length > 0
+          : false;
+
         // 3. Extract and validate credential format.
         const authHeader =
           typeof request.headers.authorization === 'string'
@@ -287,13 +365,13 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
             },
             'mcp_auth_failed',
           );
-          return unauthorized(request, reply, message, oauth);
+          return unauthorized(request, reply, message, oauth, oauthActive);
         };
 
         if (!rawKey) {
           return failAuth(
             'missing_key',
-            oauth
+            oauthActive
               ? 'Authentication required: provide a Bearer OAuth token or AgentMesh MCP key (amm_...).'
               : 'Authentication required: provide an AgentMesh MCP key (amm_...) via "Authorization: Bearer <key>" or the "X-Api-Key" header.',
           );
@@ -309,6 +387,7 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
 
         let resolvedKey: McpKeyDto;
         let recordDbUsage = false;
+        let oauthClientIdToRecord: string | null = null;
 
         if (rawKey.startsWith(MCP_KEY_PREFIX)) {
           const key = await deps.mcpKeyStore.verifyKey(rawKey);
@@ -318,13 +397,40 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
           resolvedKey = key;
           recordDbUsage = true;
         } else if (oauth && bearerToken) {
-          const result = await oauth.verifier.verify(bearerToken);
+          const claimsHint = extractJwtIssAud(bearerToken);
+          if (!claimsHint) {
+            return failAuth('invalid_oauth_token', 'Invalid or malformed OAuth token.');
+          }
+          let matchedClient: McpOAuthClientDto | null = null;
+          for (const aud of claimsHint.audiences) {
+            if (isWebUiToken(claimsHint.iss, aud, oauth.webUiGuard)) {
+              return failAuth(
+                'wrong_audience',
+                'Web UI OAuth tokens are not accepted on /mcp.',
+              );
+            }
+            matchedClient = await oauth.clientStore.findActiveByIssuerAndAudience(
+              claimsHint.iss,
+              aud,
+            );
+            if (matchedClient) break;
+          }
+          if (!matchedClient) {
+            return failAuth(
+              'unknown_oauth_client',
+              'OAuth token does not match any active MCP OAuth client.',
+            );
+          }
+
+          const verifier = getVerifierForClient(matchedClient);
+          const result = await verifier.verify(bearerToken);
           if (!result.ok) {
             if (result.reason === 'forbidden') {
               request.log.warn(
                 {
                   event: 'mcp_oauth_forbidden',
                   ip: request.ip,
+                  clientId: matchedClient.id,
                   reason: result.message,
                 },
                 'mcp_oauth_forbidden',
@@ -333,26 +439,31 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
             }
             return failAuth('invalid_oauth_token', result.message);
           }
-          const scopes = resolveOAuthScopes(result.user.claims, oauth);
+
+          const scopes = resolveClientEffectiveScopes(result.user.claims, matchedClient);
+          if (scopes.length === 0) {
+            return forbidden(reply, 'Authenticated user has no effective MCP scopes for this client.');
+          }
           const nowIso = new Date().toISOString();
           const displayName = result.user.email ?? result.user.name ?? result.user.subject;
           resolvedKey = {
-            id: `oauth:${result.user.subject}`,
-            name: `oauth:${displayName}`,
+            id: `oauth:${matchedClient.id}:${result.user.subject}`,
+            name: `oauth:${matchedClient.slug}:${displayName}`,
             keyPrefix: 'oauth',
             enabled: true,
             scopes,
-            allowedProjectIds: null,
-            expiresAt: null,
+            allowedProjectIds: matchedClient.allowedProjectIds,
+            expiresAt: matchedClient.expiresAt,
             lastUsedAt: nowIso,
             revokedAt: null,
             createdAt: nowIso,
             updatedAt: nowIso,
           };
+          oauthClientIdToRecord = matchedClient.id;
         } else {
           return failAuth(
             'wrong_prefix',
-            oauth
+            oauthActive
               ? 'Invalid credentials: provide a Bearer OAuth token or AgentMesh MCP key (amm_...).'
               : 'Invalid credentials: the /mcp endpoint accepts AgentMesh MCP keys (amm_...) only.',
           );
@@ -366,6 +477,11 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
 
         if (recordDbUsage) {
           void deps.mcpKeyStore.recordUsage(resolvedKey.id).catch(() => {
+            // best-effort telemetry; never fail the request over it
+          });
+        }
+        if (oauthClientIdToRecord && oauth) {
+          void oauth.clientStore.recordUsage(oauthClientIdToRecord).catch(() => {
             // best-effort telemetry; never fail the request over it
           });
         }

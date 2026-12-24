@@ -33,6 +33,12 @@ import type {
   CreateGitHubPatInput,
   CreateMcpKeyInput,
   CreateMcpKeyResponse,
+  CreateMcpOAuthClientInput,
+  CreateMcpOAuthClientResponse,
+  AuthentikGroup,
+  McpOAuthClientDto,
+  McpOAuthClientsStatus,
+  UpdateMcpOAuthClientInput,
   CreateMcpServerInput,
   CreateMemoryInput,
   CreateProjectInput,
@@ -1554,6 +1560,52 @@ export class ApiClient {
 
   async deleteMcpKey(id: string): Promise<void> {
     await this.request<void>(`/api/mcp-keys/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // ---- Authentik-backed OAuth 2.1 MCP clients ----
+
+  async getMcpOAuthStatus(): Promise<McpOAuthClientsStatus> {
+    return this.request<McpOAuthClientsStatus>('/api/mcp-oauth-clients/status');
+  }
+
+  async listAuthentikGroups(): Promise<AuthentikGroup[]> {
+    const res = await this.request<{ groups: AuthentikGroup[] }>('/api/mcp-oauth-clients/groups');
+    return res.groups;
+  }
+
+  async listMcpOAuthClients(): Promise<McpOAuthClientDto[]> {
+    const res = await this.request<{ clients: McpOAuthClientDto[] }>('/api/mcp-oauth-clients');
+    return res.clients;
+  }
+
+  async createMcpOAuthClient(
+    input: CreateMcpOAuthClientInput,
+  ): Promise<CreateMcpOAuthClientResponse> {
+    return this.request<CreateMcpOAuthClientResponse>('/api/mcp-oauth-clients', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  async updateMcpOAuthClient(
+    id: string,
+    input: UpdateMcpOAuthClientInput,
+  ): Promise<McpOAuthClientDto> {
+    const res = await this.request<{ client: McpOAuthClientDto }>(
+      `/api/mcp-oauth-clients/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+    return res.client;
+  }
+
+  async deleteMcpOAuthClient(id: string, options: { skipAuthentik?: boolean } = {}): Promise<void> {
+    const query = options.skipAuthentik ? '?skipAuthentik=true' : '';
+    await this.request<void>(`/api/mcp-oauth-clients/${encodeURIComponent(id)}${query}`, {
       method: 'DELETE',
     });
   }
