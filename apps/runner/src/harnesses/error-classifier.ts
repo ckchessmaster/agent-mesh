@@ -323,7 +323,7 @@ export function classifyHarnessError(
   if (
     detectedStatus === 401 ||
     detectedStatus === 403 ||
-    /\b(unauthorized|authentication\s+failed|authentication\s+required|re-?authentication\s+required|invalid[_\s-]?api[_\s-]?key|invalid[_\s-]?token|not\s+logged\s+in|not\s+authenticated|no\s+authentication\s+information|token\s+(?:expired|revoked|rejected|refused)|expired\s+token|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused)|identity\s+request\s+refused|credential\s+(?:revoked|invalid|expired|rejected|refused|unsafe\s+or\s+unavailable\s+storage)|classic\s+personal\s+access\s+token|forbidden|bad\s+credentials|login\s+required)\b/i.test(
+    /\b(unauthorized|authentication\s+failed|authentication\s+required|re-?authentication\s+required|invalid[_\s-]?api[_\s-]?key|invalid[_\s-]?token|not\s+logged\s+in|not\s+authenticated|no\s+authentication\s+information|token\s+(?:expired|revoked|rejected|refused)|expired\s+token|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused)|identity\s+request\s+refused|credential\s+(?:revoked|invalid|expired|rejected|refused|unsafe\s+or\s+unavailable\s+(?:storage|lock))|classic\s+personal\s+access\s+token|forbidden|bad\s+credentials|login\s+required)\b/i.test(
       combined,
     )
   ) {

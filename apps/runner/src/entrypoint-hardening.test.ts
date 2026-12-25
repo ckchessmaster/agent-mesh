@@ -112,6 +112,18 @@ describe('entrypoint harden_credential_ancestors', () => {
       await chmodTree(path.join(stateRoot, 'auth-vault'), '2770');
       await fs.chmod(tailscaleDir, 0o2770);
 
+      // Reproduce pre-existing group-writable unmanaged files inside the aip vault dir
+      // and ensure tailscale files are left untouched.
+      const sessionLock = path.join(vaultDir, 'session.lock');
+      const updateCheck = path.join(vaultDir, 'update-check');
+      const tailscaleState = path.join(tailscaleDir, 'tailscaled.state');
+      await fs.writeFile(sessionLock, '');
+      await fs.writeFile(updateCheck, '');
+      await fs.writeFile(tailscaleState, '');
+      await fs.chmod(sessionLock, 0o660);
+      await fs.chmod(updateCheck, 0o660);
+      await fs.chmod(tailscaleState, 0o660);
+
       const runnerPath = await buildRunner(root);
       await runHardening(runnerPath, {
         HOME_DIR: homeDir,
@@ -139,8 +151,13 @@ describe('entrypoint harden_credential_ancestors', () => {
         expect(mode).toBe('700');
       }
 
-      // The tailscale sidecar dir is deliberately left untouched.
+      // Unmanaged regular files in companion aip vault dir are tightened to 0600.
+      expect(await dirMode(sessionLock)).toBe('600');
+      expect(await dirMode(updateCheck)).toBe('600');
+
+      // The tailscale sidecar dir and files are deliberately left untouched.
       expect(await dirMode(tailscaleDir)).toBe('2770');
+      expect(await dirMode(tailscaleState)).toBe('660');
     },
   );
 

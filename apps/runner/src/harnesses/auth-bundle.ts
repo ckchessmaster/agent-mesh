@@ -316,7 +316,22 @@ async function mirrorCompanionAipFiles(
     }
   }
 
+  if (platform !== 'win32') {
+    // Unmanaged files (e.g. session.lock, update-check) are stripped from synced
+    // bundles, so pre-existing 0660 copies must be tightened explicitly.
+    await tightenAipDirFiles(targetDir);
+  }
+
   return [...nextMirrored].sort();
+}
+
+async function tightenAipDirFiles(dirPath: string): Promise<void> {
+  const entries = await fs.readdir(dirPath, { withFileTypes: true }).catch(() => null);
+  if (!entries) return;
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.isSymbolicLink()) continue;
+    await fs.chmod(path.join(dirPath, entry.name), 0o600).catch(() => undefined);
+  }
 }
 
 /**
@@ -449,6 +464,11 @@ export async function applyAuthVaultBundle(
       if (platform !== 'win32') {
         await fs.chmod(file.targetPath, file.mode).catch(() => undefined);
       }
+    }
+
+    if (platform !== 'win32' && bundle.scopeType === 'companion') {
+      await tightenAipDirFiles(path.join(scopeDir, '.config', 'aip'));
+      await tightenAipDirFiles(path.join(scopeDir, '.aip'));
     }
 
     // Prune stale files that a previous bundle managed but this bundle no longer

@@ -513,6 +513,88 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
     expect(res).toMatchObject({ reachable: true, healthState: 'degraded', httpStatus: 401 });
   });
 
+  it('classifies "aip: credential unsafe or unavailable lock" as degraded (401) with permissions hint', async () => {
+    const res = await probeCompanionHealthCommand(['aip', 'status'], {
+      allowedBinaries: ['aip'],
+      execImpl: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'aip: credential unsafe or unavailable lock',
+        timedOut: false,
+        aborted: false,
+      }),
+    });
+    expect(res).toMatchObject({
+      reachable: true,
+      healthState: 'degraded',
+      httpStatus: 401,
+      authFailure: true,
+    });
+    expect(res.detail).toContain('check directory permissions/ACLs');
+  });
+
+  it('tightens aip vault 0660 lock files before running periodic companion probe', async () => {
+    if (process.platform === 'win32') return;
+    const fs = await import('node:fs/promises');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { getAuthVaultScopeDir } = await import('../harnesses/auth-bundle.js');
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-probe-aip-lock-'));
+    const homeDir = path.join(tmpDir, 'home');
+    const stateRoot = path.join(tmpDir, 'state');
+    const vaultAipDir = path.join(
+      getAuthVaultScopeDir(stateRoot, 'companion', 'aip', ''),
+      '.config',
+      'aip',
+    );
+    await fs.mkdir(homeDir, { recursive: true });
+    await fs.mkdir(vaultAipDir, { recursive: true });
+    const lockFile = path.join(vaultAipDir, 'session.lock');
+    await fs.writeFile(lockFile, '');
+    await fs.chmod(lockFile, 0o660);
+
+    let modeDuringProbe = 0;
+    const sent: ProviderHealthReportMessage[] = [];
+    const monitor = new CompanionMonitor({
+      runnerId: 'runner-lock-heal',
+      stateRoot,
+      baseEnv: { ...process.env, HOME: homeDir },
+      probeOnStart: false,
+      detectCapabilities: async () => [],
+      getAllowedWrapperBinaries: () => ['aip'],
+      execImpl: async () => {
+        modeDuringProbe = (await fs.stat(lockFile)).mode & 0o777;
+        return {
+          exitCode: 0,
+          stdout: 'signed in',
+          stderr: '',
+          timedOut: false,
+          aborted: false,
+        };
+      },
+      sendReport: (msg) => {
+        sent.push(msg);
+      },
+    });
+    try {
+      monitor.start();
+      monitor.setProviderTargets([
+        {
+          accountId: 'prov-aip',
+          harness: 'codex',
+          healthCheckCommand: ['aip', 'status'],
+        },
+      ]);
+      await vi.waitFor(() => {
+        expect(sent.length).toBeGreaterThan(0);
+      });
+      expect(modeDuringProbe).toBe(0o600);
+    } finally {
+      monitor.stop();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('probeCompanionHealthCommand resolves binary from env PATH, forwards env, and normalizes Windows .exe allowlist', async () => {
     const fs = await import('node:fs/promises');
     const os = await import('node:os');

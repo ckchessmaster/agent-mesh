@@ -9,6 +9,7 @@ import type {
   RunnerToServerMessage,
 } from '@agentmesh/shared';
 import { buildCompanionVaultEnv } from '../harnesses/auth-bundle.js';
+import { tightenAipCredentialDirs } from '../harnesses/cli-discovery.js';
 import type { execInProcessGroup } from '../process/kill-tree.js';
 import { stripWindowsExecutableExtension } from '../process/path-resolver.js';
 import {
@@ -516,6 +517,9 @@ export class CompanionMonitor {
                     this.baseEnv,
                   )
                 : this.baseEnv;
+            if (companionKey?.toLowerCase() === 'aip') {
+              await tightenAipCredentialDirs(cmdEnv).catch(() => undefined);
+            }
             const result = await probeCompanionHealthCommand(command, {
               timeoutMs: Math.max(this.probeTimeoutMs, 4_000),
               allowedBinaries,

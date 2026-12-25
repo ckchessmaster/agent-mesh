@@ -1719,4 +1719,31 @@ describe('tightenSensitiveDirPermissions Windows ACL hardening', () => {
       expect(args).toContain('CHLOES-LAPTOP\\chloe:(OI)(CI)F');
     }
   });
+
+  it('tightenAipCredentialDirs tightens env.XDG_CONFIG_HOME/aip and its 0660 files on POSIX', async () => {
+    if (process.platform === 'win32') return;
+    const homeDir = path.join(rootDir, 'home-posix');
+    const xdgConfig = path.join(rootDir, 'vault', 'default', '.config');
+    const aipDir = path.join(xdgConfig, 'aip');
+    await fs.mkdir(homeDir, { recursive: true });
+    await fs.mkdir(aipDir, { recursive: true });
+    await fs.chmod(xdgConfig, 0o770);
+    await fs.chmod(aipDir, 0o770);
+    const lockFile = path.join(aipDir, 'session.lock');
+    const updateCheck = path.join(aipDir, 'update-check');
+    await fs.writeFile(lockFile, '');
+    await fs.writeFile(updateCheck, '');
+    await fs.chmod(lockFile, 0o660);
+    await fs.chmod(updateCheck, 0o660);
+
+    await tightenAipCredentialDirs(
+      { HOME: homeDir, XDG_CONFIG_HOME: xdgConfig } as NodeJS.ProcessEnv,
+      { platform: 'linux' },
+    );
+
+    expect((await fs.stat(xdgConfig)).mode & 0o777).toBe(0o700);
+    expect((await fs.stat(aipDir)).mode & 0o777).toBe(0o700);
+    expect((await fs.stat(lockFile)).mode & 0o777).toBe(0o600);
+    expect((await fs.stat(updateCheck)).mode & 0o777).toBe(0o600);
+  });
 });

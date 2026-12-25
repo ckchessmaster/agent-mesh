@@ -683,6 +683,50 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     ).toContain('linux_token');
   });
 
+  it('tightens pre-existing unmanaged 0660 files in companion vault dir and native mirror dir on POSIX apply', async () => {
+    if (process.platform === 'win32') return;
+    const root = await makeTempDir('am-auth-lock-chmod-');
+    const stateRoot = path.join(root, 'state');
+    const homeDir = path.join(root, 'home');
+    const scopeDir = getAuthVaultScopeDir(stateRoot, 'companion', 'aip-lock-1', 'default');
+    const vaultAipDir = path.join(scopeDir, '.config', 'aip');
+    const mirrorAipDir = path.join(homeDir, '.config', 'aip');
+
+    await fs.mkdir(vaultAipDir, { recursive: true });
+    await fs.mkdir(mirrorAipDir, { recursive: true });
+    const vaultLock = path.join(vaultAipDir, 'session.lock');
+    const vaultUpdate = path.join(vaultAipDir, 'update-check');
+    const mirrorLock = path.join(mirrorAipDir, 'session.lock');
+    for (const f of [vaultLock, vaultUpdate, mirrorLock]) {
+      await fs.writeFile(f, '');
+      await fs.chmod(f, 0o660);
+    }
+
+    const files = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from('{"access":"fresh"}').toString('base64'),
+        mode: 0o600,
+      },
+    ];
+    await applyAuthVaultBundle(
+      stateRoot,
+      {
+        scopeType: 'companion',
+        scopeKey: 'aip-lock-1',
+        cliProfile: 'default',
+        contentHash: computeAuthBundleHash(files),
+        version: 1,
+        files,
+      },
+      { platform: 'linux', homeDir },
+    );
+
+    expect((await fs.stat(vaultLock)).mode & 0o777).toBe(0o600);
+    expect((await fs.stat(vaultUpdate)).mode & 0o777).toBe(0o600);
+    expect((await fs.stat(mirrorLock)).mode & 0o777).toBe(0o600);
+  });
+
   it('mirrors companion .config/aip bundles to %APPDATA%\\aip and tightens ACLs on win32 apply', async () => {
     const root = await makeTempDir('am-auth-win-apply-');
     const stateRoot = path.join(root, 'state');
