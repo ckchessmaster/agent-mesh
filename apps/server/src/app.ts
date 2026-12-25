@@ -913,7 +913,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     providerStore,
     shipStore,
     securityStore,
-    runnerDispatcher: runnerHub,
+    runnerDispatcher: resolvedRunnerDispatcher,
     publicAppUrl: config.publicAppUrl,
     security: {
       allowedOrigins: config.mcpAllowedOrigins,

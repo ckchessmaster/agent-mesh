@@ -311,11 +311,22 @@ export async function listRepoFiles(
 
       // Skip symlinks (120000) and submodules (160000).
       if (mode === '120000' || mode === '160000') continue;
-      if (subpath && entryPath === subpath) continue;
 
-      const rel = prefix && entryPath.startsWith(prefix) ? entryPath.slice(prefix.length) : entryPath;
+      // `git ls-tree -r -t` with a subpath pathspec also emits the ancestor
+      // trees along that path (and the subpath tree itself). Only entries
+      // strictly under the requested subpath belong to the listing; anything
+      // else is skipped so ancestors never leak and depth counts stay correct.
+      if (subpath) {
+        if (entryPath === subpath || !entryPath.startsWith(prefix)) continue;
+      }
+
+      const rel = subpath ? entryPath.slice(prefix.length) : entryPath;
       const depth = rel.split('/').length;
-      if (depth > maxDepth) continue;
+      if (depth > maxDepth) {
+        // Deeper content exists but was omitted by the depth limit.
+        truncated = true;
+        continue;
+      }
 
       if (isSecretRepoPath(entryPath)) {
         omittedSecretCount += 1;

@@ -1262,3 +1262,448 @@ describe('DB-backed multi-client OAuth 2.1 support on /mcp', () => {
     ).rejects.toThrow(/must differ from the Web UI OIDC provider/);
   });
 });
+describe('planning handoff & guardrail tools (POST /mcp)', () => {
+  const apps: FastifyInstance[] = [];
+  afterEach(async () => {
+    while (apps.length > 0) {
+      const app = apps.pop();
+      if (app) await app.close();
+    }
+  });
+
+  const setupWith = async (
+    configOverrides: Partial<NodeJS.ProcessEnv> = {},
+    deps: Parameters<typeof buildApp>[0] = {},
+  ): Promise<FastifyInstance> => {
+    const app = await buildApp({ config: createTestConfig(configOverrides), ...deps });
+    apps.push(app);
+    return app;
+  };
+
+  const createKey = async (
+    app: FastifyInstance,
+    name: string,
+    scopes: string[],
+    extra: Record<string, unknown> = {},
+  ): Promise<string> => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/mcp-keys',
+      headers: { authorization: 'Bearer test-api-key' },
+      payload: { name, scopes, ...extra },
+    });
+    expect(res.statusCode).toBe(201);
+    return (res.json() as { key: string }).key;
+  };
+
+  /** Projects A/B each with one linked repo, plus a planner key scoped to A. */
+  const setupFixtures = async (app: FastifyInstance) => {
+    const projA = await app.ctx.projectStore.create({ name: 'Plan A', slug: 'plan-a' });
+    const projB = await app.ctx.projectStore.create({ name: 'Plan B', slug: 'plan-b' });
+    const repoA = await app.ctx.repoStore.create({
+      name: 'Repo A',
+      cloneUrl: 'https://github.com/org/repo-a.git',
+    });
+    const repoB = await app.ctx.repoStore.create({
+      name: 'Repo B',
+      cloneUrl: 'https://github.com/org/repo-b.git',
+    });
+    await app.ctx.projectStore.linkRepo(projA.id, repoA.id, true);
+    await app.ctx.projectStore.linkRepo(projB.id, repoB.id, true);
+    const plannerKey = await createKey(app, 'Planner', [...MCP_KEY_PRESET_SCOPES.planner], {
+      allowedProjectIds: [projA.id],
+    });
+    return { projA, projB, repoA, repoB, plannerKey };
+  };
+
+  it('session_create_grill rejects cross-project repoIds and slash-command prompts', async () => {
+    const app = await setupWith();
+    const { projA, projB, repoA, repoB, plannerKey } = await setupFixtures(app);
+
+    // Cross-project repo attachment is forbidden (review blocking issue #1).
+    const bypass = await callTool(app, plannerKey, 'session_create_grill', {
+      projectId: projA.id,
+      repoId: repoB.id,
+      title: 'Bypass',
+      prompt: 'Plan something',
+    });
+    expect(bypass.isError).toBe(true);
+    expect(bypass.payload['errorCode']).toBe('forbidden');
+
+    // /patch flips grill_me → autopilot/implement; all slash prompts are blocked.
+    for (const prompt of ['/patch ship it now', '/ship merge', '/grill-me start']) {
+      const res = await callTool(app, plannerKey, 'session_create_grill', {
+        projectId: projA.id,
+        title: 'Escape',
+        prompt,
+      });
+      expect(res.isError).toBe(true);
+      expect(res.payload['errorCode']).toBe('validation_error');
+    }
+
+    // Project outside the key allowlist and unknown projects are rejected.
+    const outside = await callTool(app, plannerKey, 'session_create_grill', {
+      projectId: projB.id,
+      title: 'Outside',
+      prompt: 'Plan something',
+    });
+    expect(outside.isError).toBe(true);
+    expect(outside.payload['errorCode']).toBe('forbidden');
+
+    const fullKey = await createKey(app, 'Full', [...MCP_KEY_SCOPES]);
+    const missing = await callTool(app, fullKey, 'session_create_grill', {
+      projectId: 'no-such-project',
+      title: 'Missing',
+      prompt: 'Plan something',
+    });
+    expect(missing.isError).toBe(true);
+    expect(missing.payload['errorCode']).toBe('not_found');
+
+    expect(repoA.id).toBeTruthy();
+  });
+
+  it('session_create_grill creates a grill_me session bound to the linked repo and attaches artifacts', async () => {
+    const app = await setupWith();
+    const { projA, repoA, plannerKey } = await setupFixtures(app);
+
+    // Pre-create an artifact to attach via the planning handoff.
+    const artifact = await callTool(app, plannerKey, 'artifact_create', {
+      projectId: projA.id,
+      title: 'spec.md',
+      content: '# Feature spec\n\nGrounded brief.',
+    });
+    expect(artifact.isError).toBeFalsy();
+    const artifactId = artifact.payload['artifactId'] as string;
+
+    const created = await callTool(app, plannerKey, 'session_create_grill', {
+      projectId: projA.id,
+      repoId: repoA.id,
+      title: 'Gemini handoff: feature brief',
+      prompt: 'Here is the grounded research brief. Ask clarifying questions.',
+      artifactIds: [artifactId],
+    });
+    expect(created.isError).toBeFalsy();
+    const session = created.payload['session'] as {
+      id: string;
+      mode: string;
+      phase: string;
+      projectId: string | null;
+      repoId: string | null;
+    };
+    expect(session.mode).toBe('grill_me');
+    expect(session.phase).toBe('grill_me');
+    expect(session.projectId).toBe(projA.id);
+    expect(session.repoId).toBe(repoA.id);
+    expect(created.payload['attachedArtifactIds']).toEqual([artifactId]);
+
+    // Unknown artifact ids are rejected.
+    const badArtifact = await callTool(app, plannerKey, 'session_create_grill', {
+      projectId: projA.id,
+      title: 'Bad artifact',
+      prompt: 'Plan something',
+      artifactIds: ['no-such-artifact'],
+    });
+    expect(badArtifact.isError).toBe(true);
+    expect(badArtifact.payload['errorCode']).toBe('validation_error');
+
+    // Omitted repoId falls back to the project's primary linked repo.
+    const defaulted = await callTool(app, plannerKey, 'session_create_grill', {
+      projectId: projA.id,
+      title: 'Default repo',
+      prompt: 'Plan something',
+    });
+    expect(defaulted.isError).toBeFalsy();
+    const defaultedSession = defaulted.payload['session'] as { repoId: string | null };
+    expect(defaultedSession.repoId).toBe(repoA.id);
+
+    // session_summary reads the created planning session back.
+    const summary = await callTool(app, plannerKey, 'session_summary', {
+      sessionId: session.id,
+    });
+    expect(summary.isError).toBeFalsy();
+    expect(summary.payload['sessionId']).toBe(session.id);
+    expect(summary.payload['mode']).toBe('grill_me');
+  });
+
+  it('session_create_grill is forbidden when MCP_ALLOW_SESSION_WRITES=false', async () => {
+    const app = await setupWith({ MCP_ALLOW_SESSION_WRITES: 'false' });
+    const { projA, plannerKey } = await setupFixtures(app);
+    const res = await callTool(app, plannerKey, 'session_create_grill', {
+      projectId: projA.id,
+      title: 'Should fail',
+      prompt: 'Plan something',
+    });
+    expect(res.isError).toBe(true);
+    expect(res.payload['errorCode']).toBe('forbidden');
+  });
+
+  it('artifact_create/list/get round-trip with scope and project validation', async () => {
+    const app = await setupWith();
+    const { projA, projB, plannerKey } = await setupFixtures(app);
+
+    const created = await callTool(app, plannerKey, 'artifact_create', {
+      projectId: projA.id,
+      title: 'plan.md',
+      content: '# Plan\n\nStep one.',
+    });
+    expect(created.isError).toBeFalsy();
+    expect(created.payload['name']).toBe('plan.md');
+    expect(created.payload['projectId']).toBe(projA.id);
+
+    const listed = await callTool(app, plannerKey, 'artifact_list', {
+      projectId: projA.id,
+      includeContent: true,
+    });
+    expect(listed.isError).toBeFalsy();
+    const artifacts = listed.payload['artifacts'] as Array<{ name: string; content?: string }>;
+    expect(artifacts.map((a) => a.name)).toContain('plan.md');
+    expect(artifacts.find((a) => a.name === 'plan.md')?.content).toContain('Step one.');
+
+    const fetched = await callTool(app, plannerKey, 'artifact_get', {
+      projectId: projA.id,
+      name: 'plan.md',
+    });
+    expect(fetched.isError).toBeFalsy();
+    expect((fetched.payload['artifact'] as { content: string }).content).toContain('Step one.');
+
+    // Cross-project writes and reads are forbidden for the scoped key.
+    for (const [tool, args] of [
+      ['artifact_create', { projectId: projB.id, title: 'x', content: 'y' }],
+      ['artifact_list', { projectId: projB.id }],
+      ['artifact_get', { projectId: projB.id, name: 'plan.md' }],
+    ] as const) {
+      const res = await callTool(app, plannerKey, tool, args);
+      expect(res.isError).toBe(true);
+      expect(res.payload['errorCode']).toBe('forbidden');
+    }
+
+    // Unknown project → not_found (unrestricted key passes the allowlist).
+    const fullKey = await createKey(app, 'Full', [...MCP_KEY_SCOPES]);
+    const missing = await callTool(app, fullKey, 'artifact_create', {
+      projectId: 'no-such-project',
+      title: 'x',
+      content: 'y',
+    });
+    expect(missing.isError).toBe(true);
+    expect(missing.payload['errorCode']).toBe('not_found');
+
+    // Tools gated on sessions:plan are invisible/forbidden to read-only keys.
+    const roKey = await createKey(app, 'RO', [...MCP_KEY_PRESET_SCOPES.read_only]);
+    const ro = await callTool(app, roKey, 'artifact_create', {
+      projectId: projA.id,
+      title: 'x',
+      content: 'y',
+    });
+    expect(ro.isError).toBe(true);
+    expect(ro.payload['errorCode']).toBe('forbidden');
+  });
+
+  it('memory_upsert enforces memory_save guardrails on both create and update paths', async () => {
+    const app = await setupWith();
+    const { projA, projB, plannerKey } = await setupFixtures(app);
+
+    const fullKey = await createKey(app, 'Full', [...MCP_KEY_SCOPES]);
+
+    // Project-scoped keys cannot touch global memories at all.
+    const scopedGlobal = await callTool(app, plannerKey, 'memory_upsert', {
+      title: 'Global fact',
+      content: 'Deploy script lives in scripts/deploy.sh',
+    });
+    expect(scopedGlobal.isError).toBe(true);
+    expect(scopedGlobal.payload['errorCode']).toBe('forbidden');
+
+    // Global create works for unrestricted keys and is agent-attributed, never pinned.
+    const global = await callTool(app, fullKey, 'memory_upsert', {
+      title: 'Global fact',
+      content: 'Deploy script lives in scripts/deploy.sh',
+    });
+    expect(global.isError).toBeFalsy();
+    expect(global.payload['action']).toBe('created');
+    const globalMemory = global.payload['memory'] as {
+      id: string;
+      scope: string;
+      source: string;
+      pinned: boolean;
+    };
+    expect(globalMemory.scope).toBe('global');
+    expect(globalMemory.source).toBe('agent');
+    expect(globalMemory.pinned).toBe(false);
+
+    // Project scope requires a projectId (review blocking issue #2).
+    const noProject = await callTool(app, plannerKey, 'memory_upsert', {
+      title: 'Bad scope',
+      content: 'x',
+      scope: 'project',
+    });
+    expect(noProject.isError).toBe(true);
+    expect(noProject.payload['errorCode']).toBe('validation_error');
+
+    // Cross-project create is forbidden; unknown project is not_found.
+    const crossProject = await callTool(app, plannerKey, 'memory_upsert', {
+      title: 'Cross',
+      content: 'x',
+      scope: 'project',
+      projectId: projB.id,
+    });
+    expect(crossProject.isError).toBe(true);
+    expect(crossProject.payload['errorCode']).toBe('forbidden');
+
+    const missingProject = await callTool(app, fullKey, 'memory_upsert', {
+      title: 'Missing',
+      content: 'x',
+      scope: 'project',
+      projectId: 'no-such-project',
+    });
+    expect(missingProject.isError).toBe(true);
+    expect(missingProject.payload['errorCode']).toBe('not_found');
+
+    // Allowed project create succeeds with the projectId attached.
+    const project = await callTool(app, plannerKey, 'memory_upsert', {
+      title: 'Project fact',
+      content: 'x',
+      scope: 'project',
+      projectId: projA.id,
+    });
+    expect(project.isError).toBeFalsy();
+    expect((project.payload['memory'] as { projectId: string | null }).projectId).toBe(projA.id);
+
+    // Update path works for title/content...
+    const updated = await callTool(app, fullKey, 'memory_upsert', {
+      id: globalMemory.id,
+      title: 'Global fact v2',
+    });
+    expect(updated.isError).toBeFalsy();
+    expect(updated.payload['action']).toBe('updated');
+    expect((updated.payload['memory'] as { title: string }).title).toBe('Global fact v2');
+
+    // ...but scope/projectId reassignment is an explicit error, not ignored.
+    const reassign = await callTool(app, fullKey, 'memory_upsert', {
+      id: globalMemory.id,
+      scope: 'project',
+      projectId: projA.id,
+    });
+    expect(reassign.isError).toBe(true);
+    expect(reassign.payload['errorCode']).toBe('validation_error');
+
+    // pinned/source are never accepted, on either path.
+    const pinned = await callTool(app, plannerKey, 'memory_upsert', {
+      title: 'Pinned',
+      content: 'x',
+      pinned: true,
+    });
+    expect(pinned.isError).toBe(true);
+    expect(pinned.payload['errorCode']).toBe('forbidden');
+    const userSource = await callTool(app, plannerKey, 'memory_upsert', {
+      id: globalMemory.id,
+      source: 'user',
+    });
+    expect(userSource.isError).toBe(true);
+    expect(userSource.payload['errorCode']).toBe('forbidden');
+  });
+
+  it('security_finding_list honors project scoping', async () => {
+    const app = await setupWith();
+    const { projA, projB, plannerKey } = await setupFixtures(app);
+
+    const empty = await callTool(app, plannerKey, 'security_finding_list', {
+      projectId: projA.id,
+    });
+    expect(empty.isError).toBeFalsy();
+    expect(empty.payload['findings']).toEqual([]);
+    expect(empty.payload['total']).toBe(0);
+
+    const cross = await callTool(app, plannerKey, 'security_finding_list', {
+      projectId: projB.id,
+    });
+    expect(cross.isError).toBe(true);
+    expect(cross.payload['errorCode']).toBe('forbidden');
+  });
+
+  it('repo_list_files/repo_read_file proxy the runner RPC with project scoping', async () => {
+    const listCalls: Array<Record<string, unknown>> = [];
+    const readCalls: Array<Record<string, unknown>> = [];
+    const fakeDispatcher = {
+      listRepoFiles: async (params: Record<string, unknown>) => {
+        listCalls.push(params);
+        return {
+          type: 'repo_list_files_result',
+          requestId: 'test',
+          ok: true,
+          ref: 'origin/main',
+          resolvedCommit: 'a'.repeat(40),
+          entries: [
+            { path: 'README.md', kind: 'file', sizeBytes: 12 },
+            { path: 'src', kind: 'dir' },
+          ],
+          truncated: false,
+          omittedSecretCount: 1,
+          error: null,
+        };
+      },
+      readRepoFile: async (params: Record<string, unknown>) => {
+        readCalls.push(params);
+        return {
+          type: 'repo_read_file_result',
+          requestId: 'test',
+          ok: true,
+          ref: 'origin/main',
+          resolvedCommit: 'a'.repeat(40),
+          path: params['path'],
+          content: '# Hello\n',
+          totalLines: 2,
+          startLine: 1,
+          endLine: 1,
+          sizeBytes: 8,
+          truncated: false,
+          isBinary: false,
+          error: null,
+        };
+      },
+    } as unknown as import('../runner/runner-hub.js').RunnerDispatcher;
+
+    const app = await setupWith({}, { runnerDispatcher: fakeDispatcher });
+    const { projA, repoA, repoB, plannerKey } = await setupFixtures(app);
+
+    const listed = await callTool(app, plannerKey, 'repo_list_files', {
+      repoId: repoA.id,
+      path: 'src',
+    });
+    expect(listed.isError).toBeFalsy();
+    expect((listed.payload['entries'] as unknown[]).map((e) => (e as { path: string }).path)).toEqual([
+      'README.md',
+      'src',
+    ]);
+    expect(listCalls[0]).toMatchObject({ repoSlug: 'repo-a', path: 'src' });
+
+    const read = await callTool(app, plannerKey, 'repo_read_file', {
+      repoId: repoA.id,
+      path: 'README.md',
+      startLine: 1,
+      endLine: 1,
+    });
+    expect(read.isError).toBeFalsy();
+    expect(read.payload['content']).toBe('# Hello\n');
+    expect(readCalls[0]).toMatchObject({ path: 'README.md', startLine: 1, endLine: 1 });
+
+    // Secret paths are rejected server-side before the RPC leaves.
+    const secret = await callTool(app, plannerKey, 'repo_read_file', {
+      repoId: repoA.id,
+      path: '.env',
+    });
+    expect(secret.isError).toBe(true);
+    expect(secret.payload['errorCode']).toBe('forbidden');
+
+    // Repo outside the key's allowed projects is forbidden.
+    const cross = await callTool(app, plannerKey, 'repo_list_files', { repoId: repoB.id });
+    expect(cross.isError).toBe(true);
+    expect(cross.payload['errorCode']).toBe('forbidden');
+
+    // Tools gated on projects:read are forbidden to sessions-only keys.
+    const sessKey = await createKey(app, 'Sessions', ['sessions:read']);
+    const denied = await callTool(app, sessKey, 'repo_list_files', { repoId: repoA.id });
+    expect(denied.isError).toBe(true);
+    expect(denied.payload['errorCode']).toBe('forbidden');
+
+    expect(projA.id).toBeTruthy();
+  });
+});

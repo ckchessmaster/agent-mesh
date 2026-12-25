@@ -436,11 +436,11 @@ const RepoReadFileArgsSchema = z.object({
 const MemoryUpsertArgsSchema = z.object({
   id: z.string().trim().min(1).optional(),
   title: z.string().trim().min(1).max(200).optional(),
-  content: z.string().min(1).optional(),
+  content: z.string().trim().min(1).max(32_000).optional(),
   scope: MemoryScopeSchema.optional(),
   projectId: z.string().trim().min(1).nullable().optional(),
   category: MemoryCategorySchema.optional(),
-  tags: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+  tags: z.array(z.string().trim().min(1).max(48)).max(16).optional(),
 });
 
 const SecurityFindingListArgsSchema = z.object({
@@ -1300,10 +1300,21 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
       },
     },
     async execute(rawArgs, ctx) {
+      const policy = resolvePolicy(ctx.policy);
+      if (!policy.allowSessionWrites || policy.readOnly) {
+        throw new McpToolError('forbidden', 'Session write operations are disabled on /mcp.');
+      }
       const args = parseArgs(SessionCreateGrillArgsSchema, rawArgs);
       assertProjectAllowed(ctx.key, args.projectId);
-      if (args.prompt.trim().toLowerCase().startsWith('/ship')) {
-        throw new McpToolError('validation_error', '/ship slash commands are not allowed in session_create_grill.');
+      // Any leading-slash prompt is resolved as a slash command by the
+      // orchestrator (/ship, /patch, /grill-me, custom skills). /patch flips
+      // the session out of grill_me into autopilot/implement, so the planning
+      // handoff must reject slash-command prompts outright.
+      if (args.prompt.trim().startsWith('/')) {
+        throw new McpToolError(
+          'validation_error',
+          'Slash commands are not allowed in session_create_grill prompts; the session is created in grill_me mode.',
+        );
       }
 
       const project = await ctx.deps.projectStore.getById(args.projectId);
@@ -1312,6 +1323,20 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
       }
 
       let resolvedRepoId = args.repoId;
+      if (resolvedRepoId) {
+        // A caller-supplied repo must be linked to the target project; the
+        // project itself is already key-allowed, so linkage keeps the repo
+        // inside the key's allowed-project scope (no cross-project attach).
+        const linkedRepoIds = new Set(
+          await ctx.deps.projectStore.listLinkedRepoIds(args.projectId),
+        );
+        if (!linkedRepoIds.has(resolvedRepoId)) {
+          throw new McpToolError(
+            'forbidden',
+            `Repository "${resolvedRepoId}" is not linked to project "${args.projectId}".`,
+          );
+        }
+      }
       if (!resolvedRepoId) {
         const links = await ctx.deps.projectStore.listRepoLinks(args.projectId);
         const primary = links.find((l) => l.isPrimary) ?? links[0];
@@ -1396,6 +1421,7 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
     async execute(rawArgs, ctx) {
       const args = parseArgs(ArtifactCreateArgsSchema, rawArgs);
       assertMutationAllowed(ctx.key, args.projectId);
+      await assertProjectExists(ctx, args.projectId);
       const contentType = args.contentType ?? 'text/markdown';
       if (!contentType.startsWith('text/') && contentType !== 'application/json') {
         throw new McpToolError('validation_error', 'Only text/* or application/json artifact content types are allowed.');
@@ -1596,7 +1622,21 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
     },
     async execute(rawArgs, ctx) {
       const args = parseArgs(MemoryUpsertArgsSchema, rawArgs);
+      // Guardrails: MCP-key callers never set provenance or pin state, on
+      // either the create or the update path (silent ignore is not ok).
+      if (rawArgs && (rawArgs['pinned'] !== undefined || rawArgs['source'] !== undefined)) {
+        throw new McpToolError(
+          'forbidden',
+          'MCP key callers cannot set pinned or source on memories.',
+        );
+      }
       if (args.id) {
+        if (args.scope !== undefined || args.projectId !== undefined) {
+          throw new McpToolError(
+            'validation_error',
+            'scope and projectId cannot be changed via memory_upsert; delete and recreate the memory instead.',
+          );
+        }
         const existing = await ctx.deps.memoryStore.getById(args.id);
         if (!existing) {
           throw new McpToolError('not_found', `Memory "${args.id}" not found.`);
@@ -1629,7 +1669,16 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
         throw new McpToolError('validation_error', 'title and content are required when creating a memory.');
       }
       const scope = args.scope ?? (args.projectId ? 'project' : 'global');
-      const projectId = scope === 'project' ? (args.projectId ?? null) : null;
+      if (scope === 'project') {
+        if (!args.projectId) {
+          throw new McpToolError(
+            'validation_error',
+            'Project-scoped memories require a projectId; pass scope "global" for a global memory.',
+          );
+        }
+        await assertProjectExists(ctx, args.projectId);
+      }
+      const projectId = scope === 'project' ? args.projectId! : null;
       assertMutationAllowed(ctx.key, projectId);
       const created = await ctx.deps.memoryStore.create({
         title: args.title,
