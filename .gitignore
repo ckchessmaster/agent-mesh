@@ -24,3 +24,7 @@ Thumbs.db
 .idea/
 .vs/
 
+
+# Test scratch dirs
+.test-tmp-repo-reader/
+.test-tmp-worktrees/

@@ -23,6 +23,11 @@ data:
   {{- if .Values.server.config.corsOrigin }}
   CORS_ORIGIN: {{ .Values.server.config.corsOrigin | quote }}
   {{- end }}
+  {{- if .Values.server.config.publicAppUrl }}
+  PUBLIC_APP_URL: {{ .Values.server.config.publicAppUrl | quote }}
+  {{- else if and $.Values.ingress.enabled $.Values.ingress.host }}
+  PUBLIC_APP_URL: {{ printf "https://%s" $.Values.ingress.host | quote }}
+  {{- end }}
   {{- if .Values.server.config.oidc.issuer }}
   OIDC_ISSUER: {{ .Values.server.config.oidc.issuer | quote }}
   {{- end }}

@@ -2599,10 +2599,12 @@ describe('MCP key schemas', () => {
       'skills:write',
       'projects:read',
       'sessions:read',
+      'sessions:plan',
       'sessions:write',
       'mcp_servers:read',
       'mcp_servers:write',
     ]);
+    expect(McpKeyScopeSchema.parse('sessions:plan')).toBe('sessions:plan');
     expect(McpKeyScopeSchema.parse('memories:read')).toBe('memories:read');
     expect(() => McpKeyScopeSchema.parse('memories:nuke')).toThrow();
   });
@@ -2618,9 +2620,13 @@ describe('MCP key schemas', () => {
     expect(mcpKeyPresetScopes('agent')).toContain('memories:write');
     expect(mcpKeyPresetScopes('agent')).toContain('sessions:write');
     expect(mcpKeyPresetScopes('agent')).not.toContain('skills:write');
+    expect(mcpKeyPresetScopes('planner')).toContain('sessions:plan');
+    expect(mcpKeyPresetScopes('planner')).toContain('memories:write');
+    expect(mcpKeyPresetScopes('planner')).not.toContain('sessions:write');
     expect(mcpKeyPresetScopes('full')).toHaveLength(MCP_KEY_SCOPES.length);
     expect(mcpKeyPresetScopes('custom')).toBeNull();
 
+    expect(mcpKeyScopesToPreset([...MCP_KEY_PRESET_SCOPES.planner])).toBe('planner');
     expect(mcpKeyScopesToPreset([...MCP_KEY_PRESET_SCOPES.read_only])).toBe('read_only');
     expect(mcpKeyScopesToPreset([...MCP_KEY_PRESET_SCOPES.full])).toBe('full');
     expect(mcpKeyScopesToPreset(['memories:read'])).toBe('custom');

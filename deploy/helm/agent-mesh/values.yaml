@@ -63,6 +63,9 @@ server:
     runnerUpdateGithubRepo: "ckchessmaster/agent-mesh"
     trustProxy: "loopback,uniquelocal"
     corsOrigin: ""
+    # Canonical public Web UI URL used for deep links returned by MCP tools (e.g. sessionUrl).
+    # Defaults to https://<ingress.host> when ingress.enabled=true.
+    publicAppUrl: ""
     oidc:
       # Authentik OIDC issuer URL, e.g. "https://auth.local.chriskingdon.com/application/o/agent-mesh/"
       issuer: ""

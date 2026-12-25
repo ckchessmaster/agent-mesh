@@ -599,6 +599,10 @@ export class StrataManager {
         execImpl: this.execImpl,
         fileExistsImpl: this.fileExistsImpl,
         readDirImpl: this.readDirImpl,
+        // Without this the default bootstrap (ref "latest") hits the real
+        // GitHub Releases API during resolveCheckoutRef()/resolveSetupEnv(),
+        // which stalls hermetic tests and offline runners on slow networks.
+        fetchImpl: this.fetchImpl,
       });
 
     this.installer =

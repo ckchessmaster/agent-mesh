@@ -17,6 +17,7 @@ export const MCP_KEY_SCOPES = [
   'skills:write',
   'projects:read',
   'sessions:read',
+  'sessions:plan',
   'sessions:write',
   'mcp_servers:read',
   'mcp_servers:write',
@@ -26,7 +27,13 @@ export const McpKeyScopeSchema = z.enum(MCP_KEY_SCOPES);
 export type McpKeyScope = z.infer<typeof McpKeyScopeSchema>;
 
 /** Permission-level presets offered in the UI / management API. */
-export const McpKeyPermissionPresetSchema = z.enum(['read_only', 'agent', 'full', 'custom']);
+export const McpKeyPermissionPresetSchema = z.enum([
+  'read_only',
+  'planner',
+  'agent',
+  'full',
+  'custom',
+]);
 export type McpKeyPermissionPreset = z.infer<typeof McpKeyPermissionPresetSchema>;
 
 /** Scope sets backing the named presets (`custom` is an arbitrary subset). */
@@ -35,6 +42,15 @@ export const MCP_KEY_PRESET_SCOPES: Record<
   readonly McpKeyScope[]
 > = {
   read_only: ['memories:read', 'skills:read', 'projects:read', 'sessions:read', 'mcp_servers:read'],
+  planner: [
+    'memories:read',
+    'memories:write',
+    'skills:read',
+    'projects:read',
+    'sessions:read',
+    'sessions:plan',
+    'mcp_servers:read',
+  ],
   agent: [
     'memories:read',
     'skills:read',

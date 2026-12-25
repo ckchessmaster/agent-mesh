@@ -322,6 +322,7 @@ export class GitWorktreeManager {
   private readonly defaultAuthorName: string;
   private readonly defaultAuthorEmail: string;
   private readonly repoLocks = new Map<string, Promise<void>>();
+  private readonly lastFetchAt = new Map<string, number>();
 
   constructor(options: GitWorktreeManagerOptions) {
     this.workspacesRoot = path.resolve(options.workspacesRoot);
@@ -438,8 +439,28 @@ export class GitWorktreeManager {
         });
       }
 
+      this.lastFetchAt.set(mirrorPath, Date.now());
       return mirrorPath;
     });
+  }
+
+  /**
+   * Ensures a bare mirror exists and refreshes it only when it has never been
+   * fetched in this process or when `minFetchIntervalMs` (default 60s) has elapsed.
+   */
+  async ensureMirrorFresh(
+    repoSlug: string,
+    cloneUrl: string,
+    pat?: string,
+    minFetchIntervalMs = 60_000,
+  ): Promise<string> {
+    const mirrorPath = this.getMirrorPath(repoSlug);
+    const headExists = await pathExists(path.join(mirrorPath, 'HEAD'));
+    const lastFetch = this.lastFetchAt.get(mirrorPath) ?? 0;
+    if (headExists && Date.now() - lastFetch < minFetchIntervalMs) {
+      return mirrorPath;
+    }
+    return this.ensureMirror(repoSlug, cloneUrl, pat);
   }
 
   /**
