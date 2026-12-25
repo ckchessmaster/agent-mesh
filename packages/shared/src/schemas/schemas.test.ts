@@ -2604,6 +2604,7 @@ describe('MCP key schemas', () => {
       'sessions:write',
       'mcp_servers:read',
       'mcp_servers:write',
+      'mcp:delegate',
     ]);
     expect(McpKeyScopeSchema.parse('sessions:plan')).toBe('sessions:plan');
     expect(McpKeyScopeSchema.parse('memories:read')).toBe('memories:read');
@@ -2624,7 +2625,10 @@ describe('MCP key schemas', () => {
     expect(mcpKeyPresetScopes('planner')).toContain('sessions:plan');
     expect(mcpKeyPresetScopes('planner')).toContain('memories:write');
     expect(mcpKeyPresetScopes('planner')).not.toContain('sessions:write');
-    expect(mcpKeyPresetScopes('full')).toHaveLength(MCP_KEY_SCOPES.length);
+    // `full` intentionally excludes `mcp:delegate` (opt-in only, never implicit),
+    // so it covers every scope except that one.
+    expect(mcpKeyPresetScopes('full')).toHaveLength(MCP_KEY_SCOPES.length - 1);
+    expect(mcpKeyPresetScopes('full')).not.toContain('mcp:delegate');
     expect(mcpKeyPresetScopes('custom')).toBeNull();
 
     expect(mcpKeyScopesToPreset([...MCP_KEY_PRESET_SCOPES.planner])).toBe('planner');
