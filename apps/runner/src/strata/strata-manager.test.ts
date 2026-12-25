@@ -322,6 +322,12 @@ function makeFixtures(overrides: {
         modelsOk = true;
         return new Response(JSON.stringify({ ok: true, model: activeModelId }), { status: 200 });
       }
+      // GitHub Releases lookups (bootstrap ref "latest", prebuilt-asset
+      // resolution) are mocked as unreachable so tests never hit the network;
+      // PolyStrataBootstrap falls back to the configured ref deterministically.
+      if (url.startsWith('https://api.github.com/') || url.startsWith('https://github.com/')) {
+        return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+      }
       throw new Error(`Unexpected fetch URL: ${method} ${url}`);
     }) as typeof fetch,
     logger: {
