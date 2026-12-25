@@ -133,6 +133,11 @@ harden_credential_ancestors() {
     local vault_dir="${STATE_ROOT}/auth-vault"
     if [[ -d "$vault_dir" ]]; then
         find "$vault_dir" -type d -exec chmod u=rwx,go=,g-s {} + 2>/dev/null || true
+        for aip_dir in "$vault_dir"/companion/*/*/.config/aip "$vault_dir"/companion/*/*/.aip; do
+            if [[ -d "$aip_dir" && ! -L "$aip_dir" ]]; then
+                find "$aip_dir" -maxdepth 1 -type f -exec chmod 600 {} + 2>/dev/null || true
+            fi
+        done
     fi
 }
 harden_credential_ancestors

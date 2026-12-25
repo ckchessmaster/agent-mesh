@@ -529,6 +529,15 @@ export interface TightenSensitiveDirPermissionsOptions {
   execFn?: Win32AclExecFn;
 }
 
+async function tightenRegularFilesInDir(dirPath: string): Promise<void> {
+  const entries = await fs.readdir(dirPath, { withFileTypes: true }).catch(() => null);
+  if (!entries) return;
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.isSymbolicLink()) continue;
+    await fs.chmod(path.join(dirPath, entry.name), 0o600).catch(() => undefined);
+  }
+}
+
 export async function tightenSensitiveDirPermissions(
   dirPath: string,
   options: TightenSensitiveDirPermissionsOptions = {},
@@ -543,23 +552,36 @@ export async function tightenSensitiveDirPermissions(
     return;
   }
   await fs.chmod(dirPath, 0o700).catch(() => undefined);
+  const base = path.basename(dirPath);
+  if (base === 'aip' || base === '.aip') {
+    await tightenRegularFilesInDir(dirPath);
+  }
   const aipSub = path.join(dirPath, 'aip');
   await fs.chmod(aipSub, 0o700).catch(() => undefined);
+  await tightenRegularFilesInDir(aipSub);
 }
 
 /**
  * Best-effort tightening of every directory that can hold `aip` credentials:
- * `~/.config` (with its `aip` subdirectory), `~/.aip`, and on Windows
- * `%APPDATA%\aip`. Never throws.
+ * `~/.config` (with its `aip` subdirectory), `~/.aip`, `$XDG_CONFIG_HOME`
+ * (when overridden to a companion vault dir), and on Windows `%APPDATA%\aip`.
+ * Never throws.
  */
 export async function tightenAipCredentialDirs(
   env: NodeJS.ProcessEnv = process.env,
   options: Omit<TightenSensitiveDirPermissionsOptions, 'env'> = {},
 ): Promise<void> {
   const homeDir = env.HOME || os.homedir();
-  await tightenSensitiveDirPermissions(path.join(homeDir, '.config'), { ...options, env }).catch(
+  const defaultConfigDir = path.join(homeDir, '.config');
+  await tightenSensitiveDirPermissions(defaultConfigDir, { ...options, env }).catch(
     () => undefined,
   );
+  const xdgConfigHome = env.XDG_CONFIG_HOME?.trim();
+  if (xdgConfigHome && path.resolve(xdgConfigHome) !== path.resolve(defaultConfigDir)) {
+    await tightenSensitiveDirPermissions(xdgConfigHome, { ...options, env }).catch(
+      () => undefined,
+    );
+  }
   await tightenSensitiveDirPermissions(path.join(homeDir, '.aip'), { ...options, env }).catch(
     () => undefined,
   );
