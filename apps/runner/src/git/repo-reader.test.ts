@@ -23,9 +23,10 @@ async function runGit(args: string[], cwd?: string): Promise<string> {
 
 /**
  * Creates a bare origin repo with a nested tree, secret files, a binary file,
- * and a symlink — the full fixture set the repo reader must handle.
+ * and a symlink — the full fixture set the repo reader must handle. Returns
+ * the origin path plus the seed working clone for pushing follow-up commits.
  */
-async function createFixtureOrigin(rootDir: string): Promise<string> {
+async function createFixtureOrigin(rootDir: string): Promise<{ originPath: string; seedPath: string }> {
   const originPath = path.join(rootDir, 'origin.git');
   const seedPath = path.join(rootDir, 'seed');
   await runGit(['init', '--bare', '--initial-branch=main', originPath]);
@@ -52,13 +53,14 @@ async function createFixtureOrigin(rootDir: string): Promise<string> {
   await runGit(['add', '-A'], seedPath);
   await runGit(['commit', '-m', 'fixture'], seedPath);
   await runGit(['push', '-u', 'origin', 'main'], seedPath);
-  return originPath;
+  return { originPath, seedPath };
 }
 
 describe('repo-reader (bare mirror, read-only)', () => {
   let runDir: string;
   let workspacesRoot: string;
   let originPath: string;
+  let seedPath: string;
   let manager: GitWorktreeManager;
 
   const listOpts = (overrides: Record<string, unknown> = {}) => ({
@@ -72,7 +74,9 @@ describe('repo-reader (bare mirror, read-only)', () => {
     await fs.mkdir(TEST_TMP_ROOT, { recursive: true });
     runDir = await fs.mkdtemp(path.join(TEST_TMP_ROOT, 'rr-'));
     workspacesRoot = path.join(runDir, 'workspaces');
-    originPath = await createFixtureOrigin(runDir);
+    const fixture = await createFixtureOrigin(runDir);
+    originPath = fixture.originPath;
+    seedPath = fixture.seedPath;
     manager = new GitWorktreeManager({ workspacesRoot });
   });
 
@@ -187,6 +191,52 @@ describe('repo-reader (bare mirror, read-only)', () => {
       const missing = await listRepoFiles(manager, listOpts({ ref: 'no-such-branch' }));
       expect(missing.ok).toBe(false);
       expect(missing.error).toMatch(/not found/i);
+    });
+
+    it('resolves explicit branch refs to the freshest origin head, not the frozen clone-time local head', async () => {
+      // First read clones the mirror; refs/heads/main freezes at this commit.
+      const first = await listRepoFiles(manager, listOpts());
+      expect(first.ok).toBe(true);
+      const frozenCommit = first.resolvedCommit;
+      expect(frozenCommit).toBeTruthy();
+
+      // Push a follow-up commit and tag on origin.
+      await fs.writeFile(path.join(seedPath, 'NEW.md'), 'brand new\n');
+      await runGit(['add', 'NEW.md'], seedPath);
+      await runGit(['commit', '-m', 'second'], seedPath);
+      await runGit(['tag', 'v-test-1'], seedPath);
+      await runGit(['push', 'origin', 'main', '--tags'], seedPath);
+      const freshCommit = await runGit(['rev-parse', 'HEAD'], seedPath);
+      expect(freshCommit).not.toBe(frozenCommit);
+
+      // Explicit branch name must resolve through origin/main (kept fresh by
+      // fetch --prune), never the stale refs/heads/main created by clone --bare.
+      const byBranch = await listRepoFiles(manager, listOpts({ ref: 'main', minFetchIntervalMs: 0 }));
+      expect(byBranch.ok).toBe(true);
+      expect(byBranch.resolvedCommit).toBe(freshCommit);
+      expect(byBranch.entries.map((e) => e.path)).toContain('NEW.md');
+
+      // Tag names resolve via refs/tags.
+      const byTag = await readRepoFile(
+        manager,
+        listOpts({ path: 'NEW.md', ref: 'v-test-1', minFetchIntervalMs: 0 }),
+      );
+      expect(byTag.ok).toBe(true);
+      expect(byTag.content).toBe('brand new\n');
+
+      // Full commit SHAs still resolve via the raw-ref fallback, old and new.
+      const bySha = await readRepoFile(
+        manager,
+        listOpts({ path: 'NEW.md', ref: freshCommit, minFetchIntervalMs: 0 }),
+      );
+      expect(bySha.ok).toBe(true);
+      expect(bySha.content).toBe('brand new\n');
+      const oldSha = await readRepoFile(
+        manager,
+        listOpts({ path: 'README.md', ref: frozenCommit!, minFetchIntervalMs: 0 }),
+      );
+      expect(oldSha.ok).toBe(true);
+      expect(oldSha.content).toContain('line one');
     });
   });
 

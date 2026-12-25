@@ -180,8 +180,14 @@ async function resolveCommit(
   ref: string | undefined,
   defaultBranch: string,
 ): Promise<{ commit: string; resolvedRef: string } | null> {
+  // `git clone --bare` freezes refs/heads/<branch> at the clone-time commit and
+  // `fetch --prune` only maintains refs/remotes/origin/*, so remote-tracking
+  // refs must win over bare names. `refs/heads/${ref}` is deliberately absent:
+  // in a bare mirror it can only resolve to that frozen, stale local head.
+  // The raw ref stays as the last fallback so full commit SHAs and explicit
+  // fully-qualified refs (refs/tags/..., refs/remotes/...) still resolve.
   const candidates = ref
-    ? [ref, `origin/${ref}`, `refs/tags/${ref}`, `refs/heads/${ref}`]
+    ? [`origin/${ref}`, `refs/tags/${ref}`, ref]
     : [`origin/${defaultBranch}`, defaultBranch, 'HEAD'];
 
   for (const candidate of candidates) {
