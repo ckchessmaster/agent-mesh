@@ -129,6 +129,10 @@ web:
     pullPolicy: IfNotPresent
   servicePort: 80
   containerPort: 8080
+  csp:
+    # Additional origins appended to CSP frame-src (the origin of
+    # server.config.oidc.issuer is added automatically for OIDC silent renew).
+    extraFrameSrc: []
   resources:
     requests:
       cpu: 50m
