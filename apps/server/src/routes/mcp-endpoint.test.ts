@@ -316,7 +316,9 @@ describe('inbound MCP endpoint (POST /mcp)', () => {
     expect(roTools).toContain('mcp_server_list');
     expect(roTools).not.toContain('memory_save');
     expect(roTools).not.toContain('session_create');
-    expect(roTools).toHaveLength(10);
+    // +session_summary, repo_list_files, repo_read_file, artifact_list,
+    // artifact_get, security_finding_list (all projects:read/sessions:read).
+    expect(roTools).toHaveLength(16);
 
     const agent = await app.inject({
       method: 'POST',
@@ -330,7 +332,10 @@ describe('inbound MCP endpoint (POST /mcp)', () => {
     expect(agentTools).toContain('memory_save');
     expect(agentTools).toContain('session_send_message');
     expect(agentTools).not.toContain('skill_create');
-    expect(agentTools).toHaveLength(16);
+    // +6 read-scope tools +memory_upsert (memories:write); no sessions:plan tools.
+    expect(agentTools).not.toContain('session_create_grill');
+    expect(agentTools).not.toContain('artifact_create');
+    expect(agentTools).toHaveLength(23);
 
     const full = await app.inject({
       method: 'POST',
@@ -338,7 +343,26 @@ describe('inbound MCP endpoint (POST /mcp)', () => {
       headers: await headersFor([...MCP_KEY_SCOPES], 'Full'),
       payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
     });
-    expect(((full.json() as JsonRpcResponse).result?.tools ?? [])).toHaveLength(22);
+    // Full preset holds every scope, including sessions:plan (session_create_grill,
+    // artifact_create) — 31 tools total.
+    expect(((full.json() as JsonRpcResponse).result?.tools ?? [])).toHaveLength(31);
+
+    // Planner preset: sessions:plan tools are visible, sessions:write tools are not.
+    const planner = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: await headersFor([...MCP_KEY_PRESET_SCOPES.planner], 'Planner'),
+      payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+    });
+    const plannerTools = (
+      (planner.json() as JsonRpcResponse).result?.tools ?? []
+    ).map((t) => t.name);
+    expect(plannerTools).toContain('session_create_grill');
+    expect(plannerTools).toContain('artifact_create');
+    expect(plannerTools).toContain('memory_upsert');
+    expect(plannerTools).not.toContain('session_create');
+    expect(plannerTools).not.toContain('session_send_message');
+    expect(plannerTools).not.toContain('session_cancel');
   });
 
   it('blocks tools/call when the key lacks the scope (isError forbidden)', async () => {
