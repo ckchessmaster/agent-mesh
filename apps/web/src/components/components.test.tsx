@@ -5169,6 +5169,9 @@ describe('MCP servers UI', () => {
     url: null,
     enabled: true,
     allowInPlanMode: false,
+    allowDelegation: false,
+    delegatedAllowedTools: [],
+    delegatedToolPrefix: null,
     env: [
       {
         id: 'env-1',

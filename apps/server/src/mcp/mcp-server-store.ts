@@ -5,6 +5,7 @@ import {
   validateMcpServerName,
   validateMcpServerUrl,
   type CreateMcpServerInput,
+  type DelegatedAllowedTool,
   type McpServerDto,
   type McpServerEntryDto,
   type McpServerEntryKind,
@@ -31,6 +32,24 @@ export interface ListMcpServersOptions {
   enabledOnly?: boolean;
 }
 
+export interface DelegatedMcpServerSpec {
+  id: string;
+  name: string;
+  scope: McpServerRow['scope'];
+  projectId: string | null;
+  url: string;
+  enabled: boolean;
+  allowDelegation: boolean;
+  delegatedAllowedTools: DelegatedAllowedTool[];
+  delegatedToolPrefix: string | null;
+  headers: Record<string, string>;
+}
+
+export interface ResolveDelegationOptions {
+  /** When true (default), returns null unless enabled && allowDelegation. */
+  requireEnabledAndAllowed?: boolean;
+}
+
 export interface McpServerStore {
   list(options?: ListMcpServersOptions): Promise<McpServerDto[]>;
   getById(id: string): Promise<McpServerDto | null>;
@@ -53,6 +72,16 @@ export interface McpServerStore {
    * Returns null when the server does not exist.
    */
   resolveSpecForTest(id: string): Promise<TurnMcpServerSpec | null>;
+  /**
+   * Resolves decrypted HTTP headers and delegation metadata for a single
+   * Streamable HTTP (`transport === 'http'`) server. Returns null for missing
+   * servers, non-`http` transports, or (by default) servers without
+   * `enabled && allowDelegation`.
+   */
+  resolveSpecForDelegation(
+    id: string,
+    opts?: ResolveDelegationOptions,
+  ): Promise<DelegatedMcpServerSpec | null>;
 }
 
 /** Thrown when a name collides with an existing server in the same scope. */
@@ -144,6 +173,9 @@ function serverRowToDto(
     url: row.url,
     enabled: row.enabled,
     allowInPlanMode: row.allowInPlanMode,
+    allowDelegation: row.allowDelegation ?? false,
+    delegatedAllowedTools: row.delegatedAllowedTools ?? [],
+    delegatedToolPrefix: row.delegatedToolPrefix ?? null,
     env: entries
       .filter((e) => e.kind === 'env')
       .sort((a, b) => a.key.localeCompare(b.key))
@@ -275,6 +307,68 @@ function buildMcpEntryRows(
   return rows;
 }
 
+function normalizeDelegatedAllowedTools(
+  tools: ReadonlyArray<{ name: string; access?: 'read' | 'write' }> | undefined,
+): DelegatedAllowedTool[] {
+  if (!tools || tools.length === 0) return [];
+  const seen = new Set<string>();
+  const normalized: DelegatedAllowedTool[] = [];
+  for (const tool of tools) {
+    const name = tool.name.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    normalized.push({
+      name,
+      access: tool.access === 'read' ? 'read' : 'write',
+    });
+  }
+  return normalized;
+}
+
+function normalizeDelegatedToolPrefix(raw: string | null | undefined): string | null {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!/^[a-z0-9_-]{1,32}$/.test(trimmed)) {
+    throw new McpServerError(
+      'Delegated tool prefix must be 1-32 characters of lowercase letters, numbers, underscores, or hyphens.',
+    );
+  }
+  return trimmed;
+}
+
+function entriesToDelegationSpec(
+  row: McpServerRow,
+  entries: readonly McpServerEntryRow[],
+  masterKey: Buffer,
+  opts?: ResolveDelegationOptions,
+): DelegatedMcpServerSpec | null {
+  if (row.transport !== 'http' || !row.url) return null;
+  const requireEnabledAndAllowed = opts?.requireEnabledAndAllowed ?? true;
+  if (requireEnabledAndAllowed && (!row.enabled || !row.allowDelegation)) return null;
+  const headers: Record<string, string> = {};
+  for (const entry of entries) {
+    if (entry.kind !== 'header') continue;
+    try {
+      headers[entry.key] = decryptSecret(entry.encryptedValue, masterKey);
+    } catch {
+      headers[entry.key] = '';
+    }
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    scope: row.scope,
+    projectId: row.projectId,
+    url: row.url,
+    enabled: row.enabled,
+    allowDelegation: row.allowDelegation ?? false,
+    delegatedAllowedTools: row.delegatedAllowedTools ?? [],
+    delegatedToolPrefix: row.delegatedToolPrefix ?? null,
+    headers,
+  };
+}
+
 /** Shared merge/validate logic used by both store implementations. */
 interface MergedServerState {
   name: string;
@@ -285,6 +379,9 @@ interface MergedServerState {
   url: string | null;
   enabled: boolean;
   allowInPlanMode: boolean;
+  allowDelegation: boolean;
+  delegatedAllowedTools: DelegatedAllowedTool[];
+  delegatedToolPrefix: string | null;
 }
 
 function mergeServerState(
@@ -301,6 +398,15 @@ function mergeServerState(
     url: input.url !== undefined ? input.url?.trim() || null : existing.url,
     enabled: input.enabled ?? existing.enabled,
     allowInPlanMode: input.allowInPlanMode ?? existing.allowInPlanMode,
+    allowDelegation: input.allowDelegation ?? existing.allowDelegation ?? false,
+    delegatedAllowedTools:
+      input.delegatedAllowedTools !== undefined
+        ? normalizeDelegatedAllowedTools(input.delegatedAllowedTools)
+        : existing.delegatedAllowedTools ?? [],
+    delegatedToolPrefix:
+      input.delegatedToolPrefix !== undefined
+        ? normalizeDelegatedToolPrefix(input.delegatedToolPrefix)
+        : existing.delegatedToolPrefix ?? null,
   };
 
   if (RESERVED_NAME_SET.has(merged.name)) {
@@ -454,6 +560,12 @@ export class DrizzleMcpServerStore implements McpServerStore {
       now,
     );
 
+    const allowDelegation = transport === 'http' ? input.allowDelegation ?? false : false;
+    const delegatedAllowedTools =
+      transport === 'http' ? normalizeDelegatedAllowedTools(input.delegatedAllowedTools) : [];
+    const delegatedToolPrefix =
+      transport === 'http' ? normalizeDelegatedToolPrefix(input.delegatedToolPrefix) : null;
+
     await this.db.transaction(async (tx) => {
       try {
         await tx.insert(mcpServers).values({
@@ -468,15 +580,20 @@ export class DrizzleMcpServerStore implements McpServerStore {
           url,
           enabled: input.enabled ?? true,
           allowInPlanMode: input.allowInPlanMode ?? false,
+          allowDelegation,
+          delegatedAllowedTools,
+          delegatedToolPrefix,
           createdAt: now,
           updatedAt: now,
         });
       } catch (err) {
         if (isUniqueViolation(err)) {
           throw new McpServerConflictError(
-            scope === 'global'
-              ? `A global MCP server named "${name}" already exists.`
-              : `A project MCP server named "${name}" already exists for this project.`,
+            delegatedToolPrefix
+              ? `An MCP server named "${name}" or with delegated tool prefix "${delegatedToolPrefix}" already exists.`
+              : scope === 'global'
+                ? `A global MCP server named "${name}" already exists.`
+                : `A project MCP server named "${name}" already exists for this project.`,
           );
         }
         throw err;
@@ -529,12 +646,21 @@ export class DrizzleMcpServerStore implements McpServerStore {
             url: merged.url,
             enabled: merged.enabled,
             allowInPlanMode: merged.allowInPlanMode,
+            allowDelegation: merged.transport === 'http' ? merged.allowDelegation : false,
+            delegatedAllowedTools:
+              merged.transport === 'http' ? merged.delegatedAllowedTools : [],
+            delegatedToolPrefix:
+              merged.transport === 'http' ? merged.delegatedToolPrefix : null,
             updatedAt: now,
           })
           .where(eq(mcpServers.id, id));
       } catch (err) {
         if (isUniqueViolation(err)) {
-          throw new McpServerConflictError(`An MCP server named "${merged.name}" already exists.`);
+          throw new McpServerConflictError(
+            merged.delegatedToolPrefix
+              ? `An MCP server named "${merged.name}" or with delegated tool prefix "${merged.delegatedToolPrefix}" already exists.`
+              : `An MCP server named "${merged.name}" already exists.`,
+          );
         }
         throw err;
       }
@@ -623,6 +749,20 @@ export class DrizzleMcpServerStore implements McpServerStore {
       .where(eq(mcpServerEntries.serverId, id))
       .orderBy(asc(mcpServerEntries.key));
     return entriesToSpec(row, entries, this.masterKey);
+  }
+
+  async resolveSpecForDelegation(
+    id: string,
+    opts?: ResolveDelegationOptions,
+  ): Promise<DelegatedMcpServerSpec | null> {
+    const [row] = await this.db.select().from(mcpServers).where(eq(mcpServers.id, id));
+    if (!row) return null;
+    const entries = await this.db
+      .select()
+      .from(mcpServerEntries)
+      .where(eq(mcpServerEntries.serverId, id))
+      .orderBy(asc(mcpServerEntries.key));
+    return entriesToDelegationSpec(row, entries, this.masterKey, opts);
   }
 
   private async hydrate(rows: readonly McpServerRow[]): Promise<McpServerDto[]> {
@@ -843,6 +983,22 @@ export class InMemoryMcpServerStore implements McpServerStore {
       }
     }
 
+    const allowDelegation = transport === 'http' ? input.allowDelegation ?? false : false;
+    const delegatedAllowedTools =
+      transport === 'http' ? normalizeDelegatedAllowedTools(input.delegatedAllowedTools) : [];
+    const delegatedToolPrefix =
+      transport === 'http' ? normalizeDelegatedToolPrefix(input.delegatedToolPrefix) : null;
+    if (
+      delegatedToolPrefix &&
+      Array.from(this.servers.values()).some(
+        (s) => s.row.delegatedToolPrefix === delegatedToolPrefix,
+      )
+    ) {
+      throw new McpServerConflictError(
+        `Delegated tool prefix "${delegatedToolPrefix}" is already used by another MCP server.`,
+      );
+    }
+
     const now = new Date();
     const id = randomUUID();
     const row: McpServerRow = {
@@ -857,6 +1013,9 @@ export class InMemoryMcpServerStore implements McpServerStore {
       url,
       enabled: input.enabled ?? true,
       allowInPlanMode: input.allowInPlanMode ?? false,
+      allowDelegation,
+      delegatedAllowedTools,
+      delegatedToolPrefix,
       createdAt: now,
       updatedAt: now,
     };
@@ -907,6 +1066,19 @@ export class InMemoryMcpServerStore implements McpServerStore {
       assertEntryUpdatesValid(record.entries, input.env, input.headers);
     }
 
+    const nextPrefix = merged.transport === 'http' ? merged.delegatedToolPrefix : null;
+    if (
+      nextPrefix &&
+      nextPrefix !== existing.delegatedToolPrefix &&
+      Array.from(this.servers.values()).some(
+        (s) => s.row.id !== id && s.row.delegatedToolPrefix === nextPrefix,
+      )
+    ) {
+      throw new McpServerConflictError(
+        `Delegated tool prefix "${nextPrefix}" is already used by another MCP server.`,
+      );
+    }
+
     const now = new Date();
     record.row = {
       ...record.row,
@@ -918,6 +1090,10 @@ export class InMemoryMcpServerStore implements McpServerStore {
       url: merged.url,
       enabled: merged.enabled,
       allowInPlanMode: merged.allowInPlanMode,
+      allowDelegation: merged.transport === 'http' ? merged.allowDelegation : false,
+      delegatedAllowedTools:
+        merged.transport === 'http' ? merged.delegatedAllowedTools : [],
+      delegatedToolPrefix: nextPrefix,
       updatedAt: now,
     };
 
@@ -958,6 +1134,15 @@ export class InMemoryMcpServerStore implements McpServerStore {
     const record = this.servers.get(id);
     if (!record) return null;
     return entriesToSpec(record.row, record.entries, this.masterKey);
+  }
+
+  async resolveSpecForDelegation(
+    id: string,
+    opts?: ResolveDelegationOptions,
+  ): Promise<DelegatedMcpServerSpec | null> {
+    const record = this.servers.get(id);
+    if (!record) return null;
+    return entriesToDelegationSpec(record.row, record.entries, this.masterKey, opts);
   }
 
   private applyEntryUpdates(
@@ -1033,6 +1218,9 @@ export class InMemoryMcpServerStore implements McpServerStore {
       url: row.url,
       enabled: row.enabled,
       allowInPlanMode: row.allowInPlanMode,
+      allowDelegation: row.allowDelegation ?? false,
+      delegatedAllowedTools: row.delegatedAllowedTools ?? [],
+      delegatedToolPrefix: row.delegatedToolPrefix ?? null,
       env: entries
         .filter((e) => e.kind === 'env')
         .sort((a, b) => a.key.localeCompare(b.key))

@@ -90,6 +90,12 @@ export function registerMcpOAuthClientRoutes(
         ...(parsed.allowedProjectIds !== undefined
           ? { allowedProjectIds: parsed.allowedProjectIds }
           : {}),
+        ...(parsed.allowedDelegatedServerIds !== undefined
+          ? { allowedDelegatedServerIds: parsed.allowedDelegatedServerIds }
+          : {}),
+        ...(parsed.delegatedToolAllowlist !== undefined
+          ? { delegatedToolAllowlist: parsed.delegatedToolAllowlist }
+          : {}),
         ...(parsed.allowedGroups !== undefined ? { allowedGroups: parsed.allowedGroups } : {}),
         ...(parsed.groupScopeOverrides !== undefined
           ? { groupScopeOverrides: parsed.groupScopeOverrides }
@@ -155,6 +161,12 @@ export function registerMcpOAuthClientRoutes(
         ...(parsed.enabled !== undefined ? { enabled: parsed.enabled } : {}),
         ...(parsed.allowedProjectIds !== undefined
           ? { allowedProjectIds: parsed.allowedProjectIds }
+          : {}),
+        ...(parsed.allowedDelegatedServerIds !== undefined
+          ? { allowedDelegatedServerIds: parsed.allowedDelegatedServerIds }
+          : {}),
+        ...(parsed.delegatedToolAllowlist !== undefined
+          ? { delegatedToolAllowlist: parsed.delegatedToolAllowlist }
           : {}),
         ...(parsed.allowedGroups !== undefined ? { allowedGroups: parsed.allowedGroups } : {}),
         ...(parsed.groupScopeOverrides !== undefined

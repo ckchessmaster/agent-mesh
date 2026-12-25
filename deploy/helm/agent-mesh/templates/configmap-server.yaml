@@ -58,6 +58,10 @@ data:
   MCP_RATE_LIMIT_MAX: {{ .rateLimitMax | quote }}
   MCP_IP_RATE_LIMIT_MAX: {{ .ipRateLimitMax | quote }}
   MCP_AUTH_FAIL_RATE_LIMIT_MAX: {{ .authFailRateLimitMax | quote }}
+  MCP_DELEGATED_DISCOVERY_TIMEOUT_MS: {{ .delegatedDiscoveryTimeoutMs | default 10000 | quote }}
+  MCP_DELEGATED_CALL_TIMEOUT_MS: {{ .delegatedCallTimeoutMs | default 30000 | quote }}
+  MCP_DELEGATED_MAX_RESPONSE_BYTES: {{ .delegatedMaxResponseBytes | default 2097152 | quote }}
+  MCP_DELEGATED_CACHE_TTL_MS: {{ .delegatedCacheTtlMs | default 300000 | quote }}
   {{- if .publicResourceUrl }}
   MCP_PUBLIC_RESOURCE_URL: {{ .publicResourceUrl | quote }}
   {{- else if and $.Values.mcpIngress.enabled $.Values.mcpIngress.host }}

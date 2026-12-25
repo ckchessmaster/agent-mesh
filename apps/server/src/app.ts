@@ -173,6 +173,7 @@ import {
   type McpServerStore,
 } from './mcp/mcp-server-store.js';
 import { registerMcpServerRoutes } from './routes/mcp-servers.js';
+import { DelegatedMcpClient } from './mcp/delegated-mcp-client.js';
 import {
   DrizzleMcpKeyStore,
   InMemoryMcpKeyStore,
@@ -899,6 +900,14 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     authentikAdmin,
   });
   // Inbound stateless Streamable HTTP MCP endpoint. Public path for the global
+  const delegatedMcpClient = new DelegatedMcpClient({
+    mcpServerStore,
+    discoveryTimeoutMs: config.mcpDelegatedDiscoveryTimeoutMs,
+    callTimeoutMs: config.mcpDelegatedCallTimeoutMs,
+    maxResponseBytes: config.mcpDelegatedMaxResponseBytes,
+    cacheTtlMs: config.mcpDelegatedCacheTtlMs,
+  });
+
   // auth hook; authenticates against `amm_...` keys and DB-backed Authentik
   // OAuth 2.1 MCP clients with separate issuer/audience from the Web UI.
   registerMcpEndpointRoutes(app, {
@@ -910,6 +919,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     sessionStore,
     sessionOrchestrator,
     mcpServerStore,
+    delegatedMcpClient,
     providerStore,
     shipStore,
     securityStore,
@@ -1004,6 +1014,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   registerMcpServerRoutes(app, {
     mcpServerStore,
     runnerHub,
+    delegatedMcpClient,
   });
 
   // Register downstream feature plugins cleanly

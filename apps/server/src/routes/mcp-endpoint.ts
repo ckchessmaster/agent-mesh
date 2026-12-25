@@ -481,6 +481,8 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
             enabled: true,
             scopes,
             allowedProjectIds: matchedClient.allowedProjectIds,
+            allowedDelegatedServerIds: matchedClient.allowedDelegatedServerIds ?? [],
+            delegatedToolAllowlist: matchedClient.delegatedToolAllowlist ?? null,
             expiresAt: matchedClient.expiresAt,
             lastUsedAt: nowIso,
             revokedAt: null,

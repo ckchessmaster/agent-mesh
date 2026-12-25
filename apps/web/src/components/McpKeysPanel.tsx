@@ -14,13 +14,19 @@ import {
 import {
   MCP_KEY_PRESET_SCOPES,
   mcpKeyScopesToPreset,
+  type DelegatedToolAllowlist,
   type McpKeyPermissionPreset,
   type McpKeyScope,
+  type McpServerDto,
   type UpdateMcpKeyInput,
 } from '@agentmesh/shared';
 import { apiClient } from '../api/client';
 import type { McpKeyDto, ProjectDto } from '../api/types';
 import { McpScopeFields, PRESET_LABELS, applyScopePreset } from './McpScopeFields';
+import {
+  DelegatedMcpAccessFields,
+  normalizeDelegatedToolAllowlistForSubmit,
+} from './DelegatedMcpAccessFields';
 
 const EXPIRATION_OPTIONS: Array<{ label: string; days: number | null }> = [
   { label: 'Never expires', days: null },
@@ -36,6 +42,8 @@ export function buildMcpKeyUpdatePayload(params: {
   name: string;
   scopes: Iterable<McpKeyScope>;
   projectIds: Iterable<string>;
+  delegatedServerIds?: Iterable<string>;
+  delegatedToolAllowlist?: DelegatedToolAllowlist | null;
   expirationMode: McpKeyEditExpirationMode;
   nowMs?: number;
 }): UpdateMcpKeyInput {
@@ -45,6 +53,12 @@ export function buildMcpKeyUpdatePayload(params: {
     scopes: [...params.scopes],
     allowedProjectIds: projectList.length > 0 ? projectList : null,
   };
+  if (params.delegatedServerIds !== undefined) {
+    payload.allowedDelegatedServerIds = [...params.delegatedServerIds];
+  }
+  if (params.delegatedToolAllowlist !== undefined) {
+    payload.delegatedToolAllowlist = params.delegatedToolAllowlist;
+  }
   if (params.expirationMode === 'never') {
     payload.expiresAt = null;
   } else if (params.expirationMode !== 'keep') {
@@ -112,6 +126,7 @@ export interface McpKeysPanelProps {
  */
 export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
   const [mcpKeys, setMcpKeys] = useState<McpKeyDto[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerDto[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
@@ -126,6 +141,11 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
     new Set(MCP_KEY_PRESET_SCOPES.read_only),
   );
   const [selectedProjectIds, setSelectedProjectIds] = useState<Set<string>>(new Set());
+  const [selectedDelegatedServerIds, setSelectedDelegatedServerIds] = useState<Set<string>>(
+    new Set(),
+  );
+  const [selectedDelegatedToolAllowlist, setSelectedDelegatedToolAllowlist] =
+    useState<DelegatedToolAllowlist>({});
   const [expirationDays, setExpirationDays] = useState<number | null>(null);
   const [creating, setCreating] = useState(false);
 
@@ -135,6 +155,9 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
   const [editPreset, setEditPreset] = useState<McpKeyPermissionPreset>('read_only');
   const [editScopes, setEditScopes] = useState<Set<McpKeyScope>>(new Set());
   const [editProjectIds, setEditProjectIds] = useState<Set<string>>(new Set());
+  const [editDelegatedServerIds, setEditDelegatedServerIds] = useState<Set<string>>(new Set());
+  const [editDelegatedToolAllowlist, setEditDelegatedToolAllowlist] =
+    useState<DelegatedToolAllowlist>({});
   const [editExpirationMode, setEditExpirationMode] = useState<McpKeyEditExpirationMode>('keep');
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
@@ -164,7 +187,12 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
     setLoading(true);
     setError(null);
     try {
-      setMcpKeys(await apiClient.listMcpKeys());
+      const [keys, servers] = await Promise.all([
+        apiClient.listMcpKeys(),
+        apiClient.listMcpServers().catch(() => [] as McpServerDto[]),
+      ]);
+      setMcpKeys(keys);
+      setMcpServers(servers);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load MCP keys');
     } finally {
@@ -227,6 +255,14 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
     setEditScopes(new Set(key.scopes));
     setEditPreset(mcpKeyScopesToPreset(key.scopes));
     setEditProjectIds(new Set(key.allowedProjectIds ?? []));
+    setEditDelegatedServerIds(new Set(key.allowedDelegatedServerIds ?? []));
+    setEditDelegatedToolAllowlist(
+      key.delegatedToolAllowlist
+        ? Object.fromEntries(
+            Object.entries(key.delegatedToolAllowlist).map(([id, tools]) => [id, [...tools]]),
+          )
+        : {},
+    );
     setEditExpirationMode('keep');
     setEditError(null);
   };
@@ -273,6 +309,11 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
         name: editName,
         scopes: editScopes,
         projectIds: editProjectIds,
+        delegatedServerIds: editDelegatedServerIds,
+        delegatedToolAllowlist: normalizeDelegatedToolAllowlistForSubmit(
+          editDelegatedServerIds,
+          editDelegatedToolAllowlist,
+        ),
         expirationMode: editExpirationMode,
       });
       await apiClient.updateMcpKey(key.id, payload);
@@ -299,12 +340,19 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
         name: newName.trim(),
         scopes: [...selectedScopes],
         allowedProjectIds: selectedProjectIds.size > 0 ? [...selectedProjectIds] : null,
+        allowedDelegatedServerIds: [...selectedDelegatedServerIds],
+        delegatedToolAllowlist: normalizeDelegatedToolAllowlistForSubmit(
+          selectedDelegatedServerIds,
+          selectedDelegatedToolAllowlist,
+        ),
         expiresAt,
       });
       setCreatedKey({ name: res.mcpKey.name, key: res.key });
       setNewName('');
       applyPreset('read_only');
       setSelectedProjectIds(new Set());
+      setSelectedDelegatedServerIds(new Set());
+      setSelectedDelegatedToolAllowlist({});
       setExpirationDays(null);
       setShowCreate(false);
       await refresh();
@@ -496,6 +544,40 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
             idPrefix="mcp-key-create"
           />
 
+          <DelegatedMcpAccessFields
+            servers={mcpServers}
+            selectedServerIds={selectedDelegatedServerIds}
+            toolAllowlist={selectedDelegatedToolAllowlist}
+            onToggleServer={(serverId) =>
+              setSelectedDelegatedServerIds((prev) => {
+                const next = new Set(prev);
+                if (next.has(serverId)) next.delete(serverId);
+                else next.add(serverId);
+                return next;
+              })
+            }
+            onToggleRestrictTools={(serverId, restrict) =>
+              setSelectedDelegatedToolAllowlist((prev) => {
+                const next = { ...prev };
+                if (restrict) {
+                  next[serverId] = next[serverId] ?? [];
+                } else {
+                  delete next[serverId];
+                }
+                return next;
+              })
+            }
+            onToggleTool={(serverId, toolName) =>
+              setSelectedDelegatedToolAllowlist((prev) => {
+                const current = new Set(prev[serverId] ?? []);
+                if (current.has(toolName)) current.delete(toolName);
+                else current.add(toolName);
+                return { ...prev, [serverId]: [...current] };
+              })
+            }
+            idPrefix="mcp-key-create-del"
+          />
+
           <div className="flex justify-end gap-2">
             <button
               type="button"
@@ -551,6 +633,11 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
                       <span className="rounded-full border border-indigo-500/35 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-400">
                         {presetLabel} · {key.scopes.length} scopes
                       </span>
+                      {key.scopes.includes('mcp:delegate') && (
+                        <span className="rounded-full border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-400">
+                          mcp:delegate · {(key.allowedDelegatedServerIds ?? []).length} srv
+                        </span>
+                      )}
                     </div>
                     <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
                       {key.keyPrefix}
@@ -691,6 +778,40 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
                       onToggleScope={toggleEditScope}
                       onToggleProject={toggleEditProject}
                       idPrefix={`mcp-key-edit-${key.id}`}
+                    />
+
+                    <DelegatedMcpAccessFields
+                      servers={mcpServers}
+                      selectedServerIds={editDelegatedServerIds}
+                      toolAllowlist={editDelegatedToolAllowlist}
+                      onToggleServer={(serverId) =>
+                        setEditDelegatedServerIds((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(serverId)) next.delete(serverId);
+                          else next.add(serverId);
+                          return next;
+                        })
+                      }
+                      onToggleRestrictTools={(serverId, restrict) =>
+                        setEditDelegatedToolAllowlist((prev) => {
+                          const next = { ...prev };
+                          if (restrict) {
+                            next[serverId] = next[serverId] ?? [];
+                          } else {
+                            delete next[serverId];
+                          }
+                          return next;
+                        })
+                      }
+                      onToggleTool={(serverId, toolName) =>
+                        setEditDelegatedToolAllowlist((prev) => {
+                          const current = new Set(prev[serverId] ?? []);
+                          if (current.has(toolName)) current.delete(toolName);
+                          else current.add(toolName);
+                          return { ...prev, [serverId]: [...current] };
+                        })
+                      }
+                      idPrefix={`mcp-key-edit-del-${key.id}`}
                     />
 
                     <div className="flex justify-end gap-2">

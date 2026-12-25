@@ -14,8 +14,10 @@ import {
 import {
   MCP_KEY_PRESET_SCOPES,
   mcpKeyScopesToPreset,
+  type DelegatedToolAllowlist,
   type McpKeyPermissionPreset,
   type McpKeyScope,
+  type McpServerDto,
   type UpdateMcpOAuthClientInput,
 } from '@agentmesh/shared';
 import { apiClient } from '../api/client';
@@ -26,6 +28,10 @@ import type {
   ProjectDto,
 } from '../api/types';
 import { McpScopeFields, PRESET_LABELS, applyScopePreset } from './McpScopeFields';
+import {
+  DelegatedMcpAccessFields,
+  normalizeDelegatedToolAllowlistForSubmit,
+} from './DelegatedMcpAccessFields';
 
 export function mergeAuthentikGroupNames(
   fetchedGroups: readonly AuthentikGroup[],
@@ -53,6 +59,8 @@ export function buildMcpOAuthClientUpdatePayload(params: {
   redirectUrisText: string;
   scopes: Iterable<McpKeyScope>;
   projectIds: Iterable<string>;
+  delegatedServerIds?: Iterable<string>;
+  delegatedToolAllowlist?: DelegatedToolAllowlist | null;
   groups: Iterable<string>;
 }): UpdateMcpOAuthClientInput {
   const redirectUris = params.redirectUrisText
@@ -66,6 +74,12 @@ export function buildMcpOAuthClientUpdatePayload(params: {
     redirectUris,
     scopes: [...params.scopes],
     allowedProjectIds: projectList.length > 0 ? projectList : null,
+    ...(params.delegatedServerIds !== undefined
+      ? { allowedDelegatedServerIds: [...params.delegatedServerIds] }
+      : {}),
+    ...(params.delegatedToolAllowlist !== undefined
+      ? { delegatedToolAllowlist: params.delegatedToolAllowlist }
+      : {}),
     allowedGroups: groupList.length > 0 ? groupList : null,
   };
 }
@@ -124,6 +138,7 @@ export interface McpOAuthClientsPanelProps {
 export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProps) {
   const [status, setStatus] = useState<McpOAuthClientsStatus | null>(null);
   const [clients, setClients] = useState<McpOAuthClientDto[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerDto[]>([]);
   const [groups, setGroups] = useState<AuthentikGroup[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -144,6 +159,11 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
     new Set(MCP_KEY_PRESET_SCOPES.read_only),
   );
   const [selectedProjectIds, setSelectedProjectIds] = useState<Set<string>>(new Set());
+  const [selectedDelegatedServerIds, setSelectedDelegatedServerIds] = useState<Set<string>>(
+    new Set(),
+  );
+  const [selectedDelegatedToolAllowlist, setSelectedDelegatedToolAllowlist] =
+    useState<DelegatedToolAllowlist>({});
   const [selectedGroups, setSelectedGroups] = useState<Set<string>>(new Set());
   const [creating, setCreating] = useState(false);
 
@@ -154,6 +174,9 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
   const [editPreset, setEditPreset] = useState<McpKeyPermissionPreset>('read_only');
   const [editScopes, setEditScopes] = useState<Set<McpKeyScope>>(new Set());
   const [editProjectIds, setEditProjectIds] = useState<Set<string>>(new Set());
+  const [editDelegatedServerIds, setEditDelegatedServerIds] = useState<Set<string>>(new Set());
+  const [editDelegatedToolAllowlist, setEditDelegatedToolAllowlist] =
+    useState<DelegatedToolAllowlist>({});
   const [editGroups, setEditGroups] = useState<Set<string>>(new Set());
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
@@ -167,12 +190,14 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
     setLoading(true);
     setError(null);
     try {
-      const [nextStatus, nextClients] = await Promise.all([
+      const [nextStatus, nextClients, nextServers] = await Promise.all([
         apiClient.getMcpOAuthStatus(),
         apiClient.listMcpOAuthClients(),
+        apiClient.listMcpServers().catch(() => [] as McpServerDto[]),
       ]);
       setStatus(nextStatus);
       setClients(nextClients);
+      setMcpServers(nextServers);
       if (nextStatus.authentikConfigured) {
         apiClient
           .listAuthentikGroups()
@@ -236,6 +261,14 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
     setEditScopes(new Set(client.scopes));
     setEditPreset(mcpKeyScopesToPreset(client.scopes));
     setEditProjectIds(new Set(client.allowedProjectIds ?? []));
+    setEditDelegatedServerIds(new Set(client.allowedDelegatedServerIds ?? []));
+    setEditDelegatedToolAllowlist(
+      client.delegatedToolAllowlist
+        ? Object.fromEntries(
+            Object.entries(client.delegatedToolAllowlist).map(([id, tools]) => [id, [...tools]]),
+          )
+        : {},
+    );
     setEditGroups(new Set(client.allowedGroups ?? []));
     setEditError(null);
   };
@@ -276,6 +309,11 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
       redirectUrisText: editRedirectUrisText,
       scopes: editScopes,
       projectIds: editProjectIds,
+      delegatedServerIds: editDelegatedServerIds,
+      delegatedToolAllowlist: normalizeDelegatedToolAllowlistForSubmit(
+        editDelegatedServerIds,
+        editDelegatedToolAllowlist,
+      ),
       groups: editGroups,
     });
     if (!payload.name || !payload.redirectUris?.length || !payload.scopes?.length) {
@@ -317,6 +355,11 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
         redirectUris,
         scopes: [...selectedScopes],
         allowedProjectIds: selectedProjectIds.size > 0 ? [...selectedProjectIds] : null,
+        allowedDelegatedServerIds: [...selectedDelegatedServerIds],
+        delegatedToolAllowlist: normalizeDelegatedToolAllowlistForSubmit(
+          selectedDelegatedServerIds,
+          selectedDelegatedToolAllowlist,
+        ),
         allowedGroups: selectedGroups.size > 0 ? [...selectedGroups] : null,
       });
       setCreatedClient({
@@ -330,6 +373,8 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
       setNewName('');
       setRedirectUrisText('');
       setSelectedProjectIds(new Set());
+      setSelectedDelegatedServerIds(new Set());
+      setSelectedDelegatedToolAllowlist({});
       setSelectedGroups(new Set());
       applyPreset('read_only');
     } catch (err) {
@@ -599,6 +644,40 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
             idPrefix="mcp-oauth-create"
           />
 
+          <DelegatedMcpAccessFields
+            servers={mcpServers}
+            selectedServerIds={selectedDelegatedServerIds}
+            toolAllowlist={selectedDelegatedToolAllowlist}
+            onToggleServer={(serverId) =>
+              setSelectedDelegatedServerIds((prev) => {
+                const next = new Set(prev);
+                if (next.has(serverId)) next.delete(serverId);
+                else next.add(serverId);
+                return next;
+              })
+            }
+            onToggleRestrictTools={(serverId, restrict) =>
+              setSelectedDelegatedToolAllowlist((prev) => {
+                const next = { ...prev };
+                if (restrict) {
+                  next[serverId] = next[serverId] ?? [];
+                } else {
+                  delete next[serverId];
+                }
+                return next;
+              })
+            }
+            onToggleTool={(serverId, toolName) =>
+              setSelectedDelegatedToolAllowlist((prev) => {
+                const current = new Set(prev[serverId] ?? []);
+                if (current.has(toolName)) current.delete(toolName);
+                else current.add(toolName);
+                return { ...prev, [serverId]: [...current] };
+              })
+            }
+            idPrefix="mcp-oauth-create-del"
+          />
+
           {groups.length > 0 && (
             <div className="space-y-1.5">
               <div className="text-sm font-medium text-[var(--text-primary)]">
@@ -676,6 +755,11 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
                     <span className="rounded-full border border-[var(--border-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
                       {PRESET_LABELS[mcpKeyScopesToPreset(client.scopes)]}
                     </span>
+                    {client.scopes.includes('mcp:delegate') && (
+                      <span className="rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-400">
+                        mcp:delegate · {(client.allowedDelegatedServerIds ?? []).length} srv
+                      </span>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-muted)]">
                     <span>Client ID:</span>
@@ -825,6 +909,40 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
                       onToggleScope={toggleEditScope}
                       onToggleProject={toggleEditProject}
                       idPrefix={`mcp-oauth-edit-${client.id}`}
+                    />
+
+                    <DelegatedMcpAccessFields
+                      servers={mcpServers}
+                      selectedServerIds={editDelegatedServerIds}
+                      toolAllowlist={editDelegatedToolAllowlist}
+                      onToggleServer={(serverId) =>
+                        setEditDelegatedServerIds((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(serverId)) next.delete(serverId);
+                          else next.add(serverId);
+                          return next;
+                        })
+                      }
+                      onToggleRestrictTools={(serverId, restrict) =>
+                        setEditDelegatedToolAllowlist((prev) => {
+                          const next = { ...prev };
+                          if (restrict) {
+                            next[serverId] = next[serverId] ?? [];
+                          } else {
+                            delete next[serverId];
+                          }
+                          return next;
+                        })
+                      }
+                      onToggleTool={(serverId, toolName) =>
+                        setEditDelegatedToolAllowlist((prev) => {
+                          const current = new Set(prev[serverId] ?? []);
+                          if (current.has(toolName)) current.delete(toolName);
+                          else current.add(toolName);
+                          return { ...prev, [serverId]: [...current] };
+                        })
+                      }
+                      idPrefix={`mcp-oauth-edit-del-${client.id}`}
                     />
 
                     {availableGroups.length > 0 && (

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { McpKeyScopeSchema } from './mcp-keys.js';
+import { DelegatedToolAllowlistSchema, McpKeyScopeSchema } from './mcp-keys.js';
 
 /** Valid redirect URI: HTTPS anywhere, or HTTP on localhost/127.0.0.1 for local dev. */
 export const McpOAuthRedirectUriSchema = z
@@ -57,6 +57,10 @@ export const McpOAuthClientSchema = z.object({
   scopes: z.array(McpKeyScopeSchema).min(1),
   /** `null` = all projects and global resources; otherwise project allowlist. */
   allowedProjectIds: z.array(z.string().min(1)).max(64).nullable(),
+  /** Fail-closed list of delegated MCP server IDs this client may access (`[]` = none). */
+  allowedDelegatedServerIds: z.array(z.string().min(1)).max(64).default([]),
+  /** Optional per-server tool allowlist; omitted key = all server-allowed tools, `[]` = none. */
+  delegatedToolAllowlist: DelegatedToolAllowlistSchema.nullable().default(null),
   /** Optional Authentik group names bound to the app and checked on JWT claims. */
   allowedGroups: z.array(z.string().min(1)).max(64).nullable(),
   /** Optional per-group narrowing overrides (intersected with `scopes`). */
@@ -83,6 +87,8 @@ export const CreateMcpOAuthClientInputSchema = z.object({
     .max(64)
     .nullable()
     .optional(),
+  allowedDelegatedServerIds: z.array(z.string().trim().min(1).max(200)).max(64).optional(),
+  delegatedToolAllowlist: DelegatedToolAllowlistSchema.nullable().optional(),
   allowedGroups: z
     .array(z.string().trim().min(1).max(120))
     .max(64)
@@ -103,6 +109,8 @@ export const UpdateMcpOAuthClientInputSchema = z.object({
     .max(64)
     .nullable()
     .optional(),
+  allowedDelegatedServerIds: z.array(z.string().trim().min(1).max(200)).max(64).optional(),
+  delegatedToolAllowlist: DelegatedToolAllowlistSchema.nullable().optional(),
   allowedGroups: z
     .array(z.string().trim().min(1).max(120))
     .max(64)

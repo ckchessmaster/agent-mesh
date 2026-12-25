@@ -1540,6 +1540,23 @@ export const McpServerEntryDtoSchema = z.object({
 });
 export type McpServerEntryDto = z.infer<typeof McpServerEntryDtoSchema>;
 
+export const DelegatedToolAccessSchema = z.enum(['read', 'write']);
+export type DelegatedToolAccess = z.infer<typeof DelegatedToolAccessSchema>;
+
+export const DelegatedAllowedToolSchema = z.object({
+  name: z.string().trim().min(1).max(200),
+  access: DelegatedToolAccessSchema.default('write'),
+});
+export type DelegatedAllowedTool = z.infer<typeof DelegatedAllowedToolSchema>;
+
+export const DelegatedToolPrefixSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(32)
+  .regex(/^[a-z0-9_-]+$/, 'Tool prefix must contain only lowercase letters, numbers, underscores, and hyphens.');
+export type DelegatedToolPrefix = z.infer<typeof DelegatedToolPrefixSchema>;
+
 export const McpServerDtoSchema = z.object({
   id: z.string().min(1),
   scope: McpServerScopeSchema,
@@ -1552,6 +1569,9 @@ export const McpServerDtoSchema = z.object({
   url: z.string().max(2000).nullable().default(null),
   enabled: z.boolean().default(true),
   allowInPlanMode: z.boolean().default(false),
+  allowDelegation: z.boolean().default(false),
+  delegatedAllowedTools: z.array(DelegatedAllowedToolSchema).max(500).default([]),
+  delegatedToolPrefix: z.string().max(32).nullable().default(null),
   env: z.array(McpServerEntryDtoSchema).max(MCP_SERVER_MAX_ENTRIES).default([]),
   headers: z.array(McpServerEntryDtoSchema).max(MCP_SERVER_MAX_ENTRIES).default([]),
   createdAt: z.string().datetime(),
@@ -1738,6 +1758,12 @@ export const CreateMcpServerInputSchema = z
     url: z.string().trim().max(2000).optional(),
     enabled: z.boolean().default(true),
     allowInPlanMode: z.boolean().default(false),
+    allowDelegation: z.boolean().default(false),
+    delegatedAllowedTools: z.array(DelegatedAllowedToolSchema).max(500).default([]),
+    delegatedToolPrefix: z
+      .union([DelegatedToolPrefixSchema, z.literal(''), z.null()])
+      .optional()
+      .transform((v) => (v === '' || v === undefined ? null : v)),
     env: z.array(McpServerEntryCreateSchema).max(MCP_SERVER_MAX_ENTRIES).optional(),
     headers: z.array(McpServerEntryCreateSchema).max(MCP_SERVER_MAX_ENTRIES).optional(),
   })
@@ -1756,6 +1782,12 @@ export const UpdateMcpServerInputSchema = z
     url: z.string().trim().max(2000).nullable().optional(),
     enabled: z.boolean().optional(),
     allowInPlanMode: z.boolean().optional(),
+    allowDelegation: z.boolean().optional(),
+    delegatedAllowedTools: z.array(DelegatedAllowedToolSchema).max(500).optional(),
+    delegatedToolPrefix: z
+      .union([DelegatedToolPrefixSchema, z.literal(''), z.null()])
+      .optional()
+      .transform((v) => (v === '' ? null : v)),
     env: z.array(McpServerEntryUpdateSchema).max(MCP_SERVER_MAX_ENTRIES).optional(),
     headers: z.array(McpServerEntryUpdateSchema).max(MCP_SERVER_MAX_ENTRIES).optional(),
   })
@@ -1866,3 +1898,20 @@ export const TestMcpServerRequestSchema = z.object({
   runnerId: z.string().trim().min(1).optional(),
 });
 export type TestMcpServerRequest = z.input<typeof TestMcpServerRequestSchema>;
+
+/** Tool descriptor returned by API-pod discovery for delegated HTTP MCP servers. */
+export const DiscoveredMcpServerToolSchema = z.object({
+  name: z.string().min(1).max(200),
+  description: z.string().max(4000).default(''),
+  inputSchema: z.record(z.string(), z.unknown()).default({ type: 'object' }),
+});
+export type DiscoveredMcpServerTool = z.infer<typeof DiscoveredMcpServerToolSchema>;
+
+/** Response for `POST /api/mcp-servers/:id/discover-tools`. */
+export const DiscoverMcpServerToolsResponseSchema = z.object({
+  ok: z.boolean(),
+  latencyMs: z.number().int().nonnegative(),
+  tools: z.array(DiscoveredMcpServerToolSchema).max(500).default([]),
+  error: z.string().nullable().default(null),
+});
+export type DiscoverMcpServerToolsResponse = z.infer<typeof DiscoverMcpServerToolsResponseSchema>;

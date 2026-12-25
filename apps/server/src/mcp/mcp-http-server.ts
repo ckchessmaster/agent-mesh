@@ -30,6 +30,7 @@ import {
   McpServerConflictError,
   type McpServerStore,
 } from './mcp-server-store.js';
+import { DelegatedMcpError, type DelegatedMcpClient } from './delegated-mcp-client.js';
 import type { McpKeyDto } from '../security/mcp-key-store.js';
 import type { ProviderAccountStore } from '../routing/provider-store.js';
 import type { ShipRunStore } from '../ship/ship-store.js';
@@ -99,6 +100,7 @@ export interface McpToolDeps {
   sessionStore: SessionStore;
   sessionOrchestrator: SessionOrchestrator;
   mcpServerStore: McpServerStore;
+  delegatedMcpClient?: DelegatedMcpClient;
   providerStore?: ProviderAccountStore;
   shipStore?: ShipRunStore;
   securityStore?: SecurityAuditStore;
@@ -1980,6 +1982,17 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
     },
     async execute(rawArgs, ctx) {
       const policy = resolvePolicy(ctx.policy);
+      const rawRecord = isPlainObject(rawArgs) ? rawArgs : {};
+      if (
+        Object.prototype.hasOwnProperty.call(rawRecord, 'allowDelegation') ||
+        Object.prototype.hasOwnProperty.call(rawRecord, 'delegatedAllowedTools') ||
+        Object.prototype.hasOwnProperty.call(rawRecord, 'delegatedToolPrefix')
+      ) {
+        throw new McpToolError(
+          'forbidden',
+          'Delegation settings (allowDelegation, delegatedAllowedTools, delegatedToolPrefix) can only be managed via the admin UI or REST API.',
+        );
+      }
       const input = parseArgs(CreateMcpServerInputSchema, rawArgs);
       const targetProjectId =
         input.scope === 'project' ? (input.projectId ?? null) : (input.projectId ?? null);
@@ -2042,6 +2055,16 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
         z.looseObject({ id: z.string().trim().min(1) }),
         rawArgs,
       );
+      if (
+        Object.prototype.hasOwnProperty.call(rest, 'allowDelegation') ||
+        Object.prototype.hasOwnProperty.call(rest, 'delegatedAllowedTools') ||
+        Object.prototype.hasOwnProperty.call(rest, 'delegatedToolPrefix')
+      ) {
+        throw new McpToolError(
+          'forbidden',
+          'Delegation settings (allowDelegation, delegatedAllowedTools, delegatedToolPrefix) can only be managed via the admin UI or REST API.',
+        );
+      }
       const existing = await loadAccessibleMcpServer(ctx, id);
       assertMutationAllowed(
         ctx.key,
@@ -2207,10 +2230,18 @@ export async function handleMcpJsonRpcMessage(
   }
 
   if (method === 'tools/list') {
+    const builtIn = listToolsForScopes(ctx.key.scopes, ctx.policy);
+    const delegated = ctx.deps.delegatedMcpClient
+      ? await ctx.deps.delegatedMcpClient.listDelegatedToolsForKey(
+          ctx.key,
+          resolvePolicy(ctx.policy),
+          ctx.logger,
+        )
+      : [];
     return {
       jsonrpc: '2.0',
       id,
-      result: { tools: listToolsForScopes(ctx.key.scopes, ctx.policy) },
+      result: { tools: [...builtIn, ...delegated] },
     };
   }
 
@@ -2219,6 +2250,45 @@ export async function handleMcpJsonRpcMessage(
     const name = typeof params['name'] === 'string' ? params['name'] : '';
     const tool = TOOL_BY_NAME.get(name);
     if (!tool) {
+      if (ctx.deps.delegatedMcpClient && name) {
+        const canHandle = await ctx.deps.delegatedMcpClient.canHandleTool(name, {
+          key: ctx.key,
+          policy,
+          logger: ctx.logger,
+        });
+        if (canHandle) {
+          const args = isPlainObject(params['arguments']) ? params['arguments'] : {};
+          try {
+            const delegatedResult = await ctx.deps.delegatedMcpClient.callDelegatedTool(name, args, {
+              key: ctx.key,
+              policy,
+              logger: ctx.logger,
+            });
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: delegatedResult,
+            };
+          } catch (err) {
+            if (err instanceof DelegatedMcpError) {
+              const code =
+                err.errorCode === 'forbidden'
+                  ? 'forbidden'
+                  : err.errorCode === 'not_found'
+                    ? 'not_found'
+                    : err.errorCode === 'validation_error'
+                      ? 'validation_error'
+                      : 'internal_error';
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: toolResultError(new McpToolError(code, err.message), ctx),
+              };
+            }
+            return { jsonrpc: '2.0', id, result: toolResultError(err, ctx) };
+          }
+        }
+      }
       return jsonRpcError(id, -32602, `Unknown tool: ${name || '(missing name)'}`);
     }
     if (

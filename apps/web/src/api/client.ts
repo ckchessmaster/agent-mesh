@@ -1147,6 +1147,20 @@ export class ApiClient {
     ).then((res) => res.result);
   }
 
+  /**
+   * Discovers upstream tools directly from the API server pod for a saved
+   * Streamable HTTP (`transport === 'http'`) MCP server.
+   */
+  discoverMcpServerTools(id: string): Promise<import('@agentmesh/shared').DiscoverMcpServerToolsResponse> {
+    return this.request<import('@agentmesh/shared').DiscoverMcpServerToolsResponse>(
+      `/api/mcp-servers/${encodeURIComponent(id)}/discover-tools`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
+  }
+
   // ---- Memories ----
 
   async listMemories(filters: MemoryFilters = {}): Promise<MemoryListResponse> {

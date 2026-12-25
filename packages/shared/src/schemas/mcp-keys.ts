@@ -21,6 +21,7 @@ export const MCP_KEY_SCOPES = [
   'sessions:write',
   'mcp_servers:read',
   'mcp_servers:write',
+  'mcp:delegate',
 ] as const;
 
 export const McpKeyScopeSchema = z.enum(MCP_KEY_SCOPES);
@@ -61,7 +62,19 @@ export const MCP_KEY_PRESET_SCOPES: Record<
     'memories:delete',
     'sessions:write',
   ],
-  full: [...MCP_KEY_SCOPES],
+  full: [
+    'memories:read',
+    'memories:write',
+    'memories:delete',
+    'skills:read',
+    'skills:write',
+    'projects:read',
+    'sessions:read',
+    'sessions:plan',
+    'sessions:write',
+    'mcp_servers:read',
+    'mcp_servers:write',
+  ],
 };
 
 /**
@@ -92,6 +105,12 @@ export function mcpKeyScopesToPreset(scopes: readonly string[]): McpKeyPermissio
   return 'custom';
 }
 
+export const DelegatedToolAllowlistSchema = z.record(
+  z.string().min(1),
+  z.array(z.string().min(1)).max(500),
+);
+export type DelegatedToolAllowlist = z.infer<typeof DelegatedToolAllowlistSchema>;
+
 export const McpKeySchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -102,6 +121,10 @@ export const McpKeySchema = z.object({
   scopes: z.array(McpKeyScopeSchema).min(1),
   /** `null` = all projects (and global resources); otherwise only these project ids are reachable. */
   allowedProjectIds: z.array(z.string().min(1)).max(64).nullable(),
+  /** Fail-closed list of delegated MCP server IDs this key may access (`[]` = none). */
+  allowedDelegatedServerIds: z.array(z.string().min(1)).max(64).default([]),
+  /** Optional per-server tool allowlist; omitted key = all server-allowed tools, `[]` = none. */
+  delegatedToolAllowlist: DelegatedToolAllowlistSchema.nullable().default(null),
   /** Optional expiry; `null` = never expires. Expired keys never authenticate. */
   expiresAt: z.string().datetime().nullable(),
   lastUsedAt: z.string().datetime().nullable(),
@@ -124,6 +147,10 @@ export const CreateMcpKeyInputSchema = z.object({
     .max(64)
     .nullable()
     .optional(),
+  /** Fail-closed list of delegated MCP server IDs this key may access (defaults to `[]`). */
+  allowedDelegatedServerIds: z.array(z.string().trim().min(1).max(200)).max(64).optional(),
+  /** Optional per-server tool allowlist override. */
+  delegatedToolAllowlist: DelegatedToolAllowlistSchema.nullable().optional(),
   /** Optional expiry timestamp (ISO 8601). */
   expiresAt: z.string().datetime().nullable().optional(),
 });
@@ -143,6 +170,8 @@ export const UpdateMcpKeyInputSchema = z.object({
     .max(64)
     .nullable()
     .optional(),
+  allowedDelegatedServerIds: z.array(z.string().trim().min(1).max(200)).max(64).optional(),
+  delegatedToolAllowlist: DelegatedToolAllowlistSchema.nullable().optional(),
   expiresAt: z.string().datetime().nullable().optional(),
   revoked: z.boolean().optional(),
 });

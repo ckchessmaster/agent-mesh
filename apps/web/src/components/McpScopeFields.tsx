@@ -18,6 +18,7 @@ export const SCOPE_LABELS: Record<McpKeyScope, string> = {
   'sessions:write': 'Create & drive sessions',
   'mcp_servers:read': 'Read MCP server registry',
   'mcp_servers:write': 'Manage MCP server registry',
+  'mcp:delegate': 'Delegate upstream MCP tools',
 };
 
 export const PRESET_LABELS: Record<McpKeyPermissionPreset, string> = {

@@ -108,6 +108,10 @@ export const EnvSchema = z.object({
   MCP_IP_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(120),
   MCP_AUTH_FAIL_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(15),
   MCP_PUBLIC_RESOURCE_URL: optionalUrlString,
+  MCP_DELEGATED_DISCOVERY_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  MCP_DELEGATED_CALL_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
+  MCP_DELEGATED_MAX_RESPONSE_BYTES: z.coerce.number().int().positive().default(2 * 1024 * 1024),
+  MCP_DELEGATED_CACHE_TTL_MS: z.coerce.number().int().nonnegative().default(300_000),
   PUBLIC_APP_URL: optionalUrlString,
 
   AUTHENTIK_BASE_URL: optionalUrlString,
@@ -194,6 +198,10 @@ export interface AppConfig {
   mcpIpRateLimitMax: number;
   mcpAuthFailRateLimitMax: number;
   mcpPublicResourceUrl?: string;
+  mcpDelegatedDiscoveryTimeoutMs: number;
+  mcpDelegatedCallTimeoutMs: number;
+  mcpDelegatedMaxResponseBytes: number;
+  mcpDelegatedCacheTtlMs: number;
   publicAppUrl?: string;
 
   authentikBaseUrl?: string;
@@ -330,6 +338,10 @@ export function loadConfig(
     mcpIpRateLimitMax: parsed.MCP_IP_RATE_LIMIT_MAX,
     mcpAuthFailRateLimitMax: parsed.MCP_AUTH_FAIL_RATE_LIMIT_MAX,
     mcpPublicResourceUrl: parsed.MCP_PUBLIC_RESOURCE_URL,
+    mcpDelegatedDiscoveryTimeoutMs: parsed.MCP_DELEGATED_DISCOVERY_TIMEOUT_MS,
+    mcpDelegatedCallTimeoutMs: parsed.MCP_DELEGATED_CALL_TIMEOUT_MS,
+    mcpDelegatedMaxResponseBytes: parsed.MCP_DELEGATED_MAX_RESPONSE_BYTES,
+    mcpDelegatedCacheTtlMs: parsed.MCP_DELEGATED_CACHE_TTL_MS,
     publicAppUrl: parsed.PUBLIC_APP_URL,
 
     authentikBaseUrl: parsed.AUTHENTIK_BASE_URL,
