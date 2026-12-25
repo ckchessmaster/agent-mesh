@@ -43,7 +43,13 @@ import {
   computeOverriddenGlobalNames,
   serverSummary,
 } from './McpServersView';
-import { McpKeysPanel } from './McpKeysPanel';
+import { McpKeysPanel, buildMcpKeyUpdatePayload } from './McpKeysPanel';
+import {
+  McpOAuthClientsPanel,
+  buildMcpOAuthClientUpdatePayload,
+  mergeAuthentikGroupNames,
+} from './McpOAuthClientsPanel';
+import { McpScopeFields } from './McpScopeFields';
 import { McpServerModal } from './McpServerModal';
 import { SkillsAndMcpView } from './SkillsAndMcpView';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
@@ -5322,5 +5328,93 @@ describe('MCP servers UI', () => {
     expect(html).toContain('/mcp');
     expect(html).toContain('amm_...');
     expect(html).toContain('New Key');
+  });
+
+  it('renders the McpOAuthClientsPanel with heading and New OAuth Client action', () => {
+    const html = renderToStaticMarkup(<McpOAuthClientsPanel projects={[mcpProject]} />);
+    expect(html).toContain('OAuth Clients (Authentik)');
+    expect(html).toContain('New OAuth Client');
+    expect(html).toContain('Refresh');
+  });
+
+  it('renders McpScopeFields with presets, scope codes when enabled, and project allowlist', () => {
+    const html = renderToStaticMarkup(
+      <McpScopeFields
+        preset="read_only"
+        selectedScopes={new Set(['memories:read', 'skills:read'])}
+        selectedProjectIds={new Set([mcpProject.id])}
+        projects={[mcpProject]}
+        showScopeCodes
+        onApplyPreset={() => {}}
+        onToggleScope={() => {}}
+        onToggleProject={() => {}}
+        idPrefix="test-scope"
+      />,
+    );
+    expect(html).toContain('Read-only');
+    expect(html).toContain('Standard Agent');
+    expect(html).toContain('memories:read');
+    expect(html).toContain('Read memories');
+    expect(html).toContain(mcpProject.name);
+  });
+
+  it('builds MCP key update payloads while preserving expiresAt when unchanged', () => {
+    const kept = buildMcpKeyUpdatePayload({
+      name: '  Renamed Key  ',
+      scopes: ['memories:read', 'sessions:plan'],
+      projectIds: [],
+      expirationMode: 'keep',
+    });
+    expect(kept).toEqual({
+      name: 'Renamed Key',
+      scopes: ['memories:read', 'sessions:plan'],
+      allowedProjectIds: null,
+    });
+    expect('expiresAt' in kept).toBe(false);
+
+    const cleared = buildMcpKeyUpdatePayload({
+      name: 'Never Key',
+      scopes: ['memories:read'],
+      projectIds: ['proj-1'],
+      expirationMode: 'never',
+    });
+    expect(cleared.expiresAt).toBeNull();
+    expect(cleared.allowedProjectIds).toEqual(['proj-1']);
+
+    const fixedNow = Date.UTC(2026, 11, 25, 12, 0, 0);
+    const extended = buildMcpKeyUpdatePayload({
+      name: '7d Key',
+      scopes: ['memories:read'],
+      projectIds: [],
+      expirationMode: '7',
+      nowMs: fixedNow,
+    });
+    expect(extended.expiresAt).toBe(new Date(fixedNow + 7 * 24 * 60 * 60 * 1000).toISOString());
+  });
+
+  it('merges existing Authentik groups and builds OAuth client update payloads', () => {
+    const merged = mergeAuthentikGroupNames(
+      [
+        { pk: '1', name: 'admins' },
+        { pk: '2', name: 'developers' },
+      ],
+      ['developers', 'legacy-mcp-users'],
+    );
+    expect(merged).toEqual(['admins', 'developers', 'legacy-mcp-users']);
+
+    const payload = buildMcpOAuthClientUpdatePayload({
+      name: '  Gemini Web  ',
+      redirectUrisText: 'https://a.example/cb\nhttps://b.example/cb, https://c.example/cb',
+      scopes: ['memories:read', 'projects:read'],
+      projectIds: [],
+      groups: ['legacy-mcp-users'],
+    });
+    expect(payload).toEqual({
+      name: 'Gemini Web',
+      redirectUris: ['https://a.example/cb', 'https://b.example/cb', 'https://c.example/cb'],
+      scopes: ['memories:read', 'projects:read'],
+      allowedProjectIds: null,
+      allowedGroups: ['legacy-mcp-users'],
+    });
   });
 });

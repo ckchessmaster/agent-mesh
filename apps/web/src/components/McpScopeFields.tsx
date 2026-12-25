@@ -40,6 +40,7 @@ export interface McpScopeFieldsProps {
   selectedScopes: ReadonlySet<McpKeyScope>;
   selectedProjectIds: ReadonlySet<string>;
   projects?: ProjectDto[];
+  showScopeCodes?: boolean;
   onApplyPreset: (preset: Exclude<McpKeyPermissionPreset, 'custom'>) => void;
   onToggleScope: (scope: McpKeyScope) => void;
   onToggleProject: (projectId: string) => void;
@@ -51,6 +52,7 @@ export function McpScopeFields({
   selectedScopes,
   selectedProjectIds,
   projects = [],
+  showScopeCodes = false,
   onApplyPreset,
   onToggleScope,
   onToggleProject,
@@ -103,12 +105,24 @@ export function McpScopeFields({
                 type="checkbox"
                 checked={selectedScopes.has(scope)}
                 onChange={() => onToggleScope(scope)}
-                className="accent-[var(--accent)]"
+                className="shrink-0 accent-[var(--accent)]"
               />
-              <span>{SCOPE_LABELS[scope]}</span>
+              <span className="min-w-0 truncate text-[var(--text-primary)]">
+                {SCOPE_LABELS[scope]}
+              </span>
+              {showScopeCodes && (
+                <code className="ml-auto shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                  {scope}
+                </code>
+              )}
             </label>
           ))}
         </div>
+        {selectedScopes.size === 0 && (
+          <p className="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
+            Select at least one capability.
+          </p>
+        )}
       </div>
 
       {projects.length > 0 && (

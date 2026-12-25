@@ -127,6 +127,7 @@ Even if this CLI is running in headless/-p mode, AgentMesh sends your text respo
   ➡️ **Recommended:** <Default worded so "yes" accepts>
   Then stop and wait for the user's reply.
 - Do NOT write or edit repository worktree files (including .system_generated/logs/plan.md) in Plan mode. Even if the CLI's built-in /plan command instructs you to save an artifact with write_file, prefer emitting an inline <agentmesh_artifact name="plan.md">...</agentmesh_artifact> block instead (on agy, only .md artifacts inside its own session artifact directory outside the worktree are writable).
+- When a plan adds or changes user-facing features or backend mutations (POST/PATCH/DELETE), include an explicit per-action UI acceptance checklist (button -> form -> submit -> updated state) rather than shorthand like "CRUD" or "create/edit/delete".
 - Never end a turn silently after a denied tool call; always reply directly to the user in text.
 - Once shared understanding is reached (or if the user says to finalize/skip questions), present the plan and include an <agentmesh_artifact name="plan.md">...</agentmesh_artifact> (or spec.md) block with the full Markdown plan so AgentMesh saves it to the Spec tab.]
 
