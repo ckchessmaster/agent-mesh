@@ -62,3 +62,29 @@ app.kubernetes.io/name: {{ include "agent-mesh.name" . }}
 {{- printf "%s-runner-workspaces" (include "agent-mesh.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "agent-mesh.webCsp" -}}
+{{- $frameSources := list "'self'" -}}
+{{- $issuer := "" -}}
+{{- if and .Values.server .Values.server.config .Values.server.config.oidc .Values.server.config.oidc.issuer -}}
+{{- $issuer = trim .Values.server.config.oidc.issuer -}}
+{{- end -}}
+{{- if $issuer -}}
+{{- $parsed := urlParse $issuer -}}
+{{- if and $parsed.scheme $parsed.host -}}
+{{- $origin := printf "%s://%s" $parsed.scheme $parsed.host -}}
+{{- if not (has $origin $frameSources) -}}
+{{- $frameSources = append $frameSources $origin -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.web .Values.web.csp .Values.web.csp.extraFrameSrc -}}
+{{- range .Values.web.csp.extraFrameSrc -}}
+{{- $src := trim (toString .) -}}
+{{- if and $src (not (has $src $frameSources)) -}}
+{{- $frameSources = append $frameSources $src -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- printf "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https: wss:; frame-src %s; frame-ancestors 'self'; base-uri 'self'; form-action 'self';" (join " " $frameSources) -}}
+{{- end -}}

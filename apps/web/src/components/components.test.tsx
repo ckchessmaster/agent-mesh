@@ -5015,6 +5015,10 @@ describe('update-toast deployment config', () => {
       resolve(process.cwd(), '../../deploy/helm/agent-mesh/templates/configmap-web.yaml'),
       'utf8',
     );
+    const helmHelpers = readFileSync(
+      resolve(process.cwd(), '../../deploy/helm/agent-mesh/templates/_helpers.tpl'),
+      'utf8',
+    );
     const sandboxHtml = readFileSync(resolve(process.cwd(), 'public/artifact-sandbox.html'), 'utf8');
     const sandboxJs = readFileSync(resolve(process.cwd(), 'public/artifact-sandbox.js'), 'utf8');
 
@@ -5022,19 +5026,34 @@ describe('update-toast deployment config', () => {
     expect(sandboxJs).toContain('event.source !== window.parent');
     expect(sandboxJs).toContain('__agentmeshBenchInit');
 
-    for (const conf of [dockerConf, helmConf]) {
-      const indexMatch = conf.match(/location = \/index\.html \{[\s\S]*?\}/);
-      expect(indexMatch?.[0]).toContain("script-src 'self';");
-      expect(indexMatch?.[0]).not.toMatch(/script-src[^;]*unsafe-inline/);
+    const dockerIndexMatch = dockerConf.match(/location = \/index\.html \{[\s\S]*?\n\s*\}/);
+    expect(dockerIndexMatch?.[0]).toContain("script-src 'self';");
+    expect(dockerIndexMatch?.[0]).not.toMatch(/script-src[^;]*unsafe-inline/);
+    expect(dockerConf).toMatch(/location = \/artifact-sandbox\.js \{[\s\S]*?script-src 'self';/);
 
-      const sandboxMatch = conf.match(/location = \/artifact-sandbox\.html \{[\s\S]*?\}/);
+    const webCspHelperStart = helmHelpers.indexOf('{{- define "agent-mesh.webCsp" -}}');
+    expect(webCspHelperStart).toBeGreaterThan(-1);
+    const nextDefine = helmHelpers.indexOf('{{- define ', webCspHelperStart + 1);
+    const webCspHelper =
+      nextDefine === -1
+        ? helmHelpers.slice(webCspHelperStart)
+        : helmHelpers.slice(webCspHelperStart, nextDefine);
+    expect(webCspHelper).toContain("script-src 'self';");
+    expect(webCspHelper).not.toMatch(/script-src[^;]*unsafe-inline/);
+
+    expect(helmConf).toContain('{{- $webCsp := include "agent-mesh.webCsp" . -}}');
+    const helmIndexMatch = helmConf.match(/location = \/index\.html \{[\s\S]*?\n\s*\}/);
+    expect(helmIndexMatch?.[0]).toContain('add_header Content-Security-Policy "{{ $webCsp }}" always;');
+    const helmSandboxJsMatch = helmConf.match(/location = \/artifact-sandbox\.js \{[\s\S]*?\n\s*\}/);
+    expect(helmSandboxJsMatch?.[0]).toContain('add_header Content-Security-Policy "{{ $webCsp }}" always;');
+
+    for (const conf of [dockerConf, helmConf]) {
+      const sandboxMatch = conf.match(/location = \/artifact-sandbox\.html \{[\s\S]*?\n\s*\}/);
       expect(sandboxMatch?.[0]).toContain("script-src 'self' 'unsafe-inline'");
       expect(sandboxMatch?.[0]).toContain("frame-ancestors 'self'");
       expect(sandboxMatch?.[0]).toContain("base-uri 'none'");
       expect(sandboxMatch?.[0]).toContain("form-action 'none'");
       expect(sandboxMatch?.[0]).toContain('no-cache, no-store, must-revalidate');
-
-      expect(conf).toMatch(/location = \/artifact-sandbox\.js \{[\s\S]*?script-src 'self';/);
     }
   });
 });
