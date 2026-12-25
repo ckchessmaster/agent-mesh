@@ -31,9 +31,9 @@ import {
   type McpServerStore,
 } from './mcp-server-store.js';
 import type { McpKeyDto } from '../security/mcp-key-store.js';
-import type { ProviderStore } from '../routing/provider-store.js';
-import type { ShipStore } from '../ship/ship-store.js';
-import type { SecurityStore } from '../security/security-store.js';
+import type { ProviderAccountStore } from '../routing/provider-store.js';
+import type { ShipRunStore } from '../ship/ship-store.js';
+import type { SecurityAuditStore } from '../security/security-audit-store.js';
 import type { RunnerDispatcher } from '../runner/runner-hub.js';
 
 export const INBOUND_MCP_SERVER_NAME = 'agentmesh';
@@ -99,9 +99,9 @@ export interface McpToolDeps {
   sessionStore: SessionStore;
   sessionOrchestrator: SessionOrchestrator;
   mcpServerStore: McpServerStore;
-  providerStore?: ProviderStore;
-  shipStore?: ShipStore;
-  securityStore?: SecurityStore;
+  providerStore?: ProviderAccountStore;
+  shipStore?: ShipRunStore;
+  securityStore?: SecurityAuditStore;
   runnerDispatcher?: RunnerDispatcher;
   publicAppUrl?: string;
 }
@@ -139,6 +139,7 @@ export interface McpToolCallContext {
   logger?: {
     error: (obj: unknown, msg?: string) => void;
     warn?: (obj: unknown, msg?: string) => void;
+    info?: (obj: unknown, msg?: string) => void;
   };
 }
 
@@ -447,7 +448,7 @@ const SecurityFindingListArgsSchema = z.object({
   repoId: z.string().trim().min(1).optional(),
   severity: z.enum(['critical', 'high', 'medium', 'low', 'unknown']).optional(),
   category: z.enum(['vuln', 'secret', 'misconfig']).optional(),
-  status: z.enum(['open', 'resolved', 'suppressed']).optional(),
+  status: z.enum(['open', 'in_progress', 'resolved', 'ignored']).optional(),
   limit: z.number().int().min(1).max(200).optional(),
 });
 
@@ -523,7 +524,7 @@ async function assertRepoAllowed(
   ctx: McpToolCallContext,
   repoId: string,
 ): Promise<{ id: string; name: string; slug: string; cloneUrl: string; defaultBranch: string }> {
-  const repo = await ctx.deps.repoStore.get(repoId);
+  const repo = await ctx.deps.repoStore.getById(repoId);
   if (!repo) {
     throw new McpToolError('not_found', `Repo "${repoId}" not found.`);
   }
@@ -1229,7 +1230,7 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
           prUrl: latestShip?.prUrl ?? null,
           shipStatus: latestShip?.status ?? null,
           initialPrompt: firstUser?.content ?? null,
-          lastError: latestShip?.error ?? null,
+          lastError: latestShip?.lastError ?? null,
         },
       };
     },
@@ -1272,7 +1273,7 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
         prUrl: latestShip?.prUrl ?? null,
         shipStatus: latestShip?.status ?? null,
         consecutiveFailures: session.consecutiveFailures ?? 0,
-        lastError: latestShip?.error ?? null,
+        lastError: latestShip?.lastError ?? null,
       };
     },
   },
@@ -1305,7 +1306,7 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
         throw new McpToolError('validation_error', '/ship slash commands are not allowed in session_create_grill.');
       }
 
-      const project = await ctx.deps.projectStore.get(args.projectId);
+      const project = await ctx.deps.projectStore.getById(args.projectId);
       if (!project) {
         throw new McpToolError('not_found', `Project "${args.projectId}" not found.`);
       }
@@ -1341,14 +1342,17 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
           memoryEnabled: args.memoryEnabled ?? true,
           homelabContextEnabled: args.homelabContextEnabled ?? false,
           shipPolicy: { mode: 'pr_only' },
+          ...(args.routingOverride ? { routingOverride: args.routingOverride } : {}),
+          ...(attachedArtifactIds.length > 0
+            ? { projectContextSelection: { artifactIds: attachedArtifactIds } }
+            : {}),
         });
 
         let initialDispatch: 'dispatched' | 'failed' = 'dispatched';
         let dispatchError: string | null = null;
         try {
-          await ctx.deps.sessionOrchestrator.sendMessage(created.id, args.prompt, {
-            ...(attachedArtifactIds.length > 0 ? { attachmentIds: attachedArtifactIds } : {}),
-            ...(args.routingOverride ? { routingOverride: args.routingOverride } : {}),
+          await ctx.deps.sessionOrchestrator.sendMessage(created.session.id, {
+            content: args.prompt,
           });
         } catch (err) {
           initialDispatch = 'failed';
@@ -1357,8 +1361,8 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
 
         const maps = await loadNameLookupMaps(ctx);
         return {
-          session: created,
-          ...enrichSessionFields(ctx, created, maps),
+          session: created.session,
+          ...enrichSessionFields(ctx, created.session, maps),
           attachedArtifactIds,
           initialDispatch,
           ...(dispatchError ? { dispatchError } : {}),
@@ -1593,7 +1597,7 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
     async execute(rawArgs, ctx) {
       const args = parseArgs(MemoryUpsertArgsSchema, rawArgs);
       if (args.id) {
-        const existing = await ctx.deps.memoryStore.get(args.id);
+        const existing = await ctx.deps.memoryStore.getById(args.id);
         if (!existing) {
           throw new McpToolError('not_found', `Memory "${args.id}" not found.`);
         }
@@ -1607,7 +1611,7 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
           ...(args.category !== undefined ? { category: args.category } : {}),
           ...(args.tags !== undefined ? { tags: args.tags } : {}),
         });
-        ctx.logger?.info(
+        ctx.logger?.info?.(
           {
             event: 'mcp_memory_upsert',
             action: 'updated',
@@ -1637,7 +1641,7 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
         source: 'agent',
         pinned: false,
       });
-      ctx.logger?.info(
+      ctx.logger?.info?.(
         {
           event: 'mcp_memory_upsert',
           action: 'created',
@@ -1664,7 +1668,7 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
           repoId: { type: 'string' },
           severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'unknown'] },
           category: { type: 'string', enum: ['vuln', 'secret', 'misconfig'] },
-          status: { type: 'string', enum: ['open', 'resolved', 'suppressed'], default: 'open' },
+          status: { type: 'string', enum: ['open', 'in_progress', 'resolved', 'ignored'], default: 'open' },
           limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
         },
         additionalProperties: false,
@@ -1678,15 +1682,26 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
       if (args.projectId) {
         assertProjectAllowed(ctx.key, args.projectId);
       }
-      const findings = await ctx.deps.securityStore.listFindings({
-        ...(args.projectId ? { projectId: args.projectId } : {}),
-        ...(args.repoId ? { repoId: args.repoId } : {}),
-        ...(args.severity ? { severity: args.severity } : {}),
-        ...(args.category ? { category: args.category } : {}),
-        status: args.status ?? 'open',
-      });
+      // The audit store is per-project, so resolve the target projects from
+      // the key's allowlist and fan out (bounded by the requested limit).
+      const targetProjectIds = args.projectId
+        ? [args.projectId]
+        : ctx.key.allowedProjectIds === null
+          ? (await ctx.deps.projectStore.list()).map((p) => p.id)
+          : ctx.key.allowedProjectIds;
+      const findingsByProject = await Promise.all(
+        targetProjectIds.map((projectId) =>
+          ctx.deps.securityStore!.listFindingsByProject(projectId, {
+            ...(args.repoId ? { repoId: args.repoId } : {}),
+            ...(args.severity ? { severity: args.severity } : {}),
+            ...(args.category ? { category: args.category } : {}),
+            status: args.status ?? 'open',
+          }),
+        ),
+      );
+      const findings = findingsByProject.flat();
       const visible = findings
-        .filter((f) => canAccessProject(ctx.key, f.projectId))
+        .filter((f) => isProjectResourceAllowed(ctx.key, f.projectId))
         .slice(0, args.limit ?? 50);
       const maps = await loadNameLookupMaps(ctx);
       return {

@@ -3548,7 +3548,7 @@ export class RunnerDaemon {
       maxDepth: message.maxDepth,
       maxEntries: message.maxEntries,
     });
-    this.send({
+    this.wsClient.send({
       type: 'repo_list_files_result',
       requestId: message.requestId,
       ...result,
@@ -3569,7 +3569,7 @@ export class RunnerDaemon {
       endLine: message.endLine,
       maxBytes: message.maxBytes,
     });
-    this.send({
+    this.wsClient.send({
       type: 'repo_read_file_result',
       requestId: message.requestId,
       ...result,
