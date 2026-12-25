@@ -159,6 +159,50 @@ describe('MCP server routes', () => {
     await app.close();
   });
 
+  it('lists servers across all projects with ?all=true and defaults to global-only', async () => {
+    const app = makeApp();
+    await app.inject({
+      method: 'POST',
+      url: '/api/mcp-servers',
+      payload: {
+        scope: 'global',
+        name: 'g-deleg',
+        transport: 'http',
+        url: 'https://mcp.example.com/global',
+        allowDelegation: true,
+        delegatedAllowedTools: [{ name: 'ping', access: 'read' }],
+      },
+    });
+    await app.inject({
+      method: 'POST',
+      url: '/api/mcp-servers',
+      payload: {
+        scope: 'project',
+        projectId: 'proj-7',
+        name: 'p-deleg',
+        transport: 'http',
+        url: 'https://mcp.example.com/project',
+        allowDelegation: true,
+        delegatedAllowedTools: [{ name: 'ping', access: 'read' }],
+      },
+    });
+
+    // Default (no query params) stays global-only for backwards compatibility.
+    const def = await app.inject({ method: 'GET', url: '/api/mcp-servers' });
+    expect(def.statusCode).toBe(200);
+    expect(def.json().servers.map((s: { name: string }) => s.name)).toEqual(['g-deleg']);
+
+    // ?all=true exposes project-scoped servers for admin delegation pickers.
+    const all = await app.inject({ method: 'GET', url: '/api/mcp-servers?all=true' });
+    expect(all.statusCode).toBe(200);
+    expect(all.json().servers.map((s: { name: string }) => s.name).sort()).toEqual([
+      'g-deleg',
+      'p-deleg',
+    ]);
+
+    await app.close();
+  });
+
   it('runs the test-connection RPC through the runner hub', async () => {
     const app = makeApp({
       testMcpServer: vi.fn(async () => ({

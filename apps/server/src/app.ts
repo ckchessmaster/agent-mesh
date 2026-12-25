@@ -173,6 +173,7 @@ import {
   type McpServerStore,
 } from './mcp/mcp-server-store.js';
 import { registerMcpServerRoutes } from './routes/mcp-servers.js';
+import { DelegatedMcpClient } from './mcp/delegated-mcp-client.js';
 import {
   DrizzleMcpKeyStore,
   InMemoryMcpKeyStore,
@@ -220,6 +221,7 @@ export interface AppContext {
   customSkillStore: CustomSkillStore;
   skillPackageStore: SkillPackageStore;
   mcpServerStore: McpServerStore;
+  delegatedMcpClient: DelegatedMcpClient;
   memoryStore: MemoryStore;
   benchmarkStore: BenchmarkStore;
   benchmarkEventBus: BenchmarkEventBus;
@@ -728,6 +730,16 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     });
   securityServiceRef = securityService;
 
+  // Delegated MCP proxy client. Created before `ctx` so tests and admin routes
+  // can share (and invalidate) the same per-replica instance.
+  const delegatedMcpClient = new DelegatedMcpClient({
+    mcpServerStore,
+    discoveryTimeoutMs: config.mcpDelegatedDiscoveryTimeoutMs,
+    callTimeoutMs: config.mcpDelegatedCallTimeoutMs,
+    maxResponseBytes: config.mcpDelegatedMaxResponseBytes,
+    cacheTtlMs: config.mcpDelegatedCacheTtlMs,
+  });
+
   const ctx: AppContext = {
     config,
     db: deps.db,
@@ -763,6 +775,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     customSkillStore,
     skillPackageStore,
     mcpServerStore,
+    delegatedMcpClient,
     memoryStore,
     benchmarkStore,
     benchmarkEventBus,
@@ -910,6 +923,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     sessionStore,
     sessionOrchestrator,
     mcpServerStore,
+    delegatedMcpClient,
     providerStore,
     shipStore,
     securityStore,
@@ -1004,6 +1018,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   registerMcpServerRoutes(app, {
     mcpServerStore,
     runnerHub,
+    delegatedMcpClient,
   });
 
   // Register downstream feature plugins cleanly

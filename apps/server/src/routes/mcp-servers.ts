@@ -1,9 +1,9 @@
 import {
   CreateMcpServerInputSchema,
+  DiscoverMcpServerToolsResponseSchema,
   TestMcpServerRequestSchema,
   TestMcpServerResultSchema,
   UpdateMcpServerInputSchema,
-  type TestMcpServerResult,
 } from '@agentmesh/shared';
 import type { FastifyInstance } from 'fastify';
 import {
@@ -16,10 +16,12 @@ import {
   McpServerError,
   type McpServerStore,
 } from '../mcp/mcp-server-store.js';
+import type { DelegatedMcpClient } from '../mcp/delegated-mcp-client.js';
 
 export interface McpServerRoutesDeps {
   mcpServerStore?: McpServerStore;
   runnerHub?: RunnerHub;
+  delegatedMcpClient?: DelegatedMcpClient;
   /** Default probe budget for the runner-side "Test connection" RPC. */
   mcpTestTimeoutMs?: number;
 }
@@ -27,15 +29,24 @@ export interface McpServerRoutesDeps {
 const DEFAULT_TEST_TIMEOUT_MS = 20_000;
 
 export function registerMcpServerRoutes(app: FastifyInstance, deps: McpServerRoutesDeps): void {
-  app.get<{ Querystring: { projectId?: string } }>('/api/mcp-servers', async (request) => {
+  app.get<{ Querystring: { projectId?: string; all?: string } }>('/api/mcp-servers', async (request) => {
     if (!deps.mcpServerStore) {
       return { servers: [] };
     }
+    // `?all=true` lists servers across every project (global + all projects).
+    // Used by admin surfaces (MCP Keys / OAuth Clients delegation pickers) that
+    // must see project-scoped delegated servers, not just global ones.
+    // Default (no params) stays global-only for backwards compatibility.
+    const listAll = request.query.all?.trim().toLowerCase() === 'true';
     const rawProjectId = request.query.projectId?.trim();
-    const servers = await deps.mcpServerStore.list({
-      projectId: rawProjectId || null,
-      includeGlobal: true,
-    });
+    const servers = await deps.mcpServerStore.list(
+      listAll
+        ? {}
+        : {
+            projectId: rawProjectId || null,
+            includeGlobal: true,
+          },
+    );
     return { servers };
   });
 
@@ -68,6 +79,7 @@ export function registerMcpServerRoutes(app: FastifyInstance, deps: McpServerRou
       if (!server) {
         return reply.code(404).send({ error: 'mcp_server_not_found', message: 'MCP server not found' });
       }
+      deps.delegatedMcpClient?.invalidate(request.params.id);
       return { server };
     } catch (err) {
       if (err instanceof McpServerConflictError) {
@@ -88,6 +100,7 @@ export function registerMcpServerRoutes(app: FastifyInstance, deps: McpServerRou
     if (!deleted) {
       return reply.code(404).send({ error: 'mcp_server_not_found', message: 'MCP server not found' });
     }
+    deps.delegatedMcpClient?.invalidate(request.params.id);
     return { deleted: true };
   });
 
@@ -133,6 +146,36 @@ export function registerMcpServerRoutes(app: FastifyInstance, deps: McpServerRou
         }
         throw err;
       }
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/mcp-servers/:id/discover-tools',
+    async (request, reply) => {
+      if (!deps.mcpServerStore) {
+        return reply
+          .code(501)
+          .send({ error: 'mcp_servers_unavailable', message: 'MCP server store is not configured' });
+      }
+      if (!deps.delegatedMcpClient) {
+        return reply
+          .code(501)
+          .send({ error: 'delegation_unavailable', message: 'Delegated MCP client is not configured' });
+      }
+      const existing = await deps.mcpServerStore.getById(request.params.id);
+      if (!existing) {
+        return reply.code(404).send({ error: 'mcp_server_not_found', message: 'MCP server not found' });
+      }
+      if (existing.transport !== 'http') {
+        return reply.code(400).send({
+          error: 'unsupported_transport',
+          message: 'Tool discovery for delegation is only supported for Streamable HTTP (http) MCP servers.',
+        });
+      }
+      const result = await deps.delegatedMcpClient.discoverTools(request.params.id, {
+        forceRefresh: true,
+      });
+      return DiscoverMcpServerToolsResponseSchema.parse(result);
     },
   );
 }

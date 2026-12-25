@@ -49,6 +49,10 @@ import {
   buildMcpOAuthClientUpdatePayload,
   mergeAuthentikGroupNames,
 } from './McpOAuthClientsPanel';
+import {
+  DelegatedMcpAccessFields,
+  normalizeDelegatedToolAllowlistForSubmit,
+} from './DelegatedMcpAccessFields';
 import { McpScopeFields } from './McpScopeFields';
 import { McpServerModal } from './McpServerModal';
 import { SkillsAndMcpView } from './SkillsAndMcpView';
@@ -5169,6 +5173,9 @@ describe('MCP servers UI', () => {
     url: null,
     enabled: true,
     allowInPlanMode: false,
+    allowDelegation: false,
+    delegatedAllowedTools: [],
+    delegatedToolPrefix: null,
     env: [
       {
         id: 'env-1',
@@ -5335,6 +5342,53 @@ describe('MCP servers UI', () => {
     expect(html).toContain('OAuth Clients (Authentik)');
     expect(html).toContain('New OAuth Client');
     expect(html).toContain('Refresh');
+  });
+
+  it('renders DelegatedMcpAccessFields with scope badges for global and project servers', () => {
+    const delegatableGlobal: McpServerDto = {
+      ...globalServer,
+      transport: 'http',
+      command: null,
+      args: [],
+      url: 'https://mcp.example.com/mcp',
+      allowDelegation: true,
+      delegatedAllowedTools: [
+        { name: 'list_hosts', access: 'read' },
+        { name: 'reboot_host', access: 'write' },
+      ],
+    };
+    const delegatableProject: McpServerDto = {
+      ...delegatableGlobal,
+      id: 'srv-deleg-project',
+      scope: 'project',
+      projectId: mcpProject.id,
+      name: 'homelab-project',
+    };
+    const html = renderToStaticMarkup(
+      <DelegatedMcpAccessFields
+        servers={[delegatableGlobal, delegatableProject, globalServer]}
+        selectedServerIds={new Set([delegatableGlobal.id])}
+        toolAllowlist={{ [delegatableGlobal.id]: ['list_hosts'] }}
+        onToggleServer={() => {}}
+        onToggleRestrictTools={() => {}}
+        onToggleTool={() => {}}
+      />,
+    );
+    // Both scopes are visible and labeled so project-scoped delegated servers
+    // are not invisible in key/OAuth grant UIs.
+    expect(html).toContain('github-mcp');
+    expect(html).toContain('homelab-project');
+    expect(html).toContain('>global<');
+    expect(html).toContain('>project<');
+    // Non-delegatable servers stay filtered out (one "(N tools)" label each).
+    expect((html.match(/\d+ tools?\)/g) ?? []).length).toBe(2);
+
+    expect(
+      normalizeDelegatedToolAllowlistForSubmit(new Set([delegatableGlobal.id]), {
+        [delegatableGlobal.id]: ['list_hosts'],
+        'srv-unselected': ['x'],
+      }),
+    ).toEqual({ [delegatableGlobal.id]: ['list_hosts'] });
   });
 
   it('renders McpScopeFields with presets, scope codes when enabled, and project allowlist', () => {

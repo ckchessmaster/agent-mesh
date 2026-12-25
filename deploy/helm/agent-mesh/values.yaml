@@ -87,6 +87,10 @@ server:
       # Canonical public resource URL advertised in RFC 9728 metadata & WWW-Authenticate.
       # Defaults to https://<mcpIngress.host>/mcp when mcpIngress.enabled=true.
       publicResourceUrl: ""
+      delegatedDiscoveryTimeoutMs: 10000
+      delegatedCallTimeoutMs: 30000
+      delegatedMaxResponseBytes: 2097152
+      delegatedCacheTtlMs: 300000
     authentik:
       # Authentik base URL (e.g. "https://authentik.chriskingdon.com") for on-the-fly OAuth MCP client provisioning.
       # Requires optional secret AUTHENTIK_API_TOKEN inside secrets.existingSecret.

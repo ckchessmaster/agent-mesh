@@ -33,6 +33,8 @@ import type {
   ContextBreakdown,
   CustomSkillModeHint,
   CustomSkillTriggerMode,
+  DelegatedAllowedTool,
+  DelegatedToolAllowlist,
   HarnessType,
   InferenceConfig,
   AgenticConfig,
@@ -296,6 +298,12 @@ export const mcpServers = pgTable(
     url: text('url'),
     enabled: boolean('enabled').notNull().default(true),
     allowInPlanMode: boolean('allow_in_plan_mode').notNull().default(false),
+    allowDelegation: boolean('allow_delegation').notNull().default(false),
+    delegatedAllowedTools: jsonb('delegated_allowed_tools')
+      .$type<DelegatedAllowedTool[]>()
+      .notNull()
+      .default([]),
+    delegatedToolPrefix: text('delegated_tool_prefix'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -305,6 +313,9 @@ export const mcpServers = pgTable(
     uniqueIndex('uq_mcp_servers_project_name')
       .on(table.projectId, table.name)
       .where(eq(table.scope, 'project')),
+    uniqueIndex('uq_mcp_servers_delegated_tool_prefix')
+      .on(table.delegatedToolPrefix)
+      .where(sql`${table.delegatedToolPrefix} IS NOT NULL`),
   ],
 );
 
@@ -572,6 +583,11 @@ export const mcpKeys = pgTable(
     enabled: boolean('enabled').notNull().default(true),
     scopes: jsonb('scopes').$type<McpKeyScope[]>().notNull(),
     allowedProjectIds: jsonb('allowed_project_ids').$type<string[] | null>(),
+    allowedDelegatedServerIds: jsonb('allowed_delegated_server_ids')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    delegatedToolAllowlist: jsonb('delegated_tool_allowlist').$type<DelegatedToolAllowlist | null>(),
     expiresAt: timestamp('expires_at', { withTimezone: true }),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
@@ -599,6 +615,11 @@ export const mcpOAuthClients = pgTable(
     enabled: boolean('enabled').notNull().default(true),
     scopes: jsonb('scopes').$type<McpKeyScope[]>().notNull(),
     allowedProjectIds: jsonb('allowed_project_ids').$type<string[] | null>(),
+    allowedDelegatedServerIds: jsonb('allowed_delegated_server_ids')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    delegatedToolAllowlist: jsonb('delegated_tool_allowlist').$type<DelegatedToolAllowlist | null>(),
     allowedGroups: jsonb('allowed_groups').$type<string[] | null>(),
     groupScopeOverrides: jsonb('group_scope_overrides').$type<Record<string, McpKeyScope[]> | null>(),
     expiresAt: timestamp('expires_at', { withTimezone: true }),

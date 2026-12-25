@@ -2,10 +2,13 @@ import { useState } from 'react';
 import {
   RESERVED_MCP_SERVER_NAMES,
   validateMcpServerName,
+  type DelegatedAllowedTool,
+  type DelegatedToolAccess,
+  type DiscoveredMcpServerTool,
   type McpServerEntryDto,
   type McpTransport,
 } from '@agentmesh/shared';
-import { Eye, EyeOff, Loader2, Plus, Puzzle, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Eye, EyeOff, Loader2, Plus, Puzzle, Search, Trash2, X } from 'lucide-react';
 import { apiClient } from '../api/client';
 import type { McpServerDto, ProjectDto } from '../api/types';
 
@@ -41,6 +44,9 @@ interface ServerFormState {
   url: string;
   enabled: boolean;
   allowInPlanMode: boolean;
+  allowDelegation: boolean;
+  delegatedToolPrefix: string;
+  delegatedAllowedTools: DelegatedAllowedTool[];
   envRows: EntryRow[];
   headerRows: EntryRow[];
 }
@@ -82,6 +88,9 @@ function buildInitialState(
       url: editing.url ?? '',
       enabled: editing.enabled,
       allowInPlanMode: editing.allowInPlanMode,
+      allowDelegation: editing.allowDelegation ?? false,
+      delegatedToolPrefix: editing.delegatedToolPrefix ?? '',
+      delegatedAllowedTools: (editing.delegatedAllowedTools ?? []).map((t) => ({ ...t })),
       envRows: (editing.env ?? []).map(entryToRow),
       headerRows: (editing.headers ?? []).map(entryToRow),
     };
@@ -98,6 +107,9 @@ function buildInitialState(
     url: '',
     enabled: true,
     allowInPlanMode: false,
+    allowDelegation: false,
+    delegatedToolPrefix: '',
+    delegatedAllowedTools: [],
     envRows: [],
     headerRows: [],
   };
@@ -182,9 +194,56 @@ export function McpServerModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [revealedRows, setRevealedRows] = useState<Set<string>>(new Set());
+  const [discovering, setDiscovering] = useState(false);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [discoveredTools, setDiscoveredTools] = useState<DiscoveredMcpServerTool[] | null>(null);
 
   const isRemote = form.transport !== 'stdio';
+  const isStreamableHttp = form.transport === 'http';
   const nameError = validateName(form.name);
+
+  const handleDiscoverTools = async () => {
+    if (!editing || !isStreamableHttp) return;
+    setDiscovering(true);
+    setDiscoverError(null);
+    try {
+      const result = await apiClient.discoverMcpServerTools(editing.id);
+      if (!result.ok) {
+        setDiscoverError(result.error || 'Failed to discover upstream tools.');
+        return;
+      }
+      setDiscoveredTools(result.tools);
+    } catch (err) {
+      setDiscoverError(err instanceof Error ? err.message : 'Failed to discover upstream tools.');
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const toggleDelegatedTool = (toolName: string) => {
+    setForm((prev) => {
+      const exists = prev.delegatedAllowedTools.some((t) => t.name === toolName);
+      if (exists) {
+        return {
+          ...prev,
+          delegatedAllowedTools: prev.delegatedAllowedTools.filter((t) => t.name !== toolName),
+        };
+      }
+      return {
+        ...prev,
+        delegatedAllowedTools: [...prev.delegatedAllowedTools, { name: toolName, access: 'write' }],
+      };
+    });
+  };
+
+  const setDelegatedToolAccess = (toolName: string, access: DelegatedToolAccess) => {
+    setForm((prev) => ({
+      ...prev,
+      delegatedAllowedTools: prev.delegatedAllowedTools.map((t) =>
+        t.name === toolName ? { ...t, access } : t,
+      ),
+    }));
+  };
 
   const patch = (partial: Partial<ServerFormState>) => {
     setForm((prev) => ({ ...prev, ...partial }));
@@ -268,6 +327,17 @@ export function McpServerModal({
           url: isRemote ? form.url.trim() : null,
           enabled: form.enabled,
           allowInPlanMode: form.allowInPlanMode,
+          ...(isStreamableHttp
+            ? {
+                allowDelegation: form.allowDelegation,
+                delegatedToolPrefix: form.delegatedToolPrefix.trim() || null,
+                delegatedAllowedTools: form.delegatedAllowedTools,
+              }
+            : {
+                allowDelegation: false,
+                delegatedToolPrefix: null,
+                delegatedAllowedTools: [],
+              }),
           ...(isRemote ? { headers: headerEntries } : { env: envEntries }),
         });
         onSaved(server);
@@ -288,6 +358,13 @@ export function McpServerModal({
             }),
         enabled: form.enabled,
         allowInPlanMode: form.allowInPlanMode,
+        ...(isStreamableHttp
+          ? {
+              allowDelegation: form.allowDelegation,
+              delegatedToolPrefix: form.delegatedToolPrefix.trim() || null,
+              delegatedAllowedTools: form.delegatedAllowedTools,
+            }
+          : {}),
       });
       onSaved(server);
     } catch (err) {
@@ -609,6 +686,180 @@ export function McpServerModal({
             <span className="text-[10px] text-[var(--text-muted)]">
               Plan Mode is read-only; off by default so executing servers stay out of planning turns.
             </span>
+          </div>
+
+          <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-[var(--text-primary)]">Delegation (via /mcp)</span>
+              {!isStreamableHttp && (
+                <span className="text-[10px] text-[var(--text-muted)]">
+                  Only supported for Streamable HTTP (http) servers.
+                </span>
+              )}
+            </div>
+
+            {isStreamableHttp && (
+              <>
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="inline-flex cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={form.allowDelegation}
+                      onChange={(e) => patch({ allowDelegation: e.target.checked })}
+                      className="h-4 w-4 rounded border-[var(--border-strong)] accent-indigo-600"
+                    />
+                    <span className="text-[var(--text-primary)]">Allow delegation</span>
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <span className="text-[var(--text-secondary)]">Tool prefix</span>
+                    <input
+                      type="text"
+                      value={form.delegatedToolPrefix}
+                      onChange={(e) => patch({ delegatedToolPrefix: e.target.value })}
+                      placeholder="optional slug"
+                      className="w-36 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleDiscoverTools()}
+                    disabled={!isEditing || discovering}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                  >
+                    {discovering ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Search className="h-3.5 w-3.5" />
+                    )}
+                    Discover tools
+                  </button>
+                  {!isEditing && (
+                    <span className="text-[10px] text-[var(--text-muted)]">
+                      Save the server first to discover tools from the API server pod.
+                    </span>
+                  )}
+                </div>
+
+                {discoverError && (
+                  <div className="rounded-lg border border-rose-600/35 bg-rose-500/10 p-2 text-[11px] text-rose-700 dark:text-rose-400">
+                    {discoverError}
+                  </div>
+                )}
+
+                {(() => {
+                  const allowedByName = new Map(
+                    form.delegatedAllowedTools.map((t) => [t.name, t] as const),
+                  );
+                  const discoveredSet = new Set((discoveredTools ?? []).map((t) => t.name));
+                  const staleTools =
+                    discoveredTools !== null
+                      ? form.delegatedAllowedTools.filter((t) => !discoveredSet.has(t.name))
+                      : [];
+                  const rowsToRender: Array<{
+                    name: string;
+                    description: string;
+                    stale: boolean;
+                  }> = [
+                    ...staleTools.map((t) => ({
+                      name: t.name,
+                      description: 'Not returned by latest discovery.',
+                      stale: true,
+                    })),
+                    ...(discoveredTools !== null
+                      ? discoveredTools.map((t) => ({
+                          name: t.name,
+                          description: t.description,
+                          stale: false,
+                        }))
+                      : form.delegatedAllowedTools.map((t) => ({
+                          name: t.name,
+                          description: '',
+                          stale: false,
+                        }))),
+                  ];
+
+                  if (rowsToRender.length === 0) {
+                    return (
+                      <p className="text-[10px] text-[var(--text-muted)]">
+                        No tools allowlisted yet. Discover tools to select which upstream tools may
+                        be delegated.
+                      </p>
+                    );
+                  }
+
+                  return (
+                    <div className="max-h-56 space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
+                      {rowsToRender.map((row) => {
+                        const allowed = allowedByName.get(row.name);
+                        const checked = Boolean(allowed);
+                        return (
+                          <div
+                            key={row.name}
+                            className="flex items-start justify-between gap-2 rounded-md border border-[var(--border-subtle)] px-2 py-1.5"
+                          >
+                            <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleDelegatedTool(row.name)}
+                                className="mt-0.5 shrink-0 accent-indigo-600"
+                              />
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="truncate font-mono text-[11px] font-medium text-[var(--text-primary)]">
+                                    {row.name}
+                                  </span>
+                                  {row.stale && (
+                                    <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-700 dark:text-amber-400">
+                                      <AlertTriangle className="h-2.5 w-2.5" />
+                                      Stale
+                                    </span>
+                                  )}
+                                </div>
+                                {row.description && (
+                                  <p className="line-clamp-1 text-[10px] text-[var(--text-muted)]">
+                                    {row.description}
+                                  </p>
+                                )}
+                              </div>
+                            </label>
+                            {checked && allowed && (
+                              <div className="flex shrink-0 overflow-hidden rounded border border-[var(--border-strong)] text-[10px] font-medium">
+                                <button
+                                  type="button"
+                                  onClick={() => setDelegatedToolAccess(row.name, 'read')}
+                                  className={`px-1.5 py-0.5 ${
+                                    allowed.access === 'read'
+                                      ? 'bg-emerald-600 text-white'
+                                      : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
+                                  }`}
+                                >
+                                  read
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDelegatedToolAccess(row.name, 'write')}
+                                  className={`px-1.5 py-0.5 ${
+                                    allowed.access === 'write'
+                                      ? 'bg-amber-600 text-white'
+                                      : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
+                                  }`}
+                                >
+                                  write
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+              </>
+            )}
           </div>
 
           <div className="flex items-center justify-end gap-2 pt-2">

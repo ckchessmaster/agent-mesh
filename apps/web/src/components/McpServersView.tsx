@@ -290,6 +290,12 @@ export function McpServersView({
                           Plan Mode: off
                         </span>
                       )}
+                      {server.allowDelegation && (
+                        <span className="rounded-md border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-400">
+                          Delegated: {(server.delegatedAllowedTools ?? []).length}{' '}
+                          {(server.delegatedAllowedTools ?? []).length === 1 ? 'tool' : 'tools'}
+                        </span>
+                      )}
                     </div>
                     {server.description && (
                       <p className="mt-1 text-[11px] text-[var(--text-secondary)]">

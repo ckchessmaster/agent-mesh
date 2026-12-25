@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   MCP_KEY_PREFIX,
   McpKeyScopeSchema,
+  type DelegatedToolAllowlist,
   type McpKey,
   type McpKeyScope,
 } from '@agentmesh/shared';
@@ -45,6 +46,10 @@ export interface CreateMcpKeyOptions {
   enabled?: boolean;
   /** `null` / `[]` = all projects; otherwise a project allowlist. */
   allowedProjectIds?: readonly string[] | null;
+  /** Fail-closed list of delegated MCP server IDs (defaults to `[]`). */
+  allowedDelegatedServerIds?: readonly string[];
+  /** Optional per-server tool allowlist; omitted key = all server tools, `[]` = none. */
+  delegatedToolAllowlist?: DelegatedToolAllowlist | null;
   expiresAt?: Date | null;
 }
 
@@ -54,6 +59,8 @@ export interface UpdateMcpKeyOptions {
   /** Non-empty subset of scopes; replaces the stored set wholesale. */
   scopes?: readonly string[];
   allowedProjectIds?: readonly string[] | null;
+  allowedDelegatedServerIds?: readonly string[];
+  delegatedToolAllowlist?: DelegatedToolAllowlist | null;
   expiresAt?: Date | null;
   /** One-way revoke: sets `revokedAt`. Revoked keys never authenticate again. */
   revoked?: boolean;
@@ -114,6 +121,47 @@ function normalizeProjectList(values: readonly string[] | null | undefined): str
   return normalized.length > 0 ? normalized : null;
 }
 
+/** Fail-closed list of delegated server IDs (`undefined` / empty -> `[]`). */
+function normalizeDelegatedServerIds(values: readonly string[] | undefined): string[] {
+  if (!values || values.length === 0) return [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const value of values) {
+    const trimmed = value.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      normalized.push(trimmed);
+    }
+  }
+  return normalized;
+}
+
+/**
+ * Normalizes a per-server tool allowlist map. Preserves explicit empty arrays
+ * (`[]` means zero tools allowed for that server) while omitting `null`/`undefined`.
+ */
+function normalizeDelegatedToolAllowlist(
+  allowlist: DelegatedToolAllowlist | null | undefined,
+): DelegatedToolAllowlist | null {
+  if (allowlist === undefined || allowlist === null) return null;
+  const result: DelegatedToolAllowlist = {};
+  for (const [serverId, tools] of Object.entries(allowlist)) {
+    const trimmedId = serverId.trim();
+    if (!trimmedId) continue;
+    const seen = new Set<string>();
+    const normalized: string[] = [];
+    for (const tool of tools) {
+      const trimmedTool = tool.trim();
+      if (trimmedTool && !seen.has(trimmedTool)) {
+        seen.add(trimmedTool);
+        normalized.push(trimmedTool);
+      }
+    }
+    result[trimmedId] = normalized;
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
 function hashMcpKey(rawKey: string): string {
   return createHash('sha256').update(rawKey, 'utf8').digest('hex');
 }
@@ -139,6 +187,8 @@ function rowToDto(row: McpKeyRow): McpKeyDto {
     enabled: row.enabled,
     scopes: row.scopes ?? [],
     allowedProjectIds: row.allowedProjectIds ?? null,
+    allowedDelegatedServerIds: row.allowedDelegatedServerIds ?? [],
+    delegatedToolAllowlist: row.delegatedToolAllowlist ?? null,
     expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null,
     lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : null,
     revokedAt: row.revokedAt ? row.revokedAt.toISOString() : null,
@@ -197,6 +247,8 @@ export class DrizzleMcpKeyStore implements McpKeyStore {
           enabled: options.enabled ?? true,
           scopes,
           allowedProjectIds: normalizeProjectList(options.allowedProjectIds),
+          allowedDelegatedServerIds: normalizeDelegatedServerIds(options.allowedDelegatedServerIds),
+          delegatedToolAllowlist: normalizeDelegatedToolAllowlist(options.delegatedToolAllowlist),
           expiresAt: options.expiresAt ?? null,
           lastUsedAt: null,
           revokedAt: null,
@@ -232,6 +284,16 @@ export class DrizzleMcpKeyStore implements McpKeyStore {
     }
     if (options.allowedProjectIds !== undefined) {
       patch.allowedProjectIds = normalizeProjectList(options.allowedProjectIds);
+    }
+    if (options.allowedDelegatedServerIds !== undefined) {
+      patch.allowedDelegatedServerIds = normalizeDelegatedServerIds(
+        options.allowedDelegatedServerIds,
+      );
+    }
+    if (options.delegatedToolAllowlist !== undefined) {
+      patch.delegatedToolAllowlist = normalizeDelegatedToolAllowlist(
+        options.delegatedToolAllowlist,
+      );
     }
     if (options.expiresAt !== undefined) {
       patch.expiresAt = options.expiresAt;
@@ -326,6 +388,8 @@ export class InMemoryMcpKeyStore implements McpKeyStore {
       enabled: options.enabled ?? true,
       scopes,
       allowedProjectIds: normalizeProjectList(options.allowedProjectIds),
+      allowedDelegatedServerIds: normalizeDelegatedServerIds(options.allowedDelegatedServerIds),
+      delegatedToolAllowlist: normalizeDelegatedToolAllowlist(options.delegatedToolAllowlist),
       expiresAt: options.expiresAt ?? null,
       lastUsedAt: null,
       revokedAt: null,
@@ -356,6 +420,16 @@ export class InMemoryMcpKeyStore implements McpKeyStore {
     }
     if (options.allowedProjectIds !== undefined) {
       existing.allowedProjectIds = normalizeProjectList(options.allowedProjectIds);
+    }
+    if (options.allowedDelegatedServerIds !== undefined) {
+      existing.allowedDelegatedServerIds = normalizeDelegatedServerIds(
+        options.allowedDelegatedServerIds,
+      );
+    }
+    if (options.delegatedToolAllowlist !== undefined) {
+      existing.delegatedToolAllowlist = normalizeDelegatedToolAllowlist(
+        options.delegatedToolAllowlist,
+      );
     }
     if (options.expiresAt !== undefined) {
       existing.expiresAt = options.expiresAt;

@@ -1105,9 +1105,18 @@ export class ApiClient {
   /**
    * Lists MCP servers. With `projectId`, returns global servers plus that
    * project's servers (project entries override globals by name at dispatch).
+   * With `{ all: true }`, returns servers from every project (global + all
+   * projects) — used by admin delegation pickers that must see project-scoped
+   * servers.
    */
-  listMcpServers(projectId?: string): Promise<McpServerDto[]> {
-    const qs = projectId?.trim() ? `?projectId=${encodeURIComponent(projectId.trim())}` : '';
+  listMcpServers(projectId?: string, opts?: { all?: boolean }): Promise<McpServerDto[]> {
+    const params = new URLSearchParams();
+    if (opts?.all) {
+      params.set('all', 'true');
+    } else if (projectId?.trim()) {
+      params.set('projectId', projectId.trim());
+    }
+    const qs = params.toString() ? `?${params.toString()}` : '';
     return this.request<McpServersListResponse>(`/api/mcp-servers${qs}`).then(
       (res) => res.servers,
     );
@@ -1145,6 +1154,20 @@ export class ApiClient {
         body: JSON.stringify(runnerId ? { runnerId } : {}),
       },
     ).then((res) => res.result);
+  }
+
+  /**
+   * Discovers upstream tools directly from the API server pod for a saved
+   * Streamable HTTP (`transport === 'http'`) MCP server.
+   */
+  discoverMcpServerTools(id: string): Promise<import('@agentmesh/shared').DiscoverMcpServerToolsResponse> {
+    return this.request<import('@agentmesh/shared').DiscoverMcpServerToolsResponse>(
+      `/api/mcp-servers/${encodeURIComponent(id)}/discover-tools`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
   }
 
   // ---- Memories ----

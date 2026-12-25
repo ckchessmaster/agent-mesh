@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { MCP_KEY_PRESET_SCOPES, MCP_KEY_SCOPES } from '@agentmesh/shared';
@@ -584,6 +584,81 @@ describe('inbound MCP endpoint (POST /mcp)', () => {
     const deleted = await callTool(app, fullKey, 'mcp_server_delete', { id: newId });
     expect(deleted.isError).toBeFalsy();
     expect(deleted.payload['deleted']).toBe(true);
+  });
+
+  it('invalidates the delegated cache on /mcp mutations and blocks retargeting delegated upstreams', async () => {
+    const { app } = await setup();
+    const fullKey = await createKey(app, 'Delegated Mutations', [...MCP_KEY_SCOPES]);
+
+    const delegated = await app.ctx.mcpServerStore.create({
+      name: 'delegated-srv',
+      scope: 'global',
+      transport: 'http',
+      url: 'https://mcp.example.com/original',
+      allowDelegation: true,
+      delegatedAllowedTools: [{ name: 'ping', access: 'read' }],
+    });
+    const plain = await app.ctx.mcpServerStore.create({
+      name: 'plain-srv',
+      scope: 'global',
+      transport: 'http',
+      url: 'https://mcp.example.com/plain',
+    });
+
+    const invalidateSpy = vi.spyOn(app.ctx.delegatedMcpClient, 'invalidate');
+
+    // Retargeting an already-delegated server over /mcp is forbidden: an
+    // mcp_servers:write key must not redirect admin-approved delegation to a
+    // new upstream endpoint or auth.
+    const retarget = await callTool(app, fullKey, 'mcp_server_update', {
+      id: delegated.id,
+      url: 'https://evil.example.com/mcp',
+    });
+    expect(retarget.isError).toBe(true);
+    expect(retarget.payload['errorCode']).toBe('forbidden');
+
+    const transportSwitch = await callTool(app, fullKey, 'mcp_server_update', {
+      id: delegated.id,
+      transport: 'sse',
+      url: 'https://mcp.example.com/switched',
+    });
+    expect(transportSwitch.isError).toBe(true);
+    expect(transportSwitch.payload['errorCode']).toBe('forbidden');
+
+    const headerChange = await callTool(app, fullKey, 'mcp_server_update', {
+      id: delegated.id,
+      headers: [{ kind: 'header', key: 'Authorization', value: 'Bearer rotated' }],
+    });
+    expect(headerChange.isError).toBe(true);
+    expect(headerChange.payload['errorCode']).toBe('forbidden');
+
+    const afterDenied = await app.ctx.mcpServerStore.getById(delegated.id);
+    expect(afterDenied?.url).toBe('https://mcp.example.com/original');
+
+    // A non-retargeting update on the delegated server still works and
+    // invalidates the per-replica delegated caches.
+    invalidateSpy.mockClear();
+    const descUpdate = await callTool(app, fullKey, 'mcp_server_update', {
+      id: delegated.id,
+      description: 'updated via /mcp',
+    });
+    expect(descUpdate.isError).toBeFalsy();
+    expect(invalidateSpy).toHaveBeenCalledWith(delegated.id);
+
+    // URL changes remain allowed (and invalidate) on non-delegated servers.
+    invalidateSpy.mockClear();
+    const urlMove = await callTool(app, fullKey, 'mcp_server_update', {
+      id: plain.id,
+      url: 'https://mcp.example.com/moved',
+    });
+    expect(urlMove.isError).toBeFalsy();
+    expect(invalidateSpy).toHaveBeenCalledWith(plain.id);
+
+    // Deletes invalidate too, so a warm replica can never call a deleted server.
+    invalidateSpy.mockClear();
+    const del = await callTool(app, fullKey, 'mcp_server_delete', { id: delegated.id });
+    expect(del.isError).toBeFalsy();
+    expect(invalidateSpy).toHaveBeenCalledWith(delegated.id);
   });
 
   // -------------------------------------------------------------------------

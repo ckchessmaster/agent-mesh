@@ -709,4 +709,23 @@ describe('ApiClient', () => {
     expect(cfgRes.strata.autoStartEnabled).toBe(true);
     expect(cfgRes.strata.idleStopMinutes).toBe(30);
   });
+  it('builds listMcpServers queries for default, project, and all-projects modes', async () => {
+    const seen: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      seen.push(String(input));
+      return mockJsonResponse({ servers: [] });
+    });
+    const client = new ApiClient({ baseUrl: 'http://localhost:3000', fetchImpl: fetchMock });
+
+    await client.listMcpServers();
+    await client.listMcpServers('proj-1');
+    await client.listMcpServers(undefined, { all: true });
+    await client.listMcpServers('proj-2', { all: true });
+
+    expect(seen[0]).toBe('http://localhost:3000/api/mcp-servers');
+    expect(seen[1]).toBe('http://localhost:3000/api/mcp-servers?projectId=proj-1');
+    // `all` wins over projectId so delegation pickers see every project.
+    expect(seen[2]).toBe('http://localhost:3000/api/mcp-servers?all=true');
+    expect(seen[3]).toBe('http://localhost:3000/api/mcp-servers?all=true');
+  });
 });

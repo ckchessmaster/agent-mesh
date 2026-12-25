@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   McpKeyScopeSchema,
+  type DelegatedToolAllowlist,
   type McpKeyScope,
   type McpOAuthClient,
 } from '@agentmesh/shared';
@@ -40,6 +41,8 @@ export interface CreateMcpOAuthClientRecord {
   scopes: readonly string[];
   enabled?: boolean;
   allowedProjectIds?: readonly string[] | null;
+  allowedDelegatedServerIds?: readonly string[];
+  delegatedToolAllowlist?: DelegatedToolAllowlist | null;
   allowedGroups?: readonly string[] | null;
   groupScopeOverrides?: Record<string, readonly string[]> | null;
   expiresAt?: Date | null;
@@ -51,6 +54,8 @@ export interface UpdateMcpOAuthClientRecord {
   scopes?: readonly string[];
   enabled?: boolean;
   allowedProjectIds?: readonly string[] | null;
+  allowedDelegatedServerIds?: readonly string[];
+  delegatedToolAllowlist?: DelegatedToolAllowlist | null;
   allowedGroups?: readonly string[] | null;
   groupScopeOverrides?: Record<string, readonly string[]> | null;
   expiresAt?: Date | null;
@@ -124,6 +129,42 @@ function normalizeGroupScopeOverrides(
   return Object.keys(result).length > 0 ? result : null;
 }
 
+function normalizeDelegatedServerIds(values: readonly string[] | undefined): string[] {
+  if (!values || values.length === 0) return [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const value of values) {
+    const trimmed = value.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      normalized.push(trimmed);
+    }
+  }
+  return normalized;
+}
+
+function normalizeDelegatedToolAllowlist(
+  allowlist: DelegatedToolAllowlist | null | undefined,
+): DelegatedToolAllowlist | null {
+  if (allowlist === undefined || allowlist === null) return null;
+  const result: DelegatedToolAllowlist = {};
+  for (const [serverId, tools] of Object.entries(allowlist)) {
+    const trimmedId = serverId.trim();
+    if (!trimmedId) continue;
+    const seen = new Set<string>();
+    const normalized: string[] = [];
+    for (const tool of tools) {
+      const trimmedTool = tool.trim();
+      if (trimmedTool && !seen.has(trimmedTool)) {
+        seen.add(trimmedTool);
+        normalized.push(trimmedTool);
+      }
+    }
+    result[trimmedId] = normalized;
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
 function rowToDto(row: McpOAuthClientRow): McpOAuthClientDto {
   return {
     id: row.id,
@@ -137,6 +178,8 @@ function rowToDto(row: McpOAuthClientRow): McpOAuthClientDto {
     enabled: row.enabled,
     scopes: row.scopes ?? [],
     allowedProjectIds: row.allowedProjectIds ?? null,
+    allowedDelegatedServerIds: row.allowedDelegatedServerIds ?? [],
+    delegatedToolAllowlist: row.delegatedToolAllowlist ?? null,
     allowedGroups: row.allowedGroups ?? null,
     groupScopeOverrides: row.groupScopeOverrides ?? null,
     expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null,
@@ -251,6 +294,8 @@ export class DrizzleMcpOAuthClientStore implements McpOAuthClientStore {
           enabled: input.enabled ?? true,
           scopes: normalizeScopes(input.scopes),
           allowedProjectIds: normalizeStringList(input.allowedProjectIds),
+          allowedDelegatedServerIds: normalizeDelegatedServerIds(input.allowedDelegatedServerIds),
+          delegatedToolAllowlist: normalizeDelegatedToolAllowlist(input.delegatedToolAllowlist),
           allowedGroups: normalizeStringList(input.allowedGroups),
           groupScopeOverrides: normalizeGroupScopeOverrides(input.groupScopeOverrides),
           expiresAt: input.expiresAt ?? null,
@@ -294,6 +339,16 @@ export class DrizzleMcpOAuthClientStore implements McpOAuthClientStore {
     if (input.enabled !== undefined) patch.enabled = input.enabled;
     if (input.allowedProjectIds !== undefined) {
       patch.allowedProjectIds = normalizeStringList(input.allowedProjectIds);
+    }
+    if (input.allowedDelegatedServerIds !== undefined) {
+      patch.allowedDelegatedServerIds = normalizeDelegatedServerIds(
+        input.allowedDelegatedServerIds,
+      );
+    }
+    if (input.delegatedToolAllowlist !== undefined) {
+      patch.delegatedToolAllowlist = normalizeDelegatedToolAllowlist(
+        input.delegatedToolAllowlist,
+      );
     }
     if (input.allowedGroups !== undefined) {
       patch.allowedGroups = normalizeStringList(input.allowedGroups);
@@ -406,6 +461,8 @@ export class InMemoryMcpOAuthClientStore implements McpOAuthClientStore {
       enabled: input.enabled ?? true,
       scopes: normalizeScopes(input.scopes),
       allowedProjectIds: normalizeStringList(input.allowedProjectIds),
+      allowedDelegatedServerIds: normalizeDelegatedServerIds(input.allowedDelegatedServerIds),
+      delegatedToolAllowlist: normalizeDelegatedToolAllowlist(input.delegatedToolAllowlist),
       allowedGroups: normalizeStringList(input.allowedGroups),
       groupScopeOverrides: normalizeGroupScopeOverrides(input.groupScopeOverrides),
       expiresAt: input.expiresAt ?? null,
@@ -441,6 +498,16 @@ export class InMemoryMcpOAuthClientStore implements McpOAuthClientStore {
     if (input.enabled !== undefined) existing.enabled = input.enabled;
     if (input.allowedProjectIds !== undefined) {
       existing.allowedProjectIds = normalizeStringList(input.allowedProjectIds);
+    }
+    if (input.allowedDelegatedServerIds !== undefined) {
+      existing.allowedDelegatedServerIds = normalizeDelegatedServerIds(
+        input.allowedDelegatedServerIds,
+      );
+    }
+    if (input.delegatedToolAllowlist !== undefined) {
+      existing.delegatedToolAllowlist = normalizeDelegatedToolAllowlist(
+        input.delegatedToolAllowlist,
+      );
     }
     if (input.allowedGroups !== undefined) {
       existing.allowedGroups = normalizeStringList(input.allowedGroups);

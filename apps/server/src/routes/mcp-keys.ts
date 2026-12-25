@@ -32,6 +32,12 @@ export function registerMcpKeyRoutes(app: FastifyInstance, deps: McpKeyRoutesDep
         ...(parsed.allowedProjectIds !== undefined
           ? { allowedProjectIds: parsed.allowedProjectIds }
           : {}),
+        ...(parsed.allowedDelegatedServerIds !== undefined
+          ? { allowedDelegatedServerIds: parsed.allowedDelegatedServerIds }
+          : {}),
+        ...(parsed.delegatedToolAllowlist !== undefined
+          ? { delegatedToolAllowlist: parsed.delegatedToolAllowlist }
+          : {}),
         ...(parsed.expiresAt !== undefined
           ? { expiresAt: parsed.expiresAt === null ? null : new Date(parsed.expiresAt) }
           : {}),
@@ -57,6 +63,12 @@ export function registerMcpKeyRoutes(app: FastifyInstance, deps: McpKeyRoutesDep
         ...(parsed.scopes !== undefined ? { scopes: parsed.scopes } : {}),
         ...(parsed.allowedProjectIds !== undefined
           ? { allowedProjectIds: parsed.allowedProjectIds }
+          : {}),
+        ...(parsed.allowedDelegatedServerIds !== undefined
+          ? { allowedDelegatedServerIds: parsed.allowedDelegatedServerIds }
+          : {}),
+        ...(parsed.delegatedToolAllowlist !== undefined
+          ? { delegatedToolAllowlist: parsed.delegatedToolAllowlist }
           : {}),
         ...(parsed.expiresAt !== undefined
           ? { expiresAt: parsed.expiresAt === null ? null : new Date(parsed.expiresAt) }
