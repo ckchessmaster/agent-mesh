@@ -24,26 +24,7 @@ import type {
   McpOAuthClientsStatus,
   ProjectDto,
 } from '../api/types';
-
-const SCOPE_LABELS: Record<McpKeyScope, string> = {
-  'memories:read': 'Read memories',
-  'memories:write': 'Create / update memories',
-  'memories:delete': 'Delete memories',
-  'skills:read': 'Read skills',
-  'skills:write': 'Manage skills',
-  'projects:read': 'Read projects & repos',
-  'sessions:read': 'Read sessions',
-  'sessions:write': 'Create & drive sessions',
-  'mcp_servers:read': 'Read MCP server registry',
-  'mcp_servers:write': 'Manage MCP server registry',
-};
-
-const PRESET_LABELS: Record<McpKeyPermissionPreset, string> = {
-  read_only: 'Read-only',
-  agent: 'Standard Agent',
-  full: 'Full Control',
-  custom: 'Custom',
-};
+import { PRESET_LABELS, SCOPE_LABELS } from './McpScopeFields';
 
 interface CreatedClientState {
   name: string;

@@ -31,6 +31,10 @@ import {
   type McpServerStore,
 } from './mcp-server-store.js';
 import type { McpKeyDto } from '../security/mcp-key-store.js';
+import type { ProviderStore } from '../routing/provider-store.js';
+import type { ShipStore } from '../ship/ship-store.js';
+import type { SecurityStore } from '../security/security-store.js';
+import type { RunnerDispatcher } from '../runner/runner-hub.js';
 
 export const INBOUND_MCP_SERVER_NAME = 'agentmesh';
 /** Version reported in `initialize.serverInfo` (matches the server package line). */
@@ -95,6 +99,11 @@ export interface McpToolDeps {
   sessionStore: SessionStore;
   sessionOrchestrator: SessionOrchestrator;
   mcpServerStore: McpServerStore;
+  providerStore?: ProviderStore;
+  shipStore?: ShipStore;
+  securityStore?: SecurityStore;
+  runnerDispatcher?: RunnerDispatcher;
+  publicAppUrl?: string;
 }
 
 export interface McpToolDefinition {
@@ -368,8 +377,211 @@ const SessionListArgsSchema = z.object({
     .optional()
     .transform((v) => (v === '' || v === undefined ? null : v)),
   includeArchived: z.boolean().optional(),
+  status: z.string().trim().min(1).optional(),
+  phase: z.string().trim().min(1).optional(),
+  mode: z.string().trim().min(1).optional(),
+  sortBy: z.enum(['updatedAt', 'createdAt']).optional(),
   limit: z.number().int().min(1).max(200).optional(),
 });
+
+const SessionCreateGrillArgsSchema = z.object({
+  projectId: z.string().trim().min(1),
+  repoId: z
+    .union([z.string().trim().min(1), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (v === '' || v === undefined ? null : v)),
+  title: z.string().trim().min(1).max(300),
+  prompt: z.string().trim().min(1),
+  artifactIds: z.array(z.string().trim().min(1)).max(32).optional(),
+  homelabContextEnabled: z.boolean().optional(),
+  memoryEnabled: z.boolean().optional(),
+  routingOverride: z.string().trim().min(1).max(64).optional(),
+});
+
+const ArtifactCreateArgsSchema = z.object({
+  projectId: z.string().trim().min(1),
+  title: z.string().trim().min(1).max(200),
+  content: z.string().min(1),
+  contentType: z.string().trim().min(1).max(64).optional(),
+});
+
+const ArtifactListArgsSchema = z.object({
+  projectId: z.string().trim().min(1),
+  includeContent: z.boolean().optional(),
+});
+
+const ArtifactGetArgsSchema = z.object({
+  projectId: z.string().trim().min(1),
+  artifactId: z.string().trim().min(1).optional(),
+  name: z.string().trim().min(1).optional(),
+});
+
+const RepoListFilesArgsSchema = z.object({
+  repoId: z.string().trim().min(1),
+  path: z.string().optional(),
+  ref: z.string().trim().min(1).max(200).optional(),
+  maxDepth: z.number().int().min(1).max(10).optional(),
+  maxEntries: z.number().int().min(1).max(2000).optional(),
+});
+
+const RepoReadFileArgsSchema = z.object({
+  repoId: z.string().trim().min(1),
+  path: z.string().min(1),
+  ref: z.string().trim().min(1).max(200).optional(),
+  startLine: z.number().int().positive().optional(),
+  endLine: z.number().int().positive().optional(),
+});
+
+const MemoryUpsertArgsSchema = z.object({
+  id: z.string().trim().min(1).optional(),
+  title: z.string().trim().min(1).max(200).optional(),
+  content: z.string().min(1).optional(),
+  scope: MemoryScopeSchema.optional(),
+  projectId: z.string().trim().min(1).nullable().optional(),
+  category: MemoryCategorySchema.optional(),
+  tags: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+});
+
+const SecurityFindingListArgsSchema = z.object({
+  projectId: z.string().trim().min(1).optional(),
+  repoId: z.string().trim().min(1).optional(),
+  severity: z.enum(['critical', 'high', 'medium', 'low', 'unknown']).optional(),
+  category: z.enum(['vuln', 'secret', 'misconfig']).optional(),
+  status: z.enum(['open', 'resolved', 'suppressed']).optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+});
+
+function buildSessionUrl(publicAppUrl: string | undefined, sessionId: string): string | null {
+  if (!publicAppUrl) return null;
+  const base = publicAppUrl.replace(/\/+$/, '');
+  return `${base}/?session=${encodeURIComponent(sessionId)}`;
+}
+
+function buildArtifactUrl(publicAppUrl: string | undefined, projectId: string): string | null {
+  if (!publicAppUrl) return null;
+  const base = publicAppUrl.replace(/\/+$/, '');
+  return `${base}/?project=${encodeURIComponent(projectId)}&view=project`;
+}
+
+const SERVER_SECRET_EXACT = new Set([
+  '.npmrc',
+  '.pypirc',
+  '.netrc',
+  '.git-credentials',
+  'secrets.yaml',
+  'secrets.yml',
+  'secrets.json',
+  'credentials.json',
+]);
+const SERVER_SECRET_PATTERNS = [
+  /^\.env(\.|$)/i,
+  /^id_rsa(\.|$)/i,
+  /^id_ed25519(\.|$)/i,
+  /^id_ecdsa(\.|$)/i,
+  /^id_dsa(\.|$)/i,
+  /^service-account.*\.json$/i,
+  /\.pem$/i,
+  /\.key$/i,
+  /\.p12$/i,
+  /\.pfx$/i,
+  /\.jks$/i,
+  /\.keystore$/i,
+  /\.kdbx$/i,
+  /\.tfstate(\.|$)/i,
+];
+
+function isServerSecretRepoPath(repoPath: string): boolean {
+  for (const seg of repoPath.replace(/\\/g, '/').split('/').filter(Boolean)) {
+    if (SERVER_SECRET_EXACT.has(seg.toLowerCase())) return true;
+    if (SERVER_SECRET_PATTERNS.some((re) => re.test(seg))) return true;
+  }
+  return false;
+}
+
+function validateServerRepoPath(input: string | undefined, allowEmpty: boolean): string {
+  if (!input) {
+    if (allowEmpty) return '';
+    throw new McpToolError('validation_error', 'path is required.');
+  }
+  if (input.includes('\0') || input.startsWith('/') || input.startsWith('\\') || input.includes('\\') || /^[a-zA-Z]:/.test(input)) {
+    throw new McpToolError('validation_error', 'Invalid repository-relative path.');
+  }
+  const trimmed = input.replace(/\/+$/, '');
+  if (!trimmed && allowEmpty) return '';
+  for (const seg of trimmed.split('/')) {
+    if (!seg || seg === '.' || seg === '..') {
+      throw new McpToolError('validation_error', 'Path traversal segments are not allowed.');
+    }
+  }
+  if (isServerSecretRepoPath(trimmed)) {
+    throw new McpToolError('forbidden', 'Access to secret files is denied.');
+  }
+  return trimmed;
+}
+
+async function assertRepoAllowed(
+  ctx: McpToolCallContext,
+  repoId: string,
+): Promise<{ id: string; name: string; slug: string; cloneUrl: string; defaultBranch: string }> {
+  const repo = await ctx.deps.repoStore.get(repoId);
+  if (!repo) {
+    throw new McpToolError('not_found', `Repo "${repoId}" not found.`);
+  }
+  if (ctx.key.allowedProjectIds !== null) {
+    const links = await ctx.deps.projectStore.listAllRepoLinks();
+    const linkedProjectIds = links.filter((l) => l.repoId === repoId).map((l) => l.projectId);
+    const allowed = linkedProjectIds.some((pid) => ctx.key.allowedProjectIds?.includes(pid));
+    if (!allowed) {
+      throw new McpToolError('forbidden', `Repo "${repoId}" is outside this key's allowed projects.`);
+    }
+  }
+  return {
+    id: repo.id,
+    name: repo.name,
+    slug: repo.slug,
+    cloneUrl: repo.cloneUrl,
+    defaultBranch: repo.defaultBranch,
+  };
+}
+
+interface NameLookupMaps {
+  projectNames: Map<string, string>;
+  repoNames: Map<string, string>;
+  providerNames: Map<string, string>;
+}
+
+async function loadNameLookupMaps(ctx: McpToolCallContext): Promise<NameLookupMaps> {
+  const [projects, repos, providers] = await Promise.all([
+    ctx.deps.projectStore.list().catch(() => []),
+    ctx.deps.repoStore.list().catch(() => []),
+    ctx.deps.providerStore ? ctx.deps.providerStore.list().catch(() => []) : Promise.resolve([]),
+  ]);
+  return {
+    projectNames: new Map(projects.map((p) => [p.id, p.name])),
+    repoNames: new Map(repos.map((r) => [r.id, r.name])),
+    providerNames: new Map(providers.map((p) => [p.id, p.name])),
+  };
+}
+
+function enrichSessionFields(
+  ctx: McpToolCallContext,
+  session: {
+    id: string;
+    projectId?: string | null;
+    repoId?: string | null;
+    activeProviderId?: string | null;
+  },
+  maps: NameLookupMaps,
+) {
+  return {
+    projectName: session.projectId ? (maps.projectNames.get(session.projectId) ?? null) : null,
+    repoName: session.repoId ? (maps.repoNames.get(session.repoId) ?? null) : null,
+    activeProviderName: session.activeProviderId
+      ? (maps.providerNames.get(session.activeProviderId) ?? null)
+      : null,
+    sessionUrl: buildSessionUrl(ctx.deps.publicAppUrl, session.id),
+  };
+}
 
 const SessionIdArgsSchema = z.object({ sessionId: z.string().trim().min(1) });
 
@@ -948,6 +1160,10 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
         properties: {
           projectId: { type: 'string' },
           includeArchived: { type: 'boolean', default: false },
+          status: { type: 'string' },
+          phase: { type: 'string' },
+          mode: { type: 'string' },
+          sortBy: { type: 'string', enum: ['updatedAt', 'createdAt'], default: 'updatedAt' },
           limit: { type: 'integer', minimum: 1, maximum: 200 },
         },
         additionalProperties: false,
@@ -962,16 +1178,30 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
         ...(args.projectId ? { projectId: args.projectId } : {}),
         includeArchived: args.includeArchived ?? false,
       });
+      const sortKey = args.sortBy ?? 'updatedAt';
       const visible = sessions
         .filter((s) => canAccessSession(ctx.key, s.projectId ?? null))
+        .filter((s) => (!args.status ? true : s.status === args.status))
+        .filter((s) => (!args.phase ? true : s.phase === args.phase))
+        .filter((s) => (!args.mode ? true : s.mode === args.mode))
+        .sort((a, b) => {
+          const av = sortKey === 'createdAt' ? a.createdAt : a.updatedAt;
+          const bv = sortKey === 'createdAt' ? b.createdAt : b.updatedAt;
+          return bv.localeCompare(av);
+        })
         .slice(0, args.limit ?? 100);
-      return { sessions: visible, total: visible.length };
+      const maps = await loadNameLookupMaps(ctx);
+      const enriched = visible.map((s) => ({
+        ...s,
+        ...enrichSessionFields(ctx, s, maps),
+      }));
+      return { sessions: enriched, total: enriched.length };
     },
   },
   {
     definition: {
       name: 'session_get',
-      description: 'Read a single session record by id.',
+      description: 'Read a single session record by id with enriched names, deep link, and PR/error summary.',
       scope: 'sessions:read',
       inputSchema: {
         type: 'object',
@@ -983,7 +1213,490 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
     async execute(rawArgs, ctx) {
       const args = parseArgs(SessionIdArgsSchema, rawArgs);
       const session = await loadAccessibleSession(ctx, args.sessionId);
-      return { session };
+      const [maps, messages, shipRuns] = await Promise.all([
+        loadNameLookupMaps(ctx),
+        ctx.deps.sessionStore.listMessages(session.id).catch(() => []),
+        ctx.deps.shipStore ? ctx.deps.shipStore.listBySession(session.id).catch(() => []) : Promise.resolve([]),
+      ]);
+      const firstUser = messages.find((m) => m.role === 'user');
+      const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
+      const latestShip = shipRuns[0] ?? null;
+      return {
+        session: {
+          ...session,
+          ...enrichSessionFields(ctx, session, maps),
+          modelName: lastAssistant?.modelId ?? null,
+          prUrl: latestShip?.prUrl ?? null,
+          shipStatus: latestShip?.status ?? null,
+          initialPrompt: firstUser?.content ?? null,
+          lastError: latestShip?.error ?? null,
+        },
+      };
+    },
+  },
+  {
+    definition: {
+      name: 'session_summary',
+      description: 'Return a concise planning/status summary for a session including full initial prompt, latest assistant preview, PR link, and error status.',
+      scope: 'sessions:read',
+      inputSchema: {
+        type: 'object',
+        properties: { sessionId: { type: 'string' } },
+        required: ['sessionId'],
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(SessionIdArgsSchema, rawArgs);
+      const session = await loadAccessibleSession(ctx, args.sessionId);
+      const [maps, messages, shipRuns] = await Promise.all([
+        loadNameLookupMaps(ctx),
+        ctx.deps.sessionStore.listMessages(session.id).catch(() => []),
+        ctx.deps.shipStore ? ctx.deps.shipStore.listBySession(session.id).catch(() => []) : Promise.resolve([]),
+      ]);
+      const firstUser = messages.find((m) => m.role === 'user');
+      const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
+      const latestShip = shipRuns[0] ?? null;
+      return {
+        sessionId: session.id,
+        title: session.title,
+        mode: session.mode,
+        phase: session.phase,
+        status: session.status,
+        updatedAt: session.updatedAt,
+        createdAt: session.createdAt,
+        ...enrichSessionFields(ctx, session, maps),
+        modelName: lastAssistant?.modelId ?? null,
+        initialPrompt: firstUser?.content ?? null,
+        latestAssistantPreview: lastAssistant?.content ? lastAssistant.content.slice(0, 1200) : null,
+        prUrl: latestShip?.prUrl ?? null,
+        shipStatus: latestShip?.status ?? null,
+        consecutiveFailures: session.consecutiveFailures ?? 0,
+        lastError: latestShip?.error ?? null,
+      };
+    },
+  },
+  {
+    definition: {
+      name: 'session_create_grill',
+      description:
+        'Create a new AgentMesh session locked in grill_me planning mode (pr_only ship policy) and immediately dispatch the initial planning brief.',
+      scope: 'sessions:plan',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          repoId: { type: 'string' },
+          title: { type: 'string', maxLength: 300 },
+          prompt: { type: 'string' },
+          artifactIds: { type: 'array', items: { type: 'string' } },
+          homelabContextEnabled: { type: 'boolean' },
+          memoryEnabled: { type: 'boolean', default: true },
+          routingOverride: { type: 'string' },
+        },
+        required: ['projectId', 'title', 'prompt'],
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(SessionCreateGrillArgsSchema, rawArgs);
+      assertProjectAllowed(ctx.key, args.projectId);
+      if (args.prompt.trim().toLowerCase().startsWith('/ship')) {
+        throw new McpToolError('validation_error', '/ship slash commands are not allowed in session_create_grill.');
+      }
+
+      const project = await ctx.deps.projectStore.get(args.projectId);
+      if (!project) {
+        throw new McpToolError('not_found', `Project "${args.projectId}" not found.`);
+      }
+
+      let resolvedRepoId = args.repoId;
+      if (!resolvedRepoId) {
+        const links = await ctx.deps.projectStore.listRepoLinks(args.projectId);
+        const primary = links.find((l) => l.isPrimary) ?? links[0];
+        resolvedRepoId = primary?.repoId ?? null;
+      }
+
+      const attachedArtifactIds: string[] = [];
+      if (args.artifactIds && args.artifactIds.length > 0) {
+        const projectArtifacts = await ctx.deps.projectStore.listArtifacts(args.projectId);
+        const byId = new Set(projectArtifacts.map((a) => a.id));
+        for (const aid of args.artifactIds) {
+          if (!byId.has(aid)) {
+            throw new McpToolError(
+              'validation_error',
+              `Artifact "${aid}" does not exist in project "${args.projectId}".`,
+            );
+          }
+          attachedArtifactIds.push(aid);
+        }
+      }
+
+      try {
+        const created = await ctx.deps.sessionOrchestrator.createSession({
+          projectId: args.projectId,
+          repoId: resolvedRepoId,
+          title: args.title,
+          mode: 'grill_me',
+          memoryEnabled: args.memoryEnabled ?? true,
+          homelabContextEnabled: args.homelabContextEnabled ?? false,
+          shipPolicy: { mode: 'pr_only' },
+        });
+
+        let initialDispatch: 'dispatched' | 'failed' = 'dispatched';
+        let dispatchError: string | null = null;
+        try {
+          await ctx.deps.sessionOrchestrator.sendMessage(created.id, args.prompt, {
+            ...(attachedArtifactIds.length > 0 ? { attachmentIds: attachedArtifactIds } : {}),
+            ...(args.routingOverride ? { routingOverride: args.routingOverride } : {}),
+          });
+        } catch (err) {
+          initialDispatch = 'failed';
+          dispatchError = err instanceof Error ? err.message : String(err);
+        }
+
+        const maps = await loadNameLookupMaps(ctx);
+        return {
+          session: created,
+          ...enrichSessionFields(ctx, created, maps),
+          attachedArtifactIds,
+          initialDispatch,
+          ...(dispatchError ? { dispatchError } : {}),
+        };
+      } catch (err) {
+        if (err instanceof ProjectNotFoundError || err instanceof RepoNotFoundError) {
+          throw new McpToolError('not_found', err.message);
+        }
+        throw err;
+      }
+    },
+  },
+  // ---------------- artifacts ----------------
+  {
+    definition: {
+      name: 'artifact_create',
+      description: 'Save or update a Markdown spec artifact inside a project.',
+      scope: 'sessions:plan',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          title: { type: 'string', maxLength: 200 },
+          content: { type: 'string' },
+          contentType: { type: 'string', default: 'text/markdown' },
+        },
+        required: ['projectId', 'title', 'content'],
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(ArtifactCreateArgsSchema, rawArgs);
+      assertMutationAllowed(ctx.key, args.projectId);
+      const contentType = args.contentType ?? 'text/markdown';
+      if (!contentType.startsWith('text/') && contentType !== 'application/json') {
+        throw new McpToolError('validation_error', 'Only text/* or application/json artifact content types are allowed.');
+      }
+      const artifact = await ctx.deps.projectStore.upsertArtifact(args.projectId, args.title, {
+        kind: 'spec',
+        content: args.content,
+      });
+      return {
+        artifactId: artifact.id,
+        title: artifact.name,
+        name: artifact.name,
+        projectId: artifact.projectId,
+        version: artifact.version,
+        createdAt: artifact.createdAt,
+        updatedAt: artifact.updatedAt,
+        artifactUrl: buildArtifactUrl(ctx.deps.publicAppUrl, artifact.projectId),
+      };
+    },
+  },
+  {
+    definition: {
+      name: 'artifact_list',
+      description: 'List project artifacts (specs/plans) for an allowed project.',
+      scope: 'projects:read',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          includeContent: { type: 'boolean', default: false },
+        },
+        required: ['projectId'],
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(ArtifactListArgsSchema, rawArgs);
+      assertProjectAllowed(ctx.key, args.projectId);
+      const artifacts = await ctx.deps.projectStore.listArtifacts(args.projectId);
+      const artifactUrl = buildArtifactUrl(ctx.deps.publicAppUrl, args.projectId);
+      return {
+        artifacts: artifacts.map((a) => ({
+          id: a.id,
+          projectId: a.projectId,
+          name: a.name,
+          kind: a.kind,
+          version: a.version,
+          createdAt: a.createdAt,
+          updatedAt: a.updatedAt,
+          artifactUrl,
+          ...(args.includeContent ? { content: a.content } : {}),
+        })),
+        total: artifacts.length,
+      };
+    },
+  },
+  {
+    definition: {
+      name: 'artifact_get',
+      description: 'Read a single project artifact by artifactId or name.',
+      scope: 'projects:read',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          artifactId: { type: 'string' },
+          name: { type: 'string' },
+        },
+        required: ['projectId'],
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(ArtifactGetArgsSchema, rawArgs);
+      assertProjectAllowed(ctx.key, args.projectId);
+      if (!args.artifactId && !args.name) {
+        throw new McpToolError('validation_error', 'Either artifactId or name is required.');
+      }
+      const artifacts = await ctx.deps.projectStore.listArtifacts(args.projectId);
+      const found = artifacts.find((a) =>
+        args.artifactId ? a.id === args.artifactId : a.name === args.name,
+      );
+      if (!found) {
+        throw new McpToolError('not_found', 'Artifact not found.');
+      }
+      return {
+        artifact: {
+          ...found,
+          artifactUrl: buildArtifactUrl(ctx.deps.publicAppUrl, found.projectId),
+        },
+      };
+    },
+  },
+  // ---------------- repo browsing (read-only bare mirror RPC) ----------------
+  {
+    definition: {
+      name: 'repo_list_files',
+      description: 'List committed files and directories inside a repository bare mirror (secret files excluded).',
+      scope: 'projects:read',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          repoId: { type: 'string' },
+          path: { type: 'string' },
+          ref: { type: 'string' },
+          maxDepth: { type: 'integer', minimum: 1, maximum: 10, default: 3 },
+          maxEntries: { type: 'integer', minimum: 1, maximum: 2000, default: 500 },
+        },
+        required: ['repoId'],
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(RepoListFilesArgsSchema, rawArgs);
+      const repo = await assertRepoAllowed(ctx, args.repoId);
+      const safePath = validateServerRepoPath(args.path, true);
+      if (!ctx.deps.runnerDispatcher?.listRepoFiles) {
+        throw new McpToolError('internal_error', 'Runner repo browsing is not configured on this server.');
+      }
+      const pat = await ctx.deps.repoStore.getDecryptedGithubPat(repo.id).catch(() => null);
+      const result = await ctx.deps.runnerDispatcher.listRepoFiles({
+        repoSlug: repo.slug,
+        cloneUrl: repo.cloneUrl,
+        defaultBranch: repo.defaultBranch,
+        githubPat: pat,
+        path: safePath || undefined,
+        ref: args.ref,
+        maxDepth: args.maxDepth,
+        maxEntries: args.maxEntries,
+      });
+      if (!result.ok) {
+        throw new McpToolError('validation_error', result.error ?? 'Failed to list repository files.');
+      }
+      return result;
+    },
+  },
+  {
+    definition: {
+      name: 'repo_read_file',
+      description: 'Read a committed file from a repository bare mirror (secret files and symlinks blocked).',
+      scope: 'projects:read',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          repoId: { type: 'string' },
+          path: { type: 'string' },
+          ref: { type: 'string' },
+          startLine: { type: 'integer', minimum: 1 },
+          endLine: { type: 'integer', minimum: 1 },
+        },
+        required: ['repoId', 'path'],
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(RepoReadFileArgsSchema, rawArgs);
+      const repo = await assertRepoAllowed(ctx, args.repoId);
+      const safePath = validateServerRepoPath(args.path, false);
+      if (!ctx.deps.runnerDispatcher?.readRepoFile) {
+        throw new McpToolError('internal_error', 'Runner repo browsing is not configured on this server.');
+      }
+      const pat = await ctx.deps.repoStore.getDecryptedGithubPat(repo.id).catch(() => null);
+      const result = await ctx.deps.runnerDispatcher.readRepoFile({
+        repoSlug: repo.slug,
+        cloneUrl: repo.cloneUrl,
+        defaultBranch: repo.defaultBranch,
+        githubPat: pat,
+        path: safePath,
+        ref: args.ref,
+        startLine: args.startLine,
+        endLine: args.endLine,
+      });
+      if (!result.ok) {
+        throw new McpToolError('validation_error', result.error ?? 'Failed to read repository file.');
+      }
+      return result;
+    },
+  },
+  // ---------------- memory upsert ----------------
+  {
+    definition: {
+      name: 'memory_upsert',
+      description: 'Create a new agent memory (when id is omitted) or update an existing non-protected agent memory (when id is provided).',
+      scope: 'memories:write',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          title: { type: 'string' },
+          content: { type: 'string' },
+          scope: { type: 'string', enum: ['global', 'project'] },
+          projectId: { type: 'string' },
+          category: { type: 'string' },
+          tags: { type: 'array', items: { type: 'string' } },
+        },
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(MemoryUpsertArgsSchema, rawArgs);
+      if (args.id) {
+        const existing = await ctx.deps.memoryStore.get(args.id);
+        if (!existing) {
+          throw new McpToolError('not_found', `Memory "${args.id}" not found.`);
+        }
+        assertMutationAllowed(ctx.key, existing.scope === 'project' ? existing.projectId : null);
+        if (existing.pinned || existing.source === 'user') {
+          throw new McpToolError('forbidden', 'Pinned or user-created memories cannot be modified.');
+        }
+        const updated = await ctx.deps.memoryStore.update(existing.id, {
+          ...(args.title !== undefined ? { title: args.title } : {}),
+          ...(args.content !== undefined ? { content: args.content } : {}),
+          ...(args.category !== undefined ? { category: args.category } : {}),
+          ...(args.tags !== undefined ? { tags: args.tags } : {}),
+        });
+        ctx.logger?.info(
+          {
+            event: 'mcp_memory_upsert',
+            action: 'updated',
+            keyId: ctx.key.id,
+            memoryId: existing.id,
+            scope: existing.scope,
+            projectId: existing.projectId,
+          },
+          'mcp_memory_upsert',
+        );
+        return { action: 'updated', memory: updated };
+      }
+
+      if (!args.title || !args.content) {
+        throw new McpToolError('validation_error', 'title and content are required when creating a memory.');
+      }
+      const scope = args.scope ?? (args.projectId ? 'project' : 'global');
+      const projectId = scope === 'project' ? (args.projectId ?? null) : null;
+      assertMutationAllowed(ctx.key, projectId);
+      const created = await ctx.deps.memoryStore.create({
+        title: args.title,
+        content: args.content,
+        scope,
+        projectId,
+        category: args.category ?? 'fact',
+        tags: args.tags ?? [],
+        source: 'agent',
+        pinned: false,
+      });
+      ctx.logger?.info(
+        {
+          event: 'mcp_memory_upsert',
+          action: 'created',
+          keyId: ctx.key.id,
+          memoryId: created.id,
+          scope: created.scope,
+          projectId: created.projectId,
+        },
+        'mcp_memory_upsert',
+      );
+      return { action: 'created', memory: created };
+    },
+  },
+  // ---------------- security findings ----------------
+  {
+    definition: {
+      name: 'security_finding_list',
+      description: 'List security scan findings filtered to this key\'s allowed projects.',
+      scope: 'projects:read',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          repoId: { type: 'string' },
+          severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'unknown'] },
+          category: { type: 'string', enum: ['vuln', 'secret', 'misconfig'] },
+          status: { type: 'string', enum: ['open', 'resolved', 'suppressed'], default: 'open' },
+          limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+        },
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(SecurityFindingListArgsSchema, rawArgs);
+      if (!ctx.deps.securityStore) {
+        return { findings: [], total: 0 };
+      }
+      if (args.projectId) {
+        assertProjectAllowed(ctx.key, args.projectId);
+      }
+      const findings = await ctx.deps.securityStore.listFindings({
+        ...(args.projectId ? { projectId: args.projectId } : {}),
+        ...(args.repoId ? { repoId: args.repoId } : {}),
+        ...(args.severity ? { severity: args.severity } : {}),
+        ...(args.category ? { category: args.category } : {}),
+        status: args.status ?? 'open',
+      });
+      const visible = findings
+        .filter((f) => canAccessProject(ctx.key, f.projectId))
+        .slice(0, args.limit ?? 50);
+      const maps = await loadNameLookupMaps(ctx);
+      return {
+        findings: visible.map((f) => ({
+          ...f,
+          projectName: maps.projectNames.get(f.projectId) ?? null,
+          repoName: f.repoId ? (maps.repoNames.get(f.repoId) ?? null) : null,
+        })),
+        total: visible.length,
+      };
     },
   },
   {

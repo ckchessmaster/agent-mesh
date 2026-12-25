@@ -24,6 +24,7 @@ import {
 import type { RunnerConfig } from './config.js';
 import { clearRunnerMemory } from './memory/ram-reclaim.js';
 import { testMcpServerConnection } from './mcp/test-mcp-server.js';
+import { listRepoFiles, readRepoFile } from './git/repo-reader.js';
 import {
   Win32SessionMonitor,
   computeShouldKeepAwake,
@@ -1532,6 +1533,12 @@ export class RunnerDaemon {
         break;
       case 'test_mcp_server_request':
         void this.handleTestMcpServerRequest(message);
+        break;
+      case 'repo_list_files_request':
+        void this.handleRepoListFilesRequest(message);
+        break;
+      case 'repo_read_file_request':
+        void this.handleRepoReadFileRequest(message);
         break;
       case 'npx_skill_install_request':
         void this.handleNpxSkillInstallRequest(message);
@@ -3526,6 +3533,47 @@ export class RunnerDaemon {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  private async handleRepoListFilesRequest(
+    message: Extract<ServerToRunnerMessage, { type: 'repo_list_files_request' }>,
+  ): Promise<void> {
+    const result = await listRepoFiles(this.worktreeManager, {
+      repoSlug: message.repoSlug,
+      cloneUrl: message.cloneUrl,
+      defaultBranch: message.defaultBranch,
+      githubPat: message.githubPat,
+      path: message.path,
+      ref: message.ref,
+      maxDepth: message.maxDepth,
+      maxEntries: message.maxEntries,
+    });
+    this.send({
+      type: 'repo_list_files_result',
+      requestId: message.requestId,
+      ...result,
+    });
+  }
+
+  private async handleRepoReadFileRequest(
+    message: Extract<ServerToRunnerMessage, { type: 'repo_read_file_request' }>,
+  ): Promise<void> {
+    const result = await readRepoFile(this.worktreeManager, {
+      repoSlug: message.repoSlug,
+      cloneUrl: message.cloneUrl,
+      defaultBranch: message.defaultBranch,
+      githubPat: message.githubPat,
+      path: message.path,
+      ref: message.ref,
+      startLine: message.startLine,
+      endLine: message.endLine,
+      maxBytes: message.maxBytes,
+    });
+    this.send({
+      type: 'repo_read_file_result',
+      requestId: message.requestId,
+      ...result,
+    });
   }
 
   private async handleTestMcpServerRequest(

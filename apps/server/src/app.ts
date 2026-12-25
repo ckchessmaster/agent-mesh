@@ -910,6 +910,11 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     sessionStore,
     sessionOrchestrator,
     mcpServerStore,
+    providerStore,
+    shipStore,
+    securityStore,
+    runnerDispatcher: runnerHub,
+    publicAppUrl: config.publicAppUrl,
     security: {
       allowedOrigins: config.mcpAllowedOrigins,
       allowStdioRegistration: config.mcpAllowStdioRegistration,

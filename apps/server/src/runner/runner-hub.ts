@@ -128,6 +128,16 @@ export type RunnerTestMcpServerResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'test_mcp_server_result' }
 >;
+
+export type RunnerRepoListFilesResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'repo_list_files_result' }
+>;
+
+export type RunnerRepoReadFileResultMessage = Extract<
+  RunnerToServerMessage,
+  { type: 'repo_read_file_result' }
+>;
 export type RunnerNpxSkillInstallResultMessage = Extract<
   RunnerToServerMessage,
   { type: 'npx_skill_install_result' }
@@ -469,6 +479,35 @@ export interface RunnerDispatcher {
     },
     timeoutMs?: number,
   ): Promise<RunnerTestMcpServerResultMessage>;
+  listRepoFiles?(
+    params: {
+      runnerId?: string;
+      repoSlug: string;
+      cloneUrl: string;
+      defaultBranch: string;
+      githubPat?: string | null;
+      path?: string;
+      ref?: string;
+      maxDepth?: number;
+      maxEntries?: number;
+    },
+    timeoutMs?: number,
+  ): Promise<RunnerRepoListFilesResultMessage>;
+  readRepoFile?(
+    params: {
+      runnerId?: string;
+      repoSlug: string;
+      cloneUrl: string;
+      defaultBranch: string;
+      githubPat?: string | null;
+      path: string;
+      ref?: string;
+      startLine?: number;
+      endLine?: number;
+      maxBytes?: number;
+    },
+    timeoutMs?: number,
+  ): Promise<RunnerRepoReadFileResultMessage>;
   hasPooledNpxRunner?(): boolean;
   installNpxSkill?(params: {
     args: string[];
@@ -842,6 +881,14 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly pendingTestMcpServers = new Map<
     string,
     PendingRpc<RunnerTestMcpServerResultMessage>
+  >();
+  private readonly pendingRepoListFiles = new Map<
+    string,
+    PendingRpc<RunnerRepoListFilesResultMessage>
+  >();
+  private readonly pendingRepoReadFiles = new Map<
+    string,
+    PendingRpc<RunnerRepoReadFileResultMessage>
   >();
   private readonly pendingNpxSkillInstalls = new Map<
     string,
@@ -2353,6 +2400,26 @@ export class RunnerHub implements RunnerDispatcher {
         break;
       }
 
+      case 'repo_list_files_result': {
+        const pending = this.pendingRepoListFiles.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingRepoListFiles.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
+
+      case 'repo_read_file_result': {
+        const pending = this.pendingRepoReadFiles.get(message.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingRepoReadFiles.delete(message.requestId);
+          pending.resolve(message);
+        }
+        break;
+      }
+
       case 'npx_skill_install_result': {
         const pending = this.pendingNpxSkillInstalls.get(message.requestId);
         if (pending) {
@@ -2684,6 +2751,8 @@ export class RunnerHub implements RunnerDispatcher {
     rejectMap(this.pendingProviderQuotas);
     rejectMap(this.pendingListSkills);
     rejectMap(this.pendingTestMcpServers);
+    rejectMap(this.pendingRepoListFiles);
+    rejectMap(this.pendingRepoReadFiles);
     rejectMap(this.pendingNpxSkillInstalls);
     rejectMap(this.pendingBranchPrepared);
     rejectMap(this.pendingInstallCompanion);
@@ -6036,6 +6105,110 @@ export class RunnerHub implements RunnerDispatcher {
     });
   }
 
+  async listRepoFiles(
+    params: {
+      runnerId?: string;
+      repoSlug: string;
+      cloneUrl: string;
+      defaultBranch: string;
+      githubPat?: string | null;
+      path?: string;
+      ref?: string;
+      maxDepth?: number;
+      maxEntries?: number;
+    },
+    timeoutMs = 30_000,
+  ): Promise<RunnerRepoListFilesResultMessage> {
+    const runner = this.resolveRunner(params.runnerId);
+    if (!runner) {
+      throw new RunnerUnavailableError('No online runner available to browse repository files');
+    }
+    const requestId = randomUUID();
+    return new Promise<RunnerRepoListFilesResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRepoListFiles.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`repo_list_files timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pendingRepoListFiles.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+      try {
+        this.sendToRunner(runner, {
+          type: 'repo_list_files_request',
+          requestId,
+          repoSlug: params.repoSlug,
+          cloneUrl: params.cloneUrl,
+          defaultBranch: params.defaultBranch,
+          githubPat: params.githubPat,
+          path: params.path,
+          ref: params.ref,
+          maxDepth: params.maxDepth,
+          maxEntries: params.maxEntries,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingRepoListFiles.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async readRepoFile(
+    params: {
+      runnerId?: string;
+      repoSlug: string;
+      cloneUrl: string;
+      defaultBranch: string;
+      githubPat?: string | null;
+      path: string;
+      ref?: string;
+      startLine?: number;
+      endLine?: number;
+      maxBytes?: number;
+    },
+    timeoutMs = 30_000,
+  ): Promise<RunnerRepoReadFileResultMessage> {
+    const runner = this.resolveRunner(params.runnerId);
+    if (!runner) {
+      throw new RunnerUnavailableError('No online runner available to read repository file');
+    }
+    const requestId = randomUUID();
+    return new Promise<RunnerRepoReadFileResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRepoReadFiles.delete(requestId);
+        reject(new RunnerRpcTimeoutError(`repo_read_file timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pendingRepoReadFiles.set(requestId, {
+        runnerId: runner.info.runnerId,
+        resolve,
+        reject,
+        timer,
+      });
+      try {
+        this.sendToRunner(runner, {
+          type: 'repo_read_file_request',
+          requestId,
+          repoSlug: params.repoSlug,
+          cloneUrl: params.cloneUrl,
+          defaultBranch: params.defaultBranch,
+          githubPat: params.githubPat,
+          path: params.path,
+          ref: params.ref,
+          startLine: params.startLine,
+          endLine: params.endLine,
+          maxBytes: params.maxBytes,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingRepoReadFiles.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
   async prepareBranch(
     input: ServerPrepareBranchInput,
     timeoutMs: number = 120_000,
@@ -6396,6 +6569,8 @@ export class RunnerHub implements RunnerDispatcher {
     clearPending(this.pendingProviderQuotas);
     clearPending(this.pendingListSkills);
     clearPending(this.pendingTestMcpServers);
+    clearPending(this.pendingRepoListFiles);
+    clearPending(this.pendingRepoReadFiles);
     clearPending(this.pendingNpxSkillInstalls);
     clearPending(this.pendingBranchPrepared);
     clearPending(this.pendingInstallCompanion);

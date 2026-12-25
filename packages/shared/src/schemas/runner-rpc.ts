@@ -1406,6 +1406,48 @@ export type RunnerTestMcpServerResultMessage = z.infer<
   typeof RunnerTestMcpServerResultMessageSchema
 >;
 
+export const RepoFileEntrySchema = z.object({
+  path: z.string().min(1),
+  kind: z.enum(['file', 'dir']),
+  sizeBytes: z.number().int().nonnegative().optional(),
+});
+export type RepoFileEntry = z.infer<typeof RepoFileEntrySchema>;
+
+export const RunnerRepoListFilesResultMessageSchema = z.object({
+  type: z.literal('repo_list_files_result'),
+  requestId: z.string().min(1),
+  ok: z.boolean(),
+  ref: z.string().default(''),
+  resolvedCommit: z.string().nullable().optional(),
+  entries: z.array(RepoFileEntrySchema).default([]),
+  truncated: z.boolean().default(false),
+  omittedSecretCount: z.number().int().nonnegative().default(0),
+  error: z.string().nullable().optional(),
+});
+export type RunnerRepoListFilesResultMessage = z.infer<
+  typeof RunnerRepoListFilesResultMessageSchema
+>;
+
+export const RunnerRepoReadFileResultMessageSchema = z.object({
+  type: z.literal('repo_read_file_result'),
+  requestId: z.string().min(1),
+  ok: z.boolean(),
+  ref: z.string().default(''),
+  resolvedCommit: z.string().nullable().optional(),
+  path: z.string().default(''),
+  content: z.string().optional(),
+  totalLines: z.number().int().nonnegative().optional(),
+  startLine: z.number().int().positive().optional(),
+  endLine: z.number().int().positive().optional(),
+  sizeBytes: z.number().int().nonnegative().optional(),
+  truncated: z.boolean().default(false),
+  isBinary: z.boolean().default(false),
+  error: z.string().nullable().optional(),
+});
+export type RunnerRepoReadFileResultMessage = z.infer<
+  typeof RunnerRepoReadFileResultMessageSchema
+>;
+
 export const RunnerSecurityScanResultMessageSchema = z.object({
   type: z.literal('security_scan_result'),
   scanId: z.string().min(1),
@@ -1461,6 +1503,8 @@ export const RunnerToServerMessageSchema = z.discriminatedUnion('type', [
   RunnerHarnessSyncStatusMessageSchema,
   RunnerSyncHarnessesResultMessageSchema,
   RunnerSecurityScanResultMessageSchema,
+  RunnerRepoListFilesResultMessageSchema,
+  RunnerRepoReadFileResultMessageSchema,
 ]);
 
 export type RunnerToServerMessage = z.infer<typeof RunnerToServerMessageSchema>;
@@ -2068,6 +2112,39 @@ export const ServerSyncHarnessesMessageSchema = z.object({
 });
 export type ServerSyncHarnessesMessage = z.infer<typeof ServerSyncHarnessesMessageSchema>;
 
+export const ServerRepoListFilesRequestMessageSchema = z.object({
+  type: z.literal('repo_list_files_request'),
+  requestId: z.string().min(1),
+  repoSlug: z.string().min(1),
+  cloneUrl: z.string().min(1),
+  defaultBranch: z.string().min(1).default('main'),
+  githubPat: z.string().nullable().optional(),
+  path: z.string().optional(),
+  ref: z.string().optional(),
+  maxDepth: z.number().int().min(1).max(10).optional(),
+  maxEntries: z.number().int().min(1).max(2000).optional(),
+});
+export type ServerRepoListFilesRequestMessage = z.infer<
+  typeof ServerRepoListFilesRequestMessageSchema
+>;
+
+export const ServerRepoReadFileRequestMessageSchema = z.object({
+  type: z.literal('repo_read_file_request'),
+  requestId: z.string().min(1),
+  repoSlug: z.string().min(1),
+  cloneUrl: z.string().min(1),
+  defaultBranch: z.string().min(1).default('main'),
+  githubPat: z.string().nullable().optional(),
+  path: z.string().min(1),
+  ref: z.string().optional(),
+  startLine: z.number().int().positive().optional(),
+  endLine: z.number().int().positive().optional(),
+  maxBytes: z.number().int().positive().max(524_288).optional(),
+});
+export type ServerRepoReadFileRequestMessage = z.infer<
+  typeof ServerRepoReadFileRequestMessageSchema
+>;
+
 export const ServerSecurityScanRequestMessageSchema = z.object({
   type: z.literal('security_scan_request'),
   scanId: z.string().min(1),
@@ -2128,6 +2205,8 @@ export const ServerToRunnerMessageSchema = z
     ServerSyncHarnessesMessageSchema,
     ServerCloseBrowserSessionMessageSchema,
     ServerSecurityScanRequestMessageSchema,
+    ServerRepoListFilesRequestMessageSchema,
+    ServerRepoReadFileRequestMessageSchema,
   ])
   .superRefine((msg, ctx) => {
     if (
