@@ -627,6 +627,7 @@ describe('shared Zod contracts', () => {
     expect(wrapped).toContain('Do NOT call ask_user');
     expect(wrapped).toContain('Do NOT write or edit repository worktree files');
     expect(wrapped).toContain('.system_generated/logs/plan.md');
+    expect(wrapped).toContain('UI acceptance checklist');
     expect(wrapped).toContain('Never end a turn silently after a denied tool call');
     expect(wrapped).toContain('Show remaining quota');
 

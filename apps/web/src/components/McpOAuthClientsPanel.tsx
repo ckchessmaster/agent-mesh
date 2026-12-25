@@ -3,6 +3,7 @@ import {
   Check,
   Copy,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -12,10 +13,10 @@ import {
 } from 'lucide-react';
 import {
   MCP_KEY_PRESET_SCOPES,
-  MCP_KEY_SCOPES,
   mcpKeyScopesToPreset,
   type McpKeyPermissionPreset,
   type McpKeyScope,
+  type UpdateMcpOAuthClientInput,
 } from '@agentmesh/shared';
 import { apiClient } from '../api/client';
 import type {
@@ -24,7 +25,50 @@ import type {
   McpOAuthClientsStatus,
   ProjectDto,
 } from '../api/types';
-import { PRESET_LABELS, SCOPE_LABELS } from './McpScopeFields';
+import { McpScopeFields, PRESET_LABELS, applyScopePreset } from './McpScopeFields';
+
+export function mergeAuthentikGroupNames(
+  fetchedGroups: readonly AuthentikGroup[],
+  existingGroupNames: readonly string[] | null | undefined,
+): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const g of fetchedGroups) {
+    if (!seen.has(g.name)) {
+      seen.add(g.name);
+      merged.push(g.name);
+    }
+  }
+  for (const name of existingGroupNames ?? []) {
+    if (!seen.has(name)) {
+      seen.add(name);
+      merged.push(name);
+    }
+  }
+  return merged;
+}
+
+export function buildMcpOAuthClientUpdatePayload(params: {
+  name: string;
+  redirectUrisText: string;
+  scopes: Iterable<McpKeyScope>;
+  projectIds: Iterable<string>;
+  groups: Iterable<string>;
+}): UpdateMcpOAuthClientInput {
+  const redirectUris = params.redirectUrisText
+    .split(/\r?\n|,/)
+    .map((u) => u.trim())
+    .filter(Boolean);
+  const projectList = [...params.projectIds];
+  const groupList = [...params.groups];
+  return {
+    name: params.name.trim(),
+    redirectUris,
+    scopes: [...params.scopes],
+    allowedProjectIds: projectList.length > 0 ? projectList : null,
+    allowedGroups: groupList.length > 0 ? groupList : null,
+  };
+}
 
 interface CreatedClientState {
   name: string;
@@ -103,6 +147,17 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
   const [selectedGroups, setSelectedGroups] = useState<Set<string>>(new Set());
   const [creating, setCreating] = useState(false);
 
+  // Edit form state
+  const [editingClientId, setEditingClientId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editRedirectUrisText, setEditRedirectUrisText] = useState('');
+  const [editPreset, setEditPreset] = useState<McpKeyPermissionPreset>('read_only');
+  const [editScopes, setEditScopes] = useState<Set<McpKeyScope>>(new Set());
+  const [editProjectIds, setEditProjectIds] = useState<Set<string>>(new Set());
+  const [editGroups, setEditGroups] = useState<Set<string>>(new Set());
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+
   const mcpUrl = useMemo(() => {
     if (typeof window === 'undefined') return '/mcp';
     return `${window.location.origin}/mcp`;
@@ -145,19 +200,103 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
     }
   };
 
-  const applyPreset = (nextPreset: McpKeyPermissionPreset) => {
+  const applyPreset = (nextPreset: Exclude<McpKeyPermissionPreset, 'custom'>) => {
     setPreset(nextPreset);
-    if (nextPreset !== 'custom') {
-      setSelectedScopes(new Set(MCP_KEY_PRESET_SCOPES[nextPreset]));
-    }
+    setSelectedScopes(applyScopePreset(nextPreset));
   };
 
   const toggleScope = (scope: McpKeyScope) => {
-    const next = new Set(selectedScopes);
-    if (next.has(scope)) next.delete(scope);
-    else next.add(scope);
-    setSelectedScopes(next);
-    setPreset(mcpKeyScopesToPreset([...next]));
+    setSelectedScopes((prev) => {
+      const next = new Set(prev);
+      if (next.has(scope)) next.delete(scope);
+      else next.add(scope);
+      setPreset(mcpKeyScopesToPreset([...next]));
+      return next;
+    });
+  };
+
+  const toggleProject = (projectId: string) => {
+    setSelectedProjectIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(projectId)) next.delete(projectId);
+      else next.add(projectId);
+      return next;
+    });
+  };
+
+  const openEdit = (client: McpOAuthClientDto) => {
+    if (editingClientId === client.id) {
+      setEditingClientId(null);
+      setEditError(null);
+      return;
+    }
+    setEditingClientId(client.id);
+    setEditName(client.name);
+    setEditRedirectUrisText(client.redirectUris.join('\n'));
+    setEditScopes(new Set(client.scopes));
+    setEditPreset(mcpKeyScopesToPreset(client.scopes));
+    setEditProjectIds(new Set(client.allowedProjectIds ?? []));
+    setEditGroups(new Set(client.allowedGroups ?? []));
+    setEditError(null);
+  };
+
+  const cancelEdit = () => {
+    setEditingClientId(null);
+    setEditError(null);
+  };
+
+  const applyEditPreset = (nextPreset: Exclude<McpKeyPermissionPreset, 'custom'>) => {
+    setEditPreset(nextPreset);
+    setEditScopes(applyScopePreset(nextPreset));
+  };
+
+  const toggleEditScope = (scope: McpKeyScope) => {
+    setEditScopes((prev) => {
+      const next = new Set(prev);
+      if (next.has(scope)) next.delete(scope);
+      else next.add(scope);
+      setEditPreset(mcpKeyScopesToPreset([...next]));
+      return next;
+    });
+  };
+
+  const toggleEditProject = (projectId: string) => {
+    setEditProjectIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(projectId)) next.delete(projectId);
+      else next.add(projectId);
+      return next;
+    });
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent, client: McpOAuthClientDto) => {
+    e.preventDefault();
+    const payload = buildMcpOAuthClientUpdatePayload({
+      name: editName,
+      redirectUrisText: editRedirectUrisText,
+      scopes: editScopes,
+      projectIds: editProjectIds,
+      groups: editGroups,
+    });
+    if (!payload.name || !payload.redirectUris?.length || !payload.scopes?.length) {
+      setEditError('Name, at least one redirect URI, and at least one scope are required.');
+      return;
+    }
+    setEditSaving(true);
+    setEditError(null);
+    try {
+      const updated = await apiClient.updateMcpOAuthClient(client.id, payload);
+      setClients((prev) =>
+        prev
+          .map((c) => (c.id === updated.id ? updated : c))
+          .sort((a, b) => a.name.localeCompare(b.name)),
+      );
+      setEditingClientId(null);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'Failed to update OAuth client.');
+    } finally {
+      setEditSaving(false);
+    }
   };
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -424,32 +563,16 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
           onSubmit={(e) => void handleCreate(e)}
           className="space-y-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4"
         >
-          <div className="grid gap-4 sm:grid-cols-2">
-            <label className="block space-y-1 text-sm">
-              <span className="font-medium text-[var(--text-primary)]">Client Name</span>
-              <input
-                required
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder="Gemini Web"
-                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-sm"
-              />
-            </label>
-            <label className="block space-y-1 text-sm">
-              <span className="font-medium text-[var(--text-primary)]">Permission Preset</span>
-              <select
-                value={preset}
-                onChange={(e) => applyPreset(e.target.value as McpKeyPermissionPreset)}
-                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-sm"
-              >
-                {(Object.keys(PRESET_LABELS) as McpKeyPermissionPreset[]).map((p) => (
-                  <option key={p} value={p}>
-                    {PRESET_LABELS[p]}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
+          <label className="block space-y-1 text-sm">
+            <span className="font-medium text-[var(--text-primary)]">Client Name</span>
+            <input
+              required
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="Gemini Web"
+              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-sm"
+            />
+          </label>
 
           <label className="block space-y-1 text-sm">
             <span className="font-medium text-[var(--text-primary)]">
@@ -465,24 +588,16 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
             />
           </label>
 
-          <div className="space-y-1.5">
-            <div className="text-sm font-medium text-[var(--text-primary)]">Scopes</div>
-            <div className="grid gap-1.5 sm:grid-cols-2">
-              {MCP_KEY_SCOPES.map((scope) => (
-                <label
-                  key={scope}
-                  className="flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs"
-                >
-                  <input
-                    type="checkbox"
-                    checked={selectedScopes.has(scope)}
-                    onChange={() => toggleScope(scope)}
-                  />
-                  <span>{SCOPE_LABELS[scope]}</span>
-                </label>
-              ))}
-            </div>
-          </div>
+          <McpScopeFields
+            preset={preset}
+            selectedScopes={selectedScopes}
+            selectedProjectIds={selectedProjectIds}
+            projects={projects}
+            onApplyPreset={applyPreset}
+            onToggleScope={toggleScope}
+            onToggleProject={toggleProject}
+            idPrefix="mcp-oauth-create"
+          />
 
           {groups.length > 0 && (
             <div className="space-y-1.5">
@@ -506,34 +621,6 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
                       }}
                     />
                     <span>{g.name}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {projects.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="text-sm font-medium text-[var(--text-primary)]">
-                Project Allowlist (empty = all projects)
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {projects.map((p) => (
-                  <label
-                    key={p.id}
-                    className="flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-subtle)] px-3 py-1 text-xs"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={selectedProjectIds.has(p.id)}
-                      onChange={() => {
-                        const next = new Set(selectedProjectIds);
-                        if (next.has(p.id)) next.delete(p.id);
-                        else next.add(p.id);
-                        setSelectedProjectIds(next);
-                      }}
-                    />
-                    <span>{p.name}</span>
                   </label>
                 ))}
               </div>
@@ -573,11 +660,13 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
           {clients.map((client) => {
             const badge = statusBadge(client);
             const busy = pendingActionId === client.id;
+            const availableGroups = mergeAuthentikGroupNames(groups, client.allowedGroups);
             return (
               <div
                 key={client.id}
-                className="flex flex-col gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:flex-row sm:items-start sm:justify-between"
+                className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4"
               >
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                 <div className="min-w-0 space-y-1.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold text-[var(--text-primary)]">{client.name}</span>
@@ -655,6 +744,14 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
                       <button
                         type="button"
                         disabled={busy}
+                        onClick={() => openEdit(client)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-xs hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                      >
+                        <Pencil className="h-3.5 w-3.5" /> Edit
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
                         onClick={() => void handleToggleEnabled(client)}
                         className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-xs hover:bg-[var(--bg-elevated)] disabled:opacity-50"
                       >
@@ -679,6 +776,105 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
                     <Trash2 className="h-3.5 w-3.5" /> Delete
                   </button>
                 </div>
+                </div>
+                {editingClientId === client.id && !client.revokedAt && (
+                  <form
+                    onSubmit={(e) => void handleSaveEdit(e, client)}
+                    className="space-y-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 text-xs"
+                  >
+                    {editError && (
+                      <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2 text-xs text-rose-700 dark:text-rose-300">
+                        {editError}
+                      </div>
+                    )}
+                    {status && !status.authentikConfigured && (
+                      <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-800 dark:text-amber-200">
+                        Authentik Admin API is not configured. Scopes and project allowlists will
+                        still update in AgentMesh; name, redirect URIs, and group bindings will
+                        not sync to Authentik.
+                      </div>
+                    )}
+                    <label className="block space-y-1 text-xs">
+                      <span className="font-medium text-[var(--text-primary)]">Client Name</span>
+                      <input
+                        required
+                        value={editName}
+                        onChange={(e) => setEditName(e.target.value)}
+                        className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+                      />
+                    </label>
+                    <label className="block space-y-1 text-xs">
+                      <span className="font-medium text-[var(--text-primary)]">
+                        Redirect URIs (one per line)
+                      </span>
+                      <textarea
+                        required
+                        rows={2}
+                        value={editRedirectUrisText}
+                        onChange={(e) => setEditRedirectUrisText(e.target.value)}
+                        className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                      />
+                    </label>
+
+                    <McpScopeFields
+                      preset={editPreset}
+                      selectedScopes={editScopes}
+                      selectedProjectIds={editProjectIds}
+                      projects={projects}
+                      onApplyPreset={applyEditPreset}
+                      onToggleScope={toggleEditScope}
+                      onToggleProject={toggleEditProject}
+                      idPrefix={`mcp-oauth-edit-${client.id}`}
+                    />
+
+                    {availableGroups.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-medium text-[var(--text-secondary)]">
+                          Allowed Authentik Groups (optional)
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {availableGroups.map((groupName) => (
+                            <label
+                              key={`${client.id}-grp-${groupName}`}
+                              className="flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-xs"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={editGroups.has(groupName)}
+                                onChange={() => {
+                                  const next = new Set(editGroups);
+                                  if (next.has(groupName)) next.delete(groupName);
+                                  else next.add(groupName);
+                                  setEditGroups(next);
+                                }}
+                              />
+                              <span>{groupName}</span>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={editSaving}
+                        onClick={cancelEdit}
+                        className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={editSaving || !editName.trim() || editScopes.size === 0}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+                      >
+                        {editSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        Save Changes
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
             );
           })}

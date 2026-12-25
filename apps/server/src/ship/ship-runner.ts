@@ -475,6 +475,7 @@ function formatPrReviewPrompt(params: {
     '2. **Security** — injection, authz gaps, secrets in code or logs, unsafe input handling.',
     '3. **Tests** — is the change covered? Are existing tests still meaningful?',
     '4. **Maintainability** — dead code, unclear naming, needless complexity, missing error handling.',
+    '5. **UI & Wiring Completeness** — flag new/modified user-facing endpoints (POST/PATCH/DELETE), API client methods, or newly extracted UI components that are not wired into a mounted component, or planned UI actions dropped during implementation. Treat as blocking (`request_changes`) when introduced by this PR; non-blocking (`comment`) for unrelated pre-existing gaps.',
     '',
     '### Required output format',
     'Start with exactly one fenced JSON block:',

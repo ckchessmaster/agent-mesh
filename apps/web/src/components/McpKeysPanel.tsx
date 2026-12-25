@@ -4,6 +4,7 @@ import {
   Copy,
   KeyRound,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -12,14 +13,14 @@ import {
 } from 'lucide-react';
 import {
   MCP_KEY_PRESET_SCOPES,
-  MCP_KEY_SCOPES,
   mcpKeyScopesToPreset,
   type McpKeyPermissionPreset,
   type McpKeyScope,
+  type UpdateMcpKeyInput,
 } from '@agentmesh/shared';
 import { apiClient } from '../api/client';
 import type { McpKeyDto, ProjectDto } from '../api/types';
-import { PRESET_LABELS, SCOPE_LABELS } from './McpScopeFields';
+import { McpScopeFields, PRESET_LABELS, applyScopePreset } from './McpScopeFields';
 
 const EXPIRATION_OPTIONS: Array<{ label: string; days: number | null }> = [
   { label: 'Never expires', days: null },
@@ -28,6 +29,31 @@ const EXPIRATION_OPTIONS: Array<{ label: string; days: number | null }> = [
   { label: '30 days', days: 30 },
   { label: '90 days', days: 90 },
 ];
+
+export type McpKeyEditExpirationMode = 'keep' | 'never' | '1' | '7' | '30' | '90';
+
+export function buildMcpKeyUpdatePayload(params: {
+  name: string;
+  scopes: Iterable<McpKeyScope>;
+  projectIds: Iterable<string>;
+  expirationMode: McpKeyEditExpirationMode;
+  nowMs?: number;
+}): UpdateMcpKeyInput {
+  const projectList = [...params.projectIds];
+  const payload: UpdateMcpKeyInput = {
+    name: params.name.trim(),
+    scopes: [...params.scopes],
+    allowedProjectIds: projectList.length > 0 ? projectList : null,
+  };
+  if (params.expirationMode === 'never') {
+    payload.expiresAt = null;
+  } else if (params.expirationMode !== 'keep') {
+    const days = Number(params.expirationMode);
+    const now = params.nowMs ?? Date.now();
+    payload.expiresAt = new Date(now + days * 24 * 60 * 60 * 1000).toISOString();
+  }
+  return payload;
+}
 
 interface CreatedKeyState {
   name: string;
@@ -103,6 +129,16 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
   const [expirationDays, setExpirationDays] = useState<number | null>(null);
   const [creating, setCreating] = useState(false);
 
+  // Edit form state
+  const [editingKeyId, setEditingKeyId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editPreset, setEditPreset] = useState<McpKeyPermissionPreset>('read_only');
+  const [editScopes, setEditScopes] = useState<Set<McpKeyScope>>(new Set());
+  const [editProjectIds, setEditProjectIds] = useState<Set<string>>(new Set());
+  const [editExpirationMode, setEditExpirationMode] = useState<McpKeyEditExpirationMode>('keep');
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+
   const mcpUrl = useMemo(() => {
     if (typeof window === 'undefined') return '/mcp';
     return `${window.location.origin}/mcp`;
@@ -150,11 +186,9 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
     }
   };
 
-  const applyPreset = (next: McpKeyPermissionPreset) => {
+  const applyPreset = (next: Exclude<McpKeyPermissionPreset, 'custom'>) => {
     setPreset(next);
-    if (next !== 'custom') {
-      setSelectedScopes(new Set(MCP_KEY_PRESET_SCOPES[next]));
-    }
+    setSelectedScopes(applyScopePreset(next));
   };
 
   const toggleScope = (scope: McpKeyScope) => {
@@ -165,14 +199,7 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
       } else {
         next.add(scope);
       }
-      // Any manual edit beyond the named preset set flips the form to custom.
-      const presetScopes = preset !== 'custom' ? MCP_KEY_PRESET_SCOPES[preset] : null;
-      if (
-        presetScopes &&
-        !(presetScopes.length === next.size && presetScopes.every((s) => next.has(s)))
-      ) {
-        setPreset('custom');
-      }
+      setPreset(mcpKeyScopesToPreset([...next]));
       return next;
     });
   };
@@ -187,6 +214,75 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
       }
       return next;
     });
+  };
+
+  const openEdit = (key: McpKeyDto) => {
+    if (editingKeyId === key.id) {
+      setEditingKeyId(null);
+      setEditError(null);
+      return;
+    }
+    setEditingKeyId(key.id);
+    setEditName(key.name);
+    setEditScopes(new Set(key.scopes));
+    setEditPreset(mcpKeyScopesToPreset(key.scopes));
+    setEditProjectIds(new Set(key.allowedProjectIds ?? []));
+    setEditExpirationMode('keep');
+    setEditError(null);
+  };
+
+  const cancelEdit = () => {
+    setEditingKeyId(null);
+    setEditError(null);
+  };
+
+  const applyEditPreset = (next: Exclude<McpKeyPermissionPreset, 'custom'>) => {
+    setEditPreset(next);
+    setEditScopes(applyScopePreset(next));
+  };
+
+  const toggleEditScope = (scope: McpKeyScope) => {
+    setEditScopes((prev) => {
+      const next = new Set(prev);
+      if (next.has(scope)) next.delete(scope);
+      else next.add(scope);
+      setEditPreset(mcpKeyScopesToPreset([...next]));
+      return next;
+    });
+  };
+
+  const toggleEditProject = (projectId: string) => {
+    setEditProjectIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(projectId)) next.delete(projectId);
+      else next.add(projectId);
+      return next;
+    });
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent, key: McpKeyDto) => {
+    e.preventDefault();
+    if (!editName.trim() || editScopes.size === 0) {
+      setEditError('Key name and at least one capability are required.');
+      return;
+    }
+    setEditSaving(true);
+    setEditError(null);
+    try {
+      const payload = buildMcpKeyUpdatePayload({
+        name: editName,
+        scopes: editScopes,
+        projectIds: editProjectIds,
+        expirationMode: editExpirationMode,
+      });
+      await apiClient.updateMcpKey(key.id, payload);
+      setEditingKeyId(null);
+      await refresh();
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'Failed to update MCP key');
+    } finally {
+      setEditSaving(false);
+    }
   };
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -388,84 +484,17 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
             </label>
           </div>
 
-          <div>
-            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-              Permission level
-            </span>
-            <div className="flex flex-wrap gap-1.5">
-              {(Object.keys(PRESET_LABELS) as McpKeyPermissionPreset[]).map((option) => (
-                <button
-                  key={option}
-                  type="button"
-                  onClick={() => applyPreset(option)}
-                  className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
-                    preset === option
-                      ? 'border-indigo-500 bg-indigo-500/10 text-indigo-700 dark:text-indigo-400'
-                      : 'border-[var(--border-strong)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]'
-                  }`}
-                >
-                  {PRESET_LABELS[option]}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div>
-            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-              Capabilities ({selectedScopes.size} selected)
-            </span>
-            <div className="grid gap-1 sm:grid-cols-2">
-              {MCP_KEY_SCOPES.map((scope) => (
-                <label
-                  key={scope}
-                  className="flex items-center gap-2 rounded-lg px-1.5 py-1 hover:bg-[var(--bg-elevated)]"
-                >
-                  <input
-                    type="checkbox"
-                    checked={selectedScopes.has(scope)}
-                    onChange={() => toggleScope(scope)}
-                    className="h-3.5 w-3.5 rounded border-[var(--border-strong)]"
-                  />
-                  <span className="text-[var(--text-primary)]">{SCOPE_LABELS[scope]}</span>
-                  <code className="ml-auto font-mono text-[10px] text-[var(--text-muted)]">
-                    {scope}
-                  </code>
-                </label>
-              ))}
-            </div>
-            {selectedScopes.size === 0 && (
-              <p className="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
-                Select at least one capability.
-              </p>
-            )}
-          </div>
-
-          {projects.length > 0 && (
-            <div>
-              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                Project access{' '}
-                <span className="font-normal text-[var(--text-muted)]">
-                  (none selected = all projects + global resources)
-                </span>
-              </span>
-              <div className="grid gap-1 sm:grid-cols-2">
-                {projects.map((project) => (
-                  <label
-                    key={project.id}
-                    className="flex items-center gap-2 rounded-lg px-1.5 py-1 hover:bg-[var(--bg-elevated)]"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={selectedProjectIds.has(project.id)}
-                      onChange={() => toggleProject(project.id)}
-                      className="h-3.5 w-3.5 rounded border-[var(--border-strong)]"
-                    />
-                    <span className="text-[var(--text-primary)]">{project.name}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-          )}
+          <McpScopeFields
+            preset={preset}
+            selectedScopes={selectedScopes}
+            selectedProjectIds={selectedProjectIds}
+            projects={projects}
+            showScopeCodes
+            onApplyPreset={applyPreset}
+            onToggleScope={toggleScope}
+            onToggleProject={toggleProject}
+            idPrefix="mcp-key-create"
+          />
 
           <div className="flex justify-end gap-2">
             <button
@@ -528,6 +557,17 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
+                    {!key.revokedAt && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => openEdit(key)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        Edit
+                      </button>
+                    )}
                     {!key.revokedAt && (
                       <button
                         type="button"
@@ -595,6 +635,84 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
                   <span>Created: {formatDate(key.createdAt)}</span>
                   {key.revokedAt && <span>Revoked: {formatDate(key.revokedAt)}</span>}
                 </div>
+                {editingKeyId === key.id && !key.revokedAt && (
+                  <form
+                    onSubmit={(e) => void handleSaveEdit(e, key)}
+                    className="mt-3 space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-xs"
+                  >
+                    {editError && (
+                      <div className="rounded-lg border border-rose-600/35 bg-rose-500/10 p-2 text-xs text-rose-700 dark:text-rose-400">
+                        {editError}
+                      </div>
+                    )}
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <label className="block">
+                        <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                          Key name *
+                        </span>
+                        <input
+                          type="text"
+                          required
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                          className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                          Expiration
+                        </span>
+                        <select
+                          value={editExpirationMode}
+                          onChange={(e) =>
+                            setEditExpirationMode(e.target.value as McpKeyEditExpirationMode)
+                          }
+                          className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 text-base text-[var(--text-primary)] sm:text-xs"
+                        >
+                          <option value="keep">
+                            Keep current ({key.expiresAt ? formatDate(key.expiresAt) : 'Never'})
+                          </option>
+                          <option value="never">Never expires</option>
+                          <option value="1">24 hours from now</option>
+                          <option value="7">7 days from now</option>
+                          <option value="30">30 days from now</option>
+                          <option value="90">90 days from now</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    <McpScopeFields
+                      preset={editPreset}
+                      selectedScopes={editScopes}
+                      selectedProjectIds={editProjectIds}
+                      projects={projects}
+                      showScopeCodes
+                      onApplyPreset={applyEditPreset}
+                      onToggleScope={toggleEditScope}
+                      onToggleProject={toggleEditProject}
+                      idPrefix={`mcp-key-edit-${key.id}`}
+                    />
+
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={editSaving}
+                        onClick={cancelEdit}
+                        className="rounded-xl border border-[var(--border-strong)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={editSaving || !editName.trim() || editScopes.size === 0}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                      >
+                        {editSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        Save Changes
+                      </button>
+                    </div>
+                  </form>
+                )}
               </li>
             );
           })}
