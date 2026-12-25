@@ -29,15 +29,24 @@ export interface McpServerRoutesDeps {
 const DEFAULT_TEST_TIMEOUT_MS = 20_000;
 
 export function registerMcpServerRoutes(app: FastifyInstance, deps: McpServerRoutesDeps): void {
-  app.get<{ Querystring: { projectId?: string } }>('/api/mcp-servers', async (request) => {
+  app.get<{ Querystring: { projectId?: string; all?: string } }>('/api/mcp-servers', async (request) => {
     if (!deps.mcpServerStore) {
       return { servers: [] };
     }
+    // `?all=true` lists servers across every project (global + all projects).
+    // Used by admin surfaces (MCP Keys / OAuth Clients delegation pickers) that
+    // must see project-scoped delegated servers, not just global ones.
+    // Default (no params) stays global-only for backwards compatibility.
+    const listAll = request.query.all?.trim().toLowerCase() === 'true';
     const rawProjectId = request.query.projectId?.trim();
-    const servers = await deps.mcpServerStore.list({
-      projectId: rawProjectId || null,
-      includeGlobal: true,
-    });
+    const servers = await deps.mcpServerStore.list(
+      listAll
+        ? {}
+        : {
+            projectId: rawProjectId || null,
+            includeGlobal: true,
+          },
+    );
     return { servers };
   });
 

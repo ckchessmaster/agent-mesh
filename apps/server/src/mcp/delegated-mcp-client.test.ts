@@ -41,6 +41,57 @@ function makeMasterKey(): Buffer {
   return randomBytes(32);
 }
 
+/** Minimal Streamable HTTP upstream stub: initialize + tools/list + tools/call. */
+function makeUpstreamFetch(toolNames: string[]) {
+  let sessionSeq = 0;
+  return vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { id?: string; method?: string };
+    if (body.method === 'initialize') {
+      sessionSeq += 1;
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26' } }),
+        {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            'mcp-session-id': `sess-${sessionSeq}`,
+          },
+        },
+      );
+    }
+    if (body.method === 'notifications/initialized') {
+      return new Response('', { status: 202 });
+    }
+    if (body.method === 'tools/list') {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            tools: toolNames.map((name) => ({
+              name,
+              description: `desc ${name}`,
+              inputSchema: { type: 'object' },
+            })),
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (body.method === 'tools/call') {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { content: [{ type: 'text', text: 'ok' }], isError: false },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response('not found', { status: 404 });
+  });
+}
+
 describe('Delegated MCP shared schemas & store defaults', () => {
   it('excludes mcp:delegate from all named presets and defaults tool access to write', () => {
     for (const presetScopes of Object.values(MCP_KEY_PRESET_SCOPES)) {
@@ -271,6 +322,151 @@ describe('DelegatedMcpClient', () => {
         { key: readOnlyKey, policy: { readOnly: true } },
       ),
     ).rejects.toBeInstanceOf(DelegatedMcpError);
+  });
+
+  it('scopes canHandleTool per key so warm route caches never leak tool existence', async () => {
+    const store = new InMemoryMcpServerStore(makeMasterKey());
+    const server = await store.create({
+      scope: 'global',
+      name: 'homelab',
+      transport: 'http',
+      url: 'https://manage.example.com/mcp',
+      allowDelegation: true,
+      delegatedAllowedTools: [
+        { name: 'list_hosts', access: 'read' },
+        { name: 'reboot_host', access: 'write' },
+      ],
+    });
+    const projectServer = await store.create({
+      scope: 'project',
+      projectId: 'proj-1',
+      name: 'proj-srv',
+      transport: 'http',
+      url: 'https://proj.example.com/mcp',
+      allowDelegation: true,
+      delegatedAllowedTools: [{ name: 'ping', access: 'read' }],
+    });
+    const fetchMock = makeUpstreamFetch(['list_hosts', 'reboot_host', 'ping']);
+    const client = new DelegatedMcpClient({ mcpServerStore: store, fetchImpl: fetchMock });
+
+    // Warm the shared route cache with a fully-privileged key.
+    const adminKey = makeKey({ allowedDelegatedServerIds: [server.id, projectServer.id] });
+    const listed = await client.listDelegatedToolsForKey(adminKey);
+    expect(listed.map((t) => t.name).sort()).toEqual([
+      'homelab__list_hosts',
+      'homelab__reboot_host',
+      'proj-srv__ping',
+    ]);
+
+    // Key without mcp:delegate scope → tool is invisible (-32602), even though
+    // the route is cached from another key.
+    const noScopeKey = makeKey({ scopes: ['projects:read'], allowedDelegatedServerIds: [server.id] });
+    expect(await client.canHandleTool('homelab__list_hosts', { key: noScopeKey })).toBe(false);
+
+    // Key with scope but empty server allowlist → invisible.
+    const emptyKey = makeKey({ allowedDelegatedServerIds: [] });
+    expect(await client.canHandleTool('homelab__list_hosts', { key: emptyKey })).toBe(false);
+
+    // Key whose allowlist names a different server → invisible.
+    const otherServerKey = makeKey({ allowedDelegatedServerIds: ['some-other-server'] });
+    expect(await client.canHandleTool('homelab__list_hosts', { key: otherServerKey })).toBe(false);
+
+    // Project-restricted key cannot see a project server outside its allowlist.
+    const wrongProjectKey = makeKey({
+      allowedDelegatedServerIds: [projectServer.id],
+      allowedProjectIds: ['proj-2'],
+    });
+    expect(await client.canHandleTool('proj-srv__ping', { key: wrongProjectKey })).toBe(false);
+
+    // Per-tool restriction and readOnly policy are honored by canHandleTool too.
+    const restrictedKey = makeKey({
+      allowedDelegatedServerIds: [server.id],
+      delegatedToolAllowlist: { [server.id]: ['list_hosts'] },
+    });
+    expect(await client.canHandleTool('homelab__list_hosts', { key: restrictedKey })).toBe(true);
+    expect(await client.canHandleTool('homelab__reboot_host', { key: restrictedKey })).toBe(false);
+    expect(
+      await client.canHandleTool('homelab__reboot_host', {
+        key: adminKey,
+        policy: { readOnly: true },
+      }),
+    ).toBe(false);
+    expect(
+      await client.canHandleTool('homelab__list_hosts', {
+        key: adminKey,
+        policy: { readOnly: true },
+      }),
+    ).toBe(true);
+
+    // A key that may see the tool still gets a successful call.
+    const result = await client.callDelegatedTool('homelab__list_hosts', {}, { key: adminKey });
+    expect(result.isError).toBeFalsy();
+  });
+
+  it('fails closed when two upstream tools sanitize to the same exposed name', async () => {
+    const store = new InMemoryMcpServerStore(makeMasterKey());
+    const server = await store.create({
+      scope: 'global',
+      name: 'collide',
+      transport: 'http',
+      url: 'https://collide.example.com/mcp',
+      allowDelegation: true,
+      delegatedAllowedTools: [
+        { name: 'b_c', access: 'read' },
+        { name: 'b__c', access: 'read' },
+        { name: 'ping', access: 'read' },
+      ],
+    });
+    const client = new DelegatedMcpClient({
+      mcpServerStore: store,
+      fetchImpl: makeUpstreamFetch(['b_c', 'b__c', 'ping']),
+    });
+    const key = makeKey({ allowedDelegatedServerIds: [server.id] });
+
+    // 'b_c' and 'b__c' both expose as collide__b_c → ambiguous pair fails closed;
+    // the unambiguous tool stays available.
+    const listed = await client.listDelegatedToolsForKey(key);
+    expect(listed.map((t) => t.name)).toEqual(['collide__ping']);
+    expect(await client.canHandleTool('collide__b_c', { key })).toBe(false);
+    await expect(
+      client.callDelegatedTool('collide__b_c', {}, { key }),
+    ).rejects.toMatchObject({ errorCode: 'not_found' });
+  });
+
+  it('fails closed when explicit prefixes from different servers sanitize identically', async () => {
+    const store = new InMemoryMcpServerStore(makeMasterKey());
+    const serverA = await store.create({
+      scope: 'global',
+      name: 'srv-a',
+      transport: 'http',
+      url: 'https://a.example.com/mcp',
+      allowDelegation: true,
+      delegatedToolPrefix: 'coll',
+      delegatedAllowedTools: [{ name: 'ping', access: 'read' }],
+    });
+    const serverB = await store.create({
+      scope: 'global',
+      name: 'srv-b',
+      transport: 'http',
+      url: 'https://b.example.com/mcp',
+      allowDelegation: true,
+      delegatedToolPrefix: 'coll-',
+      delegatedAllowedTools: [{ name: 'ping', access: 'read' }],
+    });
+    const client = new DelegatedMcpClient({
+      mcpServerStore: store,
+      fetchImpl: makeUpstreamFetch(['ping']),
+    });
+    const key = makeKey({ allowedDelegatedServerIds: [serverA.id, serverB.id] });
+
+    // 'coll' and 'coll-' both sanitize to prefix 'coll' → both tools are dropped
+    // (fail closed) rather than one silently overwriting the other's route.
+    const listed = await client.listDelegatedToolsForKey(key);
+    expect(listed).toEqual([]);
+    expect(await client.canHandleTool('coll__ping', { key })).toBe(false);
+    await expect(
+      client.callDelegatedTool('coll__ping', {}, { key }),
+    ).rejects.toMatchObject({ errorCode: 'not_found' });
   });
 
   it('redacts secrets from errors and enforces maxResponseBytes', async () => {

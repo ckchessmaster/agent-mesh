@@ -193,7 +193,9 @@ export function McpOAuthClientsPanel({ projects = [] }: McpOAuthClientsPanelProp
       const [nextStatus, nextClients, nextServers] = await Promise.all([
         apiClient.getMcpOAuthStatus(),
         apiClient.listMcpOAuthClients(),
-        apiClient.listMcpServers().catch(() => [] as McpServerDto[]),
+        // `all: true` so project-scoped delegated servers are visible, grantable,
+        // and revocable here — not just global ones.
+        apiClient.listMcpServers(undefined, { all: true }).catch(() => [] as McpServerDto[]),
       ]);
       setStatus(nextStatus);
       setClients(nextClients);

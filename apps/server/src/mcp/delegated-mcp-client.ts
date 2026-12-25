@@ -536,7 +536,21 @@ export class DelegatedMcpClient {
       allServers.filter((s) => s.transport === 'http' && s.allowDelegation),
     );
     const readOnly = Boolean(policy?.readOnly);
-    const descriptors: DelegatedToolDescriptor[] = [];
+
+    // Pass 1: discover tools and compute candidate exposed names WITHOUT
+    // touching the shared route map. Exposed names are only injective up to
+    // sanitization (e.g. explicit prefixes "coll" and "coll-" both sanitize to
+    // "coll", and upstream tools "b_c" / "b__c" collapse identically), so any
+    // name claimed by two different (server, tool) pairs is ambiguous and
+    // fails closed for everyone instead of silently overwriting a route.
+    interface RouteCandidate {
+      exposedName: string;
+      route: ToolRouteEntry;
+      descriptor: DelegatedToolDescriptor;
+    }
+    const ownerByExposedName = new Map<string, ToolRouteEntry>();
+    const ambiguousNames = new Set<string>();
+    const candidates: RouteCandidate[] = [];
 
     for (const server of eligibleServers) {
       const allowedEntries = resolveAllowedToolsForKey(
@@ -568,17 +582,57 @@ export class DelegatedMcpClient {
         const upstreamTool = discoveredByName.get(entry.name);
         if (!upstreamTool) continue;
         const exposedName = buildDelegatedToolName(prefix, server.id, entry.name);
-        this.toolRoutes.set(exposedName, {
+        if (ambiguousNames.has(exposedName)) continue;
+        const route: ToolRouteEntry = {
           serverId: server.id,
           upstreamToolName: entry.name,
           access: entry.access,
-        });
-        descriptors.push({
-          name: exposedName,
-          description: upstreamTool.description,
-          inputSchema: upstreamTool.inputSchema,
+        };
+        const priorOwner = ownerByExposedName.get(exposedName);
+        const existingRoute = this.toolRoutes.get(exposedName);
+        const conflictsWith = (other: ToolRouteEntry | undefined) =>
+          other !== undefined &&
+          (other.serverId !== route.serverId || other.upstreamToolName !== route.upstreamToolName);
+        if (conflictsWith(priorOwner) || conflictsWith(existingRoute)) {
+          ambiguousNames.add(exposedName);
+          logger?.warn?.(
+            {
+              event: 'mcp_delegated_tool_name_collision',
+              exposedName,
+              serverId: server.id,
+              serverName: server.name,
+              upstreamToolName: entry.name,
+              conflictingRoute: priorOwner ?? existingRoute ?? null,
+            },
+            'mcp_delegated_tool_name_collision',
+          );
+          continue;
+        }
+        ownerByExposedName.set(exposedName, route);
+        candidates.push({
+          exposedName,
+          route,
+          descriptor: {
+            name: exposedName,
+            description: upstreamTool.description,
+            inputSchema: upstreamTool.inputSchema,
+          },
         });
       }
+    }
+
+    // Pass 2: commit unambiguous routes and evict any stale route that is now
+    // ambiguous, then build the descriptor list.
+    const descriptors: DelegatedToolDescriptor[] = [];
+    for (const ambiguousName of ambiguousNames) {
+      this.toolRoutes.delete(ambiguousName);
+    }
+    for (const candidate of candidates) {
+      // A name that became ambiguous after this candidate was collected is
+      // dropped for every owner, not just the later claimant.
+      if (ambiguousNames.has(candidate.exposedName)) continue;
+      this.toolRoutes.set(candidate.exposedName, candidate.route);
+      descriptors.push(candidate.descriptor);
     }
 
     return descriptors;
@@ -603,11 +657,38 @@ export class DelegatedMcpClient {
     return this.toolRoutes.get(exposedName) ?? null;
   }
 
+  /**
+   * Whether the *calling key* may invoke `exposedName` as a delegated tool.
+   *
+   * Mirrors tools/list visibility (scope, per-key server allowlist, project
+   * access, per-key tool allowlist, readOnly policy) so a key that cannot see a
+   * tool always gets `-32602 Unknown tool`, regardless of how warm this
+   * replica's shared route cache is. Previously a cached route from another key
+   * made this return true and leaked tool existence across keys as `forbidden`.
+   */
   async canHandleTool(exposedName: string, ctx: DelegatedToolCallContext): Promise<boolean> {
-    if (this.toolRoutes.has(exposedName)) return true;
-    if (!exposedName.includes('__')) return false;
-    const route = await this.resolveToolRouteForKey(exposedName, ctx.key, ctx.policy, ctx.logger);
-    return route !== null;
+    const { key } = ctx;
+    if (!key.scopes.includes('mcp:delegate')) return false;
+    if (!key.allowedDelegatedServerIds || key.allowedDelegatedServerIds.length === 0) {
+      return false;
+    }
+
+    const route = await this.resolveToolRouteForKey(exposedName, key, ctx.policy, ctx.logger);
+    if (!route) return false;
+    if (!key.allowedDelegatedServerIds.includes(route.serverId)) return false;
+
+    const spec = await this.mcpServerStore.resolveSpecForDelegation(route.serverId, {
+      requireEnabledAndAllowed: true,
+    });
+    if (!spec) return false;
+    if (!isProjectAllowed(key, spec.projectId)) return false;
+
+    const liveEntry = spec.delegatedAllowedTools.find((t) => t.name === route.upstreamToolName);
+    if (!liveEntry) return false;
+    return (
+      resolveAllowedToolsForKey(spec.id, [liveEntry], key, Boolean(ctx.policy?.readOnly)).length >
+      0
+    );
   }
 
   async callDelegatedTool(

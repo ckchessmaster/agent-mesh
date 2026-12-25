@@ -2070,6 +2070,21 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
         ctx.key,
         existing.scope === 'project' ? (existing.projectId ?? null) : null,
       );
+      // Anti-retargeting guard: an already-delegated server keeps pointing at an
+      // admin-approved upstream endpoint, so /mcp keys must not be able to change
+      // where (or how) delegated traffic is sent. url/transport/headers changes
+      // would silently redirect admin-approved delegation to a new upstream.
+      if (existing.allowDelegation) {
+        const retargetFields = ['url', 'transport', 'headers'].filter((field) =>
+          Object.prototype.hasOwnProperty.call(rest, field),
+        );
+        if (retargetFields.length > 0) {
+          throw new McpToolError(
+            'forbidden',
+            `Cannot change ${retargetFields.join(', ')} on a delegated MCP server over /mcp — upstream endpoint changes must be made via the admin UI or REST API so delegation stays pointed at the admin-approved endpoint.`,
+          );
+        }
+      }
       const input = parseArgs(UpdateMcpServerInputSchema, rest);
       const effectiveTransport = input.transport ?? existing.transport;
       if (effectiveTransport === 'stdio' && !policy.allowStdioRegistration) {
@@ -2095,6 +2110,9 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
         if (!server) {
           throw new McpToolError('not_found', `MCP server "${id}" not found.`);
         }
+        // Drop any cached delegated tool routes / sessions for this server so a
+        // replica never serves stale delegation state after a /mcp mutation.
+        ctx.deps.delegatedMcpClient?.invalidate(existing.id);
         return { server };
       } catch (err) {
         if (err instanceof McpServerConflictError) {
@@ -2130,6 +2148,9 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
       if (!deleted) {
         throw new McpToolError('not_found', `MCP server "${args.id}" not found.`);
       }
+      // Evict cached delegated routes/sessions so a deleted server can never be
+      // invoked through a warm replica cache.
+      ctx.deps.delegatedMcpClient?.invalidate(existing.id);
       return { deleted: true, id: existing.id };
     },
   },

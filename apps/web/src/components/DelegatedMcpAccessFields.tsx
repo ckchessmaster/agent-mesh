@@ -77,6 +77,20 @@ export function DelegatedMcpAccessFields({
                       className="accent-[var(--accent)]"
                     />
                     <span className="font-mono font-medium">{server.name}</span>
+                    <span
+                      className={`rounded px-1 py-0.5 text-[9px] font-medium ${
+                        server.scope === 'project'
+                          ? 'bg-sky-500/15 text-sky-700 dark:text-sky-400'
+                          : 'bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                      }`}
+                      title={
+                        server.scope === 'project'
+                          ? 'Project-scoped server — keys must also allow this project'
+                          : 'Global server'
+                      }
+                    >
+                      {server.scope === 'project' ? 'project' : 'global'}
+                    </span>
                     <span className="text-[10px] text-[var(--text-muted)]">
                       ({allowedTools.length} {allowedTools.length === 1 ? 'tool' : 'tools'})
                     </span>

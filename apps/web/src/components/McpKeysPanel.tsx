@@ -189,7 +189,9 @@ export function McpKeysPanel({ projects = [] }: McpKeysPanelProps) {
     try {
       const [keys, servers] = await Promise.all([
         apiClient.listMcpKeys(),
-        apiClient.listMcpServers().catch(() => [] as McpServerDto[]),
+        // `all: true` so project-scoped delegated servers are visible, grantable,
+        // and revocable here — not just global ones.
+        apiClient.listMcpServers(undefined, { all: true }).catch(() => [] as McpServerDto[]),
       ]);
       setMcpKeys(keys);
       setMcpServers(servers);

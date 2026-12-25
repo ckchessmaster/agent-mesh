@@ -221,6 +221,7 @@ export interface AppContext {
   customSkillStore: CustomSkillStore;
   skillPackageStore: SkillPackageStore;
   mcpServerStore: McpServerStore;
+  delegatedMcpClient: DelegatedMcpClient;
   memoryStore: MemoryStore;
   benchmarkStore: BenchmarkStore;
   benchmarkEventBus: BenchmarkEventBus;
@@ -729,6 +730,16 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     });
   securityServiceRef = securityService;
 
+  // Delegated MCP proxy client. Created before `ctx` so tests and admin routes
+  // can share (and invalidate) the same per-replica instance.
+  const delegatedMcpClient = new DelegatedMcpClient({
+    mcpServerStore,
+    discoveryTimeoutMs: config.mcpDelegatedDiscoveryTimeoutMs,
+    callTimeoutMs: config.mcpDelegatedCallTimeoutMs,
+    maxResponseBytes: config.mcpDelegatedMaxResponseBytes,
+    cacheTtlMs: config.mcpDelegatedCacheTtlMs,
+  });
+
   const ctx: AppContext = {
     config,
     db: deps.db,
@@ -764,6 +775,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     customSkillStore,
     skillPackageStore,
     mcpServerStore,
+    delegatedMcpClient,
     memoryStore,
     benchmarkStore,
     benchmarkEventBus,
@@ -900,14 +912,6 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     authentikAdmin,
   });
   // Inbound stateless Streamable HTTP MCP endpoint. Public path for the global
-  const delegatedMcpClient = new DelegatedMcpClient({
-    mcpServerStore,
-    discoveryTimeoutMs: config.mcpDelegatedDiscoveryTimeoutMs,
-    callTimeoutMs: config.mcpDelegatedCallTimeoutMs,
-    maxResponseBytes: config.mcpDelegatedMaxResponseBytes,
-    cacheTtlMs: config.mcpDelegatedCacheTtlMs,
-  });
-
   // auth hook; authenticates against `amm_...` keys and DB-backed Authentik
   // OAuth 2.1 MCP clients with separate issuer/audience from the Web UI.
   registerMcpEndpointRoutes(app, {
