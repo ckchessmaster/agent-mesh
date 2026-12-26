@@ -2986,6 +2986,79 @@ describe('RunnerHub heartbeat capability refresh and missing_harness diagnostics
     expect(resetRes.json().runner.maxConcurrentTurnsSource).toBe('runner');
   });
 
+  it('broadcasts the full managed fleet set (including empty clears) on update and reconnect', async () => {
+    const { app, wsUrl } = await startHubApp();
+
+    let runner = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'fleet-runner-1',
+      role: 'pooled',
+      capabilities: [{ harness: 'claude', available: true }],
+    });
+    cleanups.push(() => runner.close());
+
+    await vi.waitFor(() => {
+      expect(app.ctx.runnerHub.listRunners()).toHaveLength(1);
+    });
+
+    // Connect re-syncs the (empty) managed set so runners can reconcile any
+    // previously applied keys back to boot values.
+    await vi.waitFor(() => {
+      expect(runner.received).toContainEqual({
+        type: 'update_runner_config',
+        fleetDefaults: {},
+      });
+    });
+
+    app.ctx.runnerHub.updateFleetDefaults({
+      worktreeTtlHours: 12,
+      heartbeatIntervalMs: 30_000,
+    });
+    await vi.waitFor(() => {
+      expect(runner.received).toContainEqual({
+        type: 'update_runner_config',
+        fleetDefaults: { worktreeTtlHours: 12, heartbeatIntervalMs: 30_000 },
+      });
+    });
+
+    // Shrinking the set broadcasts the reduced full set; runners reconcile
+    // keys that dropped out back to their boot values.
+    app.ctx.runnerHub.updateFleetDefaults({ worktreeTtlHours: 12 });
+    await vi.waitFor(() => {
+      expect(runner.received).toContainEqual({
+        type: 'update_runner_config',
+        fleetDefaults: { worktreeTtlHours: 12 },
+      });
+    });
+
+    // Resetting to the empty set still broadcasts (previously skipped when
+    // the managed map became empty, leaving runners stuck on stale overrides).
+    app.ctx.runnerHub.updateFleetDefaults({});
+    expect(app.ctx.runnerHub.getFleetDefaults()).toEqual({});
+    await vi.waitFor(() => {
+      expect(runner.received).toContainEqual({
+        type: 'update_runner_config',
+        fleetDefaults: {},
+      });
+    });
+
+    // Reconnecting runners receive the current (empty) managed set.
+    await runner.close();
+    runner = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'fleet-runner-1',
+      role: 'pooled',
+      capabilities: [{ harness: 'claude', available: true }],
+    });
+    cleanups.push(() => runner.close());
+    await vi.waitFor(() => {
+      expect(runner.received).toContainEqual({
+        type: 'update_runner_config',
+        fleetDefaults: {},
+      });
+    });
+  });
+
   it('rejects runner ID hijacking by a different credential with 4409', async () => {
     const app = await buildApp({
       config: loadConfig(

@@ -291,6 +291,23 @@ export class RunnerWsClient {
     }
   }
 
+  /**
+   * Applies a fleet-pushed heartbeat interval (system settings). Re-arms the
+   * timer only when it is currently running and the interval actually changed.
+   */
+  updateHeartbeatInterval(heartbeatIntervalMs: number): void {
+    if (!Number.isInteger(heartbeatIntervalMs) || heartbeatIntervalMs <= 0) {
+      return;
+    }
+    if (this.options.heartbeatIntervalMs === heartbeatIntervalMs) {
+      return;
+    }
+    this.options.heartbeatIntervalMs = heartbeatIntervalMs;
+    if (this.heartbeatTimer) {
+      this.startHeartbeat();
+    }
+  }
+
   private scheduleReconnect(): void {
     if (this.stopped || this.reconnectTimer) {
       return;

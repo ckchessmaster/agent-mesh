@@ -20,6 +20,7 @@ import {
   Plus,
   Search,
   Server,
+  Settings,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -52,7 +53,8 @@ export interface SidebarProps {
   onOpenFleetView?: () => void;
   onOpenBenchmarksView?: () => void;
   onOpenRoutingConsole: () => void;
-  activeView?: 'chat' | 'project' | 'repos' | 'routing' | 'skills' | 'memories' | 'fleet' | 'benchmarks';
+  onOpenSettingsView?: () => void;
+  activeView?: 'chat' | 'project' | 'repos' | 'routing' | 'skills' | 'memories' | 'fleet' | 'benchmarks' | 'settings';
   showSignOut: boolean;
   userName?: string;
   onSignOut: () => void;
@@ -104,6 +106,7 @@ export function Sidebar({
   onOpenFleetView,
   onOpenBenchmarksView,
   onOpenRoutingConsole,
+  onOpenSettingsView,
   activeView = 'chat',
   showSignOut,
   userName,
@@ -693,6 +696,24 @@ export function Sidebar({
               <SlidersHorizontal className="h-3.5 w-3.5 text-indigo-700 dark:text-indigo-400" />
               <span>Routing &amp; Quotas</span>
             </button>
+            {onOpenSettingsView && (
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenSettingsView();
+                  onCloseMobile();
+                }}
+                title="Settings"
+                aria-label="Settings"
+                className={`inline-flex h-9 w-9 items-center justify-center rounded-xl transition sm:h-8 sm:w-8 ${
+                  activeView === 'settings'
+                    ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Settings className="h-4 w-4" />
+              </button>
+            )}
             {showSignOut && (
               <button
                 type="button"

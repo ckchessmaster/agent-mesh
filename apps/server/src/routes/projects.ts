@@ -28,7 +28,8 @@ export interface ProjectRoutesDeps {
   usageStore: UsageLedgerStore;
   shipStore: ShipRunStore;
   attachmentStorage: AttachmentStorage;
-  maxAttachmentBytes: number;
+  /** May be a getter so the system settings store can adjust it live. */
+  maxAttachmentBytes: number | (() => number);
 }
 
 const LinkRepoBodySchema = z.object({
@@ -291,9 +292,13 @@ export function registerProjectRoutes(app: FastifyInstance, deps: ProjectRoutesD
       });
     }
 
+    const maxAttachmentBytes =
+      typeof deps.maxAttachmentBytes === 'function'
+        ? deps.maxAttachmentBytes()
+        : deps.maxAttachmentBytes;
     const filePart = await request.file({
       limits: {
-        fileSize: deps.maxAttachmentBytes,
+        fileSize: maxAttachmentBytes,
         files: 1,
       },
     });
@@ -308,7 +313,7 @@ export function registerProjectRoutes(app: FastifyInstance, deps: ProjectRoutesD
     if (filePart.file.truncated) {
       return reply.code(413).send({
         error: 'payload_too_large',
-        message: `File exceeds maximum size of ${deps.maxAttachmentBytes} bytes`,
+        message: `File exceeds maximum size of ${maxAttachmentBytes} bytes`,
       });
     }
 

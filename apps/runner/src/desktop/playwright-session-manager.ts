@@ -113,7 +113,7 @@ export class PlaywrightSessionManager {
   private readonly stateRoot: string;
   private readonly headless: boolean;
   private readonly playwrightMcpCommand?: string;
-  private readonly idleTimeoutMs: number;
+  private idleTimeoutMs: number;
   private readonly readyTimeoutMs: number;
   private readonly logger?: PlaywrightSessionManagerLogger;
   private readonly spawnImpl: typeof spawnInProcessGroup;
@@ -239,6 +239,17 @@ export class PlaywrightSessionManager {
 
   get idleTimeout(): number {
     return this.idleTimeoutMs;
+  }
+
+  /**
+   * Applies a fleet-pushed idle teardown timeout (system settings). Sessions
+   * already running keep their existing idle timer; new sessions pick up the
+   * new value immediately.
+   */
+  updateIdleTimeout(idleTimeoutMs: number): void {
+    if (Number.isInteger(idleTimeoutMs) && idleTimeoutMs > 0) {
+      this.idleTimeoutMs = idleTimeoutMs;
+    }
   }
 
   private async spawnSession(sessionId: string): Promise<EnsurePlaywrightSessionResult> {

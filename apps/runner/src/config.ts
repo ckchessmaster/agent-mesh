@@ -138,6 +138,8 @@ export const RunnerEnvSchema = z.object({
     z.coerce.number().int().nonnegative().default(4096),
   ),
   HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(15_000),
+  GIT_AUTHOR_NAME: optionalNonEmptyString,
+  GIT_AUTHOR_EMAIL: optionalNonEmptyString,
   ALLOWED_WRAPPER_BINARIES: optionalNonEmptyString,
   ALLOW_DB_COMPANIONS: optionalBooleanTrueDefault,
   AGENTMESH_AUTH_SYNC: optionalBooleanTrueDefault,
@@ -235,6 +237,10 @@ export interface RunnerConfig {
   worktreeGcIntervalMs: number;
   worktreeMinFreeDiskMb: number;
   heartbeatIntervalMs: number;
+  /** Default git author name for worktree commits (fleet default overridable at runtime). */
+  gitAuthorName?: string;
+  /** Default git author email for worktree commits (fleet default overridable at runtime). */
+  gitAuthorEmail?: string;
   allowedWrapperBinaries: string[];
   allowDbCompanions: boolean;
   authSyncEnabled: boolean;
@@ -445,6 +451,8 @@ export function loadRunnerConfig(
     worktreeGcIntervalMs: parsed.WORKTREE_GC_INTERVAL_MS,
     worktreeMinFreeDiskMb: parsed.WORKTREE_MIN_FREE_DISK_MB,
     heartbeatIntervalMs: parsed.HEARTBEAT_INTERVAL_MS,
+    ...(parsed.GIT_AUTHOR_NAME ? { gitAuthorName: parsed.GIT_AUTHOR_NAME } : {}),
+    ...(parsed.GIT_AUTHOR_EMAIL ? { gitAuthorEmail: parsed.GIT_AUTHOR_EMAIL } : {}),
     allowedWrapperBinaries: Array.from(allowSet),
     allowDbCompanions: parsed.ALLOW_DB_COMPANIONS,
     authSyncEnabled: parsed.AGENTMESH_AUTH_SYNC,

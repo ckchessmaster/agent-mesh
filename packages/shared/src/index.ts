@@ -4,6 +4,7 @@ export * from './schemas/mcp-oauth-clients.js';
 export * from './schemas/domain.js';
 export * from './schemas/events.js';
 export * from './schemas/runner-rpc.js';
+export * from './schemas/settings.js';
 export * from './schemas/benchmarks.js';
 export * from './schemas/security.js';
 export * from './benchmark-artifact.js';

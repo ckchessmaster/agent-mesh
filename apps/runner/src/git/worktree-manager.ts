@@ -319,8 +319,11 @@ export class GitWorktreeManager {
   readonly sessionsDir: string;
   readonly directDir: string;
   private readonly gitTimeoutMs: number;
-  private readonly defaultAuthorName: string;
-  private readonly defaultAuthorEmail: string;
+  private defaultAuthorName: string;
+  private defaultAuthorEmail: string;
+  /** Constructor-effective author defaults (fleet-default revert target). */
+  private readonly bootAuthorName: string;
+  private readonly bootAuthorEmail: string;
   private readonly repoLocks = new Map<string, Promise<void>>();
   private readonly lastFetchAt = new Map<string, number>();
 
@@ -332,6 +335,38 @@ export class GitWorktreeManager {
     this.gitTimeoutMs = options.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
     this.defaultAuthorName = options.defaultAuthorName ?? 'AgentMesh Runner';
     this.defaultAuthorEmail = options.defaultAuthorEmail ?? 'runner@agentmesh.local';
+    this.bootAuthorName = this.defaultAuthorName;
+    this.bootAuthorEmail = this.defaultAuthorEmail;
+  }
+
+  /**
+   * Applies a fleet-pushed default git author (system settings). Applies to
+   * subsequent commits/rebases only; existing worktrees keep their history.
+   */
+  setDefaultAuthor(name?: string, email?: string): void {
+    if (name && name.trim().length > 0) {
+      this.defaultAuthorName = name.trim();
+    }
+    if (email && email.trim().length > 0) {
+      this.defaultAuthorEmail = email.trim();
+    }
+  }
+
+  /**
+   * Restores one default-author field to its constructor-effective value
+   * (fleet-default revert when a key leaves the centrally managed set).
+   */
+  resetDefaultAuthor(field: 'name' | 'email'): void {
+    if (field === 'name') {
+      this.defaultAuthorName = this.bootAuthorName;
+    } else {
+      this.defaultAuthorEmail = this.bootAuthorEmail;
+    }
+  }
+
+  /** Current default-author pair (diagnostics + tests). */
+  getDefaultAuthor(): { name: string; email: string } {
+    return { name: this.defaultAuthorName, email: this.defaultAuthorEmail };
   }
 
   getMirrorPath(repoSlug: string): string {

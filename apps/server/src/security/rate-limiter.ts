@@ -27,7 +27,7 @@ interface BucketEntry {
  */
 export class RateLimiter {
   private readonly windowMs: number;
-  private readonly max: number;
+  private max: number;
   private readonly maxEntries: number;
   private readonly buckets = new Map<string, BucketEntry>();
 
@@ -35,6 +35,19 @@ export class RateLimiter {
     this.windowMs = Math.max(1, Math.trunc(options.windowMs));
     this.max = Math.max(1, Math.trunc(options.max));
     this.maxEntries = Math.max(1, Math.trunc(options.maxEntries ?? 10_000));
+  }
+
+  /**
+   * Adjusts the per-key quota live (e.g. from the system settings store).
+   * Existing window counters are preserved so in-flight buckets are not reset.
+   */
+  setMax(max: number): void {
+    this.max = Math.max(1, Math.trunc(max));
+  }
+
+  /** Current per-key quota (for diagnostics/tests). */
+  getMax(): number {
+    return this.max;
   }
 
   /**

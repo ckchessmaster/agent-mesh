@@ -10,6 +10,7 @@ import {
   type HarnessType,
   type ProviderHealthProbeTarget,
   type RunnerCapability,
+  type RunnerFleetDefaults,
   type RunnerGpuInfo,
   type RunnerRole,
   type RunnerStrataStatus,
@@ -602,12 +603,31 @@ export class RunnerDaemon {
   private updateInProgress = false;
   private worktreeGcTimer: ReturnType<typeof setInterval> | null = null;
   private gcInFlight: Promise<void> | null = null;
+  /** Fleet-default keys applied from server pushes (revert bookkeeping). */
+  private readonly appliedFleetKeys = new Set<keyof RunnerFleetDefaults>();
+  /**
+   * Constructor-effective fleet-tunable values (revert target). Unlike the
+   * wire payload (`RunnerFleetDefaults`, all fields optional), the snapshot
+   * always carries a concrete value for every non-git-author key.
+   */
+  private readonly bootFleetDefaults: Required<
+    Omit<RunnerFleetDefaults, 'gitAuthorName' | 'gitAuthorEmail'>
+  > &
+    Pick<RunnerFleetDefaults, 'gitAuthorName' | 'gitAuthorEmail'>;
 
   constructor(options: RunnerDaemonOptions) {
     this.config = options.config;
     this.worktreeManager =
       options.worktreeManager ??
-      new GitWorktreeManager({ workspacesRoot: this.config.workspacesRoot });
+      new GitWorktreeManager({
+        workspacesRoot: this.config.workspacesRoot,
+        ...(this.config.gitAuthorName
+          ? { defaultAuthorName: this.config.gitAuthorName }
+          : {}),
+        ...(this.config.gitAuthorEmail
+          ? { defaultAuthorEmail: this.config.gitAuthorEmail }
+          : {}),
+      });
     this.terminalManager =
       options.terminalManager ??
       new TerminalManager({
@@ -625,6 +645,26 @@ export class RunnerDaemon {
         idleTimeoutMs: this.config.playwrightIdleTimeoutMs,
         logger: options.logger,
       });
+    // Snapshot constructor-effective fleet-tunable values before any server
+    // push mutates them; fleet-default reconciliation reverts to these when a
+    // key leaves the centrally managed set.
+    this.bootFleetDefaults = {
+      worktreeTtlHours: this.config.worktreeTtlHours,
+      worktreeGcIntervalMs: this.config.worktreeGcIntervalMs,
+      heartbeatIntervalMs: this.config.heartbeatIntervalMs,
+      ...(this.config.gitAuthorName !== undefined
+        ? { gitAuthorName: this.config.gitAuthorName }
+        : {}),
+      ...(this.config.gitAuthorEmail !== undefined
+        ? { gitAuthorEmail: this.config.gitAuthorEmail }
+        : {}),
+      autoManageHarnesses: this.config.harnessManagement?.enabled ?? true,
+      harnessUpdateIntervalHours:
+        this.config.harnessManagement?.updateIntervalHours ?? 24,
+      // Effective boot value regardless of whether config carried it (the
+      // session manager falls back to its own default otherwise).
+      playwrightIdleTimeoutMs: this.playwrightSessionManager.idleTimeout,
+    };
     this.turnExecutor =
       options.turnExecutor ??
       new HarnessTurnExecutor({
@@ -1426,6 +1466,183 @@ export class RunnerDaemon {
     return run;
   }
 
+  /**
+   * Re-arms the periodic worktree GC timer after a fleet-pushed interval
+   * change. Clears any existing timer and recreates it whenever the current
+   * interval is > 0 — including when the timer was previously null (runner
+   * booted with `WORKTREE_GC_INTERVAL_MS=0`, or GC was disabled live by
+   * pushing `0`), so periodic GC can be re-enabled without a restart.
+   */
+  private rearmWorktreeGcTimer(): void {
+    if (this.worktreeGcTimer) {
+      clearInterval(this.worktreeGcTimer);
+      this.worktreeGcTimer = null;
+    }
+    if (this.config.worktreeGcIntervalMs > 0) {
+      this.worktreeGcTimer = setInterval(
+        () => void this.runAutoWorktreeGc('periodic'),
+        this.config.worktreeGcIntervalMs,
+      );
+      this.worktreeGcTimer.unref?.();
+    }
+  }
+
+  /**
+   * Applies fleet-wide default settings pushed from the server's system
+   * settings store (`update_runner_config.fleetDefaults`). The payload is the
+   * FULL centrally managed set, not a delta: every present field is applied
+   * (overriding this runner's boot-time value), and any key applied from an
+   * earlier push but absent from this payload is no longer centrally managed
+   * — it reverts to its boot value via {@link restoreFleetBootValue}. That
+   * reconciliation is what makes server-side setting resets propagate to
+   * connected runners without a restart. Each subsystem picks changes up at
+   * its natural granularity (next GC run, next commit, re-armed timer, etc.).
+   */
+  private applyFleetDefaults(defaults: RunnerFleetDefaults): void {
+    const applied: string[] = [];
+    const presented = new Set<keyof RunnerFleetDefaults>();
+
+    if (typeof defaults.worktreeTtlHours === 'number') {
+      presented.add('worktreeTtlHours');
+      this.config.worktreeTtlHours = defaults.worktreeTtlHours;
+      applied.push('worktreeTtlHours');
+    }
+    if (typeof defaults.worktreeGcIntervalMs === 'number') {
+      presented.add('worktreeGcIntervalMs');
+      if (defaults.worktreeGcIntervalMs !== this.config.worktreeGcIntervalMs) {
+        this.config.worktreeGcIntervalMs = defaults.worktreeGcIntervalMs;
+        this.rearmWorktreeGcTimer();
+        applied.push('worktreeGcIntervalMs');
+      }
+    }
+    if (typeof defaults.heartbeatIntervalMs === 'number') {
+      presented.add('heartbeatIntervalMs');
+      if (defaults.heartbeatIntervalMs !== this.config.heartbeatIntervalMs) {
+        this.config.heartbeatIntervalMs = defaults.heartbeatIntervalMs;
+        this.wsClient.updateHeartbeatInterval(defaults.heartbeatIntervalMs);
+        applied.push('heartbeatIntervalMs');
+      }
+    }
+    let authorTouched = false;
+    if (typeof defaults.gitAuthorName === 'string') {
+      presented.add('gitAuthorName');
+      this.config.gitAuthorName = defaults.gitAuthorName;
+      authorTouched = true;
+      applied.push('gitAuthorName');
+    }
+    if (typeof defaults.gitAuthorEmail === 'string') {
+      presented.add('gitAuthorEmail');
+      this.config.gitAuthorEmail = defaults.gitAuthorEmail;
+      authorTouched = true;
+      applied.push('gitAuthorEmail');
+    }
+    if (authorTouched) {
+      this.worktreeManager.setDefaultAuthor(
+        this.config.gitAuthorName,
+        this.config.gitAuthorEmail,
+      );
+    }
+    const harnessUpdates: { enabled?: boolean; updateIntervalHours?: number } = {};
+    if (typeof defaults.autoManageHarnesses === 'boolean') {
+      presented.add('autoManageHarnesses');
+      if (this.config.harnessManagement) {
+        this.config.harnessManagement.enabled = defaults.autoManageHarnesses;
+      }
+      harnessUpdates.enabled = defaults.autoManageHarnesses;
+      applied.push('autoManageHarnesses');
+    }
+    if (typeof defaults.harnessUpdateIntervalHours === 'number') {
+      presented.add('harnessUpdateIntervalHours');
+      if (this.config.harnessManagement) {
+        this.config.harnessManagement.updateIntervalHours =
+          defaults.harnessUpdateIntervalHours;
+      }
+      harnessUpdates.updateIntervalHours = defaults.harnessUpdateIntervalHours;
+      applied.push('harnessUpdateIntervalHours');
+    }
+    if (Object.keys(harnessUpdates).length > 0) {
+      this.harnessManager.updateRuntimeSettings(harnessUpdates);
+    }
+    if (typeof defaults.playwrightIdleTimeoutMs === 'number') {
+      presented.add('playwrightIdleTimeoutMs');
+      this.config.playwrightIdleTimeoutMs = defaults.playwrightIdleTimeoutMs;
+      this.playwrightSessionManager.updateIdleTimeout(defaults.playwrightIdleTimeoutMs);
+      applied.push('playwrightIdleTimeoutMs');
+    }
+
+    // Reconcile: keys applied from earlier pushes but absent from this full
+    // managed-set payload are no longer centrally managed — revert them.
+    const reverted: string[] = [];
+    for (const key of Array.from(this.appliedFleetKeys)) {
+      if (!presented.has(key)) {
+        this.restoreFleetBootValue(key);
+        this.appliedFleetKeys.delete(key);
+        reverted.push(key);
+      }
+    }
+    for (const key of presented) {
+      this.appliedFleetKeys.add(key);
+    }
+
+    if (applied.length > 0 || reverted.length > 0) {
+      this.logger?.info?.(
+        `[runner] Applied fleet default settings: ${applied.join(', ') || '(none)'}` +
+          (reverted.length > 0
+            ? `; reverted to boot values: ${reverted.join(', ')}`
+            : ''),
+      );
+    }
+  }
+
+  /**
+   * Restores one fleet-tunable to its constructor-effective (boot) value.
+   * Used by {@link applyFleetDefaults} reconciliation when a key leaves the
+   * centrally managed set (e.g. its DB override was reset server-side).
+   */
+  private restoreFleetBootValue(key: keyof RunnerFleetDefaults): void {
+    const boot = this.bootFleetDefaults;
+    switch (key) {
+      case 'worktreeTtlHours':
+        this.config.worktreeTtlHours = boot.worktreeTtlHours;
+        break;
+      case 'worktreeGcIntervalMs':
+        this.config.worktreeGcIntervalMs = boot.worktreeGcIntervalMs;
+        this.rearmWorktreeGcTimer();
+        break;
+      case 'heartbeatIntervalMs':
+        this.config.heartbeatIntervalMs = boot.heartbeatIntervalMs;
+        this.wsClient.updateHeartbeatInterval(boot.heartbeatIntervalMs);
+        break;
+      case 'gitAuthorName':
+        this.config.gitAuthorName = boot.gitAuthorName;
+        this.worktreeManager.resetDefaultAuthor('name');
+        break;
+      case 'gitAuthorEmail':
+        this.config.gitAuthorEmail = boot.gitAuthorEmail;
+        this.worktreeManager.resetDefaultAuthor('email');
+        break;
+      case 'autoManageHarnesses':
+        if (this.config.harnessManagement) {
+          this.config.harnessManagement.enabled = boot.autoManageHarnesses;
+        }
+        this.harnessManager.updateRuntimeSettings({ enabled: boot.autoManageHarnesses });
+        break;
+      case 'harnessUpdateIntervalHours':
+        if (this.config.harnessManagement) {
+          this.config.harnessManagement.updateIntervalHours =
+            boot.harnessUpdateIntervalHours;
+        }
+        this.harnessManager.updateRuntimeSettings({
+          updateIntervalHours: boot.harnessUpdateIntervalHours,
+        });
+        break;
+      case 'playwrightIdleTimeoutMs':
+        this.config.playwrightIdleTimeoutMs = boot.playwrightIdleTimeoutMs;
+        this.playwrightSessionManager.updateIdleTimeout(boot.playwrightIdleTimeoutMs);
+        break;
+    }
+  }
+
   private async buildHeartbeatMessage(): Promise<
     Extract<RunnerToServerMessage, { type: 'runner_heartbeat' }>
   > {
@@ -1578,10 +1795,15 @@ export class RunnerDaemon {
         void this.handleSyncHarnesses(message);
         break;
       case 'update_runner_config':
-        this.config.maxConcurrentTurns = message.maxConcurrentTurns;
-        this.logger?.info?.(
-          `[runner] Updated maxConcurrentTurns to ${message.maxConcurrentTurns}`,
-        );
+        if (message.maxConcurrentTurns !== undefined) {
+          this.config.maxConcurrentTurns = message.maxConcurrentTurns;
+          this.logger?.info?.(
+            `[runner] Updated maxConcurrentTurns to ${message.maxConcurrentTurns}`,
+          );
+        }
+        if (message.fleetDefaults) {
+          this.applyFleetDefaults(message.fleetDefaults);
+        }
         break;
       case 'update_runner':
         void this.handleUpdateRunner(message);

@@ -535,6 +535,36 @@ export class HarnessManager {
     }
   }
 
+  /**
+   * Applies fleet-pushed auto-management settings (system settings). The
+   * periodic timer already re-checks `isEnabled()` and reads the update
+   * interval per tick, so no timer re-arm is needed; a disabled -> enabled
+   * transition triggers an immediate ensure-missing sync like `setRunnerState`.
+   */
+  updateRuntimeSettings(next: {
+    enabled?: boolean;
+    updateIntervalHours?: number;
+  }): void {
+    const prevEnabled = this.isEnabled();
+    if (typeof next.enabled === 'boolean') {
+      this.options.enabled = next.enabled;
+    }
+    if (
+      typeof next.updateIntervalHours === 'number' &&
+      Number.isFinite(next.updateIntervalHours) &&
+      next.updateIntervalHours >= 0 &&
+      next.updateIntervalHours <= 720
+    ) {
+      this.options.updateIntervalHours = next.updateIntervalHours;
+    }
+    const nowEnabled = this.isEnabled();
+    if (!prevEnabled && nowEnabled && !this.disposed) {
+      this.runBackgroundSync({ mode: 'ensure_missing', force: false }, 'fleet_settings_sync');
+    } else if (prevEnabled !== nowEnabled) {
+      this.emitStatus();
+    }
+  }
+
   resetReachabilityBackoff(): Promise<void> {
     const run = (async () => {
       await this.ensureStateLoaded();

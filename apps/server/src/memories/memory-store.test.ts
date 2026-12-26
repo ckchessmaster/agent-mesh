@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildMemoryPromptBlock,
+  coreMemoryCandidateLimit,
   InMemoryMemoryStore,
   MemoryValidationError,
   resolveMemoryScopeTransition,
@@ -242,6 +243,20 @@ describe('InMemoryMemoryStore', () => {
 
   it('buildMemoryPromptBlock returns null for empty selections', () => {
     expect(buildMemoryPromptBlock([])).toBeNull();
+  });
+
+  it('scales the Postgres candidate limit with the requested item cap', () => {
+    // No cap requested (or invalid): keep the historical 60-row pool.
+    expect(coreMemoryCandidateLimit()).toBe(60);
+    expect(coreMemoryCandidateLimit(0)).toBe(60);
+    expect(coreMemoryCandidateLimit(Number.NaN)).toBe(60);
+    // Caps at or below the pool keep the pool size (no behavior change).
+    expect(coreMemoryCandidateLimit(15)).toBe(60);
+    expect(coreMemoryCandidateLimit(60)).toBe(60);
+    // Caps above the pool (memoryPromptMaxItems allows up to 100) must widen
+    // the candidate fetch so values 61..100 are reachable in Postgres.
+    expect(coreMemoryCandidateLimit(61)).toBe(61);
+    expect(coreMemoryCandidateLimit(100)).toBe(100);
   });
 });
 

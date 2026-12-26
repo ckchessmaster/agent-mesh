@@ -1,4 +1,8 @@
-import { matchProviderToStrataRunner, buildSkillAssetDirKey } from '@agentmesh/shared';
+import {
+  matchProviderToStrataRunner,
+  buildSkillAssetDirKey,
+  type SystemSettingKey,
+} from '@agentmesh/shared';
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
 import websocket from '@fastify/websocket';
@@ -185,6 +189,15 @@ import {
   MCP_PROTECTED_RESOURCE_METADATA_PATH,
   registerMcpEndpointRoutes,
 } from './routes/mcp-endpoint.js';
+import { registerSettingsRoutes } from './routes/settings.js';
+import {
+  buildLockedSettingsSummary,
+  buildRunnerFleetDefaults,
+  DrizzleSystemSettingsStore,
+  InMemorySystemSettingsStore,
+  SystemSettingsService,
+  type SystemSettingsStore,
+} from './settings/system-settings-store.js';
 
 export interface AppContext {
   config: AppConfig;
@@ -213,6 +226,7 @@ export interface AppContext {
   runnerSettingsStore: RunnerSettingsStore;
   cliAuthVaultStore: CliAuthVaultStore;
   runnerHub: RunnerHub;
+  runnerReleaseResolver: RunnerReleaseResolver;
   sessionStore: SessionStore;
   sessionEventBus: SessionEventBus;
   sessionOrchestrator: SessionOrchestrator;
@@ -228,6 +242,8 @@ export interface AppContext {
   benchmarkRunner: BenchmarkRunner;
   securityStore: SecurityAuditStore;
   securityService: SecurityAuditService;
+  systemSettingsStore: SystemSettingsStore;
+  systemSettingsService: SystemSettingsService;
 }
 
 export type ServerPlugin = (app: FastifyInstance, ctx: AppContext) => Promise<void> | void;
@@ -276,6 +292,8 @@ export interface AppDependencies {
   benchmarkRunner?: BenchmarkRunner;
   securityStore?: SecurityAuditStore;
   securityService?: SecurityAuditService;
+  systemSettingsStore?: SystemSettingsStore;
+  systemSettingsService?: SystemSettingsService;
   startShipPoller?: boolean;
   onShipRequested?: SessionOrchestratorOptions['onShipRequested'];
   now?: () => Date;
@@ -346,6 +364,26 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
 
   const attachmentStorage = deps.attachmentStorage ?? createAttachmentStorage(config);
 
+  // Global runtime settings (singleton DB row + env/default fallbacks). Loaded
+  // eagerly so subsystems below are constructed with persisted overrides, not
+  // just boot defaults.
+  const systemSettingsStore =
+    deps.systemSettingsStore ??
+    (deps.db
+      ? new DrizzleSystemSettingsStore(deps.db)
+      : new InMemorySystemSettingsStore());
+
+  const systemSettingsService =
+    deps.systemSettingsService ??
+    new SystemSettingsService({
+      config,
+      store: systemSettingsStore,
+      locked: buildLockedSettingsSummary(config),
+      logger: app.log,
+    });
+  await systemSettingsService.refresh();
+  const settingsValues = systemSettingsService.getValues();
+
   const githubPatStore =
     deps.githubPatStore ??
     (deps.db
@@ -400,12 +438,14 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   const authentikAdmin =
     deps.authentikAdmin ??
     new AuthentikAdminClient({
+      // baseUrl/apiToken are Helm-locked secrets; flow/OAuth tuning is
+      // settings-backed so DB-persisted overrides apply from first boot.
       baseUrl: config.authentikBaseUrl,
       apiToken: config.authentikApiToken,
-      authorizationFlowSlug: config.authentikAuthorizationFlowSlug,
-      invalidationFlowSlug: config.authentikInvalidationFlowSlug,
-      signingKeyName: config.authentikSigningKeyName,
-      propertyMappingNames: config.authentikPropertyMappingNames,
+      authorizationFlowSlug: settingsValues.authentikAuthorizationFlowSlug,
+      invalidationFlowSlug: settingsValues.authentikInvalidationFlowSlug,
+      signingKeyName: settingsValues.authentikSigningKeyName ?? undefined,
+      propertyMappingNames: settingsValues.authentikPropertyMappingNames,
     });
 
   const authVerifier =
@@ -493,7 +533,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   const runnerReleaseResolver =
     deps.runnerReleaseResolver ??
     new RunnerReleaseResolver({
-      repo: config.runnerUpdateGithubRepo,
+      // Settings-backed so a DB override applies from first boot (and onChange
+      // pushes later updates via `updateRepo`).
+      repo: settingsValues.runnerUpdateGithubRepo,
       token: config.runnerUpdateGithubToken,
       getFallbackToken: () => githubPatStore.getDecryptedDefaultToken(),
       cacheTtlMs: config.runnerUpdateCacheTtlMs,
@@ -511,9 +553,13 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       runnerTokenStore,
       runnerSettingsStore,
       cliAuthVaultStore,
-      minFreeDiskMb: config.runnerMinFreeDiskMb,
-      turnInactivityTimeoutMs: config.turnInactivityTimeoutMs,
-      turnMaxWallClockMs: config.turnMaxWallClockMs,
+      minFreeDiskMb: settingsValues.runnerMinFreeDiskMb,
+      turnInactivityTimeoutMs: settingsValues.turnInactivityTimeoutMs,
+      turnMaxWallClockMs: settingsValues.turnMaxWallClockMs,
+      fleetDefaults: buildRunnerFleetDefaults(
+        settingsValues,
+        systemSettingsService.getSnapshot().sources,
+      ),
       eventBus: sessionEventBus,
       quotaHealth,
       releaseResolver: runnerReleaseResolver,
@@ -656,6 +702,12 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       memoryStore,
       memoryTurnTokenSecret,
       strataProxyTokenSecret,
+      memoryPromptBudgetChars: () =>
+        systemSettingsService.getValues().memoryPromptBudgetChars,
+      memoryPromptMaxItems: () => systemSettingsService.getValues().memoryPromptMaxItems,
+      getMaxAttachmentBytes: () =>
+        systemSettingsService.getValues().maxAttachmentBytes,
+      getHandoffMaxBytes: () => systemSettingsService.getValues().handoffMaxBytes,
       onShipRequested:
         deps.onShipRequested ??
         (async (session, args) => {
@@ -680,6 +732,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       sessionOrchestrator,
       eventBus: sessionEventBus,
       webPushService,
+      pollIntervalMs: settingsValues.shipPollIntervalMs,
+      maxBranchUpdateAttempts: settingsValues.shipMaxBranchUpdateAttempts,
+      maxMergeDeferralMs: settingsValues.shipMaxMergeDeferralMs,
       onPrMerged: (session) => {
         void securityServiceRef?.triggerRescanForMergedSession(session.id).catch((err) => {
           app.log.warn(
@@ -734,10 +789,11 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   // can share (and invalidate) the same per-replica instance.
   const delegatedMcpClient = new DelegatedMcpClient({
     mcpServerStore,
-    discoveryTimeoutMs: config.mcpDelegatedDiscoveryTimeoutMs,
-    callTimeoutMs: config.mcpDelegatedCallTimeoutMs,
-    maxResponseBytes: config.mcpDelegatedMaxResponseBytes,
-    cacheTtlMs: config.mcpDelegatedCacheTtlMs,
+    // Settings-backed: DB-persisted timeouts/size caps apply from first boot.
+    discoveryTimeoutMs: settingsValues.mcpDelegatedDiscoveryTimeoutMs,
+    callTimeoutMs: settingsValues.mcpDelegatedCallTimeoutMs,
+    maxResponseBytes: settingsValues.mcpDelegatedMaxResponseBytes,
+    cacheTtlMs: settingsValues.mcpDelegatedCacheTtlMs,
   });
 
   const ctx: AppContext = {
@@ -767,6 +823,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     runnerSettingsStore,
     cliAuthVaultStore,
     runnerHub,
+    runnerReleaseResolver,
     sessionStore,
     sessionEventBus,
     sessionOrchestrator,
@@ -782,17 +839,106 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     benchmarkRunner,
     securityStore,
     securityService,
+    systemSettingsStore,
+    systemSettingsService,
   };
 
   app.decorate('ctx', ctx);
 
+  // Live reload: propagate effective setting changes to every subsystem that
+  // caches runtime values. MCP gateway limits are pulled per-request via
+  // `getDynamicSecurity` (see registerMcpEndpointRoutes below), so they need
+  // no push here.
+  systemSettingsService.onChange((next, _prev, changed) => {
+    const changedSet = new Set<SystemSettingKey>(changed);
+    const anyChanged = (...keys: SystemSettingKey[]): boolean =>
+      keys.some((key) => changedSet.has(key));
+
+    if (
+      anyChanged(
+        'mcpDelegatedDiscoveryTimeoutMs',
+        'mcpDelegatedCallTimeoutMs',
+        'mcpDelegatedMaxResponseBytes',
+        'mcpDelegatedCacheTtlMs',
+      )
+    ) {
+      delegatedMcpClient.updateRuntimeConfig({
+        discoveryTimeoutMs: next.mcpDelegatedDiscoveryTimeoutMs,
+        callTimeoutMs: next.mcpDelegatedCallTimeoutMs,
+        maxResponseBytes: next.mcpDelegatedMaxResponseBytes,
+        cacheTtlMs: next.mcpDelegatedCacheTtlMs,
+      });
+    }
+    if (
+      anyChanged(
+        'authentikAuthorizationFlowSlug',
+        'authentikInvalidationFlowSlug',
+        'authentikSigningKeyName',
+        'authentikPropertyMappingNames',
+      )
+    ) {
+      authentikAdmin.updateFlowDefaults({
+        authorizationFlowSlug: next.authentikAuthorizationFlowSlug,
+        invalidationFlowSlug: next.authentikInvalidationFlowSlug,
+        signingKeyName: next.authentikSigningKeyName,
+        propertyMappingNames: next.authentikPropertyMappingNames,
+      });
+    }
+    if (
+      anyChanged(
+        'shipPollIntervalMs',
+        'shipMaxBranchUpdateAttempts',
+        'shipMaxMergeDeferralMs',
+      )
+    ) {
+      shipRunner.updateRuntimeConfig({
+        pollIntervalMs: next.shipPollIntervalMs,
+        maxBranchUpdateAttempts: next.shipMaxBranchUpdateAttempts,
+        maxMergeDeferralMs: next.shipMaxMergeDeferralMs,
+      });
+    }
+    if (changedSet.has('securityAuditIntervalMs')) {
+      securityService.restartScheduler(next.securityAuditIntervalMs);
+    }
+    if (anyChanged('runnerMinFreeDiskMb', 'turnInactivityTimeoutMs', 'turnMaxWallClockMs')) {
+      runnerHub.updateRuntimeDefaults({
+        minFreeDiskMb: next.runnerMinFreeDiskMb,
+        turnInactivityTimeoutMs: next.turnInactivityTimeoutMs,
+        turnMaxWallClockMs: next.turnMaxWallClockMs,
+      });
+    }
+    if (
+      anyChanged(
+        'runnerWorktreeTtlHours',
+        'runnerWorktreeGcIntervalMs',
+        'runnerHeartbeatIntervalMs',
+        'runnerGitAuthorName',
+        'runnerGitAuthorEmail',
+        'runnerAutoManageHarnesses',
+        'runnerHarnessUpdateIntervalHours',
+        'runnerPlaywrightIdleTimeoutMs',
+      )
+    ) {
+      runnerHub.updateFleetDefaults(
+        buildRunnerFleetDefaults(next, systemSettingsService.getSnapshot().sources),
+      );
+    }
+    if (changedSet.has('mcpAuthFailRateLimitMax')) {
+      apiAuthFailLimiter.setMax(next.mcpAuthFailRateLimitMax);
+    }
+    if (changedSet.has('runnerUpdateGithubRepo')) {
+      runnerReleaseResolver.updateRepo(next.runnerUpdateGithubRepo);
+    }
+  });
+
   if (deps.startShipPoller ?? config.nodeEnv !== 'test') {
     await sessionOrchestrator.reconcileOrphanedSessions();
     shipRunner.start();
-    securityService.startWeeklyScheduler();
+    securityService.startWeeklyScheduler(settingsValues.securityAuditIntervalMs);
   }
 
   app.addHook('onClose', async () => {
+    systemSettingsService.stop();
     shipRunner.stop();
     securityService.stopWeeklyScheduler();
     runnerHub.closeAll();
@@ -814,7 +960,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
 
   await app.register(multipart, {
     limits: {
-      fileSize: config.maxAttachmentBytes,
+      // Boot ceiling stays comfortably above the configured setting so raising
+      // `maxAttachmentBytes` in the Settings UI takes effect without a restart;
+      // per-route `request.file()` limits still enforce the live setting.
+      fileSize: Math.max(config.maxAttachmentBytes, 100 * 1024 * 1024),
       files: 5,
     },
   });
@@ -851,7 +1000,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   // Global authentication hook (public paths bypass automatically)
   const apiAuthFailLimiter = new RateLimiter({
     windowMs: 60_000,
-    max: config.mcpAuthFailRateLimitMax,
+    // Settings-backed: DB-persisted lockout limit applies from first boot
+    // (and is re-applied per-request by the MCP endpoint's dynamic security).
+    max: settingsValues.mcpAuthFailRateLimitMax,
   });
   registerAuthHook(app, authVerifier, { authFailLimiter: apiAuthFailLimiter });
 
@@ -870,14 +1021,16 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     usageStore,
     shipStore,
     attachmentStorage,
-    maxAttachmentBytes: config.maxAttachmentBytes,
+    maxAttachmentBytes: () =>
+      systemSettingsService.getValues().maxAttachmentBytes,
   });
   registerSecurityRoutes(app, {
     securityStore,
     securityService,
   });
   registerAttachmentRoutes(app, attachmentStorage, {
-    maxAttachmentBytes: config.maxAttachmentBytes,
+    maxAttachmentBytes: () =>
+      systemSettingsService.getValues().maxAttachmentBytes,
   });
   registerPushRoutes(app, webPushService);
   registerBenchmarkRoutes(app, {
@@ -939,6 +1092,15 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       rateLimitMax: config.mcpRateLimitMax,
       ipRateLimitMax: config.mcpIpRateLimitMax,
       authFailRateLimitMax: config.mcpAuthFailRateLimitMax,
+    },
+    getDynamicSecurity: () => {
+      const values = systemSettingsService.getValues();
+      return {
+        maxBatchSize: values.mcpMaxBatchSize,
+        rateLimitMax: values.mcpRateLimitMax,
+        ipRateLimitMax: values.mcpIpRateLimitMax,
+        authFailRateLimitMax: values.mcpAuthFailRateLimitMax,
+      };
     },
     oauth: {
       clientStore: mcpOAuthClientStore,
@@ -1019,6 +1181,12 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     mcpServerStore,
     runnerHub,
     delegatedMcpClient,
+    mcpTestTimeoutMs: () => systemSettingsService.getValues().mcpTestTimeoutMs,
+  });
+
+  // Global runtime settings (operational knobs; security policy stays Helm-locked).
+  registerSettingsRoutes(app, {
+    settingsService: systemSettingsService,
   });
 
   // Register downstream feature plugins cleanly
@@ -1027,6 +1195,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       await plugin(app, ctx);
     }
   }
+
+  // Start the multi-replica settings poll last so every subsystem referenced
+  // by the onChange wiring (including the API auth-fail limiter) is live.
+  systemSettingsService.start();
 
   return app;
 }

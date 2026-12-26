@@ -72,7 +72,7 @@ function parseAssetTarget(filename: string): string | null {
 }
 
 export class RunnerReleaseResolver {
-  private readonly repo: string;
+  private repo: string;
   private readonly token?: string;
   private readonly getFallbackToken?: () => Promise<string | null>;
   private readonly cacheTtlMs: number;
@@ -91,6 +91,22 @@ export class RunnerReleaseResolver {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.allowedHosts = options.allowedHosts ?? DEFAULT_RUNNER_UPDATE_ALLOWED_HOSTS;
     this.now = options.now ?? (() => Date.now());
+  }
+
+  /** Current runner-update GitHub repo (diagnostics + tests). */
+  getRepo(): string {
+    return this.repo;
+  }
+
+  /**
+   * Applies a live `runnerUpdateGithubRepo` override (system settings store).
+   * Invalidates the cached latest release so the next check hits the new repo.
+   */
+  updateRepo(repo: string): void {
+    const trimmed = repo.trim();
+    if (trimmed.length === 0 || trimmed === this.repo) return;
+    this.repo = trimmed;
+    this.cachedLatest = null;
   }
 
   private async resolveAuthToken(): Promise<string | null> {

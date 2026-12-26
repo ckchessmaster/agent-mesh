@@ -106,6 +106,9 @@ import type {
   StrataInstallModelInput,
   StrataInstanceDto,
   StrataTelemetrySnapshot,
+  PatchSystemSettingsInput,
+  ResetSystemSettingsInput,
+  SystemSettingsResponse,
   TestMcpServerResponse,
   TriggerBenchmarkCaptureInput,
   TriggerBenchmarkJudgeInput,
@@ -1408,6 +1411,28 @@ export class ApiClient {
     input: TriggerHarnessSyncInput = {},
   ): Promise<FleetHarnessSyncResponse> {
     return this.request<FleetHarnessSyncResponse>('/api/runners/harnesses/sync-all', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  async getSettings(): Promise<SystemSettingsResponse> {
+    return this.request<SystemSettingsResponse>('/api/settings');
+  }
+
+  async updateSettings(
+    patch: PatchSystemSettingsInput,
+  ): Promise<SystemSettingsResponse> {
+    return this.request<SystemSettingsResponse>('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async resetSettings(
+    input: ResetSystemSettingsInput = {},
+  ): Promise<SystemSettingsResponse> {
+    return this.request<SystemSettingsResponse>('/api/settings/reset', {
       method: 'POST',
       body: JSON.stringify(input),
     });

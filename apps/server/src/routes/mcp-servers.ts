@@ -22,8 +22,11 @@ export interface McpServerRoutesDeps {
   mcpServerStore?: McpServerStore;
   runnerHub?: RunnerHub;
   delegatedMcpClient?: DelegatedMcpClient;
-  /** Default probe budget for the runner-side "Test connection" RPC. */
-  mcpTestTimeoutMs?: number;
+  /**
+   * Default probe budget for the runner-side "Test connection" RPC. May be a
+   * getter so the system settings store can adjust it live.
+   */
+  mcpTestTimeoutMs?: number | (() => number);
 }
 
 const DEFAULT_TEST_TIMEOUT_MS = 20_000;
@@ -119,7 +122,11 @@ export function registerMcpServerRoutes(app: FastifyInstance, deps: McpServerRou
         return reply.code(404).send({ error: 'mcp_server_not_found', message: 'MCP server not found' });
       }
 
-      const timeoutMs = deps.mcpTestTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS;
+      const configuredTimeoutMs =
+        typeof deps.mcpTestTimeoutMs === 'function'
+          ? deps.mcpTestTimeoutMs()
+          : deps.mcpTestTimeoutMs;
+      const timeoutMs = configuredTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS;
       try {
         const result = await deps.runnerHub.testMcpServer(
           {

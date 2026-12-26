@@ -1863,9 +1863,36 @@ export const ServerSyncRunnerStateMessageSchema = z.object({
   labels: z.array(RunnerLabelSchema).optional(),
 });
 
+/**
+ * Fleet-wide default settings pushed from the server's `system_settings`
+ * store. This is the FULL centrally managed set, not a delta: runners apply
+ * every present field (overriding their boot-time env default) and revert any
+ * previously applied key that is absent from the payload back to its boot
+ * value. Resetting a server-side override therefore propagates to connected
+ * runners without a restart; an empty object means "nothing is centrally
+ * managed" and reverts every fleet-pushed key.
+ */
+export const RunnerFleetDefaultsSchema = z.object({
+  worktreeTtlHours: z.number().min(0).max(8760).optional(),
+  worktreeGcIntervalMs: z.number().int().min(0).max(86_400_000).optional(),
+  heartbeatIntervalMs: z.number().int().min(5_000).max(120_000).optional(),
+  gitAuthorName: z.string().trim().min(1).max(128).optional(),
+  gitAuthorEmail: z.string().trim().min(1).max(128).optional(),
+  autoManageHarnesses: z.boolean().optional(),
+  harnessUpdateIntervalHours: z.number().min(0).max(720).optional(),
+  playwrightIdleTimeoutMs: z
+    .number()
+    .int()
+    .min(60_000)
+    .max(14_400_000)
+    .optional(),
+});
+export type RunnerFleetDefaults = z.infer<typeof RunnerFleetDefaultsSchema>;
+
 export const ServerUpdateRunnerConfigMessageSchema = z.object({
   type: z.literal('update_runner_config'),
-  maxConcurrentTurns: RunnerMaxConcurrentTurnsSchema,
+  maxConcurrentTurns: RunnerMaxConcurrentTurnsSchema.optional(),
+  fleetDefaults: RunnerFleetDefaultsSchema.optional(),
 });
 export type ServerUpdateRunnerConfigMessage = z.infer<
   typeof ServerUpdateRunnerConfigMessageSchema

@@ -290,10 +290,10 @@ async function parseJsonRpcResponse(
 
 export class DelegatedMcpClient {
   private readonly mcpServerStore: McpServerStore;
-  private readonly discoveryTimeoutMs: number;
-  private readonly callTimeoutMs: number;
-  private readonly maxResponseBytes: number;
-  private readonly cacheTtlMs: number;
+  private discoveryTimeoutMs: number;
+  private callTimeoutMs: number;
+  private maxResponseBytes: number;
+  private cacheTtlMs: number;
   private readonly fetchImpl: typeof fetch;
 
   private readonly sessionIds = new Map<string, string>();
@@ -308,6 +308,51 @@ export class DelegatedMcpClient {
     this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_DELEGATED_MAX_RESPONSE_BYTES;
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_DELEGATED_CACHE_TTL_MS;
     this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  /**
+   * Applies live runtime tuning from the system settings store. Only defined
+   * fields are updated; invalid values (non-positive timeouts) are ignored.
+   */
+  updateRuntimeConfig(config: {
+    discoveryTimeoutMs?: number;
+    callTimeoutMs?: number;
+    maxResponseBytes?: number;
+    cacheTtlMs?: number;
+  }): void {
+    if (
+      typeof config.discoveryTimeoutMs === 'number' &&
+      config.discoveryTimeoutMs > 0
+    ) {
+      this.discoveryTimeoutMs = config.discoveryTimeoutMs;
+    }
+    if (typeof config.callTimeoutMs === 'number' && config.callTimeoutMs > 0) {
+      this.callTimeoutMs = config.callTimeoutMs;
+    }
+    if (
+      typeof config.maxResponseBytes === 'number' &&
+      config.maxResponseBytes > 0
+    ) {
+      this.maxResponseBytes = config.maxResponseBytes;
+    }
+    if (typeof config.cacheTtlMs === 'number' && config.cacheTtlMs >= 0) {
+      this.cacheTtlMs = config.cacheTtlMs;
+    }
+  }
+
+  /** Snapshot of the current runtime tuning (diagnostics + tests). */
+  getRuntimeConfig(): {
+    discoveryTimeoutMs: number;
+    callTimeoutMs: number;
+    maxResponseBytes: number;
+    cacheTtlMs: number;
+  } {
+    return {
+      discoveryTimeoutMs: this.discoveryTimeoutMs,
+      callTimeoutMs: this.callTimeoutMs,
+      maxResponseBytes: this.maxResponseBytes,
+      cacheTtlMs: this.cacheTtlMs,
+    };
   }
 
   invalidate(serverId?: string): void {
