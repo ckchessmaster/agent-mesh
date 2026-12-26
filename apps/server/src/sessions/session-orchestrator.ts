@@ -185,10 +185,16 @@ export interface SessionOrchestratorOptions {
   memoryTurnTokenSecret?: string | Buffer;
   /** HMAC secret for scoped Strata inference proxy tokens (defaults to memoryTurnTokenSecret). */
   strataProxyTokenSecret?: string | Buffer;
-  /** Character budget for the injected core memory prompt block (default ~4,000). */
-  memoryPromptBudgetChars?: number;
+  /** Character budget for the injected core memory prompt block (default ~4,000). May be a getter for live settings. */
+  memoryPromptBudgetChars?: number | (() => number);
+  /** Maximum number of memories in the injected prompt block (default 15). May be a getter for live settings. */
+  memoryPromptMaxItems?: number | (() => number);
   /** TTL for memory turn tokens (default 2h). */
   memoryTurnTokenTtlMs?: number;
+  /** Live attachment size cap for runner dispatch (system settings); defaults to 25 MiB when unset. */
+  getMaxAttachmentBytes?: () => number;
+  /** Live handoff brief byte budget (system settings); defaults to the shared default when unset. */
+  getHandoffMaxBytes?: () => number;
   /** Optional hook for v3-ship-loop when `/ship` slash command is sent. */
   onShipRequested?: (session: SessionDto, argsText: string) => Promise<boolean | void>;
   /** Maximum time to wait for a cancelled turn to finish runner teardown before failing handoff (default 30s). */
@@ -3765,9 +3771,18 @@ export class SessionOrchestrator {
     }
 
     try {
+      const budgetChars =
+        typeof this.deps.memoryPromptBudgetChars === 'function'
+          ? this.deps.memoryPromptBudgetChars()
+          : this.deps.memoryPromptBudgetChars;
+      const maxItems =
+        typeof this.deps.memoryPromptMaxItems === 'function'
+          ? this.deps.memoryPromptMaxItems()
+          : this.deps.memoryPromptMaxItems;
       const core = await this.deps.memoryStore.getCoreMemoriesForPrompt(
         session.projectId ?? null,
-        this.deps.memoryPromptBudgetChars,
+        budgetChars,
+        maxItems,
       );
 
       let turnToken: string | null = null;
@@ -3829,6 +3844,7 @@ export class SessionOrchestrator {
 
     const firstUserMessage = messages.find((m) => m.role === 'user' && m.content.trim().length > 0);
 
+    const handoffMaxBytes = this.deps.getHandoffMaxBytes?.();
     return buildHandoffBriefMarkdown({
       sessionId: session.id,
       sessionTitle: session.title,
@@ -3846,6 +3862,7 @@ export class SessionOrchestrator {
         content: m.content,
         timestamp: m.createdAt,
       })),
+      ...(handoffMaxBytes !== undefined ? { maxBytes: handoffMaxBytes } : {}),
     });
   }
 
@@ -3864,7 +3881,9 @@ export class SessionOrchestrator {
       };
     }
 
-    const maxAttachmentBytes = 25 * 1024 * 1024;
+    // Resolved from the system settings store (`maxAttachmentBytes`) so the
+    // dispatch cap tracks the upload cap without a restart.
+    const maxAttachmentBytes = this.deps.getMaxAttachmentBytes?.() ?? 25 * 1024 * 1024;
     const turnAttachments: TurnAttachmentInput[] = [];
 
     for (const attachment of attachments) {

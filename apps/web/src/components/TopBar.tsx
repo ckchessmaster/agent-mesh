@@ -35,7 +35,8 @@ export type WorkspaceView =
   | 'skills'
   | 'memories'
   | 'fleet'
-  | 'benchmarks';
+  | 'benchmarks'
+  | 'settings';
 
 export interface TopBarProps {
   activeView: WorkspaceView;

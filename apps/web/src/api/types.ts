@@ -148,6 +148,15 @@ import type {
   StrataInstallJobStatus,
   StrataRequestRecord,
   StrataTelemetrySample,
+  PatchSystemSettingsInput,
+  ResetSystemSettingsInput,
+  SystemSettingKey,
+  SystemSettingSection,
+  SystemSettingSource,
+  SystemSettingsLockedEntry,
+  SystemSettingsOverrides,
+  SystemSettingsResponse,
+  SystemSettingsValues,
   TestMcpServerResult,
   ThinkingLevel,
   ToolEvent,
@@ -304,6 +313,15 @@ export type {
   StrataInstallJobStatus,
   StrataRequestRecord,
   StrataTelemetrySample,
+  PatchSystemSettingsInput,
+  ResetSystemSettingsInput,
+  SystemSettingKey,
+  SystemSettingSection,
+  SystemSettingSource,
+  SystemSettingsLockedEntry,
+  SystemSettingsOverrides,
+  SystemSettingsResponse,
+  SystemSettingsValues,
   TestMcpServerResult,
   TriggerHarnessSyncInput,
   TriggerHarnessSyncResponse,
@@ -315,6 +333,15 @@ export type {
   UpdateRunnerStrataConfigInput,
   UpdateRunnerStrataConfigResponse,
 };
+
+// Runtime metadata for the global Settings view (sections, key groupings,
+// and code defaults shown as helper text fallbacks).
+export {
+  SYSTEM_SETTINGS_SECTIONS,
+  SYSTEM_SETTING_KEYS,
+  SYSTEM_SETTING_KEYS_BY_SECTION,
+  SYSTEM_SETTING_DEFAULTS,
+} from '@agentmesh/shared';
 
 export type RunnerDto = RunnerInfo;
 export type RunnerTokenDto = RunnerToken;

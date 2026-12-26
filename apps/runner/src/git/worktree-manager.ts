@@ -319,8 +319,8 @@ export class GitWorktreeManager {
   readonly sessionsDir: string;
   readonly directDir: string;
   private readonly gitTimeoutMs: number;
-  private readonly defaultAuthorName: string;
-  private readonly defaultAuthorEmail: string;
+  private defaultAuthorName: string;
+  private defaultAuthorEmail: string;
   private readonly repoLocks = new Map<string, Promise<void>>();
   private readonly lastFetchAt = new Map<string, number>();
 
@@ -332,6 +332,19 @@ export class GitWorktreeManager {
     this.gitTimeoutMs = options.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
     this.defaultAuthorName = options.defaultAuthorName ?? 'AgentMesh Runner';
     this.defaultAuthorEmail = options.defaultAuthorEmail ?? 'runner@agentmesh.local';
+  }
+
+  /**
+   * Applies a fleet-pushed default git author (system settings). Applies to
+   * subsequent commits/rebases only; existing worktrees keep their history.
+   */
+  setDefaultAuthor(name?: string, email?: string): void {
+    if (name && name.trim().length > 0) {
+      this.defaultAuthorName = name.trim();
+    }
+    if (email && email.trim().length > 0) {
+      this.defaultAuthorEmail = email.trim();
+    }
   }
 
   getMirrorPath(repoSlug: string): string {

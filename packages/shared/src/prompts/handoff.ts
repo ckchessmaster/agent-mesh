@@ -5,7 +5,7 @@ import type {
   SessionPhase,
 } from '../schemas/domain.js';
 
-export const MAX_HANDOFF_BYTES = 32768;
+export const MAX_HANDOFF_BYTES = 131072;
 export const DEFAULT_HANDOFF_MAX_BYTES = 24576;
 
 export interface HandoffRecentTurn {
@@ -31,7 +31,7 @@ export interface HandoffBriefInput {
   recentTurns?: HandoffRecentTurn[];
   phaseInstructions?: string;
   openQuestions?: string[];
-  /** Target UTF-8 byte budget (clamped to <= 4096 bytes). Defaults to 3800. */
+  /** Target UTF-8 byte budget (clamped to <= MAX_HANDOFF_BYTES). Defaults to DEFAULT_HANDOFF_MAX_BYTES. */
   maxBytes?: number;
 }
 
@@ -127,7 +127,8 @@ function assembleBrief(parts: {
 }
 
 /**
- * Builds a cross-harness handoff brief in Markdown (default 24KB, max 32KB) so a new
+ * Builds a cross-harness handoff brief in Markdown (default 24KB, max 128KB —
+ * matches the `handoffMaxBytes` system setting ceiling) so a new
  * harness can resume seamlessly with full goal, spec, git state, Markdown-preserving
  * recent turns (recency-weighted), and phase-specific instructions.
  */

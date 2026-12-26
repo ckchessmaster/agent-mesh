@@ -3,7 +3,14 @@ import { isValidStorageKey } from '../storage/s3.js';
 import type { AttachmentStorage } from '../storage/s3.js';
 
 export interface AttachmentRouteOptions {
-  maxAttachmentBytes: number;
+  /** May be a getter so the system settings store can adjust it live. */
+  maxAttachmentBytes: number | (() => number);
+}
+
+function resolveMaxAttachmentBytes(options: AttachmentRouteOptions): number {
+  return typeof options.maxAttachmentBytes === 'function'
+    ? options.maxAttachmentBytes()
+    : options.maxAttachmentBytes;
 }
 
 function readFieldValue(fields: Record<string, unknown> | undefined, key: string): string | undefined {
@@ -35,9 +42,10 @@ export function registerAttachmentRoutes(
         });
       }
 
+      const maxAttachmentBytes = resolveMaxAttachmentBytes(options);
       const filePart = await request.file({
         limits: {
-          fileSize: options.maxAttachmentBytes,
+          fileSize: maxAttachmentBytes,
           files: 1,
         },
       });
@@ -53,7 +61,7 @@ export function registerAttachmentRoutes(
       if (filePart.file.truncated) {
         return reply.code(413).send({
           error: 'payload_too_large',
-          message: `Attachment exceeds maximum size of ${options.maxAttachmentBytes} bytes`,
+          message: `Attachment exceeds maximum size of ${maxAttachmentBytes} bytes`,
         });
       }
 

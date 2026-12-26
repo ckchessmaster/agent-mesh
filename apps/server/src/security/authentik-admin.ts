@@ -70,10 +70,10 @@ const DEFAULT_GRANT_TYPES = ['authorization_code', 'refresh_token'] as const;
 export class AuthentikAdminClient {
   private readonly baseUrl: string | null;
   private readonly apiToken: string | null;
-  private readonly authorizationFlowSlug: string;
-  private readonly invalidationFlowSlug: string;
-  private readonly signingKeyName?: string;
-  private readonly propertyMappingNames: string[];
+  private authorizationFlowSlug: string;
+  private invalidationFlowSlug: string;
+  private signingKeyName?: string;
+  private propertyMappingNames: string[];
   private readonly fetchFn: typeof fetch;
 
   constructor(config: AuthentikAdminConfig) {
@@ -86,6 +86,33 @@ export class AuthentikAdminClient {
     this.signingKeyName = config.signingKeyName?.trim() || undefined;
     this.propertyMappingNames = config.propertyMappingNames ?? [];
     this.fetchFn = config.fetchFn ?? fetch;
+  }
+
+  /**
+   * Applies live flow/OAuth tuning from the system settings store. Only
+   * defined fields are updated; blank strings are ignored so a misconfigured
+   * override never wipes a working flow slug.
+   */
+  updateFlowDefaults(config: {
+    authorizationFlowSlug?: string;
+    invalidationFlowSlug?: string;
+    signingKeyName?: string | null;
+    propertyMappingNames?: string[];
+  }): void {
+    if (config.authorizationFlowSlug?.trim()) {
+      this.authorizationFlowSlug = config.authorizationFlowSlug.trim();
+    }
+    if (config.invalidationFlowSlug?.trim()) {
+      this.invalidationFlowSlug = config.invalidationFlowSlug.trim();
+    }
+    if (config.signingKeyName !== undefined) {
+      this.signingKeyName = config.signingKeyName?.trim() || undefined;
+    }
+    if (Array.isArray(config.propertyMappingNames)) {
+      this.propertyMappingNames = config.propertyMappingNames
+        .map((name) => name.trim())
+        .filter(Boolean);
+    }
   }
 
   isConfigured(): boolean {

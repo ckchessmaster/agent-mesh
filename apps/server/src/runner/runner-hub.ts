@@ -27,6 +27,7 @@ import type {
   RunnerStrataInstanceStatus,
   RunnerStrataStatus,
   RunnerToServerMessage,
+  RunnerFleetDefaults,
   StrataInstallJobStatus,
   StrataRequestRecord,
   StrataTelemetrySample,
@@ -776,6 +777,12 @@ export interface RunnerHubOptions {
   turnInactivityTimeoutMs?: number;
   turnMaxWallClockMs?: number;
   defaultRpcTimeoutMs?: number;
+  /**
+   * Fleet-wide default settings (system settings store) pushed to runners via
+   * `update_runner_config` on connect and whenever they change. Only keys
+   * centrally managed (db/env source) should be included.
+   */
+  fleetDefaults?: RunnerFleetDefaults;
   logger?: ServerStructuredLogger;
 }
 
@@ -1007,8 +1014,9 @@ export class RunnerHub implements RunnerDispatcher {
     cleanup: () => void;
   }> = [];
   private cliAuthVaultStore?: CliAuthVaultStore;
-  private readonly minFreeDiskMb: number;
+  private minFreeDiskMb: number;
   private readonly directMinFreeDiskMb: number;
+  private fleetDefaults: RunnerFleetDefaults | null = null;
   private readonly eventBus?: SessionEventBus;
   private readonly quotaHealth?: QuotaHealthTracker;
   private readonly releaseResolver?: RunnerReleaseResolver;
@@ -1017,9 +1025,9 @@ export class RunnerHub implements RunnerDispatcher {
   private readonly pendingUpdateTtlMs: number;
   private readonly onProviderHealthReports?: RunnerHubOptions['onProviderHealthReports'];
   private onRunnerConnected?: RunnerHubOptions['onRunnerConnected'];
-  private readonly defaultTurnTimeoutMs: number;
-  private readonly turnInactivityTimeoutMs: number;
-  private readonly turnMaxWallClockMs: number;
+  private defaultTurnTimeoutMs: number;
+  private turnInactivityTimeoutMs: number;
+  private turnMaxWallClockMs: number;
   private readonly defaultRpcTimeoutMs: number;
   private readonly logger?: ServerStructuredLogger;
   private readonly lastLoggedProviderStates = new Map<string, string>();
@@ -1065,6 +1073,10 @@ export class RunnerHub implements RunnerDispatcher {
       options.turnMaxWallClockMs ?? options.defaultTurnTimeoutMs ?? 2 * 60 * 60 * 1000;
     this.defaultTurnTimeoutMs = this.turnMaxWallClockMs;
     this.defaultRpcTimeoutMs = options.defaultRpcTimeoutMs ?? 30_000;
+    this.fleetDefaults =
+      options.fleetDefaults && Object.keys(options.fleetDefaults).length > 0
+        ? options.fleetDefaults
+        : null;
     this.logger = options.logger;
 
     const idleIntervalMs = options.idleStopCheckIntervalMs ?? 30_000;
@@ -1931,6 +1943,17 @@ export class RunnerHub implements RunnerDispatcher {
             type: 'update_runner_config',
             maxConcurrentTurns: cachedConcurrencyOverride,
           });
+        }
+        // Re-sync centrally managed fleet defaults (system settings) on connect.
+        if (this.fleetDefaults && socket.readyState === WS_OPEN) {
+          try {
+            this.sendToRunner(connectedRunner, {
+              type: 'update_runner_config',
+              fleetDefaults: this.fleetDefaults,
+            });
+          } catch {
+            // Runner vanished before receiving fleet defaults; re-sent on next hello.
+          }
         }
         void this.syncRunnerConcurrencyFromStore(message.runnerId, connectedRunner);
         this.pumpRunnerWaiters();
@@ -2922,6 +2945,68 @@ export class RunnerHub implements RunnerDispatcher {
       .catch(() => {
         // Isolate background aggregation failures
       });
+  }
+
+  /**
+   * Applies live server-side tuning from the system settings store. Only
+   * defined, in-range values are applied; dispatch reads these fields per turn
+   * so changes take effect immediately.
+   */
+  updateRuntimeDefaults(config: {
+    minFreeDiskMb?: number;
+    turnInactivityTimeoutMs?: number;
+    turnMaxWallClockMs?: number;
+  }): void {
+    if (
+      typeof config.minFreeDiskMb === 'number' &&
+      Number.isInteger(config.minFreeDiskMb) &&
+      config.minFreeDiskMb >= 0 &&
+      config.minFreeDiskMb <= 102_400
+    ) {
+      this.minFreeDiskMb = config.minFreeDiskMb;
+    }
+    if (
+      typeof config.turnInactivityTimeoutMs === 'number' &&
+      Number.isInteger(config.turnInactivityTimeoutMs) &&
+      config.turnInactivityTimeoutMs >= 60_000 &&
+      config.turnInactivityTimeoutMs <= 14_400_000
+    ) {
+      this.turnInactivityTimeoutMs = config.turnInactivityTimeoutMs;
+    }
+    if (
+      typeof config.turnMaxWallClockMs === 'number' &&
+      Number.isInteger(config.turnMaxWallClockMs) &&
+      config.turnMaxWallClockMs >= 60_000 &&
+      config.turnMaxWallClockMs <= 28_800_000
+    ) {
+      this.turnMaxWallClockMs = config.turnMaxWallClockMs;
+      this.defaultTurnTimeoutMs = this.turnMaxWallClockMs;
+    }
+  }
+
+  /**
+   * Stores fleet-wide default settings and pushes them to every connected
+   * runner via `update_runner_config`. Runners apply only the fields present.
+   */
+  updateFleetDefaults(defaults: RunnerFleetDefaults): void {
+    this.fleetDefaults =
+      Object.keys(defaults).length > 0 ? defaults : null;
+    this.broadcastFleetDefaults();
+  }
+
+  private broadcastFleetDefaults(): void {
+    if (!this.fleetDefaults) return;
+    for (const runner of this.runners.values()) {
+      if (runner.socket.readyState !== WS_OPEN) continue;
+      try {
+        this.sendToRunner(runner, {
+          type: 'update_runner_config',
+          fleetDefaults: this.fleetDefaults,
+        });
+      } catch {
+        // Runner disappeared mid-broadcast; it will re-sync on reconnect.
+      }
+    }
   }
 
   async setRunnerConcurrency(

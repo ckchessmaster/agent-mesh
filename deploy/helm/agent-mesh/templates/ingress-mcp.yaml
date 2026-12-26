@@ -18,9 +18,17 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-buffering: "off"
     nginx.ingress.kubernetes.io/proxy-read-timeout: {{ .Values.mcpIngress.proxyTimeout | default "120" | quote }}
     nginx.ingress.kubernetes.io/proxy-send-timeout: {{ .Values.mcpIngress.proxyTimeout | default "120" | quote }}
-    nginx.ingress.kubernetes.io/limit-rps: {{ .Values.mcpIngress.limitRps | default 10 | quote }}
-    nginx.ingress.kubernetes.io/limit-burst-multiplier: {{ .Values.mcpIngress.limitBurstMultiplier | default 3 | quote }}
-    nginx.ingress.kubernetes.io/limit-connections: {{ .Values.mcpIngress.limitConnections | default 10 | quote }}
+    {{- $limitRps := int (.Values.mcpIngress.limitRps | default 0) }}
+    {{- if gt $limitRps 0 }}
+    nginx.ingress.kubernetes.io/limit-rps: {{ $limitRps | quote }}
+    {{- if gt (int (.Values.mcpIngress.limitBurstMultiplier | default 0)) 0 }}
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: {{ int .Values.mcpIngress.limitBurstMultiplier | quote }}
+    {{- end }}
+    {{- end }}
+    {{- $limitConns := int (.Values.mcpIngress.limitConnections | default 0) }}
+    {{- if gt $limitConns 0 }}
+    nginx.ingress.kubernetes.io/limit-connections: {{ $limitConns | quote }}
+    {{- end }}
     {{- if .Values.mcpIngress.whitelistSourceRange }}
     nginx.ingress.kubernetes.io/whitelist-source-range: {{ .Values.mcpIngress.whitelistSourceRange | quote }}
     {{- end }}

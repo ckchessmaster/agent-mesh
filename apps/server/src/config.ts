@@ -227,6 +227,14 @@ export interface AppConfig {
   maxAttachmentBytes: number;
   turnInactivityTimeoutMs: number;
   turnMaxWallClockMs: number;
+
+  /**
+   * Env var names that were explicitly present (non-blank) in the environment
+   * snapshot this config was loaded from. Used by the system settings store to
+   * distinguish `env`-sourced values from code defaults. Optional so hand-built
+   * test configs remain valid; absent means "unknown, assume none explicit".
+   */
+  explicitEnvVars?: ReadonlySet<string>;
 }
 
 export interface LoadConfigOptions {
@@ -367,5 +375,11 @@ export function loadConfig(
     maxAttachmentBytes: parsed.MAX_ATTACHMENT_BYTES,
     turnInactivityTimeoutMs: parsed.TURN_INACTIVITY_TIMEOUT_MS,
     turnMaxWallClockMs: parsed.TURN_MAX_WALL_CLOCK_MS,
+
+    explicitEnvVars: new Set(
+      Object.keys(env).filter(
+        (key) => env[key] !== undefined && String(env[key]).trim().length > 0,
+      ),
+    ),
   };
 }

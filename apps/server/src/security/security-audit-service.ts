@@ -64,6 +64,18 @@ export class SecurityAuditService {
     }
   }
 
+  /**
+   * Re-arms the scheduler with a new interval (system settings store). No-op
+   * when the scheduler was not running (e.g. test mode).
+   */
+  restartScheduler(intervalMs = DEFAULT_SCHEDULER_INTERVAL_MS): void {
+    const wasRunning = this.schedulerTimer !== null;
+    this.stopWeeklyScheduler();
+    if (wasRunning) {
+      this.startWeeklyScheduler(intervalMs);
+    }
+  }
+
   async runScheduledTick(nowMs = Date.now()): Promise<number> {
     if (this.schedulerRunning) return 0;
     this.schedulerRunning = true;

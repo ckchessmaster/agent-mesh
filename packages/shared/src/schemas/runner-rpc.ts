@@ -1863,9 +1863,32 @@ export const ServerSyncRunnerStateMessageSchema = z.object({
   labels: z.array(RunnerLabelSchema).optional(),
 });
 
+/**
+ * Fleet-wide default settings pushed from the server's `system_settings`
+ * store. All fields are optional so runners only apply what changed; a
+ * present field always overrides the runner's boot-time env default.
+ */
+export const RunnerFleetDefaultsSchema = z.object({
+  worktreeTtlHours: z.number().min(0).max(8760).optional(),
+  worktreeGcIntervalMs: z.number().int().min(0).max(86_400_000).optional(),
+  heartbeatIntervalMs: z.number().int().min(5_000).max(120_000).optional(),
+  gitAuthorName: z.string().trim().min(1).max(128).optional(),
+  gitAuthorEmail: z.string().trim().min(1).max(128).optional(),
+  autoManageHarnesses: z.boolean().optional(),
+  harnessUpdateIntervalHours: z.number().min(0).max(720).optional(),
+  playwrightIdleTimeoutMs: z
+    .number()
+    .int()
+    .min(60_000)
+    .max(14_400_000)
+    .optional(),
+});
+export type RunnerFleetDefaults = z.infer<typeof RunnerFleetDefaultsSchema>;
+
 export const ServerUpdateRunnerConfigMessageSchema = z.object({
   type: z.literal('update_runner_config'),
-  maxConcurrentTurns: RunnerMaxConcurrentTurnsSchema,
+  maxConcurrentTurns: RunnerMaxConcurrentTurnsSchema.optional(),
+  fleetDefaults: RunnerFleetDefaultsSchema.optional(),
 });
 export type ServerUpdateRunnerConfigMessage = z.infer<
   typeof ServerUpdateRunnerConfigMessageSchema

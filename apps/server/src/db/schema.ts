@@ -637,6 +637,14 @@ export const runnerSettings = pgTable('runner_settings', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+/** Singleton row (id = 'default') holding global runtime setting overrides. */
+export const systemSettings = pgTable('system_settings', {
+  id: text('id').primaryKey(),
+  overrides: jsonb('overrides').$type<Record<string, unknown>>().notNull().default({}),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedBy: text('updated_by'),
+});
+
 export const skillPackages = pgTable(
   'skill_packages',
   {
@@ -894,6 +902,7 @@ export const schema = {
   mcpKeys,
   runnerTokens,
   runnerSettings,
+  systemSettings,
   cliAuthBundles,
   skillPackages,
   customSkills,
@@ -966,6 +975,8 @@ export type McpKeyRow = typeof mcpKeys.$inferSelect;
 export type NewMcpKeyRow = typeof mcpKeys.$inferInsert;
 export type RunnerSettingsRow = typeof runnerSettings.$inferSelect;
 export type NewRunnerSettingsRow = typeof runnerSettings.$inferInsert;
+export type SystemSettingsRow = typeof systemSettings.$inferSelect;
+export type NewSystemSettingsRow = typeof systemSettings.$inferInsert;
 export type SkillPackageRow = typeof skillPackages.$inferSelect;
 export type NewSkillPackageRow = typeof skillPackages.$inferInsert;
 export type CustomSkillRow = typeof customSkills.$inferSelect;

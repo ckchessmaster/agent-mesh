@@ -54,6 +54,7 @@ import { SkillsAndMcpView } from './components/SkillsAndMcpView';
 import { TopBar, type WorkspaceView } from './components/TopBar';
 import { UpdateToast } from './components/UpdateToast';
 import { BenchmarksView } from './components/benchmarks/BenchmarksView';
+import { SettingsView } from './components/SettingsView';
 import { useAppUpdate } from './hooks/useAppUpdate';
 import { usePushNotifications } from './hooks/usePushNotifications';
 import { useSessionStream } from './hooks/useSessionStream';
@@ -125,7 +126,8 @@ function readInitialUrlState(): {
     rawView === 'skills' ||
     rawView === 'memories' ||
     rawView === 'fleet' ||
-    rawView === 'benchmarks'
+    rawView === 'benchmarks' ||
+    rawView === 'settings'
       ? rawView
       : 'chat';
   const sessionId = params.get('session');
@@ -1412,6 +1414,7 @@ function WorkspaceShell() {
         onOpenFleetView={() => setActiveView('fleet')}
         onOpenBenchmarksView={() => setActiveView('benchmarks')}
         onOpenRoutingConsole={() => setActiveView('routing')}
+        onOpenSettingsView={() => setActiveView('settings')}
         showSignOut={Boolean(config?.authEnabled)}
         userName={user?.name ?? user?.email}
         onSignOut={() => void signOut()}
@@ -1604,6 +1607,8 @@ function WorkspaceShell() {
               }
             }}
           />
+        ) : activeView === 'settings' ? (
+          <SettingsView />
         ) : (
           <div className="flex min-h-0 flex-1">
             {/* Center Chat Column */}

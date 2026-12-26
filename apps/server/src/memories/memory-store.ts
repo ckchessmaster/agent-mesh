@@ -72,6 +72,7 @@ export interface MemoryStore {
   getCoreMemoriesForPrompt(
     projectId: string | null,
     budgetChars?: number,
+    maxItems?: number,
   ): Promise<CoreMemoriesResult>;
 }
 
@@ -405,12 +406,13 @@ export class InMemoryMemoryStore implements MemoryStore {
   async getCoreMemoriesForPrompt(
     projectId: string | null,
     budgetChars?: number,
+    maxItems?: number,
   ): Promise<CoreMemoriesResult> {
     const candidates = Array.from(this.items.values()).filter((m) => {
       if (m.scope === 'global') return true;
       return projectId !== null && m.projectId === projectId;
     });
-    return selectCoreMemories(candidates, { budgetChars });
+    return selectCoreMemories(candidates, { budgetChars, maxItems });
   }
 }
 
@@ -572,6 +574,7 @@ export class DrizzleMemoryStore implements MemoryStore {
   async getCoreMemoriesForPrompt(
     projectId: string | null,
     budgetChars?: number,
+    maxItems?: number,
   ): Promise<CoreMemoriesResult> {
     const recency = sql`greatest(${memories.updatedAt}, coalesce(${memories.lastAccessedAt}, ${memories.updatedAt}))`;
     const scopeFilter = projectId
@@ -585,6 +588,6 @@ export class DrizzleMemoryStore implements MemoryStore {
       .orderBy(desc(memories.pinned), sql`${recency} DESC`)
       .limit(CORE_MEMORY_CANDIDATE_LIMIT);
 
-    return selectCoreMemories(rows.map(rowToDto), { budgetChars });
+    return selectCoreMemories(rows.map(rowToDto), { budgetChars, maxItems });
   }
 }

@@ -67,6 +67,17 @@ export interface McpEndpointRoutesDeps extends McpToolDeps {
   mcpKeyStore: McpKeyStore;
   security?: McpEndpointSecurityOptions;
   oauth?: McpOAuthEndpointConfig;
+  /**
+   * Optional getter for live gateway tuning from the system settings store.
+   * When provided, rate-limit maxima and batch size are re-applied on every
+   * request so changes take effect without a restart.
+   */
+  getDynamicSecurity?: () => {
+    maxBatchSize?: number;
+    rateLimitMax?: number;
+    ipRateLimitMax?: number;
+    authFailRateLimitMax?: number;
+  };
 }
 
 declare module 'fastify' {
@@ -284,6 +295,23 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
     maxBatchSize: security.maxBatchSize,
   };
 
+  // Live gateway tuning from the system settings store (no restart required).
+  const getDynamicSecurity = deps.getDynamicSecurity;
+  const syncDynamicSecurity = (): void => {
+    if (!getDynamicSecurity) return;
+    let dynamic: ReturnType<NonNullable<typeof getDynamicSecurity>>;
+    try {
+      dynamic = getDynamicSecurity();
+    } catch {
+      return;
+    }
+    if (typeof dynamic.ipRateLimitMax === 'number') ipLimiter.setMax(dynamic.ipRateLimitMax);
+    if (typeof dynamic.authFailRateLimitMax === 'number')
+      authFailLimiter.setMax(dynamic.authFailRateLimitMax);
+    if (typeof dynamic.rateLimitMax === 'number') keyLimiter.setMax(dynamic.rateLimitMax);
+    if (typeof dynamic.maxBatchSize === 'number') policy.maxBatchSize = dynamic.maxBatchSize;
+  };
+
   // RFC 9728 Protected Resource Metadata discovery routes (public paths).
   const serveProtectedResourceMetadata = async (request: FastifyRequest, reply: FastifyReply) => {
     if (!oauth) {
@@ -318,6 +346,10 @@ export function registerMcpEndpointRoutes(app: FastifyInstance, deps: McpEndpoin
   void app.register(
     async (mcpApp) => {
       mcpApp.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
+        // 0. Re-apply live gateway tuning (rate-limit maxima, batch size) from
+        //    the system settings store before enforcing anything.
+        syncDynamicSecurity();
+
         // 1. DNS rebinding / browser CSRF defense: reject disallowed Origins before auth.
         const originHeader = request.headers.origin;
         if (typeof originHeader === 'string' && originHeader.trim().length > 0) {

@@ -841,11 +841,11 @@ function sanitizeOptionalUrl(url: string | null | undefined): string | null {
  * idempotently across `pushing` -> `ci_running` -> `ci_fixing` -> `merging` -> `releasing` -> `completed`.
  */
 export class ShipRunner {
-  private readonly pollIntervalMs: number;
+  private pollIntervalMs: number;
   private readonly releaseWorkflowDiscoveryGraceMs: number;
   private readonly releaseLookupRetryDelayMs: number;
-  private readonly maxBranchUpdateAttempts: number;
-  private readonly maxMergeDeferralMs: number;
+  private maxBranchUpdateAttempts: number;
+  private maxMergeDeferralMs: number;
   private readonly branchUpdatePropagationGraceMs: number;
   private readonly githubClientFactory: (pat: string) => GitHubClient;
   private readonly getNow: () => Date;
@@ -889,6 +889,50 @@ export class ShipRunner {
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
+    }
+  }
+
+  /**
+   * Applies live tuning from the system settings store. The poll timer is
+   * re-armed only when `pollIntervalMs` actually changes and the runner is
+   * running; the other knobs take effect on the next tick.
+   */
+  updateRuntimeConfig(config: {
+    pollIntervalMs?: number;
+    maxBranchUpdateAttempts?: number;
+    maxMergeDeferralMs?: number;
+  }): void {
+    if (
+      typeof config.maxBranchUpdateAttempts === 'number' &&
+      Number.isInteger(config.maxBranchUpdateAttempts) &&
+      config.maxBranchUpdateAttempts >= 0 &&
+      config.maxBranchUpdateAttempts <= 10
+    ) {
+      this.maxBranchUpdateAttempts = config.maxBranchUpdateAttempts;
+    }
+    if (
+      typeof config.maxMergeDeferralMs === 'number' &&
+      Number.isInteger(config.maxMergeDeferralMs) &&
+      config.maxMergeDeferralMs >= 30_000 &&
+      config.maxMergeDeferralMs <= 1_800_000
+    ) {
+      this.maxMergeDeferralMs = config.maxMergeDeferralMs;
+    }
+    if (
+      typeof config.pollIntervalMs === 'number' &&
+      Number.isInteger(config.pollIntervalMs) &&
+      config.pollIntervalMs >= 5_000 &&
+      config.pollIntervalMs <= 300_000 &&
+      config.pollIntervalMs !== this.pollIntervalMs
+    ) {
+      this.pollIntervalMs = config.pollIntervalMs;
+      if (this.running && this.pollTimer) {
+        clearInterval(this.pollTimer);
+        this.pollTimer = setInterval(() => {
+          void this.tickAll();
+        }, this.pollIntervalMs);
+        this.pollTimer.unref?.();
+      }
     }
   }
 

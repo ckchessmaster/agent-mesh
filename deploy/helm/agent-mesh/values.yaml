@@ -29,9 +29,12 @@ mcpIngress:
   tlsSecretName: "agent-mesh-mcp-tls"
   proxyBodySize: "1m"
   proxyTimeout: "120"
-  limitRps: 10
+  # Set to 0 to omit the nginx edge rate-limit annotations (recommended behind
+  # Cloudflare, where all client traffic shares the edge IPs). Non-proxied
+  # deployments can keep per-IP caps by setting these to > 0.
+  limitRps: 0
   limitBurstMultiplier: 3
-  limitConnections: 10
+  limitConnections: 0
   whitelistSourceRange: ""
   annotations: {}
 
@@ -57,6 +60,11 @@ server:
       cpu: 1000m
       memory: 512Mi
   config:
+    # Note: most runtime operational knobs below (MCP gateway tuning, delegated
+    # MCP timeouts, turn timeouts, attachment size, runner fleet defaults, etc.)
+    # can also be overridden at runtime without a Helm upgrade via the in-app
+    # Settings view (persisted in the `system_settings` DB table). Env values
+    # here act as the fallback default for each setting.
     defaultTimezone: "America/New_York"
     maxAttachmentBytes: 26214400
     runnerMinFreeDiskMb: 2048

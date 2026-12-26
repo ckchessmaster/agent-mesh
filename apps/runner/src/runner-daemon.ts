@@ -10,6 +10,7 @@ import {
   type HarnessType,
   type ProviderHealthProbeTarget,
   type RunnerCapability,
+  type RunnerFleetDefaults,
   type RunnerGpuInfo,
   type RunnerRole,
   type RunnerStrataStatus,
@@ -607,7 +608,15 @@ export class RunnerDaemon {
     this.config = options.config;
     this.worktreeManager =
       options.worktreeManager ??
-      new GitWorktreeManager({ workspacesRoot: this.config.workspacesRoot });
+      new GitWorktreeManager({
+        workspacesRoot: this.config.workspacesRoot,
+        ...(this.config.gitAuthorName
+          ? { defaultAuthorName: this.config.gitAuthorName }
+          : {}),
+        ...(this.config.gitAuthorEmail
+          ? { defaultAuthorEmail: this.config.gitAuthorEmail }
+          : {}),
+      });
     this.terminalManager =
       options.terminalManager ??
       new TerminalManager({
@@ -1426,6 +1435,98 @@ export class RunnerDaemon {
     return run;
   }
 
+  /**
+   * Re-arms the periodic worktree GC timer after a fleet-pushed interval
+   * change. No-op when GC was never started (the new interval is picked up by
+   * `start()`).
+   */
+  private rearmWorktreeGcTimer(): void {
+    if (!this.worktreeGcTimer) return;
+    clearInterval(this.worktreeGcTimer);
+    this.worktreeGcTimer = null;
+    if (this.config.worktreeGcIntervalMs > 0) {
+      this.worktreeGcTimer = setInterval(
+        () => void this.runAutoWorktreeGc('periodic'),
+        this.config.worktreeGcIntervalMs,
+      );
+      this.worktreeGcTimer.unref?.();
+    }
+  }
+
+  /**
+   * Applies fleet-wide default settings pushed from the server's system
+   * settings store (`update_runner_config.fleetDefaults`). Only fields present
+   * in the payload are updated; each subsystem picks the change up at its
+   * natural granularity (next GC run, next commit, re-armed timer, etc.).
+   */
+  private applyFleetDefaults(defaults: RunnerFleetDefaults): void {
+    const applied: string[] = [];
+
+    if (typeof defaults.worktreeTtlHours === 'number') {
+      this.config.worktreeTtlHours = defaults.worktreeTtlHours;
+      applied.push('worktreeTtlHours');
+    }
+    if (
+      typeof defaults.worktreeGcIntervalMs === 'number' &&
+      defaults.worktreeGcIntervalMs !== this.config.worktreeGcIntervalMs
+    ) {
+      this.config.worktreeGcIntervalMs = defaults.worktreeGcIntervalMs;
+      this.rearmWorktreeGcTimer();
+      applied.push('worktreeGcIntervalMs');
+    }
+    if (
+      typeof defaults.heartbeatIntervalMs === 'number' &&
+      defaults.heartbeatIntervalMs !== this.config.heartbeatIntervalMs
+    ) {
+      this.config.heartbeatIntervalMs = defaults.heartbeatIntervalMs;
+      this.wsClient.updateHeartbeatInterval(defaults.heartbeatIntervalMs);
+      applied.push('heartbeatIntervalMs');
+    }
+    if (defaults.gitAuthorName !== undefined || defaults.gitAuthorEmail !== undefined) {
+      if (defaults.gitAuthorName !== undefined) {
+        this.config.gitAuthorName = defaults.gitAuthorName;
+      }
+      if (defaults.gitAuthorEmail !== undefined) {
+        this.config.gitAuthorEmail = defaults.gitAuthorEmail;
+      }
+      this.worktreeManager.setDefaultAuthor(
+        this.config.gitAuthorName,
+        this.config.gitAuthorEmail,
+      );
+      applied.push('gitAuthor');
+    }
+    const harnessUpdates: { enabled?: boolean; updateIntervalHours?: number } = {};
+    if (typeof defaults.autoManageHarnesses === 'boolean') {
+      if (this.config.harnessManagement) {
+        this.config.harnessManagement.enabled = defaults.autoManageHarnesses;
+      }
+      harnessUpdates.enabled = defaults.autoManageHarnesses;
+      applied.push('autoManageHarnesses');
+    }
+    if (typeof defaults.harnessUpdateIntervalHours === 'number') {
+      if (this.config.harnessManagement) {
+        this.config.harnessManagement.updateIntervalHours =
+          defaults.harnessUpdateIntervalHours;
+      }
+      harnessUpdates.updateIntervalHours = defaults.harnessUpdateIntervalHours;
+      applied.push('harnessUpdateIntervalHours');
+    }
+    if (Object.keys(harnessUpdates).length > 0) {
+      this.harnessManager.updateRuntimeSettings(harnessUpdates);
+    }
+    if (typeof defaults.playwrightIdleTimeoutMs === 'number') {
+      this.config.playwrightIdleTimeoutMs = defaults.playwrightIdleTimeoutMs;
+      this.playwrightSessionManager.updateIdleTimeout(defaults.playwrightIdleTimeoutMs);
+      applied.push('playwrightIdleTimeoutMs');
+    }
+
+    if (applied.length > 0) {
+      this.logger?.info?.(
+        `[runner] Applied fleet default settings: ${applied.join(', ')}`,
+      );
+    }
+  }
+
   private async buildHeartbeatMessage(): Promise<
     Extract<RunnerToServerMessage, { type: 'runner_heartbeat' }>
   > {
@@ -1578,10 +1679,15 @@ export class RunnerDaemon {
         void this.handleSyncHarnesses(message);
         break;
       case 'update_runner_config':
-        this.config.maxConcurrentTurns = message.maxConcurrentTurns;
-        this.logger?.info?.(
-          `[runner] Updated maxConcurrentTurns to ${message.maxConcurrentTurns}`,
-        );
+        if (message.maxConcurrentTurns !== undefined) {
+          this.config.maxConcurrentTurns = message.maxConcurrentTurns;
+          this.logger?.info?.(
+            `[runner] Updated maxConcurrentTurns to ${message.maxConcurrentTurns}`,
+          );
+        }
+        if (message.fleetDefaults) {
+          this.applyFleetDefaults(message.fleetDefaults);
+        }
         break;
       case 'update_runner':
         void this.handleUpdateRunner(message);

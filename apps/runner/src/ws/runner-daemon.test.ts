@@ -357,6 +357,76 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     }
   });
 
+  it('applies fleetDefaults from update_runner_config without clobbering maxConcurrentTurns', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-fleet-defaults',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      MAX_CONCURRENT_TURNS: '1',
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      turnExecutor: {
+        async executeTurn() {
+          return {
+            status: 'completed' as const,
+            finalText: 'unused',
+            usage: {
+              inputTokens: 0,
+              outputTokens: 0,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              estimatedCostUsd: 0,
+            },
+          };
+        },
+      },
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    // Fleet-defaults-only message: every field applies, but the per-runner
+    // maxConcurrentTurns override must be preserved (not reset to undefined).
+    server.sendToLatest({
+      type: 'update_runner_config',
+      fleetDefaults: {
+        worktreeTtlHours: 12,
+        worktreeGcIntervalMs: 600_000,
+        heartbeatIntervalMs: 30_000,
+        gitAuthorName: 'Fleet Bot',
+        gitAuthorEmail: 'fleet@example.com',
+        autoManageHarnesses: false,
+        harnessUpdateIntervalHours: 48,
+        playwrightIdleTimeoutMs: 900_000,
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(daemon?.config.worktreeTtlHours).toBe(12);
+      expect(daemon?.config.worktreeGcIntervalMs).toBe(600_000);
+      expect(daemon?.config.heartbeatIntervalMs).toBe(30_000);
+      expect(daemon?.config.gitAuthorName).toBe('Fleet Bot');
+      expect(daemon?.config.gitAuthorEmail).toBe('fleet@example.com');
+      expect(daemon?.config.harnessManagement.enabled).toBe(false);
+      expect(daemon?.config.harnessManagement.updateIntervalHours).toBe(48);
+      expect(daemon?.config.playwrightIdleTimeoutMs).toBe(900_000);
+      expect(daemon?.config.maxConcurrentTurns).toBe(1);
+    });
+
+    // A subsequent concurrency-only message still works (backwards compatible).
+    server.sendToLatest({ type: 'update_runner_config', maxConcurrentTurns: 3 });
+    await vi.waitFor(() => {
+      expect(daemon?.config.maxConcurrentTurns).toBe(3);
+    });
+  });
+
   it('propagates cancel_turn to executor AbortSignal and emits cancelled result', async () => {
     let sawAbort = false;
     let startedResolve!: () => void;
