@@ -199,6 +199,17 @@ import {
   type SystemSettingsStore,
 } from './settings/system-settings-store.js';
 
+/**
+ * Explicit HTTP keep-alive / headers timeouts for the underlying Node
+ * `http.Server`. Node 22 defaults `headersTimeout` to 60s, which is *lower*
+ * than Fastify v5's 72s `keepAliveTimeout` default — the server would start
+ * closing connections mid keep-alive window. Setting `headersTimeout` above
+ * `keepAliveTimeout` keeps idle keep-alive connections alive for the full
+ * window (see the MCP 520 investigation on 2026-12-26).
+ */
+export const HTTP_KEEP_ALIVE_TIMEOUT_MS = 72_000;
+export const HTTP_HEADERS_TIMEOUT_MS = 73_000;
+
 export interface AppContext {
   config: AppConfig;
   db?: Database;
@@ -357,10 +368,14 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   );
   const app = Fastify({
     trustProxy: toFastifyTrustProxy(config.trustProxy),
+    keepAliveTimeout: HTTP_KEEP_ALIVE_TIMEOUT_MS,
     logger:
       deps.logger ??
       (config.nodeEnv !== 'test' ? createDefaultServerLoggerOptions() : false),
   });
+  // Keep-alive connections are only safe if Node's headersTimeout outlives the
+  // keep-alive window; Node's 60s default would be shorter than Fastify's 72s.
+  app.server.headersTimeout = HTTP_HEADERS_TIMEOUT_MS;
 
   const attachmentStorage = deps.attachmentStorage ?? createAttachmentStorage(config);
 

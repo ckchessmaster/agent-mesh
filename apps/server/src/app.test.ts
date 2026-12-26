@@ -3,7 +3,12 @@ import { EventEmitter } from 'node:events';
 import type { RunnerToServerMessage, ServerToRunnerMessage } from '@agentmesh/shared';
 import { describe, expect, it, vi } from 'vitest';
 import type { WebSocket } from 'ws';
-import { buildApp, redactSensitiveUrl } from './app.js';
+import {
+  buildApp,
+  HTTP_HEADERS_TIMEOUT_MS,
+  HTTP_KEEP_ALIVE_TIMEOUT_MS,
+  redactSensitiveUrl,
+} from './app.js';
 import { loadConfig } from './config.js';
 import { InMemoryPushSubscriptionStore, WebPushService } from './notifications/webpush.js';
 import { InMemorySystemSettingsStore } from './settings/system-settings-store.js';
@@ -229,6 +234,14 @@ describe('Config & Fastify App Factory', () => {
       },
     });
     expect(JSON.stringify(res.json())).not.toContain('ECONNREFUSED');
+    await app.close();
+  });
+
+  it('sets headersTimeout above keepAliveTimeout on the underlying HTTP server', async () => {
+    const app = await buildApp({ config: createTestConfig() });
+    expect(app.server.keepAliveTimeout).toBe(HTTP_KEEP_ALIVE_TIMEOUT_MS);
+    expect(app.server.headersTimeout).toBe(HTTP_HEADERS_TIMEOUT_MS);
+    expect(app.server.headersTimeout!).toBeGreaterThan(app.server.keepAliveTimeout);
     await app.close();
   });
 
