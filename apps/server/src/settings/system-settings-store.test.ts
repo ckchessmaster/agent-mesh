@@ -154,6 +154,60 @@ describe('SystemSettingsService validation', () => {
     expect(service.getValues().turnMaxWallClockMs).toBe(120_000);
   });
 
+  it('validates atomic clear+update patches against post-patch fallback values', async () => {
+    const { service } = makeService();
+    // Pre-patch: inactivity 30min, wall clock 1h (both overrides, valid).
+    await service.patch(
+      { turnInactivityTimeoutMs: 1_800_000, turnMaxWallClockMs: 3_600_000 },
+      'tester',
+    );
+    // Clearing inactivity (falls back to the 20min code default) while
+    // lowering wall clock to 25min is valid post-patch (20min <= 25min),
+    // even though the PRE-patch inactivity (30min) exceeded 25min.
+    const res = await service.patch(
+      { turnInactivityTimeoutMs: null, turnMaxWallClockMs: 1_500_000 },
+      'tester',
+    );
+    expect(res.values.turnInactivityTimeoutMs).toBe(1_200_000);
+    expect(res.values.turnMaxWallClockMs).toBe(1_500_000);
+  });
+
+  it('rejects a clear that would leave the turn-timeout invariant invalid', async () => {
+    const { service } = makeService();
+    await service.patch(
+      { turnInactivityTimeoutMs: 600_000, turnMaxWallClockMs: 900_000 },
+      'tester',
+    );
+    // Clearing inactivity falls back to the 20min default, which would exceed
+    // the 15min wall-clock override — reject instead of persisting an
+    // invalid effective state.
+    await expect(
+      service.patch({ turnInactivityTimeoutMs: null }, 'tester'),
+    ).rejects.toThrow(/turnInactivityTimeoutMs/);
+    expect(service.getValues().turnInactivityTimeoutMs).toBe(600_000);
+  });
+
+  it('enforces the turn-timeout invariant on resets', async () => {
+    const { service } = makeService();
+    await service.patch(
+      { turnInactivityTimeoutMs: 600_000, turnMaxWallClockMs: 900_000 },
+      'tester',
+    );
+    // Resetting only inactivity would fall back to 20min > the 15min
+    // wall-clock override — reject before persisting.
+    await expect(
+      service.reset({ keys: ['turnInactivityTimeoutMs'] }, 'tester'),
+    ).rejects.toThrow(/turnInactivityTimeoutMs/);
+    expect(service.getValues().turnInactivityTimeoutMs).toBe(600_000);
+    // Resetting both keys together is valid (20min default <= 2h default).
+    const res = await service.reset(
+      { keys: ['turnInactivityTimeoutMs', 'turnMaxWallClockMs'] },
+      'tester',
+    );
+    expect(res.values.turnInactivityTimeoutMs).toBe(1_200_000);
+    expect(res.values.turnMaxWallClockMs).toBe(7_200_000);
+  });
+
   it('rejects empty patches', async () => {
     const { service } = makeService();
     await expect(service.patch({}, 'tester')).rejects.toThrow(SystemSettingsValidationError);

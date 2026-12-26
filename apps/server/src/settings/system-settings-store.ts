@@ -416,6 +416,45 @@ export class SystemSettingsService {
   }
 
   /**
+   * Post-write effective values for semantic validation: keys being cleared
+   * (`null`, i.e. the override is deleted) fall back to their env/default
+   * value rather than the pre-write effective value, so validation reflects
+   * what the system will actually resolve to after the write.
+   */
+  private projectedValues(
+    writes: Record<string, unknown>,
+    prevValues: SystemSettingsValues,
+  ): Record<string, unknown> {
+    const envDefaults = this.resolved?.envDefaults ?? SYSTEM_SETTING_DEFAULTS;
+    const projected: Record<string, unknown> = { ...prevValues };
+    for (const [key, value] of Object.entries(writes)) {
+      if (value === undefined) continue;
+      projected[key] =
+        value === null ? envDefaults[key as SystemSettingKey] : value;
+    }
+    return projected;
+  }
+
+  /**
+   * Enforces the turn-timeout invariant (inactivity must not exceed the
+   * wall-clock cap) against a projected effective-values map. Throws
+   * SystemSettingsValidationError (mapped to 400 by the route handler).
+   */
+  private assertTurnTimeoutInvariant(values: Record<string, unknown>): void {
+    const inactivity = values.turnInactivityTimeoutMs;
+    const wallClock = values.turnMaxWallClockMs;
+    if (
+      typeof inactivity === 'number' &&
+      typeof wallClock === 'number' &&
+      inactivity > wallClock
+    ) {
+      throw new SystemSettingsValidationError(
+        'turnInactivityTimeoutMs must be less than or equal to turnMaxWallClockMs',
+      );
+    }
+  }
+
+  /**
    * Validate and persist an override patch. `null` values clear the override
    * for that key. Throws SystemSettingsValidationError on semantic violations.
    */
@@ -426,25 +465,14 @@ export class SystemSettingsService {
     const parsed = PatchSystemSettingsInputSchema.parse(input);
     const prevValues = this.getValues();
 
-    // Semantic validation against merged effective values.
-    const merged: Record<string, unknown> = { ...prevValues };
-    for (const [key, value] of Object.entries(parsed)) {
-      if (value === undefined || value === null) continue;
-      merged[key] = value;
-    }
-    if (
-      (merged.turnInactivityTimeoutMs as number) >
-      (merged.turnMaxWallClockMs as number)
-    ) {
-      throw new SystemSettingsValidationError(
-        'turnInactivityTimeoutMs must be less than or equal to turnMaxWallClockMs',
-      );
-    }
-
     const entries = Object.entries(parsed).filter(([, value]) => value !== undefined);
     if (entries.length === 0) {
       throw new SystemSettingsValidationError('No settings keys provided');
     }
+
+    // Semantic validation against post-patch effective values: cleared keys
+    // resolve to their env/default fallback, not the pre-patch value.
+    this.assertTurnTimeoutInvariant(this.projectedValues(parsed, prevValues));
 
     const row = await this.store.patchOverrides(Object.fromEntries(entries), updatedBy);
     this.overrides = sanitizeStoredOverrides(
@@ -473,6 +501,16 @@ export class SystemSettingsService {
     } else {
       keys = null; // reset everything
     }
+
+    // Enforce cross-field invariants on the post-reset effective values
+    // (reset keys fall back to env/default) before persisting.
+    const resetWrites: Record<string, unknown> = {};
+    const envDefaults = this.resolved?.envDefaults ?? SYSTEM_SETTING_DEFAULTS;
+    for (const key of keys ?? SYSTEM_SETTING_KEYS) {
+      resetWrites[key] = envDefaults[key as SystemSettingKey];
+    }
+    this.assertTurnTimeoutInvariant(this.projectedValues(resetWrites, prevValues));
+
     const row = await this.store.resetOverrides(keys, updatedBy);
     this.overrides = sanitizeStoredOverrides(
       (row.overrides as Record<string, unknown>) ?? {},

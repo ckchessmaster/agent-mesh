@@ -61,6 +61,19 @@ const MEMORY_PROMPT_OVERHEAD_CHARS = 512;
 const MEMORY_CONTENT_PREVIEW_CHARS = 300;
 const CORE_MEMORY_CANDIDATE_LIMIT = 60;
 
+/**
+ * Candidate-row limit for `DrizzleMemoryStore.getCoreMemoriesForPrompt`.
+ * Must cover the requested item cap — the `memoryPromptMaxItems` system
+ * setting allows up to 100, and a fixed 60-row candidate pool would silently
+ * cap values above it (the in-memory store honors the full range).
+ */
+export function coreMemoryCandidateLimit(maxItems?: number): number {
+  if (maxItems !== undefined && Number.isFinite(maxItems) && maxItems > 0) {
+    return Math.max(Math.trunc(maxItems), CORE_MEMORY_CANDIDATE_LIMIT);
+  }
+  return CORE_MEMORY_CANDIDATE_LIMIT;
+}
+
 export interface MemoryStore {
   list(options?: MemoryListOptions): Promise<MemoryDto[]>;
   search(options: MemorySearchOptions): Promise<MemorySearchResult>;
@@ -586,7 +599,7 @@ export class DrizzleMemoryStore implements MemoryStore {
       .from(memories)
       .where(scopeFilter)
       .orderBy(desc(memories.pinned), sql`${recency} DESC`)
-      .limit(CORE_MEMORY_CANDIDATE_LIMIT);
+      .limit(coreMemoryCandidateLimit(maxItems));
 
     return selectCoreMemories(rows.map(rowToDto), { budgetChars, maxItems });
   }
