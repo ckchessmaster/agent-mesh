@@ -779,8 +779,10 @@ export interface RunnerHubOptions {
   defaultRpcTimeoutMs?: number;
   /**
    * Fleet-wide default settings (system settings store) pushed to runners via
-   * `update_runner_config` on connect and whenever they change. Only keys
-   * centrally managed (db/env source) should be included.
+   * `update_runner_config` on connect and whenever they change. This is the
+   * FULL centrally managed set (only db/env-sourced keys): runners reconcile
+   * applied keys against it and revert anything absent back to their boot
+   * values, so an empty set is a meaningful "nothing is managed" broadcast.
    */
   fleetDefaults?: RunnerFleetDefaults;
   logger?: ServerStructuredLogger;
@@ -1016,7 +1018,7 @@ export class RunnerHub implements RunnerDispatcher {
   private cliAuthVaultStore?: CliAuthVaultStore;
   private minFreeDiskMb: number;
   private readonly directMinFreeDiskMb: number;
-  private fleetDefaults: RunnerFleetDefaults | null = null;
+  private fleetDefaults: RunnerFleetDefaults = {};
   private readonly eventBus?: SessionEventBus;
   private readonly quotaHealth?: QuotaHealthTracker;
   private readonly releaseResolver?: RunnerReleaseResolver;
@@ -1073,10 +1075,7 @@ export class RunnerHub implements RunnerDispatcher {
       options.turnMaxWallClockMs ?? options.defaultTurnTimeoutMs ?? 2 * 60 * 60 * 1000;
     this.defaultTurnTimeoutMs = this.turnMaxWallClockMs;
     this.defaultRpcTimeoutMs = options.defaultRpcTimeoutMs ?? 30_000;
-    this.fleetDefaults =
-      options.fleetDefaults && Object.keys(options.fleetDefaults).length > 0
-        ? options.fleetDefaults
-        : null;
+    this.fleetDefaults = { ...(options.fleetDefaults ?? {}) };
     this.logger = options.logger;
 
     const idleIntervalMs = options.idleStopCheckIntervalMs ?? 30_000;
@@ -1944,8 +1943,10 @@ export class RunnerHub implements RunnerDispatcher {
             maxConcurrentTurns: cachedConcurrencyOverride,
           });
         }
-        // Re-sync centrally managed fleet defaults (system settings) on connect.
-        if (this.fleetDefaults && socket.readyState === WS_OPEN) {
+        // Re-sync the full centrally managed fleet set on connect. Always sent
+        // (even when empty) so a runner that reconnected after a server-side
+        // reset reconciles its applied keys back to boot values.
+        if (socket.readyState === WS_OPEN) {
           try {
             this.sendToRunner(connectedRunner, {
               type: 'update_runner_config',
@@ -2985,17 +2986,23 @@ export class RunnerHub implements RunnerDispatcher {
   }
 
   /**
-   * Stores fleet-wide default settings and pushes them to every connected
-   * runner via `update_runner_config`. Runners apply only the fields present.
+   * Stores the full centrally managed fleet-default set and pushes it to every
+   * connected runner via `update_runner_config`. The set is always broadcast
+   * (including an empty set): runners reconcile applied keys against it and
+   * revert anything no longer centrally managed to their boot values, so
+   * server-side setting resets propagate without a runner restart.
    */
   updateFleetDefaults(defaults: RunnerFleetDefaults): void {
-    this.fleetDefaults =
-      Object.keys(defaults).length > 0 ? defaults : null;
+    this.fleetDefaults = { ...defaults };
     this.broadcastFleetDefaults();
   }
 
+  /** Current centrally managed fleet-default set (diagnostics + tests). */
+  getFleetDefaults(): RunnerFleetDefaults {
+    return { ...this.fleetDefaults };
+  }
+
   private broadcastFleetDefaults(): void {
-    if (!this.fleetDefaults) return;
     for (const runner of this.runners.values()) {
       if (runner.socket.readyState !== WS_OPEN) continue;
       try {

@@ -495,6 +495,122 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     });
   });
 
+  it('reverts fleet-pushed defaults to boot values when the managed set shrinks or clears', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-fleet-revert',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      // Boot with GC disabled and harness auto-management off so reverts are
+      // observable without triggering background syncs.
+      WORKTREE_GC_INTERVAL_MS: '0',
+      RUNNER_AUTO_MANAGE_HARNESSES: 'false',
+      RUNNER_PLAYWRIGHT_IDLE_TIMEOUT_MS: '1200000',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      turnExecutor: {
+        async executeTurn() {
+          return {
+            status: 'completed' as const,
+            finalText: 'unused',
+            usage: {
+              inputTokens: 0,
+              outputTokens: 0,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              estimatedCostUsd: 0,
+            },
+          };
+        },
+      },
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    const internals = daemon as unknown as {
+      worktreeGcTimer: ReturnType<typeof setInterval> | null;
+      appliedFleetKeys: Set<string>;
+      worktreeManager: GitWorktreeManager;
+    };
+    expect(internals.worktreeGcTimer).toBeNull();
+    expect(internals.appliedFleetKeys.size).toBe(0);
+    // Boot-effective git author defaults (no GIT_AUTHOR_NAME/EMAIL env).
+    expect(internals.worktreeManager.getDefaultAuthor()).toEqual({
+      name: 'AgentMesh Runner',
+      email: 'runner@agentmesh.local',
+    });
+
+    // Full managed-set push: every key applies.
+    server.sendToLatest({
+      type: 'update_runner_config',
+      fleetDefaults: {
+        worktreeTtlHours: 12,
+        worktreeGcIntervalMs: 600_000,
+        heartbeatIntervalMs: 30_000,
+        gitAuthorName: 'Fleet Bot',
+        gitAuthorEmail: 'fleet@example.com',
+        autoManageHarnesses: false,
+        harnessUpdateIntervalHours: 48,
+        playwrightIdleTimeoutMs: 900_000,
+      },
+    });
+    await vi.waitFor(() => {
+      expect(daemon?.config.worktreeTtlHours).toBe(12);
+      expect(daemon?.config.worktreeGcIntervalMs).toBe(600_000);
+      expect(internals.worktreeGcTimer).not.toBeNull();
+      expect(daemon?.config.heartbeatIntervalMs).toBe(30_000);
+      expect(daemon?.config.gitAuthorName).toBe('Fleet Bot');
+      expect(daemon?.config.gitAuthorEmail).toBe('fleet@example.com');
+      expect(internals.worktreeManager.getDefaultAuthor()).toEqual({
+        name: 'Fleet Bot',
+        email: 'fleet@example.com',
+      });
+      expect(daemon?.config.harnessManagement.updateIntervalHours).toBe(48);
+      expect(daemon?.config.playwrightIdleTimeoutMs).toBe(900_000);
+      expect(internals.appliedFleetKeys.size).toBe(8);
+    });
+
+    // Shrink the managed set: keys that drop out revert to boot values while
+    // the still-managed keys keep their pushed values.
+    server.sendToLatest({
+      type: 'update_runner_config',
+      fleetDefaults: { worktreeTtlHours: 12, harnessUpdateIntervalHours: 48 },
+    });
+    await vi.waitFor(() => {
+      expect(daemon?.config.worktreeTtlHours).toBe(12); // still managed
+      expect(daemon?.config.harnessManagement.updateIntervalHours).toBe(48); // still managed
+      expect(daemon?.config.worktreeGcIntervalMs).toBe(0); // reverted to boot
+      expect(internals.worktreeGcTimer).toBeNull(); // GC timer re-armed to boot (disabled)
+      expect(daemon?.config.heartbeatIntervalMs).toBe(15_000); // reverted to boot
+      expect(daemon?.config.gitAuthorName).toBeUndefined(); // reverted to boot
+      expect(daemon?.config.gitAuthorEmail).toBeUndefined();
+      expect(internals.worktreeManager.getDefaultAuthor()).toEqual({
+        name: 'AgentMesh Runner',
+        email: 'runner@agentmesh.local',
+      });
+      expect(daemon?.config.harnessManagement.enabled).toBe(false); // reverted to boot
+      expect(daemon?.config.playwrightIdleTimeoutMs).toBe(1_200_000); // reverted to boot
+      expect(internals.appliedFleetKeys.size).toBe(2);
+    });
+
+    // Empty managed set ("nothing is centrally managed") reverts everything.
+    server.sendToLatest({
+      type: 'update_runner_config',
+      fleetDefaults: {},
+    });
+    await vi.waitFor(() => {
+      expect(daemon?.config.worktreeTtlHours).toBe(72); // boot default
+      expect(daemon?.config.harnessManagement.updateIntervalHours).toBe(24); // boot default
+      expect(internals.appliedFleetKeys.size).toBe(0);
+    });
+  });
+
   it('propagates cancel_turn to executor AbortSignal and emits cancelled result', async () => {
     let sawAbort = false;
     let startedResolve!: () => void;

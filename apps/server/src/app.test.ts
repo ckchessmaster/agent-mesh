@@ -2145,6 +2145,26 @@ describe('System settings boot + live wiring', () => {
     expect(reset.statusCode).toBe(200);
     expect(app.ctx.runnerReleaseResolver.getRepo()).toBe('ckchessmaster/agent-mesh');
 
+    // Fleet defaults: a DB override enters the centrally managed set pushed
+    // to runners; resetting it drops the key (runners revert it to boot).
+    const fleetPatch = await app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: authHeaders,
+      payload: { runnerWorktreeTtlHours: 12 },
+    });
+    expect(fleetPatch.statusCode).toBe(200);
+    expect(app.ctx.runnerHub.getFleetDefaults()).toEqual({ worktreeTtlHours: 12 });
+
+    const fleetReset = await app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: authHeaders,
+      payload: { runnerWorktreeTtlHours: null },
+    });
+    expect(fleetReset.statusCode).toBe(200);
+    expect(app.ctx.runnerHub.getFleetDefaults()).toEqual({});
+
     await app.close();
   });
 });

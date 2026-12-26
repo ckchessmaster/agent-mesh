@@ -1865,8 +1865,12 @@ export const ServerSyncRunnerStateMessageSchema = z.object({
 
 /**
  * Fleet-wide default settings pushed from the server's `system_settings`
- * store. All fields are optional so runners only apply what changed; a
- * present field always overrides the runner's boot-time env default.
+ * store. This is the FULL centrally managed set, not a delta: runners apply
+ * every present field (overriding their boot-time env default) and revert any
+ * previously applied key that is absent from the payload back to its boot
+ * value. Resetting a server-side override therefore propagates to connected
+ * runners without a restart; an empty object means "nothing is centrally
+ * managed" and reverts every fleet-pushed key.
  */
 export const RunnerFleetDefaultsSchema = z.object({
   worktreeTtlHours: z.number().min(0).max(8760).optional(),
