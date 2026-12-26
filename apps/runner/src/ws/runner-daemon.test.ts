@@ -427,6 +427,74 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     });
   });
 
+  it('re-arms the worktree GC timer when re-enabled live, including from a 0 boot interval', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-gc-rearm',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      // Boot with periodic GC disabled: the timer is never created at start().
+      WORKTREE_GC_INTERVAL_MS: '0',
+    });
+
+    daemon = new RunnerDaemon({
+      config,
+      turnExecutor: {
+        async executeTurn() {
+          return {
+            status: 'completed' as const,
+            finalText: 'unused',
+            usage: {
+              inputTokens: 0,
+              outputTokens: 0,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              estimatedCostUsd: 0,
+            },
+          };
+        },
+      },
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+    });
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    const internals = daemon as unknown as {
+      worktreeGcTimer: ReturnType<typeof setInterval> | null;
+    };
+    expect(internals.worktreeGcTimer).toBeNull();
+
+    // Enabling GC live must create the timer (re-arm used to return early
+    // when no timer existed, making GC impossible to enable without restart).
+    server.sendToLatest({
+      type: 'update_runner_config',
+      fleetDefaults: { worktreeGcIntervalMs: 600_000 },
+    });
+    await vi.waitFor(() => {
+      expect(daemon?.config.worktreeGcIntervalMs).toBe(600_000);
+      expect(internals.worktreeGcTimer).not.toBeNull();
+    });
+
+    // Disabling then re-enabling live also works (timer torn down, recreated).
+    server.sendToLatest({
+      type: 'update_runner_config',
+      fleetDefaults: { worktreeGcIntervalMs: 0 },
+    });
+    await vi.waitFor(() => {
+      expect(internals.worktreeGcTimer).toBeNull();
+    });
+    server.sendToLatest({
+      type: 'update_runner_config',
+      fleetDefaults: { worktreeGcIntervalMs: 120_000 },
+    });
+    await vi.waitFor(() => {
+      expect(internals.worktreeGcTimer).not.toBeNull();
+    });
+  });
+
   it('propagates cancel_turn to executor AbortSignal and emits cancelled result', async () => {
     let sawAbort = false;
     let startedResolve!: () => void;

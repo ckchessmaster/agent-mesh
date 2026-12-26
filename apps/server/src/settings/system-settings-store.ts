@@ -49,7 +49,6 @@ export const SYSTEM_SETTING_ENV_VARS: Partial<
   mcpDelegatedCallTimeoutMs: 'MCP_DELEGATED_CALL_TIMEOUT_MS',
   mcpDelegatedMaxResponseBytes: 'MCP_DELEGATED_MAX_RESPONSE_BYTES',
   mcpDelegatedCacheTtlMs: 'MCP_DELEGATED_CACHE_TTL_MS',
-  defaultTimezone: 'DEFAULT_TIMEZONE',
   maxAttachmentBytes: 'MAX_ATTACHMENT_BYTES',
   turnInactivityTimeoutMs: 'TURN_INACTIVITY_TIMEOUT_MS',
   turnMaxWallClockMs: 'TURN_MAX_WALL_CLOCK_MS',
@@ -85,7 +84,6 @@ const CONFIG_READERS: Partial<
   mcpDelegatedCallTimeoutMs: (c) => c.mcpDelegatedCallTimeoutMs,
   mcpDelegatedMaxResponseBytes: (c) => c.mcpDelegatedMaxResponseBytes,
   mcpDelegatedCacheTtlMs: (c) => c.mcpDelegatedCacheTtlMs,
-  defaultTimezone: (c) => c.defaultTimezone,
   maxAttachmentBytes: (c) => c.maxAttachmentBytes,
   turnInactivityTimeoutMs: (c) => c.turnInactivityTimeoutMs,
   turnMaxWallClockMs: (c) => c.turnMaxWallClockMs,
@@ -117,15 +115,6 @@ function parseRawEnvValue(key: SystemSettingKey, raw: string): unknown {
       const num = Number(trimmed);
       return Number.isInteger(num) ? num : undefined;
     }
-  }
-}
-
-/** Validate an IANA timezone string (throws when invalid). */
-export function assertValidTimezone(timezone: string): void {
-  try {
-    new Intl.DateTimeFormat(undefined, { timeZone: timezone });
-  } catch {
-    throw new SystemSettingsValidationError(`Invalid IANA timezone: ${timezone}`);
   }
 }
 
@@ -442,9 +431,6 @@ export class SystemSettingsService {
     for (const [key, value] of Object.entries(parsed)) {
       if (value === undefined || value === null) continue;
       merged[key] = value;
-    }
-    if (parsed.defaultTimezone !== undefined && parsed.defaultTimezone !== null) {
-      assertValidTimezone(parsed.defaultTimezone);
     }
     if (
       (merged.turnInactivityTimeoutMs as number) >

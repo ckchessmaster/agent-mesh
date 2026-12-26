@@ -226,6 +226,7 @@ export interface AppContext {
   runnerSettingsStore: RunnerSettingsStore;
   cliAuthVaultStore: CliAuthVaultStore;
   runnerHub: RunnerHub;
+  runnerReleaseResolver: RunnerReleaseResolver;
   sessionStore: SessionStore;
   sessionEventBus: SessionEventBus;
   sessionOrchestrator: SessionOrchestrator;
@@ -437,12 +438,14 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   const authentikAdmin =
     deps.authentikAdmin ??
     new AuthentikAdminClient({
+      // baseUrl/apiToken are Helm-locked secrets; flow/OAuth tuning is
+      // settings-backed so DB-persisted overrides apply from first boot.
       baseUrl: config.authentikBaseUrl,
       apiToken: config.authentikApiToken,
-      authorizationFlowSlug: config.authentikAuthorizationFlowSlug,
-      invalidationFlowSlug: config.authentikInvalidationFlowSlug,
-      signingKeyName: config.authentikSigningKeyName,
-      propertyMappingNames: config.authentikPropertyMappingNames,
+      authorizationFlowSlug: settingsValues.authentikAuthorizationFlowSlug,
+      invalidationFlowSlug: settingsValues.authentikInvalidationFlowSlug,
+      signingKeyName: settingsValues.authentikSigningKeyName ?? undefined,
+      propertyMappingNames: settingsValues.authentikPropertyMappingNames,
     });
 
   const authVerifier =
@@ -530,7 +533,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   const runnerReleaseResolver =
     deps.runnerReleaseResolver ??
     new RunnerReleaseResolver({
-      repo: config.runnerUpdateGithubRepo,
+      // Settings-backed so a DB override applies from first boot (and onChange
+      // pushes later updates via `updateRepo`).
+      repo: settingsValues.runnerUpdateGithubRepo,
       token: config.runnerUpdateGithubToken,
       getFallbackToken: () => githubPatStore.getDecryptedDefaultToken(),
       cacheTtlMs: config.runnerUpdateCacheTtlMs,
@@ -784,10 +789,11 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   // can share (and invalidate) the same per-replica instance.
   const delegatedMcpClient = new DelegatedMcpClient({
     mcpServerStore,
-    discoveryTimeoutMs: config.mcpDelegatedDiscoveryTimeoutMs,
-    callTimeoutMs: config.mcpDelegatedCallTimeoutMs,
-    maxResponseBytes: config.mcpDelegatedMaxResponseBytes,
-    cacheTtlMs: config.mcpDelegatedCacheTtlMs,
+    // Settings-backed: DB-persisted timeouts/size caps apply from first boot.
+    discoveryTimeoutMs: settingsValues.mcpDelegatedDiscoveryTimeoutMs,
+    callTimeoutMs: settingsValues.mcpDelegatedCallTimeoutMs,
+    maxResponseBytes: settingsValues.mcpDelegatedMaxResponseBytes,
+    cacheTtlMs: settingsValues.mcpDelegatedCacheTtlMs,
   });
 
   const ctx: AppContext = {
@@ -817,6 +823,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     runnerSettingsStore,
     cliAuthVaultStore,
     runnerHub,
+    runnerReleaseResolver,
     sessionStore,
     sessionEventBus,
     sessionOrchestrator,
@@ -919,6 +926,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     if (changedSet.has('mcpAuthFailRateLimitMax')) {
       apiAuthFailLimiter.setMax(next.mcpAuthFailRateLimitMax);
     }
+    if (changedSet.has('runnerUpdateGithubRepo')) {
+      runnerReleaseResolver.updateRepo(next.runnerUpdateGithubRepo);
+    }
   });
 
   if (deps.startShipPoller ?? config.nodeEnv !== 'test') {
@@ -990,7 +1000,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   // Global authentication hook (public paths bypass automatically)
   const apiAuthFailLimiter = new RateLimiter({
     windowMs: 60_000,
-    max: config.mcpAuthFailRateLimitMax,
+    // Settings-backed: DB-persisted lockout limit applies from first boot
+    // (and is re-applied per-request by the MCP endpoint's dynamic security).
+    max: settingsValues.mcpAuthFailRateLimitMax,
   });
   registerAuthHook(app, authVerifier, { authFailLimiter: apiAuthFailLimiter });
 

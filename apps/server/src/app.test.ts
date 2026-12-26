@@ -6,6 +6,7 @@ import type { WebSocket } from 'ws';
 import { buildApp, redactSensitiveUrl } from './app.js';
 import { loadConfig } from './config.js';
 import { InMemoryPushSubscriptionStore, WebPushService } from './notifications/webpush.js';
+import { InMemorySystemSettingsStore } from './settings/system-settings-store.js';
 
 describe('redactSensitiveUrl', () => {
   it('redacts OIDC JWT query tokens while preserving path and non-sensitive query params', () => {
@@ -2053,6 +2054,96 @@ describe('Config & Fastify App Factory', () => {
     });
     expect(clearTimeoutRes.statusCode).toBe(200);
     expect(clearTimeoutRes.json().provider.httpTimeoutMs).toBeNull();
+
+    await app.close();
+  });
+});
+
+describe('System settings boot + live wiring', () => {
+  const authHeaders = { authorization: 'Bearer test-api-key' };
+
+  it('applies DB-persisted overrides at boot (authentik flows, release repo, delegated MCP, auth-fail limiter)', async () => {
+    const store = new InMemorySystemSettingsStore();
+    await store.patchOverrides(
+      {
+        authentikAuthorizationFlowSlug: 'custom-auth-flow',
+        authentikInvalidationFlowSlug: 'custom-inval-flow',
+        runnerUpdateGithubRepo: 'acme/runner-updates',
+        mcpDelegatedDiscoveryTimeoutMs: 15_000,
+        mcpDelegatedCallTimeoutMs: 45_000,
+        mcpDelegatedMaxResponseBytes: 4_194_304,
+        mcpDelegatedCacheTtlMs: 60_000,
+        mcpAuthFailRateLimitMax: 2,
+      },
+      'tester',
+    );
+    const app = await buildApp({
+      config: createTestConfig(),
+      systemSettingsStore: store,
+    });
+
+    // Authentik flow defaults come from the settings store, not boot config.
+    expect(app.ctx.authentikAdmin.getFlowDefaults()).toMatchObject({
+      authorizationFlowSlug: 'custom-auth-flow',
+      invalidationFlowSlug: 'custom-inval-flow',
+    });
+    // Runner release resolver repo is settings-backed from first boot.
+    expect(app.ctx.runnerReleaseResolver.getRepo()).toBe('acme/runner-updates');
+    // Delegated MCP client timeouts/size caps are settings-backed from boot.
+    expect(app.ctx.delegatedMcpClient.getRuntimeConfig()).toEqual({
+      discoveryTimeoutMs: 15_000,
+      callTimeoutMs: 45_000,
+      maxResponseBytes: 4_194_304,
+      cacheTtlMs: 60_000,
+    });
+
+    // Auth-fail limiter honours the boot override: with max=2 the third
+    // failed-auth request within the window is locked out with 429
+    // (the code default of 15 would still return 401).
+    const bad = { authorization: 'Bearer definitely-not-a-valid-key' };
+    const r1 = await app.inject({ method: 'GET', url: '/api/settings', headers: bad });
+    const r2 = await app.inject({ method: 'GET', url: '/api/settings', headers: bad });
+    const r3 = await app.inject({ method: 'GET', url: '/api/settings', headers: bad });
+    expect(r1.statusCode).toBe(401);
+    expect(r2.statusCode).toBe(401);
+    expect(r3.statusCode).toBe(429);
+
+    await app.close();
+  });
+
+  it('propagates live setting changes to the release resolver, delegated client, and authentik admin', async () => {
+    const app = await buildApp({ config: createTestConfig() });
+
+    // Boot defaults (no overrides, no matching env vars).
+    expect(app.ctx.runnerReleaseResolver.getRepo()).toBe('ckchessmaster/agent-mesh');
+    expect(app.ctx.delegatedMcpClient.getRuntimeConfig().callTimeoutMs).toBe(30_000);
+
+    const res = await app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: authHeaders,
+      payload: {
+        runnerUpdateGithubRepo: 'acme/live-updates',
+        mcpDelegatedCallTimeoutMs: 90_000,
+        authentikAuthorizationFlowSlug: 'live-auth-flow',
+      },
+    });
+    expect(res.statusCode).toBe(200);
+
+    // onChange wiring pushes each subsystem live.
+    expect(app.ctx.runnerReleaseResolver.getRepo()).toBe('acme/live-updates');
+    expect(app.ctx.delegatedMcpClient.getRuntimeConfig().callTimeoutMs).toBe(90_000);
+    expect(app.ctx.authentikAdmin.getFlowDefaults().authorizationFlowSlug).toBe('live-auth-flow');
+
+    // Clearing the repo override restores the code default through onChange.
+    const reset = await app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: authHeaders,
+      payload: { runnerUpdateGithubRepo: null },
+    });
+    expect(reset.statusCode).toBe(200);
+    expect(app.ctx.runnerReleaseResolver.getRepo()).toBe('ckchessmaster/agent-mesh');
 
     await app.close();
   });

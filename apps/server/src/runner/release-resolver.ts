@@ -93,6 +93,11 @@ export class RunnerReleaseResolver {
     this.now = options.now ?? (() => Date.now());
   }
 
+  /** Current runner-update GitHub repo (diagnostics + tests). */
+  getRepo(): string {
+    return this.repo;
+  }
+
   /**
    * Applies a live `runnerUpdateGithubRepo` override (system settings store).
    * Invalidates the cached latest release so the next check hits the new repo.

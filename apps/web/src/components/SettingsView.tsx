@@ -29,7 +29,6 @@ export const FIELD_META: Record<SystemSettingKey, FieldMeta> = {
   mcpDelegatedCallTimeoutMs: { label: 'Tool call timeout', kind: 'int', unit: 'ms' },
   mcpDelegatedMaxResponseBytes: { label: 'Max response bytes', kind: 'int', unit: 'bytes' },
   mcpDelegatedCacheTtlMs: { label: 'Tool cache TTL', kind: 'int', unit: 'ms', description: '0 disables caching' },
-  defaultTimezone: { label: 'Default timezone', kind: 'string', description: 'IANA timezone (e.g. America/New_York)' },
   maxAttachmentBytes: {
     label: 'Max attachment size',
     kind: 'int',

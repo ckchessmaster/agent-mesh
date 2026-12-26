@@ -47,8 +47,8 @@ describe('SettingsView draft value helpers', () => {
       'agentmesh-signing-key',
     );
     // Other string fields reject blank input.
-    expect(parseDraftValue('defaultTimezone', '  ')).toEqual({
-      error: 'Default timezone is required',
+    expect(parseDraftValue('runnerGitAuthorName', '  ')).toEqual({
+      error: 'Git author name is required',
     });
   });
 
@@ -94,7 +94,7 @@ describe('SettingsView render', () => {
       (sum, section) => sum + section.keys.length,
       0,
     );
-    expect(totalKeys).toBe(34);
+    expect(totalKeys).toBe(33);
     // Every section key must have UI metadata (label/kind) — drift guard
     // against the shared settings schema.
     for (const section of SYSTEM_SETTINGS_SECTIONS) {

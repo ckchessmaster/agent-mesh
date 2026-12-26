@@ -1437,13 +1437,16 @@ export class RunnerDaemon {
 
   /**
    * Re-arms the periodic worktree GC timer after a fleet-pushed interval
-   * change. No-op when GC was never started (the new interval is picked up by
-   * `start()`).
+   * change. Clears any existing timer and recreates it whenever the current
+   * interval is > 0 — including when the timer was previously null (runner
+   * booted with `WORKTREE_GC_INTERVAL_MS=0`, or GC was disabled live by
+   * pushing `0`), so periodic GC can be re-enabled without a restart.
    */
   private rearmWorktreeGcTimer(): void {
-    if (!this.worktreeGcTimer) return;
-    clearInterval(this.worktreeGcTimer);
-    this.worktreeGcTimer = null;
+    if (this.worktreeGcTimer) {
+      clearInterval(this.worktreeGcTimer);
+      this.worktreeGcTimer = null;
+    }
     if (this.config.worktreeGcIntervalMs > 0) {
       this.worktreeGcTimer = setInterval(
         () => void this.runAutoWorktreeGc('periodic'),

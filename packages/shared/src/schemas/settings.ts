@@ -64,7 +64,6 @@ const SETTING_FIELD_SCHEMAS = {
   mcpDelegatedMaxResponseBytes: z.number().int().min(65_536).max(20_971_520),
   mcpDelegatedCacheTtlMs: z.number().int().min(0).max(3_600_000),
   // General & Turns
-  defaultTimezone: z.string().trim().min(1).max(128),
   maxAttachmentBytes: z.number().int().min(1_048_576).max(104_857_600),
   turnInactivityTimeoutMs: z.number().int().min(60_000).max(14_400_000),
   turnMaxWallClockMs: z.number().int().min(60_000).max(28_800_000),
@@ -150,7 +149,6 @@ export const PatchSystemSettingsInputSchema = z
     mcpDelegatedCacheTtlMs: nullableOptional(
       SETTING_FIELD_SCHEMAS.mcpDelegatedCacheTtlMs,
     ),
-    defaultTimezone: nullableOptional(SETTING_FIELD_SCHEMAS.defaultTimezone),
     maxAttachmentBytes: nullableOptional(SETTING_FIELD_SCHEMAS.maxAttachmentBytes),
     turnInactivityTimeoutMs: nullableOptional(
       SETTING_FIELD_SCHEMAS.turnInactivityTimeoutMs,
@@ -288,9 +286,8 @@ export const SYSTEM_SETTINGS_SECTIONS: readonly SystemSettingSectionDescriptor[]
       id: 'general',
       label: 'General & Turns',
       description:
-        'Default timezone, attachment size cap, turn timeouts, and handoff brief budget.',
+        'Attachment size cap, turn timeouts, and handoff brief budget.',
       keys: [
-        'defaultTimezone',
         'maxAttachmentBytes',
         'turnInactivityTimeoutMs',
         'turnMaxWallClockMs',
@@ -362,7 +359,6 @@ export const SYSTEM_SETTING_DEFAULTS: SystemSettingsValues = {
   mcpDelegatedCallTimeoutMs: 30_000,
   mcpDelegatedMaxResponseBytes: 2_097_152,
   mcpDelegatedCacheTtlMs: 300_000,
-  defaultTimezone: 'America/New_York',
   maxAttachmentBytes: 26_214_400,
   turnInactivityTimeoutMs: 1_200_000,
   turnMaxWallClockMs: 7_200_000,

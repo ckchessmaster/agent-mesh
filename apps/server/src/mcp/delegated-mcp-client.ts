@@ -340,6 +340,21 @@ export class DelegatedMcpClient {
     }
   }
 
+  /** Snapshot of the current runtime tuning (diagnostics + tests). */
+  getRuntimeConfig(): {
+    discoveryTimeoutMs: number;
+    callTimeoutMs: number;
+    maxResponseBytes: number;
+    cacheTtlMs: number;
+  } {
+    return {
+      discoveryTimeoutMs: this.discoveryTimeoutMs,
+      callTimeoutMs: this.callTimeoutMs,
+      maxResponseBytes: this.maxResponseBytes,
+      cacheTtlMs: this.cacheTtlMs,
+    };
+  }
+
   invalidate(serverId?: string): void {
     if (!serverId) {
       this.sessionIds.clear();

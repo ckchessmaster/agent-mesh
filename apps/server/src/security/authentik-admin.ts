@@ -115,6 +115,21 @@ export class AuthentikAdminClient {
     }
   }
 
+  /** Snapshot of the current flow/OAuth defaults (diagnostics + tests). */
+  getFlowDefaults(): {
+    authorizationFlowSlug: string;
+    invalidationFlowSlug: string;
+    signingKeyName?: string;
+    propertyMappingNames: string[];
+  } {
+    return {
+      authorizationFlowSlug: this.authorizationFlowSlug,
+      invalidationFlowSlug: this.invalidationFlowSlug,
+      signingKeyName: this.signingKeyName,
+      propertyMappingNames: [...this.propertyMappingNames],
+    };
+  }
+
   isConfigured(): boolean {
     return Boolean(this.baseUrl && this.apiToken);
   }

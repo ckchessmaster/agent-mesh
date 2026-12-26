@@ -139,16 +139,6 @@ describe('SystemSettingsService validation', () => {
     ).rejects.toThrow();
   });
 
-  it('rejects invalid IANA timezones', async () => {
-    const { service } = makeService();
-    await expect(
-      service.patch({ defaultTimezone: 'Not/AZone' }, 'tester'),
-    ).rejects.toThrow(SystemSettingsValidationError);
-    await expect(
-      service.patch({ defaultTimezone: 'America/New_York' }, 'tester'),
-    ).resolves.toBeTruthy();
-  });
-
   it('enforces turnInactivityTimeoutMs <= turnMaxWallClockMs against merged values', async () => {
     const { service } = makeService();
     // Default wall clock is 7_200_000; 7_300_000 exceeds it.

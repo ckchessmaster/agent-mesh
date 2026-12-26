@@ -137,7 +137,7 @@ describe('PATCH /api/settings', () => {
     expect(res.json().error).toBe('validation_error');
   });
 
-  it('rejects invalid values with 400 (range, timezone, cross-field)', async () => {
+  it('rejects invalid values with 400 (range, cross-field)', async () => {
     const app = await makeApp();
 
     const range = await app.inject({
@@ -146,14 +146,6 @@ describe('PATCH /api/settings', () => {
       payload: { mcpMaxBatchSize: 0 },
     });
     expect(range.statusCode).toBe(400);
-
-    const tz = await app.inject({
-      method: 'PATCH',
-      url: '/api/settings',
-      payload: { defaultTimezone: 'Mars/Olympus_Mons' },
-    });
-    expect(tz.statusCode).toBe(400);
-    expect(tz.json().message).toMatch(/timezone/i);
 
     const crossField = await app.inject({
       method: 'PATCH',
