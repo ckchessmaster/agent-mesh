@@ -682,24 +682,34 @@ export class DashboardService {
         ? Math.round((localOffloadPct - priorLocalPct) * 10) / 10
         : null;
 
-    // Phase durations from session_phase_events (distinguishes active compute vs waiting_user vs ship wait)
+    // Phase durations from session_phase_events (distinguishes active compute vs waiting_user vs ship wait).
+    // Always scope to non-benchmark, standard sessions matching `usableEntries` and `allShipRuns`,
+    // and ignore parked/terminal statuses (`idle`, `error`, `archived`) so open parked rows never
+    // inflate `active_compute` across the entire query window.
+    const standardSessionIdsForPhase = scopedSessionIds ?? allSessions.map((s) => s.id);
     const phaseEvents: SessionPhaseEventDto[] = this.deps.sessionStore.listPhaseEvents
-      ? await this.deps.sessionStore.listPhaseEvents(since, scopedSessionIds)
+      ? await this.deps.sessionStore.listPhaseEvents(since, standardSessionIdsForPhase)
       : [];
 
     const phaseDurationAcc = new Map<string, PhaseDurationRow>();
     for (const ev of phaseEvents) {
+      if (!benchmarkFilterIds.has(ev.sessionId)) continue;
+      let kind: PhaseDurationRow['kind'];
+      if (ev.status === 'waiting_user') {
+        kind = 'waiting_user';
+      } else if (ev.status === 'shipping') {
+        kind = 'ship_wait';
+      } else if (ev.status === 'running' || ev.status === 'queued') {
+        kind = 'active_compute';
+      } else {
+        continue;
+      }
+
       const startMs = Math.max(sinceMs, Date.parse(ev.enteredAt));
       const endMs = ev.exitedAt ? Math.min(nowMs, Date.parse(ev.exitedAt)) : nowMs;
       if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) continue;
       const durMs = endMs - startMs;
 
-      const kind: PhaseDurationRow['kind'] =
-        ev.status === 'waiting_user'
-          ? 'waiting_user'
-          : ev.status === 'shipping' || ev.phase === 'ship'
-            ? 'ship_wait'
-            : 'active_compute';
       const key = `${kind}:${ev.status === 'waiting_user' ? 'waiting_user' : ev.phase}`;
       const existing = phaseDurationAcc.get(key) ?? {
         phase: ev.status === 'waiting_user' ? 'waiting_user' : ev.phase,

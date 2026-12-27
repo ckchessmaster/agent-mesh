@@ -31,6 +31,7 @@ export interface DashboardOverviewTabProps {
   refreshKey?: number;
   onNewSession: () => void;
   onOpenSession: (sessionId: string) => void;
+  onOpenShipSession?: (sessionId: string) => void;
   onOpenAnalytics: () => void;
   onOpenProjectSecurity?: (projectId: string) => void;
   onOpenFleet?: () => void;
@@ -78,6 +79,7 @@ export function DashboardOverviewTab({
   refreshKey = 0,
   onNewSession,
   onOpenSession,
+  onOpenShipSession,
   onOpenAnalytics,
   onOpenProjectSecurity,
   onOpenFleet,
@@ -157,17 +159,21 @@ export function DashboardOverviewTab({
       return;
     }
 
+    if (item.kind === 'stalled_session' && item.status === 'shipping') {
+      // ShipRunner.retryShip() rejects active (409), completed (400), and missing (404)
+      // ship runs, so open the session's Ship drawer directly for inspection/recovery.
+      if (onOpenShipSession) {
+        onOpenShipSession(item.sessionId);
+      } else {
+        onOpenSession(item.sessionId);
+      }
+      return;
+    }
+
     setBusyActionId(item.id);
     try {
-      if (item.kind === 'failed_session') {
+      if (item.kind === 'failed_session' || item.kind === 'stalled_session') {
         await apiClient.retryLastTurn(item.sessionId);
-        await loadOverview({ silent: true });
-      } else if (item.kind === 'stalled_session') {
-        if (item.status === 'shipping') {
-          await apiClient.retryShip(item.sessionId);
-        } else {
-          await apiClient.retryLastTurn(item.sessionId);
-        }
         await loadOverview({ silent: true });
       } else if (item.kind === 'failed_ship') {
         await apiClient.retryShip(item.sessionId);
@@ -232,8 +238,8 @@ export function DashboardOverviewTab({
       badgeClass = 'border-orange-600/40 bg-orange-500/15 text-orange-700 dark:text-orange-300';
       badgeLabel = item.status === 'shipping' ? 'Ship Stalled' : 'Stalled';
       detail = item.errorSummary ?? `Idle ${Math.round(item.stalledMs / 60_000)}m`;
-      actionLabel = item.status === 'shipping' ? 'Retry Ship' : 'Retry';
-      ActionIcon = RotateCcw;
+      actionLabel = item.status === 'shipping' ? 'Open Ship' : 'Retry';
+      ActionIcon = item.status === 'shipping' ? Rocket : RotateCcw;
       actionTone = 'bg-orange-600 text-white hover:bg-orange-500';
     } else if (item.kind === 'failed_ship') {
       badgeClass = 'border-rose-600/40 bg-rose-500/15 text-rose-700 dark:text-rose-300';

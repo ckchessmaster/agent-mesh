@@ -1534,6 +1534,12 @@ function WorkspaceShell() {
               setActiveSessionId(sessionId);
               setActiveView('chat');
             }}
+            onOpenShipSession={(sessionId) => {
+              setActiveSessionId(sessionId);
+              setRightDrawerTab('ship');
+              setRightDrawerOpen(true);
+              setActiveView('chat');
+            }}
             onOpenProjectSecurity={(projectId) => {
               setActiveProjectId(projectId);
               setProjectInitialTab('security');

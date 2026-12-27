@@ -12,6 +12,7 @@ export interface DashboardViewProps {
   projects: ProjectDto[];
   onNewSession: () => void;
   onOpenSession: (sessionId: string) => void;
+  onOpenShipSession?: (sessionId: string) => void;
   onOpenProjectSecurity?: (projectId: string) => void;
   onOpenFleet?: () => void;
   onOpenRouting?: () => void;
@@ -24,6 +25,7 @@ export function DashboardView({
   projects,
   onNewSession,
   onOpenSession,
+  onOpenShipSession,
   onOpenProjectSecurity,
   onOpenFleet,
   onOpenRouting,
@@ -95,6 +97,7 @@ export function DashboardView({
             refreshKey={pulseVersion}
             onNewSession={onNewSession}
             onOpenSession={onOpenSession}
+            onOpenShipSession={onOpenShipSession}
             onOpenAnalytics={() => onChangeTab('analytics')}
             onOpenProjectSecurity={onOpenProjectSecurity}
             onOpenFleet={onOpenFleet}

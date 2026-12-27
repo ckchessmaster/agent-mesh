@@ -529,4 +529,107 @@ describe('DashboardService', () => {
     await shipRunner.tickRun(shipRun);
     expect(touchSpy).toHaveBeenCalledWith([session.id], expect.any(Date));
   });
+
+  it('excludes idle/error/archived phase events and benchmark/child sessions from Analytics phaseDurations', async () => {
+    const f = await createFixture();
+    const now = new Date('2026-12-27T19:00:00.000Z');
+    const idleSession = await f.sessionStore.create({
+      title: 'Parked Idle Session',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'idle',
+    });
+    const errorSession = await f.sessionStore.create({
+      title: 'Errored Session',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'error',
+    });
+    const benchSession = await f.sessionStore.create({
+      title: 'Benchmark Cell Session',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'running',
+      benchmarkCellId: 'cell-1',
+    });
+    const childSession = await f.sessionStore.create({
+      title: 'PR Review Child Session',
+      sessionKind: 'pr_review',
+      mode: 'grill_me',
+      phase: 'pr_review',
+      status: 'running',
+    });
+    const activeSession = await f.sessionStore.create({
+      title: 'Real Active Session',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'running',
+    });
+
+    const listSpy = vi.spyOn(f.sessionStore, 'listPhaseEvents').mockResolvedValue([
+      {
+        id: 'ev-idle',
+        sessionId: idleSession.id,
+        phase: 'implement',
+        status: 'idle',
+        enteredAt: new Date(now.getTime() - 6 * 24 * 60 * 60 * 1000).toISOString(),
+        exitedAt: null,
+        durationMs: null,
+      },
+      {
+        id: 'ev-error',
+        sessionId: errorSession.id,
+        phase: 'implement',
+        status: 'error',
+        enteredAt: new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000).toISOString(),
+        exitedAt: null,
+        durationMs: null,
+      },
+      {
+        id: 'ev-bench',
+        sessionId: benchSession.id,
+        phase: 'implement',
+        status: 'running',
+        enteredAt: new Date(now.getTime() - 10 * 60_000).toISOString(),
+        exitedAt: now.toISOString(),
+        durationMs: 10 * 60_000,
+      },
+      {
+        id: 'ev-child',
+        sessionId: childSession.id,
+        phase: 'pr_review',
+        status: 'running',
+        enteredAt: new Date(now.getTime() - 5 * 60_000).toISOString(),
+        exitedAt: now.toISOString(),
+        durationMs: 5 * 60_000,
+      },
+      {
+        id: 'ev-active',
+        sessionId: activeSession.id,
+        phase: 'implement',
+        status: 'running',
+        enteredAt: new Date(now.getTime() - 2 * 60_000).toISOString(),
+        exitedAt: now.toISOString(),
+        durationMs: 2 * 60_000,
+      },
+    ]);
+
+    const analytics = await f.service.getAnalytics({ range: '7d' }, now);
+
+    // Must pass standard session IDs even when projectId is omitted
+    const passedSessionIds = listSpy.mock.calls[0]?.[1];
+    expect(passedSessionIds).toBeDefined();
+    expect(passedSessionIds).toContain(activeSession.id);
+    expect(passedSessionIds).not.toContain(benchSession.id);
+    expect(passedSessionIds).not.toContain(childSession.id);
+
+    // Only the real active session's 2m running window counts as active_compute
+    expect(analytics.speedBottlenecks.phaseDurations).toHaveLength(1);
+    expect(analytics.speedBottlenecks.phaseDurations[0]).toMatchObject({
+      phase: 'implement',
+      kind: 'active_compute',
+      totalMs: 2 * 60_000,
+      eventCount: 1,
+    });
+  });
 });
