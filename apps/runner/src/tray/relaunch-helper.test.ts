@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { parseRelaunchArgs, runRelaunchHelper } from './relaunch-helper.js';
 
@@ -56,7 +57,7 @@ describe('relaunch-helper', () => {
     expect(code).toBe(0);
     expect(isPidAlive).toHaveBeenCalledTimes(2);
     expect(spawnImpl).toHaveBeenCalledWith(
-      '/tmp/agentmesh-runner',
+      path.resolve('/tmp/agentmesh-runner'),
       ['--background', '--no-tray'],
       expect.objectContaining({
         detached: true,

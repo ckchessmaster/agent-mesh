@@ -7,6 +7,7 @@ import {
   buildTrayStateSnapshot,
   isStrataInstanceRunning,
   shouldConfirmBeforeExit,
+  type TrayStrataInput,
 } from './tray-model.js';
 import type { TrayAction, TrayEvent, TrayTransport } from './types.js';
 
@@ -66,7 +67,7 @@ export class WindowsTrayController {
   private readonly stateDebounceMs: number;
   private readonly strataPollIntervalMs: number;
 
-  private strataStatuses: RunnerStrataStatus[] = [];
+  private strataStatuses: TrayStrataInput[] = [];
   private autostartInstalled = false;
   private clearingRam = false;
   private pendingActionLabel: string | null = null;
@@ -132,7 +133,7 @@ export class WindowsTrayController {
     }, this.stateDebounceMs);
   }
 
-  updateStrataStatus(status: RunnerStrataStatus): void {
+  updateStrataStatus(status: TrayStrataInput): void {
     if (this.disposed) return;
     const id = status.instanceId ?? 'default';
     const idx = this.strataStatuses.findIndex((s) => (s.instanceId ?? 'default') === id);
@@ -326,12 +327,14 @@ export class WindowsTrayController {
           try {
             const result = await this.daemon.clearMemory('safe');
             const reclaimedMb =
-              typeof result.reclaimedMb === 'number' ? result.reclaimedMb : 0;
-            const warning = result.standbyPurgeError ? ` (${result.standbyPurgeError})` : '';
+              typeof result.freedMb === 'number' ? result.freedMb : 0;
+            const warningText =
+              result.error ?? (result.warnings.length > 0 ? result.warnings.join('; ') : '');
+            const warning = warningText ? ` (${warningText})` : '';
             this.showBalloon(
               'Clear RAM',
               `Reclaimed ${reclaimedMb} MB safely.${warning}`,
-              result.standbyPurgeError ? 'warning' : 'info',
+              warningText ? 'warning' : 'info',
             );
           } catch (err) {
             this.showBalloon(

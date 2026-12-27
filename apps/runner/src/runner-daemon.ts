@@ -2191,9 +2191,9 @@ export class RunnerDaemon {
       autoStartEnabled: message.autoStartEnabled,
       idleStopMinutes: message.idleStopMinutes,
       preset: message.preset,
-      model: message.model,
-      contextTokens: message.contextTokens,
-      dataDir: message.dataDir,
+      model: message.model ?? undefined,
+      contextTokens: message.contextTokens ?? undefined,
+      dataDir: message.dataDir ?? undefined,
       switchOnRequest: message.switchOnRequest,
     });
     this.wsClient.send({

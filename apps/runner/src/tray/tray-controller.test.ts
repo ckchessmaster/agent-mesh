@@ -75,7 +75,8 @@ function createDaemonStub(activeTurnCount = 0, statuses: RunnerStrataStatus[] = 
     })),
     clearMemory: vi.fn(async () => ({
       mode: 'safe' as const,
-      reclaimedMb: 512,
+      freedMb: 512,
+      warnings: [] as string[],
       strataUnloaded: false,
     })),
     strataFleetManager: {

@@ -103,16 +103,21 @@ export function formatTrayTooltip(input: {
   return truncateTooltip(parts.join(' · '));
 }
 
+export type TrayStrataInput = RunnerStrataStatus & {
+  instanceId?: string;
+  displayName?: string;
+};
+
 export function toTrayStrataInstanceSnapshot(
-  status: RunnerStrataStatus,
+  status: TrayStrataInput,
 ): TrayStrataInstanceSnapshot {
   const instanceId = status.instanceId ?? 'default';
   const displayName =
     status.displayName?.trim() || (instanceId === 'default' ? 'PolyStrata' : instanceId);
   const installedModels = Array.from(
     new Set(
-      (status.installedModels ?? [])
-        .map((m) => m.trim())
+      ((status.installedModels ?? []) as Array<string | { id: string }>)
+        .map((m) => (typeof m === 'string' ? m.trim() : m.id.trim()))
         .filter(Boolean),
     ),
   ).sort((a, b) => a.localeCompare(b));
@@ -144,7 +149,7 @@ export interface BuildTrayStateSnapshotInput {
   runnerDir: string;
   autostartInstalled: boolean;
   autostartSupported: boolean;
-  strataStatuses: readonly RunnerStrataStatus[];
+  strataStatuses: readonly TrayStrataInput[];
   clearingRam: boolean;
   pendingActionLabel: string | null;
 }
