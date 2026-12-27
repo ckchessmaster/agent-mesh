@@ -13,7 +13,8 @@ import type { SessionOrchestrator } from '../sessions/session-orchestrator.js';
 import { parseSarifReport } from './sarif-parser.js';
 import type { SecurityAuditStore } from './security-audit-store.js';
 
-const ONE_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+/** Hour of day (UTC) at which the daily security scan window opens. */
+export const DAILY_SCAN_HOUR_UTC = 3;
 const DEFAULT_SCHEDULER_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 
 export class SecurityScanError extends Error {
@@ -45,7 +46,7 @@ export class SecurityAuditService {
 
   constructor(private readonly deps: SecurityAuditServiceDeps) {}
 
-  startWeeklyScheduler(intervalMs = DEFAULT_SCHEDULER_INTERVAL_MS): void {
+  startScheduler(intervalMs = DEFAULT_SCHEDULER_INTERVAL_MS): void {
     if (this.schedulerTimer) return;
     this.schedulerTimer = setInterval(() => {
       void this.runScheduledTick().catch((err) => {
@@ -57,7 +58,7 @@ export class SecurityAuditService {
     this.schedulerTimer.unref?.();
   }
 
-  stopWeeklyScheduler(): void {
+  stopScheduler(): void {
     if (this.schedulerTimer) {
       clearInterval(this.schedulerTimer);
       this.schedulerTimer = null;
@@ -70,27 +71,57 @@ export class SecurityAuditService {
    */
   restartScheduler(intervalMs = DEFAULT_SCHEDULER_INTERVAL_MS): void {
     const wasRunning = this.schedulerTimer !== null;
-    this.stopWeeklyScheduler();
+    this.stopScheduler();
     if (wasRunning) {
-      this.startWeeklyScheduler(intervalMs);
+      this.startScheduler(intervalMs);
     }
   }
 
+  /**
+   * Checks every opted-in project once per poll tick and triggers at most one
+   * scheduled scan per UTC day. The daily window opens at
+   * {@link DAILY_SCAN_HOUR_UTC}:00 UTC; ticks before the window are no-ops,
+   * and a tick after downtime catches up on the first tick past the window.
+   * A project whose daily slot was already attempted (completed *or* failed
+   * scheduled scan with `createdAt` inside today's window) is skipped, but any
+   * `queued`/`running` scan (manual or scheduled) still blocks the tick.
+   */
   async runScheduledTick(nowMs = Date.now()): Promise<number> {
     if (this.schedulerRunning) return 0;
     this.schedulerRunning = true;
     let triggered = 0;
 
     try {
+      const now = new Date(nowMs);
+      const windowStartMs = Date.UTC(
+        now.getUTCFullYear(),
+        now.getUTCMonth(),
+        now.getUTCDate(),
+        DAILY_SCAN_HOUR_UTC,
+        0,
+        0,
+        0,
+      );
+      if (nowMs < windowStartMs) {
+        return 0;
+      }
+
       const projects = await this.deps.projectStore.list();
       for (const project of projects) {
         if (!project.securityScanEnabled || project.archivedAt) continue;
 
         const latest = await this.deps.securityStore.getLatestScanByProject(project.id);
-        if (latest) {
-          if (latest.status === 'queued' || latest.status === 'running') continue;
-          const refTime = Date.parse(latest.completedAt ?? latest.createdAt);
-          if (Number.isFinite(refTime) && nowMs - refTime < ONE_WEEK_MS) {
+        if (latest && (latest.status === 'queued' || latest.status === 'running')) {
+          continue;
+        }
+
+        const latestScheduled = await this.deps.securityStore.getLatestScanByProject(
+          project.id,
+          { triggerType: 'scheduled' },
+        );
+        if (latestScheduled) {
+          const refTime = Date.parse(latestScheduled.createdAt);
+          if (Number.isFinite(refTime) && refTime >= windowStartMs) {
             continue;
           }
         }

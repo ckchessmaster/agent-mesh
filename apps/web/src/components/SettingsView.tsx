@@ -41,7 +41,13 @@ export const FIELD_META: Record<SystemSettingKey, FieldMeta> = {
   handoffMaxBytes: { label: 'Handoff brief budget', kind: 'int', unit: 'bytes' },
   memoryPromptBudgetChars: { label: 'Memory prompt budget', kind: 'int', description: 'Characters injected per turn' },
   memoryPromptMaxItems: { label: 'Memory prompt max items', kind: 'int' },
-  securityAuditIntervalMs: { label: 'Security audit interval', kind: 'int', unit: 'ms' },
+  securityAuditIntervalMs: {
+    label: 'Security audit poll interval',
+    kind: 'int',
+    unit: 'ms',
+    description:
+      'How often the server checks whether opted-in projects are due for their daily 03:00 UTC scan.',
+  },
   shipPollIntervalMs: { label: 'Ship poll interval', kind: 'int', unit: 'ms' },
   shipMaxCiFixAttempts: {
     label: 'Max CI fix attempts',
