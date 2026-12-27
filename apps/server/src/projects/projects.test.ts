@@ -410,7 +410,8 @@ describe('Projects API, context delivery, and repo-less sessions', () => {
       expect(detailRes.statusCode).toBe(200);
       const detail = detailRes.json();
       expect(detail.usage.totals.turns).toBe(1);
-      expect(detail.usage.totals.costUsd).toBeCloseTo(0.01);
+      // Default CLI providers have costTier: 'subscription', so synthetic CLI $ estimates are zeroed out.
+      expect(detail.usage.totals.costUsd).toBe(0);
       expect(detail.envVars).toHaveLength(2);
       const secretItem = detail.envVars.find((v: { key: string }) => v.key === 'CLOUDFLARE_TOKEN');
       expect(secretItem.valuePreview).toBeNull();
