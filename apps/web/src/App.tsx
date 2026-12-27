@@ -392,11 +392,18 @@ function WorkspaceShell() {
       );
       setPendingRestartRunners((prev) => ({
         ...prev,
-        [runnerId]: Date.now() + 90_000,
+        [runnerId]: Date.now() + 120_000,
       }));
     },
     [],
   );
+
+  const handleDismissRunnerUpdate = useCallback(async (runnerId: string) => {
+    const res = await apiClient.dismissRunnerUpdateStatus(runnerId);
+    setRunners((prev) =>
+      prev.map((r) => (r.runnerId === res.runner.runnerId ? res.runner : r)),
+    );
+  }, []);
 
   // Track runners with active updates so polling continues across restart disconnects
   useEffect(() => {
@@ -1556,6 +1563,7 @@ function WorkspaceShell() {
             latestRunnerRelease={latestRunnerRelease}
             onUpdateRunnerConcurrency={handleUpdateRunnerConcurrency}
             onTriggerRunnerUpdate={handleTriggerRunnerUpdate}
+            onDismissRunnerUpdate={handleDismissRunnerUpdate}
             onControlRunnerStrata={handleControlRunnerStrata}
             onUpdateRunnerStrataConfig={handleUpdateRunnerStrataConfig}
             onRefreshRunners={refreshRunners}

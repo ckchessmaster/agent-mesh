@@ -1398,6 +1398,15 @@ export class ApiClient {
     );
   }
 
+  dismissRunnerUpdateStatus(runnerId: string): Promise<{ runner: RunnerDto }> {
+    return this.request<{ runner: RunnerDto }>(
+      `/api/runners/${encodeURIComponent(runnerId)}/update/dismiss`,
+      {
+        method: 'POST',
+      },
+    );
+  }
+
   syncRunnerHarnesses(
     runnerId: string,
     input: TriggerHarnessSyncInput = {},

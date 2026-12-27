@@ -42,6 +42,12 @@ async function connectTestRunner(
     desktopLocked?: boolean;
     agentExecution?: boolean;
     maxConcurrentTurns?: number;
+    lastUpdateResult?: {
+      status: 'failed' | 'rolled_back';
+      targetVersion?: string;
+      message: string;
+      timestamp: string;
+    };
   },
 ): Promise<ConnectedTestRunner> {
   const ws = new WebSocket(wsUrl, {
@@ -119,6 +125,9 @@ async function connectTestRunner(
         : {}),
       ...(options.desktopLocked !== undefined ? { desktopLocked: options.desktopLocked } : {}),
       ...(options.agentExecution !== undefined ? { agentExecution: options.agentExecution } : {}),
+      ...(options.lastUpdateResult !== undefined
+        ? { lastUpdateResult: options.lastUpdateResult }
+        : {}),
       timestamp: new Date().toISOString(),
     }),
   );
@@ -735,6 +744,112 @@ describe('RunnerHub label routing, accepting-work toggle, disk guard, and pairin
       .find((r) => r.runnerId === 'win-standalone');
     expect(reconnected?.version).toBe('3.6.4');
     expect(reconnected?.updateStatus).toBeNull();
+  });
+
+  it('surfaces lastUpdateResult on reconnect even when the pending-update entry has expired', async () => {
+    const sha = 'f'.repeat(64);
+    const releaseResolver = new RunnerReleaseResolver({
+      repo: 'ckchessmaster/agent-mesh',
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('.sha256')) {
+          return new Response(`${sha}  agentmesh-runner-win32-x64.exe`, { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v3.6.4',
+            published_at: '2026-04-10T12:00:00Z',
+            assets: [
+              {
+                name: 'agentmesh-runner-win32-x64.exe',
+                browser_download_url:
+                  'https://github.com/ckchessmaster/agent-mesh/releases/download/v3.6.4/agentmesh-runner-win32-x64.exe',
+              },
+              {
+                name: 'agentmesh-runner-win32-x64.exe.sha256',
+                browser_download_url:
+                  'https://github.com/ckchessmaster/agent-mesh/releases/download/v3.6.4/agentmesh-runner-win32-x64.exe.sha256',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const config = loadConfig({
+      NODE_ENV: 'test',
+      STATIC_API_KEY: 'web-admin-key',
+      RUNNER_SHARED_SECRET: 'legacy-shared-secret',
+      MASTER_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
+    });
+    const app = await buildApp({
+      config,
+      runnerReleaseResolver: releaseResolver,
+      openRouterPoller: new OpenRouterBalancePoller({ fetchFn: async () => new Response('{}') }),
+      startShipPoller: false,
+      logger: false,
+    });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const addr = app.server.address() as AddressInfo;
+    const wsUrl = `ws://127.0.0.1:${addr.port}/ws/runner`;
+    const headers = { authorization: 'Bearer web-admin-key' };
+    cleanups.push(() => app.close());
+
+    const runner = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'expired-win',
+      hostname: 'WIN-PC',
+      role: 'local',
+      platform: 'win32',
+      arch: 'x64',
+      version: '3.6.3',
+      selfUpdateSupported: true,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const updateRes = await app.inject({
+      method: 'POST',
+      url: '/api/runners/expired-win/update',
+      headers,
+      payload: {},
+    });
+    expect(updateRes.statusCode).toBe(200);
+
+    // Disconnect, then advance the clock past the pending-update TTL (5 min default).
+    await runner.close();
+    const realNow = Date.now();
+    vi.setSystemTime(new Date(realNow + 6 * 60 * 1000));
+
+    // Reconnect on the old version with a persisted rollback report. The expired
+    // pending-update entry must not swallow it.
+    const reconnected = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'expired-win',
+      hostname: 'WIN-PC',
+      role: 'local',
+      platform: 'win32',
+      arch: 'x64',
+      version: '3.6.3',
+      selfUpdateSupported: true,
+      lastUpdateResult: {
+        status: 'rolled_back',
+        targetVersion: '3.6.4',
+        message: 'New runner exited early',
+        timestamp: '2026-04-10T12:05:00Z',
+      },
+    });
+    cleanups.push(() => reconnected.close());
+    await new Promise((r) => setTimeout(r, 40));
+
+    const listed = app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'expired-win');
+    expect(listed?.updateStatus).toMatchObject({
+      state: 'failed',
+      targetVersion: '3.6.4',
+      message: 'Rolled back: New runner exited early',
+    });
+
+    vi.setSystemTime(realNow);
   });
 
   it('resolves effective runner scheduling: role defaults, reported values, and token overrides win', () => {

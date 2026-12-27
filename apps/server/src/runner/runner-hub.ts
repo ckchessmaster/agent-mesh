@@ -1335,6 +1335,20 @@ export class RunnerHub implements RunnerDispatcher {
       },
     );
 
+    app.post<{ Params: { runnerId: string } }>(
+      '/api/runners/:runnerId/update/dismiss',
+      async (request, reply) => {
+        const result = this.dismissRunnerUpdateStatus(request.params.runnerId);
+        if (!result.ok) {
+          return reply.code(result.statusCode).send({
+            error: result.error,
+            message: result.message,
+          });
+        }
+        return { runner: result.runner };
+      },
+    );
+
     app.put<{ Params: { runnerId: string } }>(
       '/api/runners/:runnerId/concurrency',
       async (request, reply) => {
@@ -1822,6 +1836,7 @@ export class RunnerHub implements RunnerDispatcher {
         );
 
         let updateStatus: RunnerUpdateStatus | null | undefined = undefined;
+        let shouldClearUpdateResultOnRunner = false;
         const pendingUpdate = this.pendingUpdateTargets.get(message.runnerId);
         if (pendingUpdate) {
           this.pendingUpdateTargets.delete(message.runnerId);
@@ -1833,6 +1848,19 @@ export class RunnerHub implements RunnerDispatcher {
                 pendingUpdate.targetVersion.trim().replace(/^v/i, '');
             if (matchedTarget) {
               updateStatus = null;
+              shouldClearUpdateResultOnRunner = true;
+            } else if (message.lastUpdateResult) {
+              updateStatus = {
+                state: 'failed',
+                ...(message.lastUpdateResult.targetVersion
+                  ? { targetVersion: message.lastUpdateResult.targetVersion }
+                  : { targetVersion: pendingUpdate.targetVersion }),
+                message:
+                  message.lastUpdateResult.status === 'rolled_back'
+                    ? `Rolled back: ${message.lastUpdateResult.message}`
+                    : message.lastUpdateResult.message,
+                updatedAt: message.lastUpdateResult.timestamp,
+              };
             } else {
               updateStatus = {
                 state: 'failed',
@@ -1841,6 +1869,38 @@ export class RunnerHub implements RunnerDispatcher {
                 updatedAt: nowIso,
               };
             }
+          }
+        }
+        // A stale/expired pending-update entry above must not swallow the
+        // runner's persisted failure/rollback report: every non-expired branch
+        // assigns `updateStatus`, so this guard only runs when none did.
+        if (updateStatus === undefined && message.lastUpdateResult) {
+          const targetVer = message.lastUpdateResult.targetVersion;
+          const versionSatisfied =
+            Boolean(targetVer) &&
+            ((compareSemver(message.version, targetVer!) ?? -1) >= 0 ||
+              message.version.trim().replace(/^v/i, '') ===
+                targetVer!.trim().replace(/^v/i, ''));
+          if (versionSatisfied) {
+            updateStatus = null;
+            shouldClearUpdateResultOnRunner = true;
+          } else {
+            updateStatus = {
+              state: 'failed',
+              ...(targetVer ? { targetVersion: targetVer } : {}),
+              message:
+                message.lastUpdateResult.status === 'rolled_back'
+                  ? `Rolled back: ${message.lastUpdateResult.message}`
+                  : message.lastUpdateResult.message,
+              updatedAt: message.lastUpdateResult.timestamp,
+            };
+          }
+        }
+        if (shouldClearUpdateResultOnRunner) {
+          try {
+            socket.send(JSON.stringify({ type: 'clear_update_result' }));
+          } catch {
+            // Best effort
           }
         }
 
@@ -3293,6 +3353,64 @@ export class RunnerHub implements RunnerDispatcher {
         },
         requestId,
         targetVersion: resolved.release.version,
+      },
+    };
+  }
+
+  dismissRunnerUpdateStatus(
+    runnerId: string,
+  ):
+    | { ok: true; runner: RunnerInfo }
+    | {
+        ok: false;
+        statusCode: 404 | 409;
+        error: 'not_found' | 'update_in_progress';
+        message: string;
+      } {
+    const runner = this.runners.get(runnerId);
+    if (!runner) {
+      return {
+        ok: false,
+        statusCode: 404,
+        error: 'not_found',
+        message: `Runner "${runnerId}" is not connected`,
+      };
+    }
+
+    const activeStates = new Set([
+      'downloading',
+      'verifying',
+      'draining',
+      'applying',
+      'restarting',
+    ]);
+    const isActivelyUpdating = Boolean(
+      runner.info.updateStatus && activeStates.has(runner.info.updateStatus.state),
+    );
+    if (isActivelyUpdating) {
+      return {
+        ok: false,
+        statusCode: 409,
+        error: 'update_in_progress',
+        message: `Cannot dismiss update status for runner "${runnerId}" while an update is in progress`,
+      };
+    }
+
+    runner.info.updateStatus = null;
+    this.pendingUpdateTargets.delete(runnerId);
+    this.drainingRunnerIds.delete(runnerId);
+
+    try {
+      this.sendToRunner(runner, { type: 'clear_update_result' });
+    } catch {
+      // Best effort
+    }
+
+    return {
+      ok: true,
+      runner: {
+        ...runner.info,
+        activeTurnIds: Array.from(runner.activeTurns),
       },
     };
   }

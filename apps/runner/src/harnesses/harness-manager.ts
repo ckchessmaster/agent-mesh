@@ -632,7 +632,7 @@ export class HarnessManager {
     this.startupTimer.unref?.();
   }
 
-  async stop(): Promise<void> {
+  async stop(opts?: { skipActiveRunWait?: boolean }): Promise<void> {
     this.disposed = true;
     if (this.startupTimer) {
       clearTimeout(this.startupTimer);
@@ -641,6 +641,9 @@ export class HarnessManager {
     if (this.periodicTimer) {
       clearInterval(this.periodicTimer);
       this.periodicTimer = null;
+    }
+    if (opts?.skipActiveRunWait) {
+      return;
     }
     if (this.pendingBackoffReset) {
       await this.pendingBackoffReset.catch(() => undefined);

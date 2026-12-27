@@ -8,12 +8,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildStagedBinaryPath,
   cleanupStaleUpdateArtifacts,
+  clearLastUpdateResult,
   downloadAndVerifyBinary,
   isAllowedUpdateUrl,
+  isStagedUpdateBinaryPath,
   isStandaloneRunnerBinary,
   parseApplyUpdateArgs,
+  readLastUpdateResult,
+  resolveLastUpdateResultPath,
   runApplyUpdateHelper,
+  waitForHelperSpawn,
+  writeLastUpdateResult,
 } from './self-updater.js';
+import { RunnerLastUpdateResultSchema } from '@agentmesh/shared';
 
 describe('runner self-updater', () => {
   const tempDirs: string[] = [];
@@ -50,10 +57,10 @@ describe('runner self-updater', () => {
       ),
     ).toBe(true);
     expect(buildStagedBinaryPath('C:\\Runner\\agentmesh-runner-win32-x64.exe')).toBe(
-      'C:\\Runner\\agentmesh-runner-win32-x64.new.exe',
+      'C:\\Runner\\.update\\agentmesh-runner-win32-x64.new.exe',
     );
     expect(buildStagedBinaryPath('/usr/local/bin/agentmesh-runner')).toBe(
-      '/usr/local/bin/agentmesh-runner.new',
+      '/usr/local/bin/.update/agentmesh-runner.new',
     );
     expect(isAllowedUpdateUrl('http://github.com/foo/bar.exe')).toBe(false);
     expect(isAllowedUpdateUrl('https://evil.example.com/bar.exe')).toBe(false);
@@ -243,6 +250,7 @@ describe('runner self-updater', () => {
       sleep: async (ms) => {
         sleepCalls.push(ms);
       },
+      initialDelayMs: 0,
       maxRetries: 4,
       retryDelayMs: 10,
       unlinkImpl: async (target) => {
@@ -263,5 +271,104 @@ describe('runner self-updater', () => {
     await expect(fs.stat(tmpFile)).rejects.toThrow();
     expect(await fs.readFile(keepExe, 'utf8')).toBe('keep');
     expect(sleepCalls).toEqual([10, 10]);
+  });
+
+  it('detects staged update binary paths in both .update/ and legacy root locations', () => {
+    expect(isStagedUpdateBinaryPath('C:\\Runner\\.update\\agentmesh-runner-win32-x64.new.exe')).toBe(true);
+    expect(isStagedUpdateBinaryPath('C:\\Runner\\agentmesh-runner-win32-x64.new.exe')).toBe(true);
+    expect(isStagedUpdateBinaryPath('C:\\Runner\\agentmesh-runner-win32-x64.exe.new')).toBe(true);
+    expect(isStagedUpdateBinaryPath('/usr/local/bin/.update/agentmesh-runner.new')).toBe(true);
+    expect(isStagedUpdateBinaryPath('/usr/local/bin/agentmesh-runner-linux-x64.new')).toBe(true);
+    expect(isStagedUpdateBinaryPath('C:\\Runner\\agentmesh-runner-win32-x64.exe')).toBe(false);
+    expect(isStagedUpdateBinaryPath('/usr/local/bin/agentmesh-runner')).toBe(false);
+  });
+
+  it('waits for helper spawn and rejects on error or early exit', async () => {
+    const okChild = new EventEmitter() as unknown as ChildProcess;
+    const okPromise = waitForHelperSpawn(okChild, 1_000);
+    okChild.emit('spawn');
+    await expect(okPromise).resolves.toBeUndefined();
+
+    const errChild = new EventEmitter() as unknown as ChildProcess;
+    const errPromise = waitForHelperSpawn(errChild, 1_000);
+    errChild.emit('error', new Error('EACCES'));
+    await expect(errPromise).rejects.toThrow('EACCES');
+
+    const exitChild = new EventEmitter() as unknown as ChildProcess;
+    const exitPromise = waitForHelperSpawn(exitChild, 1_000);
+    exitChild.emit('exit', 1, null);
+    await expect(exitPromise).rejects.toThrow(/exited before spawn/);
+
+    await expect(waitForHelperSpawn({} as ChildProcess, 100)).resolves.toBeUndefined();
+  });
+
+  it('persists, reads, and clears last-update-result.json', async () => {
+    const dir = await makeTempDir();
+    expect(await readLastUpdateResult(dir)).toBeNull();
+
+    const record = {
+      status: 'rolled_back' as const,
+      targetVersion: '0.2.0',
+      message: 'New runner exited early',
+      timestamp: new Date().toISOString(),
+    };
+    await writeLastUpdateResult(dir, record);
+    expect(await readLastUpdateResult(dir)).toEqual(record);
+
+    await clearLastUpdateResult(dir);
+    expect(await readLastUpdateResult(dir)).toBeNull();
+  });
+
+  it('ignores malformed last-update-result.json fields instead of breaking runner_hello validation', async () => {
+    const dir = await makeTempDir();
+    const filePath = resolveLastUpdateResultPath(dir);
+
+    const write = async (value: unknown): Promise<void> => {
+      await fs.mkdir(path.dirname(filePath), { recursive: true });
+      await fs.writeFile(filePath, JSON.stringify(value), 'utf8');
+    };
+
+    // Malformed timestamp (fails z.string().datetime()) must be ignored, not
+    // propagated into runner_hello where the server would reject the whole message.
+    await write({
+      status: 'failed',
+      message: 'copy failed',
+      timestamp: 'not-a-datetime',
+    });
+    expect(await readLastUpdateResult(dir)).toBeNull();
+
+    // Unknown status value is ignored.
+    await write({
+      status: 'mystery',
+      message: 'copy failed',
+      timestamp: new Date().toISOString(),
+    });
+    expect(await readLastUpdateResult(dir)).toBeNull();
+
+    // Empty message is ignored.
+    await write({
+      status: 'failed',
+      message: '   ',
+      timestamp: new Date().toISOString(),
+    });
+    expect(await readLastUpdateResult(dir)).toBeNull();
+
+    // Non-object JSON is ignored.
+    await write(['failed']);
+    expect(await readLastUpdateResult(dir)).toBeNull();
+
+    // A valid record with an untrimmed targetVersion is still returned, and
+    // always satisfies the shared schema (so runner_hello validation passes).
+    await write({
+      status: 'failed',
+      targetVersion: ' 1.2.3 ',
+      message: 'x'.repeat(1500),
+      timestamp: new Date().toISOString(),
+    });
+    const result = await readLastUpdateResult(dir);
+    expect(result).not.toBeNull();
+    expect(result?.targetVersion).toBe('1.2.3');
+    expect(result?.message.length).toBe(1000);
+    expect(RunnerLastUpdateResultSchema.safeParse(result).success).toBe(true);
   });
 });

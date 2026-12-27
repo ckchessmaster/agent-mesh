@@ -41,6 +41,7 @@ import { RunnerDaemon, type RunnerDaemonOptions } from './runner-daemon.js';
 import { createRunnerShipHandler } from './ship/index.js';
 import {
   cleanupStaleUpdateArtifacts,
+  isStagedUpdateBinaryPath,
   isStandaloneRunnerBinary,
   runApplyUpdateHelper,
 } from './updater/self-updater.js';
@@ -259,6 +260,14 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
     return;
   }
 
+  if (isStagedUpdateBinaryPath(process.execPath)) {
+    console.error(
+      `[runner] Refusing to start directly from temporary update binary "${process.execPath}". Please launch the main runner executable instead.`,
+    );
+    process.exit(2);
+    return;
+  }
+
   if (argv.includes('--relaunch')) {
     const exitCode = await runRelaunchHelper(argv);
     process.exit(exitCode);
@@ -449,6 +458,7 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
   const logPath = config.logFile ?? path.join(runnerDir, RUNNER_LOG_FILENAME);
   let trayController: WindowsTrayController | null = null;
   const runtime = createRunnerRuntime(config, {
+    onReleaseInstanceLock: () => releaseLock?.(),
     onConnected: () => {
       trayController?.notifyStateChanged();
     },

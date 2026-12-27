@@ -95,6 +95,7 @@ import {
   RunnerHeartbeatMessageSchema,
   RunnerInfoSchema,
   RunnerLabelSchema,
+  RunnerLastUpdateResultSchema,
   RunnerLatestReleaseResponseSchema,
   RunnerListResponseSchema,
   RunnerReleaseInfoSchema,
@@ -109,6 +110,7 @@ import {
   RunnerTokenSchema,
   RunnerTurnEventSchema,
   RunnerUpdateStatusSchema,
+  ServerClearUpdateResultMessageSchema,
   ServerDispatchTurnMessageSchema,
   ServerToRunnerMessageSchema,
   SessionSchema,
@@ -2691,5 +2693,36 @@ describe('MCP key schemas', () => {
     expect(() =>
       CreateMcpKeyInputSchema.parse({ name: 'Ok', scopes: ['memories:read', 'bogus:scope'] }),
     ).toThrow();
+  });
+});
+
+describe('runner update result RPC schemas', () => {
+  it('parses RunnerLastUpdateResultSchema and RunnerHelloMessageSchema with lastUpdateResult', () => {
+    const now = new Date().toISOString();
+    const result = RunnerLastUpdateResultSchema.parse({
+      status: 'rolled_back',
+      targetVersion: '0.2.0',
+      message: 'New binary exited early without acquiring lock',
+      timestamp: now,
+    });
+    expect(result.status).toBe('rolled_back');
+
+    const hello = RunnerHelloMessageSchema.parse({
+      type: 'runner_hello',
+      runnerId: 'win-runner-1',
+      hostname: 'DESKTOP-TEST',
+      platform: 'win32',
+      version: '0.1.9',
+      capabilities: [],
+      lastUpdateResult: result,
+      timestamp: now,
+    });
+    expect(hello.lastUpdateResult).toEqual(result);
+
+    const clearMsg = ServerClearUpdateResultMessageSchema.parse({
+      type: 'clear_update_result',
+    });
+    expect(clearMsg.type).toBe('clear_update_result');
+    expect(ServerToRunnerMessageSchema.parse(clearMsg)).toEqual(clearMsg);
   });
 });
