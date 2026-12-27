@@ -8,11 +8,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildStagedBinaryPath,
   cleanupStaleUpdateArtifacts,
+  clearLastUpdateResult,
   downloadAndVerifyBinary,
   isAllowedUpdateUrl,
+  isStagedUpdateBinaryPath,
   isStandaloneRunnerBinary,
   parseApplyUpdateArgs,
+  readLastUpdateResult,
   runApplyUpdateHelper,
+  waitForHelperSpawn,
+  writeLastUpdateResult,
 } from './self-updater.js';
 
 describe('runner self-updater', () => {
@@ -264,5 +269,51 @@ describe('runner self-updater', () => {
     await expect(fs.stat(tmpFile)).rejects.toThrow();
     expect(await fs.readFile(keepExe, 'utf8')).toBe('keep');
     expect(sleepCalls).toEqual([10, 10]);
+  });
+
+  it('detects staged update binary paths in both .update/ and legacy root locations', () => {
+    expect(isStagedUpdateBinaryPath('C:\\Runner\\.update\\agentmesh-runner-win32-x64.new.exe')).toBe(true);
+    expect(isStagedUpdateBinaryPath('C:\\Runner\\agentmesh-runner-win32-x64.new.exe')).toBe(true);
+    expect(isStagedUpdateBinaryPath('C:\\Runner\\agentmesh-runner-win32-x64.exe.new')).toBe(true);
+    expect(isStagedUpdateBinaryPath('/usr/local/bin/.update/agentmesh-runner.new')).toBe(true);
+    expect(isStagedUpdateBinaryPath('/usr/local/bin/agentmesh-runner-linux-x64.new')).toBe(true);
+    expect(isStagedUpdateBinaryPath('C:\\Runner\\agentmesh-runner-win32-x64.exe')).toBe(false);
+    expect(isStagedUpdateBinaryPath('/usr/local/bin/agentmesh-runner')).toBe(false);
+  });
+
+  it('waits for helper spawn and rejects on error or early exit', async () => {
+    const okChild = new EventEmitter() as unknown as ChildProcess;
+    const okPromise = waitForHelperSpawn(okChild, 1_000);
+    okChild.emit('spawn');
+    await expect(okPromise).resolves.toBeUndefined();
+
+    const errChild = new EventEmitter() as unknown as ChildProcess;
+    const errPromise = waitForHelperSpawn(errChild, 1_000);
+    errChild.emit('error', new Error('EACCES'));
+    await expect(errPromise).rejects.toThrow('EACCES');
+
+    const exitChild = new EventEmitter() as unknown as ChildProcess;
+    const exitPromise = waitForHelperSpawn(exitChild, 1_000);
+    exitChild.emit('exit', 1, null);
+    await expect(exitPromise).rejects.toThrow(/exited before spawn/);
+
+    await expect(waitForHelperSpawn({} as ChildProcess, 100)).resolves.toBeUndefined();
+  });
+
+  it('persists, reads, and clears last-update-result.json', async () => {
+    const dir = await makeTempDir();
+    expect(await readLastUpdateResult(dir)).toBeNull();
+
+    const record = {
+      status: 'rolled_back' as const,
+      targetVersion: '0.2.0',
+      message: 'New runner exited early',
+      timestamp: new Date().toISOString(),
+    };
+    await writeLastUpdateResult(dir, record);
+    expect(await readLastUpdateResult(dir)).toEqual(record);
+
+    await clearLastUpdateResult(dir);
+    expect(await readLastUpdateResult(dir)).toBeNull();
   });
 });

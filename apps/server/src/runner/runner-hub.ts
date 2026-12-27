@@ -1861,17 +1861,26 @@ export class RunnerHub implements RunnerDispatcher {
             }
           }
         } else if (message.lastUpdateResult) {
-          updateStatus = {
-            state: 'failed',
-            ...(message.lastUpdateResult.targetVersion
-              ? { targetVersion: message.lastUpdateResult.targetVersion }
-              : {}),
-            message:
-              message.lastUpdateResult.status === 'rolled_back'
-                ? `Rolled back: ${message.lastUpdateResult.message}`
-                : message.lastUpdateResult.message,
-            updatedAt: message.lastUpdateResult.timestamp,
-          };
+          const targetVer = message.lastUpdateResult.targetVersion;
+          const versionSatisfied =
+            Boolean(targetVer) &&
+            (compareSemver(message.version, targetVer!) >= 0 ||
+              message.version.trim().replace(/^v/i, '') ===
+                targetVer!.trim().replace(/^v/i, ''));
+          if (versionSatisfied) {
+            updateStatus = null;
+            shouldClearUpdateResultOnRunner = true;
+          } else {
+            updateStatus = {
+              state: 'failed',
+              ...(targetVer ? { targetVersion: targetVer } : {}),
+              message:
+                message.lastUpdateResult.status === 'rolled_back'
+                  ? `Rolled back: ${message.lastUpdateResult.message}`
+                  : message.lastUpdateResult.message,
+              updatedAt: message.lastUpdateResult.timestamp,
+            };
+          }
         }
         if (shouldClearUpdateResultOnRunner) {
           try {
@@ -3318,7 +3327,12 @@ export class RunnerHub implements RunnerDispatcher {
     runnerId: string,
   ):
     | { ok: true; runner: RunnerInfo }
-    | { ok: false; statusCode: 404; error: 'not_found'; message: string } {
+    | {
+        ok: false;
+        statusCode: 404 | 409;
+        error: 'not_found' | 'update_in_progress';
+        message: string;
+      } {
     const runner = this.runners.get(runnerId);
     if (!runner) {
       return {
@@ -3339,11 +3353,18 @@ export class RunnerHub implements RunnerDispatcher {
     const isActivelyUpdating = Boolean(
       runner.info.updateStatus && activeStates.has(runner.info.updateStatus.state),
     );
-    runner.info.updateStatus = null;
-    if (!isActivelyUpdating) {
-      this.pendingUpdateTargets.delete(runnerId);
-      this.drainingRunnerIds.delete(runnerId);
+    if (isActivelyUpdating) {
+      return {
+        ok: false,
+        statusCode: 409,
+        error: 'update_in_progress',
+        message: `Cannot dismiss update status for runner "${runnerId}" while an update is in progress`,
+      };
     }
+
+    runner.info.updateStatus = null;
+    this.pendingUpdateTargets.delete(runnerId);
+    this.drainingRunnerIds.delete(runnerId);
 
     try {
       this.sendToRunner(runner, { type: 'clear_update_result' });

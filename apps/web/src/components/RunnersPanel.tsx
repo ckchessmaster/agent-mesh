@@ -584,6 +584,22 @@ export function RunnersPanel({
     }
   };
 
+  const handleDismissUpdate = async (runner: RunnerDto) => {
+    if (!onDismissRunnerUpdate) return;
+    setDismissingUpdateId(runner.runnerId);
+    setError(null);
+    try {
+      await onDismissRunnerUpdate(runner.runnerId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to dismiss update error');
+      if (isRunnerDisconnectError(err)) {
+        void onRefresh?.();
+      }
+    } finally {
+      setDismissingUpdateId((cur) => (cur === runner.runnerId ? null : cur));
+    }
+  };
+
   const handleClearMemory = async (runner: RunnerDto) => {
     setClearingMemoryId(runner.runnerId);
     setError(null);
@@ -1745,14 +1761,7 @@ export function RunnersPanel({
                             type="button"
                             aria-label="Dismiss update error"
                             disabled={dismissingUpdateId === runner.runnerId}
-                            onClick={() => {
-                              setDismissingUpdateId(runner.runnerId);
-                              void onDismissRunnerUpdate(runner.runnerId).finally(() => {
-                                setDismissingUpdateId((cur) =>
-                                  cur === runner.runnerId ? null : cur,
-                                );
-                              });
-                            }}
+                            onClick={() => void handleDismissUpdate(runner)}
                             className="ml-1 inline-flex items-center rounded px-1 py-0.5 text-[10px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:text-rose-300 dark:hover:bg-rose-900/40"
                           >
                             Dismiss
