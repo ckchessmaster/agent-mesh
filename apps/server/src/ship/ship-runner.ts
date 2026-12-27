@@ -3615,6 +3615,7 @@ export class ShipRunner {
       prUrl: sanitizeOptionalUrl(run.prUrl),
       ciStatus: run.ciStatus,
       ciFixAttempts: run.ciFixAttempts,
+      reviewFixAttempts: run.reviewFixAttempts,
       releaseTag: run.releaseTag,
       releaseUrl: sanitizeOptionalUrl(run.releaseUrl),
       pipelineDetails: run.pipelineDetails ?? null,

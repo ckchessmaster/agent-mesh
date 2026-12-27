@@ -131,6 +131,7 @@ export function applyShipUpdatedEvent(
     prUrl: ev.prUrl ?? baseRun?.prUrl ?? null,
     ciStatus: ev.ciStatus ?? baseRun?.ciStatus ?? 'unknown',
     ciFixAttempts: ev.ciFixAttempts ?? baseRun?.ciFixAttempts ?? 0,
+    reviewFixAttempts: ev.reviewFixAttempts ?? baseRun?.reviewFixAttempts ?? 0,
     releaseTag: ev.releaseTag ?? baseRun?.releaseTag ?? null,
     releaseUrl: ev.releaseUrl ?? baseRun?.releaseUrl ?? null,
     pipelineDetails:

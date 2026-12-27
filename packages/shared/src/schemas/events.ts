@@ -154,6 +154,7 @@ export const ShipUpdatedEventSchema = BaseTurnEventSchema.extend({
   prUrl: z.string().url().nullable().optional(),
   ciStatus: CiStatusSchema.optional(),
   ciFixAttempts: z.number().int().nonnegative().optional(),
+  reviewFixAttempts: z.number().int().nonnegative().optional(),
   releaseTag: z.string().nullable().optional(),
   releaseUrl: z.string().url().nullable().optional(),
   pipelineDetails: ShipPipelineDetailsSchema.nullable().optional(),

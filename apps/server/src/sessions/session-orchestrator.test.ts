@@ -2618,6 +2618,67 @@ describe('SessionOrchestrator, Auto-Failover, Routes & RunnerHub', () => {
     await app.close();
   });
 
+  it('strips ship retry limits when forking follow-up sessions so they inherit global Settings', async () => {
+    const mockRunner = new MockRunnerDispatcher();
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    // Parent with a mixed policy: legacy frozen retry limits + other fields
+    const parent = await app.ctx.sessionStore.create({
+      repoId: repo.id,
+      title: 'Parent with frozen retry limits',
+      shipPolicy: {
+        mode: 'pr_only',
+        enablePrReview: true,
+        maxCiFixAttempts: 3,
+        maxReviewFixAttempts: 2,
+      },
+    });
+
+    const forkRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${parent.id}/fork`,
+      headers,
+      payload: {},
+    });
+    expect(forkRes.statusCode).toBe(201);
+    const forked = await app.ctx.sessionStore.getById(forkRes.json().session.id as string);
+    expect(forked?.shipPolicy).toMatchObject({ mode: 'pr_only', enablePrReview: true });
+    expect(forked?.shipPolicy).not.toHaveProperty('maxCiFixAttempts');
+    expect(forked?.shipPolicy).not.toHaveProperty('maxReviewFixAttempts');
+
+    // The parent's own policy is untouched (no mutation of the stored row)
+    const parentAfter = await app.ctx.sessionStore.getById(parent.id);
+    expect(parentAfter?.shipPolicy).toMatchObject({
+      maxCiFixAttempts: 3,
+      maxReviewFixAttempts: 2,
+    });
+
+    // Parent whose policy only contained retry limits -> fork stores shipPolicy: null
+    const retryOnlyParent = await app.ctx.sessionStore.create({
+      repoId: repo.id,
+      title: 'Retry-only policy parent',
+      shipPolicy: { maxCiFixAttempts: 3, maxReviewFixAttempts: 2 },
+    });
+    const retryOnlyForkRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${retryOnlyParent.id}/fork`,
+      headers,
+      payload: {},
+    });
+    expect(retryOnlyForkRes.statusCode).toBe(201);
+    const retryOnlyForked = await app.ctx.sessionStore.getById(
+      retryOnlyForkRes.json().session.id as string,
+    );
+    expect(retryOnlyForked?.shipPolicy).toBeNull();
+
+    await app.close();
+  });
+
   it('auto-fails over tier-routed sessions on Codex Reconnecting network errors, fails fast when pinned, and syncs custom provider probes on connect and CRUD', async () => {
     const mockRunner = new MockRunnerDispatcher(async (input) => {
       if (input.accountId === 'spence-qwen') {

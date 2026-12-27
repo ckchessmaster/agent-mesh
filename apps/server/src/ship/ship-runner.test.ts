@@ -975,6 +975,13 @@ describe('ShipRunner durable state machine', () => {
     expect(fixing.status).toBe('pr_review_fixing');
     expect(fixing.reviewFixAttempts).toBe(1);
 
+    // The ship_updated SSE event carries the incremented reviewFixAttempts
+    const fixingEvents = h.events.filter(
+      (e): e is Extract<RunnerTurnEvent, { type: 'ship_updated' }> =>
+        e.type === 'ship_updated' && e.status === 'pr_review_fixing',
+    );
+    expect(fixingEvents.at(-1)?.reviewFixAttempts).toBe(1);
+
     await h.orchestrator.waitForSessionIdle(h.sessionId);
     const fixTurn = h.dispatchedTurns.at(-1);
     expect(fixTurn?.phase).toBe('ship');
