@@ -262,4 +262,68 @@ describe('WindowsTrayController', () => {
 
     await ctrl.dispose();
   });
+
+  it('keys Strata entries by instanceId so secondary fleet instances do not clobber default', async () => {
+    // Regression (PR #281 review): control outcomes for a non-default fleet
+    // instance used to arrive as a bare RunnerStrataStatus, so the tray
+    // defaulted the id to 'default' and overwrote the default instance's
+    // entry (losing its displayName).
+    const fake = createFakeTransport();
+    const defaultStatus = makeStrataStatus({ instanceId: 'default', displayName: 'PolyStrata' });
+    const secondaryStatus = makeStrataStatus({
+      instanceId: 'qwen-35b',
+      displayName: 'Qwen 35B Lab',
+      port: 8081,
+    });
+    const daemon = createDaemonStub(0, [defaultStatus, secondaryStatus]);
+    daemon.controlStrata.mockImplementation(async (instanceId?: string) => ({
+      action: 'switch_model' as const,
+      ok: true,
+      status: instanceId === 'qwen-35b' ? secondaryStatus : defaultStatus,
+      durationMs: 1,
+    }));
+    const ctrl = new WindowsTrayController({
+      daemon: daemon as never,
+      transport: fake.transport,
+      logFilePath: 'C:\\AgentMesh\\runner.log',
+      runnerDir: 'C:\\AgentMesh',
+      autostart: {
+        supported: false,
+        getStatus: async () => ({ installed: false }),
+        install: async () => {},
+        uninstall: async () => {},
+      },
+      onQuit: vi.fn(),
+      onRestart: vi.fn(),
+      stateDebounceMs: 0,
+      strataPollIntervalMs: 0,
+    });
+
+    await ctrl.start();
+    fake.emit({
+      event: 'action',
+      action: { type: 'strata_switch_model', instanceId: 'qwen-35b', model: 'llama-3b' },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(daemon.controlStrata).toHaveBeenCalledWith('qwen-35b', 'switch_model', {
+      model: 'llama-3b',
+      reason: 'manual',
+    });
+
+    const updates = fake.sent.filter((c) => c.op === 'update_state');
+    const last = updates[updates.length - 1];
+    expect(last?.op === 'update_state').toBe(true);
+    if (last?.op !== 'update_state') return;
+    const instances = last.state.strataInstances;
+    expect(instances).toHaveLength(2);
+    const secondary = instances.find((inst) => inst.instanceId === 'qwen-35b');
+    const primary = instances.find((inst) => inst.instanceId === 'default');
+    expect(secondary?.displayName).toBe('Qwen 35B Lab');
+    expect(secondary?.port).toBe(8081);
+    expect(primary?.displayName).toBe('PolyStrata');
+    expect(primary?.port).toBe(8080);
+
+    await ctrl.dispose();
+  });
 });
