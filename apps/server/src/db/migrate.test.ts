@@ -96,7 +96,11 @@ describe('Postgres SQL migration runner', () => {
       '0036_delegated_mcp.sql',
       '0037_system_settings.sql',
       '0038_unfreeze_default_ship_retry_limits.sql',
+      '0039_dashboard_analytics.sql',
     ]);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "cost_tier"'))).toBe(true);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "last_activity_at"'))).toBe(true);
+    expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "session_phase_events"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "mcp_oauth_clients"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "mcp_keys"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "resolved_at"'))).toBe(true);
@@ -281,7 +285,11 @@ describe('Postgres SQL migration runner', () => {
       '0036_delegated_mcp.sql',
       '0037_system_settings.sql',
       '0038_unfreeze_default_ship_retry_limits.sql',
+      '0039_dashboard_analytics.sql',
     ]);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "cost_tier"'))).toBe(true);
+    expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "last_activity_at"'))).toBe(true);
+    expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "session_phase_events"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "mcp_oauth_clients"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "mcp_keys"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "resolved_at"'))).toBe(true);

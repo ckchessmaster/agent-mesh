@@ -2253,6 +2253,11 @@ export class ShipRunner {
     const detailsChanged = !arePipelineDetailsEqual(run.pipelineDetails, nextPipelineDetails);
 
     if (rollupRes.rollup === 'pending') {
+      // Keep session last_activity_at fresh while CI is actively running so long
+      // CI pipelines never false-flag as stalled (>30m) in the Dashboard queue.
+      void this.deps.sessionStore
+        .touchLastActivity([session.id], this.getNow())
+        .catch(() => {});
       if (run.ciStatus !== 'pending' || detailsChanged) {
         const updated =
           (await this.deps.shipStore.update(run.id, {

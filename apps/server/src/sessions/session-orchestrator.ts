@@ -67,7 +67,10 @@ import type {
   ProviderAccountStore,
   ProviderCredentials,
 } from '../routing/provider-store.js';
-import { classifyProviderFailure } from '../routing/quota-health.js';
+import {
+  classifyProviderFailure,
+  classifyUsageFailureReason,
+} from '../routing/quota-health.js';
 import type { QuotaHealthTracker } from '../routing/quota-health.js';
 import {
   computeSessionContextUsage,
@@ -1296,10 +1299,14 @@ export class SessionOrchestrator {
           : {};
 
     const compactRequested = input.compact === true;
+    const isStalledOrOrphaned =
+      !this.activeRuns.has(sessionId) &&
+      (existing.status === 'running' || existing.status === 'queued' || existing.status === 'shipping');
     const updated =
       (await this.deps.sessionStore.update(sessionId, {
         routingOverride: nextOverride,
         consecutiveFailures: 0,
+        ...(isStalledOrOrphaned ? { status: 'idle' as const } : {}),
         ...(compactRequested && Object.keys(existing.nativeSessionMap).length > 0
           ? { nativeSessionMap: {} }
           : {}),
@@ -2441,6 +2448,7 @@ export class SessionOrchestrator {
       const collectedToolEvents: ToolEvent[] = [];
       let activity: MessageActivityItem[] = [];
       let pendingText = '';
+      let lastActivityTouchMs = 0;
 
       const onRunnerEvent = async (event: RunnerTurnEvent) => {
         // Once cancelled, suppress every trailing delta/tool/artifact event so
@@ -2456,6 +2464,13 @@ export class SessionOrchestrator {
           event.type === 'artifact_updated'
         ) {
           this.deps.eventBus.publish(sessionId, event);
+          const nowTouchMs = this.getNow().getTime();
+          if (nowTouchMs - lastActivityTouchMs >= 60_000) {
+            lastActivityTouchMs = nowTouchMs;
+            void this.deps.sessionStore
+              .touchLastActivity([sessionId], new Date(nowTouchMs))
+              .catch(() => {});
+          }
         }
 
         if (event.type === 'assistant_delta') {
@@ -2885,9 +2900,13 @@ export class SessionOrchestrator {
           contextTokens: cancelledContext.contextTokens,
           contextWindowTokens: cancelledContext.contextWindowTokens,
           contextBreakdown: result.usage?.contextBreakdown ?? null,
-          costUsd: result.usage?.estimatedCostUsd ?? 0,
+          costUsd: provider.costTier === 'metered' ? (result.usage?.estimatedCostUsd ?? 0) : 0,
           durationMs: result.durationMs,
           outcome: 'cancelled',
+          failureReason: null,
+          isFailover: failoverAttempt > 0,
+          fallbackFromProviderId: lastAttemptProvider?.id ?? null,
+          runnerId: runnerLease?.runnerId ?? null,
           createdAt: this.getNow(),
         });
         // Only reset to idle while this run still owns the session: a newer
@@ -2931,7 +2950,7 @@ export class SessionOrchestrator {
 
         const inputTokens = result.usage?.inputTokens ?? 0;
         const outputTokens = result.usage?.outputTokens ?? 0;
-        const costUsd = result.usage?.estimatedCostUsd ?? 0;
+        const costUsd = provider.costTier === 'metered' ? (result.usage?.estimatedCostUsd ?? 0) : 0;
         const contextUsageFields = this.resolveContextUsageFields(
           effectiveModel,
           provider,
@@ -2977,6 +2996,10 @@ export class SessionOrchestrator {
           costUsd,
           durationMs: result.durationMs,
           outcome: 'success',
+          failureReason: null,
+          isFailover: failoverAttempt > 0,
+          fallbackFromProviderId: lastAttemptProvider?.id ?? null,
+          runnerId: runnerLease?.runnerId ?? null,
           createdAt: completedAt,
         });
 
@@ -3197,9 +3220,13 @@ export class SessionOrchestrator {
         contextTokens: failedContext.contextTokens,
         contextWindowTokens: failedContext.contextWindowTokens,
         contextBreakdown: result.usage?.contextBreakdown ?? null,
-        costUsd: result.usage?.estimatedCostUsd ?? 0,
+        costUsd: provider.costTier === 'metered' ? (result.usage?.estimatedCostUsd ?? 0) : 0,
         durationMs: result.durationMs,
         outcome: recorded.outcome,
+        failureReason: classifyUsageFailureReason(failureInput),
+        isFailover: recorded.failoverEligible || failoverAttempt > 0,
+        fallbackFromProviderId: lastAttemptProvider?.id ?? null,
+        runnerId: runnerLease?.runnerId ?? null,
         createdAt: failureTime,
       });
 

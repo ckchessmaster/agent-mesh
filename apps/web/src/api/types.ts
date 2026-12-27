@@ -4,6 +4,16 @@ import type {
   ApiKey,
   ArtifactKind,
   Attachment,
+  AttentionQueueItem,
+  AnalyticsPhaseBucket,
+  AnalyticsRange,
+  CostTierPhaseBucket,
+  DashboardActiveSession,
+  DashboardAnalyticsResponse,
+  DashboardOverviewResponse,
+  DashboardRecentShip,
+  DashboardSecurityProjectSummary,
+  ScanAllSecurityResponse,
   BenchmarkArtifactKind,
   BenchmarkCaptureConfig,
   BenchmarkCaptureStep,
@@ -32,6 +42,7 @@ import type {
   BenchmarkTargetAggregate,
   BenchmarkVerifyOutput,
   CiStatus,
+  CostTier,
   ClearMemoryInput,
   ClearMemoryMode,
   ClearMemoryResult,
@@ -180,6 +191,17 @@ import type {
 
 export type {
   AgenticConfig,
+  AnalyticsPhaseBucket,
+  AnalyticsRange,
+  AttentionQueueItem,
+  CostTier,
+  CostTierPhaseBucket,
+  DashboardActiveSession,
+  DashboardAnalyticsResponse,
+  DashboardOverviewResponse,
+  DashboardRecentShip,
+  DashboardSecurityProjectSummary,
+  ScanAllSecurityResponse,
   AgenticPrompt,
   ApiKey,
   BenchmarkArtifactKind,
@@ -713,6 +735,7 @@ export interface ProviderAccountDto {
   id: string;
   name: string;
   kind?: ProviderKind;
+  costTier?: CostTier;
   harnessType: HarnessType;
   baseUrl: string | null;
   modelId: string;
@@ -745,6 +768,7 @@ export interface CreateProviderInput {
   id?: string;
   name: string;
   kind?: ProviderKind;
+  costTier?: CostTier;
   harnessType: HarnessType;
   baseUrl?: string | null;
   modelId?: string;
@@ -768,6 +792,7 @@ export interface CreateProviderInput {
 export interface UpdateProviderInput {
   name?: string;
   kind?: ProviderKind;
+  costTier?: CostTier;
   harnessType?: HarnessType;
   baseUrl?: string | null;
   modelId?: string;

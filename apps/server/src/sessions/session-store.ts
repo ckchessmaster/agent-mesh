@@ -12,9 +12,9 @@ import type {
   ShipPolicy,
   ToolEvent,
 } from '@agentmesh/shared';
-import { and, asc, desc, eq, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
 import type { Database } from '../db/index.js';
-import { messages, sessionArtifacts, sessions } from '../db/schema.js';
+import { messages, sessionArtifacts, sessionPhaseEvents, sessions } from '../db/schema.js';
 import type {
   MessageRow,
   QueuedPromptItem,
@@ -48,9 +48,21 @@ export interface SessionDto {
   queuedPrompts: QueuedPromptItem[];
   consecutiveFailures: number;
   benchmarkCellId: string | null;
+  phaseEnteredAt: string;
+  lastActivityAt: string;
   archivedAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface SessionPhaseEventDto {
+  id: string;
+  sessionId: string;
+  phase: SessionPhase;
+  status: SessionStatus;
+  enteredAt: string;
+  exitedAt: string | null;
+  durationMs: number | null;
 }
 
 export interface MessageDto {
@@ -163,6 +175,8 @@ export interface SessionStore {
   getById(id: string): Promise<SessionDto | null>;
   create(input: CreateSessionRecordInput): Promise<SessionDto>;
   update(id: string, input: UpdateSessionRecordInput): Promise<SessionDto | null>;
+  touchLastActivity(sessionIds: readonly string[], at?: Date): Promise<void>;
+  listPhaseEvents?(since?: Date, sessionIds?: readonly string[]): Promise<SessionPhaseEventDto[]>;
   delete(id: string): Promise<boolean>;
   clearProjectFromSessions(projectId: string): Promise<number>;
   deleteByProject(projectId: string): Promise<number>;
@@ -275,6 +289,8 @@ function sessionRowToDto(row: SessionRow): SessionDto {
     queuedPrompts: row.queuedPrompts ?? [],
     consecutiveFailures: row.consecutiveFailures,
     benchmarkCellId: row.benchmarkCellId ?? null,
+    phaseEnteredAt: (row.phaseEnteredAt ?? row.updatedAt ?? row.createdAt).toISOString(),
+    lastActivityAt: (row.lastActivityAt ?? row.updatedAt ?? row.createdAt).toISOString(),
     archivedAt: row.archivedAt ? row.archivedAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -405,6 +421,8 @@ export class DrizzleSessionStore implements SessionStore {
         queuedPrompts: [],
         consecutiveFailures: 0,
         benchmarkCellId: input.benchmarkCellId ?? null,
+        phaseEnteredAt: now,
+        lastActivityAt: now,
         archivedAt: null,
         createdAt: now,
         updatedAt: now,
@@ -415,14 +433,36 @@ export class DrizzleSessionStore implements SessionStore {
     if (!row) {
       throw new Error('Failed to create session');
     }
+    await this.db
+      .insert(sessionPhaseEvents)
+      .values({
+        id: randomUUID(),
+        sessionId: row.id,
+        phase: row.phase,
+        status: row.status,
+        enteredAt: now,
+      })
+      .catch(() => {});
     return sessionRowToDto(row);
   }
 
   async update(id: string, input: UpdateSessionRecordInput): Promise<SessionDto | null> {
-    const existing = input.projectContextSelection ? await this.getById(id) : null;
+    const needsExisting =
+      Boolean(input.projectContextSelection) ||
+      input.phase !== undefined ||
+      input.status !== undefined;
+    const existing = needsExisting ? await this.getById(id) : null;
+    const now = new Date();
     const patch: Partial<typeof sessions.$inferInsert> = {
-      updatedAt: new Date(),
+      updatedAt: now,
+      lastActivityAt: now,
     };
+
+    const phaseChanged = Boolean(existing && input.phase !== undefined && input.phase !== existing.phase);
+    const statusChanged = Boolean(existing && input.status !== undefined && input.status !== existing.status);
+    if (phaseChanged) {
+      patch.phaseEnteredAt = now;
+    }
 
     if (input.projectId !== undefined) patch.projectId = input.projectId;
     if (input.repoId !== undefined) patch.repoId = input.repoId;
@@ -469,7 +509,88 @@ export class DrizzleSessionStore implements SessionStore {
       .where(eq(sessions.id, id))
       .returning();
 
-    return updated[0] ? sessionRowToDto(updated[0]) : null;
+    const row = updated[0];
+    if (row && (phaseChanged || statusChanged)) {
+      await this.recordPhaseTransition(row.id, row.phase, row.status, now).catch(() => {});
+    }
+
+    return row ? sessionRowToDto(row) : null;
+  }
+
+  private async recordPhaseTransition(
+    sessionId: string,
+    phase: SessionPhase,
+    status: SessionStatus,
+    now: Date,
+  ): Promise<void> {
+    const openRows = await this.db
+      .select()
+      .from(sessionPhaseEvents)
+      .where(and(eq(sessionPhaseEvents.sessionId, sessionId), isNull(sessionPhaseEvents.exitedAt)));
+
+    for (const open of openRows) {
+      const durationMs = Math.max(0, now.getTime() - open.enteredAt.getTime());
+      await this.db
+        .update(sessionPhaseEvents)
+        .set({ exitedAt: now, durationMs })
+        .where(eq(sessionPhaseEvents.id, open.id));
+    }
+
+    await this.db.insert(sessionPhaseEvents).values({
+      id: randomUUID(),
+      sessionId,
+      phase,
+      status,
+      enteredAt: now,
+    });
+  }
+
+  async touchLastActivity(sessionIds: readonly string[], at: Date = new Date()): Promise<void> {
+    const unique = Array.from(new Set(sessionIds.filter(Boolean)));
+    if (unique.length === 0) return;
+    await this.db
+      .update(sessions)
+      .set({ lastActivityAt: at })
+      .where(inArray(sessions.id, unique));
+  }
+
+  async listPhaseEvents(
+    since?: Date,
+    sessionIds?: readonly string[],
+  ): Promise<SessionPhaseEventDto[]> {
+    if (sessionIds && sessionIds.length === 0) return [];
+    const conditions = [];
+    if (sessionIds && sessionIds.length > 0) {
+      conditions.push(inArray(sessionPhaseEvents.sessionId, [...sessionIds]));
+    }
+    const rows =
+      conditions.length > 0
+        ? await this.db
+            .select()
+            .from(sessionPhaseEvents)
+            .where(and(...conditions))
+            .orderBy(asc(sessionPhaseEvents.enteredAt))
+        : await this.db
+            .select()
+            .from(sessionPhaseEvents)
+            .orderBy(asc(sessionPhaseEvents.enteredAt));
+
+    const sinceMs = since?.getTime();
+    return rows
+      .filter((r) => {
+        if (sinceMs === undefined) return true;
+        const endMs = r.exitedAt ? r.exitedAt.getTime() : Date.now();
+        return endMs >= sinceMs;
+      })
+      .map((r) => ({
+        id: r.id,
+        sessionId: r.sessionId,
+        phase: r.phase,
+        status: r.status,
+        enteredAt: r.enteredAt.toISOString(),
+        exitedAt: r.exitedAt ? r.exitedAt.toISOString() : null,
+        durationMs: r.durationMs ?? null,
+      }));
   }
 
   async delete(id: string): Promise<boolean> {
@@ -630,6 +751,7 @@ export class InMemorySessionStore implements SessionStore {
   private readonly sessionRows = new Map<string, SessionDto>();
   private readonly messageRows = new Map<string, MessageDto[]>();
   private readonly artifactRows = new Map<string, Map<string, SessionArtifactDto>>();
+  private readonly phaseEventRows: SessionPhaseEventDto[] = [];
 
   async list(filter: ListSessionsFilter = {}): Promise<SessionDto[]> {
     return Array.from(this.sessionRows.values())
@@ -686,6 +808,8 @@ export class InMemorySessionStore implements SessionStore {
       queuedPrompts: [],
       consecutiveFailures: 0,
       benchmarkCellId: input.benchmarkCellId ?? null,
+      phaseEnteredAt: now,
+      lastActivityAt: now,
       archivedAt: null,
       createdAt: now,
       updatedAt: now,
@@ -693,12 +817,26 @@ export class InMemorySessionStore implements SessionStore {
     this.sessionRows.set(id, dto);
     this.messageRows.set(id, []);
     this.artifactRows.set(id, new Map());
+    this.phaseEventRows.push({
+      id: randomUUID(),
+      sessionId: id,
+      phase: dto.phase,
+      status: dto.status,
+      enteredAt: now,
+      exitedAt: null,
+      durationMs: null,
+    });
     return structuredClone(dto);
   }
 
   async update(id: string, input: UpdateSessionRecordInput): Promise<SessionDto | null> {
     const existing = this.sessionRows.get(id);
     if (!existing) return null;
+
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.parse(nowIso);
+    const phaseChanged = input.phase !== undefined && input.phase !== existing.phase;
+    const statusChanged = input.status !== undefined && input.status !== existing.status;
 
     const updated: SessionDto = {
       ...existing,
@@ -741,11 +879,59 @@ export class InMemorySessionStore implements SessionStore {
         input.consecutiveFailures !== undefined
           ? input.consecutiveFailures
           : existing.consecutiveFailures,
-      updatedAt: new Date().toISOString(),
+      phaseEnteredAt: phaseChanged ? nowIso : existing.phaseEnteredAt,
+      lastActivityAt: nowIso,
+      updatedAt: nowIso,
     };
+
+    if (phaseChanged || statusChanged) {
+      for (const ev of this.phaseEventRows) {
+        if (ev.sessionId === id && ev.exitedAt === null) {
+          ev.exitedAt = nowIso;
+          ev.durationMs = Math.max(0, nowMs - Date.parse(ev.enteredAt));
+        }
+      }
+      this.phaseEventRows.push({
+        id: randomUUID(),
+        sessionId: id,
+        phase: updated.phase,
+        status: updated.status,
+        enteredAt: nowIso,
+        exitedAt: null,
+        durationMs: null,
+      });
+    }
 
     this.sessionRows.set(id, updated);
     return structuredClone(updated);
+  }
+
+  async touchLastActivity(sessionIds: readonly string[], at: Date = new Date()): Promise<void> {
+    const iso = at.toISOString();
+    for (const id of new Set(sessionIds.filter(Boolean))) {
+      const existing = this.sessionRows.get(id);
+      if (existing) {
+        this.sessionRows.set(id, { ...existing, lastActivityAt: iso });
+      }
+    }
+  }
+
+  async listPhaseEvents(
+    since?: Date,
+    sessionIds?: readonly string[],
+  ): Promise<SessionPhaseEventDto[]> {
+    const idSet = sessionIds ? new Set(sessionIds) : null;
+    const sinceMs = since?.getTime();
+    return this.phaseEventRows
+      .filter((ev) => {
+        if (idSet && !idSet.has(ev.sessionId)) return false;
+        if (sinceMs !== undefined) {
+          const endMs = ev.exitedAt ? Date.parse(ev.exitedAt) : Date.now();
+          if (endMs < sinceMs) return false;
+        }
+        return true;
+      })
+      .map((ev) => structuredClone(ev));
   }
 
   async delete(id: string): Promise<boolean> {

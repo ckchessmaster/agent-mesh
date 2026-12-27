@@ -4,6 +4,7 @@ import {
   type ContextBreakdown,
   type SessionContextUsage,
   type SessionPhase,
+  type UsageFailureReason,
 } from '@agentmesh/shared';
 import { and, desc, eq, gte, inArray, lte } from 'drizzle-orm';
 import type { Database } from '../db/index.js';
@@ -27,6 +28,10 @@ export interface CreateUsageEntryInput {
   costUsd?: number;
   durationMs?: number;
   outcome?: UsageOutcome;
+  failureReason?: UsageFailureReason | null;
+  isFailover?: boolean;
+  fallbackFromProviderId?: string | null;
+  runnerId?: string | null;
   createdAt?: Date;
 }
 
@@ -46,6 +51,10 @@ export interface UsageLedgerEntryDto {
   costUsd: number;
   durationMs: number;
   outcome: UsageOutcome;
+  failureReason: UsageFailureReason | null;
+  isFailover: boolean;
+  fallbackFromProviderId: string | null;
+  runnerId: string | null;
   createdAt: string;
 }
 
@@ -118,6 +127,10 @@ function rowToDto(row: UsageLedgerRow): UsageLedgerEntryDto {
     costUsd: row.costUsd,
     durationMs: row.durationMs,
     outcome: row.outcome,
+    failureReason: row.failureReason ?? null,
+    isFailover: Boolean(row.isFailover),
+    fallbackFromProviderId: row.fallbackFromProviderId ?? null,
+    runnerId: row.runnerId ?? null,
     createdAt: row.createdAt.toISOString(),
   };
 }
@@ -370,6 +383,10 @@ export class DrizzleUsageLedgerStore implements UsageLedgerStore {
         costUsd: input.costUsd ?? 0,
         durationMs: input.durationMs ?? 0,
         outcome: input.outcome ?? 'success',
+        failureReason: input.failureReason ?? null,
+        isFailover: input.isFailover ?? false,
+        fallbackFromProviderId: input.fallbackFromProviderId ?? null,
+        runnerId: input.runnerId ?? null,
         createdAt: input.createdAt ?? new Date(),
       })
       .returning();
@@ -437,6 +454,10 @@ export class InMemoryUsageLedgerStore implements UsageLedgerStore {
       costUsd: input.costUsd ?? 0,
       durationMs: input.durationMs ?? 0,
       outcome: input.outcome ?? 'success',
+      failureReason: input.failureReason ?? null,
+      isFailover: input.isFailover ?? false,
+      fallbackFromProviderId: input.fallbackFromProviderId ?? null,
+      runnerId: input.runnerId ?? null,
       createdAt: (input.createdAt ?? new Date()).toISOString(),
     };
     this.entries.push(entry);

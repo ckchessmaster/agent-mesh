@@ -750,6 +750,7 @@ export interface RunnerHubOptions {
   ) => Promise<void> | void;
   onRunnerConnected?: (runnerId: string) => Promise<void> | void;
   onCompanionAuthUpdated?: (companionId: string) => Promise<void> | void;
+  onActiveSessionsHeartbeat?: (sessionIds: string[]) => Promise<void> | void;
   onStrataStateChange?: (
     runnerId: string,
     prev: RunnerStrataStatus | null,
@@ -971,6 +972,8 @@ export class RunnerHub implements RunnerDispatcher {
   private onStrataRequestRecord?: RunnerHubOptions['onStrataRequestRecord'];
   private onStrataJobProgress?: RunnerHubOptions['onStrataJobProgress'];
   private onCompanionAuthUpdated?: RunnerHubOptions['onCompanionAuthUpdated'];
+  private onActiveSessionsHeartbeat?: RunnerHubOptions['onActiveSessionsHeartbeat'];
+  private readonly lastSessionHeartbeatTouchAt = new Map<string, number>();
   private readonly turnEventListeners = new Map<
     string,
     (event: RunnerTurnEvent) => void | Promise<void>
@@ -1065,6 +1068,7 @@ export class RunnerHub implements RunnerDispatcher {
     this.onProviderHealthReports = options.onProviderHealthReports;
     this.onRunnerConnected = options.onRunnerConnected;
     this.onCompanionAuthUpdated = options.onCompanionAuthUpdated;
+    this.onActiveSessionsHeartbeat = options.onActiveSessionsHeartbeat;
     this.onStrataStateChange = options.onStrataStateChange;
     this.onStrataTelemetrySample = options.onStrataTelemetrySample;
     this.onStrataRequestRecord = options.onStrataRequestRecord;
@@ -1102,6 +1106,12 @@ export class RunnerHub implements RunnerDispatcher {
 
   setOnCompanionAuthUpdated(handler: RunnerHubOptions['onCompanionAuthUpdated']): void {
     this.onCompanionAuthUpdated = handler;
+  }
+
+  setOnActiveSessionsHeartbeat(
+    handler: RunnerHubOptions['onActiveSessionsHeartbeat'],
+  ): void {
+    this.onActiveSessionsHeartbeat = handler;
   }
 
   setOnStrataStateChange(handler: RunnerHubOptions['onStrataStateChange']): void {
@@ -2059,6 +2069,26 @@ export class RunnerHub implements RunnerDispatcher {
           this.pumpRunnerWaiters();
         }
         runner.info.lastHeartbeatAt = new Date().toISOString();
+        if (this.onActiveSessionsHeartbeat && message.activeTurnIds.length > 0) {
+          const activeTurnSet = new Set(message.activeTurnIds);
+          const nowMs = Date.now();
+          const dueSessionIds: string[] = [];
+          const seenSessions = new Set<string>();
+          for (const pending of this.pendingTurnResults.values()) {
+            if (!pending.turnId || !pending.sessionId) continue;
+            if (!activeTurnSet.has(pending.turnId)) continue;
+            if (seenSessions.has(pending.sessionId)) continue;
+            seenSessions.add(pending.sessionId);
+            const lastTouch = this.lastSessionHeartbeatTouchAt.get(pending.sessionId) ?? 0;
+            if (nowMs - lastTouch >= 60_000) {
+              this.lastSessionHeartbeatTouchAt.set(pending.sessionId, nowMs);
+              dueSessionIds.push(pending.sessionId);
+            }
+          }
+          if (dueSessionIds.length > 0) {
+            void Promise.resolve(this.onActiveSessionsHeartbeat(dueSessionIds)).catch(() => {});
+          }
+        }
         runner.info.cpuLoad = message.cpuLoad;
         runner.info.freeMemoryMb = message.freeMemoryMb;
         if (message.totalMemoryMb !== undefined) {

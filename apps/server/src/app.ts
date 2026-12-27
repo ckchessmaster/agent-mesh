@@ -37,6 +37,8 @@ import { registerAuthRoutes } from './routes/auth.js';
 import { registerAuthVaultRoutes } from './routes/auth-vault.js';
 import { registerBenchmarkRoutes } from './routes/benchmarks.js';
 import { registerCompanionRoutes } from './routes/companions.js';
+import { registerDashboardRoutes } from './routes/dashboard.js';
+import { DashboardService } from './dashboard/dashboard-service.js';
 import { registerGitHubPatRoutes } from './routes/github-pats.js';
 import { registerHealthRoutes } from './routes/health.js';
 import {
@@ -660,6 +662,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       ? new DrizzleSessionStore(deps.db)
       : new InMemorySessionStore());
 
+  runnerHub.setOnActiveSessionsHeartbeat((sessionIds) =>
+    sessionStore.touchLastActivity(sessionIds),
+  );
+
   const shipStore =
     deps.shipStore ??
     (deps.db
@@ -1049,6 +1055,16 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     securityStore,
     securityService,
   });
+  const dashboardService = new DashboardService({
+    sessionStore,
+    projectStore,
+    providerStore,
+    usageStore,
+    shipStore,
+    securityStore,
+    listRunners: () => runnerHub.listRunners(),
+  });
+  registerDashboardRoutes(app, { dashboardService });
   registerAttachmentRoutes(app, attachmentStorage, {
     maxAttachmentBytes: () =>
       systemSettingsService.getValues().maxAttachmentBytes,

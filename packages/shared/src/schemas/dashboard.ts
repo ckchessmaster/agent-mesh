@@ -1,0 +1,412 @@
+import { z } from 'zod';
+import {
+  CostTierSchema,
+  HarnessTypeSchema,
+  ProviderHealthStateSchema,
+  SessionPhaseSchema,
+  SessionStatusSchema,
+  ShipPolicyModeSchema,
+  ShipRunStatusSchema,
+  UsageFailureReasonSchema,
+} from './domain.js';
+import {
+  SecurityFindingCategorySchema,
+  SecurityFindingSeveritySchema,
+  SecurityScanStatusSchema,
+  SecuritySummarySchema,
+} from './security.js';
+
+export const AnalyticsRangeSchema = z.enum(['7d', '30d', '90d']);
+export type AnalyticsRange = z.infer<typeof AnalyticsRangeSchema>;
+
+export const AnalyticsPhaseBucketSchema = z.enum([
+  'grill_plan',
+  'implement',
+  'review',
+  'ci_fix',
+]);
+export type AnalyticsPhaseBucket = z.infer<typeof AnalyticsPhaseBucketSchema>;
+
+export const ANALYTICS_PHASE_BUCKET_LABELS: Record<AnalyticsPhaseBucket, string> = {
+  grill_plan: 'Grill / Plan',
+  implement: 'Implement',
+  review: 'Review',
+  ci_fix: 'CI Fix',
+};
+
+export const ANALYTICS_PHASE_BUCKET_ORDER: readonly AnalyticsPhaseBucket[] = [
+  'grill_plan',
+  'implement',
+  'review',
+  'ci_fix',
+] as const;
+
+export function mapSessionPhaseToAnalyticsBucket(
+  phase: string | null | undefined,
+): AnalyticsPhaseBucket | null {
+  switch (phase) {
+    case 'grill_me':
+    case 'chat':
+    case 'triage':
+      return 'grill_plan';
+    case 'implement':
+      return 'implement';
+    case 'pr_review':
+      return 'review';
+    case 'ci_fix':
+      return 'ci_fix';
+    default:
+      return null;
+  }
+}
+
+export const DashboardAnalyticsQuerySchema = z.object({
+  range: AnalyticsRangeSchema.default('7d'),
+  projectId: z.string().min(1).optional(),
+});
+export type DashboardAnalyticsQuery = z.infer<typeof DashboardAnalyticsQuerySchema>;
+
+export const AttentionWaitingUserItemSchema = z.object({
+  kind: z.literal('waiting_user'),
+  id: z.string(),
+  sessionId: z.string(),
+  projectId: z.string().nullable(),
+  projectName: z.string().nullable(),
+  title: z.string(),
+  phase: SessionPhaseSchema,
+  waitingSince: z.string(),
+  durationMs: z.number().int().nonnegative(),
+});
+
+export const AttentionFailedSessionItemSchema = z.object({
+  kind: z.literal('failed_session'),
+  id: z.string(),
+  sessionId: z.string(),
+  projectId: z.string().nullable(),
+  projectName: z.string().nullable(),
+  title: z.string(),
+  phase: SessionPhaseSchema,
+  status: SessionStatusSchema,
+  lastActivityAt: z.string(),
+  errorSummary: z.string().nullable(),
+});
+
+export const AttentionStalledSessionItemSchema = z.object({
+  kind: z.literal('stalled_session'),
+  id: z.string(),
+  sessionId: z.string(),
+  projectId: z.string().nullable(),
+  projectName: z.string().nullable(),
+  title: z.string(),
+  phase: SessionPhaseSchema,
+  status: SessionStatusSchema,
+  lastActivityAt: z.string(),
+  stalledMs: z.number().int().nonnegative(),
+  errorSummary: z.string().nullable(),
+});
+
+export const AttentionFailedShipItemSchema = z.object({
+  kind: z.literal('failed_ship'),
+  id: z.string(),
+  sessionId: z.string(),
+  shipRunId: z.string(),
+  projectId: z.string().nullable(),
+  projectName: z.string().nullable(),
+  title: z.string(),
+  prNumber: z.number().int().nullable(),
+  branchName: z.string(),
+  lastError: z.string().nullable(),
+  updatedAt: z.string(),
+});
+
+export const AttentionSecurityFindingItemSchema = z.object({
+  kind: z.literal('security_finding'),
+  id: z.string(),
+  findingId: z.string(),
+  projectId: z.string(),
+  projectName: z.string(),
+  repoId: z.string().nullable(),
+  severity: SecurityFindingSeveritySchema,
+  category: SecurityFindingCategorySchema,
+  title: z.string(),
+  filePath: z.string().nullable(),
+  packageName: z.string().nullable(),
+  lastSeenAt: z.string(),
+});
+
+export const AttentionQueueItemSchema = z.discriminatedUnion('kind', [
+  AttentionWaitingUserItemSchema,
+  AttentionFailedSessionItemSchema,
+  AttentionStalledSessionItemSchema,
+  AttentionFailedShipItemSchema,
+  AttentionSecurityFindingItemSchema,
+]);
+export type AttentionQueueItem = z.infer<typeof AttentionQueueItemSchema>;
+
+export const DashboardOverviewKpisSchema = z.object({
+  needsInput: z.number().int().nonnegative(),
+  running: z.number().int().nonnegative(),
+  shipping: z.number().int().nonnegative(),
+  openFindings: z.number().int().nonnegative(),
+  openFindingsTotal: z.number().int().nonnegative(),
+  criticalFindings: z.number().int().nonnegative(),
+  highFindings: z.number().int().nonnegative(),
+});
+export type DashboardOverviewKpis = z.infer<typeof DashboardOverviewKpisSchema>;
+
+export const DashboardPulse7dSchema = z.object({
+  totalTurns: z.number().int().nonnegative(),
+  successRate: z.number().nullable(),
+  fallbackCount: z.number().int().nonnegative(),
+  medianTurnMs: z.number().nullable(),
+});
+export type DashboardPulse7d = z.infer<typeof DashboardPulse7dSchema>;
+
+export const DashboardActiveSessionSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  projectId: z.string().nullable(),
+  projectName: z.string().nullable(),
+  phase: SessionPhaseSchema,
+  status: SessionStatusSchema,
+  shipPolicyMode: ShipPolicyModeSchema.nullable(),
+  providerId: z.string().nullable(),
+  providerName: z.string().nullable(),
+  costTier: CostTierSchema.nullable(),
+  harnessType: HarnessTypeSchema.nullable(),
+  phaseEnteredAt: z.string(),
+  lastActivityAt: z.string(),
+  elapsedMs: z.number().int().nonnegative(),
+  isStalled: z.boolean(),
+});
+export type DashboardActiveSession = z.infer<typeof DashboardActiveSessionSchema>;
+
+export const DashboardRunnerSummarySchema = z.object({
+  runnerId: z.string(),
+  name: z.string(),
+  status: z.enum(['online', 'standby', 'offline']),
+  activeTurns: z.number().int().nonnegative(),
+  maxConcurrentTurns: z.number().int().positive(),
+  labels: z.array(z.string()),
+});
+
+export const DashboardProviderSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  harnessType: HarnessTypeSchema,
+  costTier: CostTierSchema,
+  healthState: ProviderHealthStateSchema,
+  enabled: z.boolean(),
+  cooldownUntil: z.string().nullable(),
+});
+
+export const DashboardSecurityProjectSummarySchema = z.object({
+  projectId: z.string(),
+  projectName: z.string(),
+  projectColor: z.string(),
+  securityScanEnabled: z.boolean(),
+  openSummary: SecuritySummarySchema,
+  lastScanStatus: SecurityScanStatusSchema.nullable(),
+  lastScanAt: z.string().nullable(),
+  scanInProgress: z.boolean(),
+});
+export type DashboardSecurityProjectSummary = z.infer<
+  typeof DashboardSecurityProjectSummarySchema
+>;
+
+export const DashboardRecentShipSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  sessionTitle: z.string(),
+  projectId: z.string().nullable(),
+  projectName: z.string().nullable(),
+  prNumber: z.number().int().nullable(),
+  prUrl: z.string().nullable(),
+  branchName: z.string(),
+  mergedAt: z.string(),
+  releaseTag: z.string().nullable(),
+  releaseUrl: z.string().nullable(),
+});
+export type DashboardRecentShip = z.infer<typeof DashboardRecentShipSchema>;
+
+export const DashboardOverviewResponseSchema = z.object({
+  kpis: DashboardOverviewKpisSchema,
+  pulse7d: DashboardPulse7dSchema,
+  attentionQueue: z.array(AttentionQueueItemSchema),
+  activeSessions: z.array(DashboardActiveSessionSchema),
+  runnersAndProviders: z.object({
+    runners: z.array(DashboardRunnerSummarySchema),
+    providers: z.array(DashboardProviderSummarySchema),
+    onlineRunnerCount: z.number().int().nonnegative(),
+    standbyRunnerCount: z.number().int().nonnegative(),
+    healthyProviderCount: z.number().int().nonnegative(),
+    degradedProviderCount: z.number().int().nonnegative(),
+  }),
+  securityByProject: z.array(DashboardSecurityProjectSummarySchema),
+  recentShips: z.array(DashboardRecentShipSchema),
+  generatedAt: z.string(),
+});
+export type DashboardOverviewResponse = z.infer<typeof DashboardOverviewResponseSchema>;
+
+export const FallbackCauseBreakdownSchema = z.object({
+  timeout: z.number().int().nonnegative(),
+  rate_limit: z.number().int().nonnegative(),
+  crash: z.number().int().nonnegative(),
+  runner_disconnect: z.number().int().nonnegative(),
+  auth_failure: z.number().int().nonnegative(),
+  context_overflow: z.number().int().nonnegative(),
+  other: z.number().int().nonnegative(),
+});
+export type FallbackCauseBreakdown = z.infer<typeof FallbackCauseBreakdownSchema>;
+
+export const CostTierPhaseBucketSchema = z.object({
+  bucket: AnalyticsPhaseBucketSchema,
+  label: z.string(),
+  localTurns: z.number().int().nonnegative(),
+  subscriptionTurns: z.number().int().nonnegative(),
+  meteredTurns: z.number().int().nonnegative(),
+  localTokens: z.number().int().nonnegative(),
+  subscriptionTokens: z.number().int().nonnegative(),
+  meteredTokens: z.number().int().nonnegative(),
+  meteredCostUsd: z.number().nonnegative(),
+});
+export type CostTierPhaseBucket = z.infer<typeof CostTierPhaseBucketSchema>;
+
+export const ProviderReliabilityRowSchema = z.object({
+  providerId: z.string(),
+  name: z.string(),
+  harnessType: HarnessTypeSchema.nullable(),
+  costTier: CostTierSchema,
+  turns: z.number().int().nonnegative(),
+  successTurns: z.number().int().nonnegative(),
+  successRate: z.number().nullable(),
+  failovers: z.number().int().nonnegative(),
+  timeouts: z.number().int().nonnegative(),
+  rateLimits: z.number().int().nonnegative(),
+  crashes: z.number().int().nonnegative(),
+  runnerDisconnects: z.number().int().nonnegative(),
+});
+export type ProviderReliabilityRow = z.infer<typeof ProviderReliabilityRowSchema>;
+
+export const ModelLatencyRowSchema = z.object({
+  providerId: z.string(),
+  modelId: z.string(),
+  label: z.string(),
+  costTier: CostTierSchema,
+  turns: z.number().int().nonnegative(),
+  medianMs: z.number().nullable(),
+  p95Ms: z.number().nullable(),
+});
+export type ModelLatencyRow = z.infer<typeof ModelLatencyRowSchema>;
+
+export const PhaseDurationRowSchema = z.object({
+  phase: z.string(),
+  label: z.string(),
+  kind: z.enum(['active_compute', 'waiting_user', 'ship_wait']),
+  totalMs: z.number().nonnegative(),
+  eventCount: z.number().int().nonnegative(),
+  avgMs: z.number().nonnegative(),
+});
+export type PhaseDurationRow = z.infer<typeof PhaseDurationRowSchema>;
+
+export const DashboardShipQualitySchema = z.object({
+  totalShipRuns: z.number().int().nonnegative(),
+  mergedCount: z.number().int().nonnegative(),
+  failedCount: z.number().int().nonnegative(),
+  stalledCount: z.number().int().nonnegative(),
+  cancelledCount: z.number().int().nonnegative(),
+  firstPassCiRate: z.number().nullable(),
+  avgCiFixAttempts: z.number().nullable(),
+  avgReviewFixAttempts: z.number().nullable(),
+  mergeRate: z.number().nullable(),
+  statusBreakdown: z.array(
+    z.object({
+      status: ShipRunStatusSchema,
+      count: z.number().int().nonnegative(),
+    }),
+  ),
+});
+export type DashboardShipQuality = z.infer<typeof DashboardShipQualitySchema>;
+
+export const ModelPhaseCellSchema = z.object({
+  turns: z.number().int().nonnegative(),
+  successRate: z.number().nullable(),
+});
+
+export const ModelCapabilityRowSchema = z.object({
+  providerId: z.string(),
+  modelId: z.string(),
+  label: z.string(),
+  costTier: CostTierSchema,
+  totalTurns: z.number().int().nonnegative(),
+  phases: z.object({
+    grill_plan: ModelPhaseCellSchema,
+    implement: ModelPhaseCellSchema,
+    review: ModelPhaseCellSchema,
+    ci_fix: ModelPhaseCellSchema,
+  }),
+  fallbackOutPct: z.number().nullable(),
+  medianTurnMs: z.number().nullable(),
+});
+export type ModelCapabilityRow = z.infer<typeof ModelCapabilityRowSchema>;
+
+export const DashboardAnalyticsKpisSchema = z.object({
+  totalTurns: z.number().int().nonnegative(),
+  localOffloadPct: z.number().nullable(),
+  localOffloadDeltaPts: z.number().nullable(),
+  firstPassCiRate: z.number().nullable(),
+  fallbackCount: z.number().int().nonnegative(),
+  fallbackBreakdown: FallbackCauseBreakdownSchema,
+  medianTurnMs: z.number().nullable(),
+  meteredCostUsd: z.number().nonnegative(),
+  meteredTurns: z.number().int().nonnegative(),
+});
+export type DashboardAnalyticsKpis = z.infer<typeof DashboardAnalyticsKpisSchema>;
+
+export const DashboardAnalyticsResponseSchema = z.object({
+  range: AnalyticsRangeSchema,
+  projectId: z.string().nullable(),
+  since: z.string(),
+  until: z.string(),
+  kpis: DashboardAnalyticsKpisSchema,
+  costTierByPhase: z.array(CostTierPhaseBucketSchema),
+  reliability: z.object({
+    byProvider: z.array(ProviderReliabilityRowSchema),
+    fallbackCauses: FallbackCauseBreakdownSchema,
+  }),
+  speedBottlenecks: z.object({
+    byModel: z.array(ModelLatencyRowSchema),
+    phaseDurations: z.array(PhaseDurationRowSchema),
+  }),
+  shipQuality: DashboardShipQualitySchema,
+  modelMatrix: z.array(ModelCapabilityRowSchema),
+  generatedAt: z.string(),
+});
+export type DashboardAnalyticsResponse = z.infer<typeof DashboardAnalyticsResponseSchema>;
+
+export const ScanAllSecurityResponseSchema = z.object({
+  triggered: z.array(
+    z.object({
+      projectId: z.string(),
+      projectName: z.string(),
+      scanCount: z.number().int().nonnegative(),
+    }),
+  ),
+  skipped: z.array(
+    z.object({
+      projectId: z.string(),
+      projectName: z.string(),
+      reason: z.enum(['already_scanning', 'no_linked_repos', 'archived']),
+    }),
+  ),
+  errors: z.array(
+    z.object({
+      projectId: z.string(),
+      projectName: z.string(),
+      message: z.string(),
+    }),
+  ),
+});
+export type ScanAllSecurityResponse = z.infer<typeof ScanAllSecurityResponseSchema>;
+
+export { UsageFailureReasonSchema };

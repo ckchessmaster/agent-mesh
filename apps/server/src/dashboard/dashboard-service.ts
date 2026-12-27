@@ -1,0 +1,864 @@
+import {
+  ANALYTICS_PHASE_BUCKET_LABELS,
+  ANALYTICS_PHASE_BUCKET_ORDER,
+  DASHBOARD_STALLED_THRESHOLD_MS,
+  mapSessionPhaseToAnalyticsBucket,
+  type AnalyticsPhaseBucket,
+  type AnalyticsRange,
+  type AttentionQueueItem,
+  type CostTier,
+  type CostTierPhaseBucket,
+  type DashboardActiveSession,
+  type DashboardAnalyticsResponse,
+  type DashboardOverviewResponse,
+  type DashboardRecentShip,
+  type DashboardSecurityProjectSummary,
+  type FallbackCauseBreakdown,
+  type ModelCapabilityRow,
+  type ModelLatencyRow,
+  type PhaseDurationRow,
+  type ProviderReliabilityRow,
+  type ShipRunStatus,
+  type UsageFailureReason,
+} from '@agentmesh/shared';
+import type { ProjectStore } from '../projects/project-store.js';
+import type { ProviderAccountDto, ProviderAccountStore } from '../routing/provider-store.js';
+import { getEffectiveHealthState } from '../routing/quota-health.js';
+import type { UsageLedgerEntryDto, UsageLedgerStore } from '../routing/usage-store.js';
+import type { RunnerConnectionInfo } from '../runner/runner-hub.js';
+import type { SecurityAuditStore } from '../security/security-audit-store.js';
+import type { SessionDto, SessionPhaseEventDto, SessionStore } from '../sessions/session-store.js';
+import type { ShipRunDto, ShipRunStore } from '../ship/ship-store.js';
+import { isActiveShipRunStatus } from '../ship/ship-store.js';
+
+export interface DashboardServiceDeps {
+  sessionStore: SessionStore;
+  projectStore: ProjectStore;
+  providerStore: ProviderAccountStore;
+  usageStore: UsageLedgerStore;
+  shipStore: ShipRunStore;
+  securityStore: SecurityAuditStore;
+  listRunners: () => RunnerConnectionInfo[];
+  now?: () => Date;
+  stalledThresholdMs?: number;
+}
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function rangeToDays(range: AnalyticsRange): number {
+  if (range === '30d') return 30;
+  if (range === '90d') return 90;
+  return 7;
+}
+
+function emptyFallbackBreakdown(): FallbackCauseBreakdown {
+  return {
+    timeout: 0,
+    rate_limit: 0,
+    crash: 0,
+    runner_disconnect: 0,
+    auth_failure: 0,
+    context_overflow: 0,
+    other: 0,
+  };
+}
+
+function computePercentile(values: number[], percentile: number): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil((percentile / 100) * sorted.length) - 1),
+  );
+  return Math.round(sorted[idx]!);
+}
+
+function classifyEffectiveFailureReason(entry: UsageLedgerEntryDto): UsageFailureReason | null {
+  if (entry.outcome === 'success' || entry.outcome === 'cancelled') {
+    return null;
+  }
+  if (entry.failureReason) {
+    return entry.failureReason;
+  }
+  if (entry.outcome === '429_quota') return 'rate_limit';
+  if (entry.outcome === '503_failover' || entry.outcome === 'error') return 'crash';
+  return 'other';
+}
+
+function isFailoverEntry(entry: UsageLedgerEntryDto): boolean {
+  return (
+    entry.isFailover ||
+    entry.outcome === '429_quota' ||
+    entry.outcome === '503_failover'
+  );
+}
+
+function formatPhaseLabel(phase: string, status: string): string {
+  if (status === 'waiting_user') return 'Waiting on User';
+  switch (phase) {
+    case 'grill_me':
+      return 'Grill / Plan';
+    case 'chat':
+      return 'Chat';
+    case 'triage':
+      return 'Triage';
+    case 'implement':
+      return 'Implement';
+    case 'pr_review':
+      return 'PR Review';
+    case 'ci_fix':
+      return 'CI Fix';
+    case 'ship':
+      return 'Shipping / CI';
+    case 'qa':
+      return 'QA';
+    default:
+      return phase;
+  }
+}
+
+export class DashboardService {
+  private readonly getNow: () => Date;
+  private readonly stalledThresholdMs: number;
+
+  constructor(private readonly deps: DashboardServiceDeps) {
+    this.getNow = deps.now ?? (() => new Date());
+    this.stalledThresholdMs = deps.stalledThresholdMs ?? DASHBOARD_STALLED_THRESHOLD_MS;
+  }
+
+  async getOverview(nowOverride?: Date): Promise<DashboardOverviewResponse> {
+    const now = nowOverride ?? this.getNow();
+    const nowMs = now.getTime();
+    const sevenDaysAgo = new Date(nowMs - 7 * MS_PER_DAY);
+
+    const [projects, allSessions, providers, recentUsage] = await Promise.all([
+      this.deps.projectStore.list(),
+      this.deps.sessionStore.list({ includeArchived: false }),
+      this.deps.providerStore.list(),
+      this.deps.usageStore.list({ since: sevenDaysAgo, until: now }),
+    ]);
+
+    const activeProjects = projects.filter((p) => !p.archivedAt);
+    const projectMap = new Map(projects.map((p) => [p.id, p]));
+    const providerMap = new Map<string, ProviderAccountDto>(providers.map((p) => [p.id, p]));
+    const standardSessionIds = allSessions.map((s) => s.id);
+    const standardSessionSet = new Set(standardSessionIds);
+    const sessionById = new Map<string, SessionDto>(allSessions.map((s) => [s.id, s]));
+
+    const allShipRuns = await this.deps.shipStore.listBySessionIds(standardSessionIds);
+    const latestShipBySession = new Map<string, ShipRunDto>();
+    for (const run of allShipRuns) {
+      const prev = latestShipBySession.get(run.sessionId);
+      if (!prev || run.updatedAt.localeCompare(prev.updatedAt) > 0) {
+        latestShipBySession.set(run.sessionId, run);
+      }
+    }
+
+    // Security summary & open critical/high findings only (in_progress excluded from queue)
+    const securityByProject: DashboardSecurityProjectSummary[] = [];
+    const attentionFindings: AttentionQueueItem[] = [];
+    let criticalFindings = 0;
+    let highFindings = 0;
+    let openFindingsTotal = 0;
+
+    await Promise.all(
+      activeProjects.map(async (project) => {
+        const [openSummary, latestScan, openFindings] = await Promise.all([
+          this.deps.securityStore.countOpenSummary(project.id),
+          this.deps.securityStore.getLatestScanByProject(project.id),
+          this.deps.securityStore.listFindingsByProject(project.id, { status: 'open' }),
+        ]);
+
+        criticalFindings += openSummary.critical;
+        highFindings += openSummary.high;
+        openFindingsTotal +=
+          openSummary.critical +
+          openSummary.high +
+          openSummary.medium +
+          openSummary.low +
+          openSummary.unknown;
+
+        securityByProject.push({
+          projectId: project.id,
+          projectName: project.name,
+          projectColor: project.color,
+          securityScanEnabled: project.securityScanEnabled,
+          openSummary,
+          lastScanStatus: latestScan?.status ?? null,
+          lastScanAt: latestScan?.completedAt ?? latestScan?.createdAt ?? null,
+          scanInProgress: Boolean(
+            latestScan && (latestScan.status === 'queued' || latestScan.status === 'running'),
+          ),
+        });
+
+        for (const f of openFindings) {
+          if (f.severity !== 'critical' && f.severity !== 'high') continue;
+          attentionFindings.push({
+            kind: 'security_finding',
+            id: `finding:${f.id}`,
+            findingId: f.id,
+            projectId: project.id,
+            projectName: project.name,
+            repoId: f.repoId ?? null,
+            severity: f.severity,
+            category: f.category,
+            title: f.title,
+            filePath: f.filePath ?? null,
+            packageName: f.packageName ?? null,
+            lastSeenAt: f.lastSeenAt,
+          });
+        }
+      }),
+    );
+
+    // Sort security projects by critical+high descending, then name
+    securityByProject.sort((a, b) => {
+      const scoreA = a.openSummary.critical * 100 + a.openSummary.high * 10 + a.openSummary.medium;
+      const scoreB = b.openSummary.critical * 100 + b.openSummary.high * 10 + b.openSummary.medium;
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      return a.projectName.localeCompare(b.projectName);
+    });
+
+    // Classify sessions for KPIs, Attention Queue, and Active Sessions
+    const waitingItems: AttentionQueueItem[] = [];
+    const failedAndStalledItems: AttentionQueueItem[] = [];
+    const activeSessions: DashboardActiveSession[] = [];
+
+    let needsInput = 0;
+    let running = 0;
+    let shipping = 0;
+
+    for (const session of allSessions) {
+      const projectName = session.projectId ? (projectMap.get(session.projectId)?.name ?? null) : null;
+      const lastActivityMs = Date.parse(session.lastActivityAt || session.updatedAt);
+      const elapsedMs = Number.isFinite(lastActivityMs)
+        ? Math.max(0, nowMs - lastActivityMs)
+        : 0;
+      const isActiveStatus =
+        session.status === 'running' ||
+        session.status === 'queued' ||
+        session.status === 'shipping';
+      const isStalled = isActiveStatus && elapsedMs >= this.stalledThresholdMs;
+
+      if (session.status === 'waiting_user') {
+        needsInput += 1;
+        waitingItems.push({
+          kind: 'waiting_user',
+          id: `waiting:${session.id}`,
+          sessionId: session.id,
+          projectId: session.projectId,
+          projectName,
+          title: session.title,
+          phase: session.phase,
+          waitingSince: session.phaseEnteredAt || session.updatedAt,
+          durationMs: Math.max(
+            0,
+            nowMs - Date.parse(session.phaseEnteredAt || session.updatedAt),
+          ),
+        });
+      } else if (session.status === 'running' || session.status === 'queued') {
+        running += 1;
+      } else if (session.status === 'shipping') {
+        shipping += 1;
+      }
+
+      if (session.status === 'error') {
+        failedAndStalledItems.push({
+          kind: 'failed_session',
+          id: `failed:${session.id}`,
+          sessionId: session.id,
+          projectId: session.projectId,
+          projectName,
+          title: session.title,
+          phase: session.phase,
+          status: session.status,
+          lastActivityAt: session.lastActivityAt || session.updatedAt,
+          errorSummary:
+            session.consecutiveFailures > 0
+              ? `${session.consecutiveFailures} consecutive failure${session.consecutiveFailures === 1 ? '' : 's'}`
+              : 'Session entered error state',
+        });
+      } else if (isStalled) {
+        failedAndStalledItems.push({
+          kind: 'stalled_session',
+          id: `stalled:${session.id}`,
+          sessionId: session.id,
+          projectId: session.projectId,
+          projectName,
+          title: session.title,
+          phase: session.phase,
+          status: session.status,
+          lastActivityAt: session.lastActivityAt || session.updatedAt,
+          stalledMs: elapsedMs,
+          errorSummary: `No runner activity for ${Math.round(elapsedMs / 60_000)}m`,
+        });
+      }
+
+      const latestShip = latestShipBySession.get(session.id);
+      if (latestShip && latestShip.status === 'failed' && session.status !== 'shipping') {
+        failedAndStalledItems.push({
+          kind: 'failed_ship',
+          id: `ship:${latestShip.id}`,
+          sessionId: session.id,
+          shipRunId: latestShip.id,
+          projectId: session.projectId,
+          projectName,
+          title: session.title,
+          prNumber: latestShip.prNumber,
+          branchName: latestShip.branchName,
+          lastError: latestShip.lastError,
+          updatedAt: latestShip.updatedAt,
+        });
+      }
+
+      if (isActiveStatus || session.status === 'waiting_user') {
+        const provider = session.activeProviderId
+          ? providerMap.get(session.activeProviderId) ?? null
+          : null;
+        activeSessions.push({
+          id: session.id,
+          title: session.title,
+          projectId: session.projectId,
+          projectName,
+          phase: session.phase,
+          status: session.status,
+          shipPolicyMode: session.shipPolicy?.mode ?? null,
+          providerId: provider?.id ?? null,
+          providerName: provider?.name ?? null,
+          costTier: provider?.costTier ?? null,
+          harnessType: provider?.harnessType ?? null,
+          phaseEnteredAt: session.phaseEnteredAt || session.updatedAt,
+          lastActivityAt: session.lastActivityAt || session.updatedAt,
+          elapsedMs,
+          isStalled,
+        });
+      }
+    }
+
+    // Sort Action Queue: waiting_user (oldest first) -> failed/stalled -> critical/high open findings
+    waitingItems.sort((a, b) =>
+      a.kind === 'waiting_user' && b.kind === 'waiting_user'
+        ? b.durationMs - a.durationMs
+        : 0,
+    );
+    attentionFindings.sort((a, b) => {
+      if (a.kind !== 'security_finding' || b.kind !== 'security_finding') return 0;
+      const sevOrder = (s: string) => (s === 'critical' ? 0 : s === 'high' ? 1 : 2);
+      const diff = sevOrder(a.severity) - sevOrder(b.severity);
+      if (diff !== 0) return diff;
+      return b.lastSeenAt.localeCompare(a.lastSeenAt);
+    });
+
+    const attentionQueue: AttentionQueueItem[] = [
+      ...waitingItems,
+      ...failedAndStalledItems,
+      ...attentionFindings,
+    ];
+
+    activeSessions.sort((a, b) => {
+      const rank = (s: DashboardActiveSession) =>
+        s.isStalled ? 0 : s.status === 'running' ? 1 : s.status === 'shipping' ? 2 : s.status === 'queued' ? 3 : 4;
+      const rDiff = rank(a) - rank(b);
+      if (rDiff !== 0) return rDiff;
+      return b.lastActivityAt.localeCompare(a.lastActivityAt);
+    });
+
+    // 7d pulse strip (exclude benchmark/child sessions when sessionId present)
+    const filteredUsage7d = recentUsage.filter(
+      (u) => !u.sessionId || standardSessionSet.has(u.sessionId),
+    );
+    let success7d = 0;
+    let total7d = 0;
+    let fallback7d = 0;
+    const durations7d: number[] = [];
+    for (const u of filteredUsage7d) {
+      if (u.outcome === 'cancelled') continue;
+      total7d += 1;
+      if (u.outcome === 'success') {
+        success7d += 1;
+        if (u.durationMs > 0) durations7d.push(u.durationMs);
+      }
+      if (isFailoverEntry(u)) fallback7d += 1;
+    }
+
+    // Runners & providers summary
+    const rawRunners = this.deps.listRunners();
+    const runnerSummaries = rawRunners.map((r) => ({
+      runnerId: r.runnerId,
+      name: r.hostname || r.runnerId,
+      status: (r.activeTurnIds.length > 0 ? 'online' : 'standby') as 'online' | 'standby' | 'offline',
+      activeTurns: r.activeTurnIds.length,
+      maxConcurrentTurns: Math.max(1, r.maxConcurrentTurns ?? 1),
+      labels: r.labels ?? [],
+    }));
+    const providerSummaries = providers.map((p) => {
+      const healthState = getEffectiveHealthState(p, now);
+      return {
+        id: p.id,
+        name: p.name,
+        harnessType: p.harnessType,
+        costTier: p.costTier,
+        healthState,
+        enabled: p.enabled,
+        cooldownUntil: p.cooldownUntil,
+      };
+    });
+    const healthyProviderCount = providerSummaries.filter(
+      (p) => p.enabled && p.healthState === 'healthy',
+    ).length;
+    const degradedProviderCount = providerSummaries.filter(
+      (p) => p.enabled && p.healthState !== 'healthy' && p.healthState !== 'disabled',
+    ).length;
+
+    // Recent merged ships across projects
+    const recentShips: DashboardRecentShip[] = allShipRuns
+      .filter((r) => r.mergedAt !== null)
+      .sort((a, b) => (b.mergedAt ?? '').localeCompare(a.mergedAt ?? ''))
+      .slice(0, 10)
+      .map((r) => {
+        const session = sessionById.get(r.sessionId);
+        const project = session?.projectId ? projectMap.get(session.projectId) : null;
+        return {
+          id: r.id,
+          sessionId: r.sessionId,
+          sessionTitle: session?.title ?? 'Unknown session',
+          projectId: session?.projectId ?? null,
+          projectName: project?.name ?? null,
+          prNumber: r.prNumber,
+          prUrl: r.prUrl,
+          branchName: r.branchName,
+          mergedAt: r.mergedAt!,
+          releaseTag: r.releaseTag,
+          releaseUrl: r.releaseUrl,
+        };
+      });
+
+    return {
+      kpis: {
+        needsInput,
+        running,
+        shipping,
+        openFindings: criticalFindings + highFindings,
+        openFindingsTotal,
+        criticalFindings,
+        highFindings,
+      },
+      pulse7d: {
+        totalTurns: total7d,
+        successRate: total7d > 0 ? Math.round((success7d / total7d) * 1000) / 10 : null,
+        fallbackCount: fallback7d,
+        medianTurnMs: computePercentile(durations7d, 50),
+      },
+      attentionQueue,
+      activeSessions,
+      runnersAndProviders: {
+        runners: runnerSummaries,
+        providers: providerSummaries,
+        onlineRunnerCount: runnerSummaries.filter((r) => r.status === 'online').length,
+        standbyRunnerCount: runnerSummaries.filter((r) => r.status === 'standby').length,
+        healthyProviderCount,
+        degradedProviderCount,
+      },
+      securityByProject,
+      recentShips,
+      generatedAt: now.toISOString(),
+    };
+  }
+
+  async getAnalytics(
+    params: { range: AnalyticsRange; projectId?: string },
+    nowOverride?: Date,
+  ): Promise<DashboardAnalyticsResponse> {
+    const now = nowOverride ?? this.getNow();
+    const nowMs = now.getTime();
+    const days = rangeToDays(params.range);
+    const since = new Date(nowMs - days * MS_PER_DAY);
+    const priorSince = new Date(nowMs - 2 * days * MS_PER_DAY);
+
+    const [allSessions, providers] = await Promise.all([
+      this.deps.sessionStore.list({
+        includeArchived: true,
+        projectId: params.projectId,
+      }),
+      this.deps.providerStore.list(),
+    ]);
+
+    const providerMap = new Map(providers.map((p) => [p.id, p]));
+    const scopedSessionIds = params.projectId ? allSessions.map((s) => s.id) : undefined;
+    const allUsage = await this.deps.usageStore.list({
+      since: priorSince,
+      until: now,
+      ...(scopedSessionIds ? { sessionIds: scopedSessionIds } : {}),
+    });
+
+    const benchmarkFilterIds = new Set(allSessions.map((s) => s.id));
+    const usableEntries = params.projectId
+      ? allUsage
+      : allUsage.filter((u) => !u.sessionId || benchmarkFilterIds.has(u.sessionId));
+
+    const sinceMs = since.getTime();
+    const currentEntries: UsageLedgerEntryDto[] = [];
+    const priorEntries: UsageLedgerEntryDto[] = [];
+    for (const u of usableEntries) {
+      if (u.outcome === 'cancelled') continue;
+      const ts = Date.parse(u.createdAt);
+      if (ts >= sinceMs) currentEntries.push(u);
+      else priorEntries.push(u);
+    }
+
+    const resolveTier = (providerId: string): CostTier =>
+      providerMap.get(providerId)?.costTier ?? 'metered';
+
+    // Prior period local offload share for delta pts
+    const priorLocal = priorEntries.filter((u) => resolveTier(u.providerId) === 'local').length;
+    const priorLocalPct =
+      priorEntries.length > 0 ? (priorLocal / priorEntries.length) * 100 : null;
+
+    // Buckets & accumulators
+    const costBucketMap = new Map<AnalyticsPhaseBucket, CostTierPhaseBucket>();
+    for (const bucket of ANALYTICS_PHASE_BUCKET_ORDER) {
+      costBucketMap.set(bucket, {
+        bucket,
+        label: ANALYTICS_PHASE_BUCKET_LABELS[bucket],
+        localTurns: 0,
+        subscriptionTurns: 0,
+        meteredTurns: 0,
+        localTokens: 0,
+        subscriptionTokens: 0,
+        meteredTokens: 0,
+        meteredCostUsd: 0,
+      });
+    }
+
+    const fallbackCauses = emptyFallbackBreakdown();
+    let totalFallbackCount = 0;
+    let localTurnsTotal = 0;
+    let meteredCostUsd = 0;
+    let meteredTurns = 0;
+    const allSuccessDurations: number[] = [];
+
+    const reliabilityAcc = new Map<
+      string,
+      {
+        providerId: string;
+        name: string;
+        harnessType: ProviderAccountDto['harnessType'] | null;
+        costTier: CostTier;
+        turns: number;
+        successTurns: number;
+        failovers: number;
+        timeouts: number;
+        rateLimits: number;
+        crashes: number;
+        runnerDisconnects: number;
+      }
+    >();
+
+    const modelAcc = new Map<
+      string,
+      {
+        providerId: string;
+        modelId: string;
+        label: string;
+        costTier: CostTier;
+        turns: number;
+        failoverOut: number;
+        durations: number[];
+        phases: Record<AnalyticsPhaseBucket, { turns: number; success: number }>;
+      }
+    >();
+
+    for (const u of currentEntries) {
+      const provider = providerMap.get(u.providerId);
+      const tier = provider?.costTier ?? 'metered';
+      const tokens = u.inputTokens + u.outputTokens;
+      const isSuccess = u.outcome === 'success';
+      const isFailover = isFailoverEntry(u);
+      const reason = classifyEffectiveFailureReason(u);
+
+      if (tier === 'local') localTurnsTotal += 1;
+      if (tier === 'metered') {
+        meteredTurns += 1;
+        // Strictly sum cost_usd ONLY for metered providers so legacy fake CLI $ never leaks
+        meteredCostUsd += u.costUsd;
+      }
+      if (isSuccess && u.durationMs > 0) {
+        allSuccessDurations.push(u.durationMs);
+      }
+
+      if (isFailover) {
+        totalFallbackCount += 1;
+        if (reason) {
+          fallbackCauses[reason] += 1;
+        } else {
+          fallbackCauses.other += 1;
+        }
+      }
+
+      // Cost tier by phase
+      const bucketKey = mapSessionPhaseToAnalyticsBucket(u.phase);
+      if (bucketKey) {
+        const bucket = costBucketMap.get(bucketKey)!;
+        if (tier === 'local') {
+          bucket.localTurns += 1;
+          bucket.localTokens += tokens;
+        } else if (tier === 'subscription') {
+          bucket.subscriptionTurns += 1;
+          bucket.subscriptionTokens += tokens;
+        } else {
+          bucket.meteredTurns += 1;
+          bucket.meteredTokens += tokens;
+          bucket.meteredCostUsd += u.costUsd;
+        }
+      }
+
+      // Provider reliability
+      let rel = reliabilityAcc.get(u.providerId);
+      if (!rel) {
+        rel = {
+          providerId: u.providerId,
+          name: provider?.name ?? u.providerId,
+          harnessType: provider?.harnessType ?? null,
+          costTier: tier,
+          turns: 0,
+          successTurns: 0,
+          failovers: 0,
+          timeouts: 0,
+          rateLimits: 0,
+          crashes: 0,
+          runnerDisconnects: 0,
+        };
+        reliabilityAcc.set(u.providerId, rel);
+      }
+      rel.turns += 1;
+      if (isSuccess) rel.successTurns += 1;
+      if (isFailover) rel.failovers += 1;
+      if (reason === 'timeout') rel.timeouts += 1;
+      else if (reason === 'rate_limit') rel.rateLimits += 1;
+      else if (reason === 'runner_disconnect') rel.runnerDisconnects += 1;
+      else if (reason === 'crash' || reason === 'auth_failure' || reason === 'context_overflow' || reason === 'other') {
+        rel.crashes += 1;
+      }
+
+      // Model latency + capability matrix
+      const modelKey = `${u.providerId}::${u.modelId}`;
+      let mod = modelAcc.get(modelKey);
+      if (!mod) {
+        mod = {
+          providerId: u.providerId,
+          modelId: u.modelId,
+          label: provider ? `${provider.name} (${u.modelId})` : u.modelId,
+          costTier: tier,
+          turns: 0,
+          failoverOut: 0,
+          durations: [],
+          phases: {
+            grill_plan: { turns: 0, success: 0 },
+            implement: { turns: 0, success: 0 },
+            review: { turns: 0, success: 0 },
+            ci_fix: { turns: 0, success: 0 },
+          },
+        };
+        modelAcc.set(modelKey, mod);
+      }
+      mod.turns += 1;
+      if (isFailover) mod.failoverOut += 1;
+      if (isSuccess && u.durationMs > 0) mod.durations.push(u.durationMs);
+      if (bucketKey) {
+        mod.phases[bucketKey].turns += 1;
+        if (isSuccess) mod.phases[bucketKey].success += 1;
+      }
+    }
+
+    const localOffloadPct =
+      currentEntries.length > 0
+        ? Math.round((localTurnsTotal / currentEntries.length) * 1000) / 10
+        : null;
+    const localOffloadDeltaPts =
+      localOffloadPct !== null && priorLocalPct !== null
+        ? Math.round((localOffloadPct - priorLocalPct) * 10) / 10
+        : null;
+
+    // Phase durations from session_phase_events (distinguishes active compute vs waiting_user vs ship wait)
+    const phaseEvents: SessionPhaseEventDto[] = this.deps.sessionStore.listPhaseEvents
+      ? await this.deps.sessionStore.listPhaseEvents(since, scopedSessionIds)
+      : [];
+
+    const phaseDurationAcc = new Map<string, PhaseDurationRow>();
+    for (const ev of phaseEvents) {
+      const startMs = Math.max(sinceMs, Date.parse(ev.enteredAt));
+      const endMs = ev.exitedAt ? Math.min(nowMs, Date.parse(ev.exitedAt)) : nowMs;
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) continue;
+      const durMs = endMs - startMs;
+
+      const kind: PhaseDurationRow['kind'] =
+        ev.status === 'waiting_user'
+          ? 'waiting_user'
+          : ev.status === 'shipping' || ev.phase === 'ship'
+            ? 'ship_wait'
+            : 'active_compute';
+      const key = `${kind}:${ev.status === 'waiting_user' ? 'waiting_user' : ev.phase}`;
+      const existing = phaseDurationAcc.get(key) ?? {
+        phase: ev.status === 'waiting_user' ? 'waiting_user' : ev.phase,
+        label: formatPhaseLabel(ev.phase, ev.status),
+        kind,
+        totalMs: 0,
+        eventCount: 0,
+        avgMs: 0,
+      };
+      existing.totalMs += durMs;
+      existing.eventCount += 1;
+      existing.avgMs = Math.round(existing.totalMs / existing.eventCount);
+      phaseDurationAcc.set(key, existing);
+    }
+
+    // Ship quality & autonomy
+    const allShipRuns = await this.deps.shipStore.listBySessionIds(allSessions.map((s) => s.id));
+    const windowShips = allShipRuns.filter((r) => {
+      const ts = Date.parse(r.createdAt);
+      return Number.isFinite(ts) && ts >= sinceMs && ts <= nowMs;
+    });
+
+    const mergedShips = windowShips.filter((r) => r.mergedAt !== null);
+    const failedShips = windowShips.filter((r) => r.status === 'failed');
+    const cancelledShips = windowShips.filter((r) => r.status === 'cancelled');
+    const stalledShips = windowShips.filter(
+      (r) =>
+        isActiveShipRunStatus(r.status) &&
+        nowMs - Date.parse(r.updatedAt) >= this.stalledThresholdMs,
+    );
+    const ciEvaluatedShips = windowShips.filter(
+      (r) => r.mergedAt !== null || r.ciStatus === 'passing' || r.ciStatus === 'failing',
+    );
+    const firstPassCiShips = ciEvaluatedShips.filter(
+      (r) => r.ciFixAttempts === 0 && (r.mergedAt !== null || r.ciStatus === 'passing'),
+    );
+    const firstPassCiRate =
+      ciEvaluatedShips.length > 0
+        ? Math.round((firstPassCiShips.length / ciEvaluatedShips.length) * 1000) / 10
+        : null;
+    const avgCiFixAttempts =
+      windowShips.length > 0
+        ? Math.round(
+            (windowShips.reduce((acc, r) => acc + r.ciFixAttempts, 0) / windowShips.length) * 100,
+          ) / 100
+        : null;
+    const avgReviewFixAttempts =
+      windowShips.length > 0
+        ? Math.round(
+            (windowShips.reduce((acc, r) => acc + r.reviewFixAttempts, 0) / windowShips.length) * 100,
+          ) / 100
+        : null;
+    const terminalCount = mergedShips.length + failedShips.length + stalledShips.length;
+    const mergeRate =
+      terminalCount > 0 ? Math.round((mergedShips.length / terminalCount) * 1000) / 10 : null;
+
+    const statusCountMap = new Map<ShipRunStatus, number>();
+    for (const r of windowShips) {
+      statusCountMap.set(r.status, (statusCountMap.get(r.status) ?? 0) + 1);
+    }
+
+    const byProvider: ProviderReliabilityRow[] = Array.from(reliabilityAcc.values())
+      .map((r) => ({
+        providerId: r.providerId,
+        name: r.name,
+        harnessType: r.harnessType,
+        costTier: r.costTier,
+        turns: r.turns,
+        successTurns: r.successTurns,
+        successRate: r.turns > 0 ? Math.round((r.successTurns / r.turns) * 1000) / 10 : null,
+        failovers: r.failovers,
+        timeouts: r.timeouts,
+        rateLimits: r.rateLimits,
+        crashes: r.crashes,
+        runnerDisconnects: r.runnerDisconnects,
+      }))
+      .sort((a, b) => b.turns - a.turns);
+
+    const byModel: ModelLatencyRow[] = Array.from(modelAcc.values())
+      .map((m) => ({
+        providerId: m.providerId,
+        modelId: m.modelId,
+        label: m.label,
+        costTier: m.costTier,
+        turns: m.turns,
+        medianMs: computePercentile(m.durations, 50),
+        p95Ms: computePercentile(m.durations, 95),
+      }))
+      .sort((a, b) => b.turns - a.turns);
+
+    const modelMatrix: ModelCapabilityRow[] = Array.from(modelAcc.values())
+      .map((m) => {
+        const cell = (b: AnalyticsPhaseBucket) => ({
+          turns: m.phases[b].turns,
+          successRate:
+            m.phases[b].turns > 0
+              ? Math.round((m.phases[b].success / m.phases[b].turns) * 1000) / 10
+              : null,
+        });
+        return {
+          providerId: m.providerId,
+          modelId: m.modelId,
+          label: m.label,
+          costTier: m.costTier,
+          totalTurns: m.turns,
+          phases: {
+            grill_plan: cell('grill_plan'),
+            implement: cell('implement'),
+            review: cell('review'),
+            ci_fix: cell('ci_fix'),
+          },
+          fallbackOutPct:
+            m.turns > 0 ? Math.round((m.failoverOut / m.turns) * 1000) / 10 : null,
+          medianTurnMs: computePercentile(m.durations, 50),
+        };
+      })
+      .sort((a, b) => b.totalTurns - a.totalTurns);
+
+    return {
+      range: params.range,
+      projectId: params.projectId ?? null,
+      since: since.toISOString(),
+      until: now.toISOString(),
+      kpis: {
+        totalTurns: currentEntries.length,
+        localOffloadPct,
+        localOffloadDeltaPts,
+        firstPassCiRate,
+        fallbackCount: totalFallbackCount,
+        fallbackBreakdown: fallbackCauses,
+        medianTurnMs: computePercentile(allSuccessDurations, 50),
+        meteredCostUsd: Math.round(meteredCostUsd * 10000) / 10000,
+        meteredTurns,
+      },
+      costTierByPhase: ANALYTICS_PHASE_BUCKET_ORDER.map((b) => costBucketMap.get(b)!),
+      reliability: {
+        byProvider,
+        fallbackCauses,
+      },
+      speedBottlenecks: {
+        byModel,
+        phaseDurations: Array.from(phaseDurationAcc.values()).sort(
+          (a, b) => b.totalMs - a.totalMs,
+        ),
+      },
+      shipQuality: {
+        totalShipRuns: windowShips.length,
+        mergedCount: mergedShips.length,
+        failedCount: failedShips.length,
+        stalledCount: stalledShips.length,
+        cancelledCount: cancelledShips.length,
+        firstPassCiRate,
+        avgCiFixAttempts,
+        avgReviewFixAttempts,
+        mergeRate,
+        statusBreakdown: Array.from(statusCountMap.entries()).map(([status, count]) => ({
+          status,
+          count,
+        })),
+      },
+      modelMatrix,
+      generatedAt: now.toISOString(),
+    };
+  }
+}
