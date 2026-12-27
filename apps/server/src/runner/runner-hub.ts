@@ -1870,7 +1870,11 @@ export class RunnerHub implements RunnerDispatcher {
               };
             }
           }
-        } else if (message.lastUpdateResult) {
+        }
+        // A stale/expired pending-update entry above must not swallow the
+        // runner's persisted failure/rollback report: every non-expired branch
+        // assigns `updateStatus`, so this guard only runs when none did.
+        if (updateStatus === undefined && message.lastUpdateResult) {
           const targetVer = message.lastUpdateResult.targetVersion;
           const versionSatisfied =
             Boolean(targetVer) &&

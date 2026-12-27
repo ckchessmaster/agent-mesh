@@ -3,7 +3,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import type { RunnerLastUpdateResult } from '@agentmesh/shared';
+import { RunnerLastUpdateResultSchema, type RunnerLastUpdateResult } from '@agentmesh/shared';
 import { DEFAULT_WINDOWS_AUTOSTART_TASK_NAME } from '../autostart/index.js';
 
 export const UPDATE_STAGING_DIRNAME = '.update';
@@ -102,23 +102,26 @@ export async function readLastUpdateResult(
   const filePath = resolveLastUpdateResultPath(execDir);
   try {
     const raw = await fs.readFile(filePath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<RunnerLastUpdateResult>;
-    if (
-      (parsed.status === 'failed' || parsed.status === 'rolled_back') &&
-      typeof parsed.message === 'string' &&
-      parsed.message.trim().length > 0 &&
-      typeof parsed.timestamp === 'string'
-    ) {
-      return {
-        status: parsed.status,
-        ...(typeof parsed.targetVersion === 'string' && parsed.targetVersion.trim()
-          ? { targetVersion: parsed.targetVersion.trim() }
-          : {}),
-        message: parsed.message.slice(0, 1000),
-        timestamp: parsed.timestamp,
-      };
+    const unknown = JSON.parse(raw) as unknown;
+    if (typeof unknown !== 'object' || unknown === null) {
+      return null;
     }
-    return null;
+    const record = unknown as Record<string, unknown>;
+    // Normalize before validating against the same schema the server applies to
+    // `runner_hello`, so a malformed field (e.g. a non-datetime timestamp) is
+    // ignored here instead of silently breaking runner registration there.
+    const candidate = {
+      status: record.status,
+      ...(typeof record.targetVersion === 'string' && record.targetVersion.trim()
+        ? { targetVersion: record.targetVersion.trim() }
+        : {}),
+      ...(typeof record.message === 'string'
+        ? { message: record.message.trim().slice(0, 1000) }
+        : {}),
+      timestamp: record.timestamp,
+    };
+    const parsed = RunnerLastUpdateResultSchema.safeParse(candidate);
+    return parsed.success ? parsed.data : null;
   } catch {
     return null;
   }

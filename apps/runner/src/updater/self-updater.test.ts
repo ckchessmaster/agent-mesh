@@ -15,10 +15,12 @@ import {
   isStandaloneRunnerBinary,
   parseApplyUpdateArgs,
   readLastUpdateResult,
+  resolveLastUpdateResultPath,
   runApplyUpdateHelper,
   waitForHelperSpawn,
   writeLastUpdateResult,
 } from './self-updater.js';
+import { RunnerLastUpdateResultSchema } from '@agentmesh/shared';
 
 describe('runner self-updater', () => {
   const tempDirs: string[] = [];
@@ -315,5 +317,58 @@ describe('runner self-updater', () => {
 
     await clearLastUpdateResult(dir);
     expect(await readLastUpdateResult(dir)).toBeNull();
+  });
+
+  it('ignores malformed last-update-result.json fields instead of breaking runner_hello validation', async () => {
+    const dir = await makeTempDir();
+    const filePath = resolveLastUpdateResultPath(dir);
+
+    const write = async (value: unknown): Promise<void> => {
+      await fs.mkdir(path.dirname(filePath), { recursive: true });
+      await fs.writeFile(filePath, JSON.stringify(value), 'utf8');
+    };
+
+    // Malformed timestamp (fails z.string().datetime()) must be ignored, not
+    // propagated into runner_hello where the server would reject the whole message.
+    await write({
+      status: 'failed',
+      message: 'copy failed',
+      timestamp: 'not-a-datetime',
+    });
+    expect(await readLastUpdateResult(dir)).toBeNull();
+
+    // Unknown status value is ignored.
+    await write({
+      status: 'mystery',
+      message: 'copy failed',
+      timestamp: new Date().toISOString(),
+    });
+    expect(await readLastUpdateResult(dir)).toBeNull();
+
+    // Empty message is ignored.
+    await write({
+      status: 'failed',
+      message: '   ',
+      timestamp: new Date().toISOString(),
+    });
+    expect(await readLastUpdateResult(dir)).toBeNull();
+
+    // Non-object JSON is ignored.
+    await write(['failed']);
+    expect(await readLastUpdateResult(dir)).toBeNull();
+
+    // A valid record with an untrimmed targetVersion is still returned, and
+    // always satisfies the shared schema (so runner_hello validation passes).
+    await write({
+      status: 'failed',
+      targetVersion: ' 1.2.3 ',
+      message: 'x'.repeat(1500),
+      timestamp: new Date().toISOString(),
+    });
+    const result = await readLastUpdateResult(dir);
+    expect(result).not.toBeNull();
+    expect(result?.targetVersion).toBe('1.2.3');
+    expect(result?.message.length).toBe(1000);
+    expect(RunnerLastUpdateResultSchema.safeParse(result).success).toBe(true);
   });
 });
