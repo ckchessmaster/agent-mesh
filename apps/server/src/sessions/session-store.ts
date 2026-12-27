@@ -12,7 +12,7 @@ import type {
   ShipPolicy,
   ToolEvent,
 } from '@agentmesh/shared';
-import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, or } from 'drizzle-orm';
 import type { Database } from '../db/index.js';
 import { messages, sessionArtifacts, sessionPhaseEvents, sessions } from '../db/schema.js';
 import type {
@@ -563,6 +563,17 @@ export class DrizzleSessionStore implements SessionStore {
     if (sessionIds && sessionIds.length > 0) {
       conditions.push(inArray(sessionPhaseEvents.sessionId, [...sessionIds]));
     }
+    if (since) {
+      // Push window filter into SQL so Postgres never performs an unbounded
+      // full-table scan of session_phase_events. Keep currently-open rows
+      // (exited_at IS NULL) and rows that overlapped or ended after `since`.
+      conditions.push(
+        or(
+          isNull(sessionPhaseEvents.exitedAt),
+          gte(sessionPhaseEvents.exitedAt, since),
+        ),
+      );
+    }
     const rows =
       conditions.length > 0
         ? await this.db
@@ -575,22 +586,15 @@ export class DrizzleSessionStore implements SessionStore {
             .from(sessionPhaseEvents)
             .orderBy(asc(sessionPhaseEvents.enteredAt));
 
-    const sinceMs = since?.getTime();
-    return rows
-      .filter((r) => {
-        if (sinceMs === undefined) return true;
-        const endMs = r.exitedAt ? r.exitedAt.getTime() : Date.now();
-        return endMs >= sinceMs;
-      })
-      .map((r) => ({
-        id: r.id,
-        sessionId: r.sessionId,
-        phase: r.phase,
-        status: r.status,
-        enteredAt: r.enteredAt.toISOString(),
-        exitedAt: r.exitedAt ? r.exitedAt.toISOString() : null,
-        durationMs: r.durationMs ?? null,
-      }));
+    return rows.map((r) => ({
+      id: r.id,
+      sessionId: r.sessionId,
+      phase: r.phase,
+      status: r.status,
+      enteredAt: r.enteredAt.toISOString(),
+      exitedAt: r.exitedAt ? r.exitedAt.toISOString() : null,
+      durationMs: r.durationMs ?? null,
+    }));
   }
 
   async delete(id: string): Promise<boolean> {

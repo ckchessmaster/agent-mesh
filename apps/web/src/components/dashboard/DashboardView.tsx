@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BarChart3, LayoutDashboard } from 'lucide-react';
 import type { DashboardOverviewResponse, ProjectDto } from '../../api/types';
 import { DashboardAnalyticsTab } from './DashboardAnalyticsTab';
@@ -30,13 +30,12 @@ export function DashboardView({
   onOverviewLoaded,
 }: DashboardViewProps) {
   const [pulseVersion, setPulseVersion] = useState(0);
+  const onOverviewLoadedRef = useRef(onOverviewLoaded);
+  onOverviewLoadedRef.current = onOverviewLoaded;
 
-  const handleOverviewLoaded = useCallback(
-    (data: DashboardOverviewResponse) => {
-      onOverviewLoaded?.(data);
-    },
-    [onOverviewLoaded],
-  );
+  const handleOverviewLoaded = useCallback((data: DashboardOverviewResponse) => {
+    onOverviewLoadedRef.current?.(data);
+  }, []);
 
   useEffect(() => {
     setPulseVersion((v) => v + 1);

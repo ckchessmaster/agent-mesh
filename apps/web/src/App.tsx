@@ -209,6 +209,12 @@ function WorkspaceShell() {
   const [dashboardTab, setDashboardTab] = useState<DashboardTab>(initialUrl.dashboardTab);
   const [projectInitialTab, setProjectInitialTab] = useState<ProjectDashboardTab>('overview');
   const [dashboardNeedsInputCount, setDashboardNeedsInputCount] = useState(0);
+  const handleOverviewLoaded = useCallback(
+    (ov: { kpis: { needsInput: number } }) => {
+      setDashboardNeedsInputCount(ov.kpis.needsInput);
+    },
+    [],
+  );
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
@@ -1535,7 +1541,7 @@ function WorkspaceShell() {
             }}
             onOpenFleet={() => setActiveView('fleet')}
             onOpenRouting={() => setActiveView('routing')}
-            onOverviewLoaded={(ov) => setDashboardNeedsInputCount(ov.kpis.needsInput)}
+            onOverviewLoaded={handleOverviewLoaded}
           />
         ) : activeView === 'fleet' ? (
           <FleetView

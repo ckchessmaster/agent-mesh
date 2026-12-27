@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -92,24 +92,23 @@ export function DashboardOverviewTab({
   const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const onOverviewLoadedRef = useRef(onOverviewLoaded);
+  onOverviewLoadedRef.current = onOverviewLoaded;
 
-  const loadOverview = useCallback(
-    async (opts: { silent?: boolean } = {}) => {
-      if (!opts.silent) setRefreshing(true);
-      try {
-        const res = await apiClient.getDashboardOverview();
-        setData(res);
-        setError(null);
-        onOverviewLoaded?.(res);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to load dashboard overview');
-      } finally {
-        setLoading(false);
-        setRefreshing(false);
-      }
-    },
-    [onOverviewLoaded],
-  );
+  const loadOverview = useCallback(async (opts: { silent?: boolean } = {}) => {
+    if (!opts.silent) setRefreshing(true);
+    try {
+      const res = await apiClient.getDashboardOverview();
+      setData(res);
+      setError(null);
+      onOverviewLoadedRef.current?.(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load dashboard overview');
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, []);
 
   useEffect(() => {
     void loadOverview({ silent: data !== null });
@@ -160,8 +159,15 @@ export function DashboardOverviewTab({
 
     setBusyActionId(item.id);
     try {
-      if (item.kind === 'failed_session' || item.kind === 'stalled_session') {
+      if (item.kind === 'failed_session') {
         await apiClient.retryLastTurn(item.sessionId);
+        await loadOverview({ silent: true });
+      } else if (item.kind === 'stalled_session') {
+        if (item.status === 'shipping') {
+          await apiClient.retryShip(item.sessionId);
+        } else {
+          await apiClient.retryLastTurn(item.sessionId);
+        }
         await loadOverview({ silent: true });
       } else if (item.kind === 'failed_ship') {
         await apiClient.retryShip(item.sessionId);
@@ -224,9 +230,9 @@ export function DashboardOverviewTab({
       actionTone = 'bg-rose-600 text-white hover:bg-rose-500';
     } else if (item.kind === 'stalled_session') {
       badgeClass = 'border-orange-600/40 bg-orange-500/15 text-orange-700 dark:text-orange-300';
-      badgeLabel = 'Stalled';
+      badgeLabel = item.status === 'shipping' ? 'Ship Stalled' : 'Stalled';
       detail = item.errorSummary ?? `Idle ${Math.round(item.stalledMs / 60_000)}m`;
-      actionLabel = 'Retry';
+      actionLabel = item.status === 'shipping' ? 'Retry Ship' : 'Retry';
       ActionIcon = RotateCcw;
       actionTone = 'bg-orange-600 text-white hover:bg-orange-500';
     } else if (item.kind === 'failed_ship') {

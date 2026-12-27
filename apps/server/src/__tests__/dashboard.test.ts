@@ -368,4 +368,165 @@ describe('DashboardService', () => {
 
     await app.close();
   });
+
+  it('does not double-count succeeded or cancelled fallback attempts in Analytics or Pulse', async () => {
+    const f = await createFixture();
+    const now = new Date('2026-12-27T19:00:00.000Z');
+    const primary = await f.providerStore.create({
+      id: 'primary-cli',
+      name: 'Primary CLI',
+      kind: 'cli',
+      harnessType: 'copilot',
+      modelId: 'gpt-5',
+    });
+    const fallback = await f.providerStore.create({
+      id: 'fallback-local',
+      name: 'Fallback Local',
+      kind: 'strata',
+      harnessType: 'codex',
+      modelId: 'qwen-32b',
+    });
+
+    // Primary failed and triggered failover (1 real fallback trigger)
+    await f.usageStore.record({
+      providerId: primary.id,
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: '503_failover',
+      failureReason: 'timeout',
+      isFailover: true,
+      durationMs: 5000,
+      createdAt: new Date(now.getTime() - 2 * 60_000),
+    });
+    // Succeeding fallback attempt — even if tagged isFailover=true (legacy), must NOT be counted
+    await f.usageStore.record({
+      providerId: fallback.id,
+      modelId: 'qwen-32b',
+      phase: 'implement',
+      outcome: 'success',
+      isFailover: true,
+      fallbackFromProviderId: primary.id,
+      durationMs: 3000,
+      createdAt: new Date(now.getTime() - 1 * 60_000),
+    });
+
+    const analytics = await f.service.getAnalytics({ range: '7d' }, now);
+    const overview = await f.service.getOverview(now);
+
+    expect(overview.pulse7d.fallbackCount).toBe(1);
+    expect(analytics.kpis.fallbackCount).toBe(1);
+    expect(analytics.kpis.fallbackBreakdown.timeout).toBe(1);
+    expect(analytics.kpis.fallbackBreakdown.other).toBe(0);
+
+    const primaryRow = analytics.modelMatrix.find((r) => r.providerId === primary.id)!;
+    const fallbackRow = analytics.modelMatrix.find((r) => r.providerId === fallback.id)!;
+    expect(primaryRow.fallbackOutPct).toBe(100);
+    expect(fallbackRow.fallbackOutPct).toBe(0);
+  });
+
+  it('rejects retryLastTurn on a shipping session with 409 without clobbering status', async () => {
+    const f = await createFixture();
+    const session = await f.sessionStore.create({
+      title: 'Shipping session',
+      mode: 'autopilot',
+      phase: 'ship',
+      status: 'shipping',
+    });
+    await f.sessionStore.appendMessage({
+      sessionId: session.id,
+      role: 'user',
+      content: 'Ship this feature',
+    });
+
+    const { SessionOrchestrator, SessionShippingConflictError } = await import(
+      '../sessions/session-orchestrator.js'
+    );
+    const { InMemoryRoutingPolicyStore } = await import(
+      '../routing/policy-store.js'
+    );
+    const { QuotaHealthTracker } = await import('../routing/quota-health.js');
+    const { SessionEventBus } = await import('../sessions/event-bus.js');
+    const { InMemoryRepoStore } = await import('../repos/repo-service.js');
+
+    const orchestrator = new SessionOrchestrator({
+      sessionStore: f.sessionStore,
+      repoStore: new InMemoryRepoStore(encKey),
+      providerStore: f.providerStore,
+      policyStore: new InMemoryRoutingPolicyStore(),
+      usageStore: f.usageStore,
+      quotaHealth: new QuotaHealthTracker(f.providerStore),
+      runnerDispatcher: {} as never,
+      eventBus: new SessionEventBus(),
+    });
+
+    await expect(orchestrator.retryLastTurn(session.id)).rejects.toBeInstanceOf(
+      SessionShippingConflictError,
+    );
+    const after = await f.sessionStore.getById(session.id);
+    expect(after?.status).toBe('shipping');
+  });
+
+  it('pushes since filter into SQL in DrizzleSessionStore.listPhaseEvents', async () => {
+    const { DrizzleSessionStore } = await import('../sessions/session-store.js');
+    let whereCalled = false;
+    const fakeDb = {
+      select() {
+        return {
+          from() {
+            return {
+              where() {
+                whereCalled = true;
+                return {
+                  orderBy: async () => [],
+                };
+              },
+              orderBy: async () => [],
+            };
+          },
+        };
+      },
+    };
+    const store = new DrizzleSessionStore(fakeDb as never);
+    const rows = await store.listPhaseEvents(new Date('2026-12-20T00:00:00.000Z'));
+    expect(rows).toEqual([]);
+    expect(whereCalled).toBe(true);
+  });
+
+  it('touches session lastActivityAt on ShipRunner.tickRun even outside pending CI', async () => {
+    const f = await createFixture();
+    const { ShipRunner } = await import('../ship/ship-runner.js');
+    const { InMemoryRepoStore } = await import('../repos/repo-service.js');
+    const repoStore = new InMemoryRepoStore(encKey);
+    const repo = await repoStore.create({
+      slug: 'ck/demo',
+      name: 'demo',
+      cloneUrl: 'https://github.com/ck/demo.git',
+      defaultBranch: 'main',
+    });
+    const session = await f.sessionStore.create({
+      repoId: repo.id,
+      title: 'Long PR review ship',
+      mode: 'autopilot',
+      phase: 'ship',
+      status: 'shipping',
+    });
+    const shipRun = await f.shipStore.create({
+      sessionId: session.id,
+      branchName: 'agentmesh/long-ship',
+      status: 'pr_open',
+      prNumber: 42,
+    });
+    const touchSpy = vi.spyOn(f.sessionStore, 'touchLastActivity');
+    const shipRunner = new ShipRunner({
+      shipStore: f.shipStore,
+      sessionStore: f.sessionStore,
+      repoStore,
+      runnerDispatcher: {} as never,
+      sessionOrchestrator: {} as never,
+      eventBus: { publish: vi.fn() } as never,
+    });
+
+    await shipRunner.tickRun(shipRun);
+    expect(touchSpy).toHaveBeenCalledWith([session.id], expect.any(Date));
+  });
 });

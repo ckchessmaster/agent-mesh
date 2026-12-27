@@ -864,6 +864,7 @@ export class ShipRunner {
   private readonly getNow: () => Date;
   private readonly tickingRunIds = new Set<string>();
   private readonly startingSessionIds = new Set<string>();
+  private readonly lastSessionActivityTouchAt = new Map<string, number>();
   private pollTimer: NodeJS.Timeout | null = null;
   private running = false;
 
@@ -1236,6 +1237,18 @@ export class ShipRunner {
       const session = await this.deps.sessionStore.getById(current.sessionId);
       if (!session) {
         return this.failRun(current, null, `Session "${current.sessionId}" no longer exists`);
+      }
+
+      // Keep session last_activity_at fresh across every active Ship stage
+      // (pushing, pr_open, ci_running, ci_fixing, pr_reviewing, merging, releasing)
+      // so long-running ship pipelines never false-flag as stalled (>30m).
+      const nowTouchMs = this.getNow().getTime();
+      const lastTouchMs = this.lastSessionActivityTouchAt.get(session.id) ?? 0;
+      if (nowTouchMs - lastTouchMs >= 60_000) {
+        this.lastSessionActivityTouchAt.set(session.id, nowTouchMs);
+        void this.deps.sessionStore
+          .touchLastActivity([session.id], new Date(nowTouchMs))
+          .catch(() => {});
       }
 
       if (!session.repoId) {
@@ -2253,11 +2266,6 @@ export class ShipRunner {
     const detailsChanged = !arePipelineDetailsEqual(run.pipelineDetails, nextPipelineDetails);
 
     if (rollupRes.rollup === 'pending') {
-      // Keep session last_activity_at fresh while CI is actively running so long
-      // CI pipelines never false-flag as stalled (>30m) in the Dashboard queue.
-      void this.deps.sessionStore
-        .touchLastActivity([session.id], this.getNow())
-        .catch(() => {});
       if (run.ciStatus !== 'pending' || detailsChanged) {
         const updated =
           (await this.deps.shipStore.update(run.id, {

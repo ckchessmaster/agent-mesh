@@ -86,6 +86,9 @@ function classifyEffectiveFailureReason(entry: UsageLedgerEntryDto): UsageFailur
 }
 
 function isFailoverEntry(entry: UsageLedgerEntryDto): boolean {
+  if (entry.outcome === 'success' || entry.outcome === 'cancelled') {
+    return false;
+  }
   return (
     entry.isFailover ||
     entry.outcome === '429_quota' ||

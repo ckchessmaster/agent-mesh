@@ -264,6 +264,16 @@ export class NoUserMessageToRetryError extends Error {
   }
 }
 
+export class SessionShippingConflictError extends Error {
+  readonly statusCode = 409;
+  constructor(
+    message = 'Session has an active ship run; retry or cancel the ship run instead of replaying the last turn.',
+  ) {
+    super(message);
+    this.name = 'SessionShippingConflictError';
+  }
+}
+
 export class QueuedPromptNotFoundError extends Error {
   readonly statusCode = 404;
   constructor(promptId: string) {
@@ -1299,9 +1309,12 @@ export class SessionOrchestrator {
           : {};
 
     const compactRequested = input.compact === true;
+    if (existing.status === 'shipping') {
+      throw new SessionShippingConflictError();
+    }
     const isStalledOrOrphaned =
       !this.activeRuns.has(sessionId) &&
-      (existing.status === 'running' || existing.status === 'queued' || existing.status === 'shipping');
+      (existing.status === 'running' || existing.status === 'queued');
     const updated =
       (await this.deps.sessionStore.update(sessionId, {
         routingOverride: nextOverride,
@@ -2904,7 +2917,7 @@ export class SessionOrchestrator {
           durationMs: result.durationMs,
           outcome: 'cancelled',
           failureReason: null,
-          isFailover: failoverAttempt > 0,
+          isFailover: false,
           fallbackFromProviderId: lastAttemptProvider?.id ?? null,
           runnerId: runnerLease?.runnerId ?? null,
           createdAt: this.getNow(),
@@ -2997,7 +3010,7 @@ export class SessionOrchestrator {
           durationMs: result.durationMs,
           outcome: 'success',
           failureReason: null,
-          isFailover: failoverAttempt > 0,
+          isFailover: false,
           fallbackFromProviderId: lastAttemptProvider?.id ?? null,
           runnerId: runnerLease?.runnerId ?? null,
           createdAt: completedAt,
@@ -3224,7 +3237,7 @@ export class SessionOrchestrator {
         durationMs: result.durationMs,
         outcome: recorded.outcome,
         failureReason: classifyUsageFailureReason(failureInput),
-        isFailover: recorded.failoverEligible || failoverAttempt > 0,
+        isFailover: recorded.failoverEligible,
         fallbackFromProviderId: lastAttemptProvider?.id ?? null,
         runnerId: runnerLease?.runnerId ?? null,
         createdAt: failureTime,
