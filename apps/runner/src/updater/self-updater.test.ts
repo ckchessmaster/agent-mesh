@@ -50,10 +50,10 @@ describe('runner self-updater', () => {
       ),
     ).toBe(true);
     expect(buildStagedBinaryPath('C:\\Runner\\agentmesh-runner-win32-x64.exe')).toBe(
-      'C:\\Runner\\agentmesh-runner-win32-x64.new.exe',
+      'C:\\Runner\\.update\\agentmesh-runner-win32-x64.new.exe',
     );
     expect(buildStagedBinaryPath('/usr/local/bin/agentmesh-runner')).toBe(
-      '/usr/local/bin/agentmesh-runner.new',
+      '/usr/local/bin/.update/agentmesh-runner.new',
     );
     expect(isAllowedUpdateUrl('http://github.com/foo/bar.exe')).toBe(false);
     expect(isAllowedUpdateUrl('https://evil.example.com/bar.exe')).toBe(false);
@@ -243,6 +243,7 @@ describe('runner self-updater', () => {
       sleep: async (ms) => {
         sleepCalls.push(ms);
       },
+      initialDelayMs: 0,
       maxRetries: 4,
       retryDelayMs: 10,
       unlinkImpl: async (target) => {

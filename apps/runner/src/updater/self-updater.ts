@@ -64,10 +64,11 @@ export const DEFAULT_ALLOWED_UPDATE_HOSTS = [
  * exposing `.new.exe` alongside the main executable.
  */
 export function buildStagedBinaryPath(execPath: string): string {
-  const dir = path.dirname(execPath);
-  const base = path.basename(execPath);
+  const pathImpl = /^[a-zA-Z]:[\\/]|\\/.test(execPath) ? path.win32 : path;
+  const dir = pathImpl.dirname(execPath);
+  const base = pathImpl.basename(execPath);
   const stagedName = /\.exe$/i.test(base) ? `${base.slice(0, -4)}.new.exe` : `${base}.new`;
-  return path.join(dir, UPDATE_STAGING_DIRNAME, stagedName);
+  return pathImpl.join(dir, UPDATE_STAGING_DIRNAME, stagedName);
 }
 
 /**
@@ -319,13 +320,16 @@ export async function waitForHelperSpawn(
   child: ChildProcess,
   timeoutMs = 5_000,
 ): Promise<void> {
+  if (typeof child?.once !== 'function') {
+    return;
+  }
   return new Promise<void>((resolve, reject) => {
     let settled = false;
     const cleanup = () => {
       clearTimeout(timer);
-      child.off('spawn', onSpawn);
-      child.off('error', onError);
-      child.off('exit', onExit);
+      child.off?.('spawn', onSpawn);
+      child.off?.('error', onError);
+      child.off?.('exit', onExit);
     };
     const onSpawn = () => {
       if (settled) return;
