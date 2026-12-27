@@ -29,7 +29,7 @@ export const StartShipBodySchema = z
     autoFixCi: z.boolean().optional(),
     maxCiFixAttempts: z.number().int().min(0).max(10).optional(),
     enablePrReview: z.boolean().optional(),
-    maxReviewFixAttempts: z.number().int().min(0).max(5).optional(),
+    maxReviewFixAttempts: z.number().int().min(0).max(10).optional(),
     squashMerge: z.boolean().optional(),
     deleteBranchOnMerge: z.boolean().optional(),
     releaseBump: ReleaseBumpSchema.optional(),
@@ -90,11 +90,15 @@ export function registerShipRoutes(app: FastifyInstance, deps: ShipRoutesDeps): 
   });
 
   app.get<{ Params: { id: string } }>('/api/sessions/:id/ship', async (request) => {
-    const runs = await deps.shipStore.listBySession(request.params.id);
+    const [runs, effectivePolicy] = await Promise.all([
+      deps.shipStore.listBySession(request.params.id),
+      deps.shipRunner.getEffectiveRetryLimits(request.params.id),
+    ]);
     return {
       shipRun: runs[0] ?? null,
       runs,
       history: runs,
+      effectivePolicy,
     };
   });
 

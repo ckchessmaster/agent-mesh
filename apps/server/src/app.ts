@@ -748,6 +748,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       eventBus: sessionEventBus,
       webPushService,
       pollIntervalMs: settingsValues.shipPollIntervalMs,
+      maxCiFixAttempts: settingsValues.shipMaxCiFixAttempts,
+      maxReviewFixAttempts: settingsValues.shipMaxReviewFixAttempts,
       maxBranchUpdateAttempts: settingsValues.shipMaxBranchUpdateAttempts,
       maxMergeDeferralMs: settingsValues.shipMaxMergeDeferralMs,
       onPrMerged: (session) => {
@@ -902,12 +904,16 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     if (
       anyChanged(
         'shipPollIntervalMs',
+        'shipMaxCiFixAttempts',
+        'shipMaxReviewFixAttempts',
         'shipMaxBranchUpdateAttempts',
         'shipMaxMergeDeferralMs',
       )
     ) {
       shipRunner.updateRuntimeConfig({
         pollIntervalMs: next.shipPollIntervalMs,
+        maxCiFixAttempts: next.shipMaxCiFixAttempts,
+        maxReviewFixAttempts: next.shipMaxReviewFixAttempts,
         maxBranchUpdateAttempts: next.shipMaxBranchUpdateAttempts,
         maxMergeDeferralMs: next.shipMaxMergeDeferralMs,
       });

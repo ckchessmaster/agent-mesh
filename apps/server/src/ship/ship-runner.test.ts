@@ -3,6 +3,7 @@ import type { RunnerTurnEvent } from '@agentmesh/shared';
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import webpush from 'web-push';
+import { ZodError } from 'zod';
 import {
   InMemoryPushSubscriptionStore,
   WebPushService,
@@ -104,6 +105,8 @@ async function createTestHarness(options?: {
   releaseLookupRetryDelayMs?: number;
   maxBranchUpdateAttempts?: number;
   maxMergeDeferralMs?: number;
+  maxCiFixAttempts?: number;
+  maxReviewFixAttempts?: number;
   branchUpdatePropagationGraceMs?: number;
   onPrMerged?: (session: { id: string }, run: { id: string; mergedAt: string | null }) => Promise<void> | void;
 }): Promise<HarnessContext> {
@@ -386,6 +389,12 @@ async function createTestHarness(options?: {
       : {}),
     ...(options?.maxMergeDeferralMs !== undefined
       ? { maxMergeDeferralMs: options.maxMergeDeferralMs }
+      : {}),
+    ...(options?.maxCiFixAttempts !== undefined
+      ? { maxCiFixAttempts: options.maxCiFixAttempts }
+      : {}),
+    ...(options?.maxReviewFixAttempts !== undefined
+      ? { maxReviewFixAttempts: options.maxReviewFixAttempts }
       : {}),
     ...(options?.branchUpdatePropagationGraceMs !== undefined
       ? { branchUpdatePropagationGraceMs: options.branchUpdatePropagationGraceMs }
@@ -2803,5 +2812,215 @@ describe('ShipRunner durable state machine', () => {
     expect(releasing2.status).toBe('releasing');
     expect(releasing2.mergedAt).toBeTruthy();
     expect(relCalls).toEqual([h2.sessionId]);
+  });
+
+  it('applies global runtime retry defaults live to the CI fix loop (including 0 disabling auto-fix)', async () => {
+    const h = await createTestHarness({ maxCiFixAttempts: 5, maxReviewFixAttempts: 4 });
+    expect(h.shipRunner.getRuntimeConfig()).toMatchObject({
+      maxCiFixAttempts: 5,
+      maxReviewFixAttempts: 4,
+    });
+
+    h.githubMock.getCheckRunsRollup.mockResolvedValue({
+      rollup: 'failure',
+      checks: [
+        {
+          name: 'build',
+          status: 'completed',
+          conclusion: 'failure',
+          detailsUrl: null,
+          jobId: 777,
+        },
+      ],
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'auto_merge' });
+    // CI fails -> fix attempt 1 of the global default 5 (not the old default 3)
+    const fixing = await h.shipRunner.tickRun(started);
+    expect(fixing.status).toBe('ci_fixing');
+    expect(fixing.ciFixAttempts).toBe(1);
+    await h.orchestrator.waitForSessionIdle(h.sessionId);
+    expect(h.dispatchedTurns.at(-1)?.prompt).toContain('fix attempt 1/5');
+
+    const rewatching = await h.shipRunner.tickRun(fixing);
+    expect(rewatching.status).toBe('ci_running');
+
+    // Live update: lowering the global limit to 0 disables auto-fixing on the next failure
+    h.shipRunner.updateRuntimeConfig({ maxCiFixAttempts: 0 });
+    expect(h.shipRunner.getRuntimeConfig().maxCiFixAttempts).toBe(0);
+    const failed = await h.shipRunner.tickRun(rewatching);
+    expect(failed.status).toBe('failed');
+    expect(failed.lastError).toContain('exhausting 0 automated fix attempt');
+  });
+
+  it('uses the global runtime review-fix default and honors explicit session overrides', async () => {
+    const h = await createTestHarness({ maxCiFixAttempts: 5, maxReviewFixAttempts: 4 });
+    // No explicit retry counts on the session policy -> global defaults apply
+    await h.sessionStore.update(h.sessionId, { shipPolicy: { enablePrReview: true } });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'auto_merge' });
+    const reviewing = await h.shipRunner.tickRun(started);
+    const dispatched = await h.shipRunner.tickRun(reviewing);
+    const reviewSession = await h.sessionStore.getById(dispatched.reviewSessionId!);
+    await h.orchestrator.waitForSessionIdle(reviewSession!.id);
+    await h.sessionStore.appendMessage({
+      sessionId: reviewSession!.id,
+      role: 'assistant',
+      content:
+        '```json\n{"verdict":"request_changes","summary":"Nope","blockingIssues":["bug one"]}\n```',
+    });
+
+    const fixing = await h.shipRunner.tickRun(dispatched);
+    expect(fixing.status).toBe('pr_review_fixing');
+    expect(fixing.reviewFixAttempts).toBe(1);
+    expect(fixing.lastError).toContain('dispatching fix attempt 1/4');
+    await h.orchestrator.waitForSessionIdle(h.sessionId);
+    expect(h.dispatchedTurns.at(-1)?.prompt).toContain('fix attempt 1/4');
+  });
+
+  it('session shipPolicy retry overrides beat global runtime defaults', async () => {
+    const h = await createTestHarness({ maxCiFixAttempts: 5, maxReviewFixAttempts: 4 });
+    await h.sessionStore.update(h.sessionId, {
+      shipPolicy: { enablePrReview: true, maxReviewFixAttempts: 0 },
+    });
+    expect(await h.shipRunner.getEffectiveRetryLimits(h.sessionId)).toEqual({
+      maxCiFixAttempts: 5,
+      maxReviewFixAttempts: 0,
+    });
+
+    const started = await h.shipRunner.startShip(h.sessionId, { mode: 'auto_merge' });
+    const reviewing = await h.shipRunner.tickRun(started);
+    const dispatched = await h.shipRunner.tickRun(reviewing);
+    const reviewSession = await h.sessionStore.getById(dispatched.reviewSessionId!);
+    await h.orchestrator.waitForSessionIdle(reviewSession!.id);
+    await h.sessionStore.appendMessage({
+      sessionId: reviewSession!.id,
+      role: 'assistant',
+      content:
+        '```json\n{"verdict":"request_changes","summary":"Nope","blockingIssues":["bug one"]}\n```',
+    });
+
+    // Explicit session override (0) beats the global default (4): fail immediately
+    const failed = await h.shipRunner.tickRun(dispatched);
+    expect(failed.status).toBe('failed');
+    expect(failed.lastError).toContain('exhausting 0 automated fix attempt');
+  });
+
+  it('per-request startShip overrides beat global runtime defaults', async () => {
+    const h = await createTestHarness({ maxCiFixAttempts: 5 });
+
+    h.githubMock.getCheckRunsRollup.mockResolvedValue({
+      rollup: 'failure',
+      checks: [
+        {
+          name: 'build',
+          status: 'completed',
+          conclusion: 'failure',
+          detailsUrl: null,
+          jobId: 777,
+        },
+      ],
+    });
+
+    // Request override (1) wins over the global default (5)
+    const started = await h.shipRunner.startShip(h.sessionId, {
+      mode: 'auto_merge',
+      maxCiFixAttempts: 1,
+    });
+    const fixing = await h.shipRunner.tickRun(started);
+    expect(fixing.status).toBe('ci_fixing');
+    await h.orchestrator.waitForSessionIdle(h.sessionId);
+    expect(h.dispatchedTurns.at(-1)?.prompt).toContain('fix attempt 1/1');
+
+    const rewatching = await h.shipRunner.tickRun(fixing);
+    const failed = await h.shipRunner.tickRun(rewatching);
+    expect(failed.status).toBe('failed');
+    expect(failed.lastError).toContain('exhausting 1 automated fix attempt');
+  });
+
+  it('startShip does not freeze defaulted retry counts onto session.shipPolicy', async () => {
+    const h = await createTestHarness({ maxCiFixAttempts: 5, maxReviewFixAttempts: 4 });
+    await h.shipRunner.startShip(h.sessionId, { mode: 'auto_merge' });
+
+    const session = await h.sessionStore.getById(h.sessionId);
+    expect(session?.shipPolicy?.mode).toBe('auto_merge');
+    expect(session?.shipPolicy?.maxCiFixAttempts).toBeUndefined();
+    expect(session?.shipPolicy?.maxReviewFixAttempts).toBeUndefined();
+
+    // Explicit request overrides are still persisted explicitly
+    const h2 = await createTestHarness();
+    await h2.shipRunner.startShip(h2.sessionId, {
+      mode: 'auto_merge',
+      maxCiFixAttempts: 2,
+      maxReviewFixAttempts: 3,
+    });
+    const session2 = await h2.sessionStore.getById(h2.sessionId);
+    expect(session2?.shipPolicy?.maxCiFixAttempts).toBe(2);
+    expect(session2?.shipPolicy?.maxReviewFixAttempts).toBe(3);
+  });
+
+  it('POST /api/sessions/:id/ship accepts maxReviewFixAttempts up to 10 and rejects above', async () => {
+    const h = await createTestHarness();
+    const app = Fastify();
+    // Mirror the control plane's Zod -> 400 mapping for route-level validation.
+    app.setErrorHandler((err, _request, reply) => {
+      if (err instanceof ZodError) {
+        return reply.code(400).send({ error: 'validation_error', message: 'Request validation failed' });
+      }
+      return reply.code(500).send({ error: 'internal_error', message: String(err) });
+    });
+    registerShipRoutes(app, { shipRunner: h.shipRunner, shipStore: h.shipStore });
+
+    const okRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${h.sessionId}/ship`,
+      payload: { mode: 'auto_merge', maxReviewFixAttempts: 10 },
+    });
+    expect(okRes.statusCode).toBe(201);
+
+    const badRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${h.sessionId}/ship`,
+      payload: { mode: 'auto_merge', maxReviewFixAttempts: 11 },
+    });
+    expect(badRes.statusCode).toBe(400);
+    await app.close();
+  });
+
+  it('GET /api/sessions/:id/ship returns effectivePolicy from live defaults and session overrides', async () => {
+    const h = await createTestHarness({ maxCiFixAttempts: 6, maxReviewFixAttempts: 5 });
+    const app = Fastify();
+    registerShipRoutes(app, { shipRunner: h.shipRunner, shipStore: h.shipStore });
+
+    const baseline = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${h.sessionId}/ship`,
+    });
+    expect(baseline.statusCode).toBe(200);
+    expect(baseline.json().effectivePolicy).toEqual({
+      maxCiFixAttempts: 6,
+      maxReviewFixAttempts: 5,
+    });
+
+    await h.sessionStore.update(h.sessionId, {
+      shipPolicy: { enablePrReview: false, maxReviewFixAttempts: 1 },
+    });
+    const overridden = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${h.sessionId}/ship`,
+    });
+    expect(overridden.json().effectivePolicy).toEqual({
+      maxCiFixAttempts: 6,
+      maxReviewFixAttempts: 1,
+    });
+
+    // Unknown sessions fall back to the global runtime defaults
+    const unknown = await app.inject({ method: 'GET', url: '/api/sessions/nope/ship' });
+    expect(unknown.statusCode).toBe(200);
+    expect(unknown.json().effectivePolicy).toEqual({
+      maxCiFixAttempts: 6,
+      maxReviewFixAttempts: 5,
+    });
+    await app.close();
   });
 });

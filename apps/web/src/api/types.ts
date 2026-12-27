@@ -1176,6 +1176,8 @@ export interface ShipRunDto {
 export interface ShipStatusResponse {
   shipRun: ShipRunDto | null;
   history: ShipRunDto[];
+  /** Effective retry limits resolved server-side (session override -> global settings -> defaults). */
+  effectivePolicy?: Pick<ShipPolicy, 'maxCiFixAttempts' | 'maxReviewFixAttempts'>;
 }
 
 export interface StartShipInput {

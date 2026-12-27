@@ -471,7 +471,7 @@ export const ShipPolicySchema = z.object({
   /** Run an attached read-only PR review session after CI passes. */
   enablePrReview: z.boolean().default(true),
   /** Automated fix attempts on the main session when PR review requests changes. */
-  maxReviewFixAttempts: z.number().int().min(0).max(5).default(2),
+  maxReviewFixAttempts: z.number().int().min(0).max(10).default(2),
   squashMerge: z.boolean().default(true),
   deleteBranchOnMerge: z.boolean().default(true),
   releaseBump: ReleaseBumpSchema.default('patch'),
