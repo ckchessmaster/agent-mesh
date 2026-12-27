@@ -54,6 +54,30 @@ describe('ship status state merging (App.tsx)', () => {
     expect(next.effectivePolicy).toBeUndefined();
     expect(next.shipRun?.status).toBe('pr_review_fixing');
     expect(next.history).toEqual([]);
+    expect(next.shipRun?.reviewFixAttempts).toBe(0);
+  });
+
+  it('applyShipUpdatedEvent carries reviewFixAttempts across SSE updates without resetting to 0', () => {
+    const prev: ShipStatusResponse = {
+      shipRun: sampleRun({ status: 'pr_reviewing', reviewFixAttempts: 1 }),
+      history: [],
+      effectivePolicy: { maxCiFixAttempts: 5, maxReviewFixAttempts: 4 },
+    };
+
+    // Event carries the incremented counter -> updated live
+    const fixing = applyShipUpdatedEvent(
+      prev,
+      shipEvent({ status: 'pr_review_fixing', reviewFixAttempts: 2 }),
+    );
+    expect(fixing.shipRun?.status).toBe('pr_review_fixing');
+    expect(fixing.shipRun?.reviewFixAttempts).toBe(2);
+
+    // Subsequent event omits reviewFixAttempts -> preserve the prior numerator
+    const subsequent = applyShipUpdatedEvent(
+      fixing,
+      shipEvent({ status: 'ci_running', ciStatus: 'pending' }),
+    );
+    expect(subsequent.shipRun?.reviewFixAttempts).toBe(2);
   });
 
   it('withUpdatedShipRun preserves effectivePolicy and dedupes history (start/retry/skip mutations)', () => {

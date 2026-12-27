@@ -95,6 +95,7 @@ describe('Postgres SQL migration runner', () => {
       '0035_mcp_oauth_clients.sql',
       '0036_delegated_mcp.sql',
       '0037_system_settings.sql',
+      '0038_unfreeze_default_ship_retry_limits.sql',
     ]);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "mcp_oauth_clients"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "mcp_keys"'))).toBe(true);
@@ -106,6 +107,12 @@ describe('Postgres SQL migration runner', () => {
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "required_runner_labels"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "gpu_inference"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "system_settings"'))).toBe(true);
+    expect(
+      fake.executedSql.some((q) => q.includes(`SET "ship_policy" = "ship_policy" - 'maxCiFixAttempts'`)),
+    ).toBe(true);
+    expect(
+      fake.executedSql.some((q) => q.includes(`SET "ship_policy" = "ship_policy" - 'maxReviewFixAttempts'`)),
+    ).toBe(true);
     expect(fake.isReleased()).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('pg_advisory_lock'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS repos'))).toBe(true);
@@ -273,6 +280,7 @@ describe('Postgres SQL migration runner', () => {
       '0035_mcp_oauth_clients.sql',
       '0036_delegated_mcp.sql',
       '0037_system_settings.sql',
+      '0038_unfreeze_default_ship_retry_limits.sql',
     ]);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "mcp_oauth_clients"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('CREATE TABLE IF NOT EXISTS "mcp_keys"'))).toBe(true);
@@ -365,5 +373,17 @@ describe('Postgres SQL migration runner', () => {
     expect(systemSettingsDdl).toContain('CREATE TABLE IF NOT EXISTS "system_settings"');
     expect(systemSettingsDdl).toContain('"overrides" jsonb NOT NULL DEFAULT');
     expect(systemSettingsDdl).toContain('"updated_by" text');
+
+    const unfreezeMigrationPath = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      '../../drizzle/0038_unfreeze_default_ship_retry_limits.sql',
+    );
+    const unfreezeDdl = await readFile(unfreezeMigrationPath, 'utf8');
+    expect(unfreezeDdl).toContain(`UPDATE "sessions"`);
+    expect(unfreezeDdl).toContain(`SET "ship_policy" = "ship_policy" - 'maxCiFixAttempts'`);
+    expect(unfreezeDdl).toContain(`SET "ship_policy" = "ship_policy" - 'maxReviewFixAttempts'`);
+    expect(unfreezeDdl).toContain(`jsonb_typeof("ship_policy") = 'object'`);
+    expect(unfreezeDdl).toContain(`"ship_policy"->'maxCiFixAttempts' = '3'::jsonb`);
+    expect(unfreezeDdl).toContain(`"ship_policy"->'maxReviewFixAttempts' = '2'::jsonb`);
   });
 });

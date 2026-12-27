@@ -1116,6 +1116,17 @@ export class SessionOrchestrator {
     ]);
 
     const title = input.title?.trim() || `${parent.title} (Follow-up)`;
+    // Strip defaulted retry limits so forked sessions inherit global Settings
+    // instead of freezing the parent's stored counts (legacy pre-v3.29.3 rows
+    // persisted full effective policies with hardcoded maxCiFixAttempts/maxReviewFixAttempts).
+    const inheritedShipPolicy: Partial<ShipPolicy> | null = parent.shipPolicy
+      ? (() => {
+          const next: Partial<ShipPolicy> = { ...parent.shipPolicy };
+          delete next.maxCiFixAttempts;
+          delete next.maxReviewFixAttempts;
+          return Object.keys(next).length > 0 ? next : null;
+        })()
+      : null;
     const created = await this.createSession({
       projectId: parent.projectId,
       repoId: parent.repoId,
@@ -1128,7 +1139,7 @@ export class SessionOrchestrator {
       computerUse: parent.computerUse,
       memoryEnabled: parent.memoryEnabled,
       requiredLabels: parent.requiredLabels,
-      shipPolicy: parent.shipPolicy,
+      shipPolicy: inheritedShipPolicy,
       projectContextSelection: parent.projectContextSelection,
     });
 

@@ -1874,6 +1874,50 @@ describe('Visual benchmark presets, artifact extractor, and capture RPC schemas'
     }
   });
 
+  it('validates reviewFixAttempts on ship_updated events and rejects negative values', () => {
+    const event = RunnerTurnEventSchema.parse({
+      type: 'ship_updated',
+      sessionId: 'sess-1',
+      turnId: 'ship-1',
+      timestamp: '2026-12-11T03:05:10.000Z',
+      shipRunId: 'run-1',
+      status: 'pr_review_fixing',
+      ciFixAttempts: 1,
+      reviewFixAttempts: 2,
+      message: 'PR review requested changes; dispatching fix attempt 2/4',
+    });
+
+    expect(event.type).toBe('ship_updated');
+    if (event.type === 'ship_updated') {
+      expect(event.reviewFixAttempts).toBe(2);
+      expect(event.ciFixAttempts).toBe(1);
+    }
+
+    const omitted = RunnerTurnEventSchema.parse({
+      type: 'ship_updated',
+      sessionId: 'sess-1',
+      turnId: 'ship-1',
+      timestamp: '2026-12-11T03:05:10.000Z',
+      shipRunId: 'run-1',
+      status: 'pr_review_fixing',
+    });
+    if (omitted.type === 'ship_updated') {
+      expect(omitted.reviewFixAttempts).toBeUndefined();
+    }
+
+    expect(() =>
+      RunnerTurnEventSchema.parse({
+        type: 'ship_updated',
+        sessionId: 'sess-1',
+        turnId: 'ship-1',
+        timestamp: '2026-12-11T03:05:10.000Z',
+        shipRunId: 'run-1',
+        status: 'pr_review_fixing',
+        reviewFixAttempts: -1,
+      }),
+    ).toThrow();
+  });
+
   it('validates AuthVault schemas, path traversal protection, and runner auth sync RPCs', () => {
     const now = new Date().toISOString();
 
