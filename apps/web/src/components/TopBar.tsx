@@ -9,6 +9,7 @@ import {
   Clock,
   FolderGit2,
   GitBranch,
+  LayoutDashboard,
   Loader2,
   Menu,
   Moon,
@@ -28,6 +29,7 @@ import { isActiveShipRunStatus, summarizeShipStage } from '../utils/ship';
 import { ProjectIcon } from './ProjectIcon';
 
 export type WorkspaceView =
+  | 'dashboard'
   | 'chat'
   | 'project'
   | 'repos'
@@ -118,7 +120,9 @@ export function TopBar({
     streamConnection === 'connected' || (activeView !== 'chat' && serverHealthy);
 
   const headerTitle =
-    activeView === 'benchmarks'
+    activeView === 'dashboard'
+      ? 'Dashboard'
+      : activeView === 'benchmarks'
       ? 'Benchmarks'
       : activeView === 'fleet'
         ? 'Fleet & Strata'
@@ -256,6 +260,21 @@ export function TopBar({
                 );
               })}
             </div>
+
+            {/* Dashboard Toggle */}
+            <button
+              type="button"
+              onClick={() => onChangeView('dashboard')}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
+                activeView === 'dashboard'
+                  ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+              title="Dashboard"
+            >
+              <LayoutDashboard className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Dashboard</span>
+            </button>
 
             {/* Skills Viewer Toggle */}
             <button
