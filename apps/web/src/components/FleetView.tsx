@@ -33,6 +33,7 @@ export interface FleetViewProps {
     maxConcurrentTurns: number | null,
   ) => Promise<void>;
   onTriggerRunnerUpdate?: (runnerId: string, opts?: TriggerRunnerUpdateInput) => Promise<void>;
+  onDismissRunnerUpdate?: (runnerId: string) => Promise<void>;
   onControlRunnerStrata?: (runnerId: string, input: StrataControlInput) => Promise<void>;
   onUpdateRunnerStrataConfig?: (
     runnerId: string,
@@ -250,6 +251,7 @@ export function FleetView({
   latestRunnerRelease,
   onUpdateRunnerConcurrency,
   onTriggerRunnerUpdate,
+  onDismissRunnerUpdate,
   onControlRunnerStrata,
   onUpdateRunnerStrataConfig,
   onRefreshRunners,
@@ -367,6 +369,7 @@ export function FleetView({
         latestRelease={latestRunnerRelease}
         onUpdateConcurrency={onUpdateRunnerConcurrency}
         onTriggerRunnerUpdate={onTriggerRunnerUpdate}
+        onDismissRunnerUpdate={onDismissRunnerUpdate}
         onRefresh={onRefreshRunners}
         onClearMemory={onClearRunnerMemory}
         onSyncRunnerHarnesses={onSyncRunnerHarnesses}

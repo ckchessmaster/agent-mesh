@@ -4,10 +4,10 @@ import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { RunnerLastUpdateResult } from '@agentmesh/shared';
+import { DEFAULT_WINDOWS_AUTOSTART_TASK_NAME } from '../autostart/index.js';
 
 export const UPDATE_STAGING_DIRNAME = '.update';
 export const LAST_UPDATE_RESULT_FILENAME = 'last-update-result.json';
-export const DEFAULT_WINDOWS_AUTOSTART_TASK_NAME = 'AgentMeshLocalRunner';
 
 declare const __AGENTMESH_STANDALONE_BINARY__: boolean | undefined;
 

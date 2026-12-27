@@ -1394,8 +1394,8 @@ export class ApiClient {
     );
   }
 
-  dismissRunnerUpdateStatus(runnerId: string): Promise<{ runner: RunnerInfo }> {
-    return this.request<{ runner: RunnerInfo }>(
+  dismissRunnerUpdateStatus(runnerId: string): Promise<{ runner: RunnerDto }> {
+    return this.request<{ runner: RunnerDto }>(
       `/api/runners/${encodeURIComponent(runnerId)}/update/dismiss`,
       {
         method: 'POST',
