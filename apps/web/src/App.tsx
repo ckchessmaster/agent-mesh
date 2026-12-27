@@ -4,6 +4,7 @@ import {
   type Attachment,
   type ProjectContextSelection,
   type RoutingTier,
+  type RunnerTurnEvent,
   type SessionContextUsage,
   type SessionMode,
   type ShipPolicyMode,
@@ -28,6 +29,7 @@ import type {
   RetryShipInput,
   SessionArtifactDto,
   SessionDto,
+  ShipRunDto,
   ShipStatusResponse,
   SkillInfo,
   StartShipInput,
@@ -106,6 +108,57 @@ export function providerToFallbackStatus(provider: ProviderAccountDto): Provider
     },
     openRouterBalance: null,
     providerQuota: null,
+  };
+}
+
+/**
+ * Rebuilds ship status state from a live `ship_updated` SSE event. The
+ * server-resolved `effectivePolicy` (global retry limits from GET /ship) is
+ * preserved so in-progress transitions never drop it and fall back to the
+ * hardcoded SideDrawer defaults.
+ */
+export function applyShipUpdatedEvent(
+  prev: ShipStatusResponse | null,
+  ev: Extract<RunnerTurnEvent, { type: 'ship_updated' }>,
+): ShipStatusResponse {
+  const baseRun = prev?.shipRun;
+  const nextRun = {
+    id: ev.shipRunId,
+    sessionId: ev.sessionId,
+    branchName: baseRun?.branchName ?? '',
+    status: ev.status,
+    prNumber: ev.prNumber ?? baseRun?.prNumber ?? null,
+    prUrl: ev.prUrl ?? baseRun?.prUrl ?? null,
+    ciStatus: ev.ciStatus ?? baseRun?.ciStatus ?? 'unknown',
+    ciFixAttempts: ev.ciFixAttempts ?? baseRun?.ciFixAttempts ?? 0,
+    releaseTag: ev.releaseTag ?? baseRun?.releaseTag ?? null,
+    releaseUrl: ev.releaseUrl ?? baseRun?.releaseUrl ?? null,
+    pipelineDetails:
+      ev.pipelineDetails !== undefined ? ev.pipelineDetails : (baseRun?.pipelineDetails ?? null),
+    lastError: ev.error ?? null,
+    mergedAt: baseRun?.mergedAt ?? null,
+    updatedAt: ev.timestamp,
+  };
+  return {
+    shipRun: nextRun,
+    history: prev?.history ?? [],
+    effectivePolicy: prev?.effectivePolicy,
+  };
+}
+
+/**
+ * Splices a freshly returned ship run into ship status state (start / retry /
+ * skip-review mutations), deduplicating history and preserving the
+ * server-resolved `effectivePolicy` so retry limits stay live.
+ */
+export function withUpdatedShipRun(
+  prev: ShipStatusResponse | null,
+  run: ShipRunDto,
+): ShipStatusResponse {
+  return {
+    shipRun: run,
+    history: [run, ...(prev?.history.filter((h) => h.id !== run.id) ?? [])],
+    effectivePolicy: prev?.effectivePolicy,
   };
 }
 
@@ -845,32 +898,7 @@ function WorkspaceShell() {
       });
     },
     onShipUpdated: (ev) => {
-      setShipStatus((prev) => {
-        const baseRun = prev?.shipRun;
-        const nextRun = {
-          id: ev.shipRunId,
-          sessionId: ev.sessionId,
-          branchName: baseRun?.branchName ?? '',
-          status: ev.status,
-          prNumber: ev.prNumber ?? baseRun?.prNumber ?? null,
-          prUrl: ev.prUrl ?? baseRun?.prUrl ?? null,
-          ciStatus: ev.ciStatus ?? baseRun?.ciStatus ?? 'unknown',
-          ciFixAttempts: ev.ciFixAttempts ?? baseRun?.ciFixAttempts ?? 0,
-          releaseTag: ev.releaseTag ?? baseRun?.releaseTag ?? null,
-          releaseUrl: ev.releaseUrl ?? baseRun?.releaseUrl ?? null,
-          pipelineDetails:
-            ev.pipelineDetails !== undefined
-              ? ev.pipelineDetails
-              : (baseRun?.pipelineDetails ?? null),
-          lastError: ev.error ?? null,
-          mergedAt: baseRun?.mergedAt ?? null,
-          updatedAt: ev.timestamp,
-        };
-        return {
-          shipRun: nextRun,
-          history: prev?.history ?? [],
-        };
-      });
+      setShipStatus((prev) => applyShipUpdatedEvent(prev, ev));
       if (activeSessionId && ev.sessionId === activeSessionId) {
         // Apply SSE payload directly for in-progress transitions; only refetch full ship
         // history & session detail on terminal / release transitions.
@@ -1292,10 +1320,7 @@ function WorkspaceShell() {
     setShipError(null);
     try {
       const run = await apiClient.startShip(activeSession.id, input);
-      setShipStatus((prev) => ({
-        shipRun: run,
-        history: [run, ...(prev?.history.filter((h) => h.id !== run.id) ?? [])],
-      }));
+      setShipStatus((prev) => withUpdatedShipRun(prev, run));
     } catch (err) {
       setShipError(err instanceof Error ? err.message : 'Failed to start ship loop');
     }
@@ -1316,10 +1341,7 @@ function WorkspaceShell() {
     setShipError(null);
     try {
       const run = await apiClient.retryShip(activeSession.id, input);
-      setShipStatus((prev) => ({
-        shipRun: run,
-        history: [run, ...(prev?.history.filter((h) => h.id !== run.id) ?? [])],
-      }));
+      setShipStatus((prev) => withUpdatedShipRun(prev, run));
     } catch (err) {
       setShipError(err instanceof Error ? err.message : 'Failed to retry ship');
     }
@@ -1330,10 +1352,7 @@ function WorkspaceShell() {
     setShipError(null);
     try {
       const run = await apiClient.skipShipReview(activeSession.id);
-      setShipStatus((prev) => ({
-        shipRun: run,
-        history: [run, ...(prev?.history.filter((h) => h.id !== run.id) ?? [])],
-      }));
+      setShipStatus((prev) => withUpdatedShipRun(prev, run));
     } catch (err) {
       setShipError(err instanceof Error ? err.message : 'Failed to skip PR review');
     }
