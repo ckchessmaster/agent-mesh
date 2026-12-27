@@ -955,13 +955,13 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   if (deps.startShipPoller ?? config.nodeEnv !== 'test') {
     await sessionOrchestrator.reconcileOrphanedSessions();
     shipRunner.start();
-    securityService.startWeeklyScheduler(settingsValues.securityAuditIntervalMs);
+    securityService.startScheduler(settingsValues.securityAuditIntervalMs);
   }
 
   app.addHook('onClose', async () => {
     systemSettingsService.stop();
     shipRunner.stop();
-    securityService.stopWeeklyScheduler();
+    securityService.stopScheduler();
     runnerHub.closeAll();
     sessionEventBus.clear();
     benchmarkEventBus.clear();

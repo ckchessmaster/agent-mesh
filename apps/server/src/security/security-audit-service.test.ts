@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InMemoryGitHubPatStore } from '../repos/github-pat-store.js';
 import { InMemoryRepoStore } from '../repos/repo-service.js';
 import { InMemoryProjectStore } from '../projects/project-store.js';
@@ -6,6 +6,51 @@ import { SecurityAuditService } from './security-audit-service.js';
 import { InMemorySecurityAuditStore } from './security-audit-store.js';
 
 const TEST_KEY = '0123456789abcdef0123456789abcdef';
+
+/**
+ * Shared fixture for scheduler tests: one opted-in project with a single
+ * linked repo and an always-online Trivy runner. Scans triggered through the
+ * service complete immediately (empty SARIF), so tests can assert on scan
+ * counts and trigger types without waiting on real scan work.
+ */
+async function makeSchedulerFixture() {
+  const patStore = new InMemoryGitHubPatStore(TEST_KEY);
+  const repoStore = new InMemoryRepoStore(TEST_KEY, patStore);
+  const projectStore = new InMemoryProjectStore(TEST_KEY);
+  const securityStore = new InMemorySecurityAuditStore();
+
+  const repo = await repoStore.create({
+    slug: 'org/scheduled',
+    name: 'scheduled',
+    cloneUrl: 'https://github.com/org/scheduled.git',
+  });
+  const project = await projectStore.create({
+    name: 'Scheduled Project',
+    securityScanEnabled: true,
+    repoIds: [repo.id],
+  });
+
+  const runnerHub = {
+    hasTrivyRunner: vi.fn(() => true),
+    requestSecurityScan: vi.fn(async (req: { scanId: string }) => ({
+      type: 'security_scan_result' as const,
+      scanId: req.scanId,
+      runnerId: 'runner-1',
+      status: 'completed' as const,
+      sarifJson: JSON.stringify({ version: '2.1.0', runs: [] }),
+    })),
+  };
+
+  const service = new SecurityAuditService({
+    securityStore,
+    projectStore,
+    repoStore,
+    runnerHub: runnerHub as never,
+    orchestrator: { createSession: vi.fn() } as never,
+  });
+
+  return { securityStore, project, repo, service };
+}
 
 function makeSarif(rules: Array<{ id: string; severity: string; pkg?: string }>) {
   return JSON.stringify({
@@ -165,7 +210,7 @@ describe('SecurityAuditService', () => {
     );
   });
 
-  it('weekly scheduler only triggers opt-in projects', async () => {
+  it('daily scheduler only triggers opt-in projects', async () => {
     const patStore = new InMemoryGitHubPatStore(TEST_KEY);
     const repoStore = new InMemoryRepoStore(TEST_KEY, patStore);
     const projectStore = new InMemoryProjectStore(TEST_KEY);
@@ -207,11 +252,144 @@ describe('SecurityAuditService', () => {
       orchestrator: { createSession: vi.fn() } as never,
     });
 
-    const count = await service.runScheduledTick();
+    // Deterministic instant inside the 03:00 UTC daily window (Dec 27, 2026)
+    // so the test never depends on the wall-clock time of day.
+    const count = await service.runScheduledTick(Date.UTC(2026, 11, 27, 3, 15, 0));
     expect(count).toBe(1);
     const scans = await securityStore.listScansByProject(optedIn.id);
     expect(scans).toHaveLength(1);
     expect(scans[0]!.triggerType).toBe('scheduled');
+  });
+
+  describe('daily scheduler UTC window', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('does not trigger before the 03:00 UTC window opens', async () => {
+      const { service } = await makeSchedulerFixture();
+      const count = await service.runScheduledTick(Date.UTC(2026, 11, 27, 2, 59, 0));
+      expect(count).toBe(0);
+    });
+
+    it('triggers exactly at 03:00:00.000 UTC (window start is inclusive)', async () => {
+      const { service, securityStore, project } = await makeSchedulerFixture();
+      const count = await service.runScheduledTick(Date.UTC(2026, 11, 27, 3, 0, 0));
+      expect(count).toBe(1);
+      const scans = await securityStore.listScansByProject(project.id);
+      expect(scans).toHaveLength(1);
+      expect(scans[0]!.triggerType).toBe('scheduled');
+    });
+
+    it('skips the rest of the UTC day after a completed scheduled scan', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-27T03:15:00.000Z'));
+      const { service, securityStore, project, repo } = await makeSchedulerFixture();
+      await securityStore.createScan({
+        projectId: project.id,
+        repoId: repo.id,
+        triggerType: 'scheduled',
+        status: 'completed',
+      });
+
+      const count = await service.runScheduledTick(Date.UTC(2026, 11, 27, 4, 15, 0));
+      expect(count).toBe(0);
+    });
+
+    it('counts a failed scheduled scan as attempted for the UTC day (no hourly retry loop)', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-27T03:15:00.000Z'));
+      const { service, securityStore, project, repo } = await makeSchedulerFixture();
+      await securityStore.createScan({
+        projectId: project.id,
+        repoId: repo.id,
+        triggerType: 'scheduled',
+        status: 'failed',
+      });
+
+      const count = await service.runScheduledTick(Date.UTC(2026, 11, 27, 12, 0, 0));
+      expect(count).toBe(0);
+    });
+
+    it('catches up after downtime on the first tick past the window', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-26T03:15:00.000Z'));
+      const { service, securityStore, project, repo } = await makeSchedulerFixture();
+      await securityStore.createScan({
+        projectId: project.id,
+        repoId: repo.id,
+        triggerType: 'scheduled',
+        status: 'completed',
+      });
+
+      // Downtime spans the 03:00 UTC window; the 10:00 UTC tick is the first
+      // one after restart and must still fire the missed daily scan.
+      const count = await service.runScheduledTick(Date.UTC(2026, 11, 27, 10, 0, 0));
+      expect(count).toBe(1);
+    });
+
+    it('attributes a scheduled scan to the UTC day of createdAt, not completedAt', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-26T23:55:00.000Z'));
+      const { service, securityStore, project, repo } = await makeSchedulerFixture();
+      const scan = await securityStore.createScan({
+        projectId: project.id,
+        repoId: repo.id,
+        triggerType: 'scheduled',
+        status: 'running',
+      });
+      // Scan started late during yesterday's catch-up and finished after
+      // today's window opened; it must not consume today's daily slot.
+      await securityStore.updateScan(scan.id, {
+        status: 'completed',
+        completedAt: new Date('2026-12-27T04:00:00.000Z'),
+      });
+
+      const count = await service.runScheduledTick(Date.UTC(2026, 11, 27, 4, 15, 0));
+      expect(count).toBe(1);
+    });
+
+    it('does not let a completed manual scan consume the daily scheduled slot', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-26T03:15:00.000Z'));
+      const { service, securityStore, project, repo } = await makeSchedulerFixture();
+      await securityStore.createScan({
+        projectId: project.id,
+        repoId: repo.id,
+        triggerType: 'scheduled',
+        status: 'completed',
+      });
+      // Manual scan today, inside the daily window.
+      vi.setSystemTime(new Date('2026-12-27T03:30:00.000Z'));
+      await securityStore.createScan({
+        projectId: project.id,
+        repoId: repo.id,
+        triggerType: 'manual',
+        status: 'completed',
+      });
+
+      const count = await service.runScheduledTick(Date.UTC(2026, 11, 27, 4, 0, 0));
+      expect(count).toBe(1);
+    });
+
+    it('blocks the scheduled tick while any scan is queued or running, then fires when it settles', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-27T03:10:00.000Z'));
+      const { service, securityStore, project, repo } = await makeSchedulerFixture();
+      const manual = await securityStore.createScan({
+        projectId: project.id,
+        repoId: repo.id,
+        triggerType: 'manual',
+        status: 'queued',
+      });
+
+      expect(await service.runScheduledTick(Date.UTC(2026, 11, 27, 3, 30, 0))).toBe(0);
+      await securityStore.updateScan(manual.id, { status: 'running' });
+      expect(await service.runScheduledTick(Date.UTC(2026, 11, 27, 3, 45, 0))).toBe(0);
+
+      await securityStore.updateScan(manual.id, { status: 'completed' });
+      expect(await service.runScheduledTick(Date.UTC(2026, 11, 27, 4, 0, 0))).toBe(1);
+    });
   });
 
   it('auto-resolves in_progress findings on clean scan, preserves sessionId, and clears metadata on regression', async () => {

@@ -210,7 +210,9 @@ export function ProjectSecurityTab({
               Security & Dependency Audits
             </h3>
             <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-              {securityScanEnabled ? 'Weekly schedule: ON' : 'Weekly schedule: OFF (manual only)'}
+              {securityScanEnabled
+                ? 'Daily schedule: ON (03:00 UTC)'
+                : 'Daily schedule: OFF (manual only)'}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">

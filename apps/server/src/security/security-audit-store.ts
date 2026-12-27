@@ -56,7 +56,10 @@ export interface SecurityAuditStore {
   createScan(input: CreateSecurityScanInput): Promise<SecurityScan>;
   updateScan(scanId: string, patch: UpdateSecurityScanInput): Promise<SecurityScan | null>;
   listScansByProject(projectId: string, limit?: number): Promise<SecurityScan[]>;
-  getLatestScanByProject(projectId: string): Promise<SecurityScan | null>;
+  getLatestScanByProject(
+    projectId: string,
+    options?: { triggerType?: SecurityTriggerType },
+  ): Promise<SecurityScan | null>;
 
   upsertParsedFindings(params: {
     projectId: string;
@@ -206,11 +209,18 @@ export class DrizzleSecurityAuditStore implements SecurityAuditStore {
     return rows.map(scanRowToDto);
   }
 
-  async getLatestScanByProject(projectId: string): Promise<SecurityScan | null> {
+  async getLatestScanByProject(
+    projectId: string,
+    options?: { triggerType?: SecurityTriggerType },
+  ): Promise<SecurityScan | null> {
+    const conditions = [eq(securityScans.projectId, projectId)];
+    if (options?.triggerType) {
+      conditions.push(eq(securityScans.triggerType, options.triggerType));
+    }
     const rows = await this.db
       .select()
       .from(securityScans)
-      .where(eq(securityScans.projectId, projectId))
+      .where(and(...conditions))
       .orderBy(desc(securityScans.createdAt))
       .limit(1);
     return rows[0] ? scanRowToDto(rows[0]) : null;
@@ -539,9 +549,18 @@ export class InMemorySecurityAuditStore implements SecurityAuditStore {
       .map((s) => structuredClone(s));
   }
 
-  async getLatestScanByProject(projectId: string): Promise<SecurityScan | null> {
-    const list = await this.listScansByProject(projectId, 1);
-    return list[0] ?? null;
+  async getLatestScanByProject(
+    projectId: string,
+    options?: { triggerType?: SecurityTriggerType },
+  ): Promise<SecurityScan | null> {
+    const matches = Array.from(this.scans.values())
+      .filter(
+        (s) =>
+          s.projectId === projectId &&
+          (!options?.triggerType || s.triggerType === options.triggerType),
+      )
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return matches[0] ? structuredClone(matches[0]) : null;
   }
 
   async upsertParsedFindings(params: {

@@ -1933,10 +1933,10 @@ export function ProjectDashboard({
                   />
                   <span>
                     <span className="block font-medium text-[var(--text-primary)]">
-                      Weekly Security & Dependency Scans (Trivy)
+                      Daily Security & Dependency Scans (Trivy)
                     </span>
                     <span className="block text-[11px] text-[var(--text-muted)]">
-                      Automatically scan all linked repositories once a week on a Trivy-capable runner.
+                      Automatically scan all linked repositories once a day at 03:00 UTC on a Trivy-capable runner.
                     </span>
                   </span>
                 </label>
