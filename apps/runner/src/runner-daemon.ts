@@ -2013,9 +2013,9 @@ export class RunnerDaemon {
       autoStartEnabled?: boolean;
       idleStopMinutes?: number;
       preset?: ServerStrataConfigUpdateMessage['preset'];
-      model?: string;
-      contextTokens?: number;
-      dataDir?: string;
+      model?: string | null;
+      contextTokens?: number | null;
+      dataDir?: string | null;
       switchOnRequest?: boolean;
     },
   ): Promise<StrataControlOutcome> {
@@ -2191,9 +2191,12 @@ export class RunnerDaemon {
       autoStartEnabled: message.autoStartEnabled,
       idleStopMinutes: message.idleStopMinutes,
       preset: message.preset,
-      model: message.model ?? undefined,
-      contextTokens: message.contextTokens ?? undefined,
-      dataDir: message.dataDir ?? undefined,
+      // Preserve null (explicit clear) vs undefined (field omitted). The
+      // fleet manager and StrataManager.updateConfig treat null as "clear
+      // this setting" and undefined as "leave unchanged".
+      model: message.model,
+      contextTokens: message.contextTokens,
+      dataDir: message.dataDir,
       switchOnRequest: message.switchOnRequest,
     });
     this.wsClient.send({

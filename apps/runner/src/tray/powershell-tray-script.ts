@@ -195,25 +195,13 @@ function Add-StrataInstanceItems {
   $canRestart = $installed -and (-not $busy)
   $canUnload = ($state -eq 'running')
 
-  [void]$Target.Add((New-MenuItem -Text 'Start' -Enabled $canStart -OnClick ({
-    param($s, $e)
-    Send-TrayEvent @{ event = 'action'; action = @{ type = 'strata_control'; instanceId = $instId; action = 'start' } }
-  }).GetNewClosure()))
-
-  [void]$Target.Add((New-MenuItem -Text 'Stop' -Enabled $canStop -OnClick ({
-    param($s, $e)
-    Send-TrayEvent @{ event = 'action'; action = @{ type = 'strata_control'; instanceId = $instId; action = 'stop' } }
-  }).GetNewClosure()))
-
-  [void]$Target.Add((New-MenuItem -Text 'Restart' -Enabled $canRestart -OnClick ({
-    param($s, $e)
-    Send-TrayEvent @{ event = 'action'; action = @{ type = 'strata_control'; instanceId = $instId; action = 'restart' } }
-  }).GetNewClosure()))
-
-  [void]$Target.Add((New-MenuItem -Text 'Unload Model' -Enabled $canUnload -OnClick ({
-    param($s, $e)
-    Send-TrayEvent @{ event = 'action'; action = @{ type = 'strata_control'; instanceId = $instId; action = 'unload' } }
-  }).GetNewClosure()))
+  # PS 5.1 GetNewClosure() breaks $script: scope, so we store action data in
+  # the menu item's Tag property and use a single shared click handler that
+  # reads from $sender.Tag instead of closing over local variables.
+  [void]$Target.Add((New-StrataActionItem -Text 'Start' -Enabled $canStart -ActionType 'strata_control' -InstanceId $instId -Extra @{ action = 'start' }))
+  [void]$Target.Add((New-StrataActionItem -Text 'Stop' -Enabled $canStop -ActionType 'strata_control' -InstanceId $instId -Extra @{ action = 'stop' }))
+  [void]$Target.Add((New-StrataActionItem -Text 'Restart' -Enabled $canRestart -ActionType 'strata_control' -InstanceId $instId -Extra @{ action = 'restart' }))
+  [void]$Target.Add((New-StrataActionItem -Text 'Unload Model' -Enabled $canUnload -ActionType 'strata_control' -InstanceId $instId -Extra @{ action = 'unload' }))
 
   $models = @($Inst.installedModels)
   if ($installed -and $models.Count -gt 0) {
@@ -222,24 +210,41 @@ function Add-StrataInstanceItems {
     foreach ($m in $models) {
       $modelName = [string]$m
       $isActive = ($Inst.modelId -eq $modelName) -or ((-not $Inst.modelId) -and ($Inst.configuredModel -eq $modelName))
-      [void]$switchItem.DropDownItems.Add((New-MenuItem -Text $modelName -Enabled (-not $busy) -Checked $isActive -OnClick ({
-        param($s, $e)
-        Send-TrayEvent @{ event = 'action'; action = @{ type = 'strata_switch_model'; instanceId = $instId; model = $modelName } }
-      }).GetNewClosure()))
+      [void]$switchItem.DropDownItems.Add((New-StrataActionItem -Text $modelName -Enabled (-not $busy) -Checked $isActive -ActionType 'strata_switch_model' -InstanceId $instId -Extra @{ model = $modelName }))
     }
     [void]$Target.Add($switchItem)
   }
 
   $autoEnabled = [bool]$Inst.autoStartEnabled
-  [void]$Target.Add((New-MenuItem -Text 'Auto-start Strata' -Enabled $installed -Checked $autoEnabled -OnClick ({
-    param($s, $e)
-    Send-TrayEvent @{ event = 'action'; action = @{ type = 'strata_toggle_autostart'; instanceId = $instId; enabled = (-not $autoEnabled) } }
-  }).GetNewClosure()))
+  [void]$Target.Add((New-StrataActionItem -Text 'Auto-start Strata' -Enabled $installed -Checked $autoEnabled -ActionType 'strata_toggle_autostart' -InstanceId $instId -Extra @{ enabled = (-not $autoEnabled) }))
 
   [void]$Target.Add((New-Object System.Windows.Forms.ToolStripSeparator))
   [void]$Target.Add((New-MenuItem -Text 'Refresh Status' -Enabled $true -OnClick {
     Send-TrayEvent @{ event = 'action'; action = @{ type = 'refresh_strata' } }
   }))
+}
+
+function New-StrataActionItem {
+  param(
+    [string]$Text,
+    [bool]$Enabled = $true,
+    [bool]$Checked = $false,
+    [string]$ActionType,
+    [string]$InstanceId,
+    [hashtable]$Extra = @{}
+  )
+  $item = New-Object System.Windows.Forms.ToolStripMenuItem $Text
+  $item.Enabled = $Enabled
+  $item.Checked = $Checked
+  # Store all action data in Tag so the click handler doesn't need a closure.
+  $tag = @{ type = $ActionType; instanceId = $InstanceId }
+  foreach ($key in $Extra.Keys) { $tag[$key] = $Extra[$key] }
+  $item.Tag = $tag
+  $item.Add_Click({
+    param($s, $e)
+    Send-TrayEvent @{ event = 'action'; action = $s.Tag }
+  })
+  return $item
 }
 
 function Apply-TrayState {
@@ -367,6 +372,12 @@ $script:notifyIcon.Add_DoubleClick({
   Send-TrayEvent @{ event = 'action'; action = @{ type = 'open_web_ui' } }
 })
 
+# PS 5.1 GetNewClosure() binds $script: variables to a new dynamic module scope,
+# breaking access to $script:notifyIcon / $script:menuOpen / $script:pendingState.
+# Handle-Command runs on the UI thread (WinForms Timer tick), so non-blocking
+# actions execute synchronously. Only 'confirm' (modal MessageBox) needs
+# BeginInvoke, and it uses a queue to handle multiple in-flight confirms.
+
 function Invoke-UiAction {
   param([scriptblock]$Action)
   if ($script:disposing -or $script:invoker.IsDisposed) { return }
@@ -374,6 +385,8 @@ function Invoke-UiAction {
     [void]$script:invoker.BeginInvoke($Action)
   } catch {}
 }
+
+$script:confirmQueue = New-Object System.Collections.Queue
 
 function Handle-Command {
   param([string]$Line)
@@ -386,41 +399,33 @@ function Handle-Command {
 
   switch ([string]$cmd.op) {
     'update_state' {
+      # Already on UI thread — execute synchronously.
       $state = $cmd.state
-      Invoke-UiAction ({
-        if ($script:menuOpen) {
-          $script:pendingState = $state
-        } else {
-          Apply-TrayState $state
-        }
-      }).GetNewClosure()
+      if ($script:menuOpen) {
+        $script:pendingState = $state
+      } else {
+        Apply-TrayState $state
+      }
     }
     'show_balloon' {
+      # Already on UI thread — execute synchronously.
       $title = [string]$cmd.title
       $msg = [string]$cmd.message
       $level = [string]$cmd.level
-      Invoke-UiAction ({
-        $tipIcon = [System.Windows.Forms.ToolTipIcon]::Info
-        if ($level -eq 'warning') { $tipIcon = [System.Windows.Forms.ToolTipIcon]::Warning }
-        elseif ($level -eq 'error') { $tipIcon = [System.Windows.Forms.ToolTipIcon]::Error }
-        $script:notifyIcon.ShowBalloonTip(4000, $title, $msg, $tipIcon)
-      }).GetNewClosure()
+      $tipIcon = [System.Windows.Forms.ToolTipIcon]::Info
+      if ($level -eq 'warning') { $tipIcon = [System.Windows.Forms.ToolTipIcon]::Warning }
+      elseif ($level -eq 'error') { $tipIcon = [System.Windows.Forms.ToolTipIcon]::Error }
+      $script:notifyIcon.ShowBalloonTip(4000, $title, $msg, $tipIcon)
     }
     'confirm' {
-      $id = [string]$cmd.id
-      $title = [string]$cmd.title
-      $msg = [string]$cmd.message
-      Invoke-UiAction ({
-        $res = [System.Windows.Forms.MessageBox]::Show(
-          $msg,
-          $title,
-          [System.Windows.Forms.MessageBoxButtons]::YesNo,
-          [System.Windows.Forms.MessageBoxIcon]::Warning,
-          [System.Windows.Forms.MessageBoxDefaultButton]::Button2,
-          [System.Windows.Forms.MessageBoxOptions]::DefaultDesktopOnly
-        )
-        Send-TrayEvent @{ event = 'confirm_result'; id = $id; confirmed = ($res -eq [System.Windows.Forms.DialogResult]::Yes) }
-      }).GetNewClosure()
+      # Modal MessageBox blocks the UI thread, so enqueue and process via
+      # BeginInvoke to keep the timer responsive for subsequent commands.
+      $script:confirmQueue.Enqueue(@{
+        id      = [string]$cmd.id
+        title   = [string]$cmd.title
+        message = [string]$cmd.message
+      })
+      Invoke-UiAction { Process-ConfirmQueue }
     }
     'dispose' {
       Invoke-UiAction {
@@ -428,6 +433,21 @@ function Handle-Command {
         [System.Windows.Forms.Application]::Exit()
       }
     }
+  }
+}
+
+function Process-ConfirmQueue {
+  while ($script:confirmQueue.Count -gt 0) {
+    $entry = $script:confirmQueue.Dequeue()
+    $res = [System.Windows.Forms.MessageBox]::Show(
+      $entry.message,
+      $entry.title,
+      [System.Windows.Forms.MessageBoxButtons]::YesNo,
+      [System.Windows.Forms.MessageBoxIcon]::Warning,
+      [System.Windows.Forms.MessageBoxDefaultButton]::Button2,
+      [System.Windows.Forms.MessageBoxOptions]::DefaultDesktopOnly
+    )
+    Send-TrayEvent @{ event = 'confirm_result'; id = $entry.id; confirmed = ($res -eq [System.Windows.Forms.DialogResult]::Yes) }
   }
 }
 
