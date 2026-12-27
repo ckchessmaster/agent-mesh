@@ -203,3 +203,11 @@ How it works:
 - Strictly scoped: the task only executes `"<runner.exe>" --purge-standby-ram`, which accepts no user arguments and only enables `SeProfileSingleProcessPrivilege` to flush the Modified Page List and purge the Standby Page List.
 - Grants `Authenticated Users` Read+Execute permission on the task so the non-elevated runner can trigger it on demand during **Clear RAM** with no UAC prompts.
 - If the helper is not installed, **Clear RAM** succeeds and surfaces a concise warning pointing to `--install-ram-helper`.
+
+## Remote Self-Update & `.new.exe` Files
+
+- Downloaded updates are staged inside `<runnerDir>\.update\<exe>.new.exe` instead of the runner root directory. Do **not** launch a `*.new.exe` file directly—if invoked without `--apply-update`, it prints a warning and exits with code `2` so it never re-points Windows Task Scheduler.
+- Legacy root-level `*.new.exe` / `*.exe.new` / `*.update.tmp` files are cleaned up automatically on runner startup (after a short delay so the apply helper completes its health window).
+- The `--apply-update` helper logs every phase (parent wait, backup rotation, copy, launch, Task Scheduler fallback, health check, rollback, and errors) to `runner.log` with the `[apply-update]` prefix.
+- If a direct `--background` relaunch fails or exits early without holding `runner.lock`, the helper falls back to `schtasks.exe /Run /TN <taskName>` (default `AgentMeshLocalRunner`).
+- Failed or rolled-back update details are persisted to `<runnerDir>\.update\last-update-result.json`, reported to the server on reconnect, and shown in the **Runners** panel with **Retry** and **Dismiss** actions. Clicking **Dismiss** (or reconnecting on the target version) clears the file.

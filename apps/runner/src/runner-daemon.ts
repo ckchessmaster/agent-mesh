@@ -99,9 +99,12 @@ import {
 } from './strata/index.js';
 import {
   buildStagedBinaryPath,
+  clearLastUpdateResult,
   downloadAndVerifyBinary,
   isStandaloneRunnerBinary,
+  readLastUpdateResult,
   spawnDetachedApplyHelper,
+  waitForHelperSpawn,
 } from './updater/self-updater.js';
 import {
   ensureTrivyInstalled,
@@ -328,6 +331,8 @@ export interface RunnerDaemonOptions {
   execPath?: string;
   downloadAndVerifyBinaryImpl?: typeof downloadAndVerifyBinary;
   spawnDetachedApplyHelperImpl?: typeof spawnDetachedApplyHelper;
+  waitForHelperSpawnImpl?: typeof waitForHelperSpawn;
+  onReleaseInstanceLock?: () => void;
   exitProcessImpl?: (code: number) => void;
   onConnected?: () => void;
   onDisconnected?: (code: number, reason: string) => void;
@@ -553,6 +558,8 @@ export class RunnerDaemon {
   private readonly execPath: string;
   private readonly downloadAndVerifyBinaryImpl: typeof downloadAndVerifyBinary;
   private readonly spawnDetachedApplyHelperImpl: typeof spawnDetachedApplyHelper;
+  private readonly waitForHelperSpawnImpl: typeof waitForHelperSpawn;
+  private readonly onReleaseInstanceLock?: () => void;
   private readonly exitProcessImpl: (code: number) => void;
   private readonly onSyncProviderProbes?: (
     targets: ProviderHealthProbeTarget[],
@@ -704,6 +711,9 @@ export class RunnerDaemon {
       options.downloadAndVerifyBinaryImpl ?? downloadAndVerifyBinary;
     this.spawnDetachedApplyHelperImpl =
       options.spawnDetachedApplyHelperImpl ?? spawnDetachedApplyHelper;
+    this.waitForHelperSpawnImpl =
+      options.waitForHelperSpawnImpl ?? waitForHelperSpawn;
+    this.onReleaseInstanceLock = options.onReleaseInstanceLock;
     this.exitProcessImpl = options.exitProcessImpl ?? ((code: number) => process.exit(code));
     this.effectiveAgentExecution = this.config.agentExecution;
     this.effectiveLabels = [...this.config.labels];
@@ -1145,36 +1155,57 @@ export class RunnerDaemon {
     }
   }
 
-  async stop(): Promise<void> {
+  async stop(opts?: { fastForUpdate?: boolean }): Promise<void> {
+    const fast = opts?.fastForUpdate === true;
     if (this.worktreeGcTimer) {
       clearInterval(this.worktreeGcTimer);
       this.worktreeGcTimer = null;
     }
-    if (this.gcInFlight) {
-      await this.gcInFlight.catch(() => undefined);
+
+    const doStop = async () => {
+      if (!fast && this.gcInFlight) {
+        await this.gcInFlight.catch(() => undefined);
+      }
+      await this.harnessManager.stop(fast ? { skipActiveRunWait: true } : undefined);
+      for (const record of this.activeTurns.values()) {
+        record.controller.abort('Runner shutting down');
+      }
+      for (const controller of this.activeShipControllers.values()) {
+        controller.abort('Runner shutting down');
+      }
+      if (this.activeTurnPromises.size > 0) {
+        await Promise.allSettled(Array.from(this.activeTurnPromises));
+      }
+      await this.terminalManager.closeAll();
+      await this.playwrightSessionManager.disposeAll().catch(() => undefined);
+      await this.npxStagingRegistry.disposeAll().catch(() => undefined);
+      this.strataTelemetryCollector.unsubscribeAll();
+      this.strataLogTailer.stop();
+      await this.sessionMonitor.dispose().catch(() => undefined);
+      const syncAuth = this.syncCliAuthStateImpl(
+        this.config.stateRoot,
+        undefined,
+        this.getExtraStateDirs(),
+      ).catch(() => undefined);
+      if (fast) {
+        await Promise.race([
+          syncAuth,
+          new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+        ]);
+      } else {
+        await syncAuth;
+      }
+      await this.wsClient.stop();
+    };
+
+    if (fast) {
+      await Promise.race([
+        doStop(),
+        new Promise<void>((resolve) => setTimeout(resolve, 10_000)),
+      ]);
+      return;
     }
-    await this.harnessManager.stop();
-    for (const record of this.activeTurns.values()) {
-      record.controller.abort('Runner shutting down');
-    }
-    for (const controller of this.activeShipControllers.values()) {
-      controller.abort('Runner shutting down');
-    }
-    if (this.activeTurnPromises.size > 0) {
-      await Promise.allSettled(Array.from(this.activeTurnPromises));
-    }
-    await this.terminalManager.closeAll();
-    await this.playwrightSessionManager.disposeAll().catch(() => undefined);
-    await this.npxStagingRegistry.disposeAll().catch(() => undefined);
-    this.strataTelemetryCollector.unsubscribeAll();
-    this.strataLogTailer.stop();
-    await this.sessionMonitor.dispose().catch(() => undefined);
-    await this.syncCliAuthStateImpl(
-      this.config.stateRoot,
-      undefined,
-      this.getExtraStateDirs(),
-    ).catch(() => undefined);
-    await this.wsClient.stop();
+    await doStop();
   }
 
   /**
@@ -1380,9 +1411,12 @@ export class RunnerDaemon {
     const authSyncErrors = this.config.authSyncEnabled
       ? Object.fromEntries(this.lastAuthSyncErrors.entries())
       : undefined;
-    const [npxAvailable, trivyProbe] = await Promise.all([
+    const [npxAvailable, trivyProbe, lastUpdateResult] = await Promise.all([
       this.refreshNpxAvailable(true),
       this.refreshTrivyCapability(true, { allowAutoInstall: true }),
+      this.selfUpdateSupported
+        ? readLastUpdateResult(path.dirname(this.execPath)).catch(() => null)
+        : Promise.resolve(null),
     ]);
     const totalMemoryMb = Math.max(0, Math.floor(os.totalmem() / (1024 * 1024)));
     return {
@@ -1416,6 +1450,7 @@ export class RunnerDaemon {
       totalMemoryMb,
       maxConcurrentTurns: this.config.maxConcurrentTurns,
       harnessSyncStatus: this.harnessManager.getStatus(),
+      ...(lastUpdateResult ? { lastUpdateResult } : {}),
       timestamp: new Date().toISOString(),
     };
   }
@@ -1807,6 +1842,9 @@ export class RunnerDaemon {
         break;
       case 'update_runner':
         void this.handleUpdateRunner(message);
+        break;
+      case 'clear_update_result':
+        void clearLastUpdateResult(path.dirname(this.execPath));
         break;
       case 'strata_control':
         void this.handleStrataControl(message);
@@ -2463,9 +2501,12 @@ export class RunnerDaemon {
 
     this.updateInProgress = true;
     this.drainingForUpdate = true;
+    const execDir = path.dirname(this.execPath);
     const stagedPath = buildStagedBinaryPath(this.execPath);
+    const logFile = this.config.logFile ?? path.join(execDir, 'runner.log');
 
     try {
+      await clearLastUpdateResult(execDir);
       emitStatus('downloading', { progressPct: 0 });
       let verifyingEmitted = false;
       await this.downloadAndVerifyBinaryImpl({
@@ -2498,19 +2539,25 @@ export class RunnerDaemon {
       }
 
       emitStatus('applying');
-      this.spawnDetachedApplyHelperImpl({
+      const helperChild = this.spawnDetachedApplyHelperImpl({
         stagedPath,
         targetPath: this.execPath,
         backupPath: `${this.execPath}.bak`,
         parentPid: process.pid,
         background: process.argv.includes('--background'),
+        logFile,
+        targetVersion: message.targetVersion,
+        taskName: this.config.autoStartTaskName,
       });
+      await this.waitForHelperSpawnImpl(helperChild);
 
       emitStatus('restarting');
       await new Promise((resolve) => setTimeout(resolve, 150));
-      await this.stop();
+      await this.stop({ fastForUpdate: true });
+      this.onReleaseInstanceLock?.();
       this.exitProcessImpl(0);
     } catch (err) {
+      await fs.unlink(stagedPath).catch(() => {});
       this.updateInProgress = false;
       this.drainingForUpdate = false;
       emitStatus('failed', {

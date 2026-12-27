@@ -35,6 +35,7 @@ import { RunnerDaemon, type RunnerDaemonOptions } from './runner-daemon.js';
 import { createRunnerShipHandler } from './ship/index.js';
 import {
   cleanupStaleUpdateArtifacts,
+  isStagedUpdateBinaryPath,
   isStandaloneRunnerBinary,
   runApplyUpdateHelper,
 } from './updater/self-updater.js';
@@ -252,6 +253,14 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
     return;
   }
 
+  if (isStagedUpdateBinaryPath(process.execPath)) {
+    console.error(
+      `[runner] Refusing to start directly from temporary update binary "${process.execPath}". Please launch the main runner executable instead.`,
+    );
+    process.exit(2);
+    return;
+  }
+
   // Strictly-scoped standby purge invoked by the elevated AgentMeshRamPurgeHelper
   // Task Scheduler task. Takes no user-controlled parameters.
   if (argv.includes(RAM_HELPER_PURGE_FLAG)) {
@@ -433,7 +442,9 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
     }
   }
 
-  const runtime = createRunnerRuntime(config);
+  const runtime = createRunnerRuntime(config, {
+    onReleaseInstanceLock: () => releaseLock?.(),
+  });
 
   let shuttingDown = false;
   const shutdown = (signal: string) => {

@@ -98,6 +98,7 @@ export interface RunnersPanelProps {
   onClearMemory?: (runnerId: string) => Promise<ClearMemoryResult | void>;
   latestRelease?: RunnerReleaseInfo | null;
   onTriggerRunnerUpdate?: (runnerId: string, opts?: TriggerRunnerUpdateInput) => Promise<void>;
+  onDismissRunnerUpdate?: (runnerId: string) => Promise<void>;
   onSyncRunnerHarnesses?: (
     runnerId: string,
     input?: TriggerHarnessSyncInput,
@@ -365,6 +366,7 @@ export function RunnersPanel({
   onClearMemory,
   latestRelease = null,
   onTriggerRunnerUpdate,
+  onDismissRunnerUpdate,
   onSyncRunnerHarnesses,
   onSyncAllRunnersHarnesses,
   runnerTokens = [],
@@ -374,6 +376,7 @@ export function RunnersPanel({
   initialRevealedToken = null,
 }: RunnersPanelProps) {
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [dismissingUpdateId, setDismissingUpdateId] = useState<string | null>(null);
   const [syncingCliId, setSyncingCliId] = useState<string | null>(null);
   const [syncingAllClis, setSyncingAllClis] = useState(false);
   const [cliSyncNotice, setCliSyncNotice] = useState<{ ok: boolean; message: string } | null>(
@@ -1737,6 +1740,24 @@ export function RunnersPanel({
                         <span>
                           {updateStatus.message || `Failed to update to v${updateStatus.targetVersion ?? 'latest'}`}
                         </span>
+                        {onDismissRunnerUpdate && (
+                          <button
+                            type="button"
+                            aria-label="Dismiss update error"
+                            disabled={dismissingUpdateId === runner.runnerId}
+                            onClick={() => {
+                              setDismissingUpdateId(runner.runnerId);
+                              void onDismissRunnerUpdate(runner.runnerId).finally(() => {
+                                setDismissingUpdateId((cur) =>
+                                  cur === runner.runnerId ? null : cur,
+                                );
+                              });
+                            }}
+                            className="ml-1 inline-flex items-center rounded px-1 py-0.5 text-[10px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:text-rose-300 dark:hover:bg-rose-900/40"
+                          >
+                            Dismiss
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

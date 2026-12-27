@@ -490,6 +490,14 @@ export const RunnerUpdateStatusSchema = z.object({
 });
 export type RunnerUpdateStatus = z.infer<typeof RunnerUpdateStatusSchema>;
 
+export const RunnerLastUpdateResultSchema = z.object({
+  status: z.enum(['failed', 'rolled_back']),
+  targetVersion: z.string().min(1).optional(),
+  message: z.string().min(1).max(1000),
+  timestamp: z.string().datetime(),
+});
+export type RunnerLastUpdateResult = z.infer<typeof RunnerLastUpdateResultSchema>;
+
 export const RunnerStartupStageSchema = z.enum([
   'initializing',
   'linking_state',
@@ -598,6 +606,7 @@ export const RunnerHelloMessageSchema = z.object({
   /** Maximum concurrent agent turns supported by this runner. */
   maxConcurrentTurns: RunnerMaxConcurrentTurnsSchema.optional(),
   harnessSyncStatus: RunnerHarnessSyncStatusSchema.nullable().optional(),
+  lastUpdateResult: RunnerLastUpdateResultSchema.nullable().optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -868,6 +877,7 @@ export const RunnerHeartbeatMessageSchema = z.object({
   trivyAvailable: z.boolean().optional(),
   trivyVersion: z.string().nullable().optional(),
   harnessSyncStatus: RunnerHarnessSyncStatusSchema.nullable().optional(),
+  lastUpdateResult: RunnerLastUpdateResultSchema.nullable().optional(),
   timestamp: z.string().datetime(),
 });
 
@@ -1857,6 +1867,10 @@ export const ServerUpdateRunnerMessageSchema = z.object({
   force: z.boolean().optional(),
 });
 
+export const ServerClearUpdateResultMessageSchema = z.object({
+  type: z.literal('clear_update_result'),
+});
+
 export const ServerSyncRunnerStateMessageSchema = z.object({
   type: z.literal('sync_runner_state'),
   agentExecution: z.boolean().optional(),
@@ -2209,6 +2223,7 @@ export const ServerToRunnerMessageSchema = z
     ServerSkillsSyncAssetsMessageSchema,
     ServerPrepareBranchMessageSchema,
     ServerUpdateRunnerMessageSchema,
+    ServerClearUpdateResultMessageSchema,
     ServerSyncRunnerStateMessageSchema,
     ServerUpdateRunnerConfigMessageSchema,
     ServerStrataControlMessageSchema,
