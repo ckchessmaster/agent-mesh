@@ -203,3 +203,44 @@ How it works:
 - Strictly scoped: the task only executes `"<runner.exe>" --purge-standby-ram`, which accepts no user arguments and only enables `SeProfileSingleProcessPrivilege` to flush the Modified Page List and purge the Standby Page List.
 - Grants `Authenticated Users` Read+Execute permission on the task so the non-elevated runner can trigger it on demand during **Clear RAM** with no UAC prompts.
 - If the helper is not installed, **Clear RAM** succeeds and surfaces a concise warning pointing to `--install-ram-helper`.
+
+---
+
+## 9. System Tray Icon
+
+On Windows, standalone local runners (`agentmesh-runner-win32-x64.exe` with `RUNNER_ROLE=local`) automatically display a native **AgentMesh notification area (system tray) icon** — no extra binaries or dependencies required.
+
+### Icon Status Colors
+
+The tray icon mirrors the AgentMesh logo with a corner status dot:
+
+| Dot Color | State | Meaning |
+|---|---|---|
+| **Emerald** | `connected` | Connected to the control plane and idle. |
+| **Blue** | `busy` | One or more agent turns are currently running. |
+| **Amber** | `reconnecting` | Connecting or reconnecting to the control plane. |
+| **Red** | `error` | Draining for update, shutting down, or a Strata instance reported an error (hover for details). |
+
+### Tray Menu Actions
+
+- **Double-click icon / Open AgentMesh Web UI**: Opens the AgentMesh dashboard in your default browser.
+- **Strata**: View live instance status, **Start**, **Stop**, **Restart**, **Unload Model**, **Switch Model**, toggle **Auto-start Strata**, or **Refresh Status**. Multi-instance fleets show one submenu per instance. Changes sync immediately back to the web UI.
+- **Clear RAM**: Runs safe memory reclaim (protecting AgentMesh, all Strata fleet PIDs, and active terminals) and displays a balloon tip with the reclaimed MB.
+- **Open Logs / Open Runner Folder**: Opens `runner.log` or the runner directory in Explorer.
+- **Start at Login**: Toggles the `AgentMeshLocalRunner` Task Scheduler logon task.
+- **Restart Runner**: Prompts for confirmation if turns are active, spawns a detached `--relaunch` helper that waits for the old process to release `runner.lock`, and starts a fresh runner instance.
+- **Quit Runner**: Prompts for confirmation if turns are active, leaves Strata running, removes the tray icon, and exits cleanly (`exit 0`, which does not trigger Task Scheduler `RestartOnFailure`).
+- **Quit Runner & Stop Strata**: Shown when at least one Strata instance is active; stops all running Strata instances before exiting cleanly.
+
+### Restarting After Quit
+
+Launch `agentmesh-runner-win32-x64.exe` directly or run:
+
+```powershell
+Start-ScheduledTask -TaskName "AgentMeshLocalRunner"
+```
+
+### Opting Out / Dev Mode Flags
+
+- Set `RUNNER_TRAY=false` in `.env` (or pass `--no-tray`) to run headless without a tray icon.
+- Pass `--tray` on Windows to force-enable the tray icon when running from source (`npm run dev -w @agentmesh/runner`).
