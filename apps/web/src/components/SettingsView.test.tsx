@@ -25,6 +25,19 @@ describe('SettingsView draft value helpers', () => {
     });
   });
 
+  it('parses ship retry-limit fields as integers, including 0 (disables auto-fix)', () => {
+    expect(parseDraftValue('shipMaxCiFixAttempts', '5')).toBe(5);
+    expect(parseDraftValue('shipMaxCiFixAttempts', '0')).toBe(0);
+    expect(parseDraftValue('shipMaxReviewFixAttempts', '4')).toBe(4);
+    expect(parseDraftValue('shipMaxReviewFixAttempts', '0')).toBe(0);
+    expect(parseDraftValue('shipMaxCiFixAttempts', '2.5')).toEqual({
+      error: 'Max CI fix attempts must be an integer',
+    });
+    expect(parseDraftValue('shipMaxReviewFixAttempts', '')).toEqual({
+      error: 'Max PR review fix attempts is required',
+    });
+  });
+
   it('parses float fields (worktree TTL hours)', () => {
     expect(parseDraftValue('runnerWorktreeTtlHours', '12.5')).toBe(12.5);
   });
@@ -94,7 +107,7 @@ describe('SettingsView render', () => {
       (sum, section) => sum + section.keys.length,
       0,
     );
-    expect(totalKeys).toBe(33);
+    expect(totalKeys).toBe(35);
     // Every section key must have UI metadata (label/kind) — drift guard
     // against the shared settings schema.
     for (const section of SYSTEM_SETTINGS_SECTIONS) {
@@ -106,6 +119,10 @@ describe('SettingsView render', () => {
     for (const key of SYSTEM_SETTING_KEYS) {
       expect(FIELD_META[key], `missing FIELD_META for ${key}`).toBeTruthy();
     }
+    // The three Ship Pipeline retry knobs are clearly distinguished in the UI.
+    expect(FIELD_META.shipMaxCiFixAttempts.description).toContain('CI failures');
+    expect(FIELD_META.shipMaxReviewFixAttempts.description).toContain('PR review');
+    expect(FIELD_META.shipMaxBranchUpdateAttempts.description).toContain('update-branch');
   });
 });
 

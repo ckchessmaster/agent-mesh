@@ -74,6 +74,8 @@ const SETTING_FIELD_SCHEMAS = {
   securityAuditIntervalMs: z.number().int().min(60_000).max(86_400_000),
   // Ship Pipeline
   shipPollIntervalMs: z.number().int().min(5_000).max(300_000),
+  shipMaxCiFixAttempts: z.number().int().min(0).max(10),
+  shipMaxReviewFixAttempts: z.number().int().min(0).max(10),
   shipMaxBranchUpdateAttempts: z.number().int().min(0).max(10),
   shipMaxMergeDeferralMs: z.number().int().min(30_000).max(1_800_000),
   // Authentik OAuth
@@ -163,6 +165,10 @@ export const PatchSystemSettingsInputSchema = z
       SETTING_FIELD_SCHEMAS.securityAuditIntervalMs,
     ),
     shipPollIntervalMs: nullableOptional(SETTING_FIELD_SCHEMAS.shipPollIntervalMs),
+    shipMaxCiFixAttempts: nullableOptional(SETTING_FIELD_SCHEMAS.shipMaxCiFixAttempts),
+    shipMaxReviewFixAttempts: nullableOptional(
+      SETTING_FIELD_SCHEMAS.shipMaxReviewFixAttempts,
+    ),
     shipMaxBranchUpdateAttempts: nullableOptional(
       SETTING_FIELD_SCHEMAS.shipMaxBranchUpdateAttempts,
     ),
@@ -309,9 +315,11 @@ export const SYSTEM_SETTINGS_SECTIONS: readonly SystemSettingSectionDescriptor[]
       id: 'ship',
       label: 'Ship Pipeline',
       description:
-        'Poll interval, branch-update retries, and merge-deferral cap for the Ship pipeline.',
+        'Poll interval, retry limits (CI fix, PR review fix, branch updates), and merge-deferral cap for the Ship pipeline.',
       keys: [
         'shipPollIntervalMs',
+        'shipMaxCiFixAttempts',
+        'shipMaxReviewFixAttempts',
         'shipMaxBranchUpdateAttempts',
         'shipMaxMergeDeferralMs',
       ],
@@ -367,6 +375,8 @@ export const SYSTEM_SETTING_DEFAULTS: SystemSettingsValues = {
   memoryPromptMaxItems: 15,
   securityAuditIntervalMs: 3_600_000,
   shipPollIntervalMs: 15_000,
+  shipMaxCiFixAttempts: 3,
+  shipMaxReviewFixAttempts: 2,
   shipMaxBranchUpdateAttempts: 3,
   shipMaxMergeDeferralMs: 300_000,
   authentikAuthorizationFlowSlug:

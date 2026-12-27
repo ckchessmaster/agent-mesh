@@ -84,6 +84,10 @@ export interface ShipRunnerOptions {
   maxBranchUpdateAttempts?: number;
   /** Maximum ms to stay in `merging` on retryable `checks_in_progress` deferrals before failing (default 5 * 60 * 1000). */
   maxMergeDeferralMs?: number;
+  /** Default max automated CI / merge-conflict fix attempts when not overridden on the session or request (default 3). */
+  maxCiFixAttempts?: number;
+  /** Default max automated PR review fix attempts when not overridden on the session or request (default 2). */
+  maxReviewFixAttempts?: number;
   /** Grace window in ms to wait for GitHub's async `202` `update-branch` to advance `headSha` (default 60_000). */
   branchUpdatePropagationGraceMs?: number;
   /** Factory for creating GitHub API clients (injectable in unit tests). */
@@ -138,6 +142,8 @@ const DEFAULT_RELEASE_DISCOVERY_GRACE_MS = 60_000;
 const DEFAULT_RELEASE_LOOKUP_RETRY_DELAY_MS = 1_500;
 const DEFAULT_MAX_BRANCH_UPDATE_ATTEMPTS = 3;
 const DEFAULT_MAX_MERGE_DEFERRAL_MS = 5 * 60 * 1000;
+const DEFAULT_MAX_CI_FIX_ATTEMPTS = 3;
+const DEFAULT_MAX_REVIEW_FIX_ATTEMPTS = 2;
 const DEFAULT_BRANCH_UPDATE_PROPAGATION_GRACE_MS = 60_000;
 const MAX_COMBINED_CI_LOG_BYTES = 8 * 1024;
 const FAILING_CONCLUSIONS = new Set([
@@ -183,10 +189,15 @@ function resolveEffectiveShipPolicy(
   repo: RepoDto,
   session: SessionDto,
   overrides: StartShipOptions = {},
+  runtimeDefaults: { maxCiFixAttempts: number; maxReviewFixAttempts: number },
 ): ShipPolicy {
   const repoRelease = repo.releaseConfig ?? {};
   const merged: Partial<ShipPolicy> = {
     defaultBaseBranch: repo.defaultBranch || 'main',
+    // Global runtime settings seed the retry limits first so that explicit
+    // `session.shipPolicy` values and per-request overrides still win.
+    maxCiFixAttempts: runtimeDefaults.maxCiFixAttempts,
+    maxReviewFixAttempts: runtimeDefaults.maxReviewFixAttempts,
     ...(repoRelease.bump ? { releaseBump: repoRelease.bump } : {}),
     ...(repoRelease.tagPrefix !== undefined ? { tagPrefix: repoRelease.tagPrefix } : {}),
     ...(repoRelease.createGithubRelease !== undefined
@@ -846,6 +857,8 @@ export class ShipRunner {
   private readonly releaseLookupRetryDelayMs: number;
   private maxBranchUpdateAttempts: number;
   private maxMergeDeferralMs: number;
+  private maxCiFixAttempts: number;
+  private maxReviewFixAttempts: number;
   private readonly branchUpdatePropagationGraceMs: number;
   private readonly githubClientFactory: (pat: string) => GitHubClient;
   private readonly getNow: () => Date;
@@ -863,6 +876,9 @@ export class ShipRunner {
     this.maxBranchUpdateAttempts =
       deps.maxBranchUpdateAttempts ?? DEFAULT_MAX_BRANCH_UPDATE_ATTEMPTS;
     this.maxMergeDeferralMs = deps.maxMergeDeferralMs ?? DEFAULT_MAX_MERGE_DEFERRAL_MS;
+    this.maxCiFixAttempts = deps.maxCiFixAttempts ?? DEFAULT_MAX_CI_FIX_ATTEMPTS;
+    this.maxReviewFixAttempts =
+      deps.maxReviewFixAttempts ?? DEFAULT_MAX_REVIEW_FIX_ATTEMPTS;
     this.branchUpdatePropagationGraceMs =
       deps.branchUpdatePropagationGraceMs ?? DEFAULT_BRANCH_UPDATE_PROPAGATION_GRACE_MS;
     this.githubClientFactory =
@@ -901,6 +917,8 @@ export class ShipRunner {
     pollIntervalMs?: number;
     maxBranchUpdateAttempts?: number;
     maxMergeDeferralMs?: number;
+    maxCiFixAttempts?: number;
+    maxReviewFixAttempts?: number;
   }): void {
     if (
       typeof config.maxBranchUpdateAttempts === 'number' &&
@@ -909,6 +927,22 @@ export class ShipRunner {
       config.maxBranchUpdateAttempts <= 10
     ) {
       this.maxBranchUpdateAttempts = config.maxBranchUpdateAttempts;
+    }
+    if (
+      typeof config.maxCiFixAttempts === 'number' &&
+      Number.isInteger(config.maxCiFixAttempts) &&
+      config.maxCiFixAttempts >= 0 &&
+      config.maxCiFixAttempts <= 10
+    ) {
+      this.maxCiFixAttempts = config.maxCiFixAttempts;
+    }
+    if (
+      typeof config.maxReviewFixAttempts === 'number' &&
+      Number.isInteger(config.maxReviewFixAttempts) &&
+      config.maxReviewFixAttempts >= 0 &&
+      config.maxReviewFixAttempts <= 10
+    ) {
+      this.maxReviewFixAttempts = config.maxReviewFixAttempts;
     }
     if (
       typeof config.maxMergeDeferralMs === 'number' &&
@@ -934,6 +968,40 @@ export class ShipRunner {
         this.pollTimer.unref?.();
       }
     }
+  }
+
+  /** Snapshot of the live runtime tuning knobs (used by settings wiring tests). */
+  getRuntimeConfig(): {
+    pollIntervalMs: number;
+    maxBranchUpdateAttempts: number;
+    maxMergeDeferralMs: number;
+    maxCiFixAttempts: number;
+    maxReviewFixAttempts: number;
+  } {
+    return {
+      pollIntervalMs: this.pollIntervalMs,
+      maxBranchUpdateAttempts: this.maxBranchUpdateAttempts,
+      maxMergeDeferralMs: this.maxMergeDeferralMs,
+      maxCiFixAttempts: this.maxCiFixAttempts,
+      maxReviewFixAttempts: this.maxReviewFixAttempts,
+    };
+  }
+
+  /**
+   * Effective retry limits for a session: an explicit `session.shipPolicy`
+   * override wins over the global runtime defaults; unknown sessions fall
+   * back to the global runtime defaults.
+   */
+  async getEffectiveRetryLimits(
+    sessionId: string,
+  ): Promise<{ maxCiFixAttempts: number; maxReviewFixAttempts: number }> {
+    const session = await this.deps.sessionStore.getById(sessionId);
+    return {
+      maxCiFixAttempts:
+        session?.shipPolicy?.maxCiFixAttempts ?? this.maxCiFixAttempts,
+      maxReviewFixAttempts:
+        session?.shipPolicy?.maxReviewFixAttempts ?? this.maxReviewFixAttempts,
+    };
   }
 
   /**
@@ -1008,13 +1076,32 @@ export class ShipRunner {
         );
       }
 
-      const effectivePolicy = resolveEffectiveShipPolicy(repo, session, opts);
+      const effectivePolicy = resolveEffectiveShipPolicy(repo, session, opts, {
+        maxCiFixAttempts: this.maxCiFixAttempts,
+        maxReviewFixAttempts: this.maxReviewFixAttempts,
+      });
 
-      // Persist effective policy onto session so crash recovery after server restart preserves mode & bump
+      // Persist effective policy onto session so crash recovery after server
+      // restart preserves mode & bump. Defaulted retry counts are omitted so
+      // later global Settings changes apply live instead of staying frozen on
+      // the session; explicitly provided (or previously stored) values persist.
+      const persistedPolicy: Partial<ShipPolicy> = { ...effectivePolicy };
+      if (
+        opts.maxCiFixAttempts === undefined &&
+        session.shipPolicy?.maxCiFixAttempts === undefined
+      ) {
+        delete persistedPolicy.maxCiFixAttempts;
+      }
+      if (
+        opts.maxReviewFixAttempts === undefined &&
+        session.shipPolicy?.maxReviewFixAttempts === undefined
+      ) {
+        delete persistedPolicy.maxReviewFixAttempts;
+      }
       await this.deps.sessionStore.update(session.id, {
         phase: 'ship',
         status: 'shipping',
-        shipPolicy: effectivePolicy,
+        shipPolicy: persistedPolicy,
       });
 
       const shipRunId = randomUUID();
@@ -1160,7 +1247,10 @@ export class ShipRunner {
         return this.failRun(current, session, `Repository "${session.repoId}" no longer exists`);
       }
 
-      const policy = resolveEffectiveShipPolicy(repo, session);
+      const policy = resolveEffectiveShipPolicy(repo, session, {}, {
+        maxCiFixAttempts: this.maxCiFixAttempts,
+        maxReviewFixAttempts: this.maxReviewFixAttempts,
+      });
       const worktreePath = session.worktreePath?.trim() || `/workspaces/sessions/${session.id}`;
 
       switch (current.status) {
@@ -1269,7 +1359,10 @@ export class ShipRunner {
       throw new RepoNotFoundError(session.repoId);
     }
 
-    const policy = resolveEffectiveShipPolicy(repo, session);
+    const policy = resolveEffectiveShipPolicy(repo, session, {}, {
+      maxCiFixAttempts: this.maxCiFixAttempts,
+      maxReviewFixAttempts: this.maxReviewFixAttempts,
+    });
     const details = normalizePipelineDetails(latest.pipelineDetails);
     const nextDetails: ShipPipelineDetails = {
       ...details,
@@ -1361,7 +1454,10 @@ export class ShipRunner {
       throw new RepoNotFoundError(session.repoId);
     }
 
-    const policy = resolveEffectiveShipPolicy(repo, session);
+    const policy = resolveEffectiveShipPolicy(repo, session, {}, {
+      maxCiFixAttempts: this.maxCiFixAttempts,
+      maxReviewFixAttempts: this.maxReviewFixAttempts,
+    });
     const wantsSkipReview = Boolean(opts.skipPrReview || opts.action === 'skip_review');
     const existingDetails = normalizePipelineDetails(latest.pipelineDetails);
 

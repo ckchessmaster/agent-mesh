@@ -43,7 +43,21 @@ export const FIELD_META: Record<SystemSettingKey, FieldMeta> = {
   memoryPromptMaxItems: { label: 'Memory prompt max items', kind: 'int' },
   securityAuditIntervalMs: { label: 'Security audit interval', kind: 'int', unit: 'ms' },
   shipPollIntervalMs: { label: 'Ship poll interval', kind: 'int', unit: 'ms' },
-  shipMaxBranchUpdateAttempts: { label: 'Max branch update attempts', kind: 'int' },
+  shipMaxCiFixAttempts: {
+    label: 'Max CI fix attempts',
+    kind: 'int',
+    description: 'Automated fix retries for CI failures and merge conflicts (0 disables)',
+  },
+  shipMaxReviewFixAttempts: {
+    label: 'Max PR review fix attempts',
+    kind: 'int',
+    description: 'Automated fix retries when PR review requests changes (0 disables)',
+  },
+  shipMaxBranchUpdateAttempts: {
+    label: 'Max branch update attempts',
+    kind: 'int',
+    description: 'Automatic GitHub update-branch calls when PR is behind base',
+  },
   shipMaxMergeDeferralMs: { label: 'Max merge deferral', kind: 'int', unit: 'ms' },
   authentikAuthorizationFlowSlug: { label: 'Authorization flow slug', kind: 'string' },
   authentikInvalidationFlowSlug: { label: 'Invalidation flow slug', kind: 'string' },

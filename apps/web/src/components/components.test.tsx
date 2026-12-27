@@ -4961,6 +4961,149 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     expect(reviewChatHtml).toContain('Read-only automated PR review session');
     expect(reviewChatHtml).toContain('← Back to parent session');
   });
+
+  it('uses server-resolved effectivePolicy retry limits in the Ship tab', () => {
+    const baseProps = {
+      open: true,
+      onClose: vi.fn(),
+      activeTab: 'ship' as const,
+      onChangeTab: vi.fn(),
+      session: sampleSession,
+      artifacts: [],
+      onSaveArtifact: vi.fn(async () => {}),
+      onExecuteAutopilot: vi.fn(async () => {}),
+      diff: null,
+      diffLoading: false,
+      diffError: null,
+      onRefreshDiff: vi.fn(async () => {}),
+      shipLoading: false,
+      shipError: null,
+      onRefreshShip: vi.fn(async () => {}),
+      onStartShip: vi.fn(async () => {}),
+      onCancelShip: vi.fn(async () => {}),
+      onRetryShip: vi.fn(async () => {}),
+      onSkipPrReview: vi.fn(async () => {}),
+      onSelectSession: vi.fn(),
+    };
+
+    // The PR review fix stepper shows the effective review-fix max.
+    const fixingHtml = renderToStaticMarkup(
+      <SideDrawer
+        {...baseProps}
+        shipStatus={{
+          shipRun: {
+            id: 'ship-eff-1',
+            sessionId: 'sess-1',
+            branchName: 'agentmesh/v3-pwa',
+            prNumber: 55,
+            prUrl: 'https://github.com/ckingdon/agent-mesh/pull/55',
+            ciStatus: 'passing',
+            ciFixAttempts: 0,
+            reviewFixAttempts: 1,
+            status: 'pr_review_fixing',
+            updatedAt: '2026-12-16T00:00:00.000Z',
+          },
+          history: [],
+          effectivePolicy: { maxCiFixAttempts: 3, maxReviewFixAttempts: 4 },
+        }}
+      />,
+    );
+    expect(fixingHtml).toContain('Fixing review findings (attempt 1/4)…');
+
+    // With review fixes disabled (0), a failed request_changes run offers the
+    // plain retry button instead of "Fix Review Issues & Continue".
+    const disabledReviewHtml = renderToStaticMarkup(
+      <SideDrawer
+        {...baseProps}
+        shipStatus={{
+          shipRun: {
+            id: 'ship-eff-2',
+            sessionId: 'sess-1',
+            branchName: 'agentmesh/v3-pwa',
+            prNumber: 56,
+            prUrl: 'https://github.com/ckingdon/agent-mesh/pull/56',
+            ciStatus: 'passing',
+            ciFixAttempts: 0,
+            status: 'failed',
+            lastError: 'PR review requested changes',
+            mergedAt: null,
+            releaseTag: null,
+            releaseUrl: null,
+            pipelineDetails: {
+              prChecks: [],
+              releaseWorkflowStatus: 'none',
+              releaseWorkflowRuns: [],
+              releasePublished: false,
+              releaseDraft: false,
+              reviewVerdict: 'request_changes',
+            },
+            createdAt: '2026-12-16T00:00:00.000Z',
+            updatedAt: '2026-12-16T00:05:00.000Z',
+          },
+          history: [],
+          effectivePolicy: { maxCiFixAttempts: 3, maxReviewFixAttempts: 0 },
+        }}
+      />,
+    );
+    expect(disabledReviewHtml).toContain('Continue / Retry Ship');
+    expect(disabledReviewHtml).not.toContain('Fix Review Issues &amp; Continue');
+
+    // The CI retry suffix on the retry button follows the effective CI max,
+    // with singular/plural forms and a bare label when CI fixes are disabled.
+    const failedCiRun = {
+      id: 'ship-eff-3',
+      sessionId: 'sess-1',
+      branchName: 'agentmesh/v3-pwa',
+      prNumber: 57,
+      prUrl: 'https://github.com/ckingdon/agent-mesh/pull/57',
+      ciStatus: 'failing' as const,
+      ciFixAttempts: 2,
+      status: 'failed' as const,
+      lastError: 'CI failed (test) after exhausting automated fix attempt(s)',
+      mergedAt: null,
+      releaseTag: null,
+      releaseUrl: null,
+      createdAt: '2026-12-16T00:00:00.000Z',
+      updatedAt: '2026-12-16T00:05:00.000Z',
+    };
+    const ciFiveHtml = renderToStaticMarkup(
+      <SideDrawer
+        {...baseProps}
+        shipStatus={{
+          shipRun: { ...failedCiRun },
+          history: [],
+          effectivePolicy: { maxCiFixAttempts: 5, maxReviewFixAttempts: 2 },
+        }}
+      />,
+    );
+    expect(ciFiveHtml).toContain('Continue / Retry Ship (+5 CI retries)');
+
+    const ciOneHtml = renderToStaticMarkup(
+      <SideDrawer
+        {...baseProps}
+        shipStatus={{
+          shipRun: { ...failedCiRun },
+          history: [],
+          effectivePolicy: { maxCiFixAttempts: 1, maxReviewFixAttempts: 2 },
+        }}
+      />,
+    );
+    expect(ciOneHtml).toContain('Continue / Retry Ship (+1 CI retry)');
+    expect(ciOneHtml).not.toContain('(+1 CI retries)');
+
+    const ciZeroHtml = renderToStaticMarkup(
+      <SideDrawer
+        {...baseProps}
+        shipStatus={{
+          shipRun: { ...failedCiRun },
+          history: [],
+          effectivePolicy: { maxCiFixAttempts: 0, maxReviewFixAttempts: 2 },
+        }}
+      />,
+    );
+    expect(ciZeroHtml).toContain('Continue / Retry Ship');
+    expect(ciZeroHtml).not.toContain('CI retries');
+  });
 });
 
 describe('UpdateToast', () => {

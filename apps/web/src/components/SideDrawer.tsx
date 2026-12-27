@@ -230,6 +230,16 @@ export function SideDrawer({
   ]);
 
   const activeRun = shipStatus?.shipRun ?? null;
+  // Effective retry limits: server-resolved values (global settings + session
+  // overrides) win, falling back to the session policy and code defaults.
+  const effectiveMaxCiFix =
+    shipStatus?.effectivePolicy?.maxCiFixAttempts ??
+    session?.shipPolicy?.maxCiFixAttempts ??
+    3;
+  const effectiveMaxReviewFix =
+    shipStatus?.effectivePolicy?.maxReviewFixAttempts ??
+    session?.shipPolicy?.maxReviewFixAttempts ??
+    2;
   const isShipActive = activeRun !== null && isActiveShipRunStatus(activeRun.status);
   const isMergedOnCurrentBranch =
     Boolean(activeRun?.mergedAt) &&
@@ -840,7 +850,7 @@ export function SideDrawer({
                         : activeRun.status === 'pr_reviewing'
                           ? 'Reviewer session analyzing the PR diff…'
                           : activeRun.status === 'pr_review_fixing'
-                            ? `Fixing review findings (attempt ${reviewFixAttempts})…`
+                            ? `Fixing review findings (attempt ${reviewFixAttempts}/${effectiveMaxReviewFix})…`
                             : reviewVerdict === 'approve'
                               ? 'Approved by automated reviewer'
                               : reviewVerdict === 'request_changes'
@@ -941,7 +951,7 @@ export function SideDrawer({
                         icon: Clock,
                         detail: `Status: ${activeRun.ciStatus}${
                           activeRun.ciFixAttempts > 0
-                            ? ` · Auto-fix attempts: ${activeRun.ciFixAttempts}`
+                            ? ` · Auto-fix attempts: ${activeRun.ciFixAttempts}/${effectiveMaxCiFix}`
                             : ''
                         }`,
                         extra:
@@ -1226,8 +1236,7 @@ export function SideDrawer({
                       Boolean(activeRun.prNumber) &&
                       !activeRun.mergedAt &&
                       !activeRun.releaseTag;
-                    const canAutoFixReview =
-                      blockedOnPrReview && (session.shipPolicy?.maxReviewFixAttempts ?? 2) > 0;
+                    const canAutoFixReview = blockedOnPrReview && effectiveMaxReviewFix > 0;
                     const skipActionLabel =
                       shipMode === 'pr_only' ? 'Skip Review & Finish' : 'Skip Review & Merge';
 
@@ -1256,8 +1265,8 @@ export function SideDrawer({
                           <span>
                             {canAutoFixReview
                               ? 'Fix Review Issues & Continue'
-                              : activeRun.ciFixAttempts > 0
-                                ? 'Continue / Retry Ship (+3 CI retries)'
+                              : activeRun.ciFixAttempts > 0 && effectiveMaxCiFix > 0
+                                ? `Continue / Retry Ship (+${effectiveMaxCiFix} CI ${effectiveMaxCiFix === 1 ? 'retry' : 'retries'})`
                                 : 'Continue / Retry Ship'}
                           </span>
                         </button>

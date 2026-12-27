@@ -2087,6 +2087,8 @@ describe('System settings boot + live wiring', () => {
         mcpDelegatedMaxResponseBytes: 4_194_304,
         mcpDelegatedCacheTtlMs: 60_000,
         mcpAuthFailRateLimitMax: 2,
+        shipMaxCiFixAttempts: 7,
+        shipMaxReviewFixAttempts: 6,
       },
       'tester',
     );
@@ -2108,6 +2110,11 @@ describe('System settings boot + live wiring', () => {
       callTimeoutMs: 45_000,
       maxResponseBytes: 4_194_304,
       cacheTtlMs: 60_000,
+    });
+    // Ship runner retry limits are settings-backed from boot.
+    expect(app.ctx.shipRunner.getRuntimeConfig()).toMatchObject({
+      maxCiFixAttempts: 7,
+      maxReviewFixAttempts: 6,
     });
 
     // Auth-fail limiter honours the boot override: with max=2 the third
@@ -2139,6 +2146,8 @@ describe('System settings boot + live wiring', () => {
         runnerUpdateGithubRepo: 'acme/live-updates',
         mcpDelegatedCallTimeoutMs: 90_000,
         authentikAuthorizationFlowSlug: 'live-auth-flow',
+        shipMaxCiFixAttempts: 8,
+        shipMaxReviewFixAttempts: 1,
       },
     });
     expect(res.statusCode).toBe(200);
@@ -2147,6 +2156,10 @@ describe('System settings boot + live wiring', () => {
     expect(app.ctx.runnerReleaseResolver.getRepo()).toBe('acme/live-updates');
     expect(app.ctx.delegatedMcpClient.getRuntimeConfig().callTimeoutMs).toBe(90_000);
     expect(app.ctx.authentikAdmin.getFlowDefaults().authorizationFlowSlug).toBe('live-auth-flow');
+    expect(app.ctx.shipRunner.getRuntimeConfig()).toMatchObject({
+      maxCiFixAttempts: 8,
+      maxReviewFixAttempts: 1,
+    });
 
     // Clearing the repo override restores the code default through onChange.
     const reset = await app.inject({
@@ -2157,6 +2170,19 @@ describe('System settings boot + live wiring', () => {
     });
     expect(reset.statusCode).toBe(200);
     expect(app.ctx.runnerReleaseResolver.getRepo()).toBe('ckchessmaster/agent-mesh');
+
+    // Resetting the ship retry limits (null) restores the code defaults live.
+    const shipReset = await app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: authHeaders,
+      payload: { shipMaxCiFixAttempts: null, shipMaxReviewFixAttempts: null },
+    });
+    expect(shipReset.statusCode).toBe(200);
+    expect(app.ctx.shipRunner.getRuntimeConfig()).toMatchObject({
+      maxCiFixAttempts: 3,
+      maxReviewFixAttempts: 2,
+    });
 
     // Fleet defaults: a DB override enters the centrally managed set pushed
     // to runners; resetting it drops the key (runners revert it to boot).
