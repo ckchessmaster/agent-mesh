@@ -1864,7 +1864,7 @@ export class RunnerHub implements RunnerDispatcher {
           const targetVer = message.lastUpdateResult.targetVersion;
           const versionSatisfied =
             Boolean(targetVer) &&
-            (compareSemver(message.version, targetVer!) >= 0 ||
+            ((compareSemver(message.version, targetVer!) ?? -1) >= 0 ||
               message.version.trim().replace(/^v/i, '') ===
                 targetVer!.trim().replace(/^v/i, ''));
           if (versionSatisfied) {
