@@ -19,7 +19,13 @@ import {
   RUNNER_LOG_FILENAME,
   uninstallWindowsAutostart,
 } from './autostart/index.js';
-import { loadEnvFileIfPresent, loadRunnerConfig, type RunnerConfig } from './config.js';
+import { loadEnvFileIfPresent, loadRunnerConfig, resolveTrayEnabled, type RunnerConfig } from './config.js';
+import {
+  PowerShellTrayTransport,
+  runRelaunchHelper,
+  spawnDetachedRelaunchHelper,
+  WindowsTrayController,
+} from './tray/index.js';
 import {
   RAM_HELPER_PURGE_FLAG,
   getRamHelperStatus,
@@ -54,6 +60,7 @@ export * from './desktop/index.js';
 export * from './memory/index.js';
 export * from './skills/index.js';
 export * from './updater/self-updater.js';
+export * from './tray/index.js';
 export * from './strata/index.js';
 export * from './runner-daemon.js';
 
@@ -252,6 +259,12 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
     return;
   }
 
+  if (argv.includes('--relaunch')) {
+    const exitCode = await runRelaunchHelper(argv);
+    process.exit(exitCode);
+    return;
+  }
+
   // Strictly-scoped standby purge invoked by the elevated AgentMeshRamPurgeHelper
   // Task Scheduler task. Takes no user-controlled parameters.
   if (argv.includes(RAM_HELPER_PURGE_FLAG)) {
@@ -433,7 +446,25 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
     }
   }
 
-  const runtime = createRunnerRuntime(config);
+  const logPath = config.logFile ?? path.join(runnerDir, RUNNER_LOG_FILENAME);
+  let trayController: WindowsTrayController | null = null;
+  const runtime = createRunnerRuntime(config, {
+    onConnected: () => {
+      trayController?.notifyStateChanged();
+    },
+    onDisconnected: () => {
+      trayController?.notifyStateChanged();
+    },
+    onStateChange: () => {
+      trayController?.notifyStateChanged();
+    },
+    onStrataStatusChange: (status) => {
+      trayController?.updateStrataStatus(status);
+    },
+    onStrataActionCompleted: (outcome) => {
+      trayController?.updateStrataStatus(outcome.status);
+    },
+  });
 
   let shuttingDown = false;
   const shutdown = (signal: string) => {
@@ -442,11 +473,56 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
     }
     shuttingDown = true;
     console.log(`[runner] Received ${signal}, shutting down runner "${config.runnerId}"...`);
-    void runtime.stop().finally(() => {
+    const stopTray = trayController ? trayController.dispose() : Promise.resolve();
+    void Promise.allSettled([stopTray, runtime.stop()]).finally(() => {
       releaseLock?.();
       process.exit(0);
     });
   };
+
+  if (resolveTrayEnabled(config, argv)) {
+    trayController = new WindowsTrayController({
+      daemon: runtime.daemon,
+      transport: new PowerShellTrayTransport(),
+      logFilePath: logPath,
+      runnerDir,
+      autostart: {
+        supported: process.platform === 'win32',
+        getStatus: () => getWindowsAutostartStatus({ taskName: config.autoStartTaskName }),
+        install: async () => {
+          await installWindowsAutostart({
+            taskName: config.autoStartTaskName,
+            exePath: process.execPath,
+          });
+        },
+        uninstall: async () => {
+          await uninstallWindowsAutostart({ taskName: config.autoStartTaskName });
+        },
+      },
+      onQuit: () => shutdown('TRAY_QUIT'),
+      onRestart: () => {
+        try {
+          spawnDetachedRelaunchHelper({
+            targetPath: process.execPath,
+            parentPid: process.pid,
+          });
+        } catch (err) {
+          console.error(
+            `[runner] Failed to spawn relaunch helper: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          return;
+        }
+        shutdown('TRAY_RESTART');
+      },
+      logger: console,
+    });
+    void trayController.start().catch((err: unknown) => {
+      console.warn(
+        `[runner] Windows system tray failed to start (continuing headless): ${err instanceof Error ? err.message : String(err)}`,
+      );
+      trayController = null;
+    });
+  }
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));

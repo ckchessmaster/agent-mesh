@@ -312,7 +312,7 @@ async function retryFileOp(
   }
 }
 
-async function waitForPidExit(
+export async function waitForPidExit(
   pid: number,
   timeoutMs: number,
   isPidAlive: (pid: number) => boolean,
