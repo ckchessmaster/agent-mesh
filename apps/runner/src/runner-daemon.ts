@@ -336,6 +336,7 @@ export interface RunnerDaemonOptions {
   exitProcessImpl?: (code: number) => void;
   onConnected?: () => void;
   onDisconnected?: (code: number, reason: string) => void;
+  onStateChange?: () => void;
   onSyncProviderProbes?: (
     targets: ProviderHealthProbeTarget[],
     options?: { forceProbe?: boolean },
@@ -345,6 +346,7 @@ export interface RunnerDaemonOptions {
   detectGpusImpl?: () => Promise<RunnerGpuInfo[]>;
   getDiskFreeMbImpl?: (targetPath: string) => Promise<number | undefined>;
   onStrataActionCompleted?: (outcome: StrataControlOutcome) => void;
+  onStrataStatusChange?: (status: RunnerStrataStatus) => void;
   harnessManager?: HarnessManager;
   installHarnessImpl?: (opts: InstallHarnessOptions) => Promise<InstallHarnessResult>;
   autoManageHarnesses?: boolean;
@@ -575,7 +577,9 @@ export class RunnerDaemon {
   private readonly detectGpusImpl: () => Promise<RunnerGpuInfo[]>;
   private readonly getDiskFreeMbImpl: (targetPath: string) => Promise<number | undefined>;
   private readonly logger?: RunnerWsClientLogger;
+  private readonly onStateChange?: () => void;
   private readonly onStrataActionCompleted?: (outcome: StrataControlOutcome) => void;
+  private readonly onStrataStatusChange?: (status: RunnerStrataStatus) => void;
   private readonly activeTurns = new Map<string, ActiveTurnRecord>();
   private readonly activeTurnPromises = new Set<Promise<void>>();
   private readonly activeComputerUseTurnIds = new Set<string>();
@@ -718,7 +722,9 @@ export class RunnerDaemon {
     this.effectiveAgentExecution = this.config.agentExecution;
     this.effectiveLabels = [...this.config.labels];
     this.onSyncProviderProbes = options.onSyncProviderProbes;
+    this.onStateChange = options.onStateChange;
     this.onStrataActionCompleted = options.onStrataActionCompleted;
+    this.onStrataStatusChange = options.onStrataStatusChange;
     this.detectGpusImpl = options.detectGpusImpl ?? (() => detectHostGpus());
     this.getDiskFreeMbImpl = options.getDiskFreeMbImpl ?? getDiskFreeMb;
     this.logger = options.logger;
@@ -1933,7 +1939,45 @@ export class RunnerDaemon {
     this.wsClient.send(result);
   }
 
-  private async handleClearMemory(message: ServerClearMemoryMessage): Promise<void> {
+  get version(): string {
+    return this.runnerVersion;
+  }
+
+  get isConnected(): boolean {
+    return this.wsClient.isConnected;
+  }
+
+  get isDraining(): boolean {
+    return this.drainingForUpdate;
+  }
+
+  getStateSnapshot(): {
+    runnerId: string;
+    role: RunnerRole;
+    version: string;
+    connected: boolean;
+    draining: boolean;
+    activeTurnCount: number;
+    activeTurnIds: string[];
+    serverWsUrl: string;
+  } {
+    const activeTurnIds = Array.from(this.activeTurns.keys());
+    return {
+      runnerId: this.config.runnerId,
+      role: this.config.role,
+      version: this.runnerVersion,
+      connected: this.wsClient.isConnected,
+      draining: this.drainingForUpdate,
+      activeTurnCount: activeTurnIds.length,
+      activeTurnIds,
+      serverWsUrl: this.config.serverWsUrl,
+    };
+  }
+
+  async clearMemory(
+    mode: 'safe' | 'aggressive' = 'safe',
+    options: { unloadStrata?: boolean } = {},
+  ) {
     // Clear RAM never unloads or stops Strata (no onUnloadStrata is passed).
     // Protect the runner itself, every Strata fleet instance, and live
     // terminal shells from working-set trimming / app-closing.
@@ -1943,22 +1987,81 @@ export class RunnerDaemon {
     ];
     const protectedSelfPids = process.ppid > 1 ? [process.ppid] : [];
     const result = await clearRunnerMemory({
-      mode: message.mode,
+      mode,
       // Legacy wire field: honored only when a caller explicitly requests it,
       // but Clear RAM itself never stops Strata.
-      unloadStrata: message.unloadStrata,
+      unloadStrata: options.unloadStrata,
       protectedPids,
       protectedSelfPids,
     });
     if (result.strataUnloaded) {
       await this.strataFleetManager.getStatuses({ maxAgeMs: 0 }).catch(() => []);
     }
+    return result;
+  }
+
+  private async handleClearMemory(message: ServerClearMemoryMessage): Promise<void> {
+    const result = await this.clearMemory(message.mode, {
+      unloadStrata: message.unloadStrata,
+    });
     this.wsClient.send({
       type: 'clear_memory_result',
       requestId: message.requestId,
       runnerId: this.config.runnerId,
       result,
     });
+  }
+
+  async controlStrata(
+    instanceId: string | undefined,
+    action: ServerStrataControlMessage['action'],
+    options: {
+      preset?: ServerStrataControlMessage['preset'];
+      model?: string;
+      reason?: ServerStrataControlMessage['reason'];
+      force?: boolean;
+    } = {},
+  ): Promise<StrataControlOutcome> {
+    const outcome = await this.strataFleetManager.control(instanceId, action, {
+      preset: options.preset,
+      model: options.model,
+      reason: options.reason,
+      force: options.force,
+    });
+    this.sendStrataStatus(outcome.status);
+    this.onStrataStatusChange?.(outcome.status);
+    if (
+      action === 'start' ||
+      action === 'stop' ||
+      action === 'restart' ||
+      action === 'unload' ||
+      action === 'bootstrap' ||
+      action === 'update' ||
+      action === 'switch_model'
+    ) {
+      this.onStrataActionCompleted?.(outcome);
+    }
+    this.onStateChange?.();
+    return outcome;
+  }
+
+  async updateStrataConfig(
+    instanceId: string | undefined,
+    input: {
+      autoStartEnabled?: boolean;
+      idleStopMinutes?: number;
+      preset?: ServerStrataConfigUpdateMessage['preset'];
+      model?: string | null;
+      contextTokens?: number | null;
+      dataDir?: string | null;
+      switchOnRequest?: boolean;
+    },
+  ): Promise<StrataControlOutcome> {
+    const outcome = await this.strataFleetManager.updateConfig(instanceId, input);
+    this.sendStrataStatus(outcome.status);
+    this.onStrataStatusChange?.(outcome.status);
+    this.onStateChange?.();
+    return outcome;
   }
 
   sendStrataStatus(strata: RunnerStrataStatus): void {
@@ -2103,7 +2206,7 @@ export class RunnerDaemon {
   }
 
   private async handleStrataControl(message: ServerStrataControlMessage): Promise<void> {
-    const outcome = await this.strataFleetManager.control(message.instanceId, message.action, {
+    const outcome = await this.controlStrata(message.instanceId, message.action, {
       preset: message.preset,
       model: message.model,
       reason: message.reason,
@@ -2119,25 +2222,16 @@ export class RunnerDaemon {
       ...(outcome.error ? { error: outcome.error } : {}),
       durationMs: outcome.durationMs,
     });
-    this.sendStrataStatus(outcome.status);
-    if (
-      message.action === 'start' ||
-      message.action === 'stop' ||
-      message.action === 'restart' ||
-      message.action === 'unload' ||
-      message.action === 'bootstrap' ||
-      message.action === 'update' ||
-      message.action === 'switch_model'
-    ) {
-      this.onStrataActionCompleted?.(outcome);
-    }
   }
 
   private async handleStrataConfigUpdate(message: ServerStrataConfigUpdateMessage): Promise<void> {
-    const outcome = await this.strataFleetManager.updateConfig(message.instanceId, {
+    const outcome = await this.updateStrataConfig(message.instanceId, {
       autoStartEnabled: message.autoStartEnabled,
       idleStopMinutes: message.idleStopMinutes,
       preset: message.preset,
+      // Preserve null (explicit clear) vs undefined (field omitted). The
+      // fleet manager and StrataManager.updateConfig treat null as "clear
+      // this setting" and undefined as "leave unchanged".
       model: message.model,
       contextTokens: message.contextTokens,
       dataDir: message.dataDir,
@@ -2153,7 +2247,6 @@ export class RunnerDaemon {
       ...(outcome.error ? { error: outcome.error } : {}),
       durationMs: outcome.durationMs,
     });
-    this.sendStrataStatus(outcome.status);
   }
 
   private async handleStrataCatalogRequest(
@@ -2502,6 +2595,7 @@ export class RunnerDaemon {
     this.updateInProgress = true;
     this.drainingForUpdate = true;
     const execDir = path.dirname(this.execPath);
+    this.onStateChange?.();
     const stagedPath = buildStagedBinaryPath(this.execPath);
     const logFile = this.config.logFile ?? path.join(execDir, 'runner.log');
 
@@ -2560,6 +2654,7 @@ export class RunnerDaemon {
       await fs.unlink(stagedPath).catch(() => {});
       this.updateInProgress = false;
       this.drainingForUpdate = false;
+      this.onStateChange?.();
       emitStatus('failed', {
         message: err instanceof Error ? err.message : String(err),
       });
@@ -2788,6 +2883,7 @@ export class RunnerDaemon {
       resolveDone,
     };
     this.activeTurns.set(message.turnId, record);
+    this.onStateChange?.();
 
     if (message.computerUse === true) {
       this.activeComputerUseTurnIds.add(message.turnId);
@@ -3063,6 +3159,7 @@ export class RunnerDaemon {
       }
       if (this.activeTurns.get(message.turnId) === record) {
         this.activeTurns.delete(message.turnId);
+        this.onStateChange?.();
       }
       if (this.activeComputerUseTurnIds.delete(message.turnId)) {
         void this.reconcileKeepAwake();

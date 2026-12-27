@@ -166,6 +166,7 @@ export const RunnerEnvSchema = z.object({
   RUNNER_UPDATE_ALLOWED_HOSTS: optionalNonEmptyString,
   RUNNER_AUTO_START: optionalBooleanUnsetDefault,
   RUNNER_AUTO_START_TASK_NAME: optionalNonEmptyString,
+  RUNNER_TRAY: optionalBooleanUnsetDefault,
   RUNNER_LOG_FILE: optionalNonEmptyString,
   RUNNER_POLYSTRATA_DIR: optionalNonEmptyString,
   RUNNER_POLYSTRATA_REPO: optionalNonEmptyString,
@@ -254,6 +255,7 @@ export interface RunnerConfig {
   updateAllowedHosts?: string[];
   autoStart: boolean;
   autoStartTaskName: string;
+  trayEnabled: boolean;
   logFile?: string;
   strata: {
     polystrataDir: string;
@@ -417,6 +419,9 @@ export function loadRunnerConfig(
     (platform === 'win32' && isStandalone && parsed.RUNNER_ROLE === 'local');
   const autoStartTaskName =
     parsed.RUNNER_AUTO_START_TASK_NAME ?? DEFAULT_WINDOWS_AUTOSTART_TASK_NAME;
+  const trayEnabled =
+    parsed.RUNNER_TRAY ??
+    (platform === 'win32' && isStandalone && parsed.RUNNER_ROLE === 'local');
   const updateAllowedHosts = parsed.RUNNER_UPDATE_ALLOWED_HOSTS
     ? parsed.RUNNER_UPDATE_ALLOWED_HOSTS.split(',')
         .map((h) => h.trim())
@@ -469,6 +474,7 @@ export function loadRunnerConfig(
     ...(updateAllowedHosts && updateAllowedHosts.length > 0 ? { updateAllowedHosts } : {}),
     autoStart,
     autoStartTaskName,
+    trayEnabled,
     ...(parsed.RUNNER_LOG_FILE ? { logFile: parsed.RUNNER_LOG_FILE } : {}),
     strata: {
       polystrataDir: parsed.RUNNER_POLYSTRATA_DIR ?? pathImpl.join(stateRoot, 'polystrata'),
@@ -500,4 +506,19 @@ export function loadRunnerConfig(
     },
     ...(parsed.RUNNER_TRIVY_VERSION ? { trivyVersion: parsed.RUNNER_TRIVY_VERSION } : {}),
   };
+}
+
+/**
+ * Resolves whether the Windows system tray icon should start for this invocation.
+ * `--no-tray` always disables; `--tray` forces enable on Windows even in dev mode.
+ */
+export function resolveTrayEnabled(
+  config: Pick<RunnerConfig, 'trayEnabled'>,
+  argv: readonly string[] = process.argv,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform !== 'win32') return false;
+  if (argv.includes('--no-tray')) return false;
+  if (argv.includes('--tray')) return true;
+  return config.trayEnabled;
 }

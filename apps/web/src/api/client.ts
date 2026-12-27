@@ -47,7 +47,11 @@ import type {
   CreateRunnerTokenResponse,
   CreateSessionInput,
   CustomSkill,
+  DashboardAnalyticsResponse,
+  DashboardOverviewResponse,
+  AnalyticsRange,
   DiffResultDto,
+  ScanAllSecurityResponse,
   DiscoverModelsInput,
   DiscoverModelsResponse,
   FleetHarnessSyncResponse,
@@ -1971,6 +1975,29 @@ export class ApiClient {
     const params = new URLSearchParams();
     params.set('token', token);
     return `${base}?${params.toString()}`;
+  }
+
+  async getDashboardOverview(): Promise<DashboardOverviewResponse> {
+    return this.request<DashboardOverviewResponse>('/api/dashboard/overview');
+  }
+
+  async getDashboardAnalytics(params: {
+    range?: AnalyticsRange;
+    projectId?: string | null;
+  } = {}): Promise<DashboardAnalyticsResponse> {
+    const qs = new URLSearchParams();
+    qs.set('range', params.range ?? '7d');
+    if (params.projectId) qs.set('projectId', params.projectId);
+    return this.request<DashboardAnalyticsResponse>(
+      `/api/dashboard/analytics?${qs.toString()}`,
+    );
+  }
+
+  async scanAllSecurity(): Promise<ScanAllSecurityResponse> {
+    return this.request<ScanAllSecurityResponse>('/api/security/scan-all', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
   }
 
   buildBenchmarkExportUrl(runId: string, format: 'json' | 'csv'): string {

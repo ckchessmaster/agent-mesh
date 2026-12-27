@@ -6,6 +6,7 @@ export * from './schemas/events.js';
 export * from './schemas/runner-rpc.js';
 export * from './schemas/settings.js';
 export * from './schemas/benchmarks.js';
+export * from './schemas/dashboard.js';
 export * from './schemas/security.js';
 export * from './benchmark-artifact.js';
 export * from './benchmark-presets.js';

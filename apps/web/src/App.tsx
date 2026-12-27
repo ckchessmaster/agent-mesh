@@ -42,9 +42,11 @@ import type {
 import { AuthProvider, useAuth } from './auth/AuthProvider';
 import { ChatView } from './components/ChatView';
 import { Composer } from './components/Composer';
+import { DashboardView, type DashboardTab } from './components/dashboard/DashboardView';
 import { MemoriesView } from './components/MemoriesView';
+import { MobileBottomNav } from './components/MobileBottomNav';
 import { NewSessionModal } from './components/NewSessionModal';
-import { ProjectDashboard } from './components/ProjectDashboard';
+import { ProjectDashboard, type ProjectDashboardTab } from './components/ProjectDashboard';
 import { ProjectModal } from './components/ProjectModal';
 import { RepoModal } from './components/RepoModal';
 import { ReposView } from './components/ReposView';
@@ -167,13 +169,20 @@ function readInitialUrlState(): {
   sessionId: string | null;
   projectId: string | null;
   view: WorkspaceView;
+  dashboardTab: DashboardTab;
 } {
   if (typeof window === 'undefined') {
-    return { sessionId: null, projectId: null, view: 'chat' };
+    return { sessionId: null, projectId: null, view: 'dashboard', dashboardTab: 'overview' };
   }
   const params = new URLSearchParams(window.location.search);
   const rawView = params.get('view');
+  const rawTab = params.get('tab');
+  const dashboardTab: DashboardTab = rawTab === 'analytics' ? 'analytics' : 'overview';
+  const sessionId = params.get('session');
+  const projectId = params.get('project');
   const view: WorkspaceView =
+    rawView === 'dashboard' ||
+    rawView === 'chat' ||
     rawView === 'routing' ||
     rawView === 'project' ||
     rawView === 'repos' ||
@@ -183,10 +192,10 @@ function readInitialUrlState(): {
     rawView === 'benchmarks' ||
     rawView === 'settings'
       ? rawView
-      : 'chat';
-  const sessionId = params.get('session');
-  const projectId = params.get('project');
-  return { sessionId, projectId, view };
+      : sessionId
+        ? 'chat'
+        : 'dashboard';
+  return { sessionId, projectId, view, dashboardTab };
 }
 
 function WorkspaceShell() {
@@ -197,6 +206,15 @@ function WorkspaceShell() {
 
   const initialUrl = useMemo(readInitialUrlState, []);
   const [activeView, setActiveView] = useState<WorkspaceView>(initialUrl.view);
+  const [dashboardTab, setDashboardTab] = useState<DashboardTab>(initialUrl.dashboardTab);
+  const [projectInitialTab, setProjectInitialTab] = useState<ProjectDashboardTab>('overview');
+  const [dashboardNeedsInputCount, setDashboardNeedsInputCount] = useState(0);
+  const handleOverviewLoaded = useCallback(
+    (ov: { kpis: { needsInput: number } }) => {
+      setDashboardNeedsInputCount(ov.kpis.needsInput);
+    },
+    [],
+  );
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
@@ -298,10 +316,16 @@ function WorkspaceShell() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const url = new URL(window.location.href);
-    if (activeView !== 'chat') {
+    if (activeView !== 'dashboard') {
       url.searchParams.set('view', activeView);
+      url.searchParams.delete('tab');
     } else {
-      url.searchParams.delete('view');
+      url.searchParams.set('view', 'dashboard');
+      if (dashboardTab === 'analytics') {
+        url.searchParams.set('tab', 'analytics');
+      } else {
+        url.searchParams.delete('tab');
+      }
     }
     if (activeProjectId) {
       url.searchParams.set('project', activeProjectId);
@@ -314,7 +338,7 @@ function WorkspaceShell() {
       url.searchParams.delete('session');
     }
     window.history.replaceState({}, '', url.toString());
-  }, [activeView, activeProjectId, activeSessionId]);
+  }, [activeView, dashboardTab, activeProjectId, activeSessionId]);
 
   // Listen for Service Worker notification navigation messages
   useEffect(() => {
@@ -1427,6 +1451,7 @@ function WorkspaceShell() {
         }}
         onSelectProject={(projectId) => {
           setActiveProjectId(projectId);
+          setProjectInitialTab('overview');
           setActiveView('project');
         }}
         onOpenNewProject={() => setNewProjectOpen(true)}
@@ -1435,6 +1460,10 @@ function WorkspaceShell() {
         }
         onUpdateSession={(id, patch) => void handleUpdateSessionFields(id, patch)}
         onDeleteSession={(id) => void handleDeleteSession(id)}
+        onOpenDashboardView={() => {
+          setDashboardTab('overview');
+          setActiveView('dashboard');
+        }}
         onOpenReposView={() => setActiveView('repos')}
         onOpenSkillsView={() => setActiveView('skills')}
         onOpenMemoriesView={() => setActiveView('memories')}
@@ -1450,7 +1479,7 @@ function WorkspaceShell() {
       {/* Main Column */}
       <div
         ref={columnScrollRef}
-        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden pb-16 lg:pb-0"
       >
         <TopBar
           activeView={activeView}
@@ -1500,7 +1529,34 @@ function WorkspaceShell() {
           </div>
         )}
 
-        {activeView === 'fleet' ? (
+        {activeView === 'dashboard' ? (
+          <DashboardView
+            tab={dashboardTab}
+            onChangeTab={setDashboardTab}
+            projects={projects}
+            onNewSession={() =>
+              setNewSessionState({ open: true, defaultProjectId: null })
+            }
+            onOpenSession={(sessionId) => {
+              setActiveSessionId(sessionId);
+              setActiveView('chat');
+            }}
+            onOpenShipSession={(sessionId) => {
+              setActiveSessionId(sessionId);
+              setRightDrawerTab('ship');
+              setRightDrawerOpen(true);
+              setActiveView('chat');
+            }}
+            onOpenProjectSecurity={(projectId) => {
+              setActiveProjectId(projectId);
+              setProjectInitialTab('security');
+              setActiveView('project');
+            }}
+            onOpenFleet={() => setActiveView('fleet')}
+            onOpenRouting={() => setActiveView('routing')}
+            onOverviewLoaded={handleOverviewLoaded}
+          />
+        ) : activeView === 'fleet' ? (
           <FleetView
             runners={runners}
             bootingRunners={bootingRunners}
@@ -1538,6 +1594,10 @@ function WorkspaceShell() {
             githubPats={githubPats}
             onRefreshGitHubPats={refreshGitHubPats}
             onOpenFleet={() => setActiveView('fleet')}
+            onOpenAnalytics={() => {
+              setDashboardTab('analytics');
+              setActiveView('dashboard');
+            }}
             runners={runners}
           />
         ) : activeView === 'skills' ? (
@@ -1613,6 +1673,7 @@ function WorkspaceShell() {
             providerStatuses={providerStatuses}
             policy={routingPolicy}
             loading={projectLoading}
+            initialTab={projectInitialTab}
             onSelectSession={(id) => {
               setActiveSessionId(id);
               setActiveView('chat');
@@ -1757,6 +1818,23 @@ function WorkspaceShell() {
           </div>
         )}
       </div>
+
+      {/* Mobile Bottom Navigation (< lg) */}
+      <MobileBottomNav
+        activeView={activeView}
+        dashboardTab={dashboardTab}
+        needsInputCount={dashboardNeedsInputCount}
+        onSelectOverview={() => {
+          setDashboardTab('overview');
+          setActiveView('dashboard');
+        }}
+        onSelectAnalytics={() => {
+          setDashboardTab('analytics');
+          setActiveView('dashboard');
+        }}
+        onSelectChats={() => setActiveView('chat')}
+        onOpenMore={() => setSidebarOpen(true)}
+      />
 
       {/* Modals */}
       {newProjectOpen && (

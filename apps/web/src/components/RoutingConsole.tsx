@@ -5,6 +5,7 @@ import {
   formatAuthVaultBundleKey,
   getDefaultOpenRouterBaseUrl,
   HarnessTypeSchema,
+  inferDefaultCostTier,
   MAX_PROVIDER_HTTP_TIMEOUT_MS,
   MIN_PROVIDER_HTTP_TIMEOUT_MS,
   resolveProviderKind,
@@ -12,6 +13,7 @@ import {
   THINKING_LEVELS,
   type CliHarnessAuthStatus,
   type CompanionAuthStatus,
+  type CostTier,
   type DiscoveredModel,
   type HarnessType,
   type ProviderKind,
@@ -64,7 +66,6 @@ import type {
   StrataInstanceDto,
   UpdateCliCompanionInput,
   UpdateProviderInput,
-  UsageRollupResult,
   WorkHoursOverride,
 } from '../api/types';
 import { formatContextTokens } from '../utils/context-usage';
@@ -118,6 +119,8 @@ export interface RoutingConsoleProps {
   initialCompanions?: CliCompanionDto[];
   /** Navigate to the top-level Fleet view (Strata fleet & runners). */
   onOpenFleet?: () => void;
+  /** Navigate to Dashboard -> Analytics tab. */
+  onOpenAnalytics?: () => void;
   /** Connected runners (for per-runner CLI authentication inspection & login). */
   runners?: RunnerDto[];
 }
@@ -240,11 +243,9 @@ export function RoutingConsole({
   initialCliAuthStatus = null,
   initialCompanions = [],
   onOpenFleet,
+  onOpenAnalytics,
   runners = [],
 }: RoutingConsoleProps) {
-  const [usageDays, setUsageDays] = useState<number>(7);
-  const [usage, setUsage] = useState<UsageRollupResult | null>(null);
-  const [usageLoading, setUsageLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [resettingId, setResettingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -421,35 +422,12 @@ export function RoutingConsole({
     return () => window.clearInterval(timer);
   }, [providerStatuses]);
 
-  // Fetch usage ledger
-  useEffect(() => {
-    let active = true;
-    const loadUsage = async () => {
-      setUsageLoading(true);
-      try {
-        const res = await apiClient.getRoutingUsage(usageDays);
-        if (active) setUsage(res);
-      } catch (err) {
-        if (active) {
-          setError(err instanceof Error ? err.message : 'Failed to load usage ledger');
-        }
-      } finally {
-        if (active) setUsageLoading(false);
-      }
-    };
-    void loadUsage();
-    return () => {
-      active = false;
-    };
-  }, [usageDays]);
-
   const handleRefresh = async (refreshBalance = false) => {
     setRefreshing(true);
     setError(null);
     try {
       await Promise.all([
         onRefreshAll(refreshBalance),
-        apiClient.getRoutingUsage(usageDays).then(setUsage),
         loadCliAuthStatus(),
         loadCompanions(),
         loadAuthVault(),
@@ -848,10 +826,6 @@ export function RoutingConsole({
       [tier]: { ...prev[tier], open: false },
     }));
   };
-  const maxProviderTurns = Math.max(
-    1,
-    ...(usage?.byProvider.map((b) => b.turns) ?? [1]),
-  );
 
   return (
     <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain overflow-x-hidden px-3 py-4 sm:px-6 sm:py-5">
@@ -1640,6 +1614,29 @@ export function RoutingConsole({
                                 Strata
                               </span>
                             )}
+                            {(() => {
+                              const tier = inferDefaultCostTier(p);
+                              const cls =
+                                tier === 'local'
+                                  ? 'border-emerald-600/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                                  : tier === 'subscription'
+                                    ? 'border-sky-600/35 bg-sky-500/15 text-sky-700 dark:text-sky-400'
+                                    : 'border-amber-600/35 bg-amber-500/15 text-amber-800 dark:text-amber-300';
+                              const label =
+                                tier === 'local'
+                                  ? 'Local'
+                                  : tier === 'subscription'
+                                    ? 'Subscription'
+                                    : 'Metered';
+                              return (
+                                <span
+                                  data-testid="provider-cost-tier-badge"
+                                  className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${cls}`}
+                                >
+                                  {label}
+                                </span>
+                              );
+                            })()}
                             {resolveProviderKind(p) === 'strata' && onOpenFleet && (
                               <button
                                 type="button"
@@ -1902,13 +1899,29 @@ export function RoutingConsole({
                           )}
                         </div>
                         <div className="min-w-0 rounded-xl bg-[var(--bg-elevated)] p-2">
-                          <div className="truncate text-[10px] text-[var(--text-muted)]">7d Turns / Cost</div>
+                          <div className="truncate text-[10px] text-[var(--text-muted)]">
+                            {inferDefaultCostTier(p) === 'metered'
+                              ? '7d Turns / Cost'
+                              : '7d Turns'}
+                          </div>
                           <div className="truncate font-semibold text-[var(--text-primary)]">
                             {item.usage.weeklyTurns}
-                            {weeklyCap ? ` / ${weeklyCap}` : ''} ·{' '}
-                            <span className="text-emerald-700 dark:text-emerald-400">
-                              {formatUsd(item.usage.weeklyCostUsd)}
-                            </span>
+                            {weeklyCap ? ` / ${weeklyCap}` : ''}
+                            {inferDefaultCostTier(p) === 'metered' ? (
+                              <>
+                                {' · '}
+                                <span className="text-emerald-700 dark:text-emerald-400">
+                                  {formatUsd(item.usage.weeklyCostUsd)}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                {' · '}
+                                <span className="text-[var(--text-muted)]">
+                                  {inferDefaultCostTier(p) === 'local' ? 'Free' : 'Flat fee'}
+                                </span>
+                              </>
+                            )}
                           </div>
                           {weeklyPct !== null && (
                             <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
@@ -2370,175 +2383,27 @@ export function RoutingConsole({
           </section>
         )}
 
-        {/* Section 3: Usage Ledger */}
-        <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        {/* Section 3: Usage & Cost Tier Analytics moved to Dashboard -> Analytics */}
+        <section className="flex flex-col justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:flex-row sm:items-center sm:p-5">
+          <div>
             <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
               <BarChart3 className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
-              Usage Ledger
+              Usage &amp; Cost Tier Analytics
             </h3>
-            <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
-              {[
-                { days: 1, label: '24h' },
-                { days: 7, label: '7d' },
-                { days: 30, label: '30d' },
-              ].map((opt) => (
-                <button
-                  key={opt.days}
-                  type="button"
-                  onClick={() => setUsageDays(opt.days)}
-                  className={`rounded-lg px-2.5 py-1 text-xs font-medium ${
-                    usageDays === opt.days
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+            <p className="mt-1 text-xs text-[var(--text-muted)]">
+              Synthetic spend estimates have been replaced by real Local vs. Subscription vs. Metered API shares, fallback causes, and the Model Capability Matrix on the Dashboard.
+            </p>
           </div>
-
-          {usageLoading && !usage ? (
-            <div className="flex items-center justify-center py-8 text-xs text-[var(--text-muted)]">
-              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              Loading usage…
-            </div>
-          ) : usage ? (
-            <div className="space-y-4">
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
-                  <div className="text-[11px] text-[var(--text-muted)]">Total Turns</div>
-                  <div className="mt-0.5 text-lg font-semibold text-[var(--text-primary)]">
-                    {usage.totals.turns}
-                  </div>
-                </div>
-                <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
-                  <div className="text-[11px] text-[var(--text-muted)]">Tokens (In / Out)</div>
-                  <div className="mt-0.5 text-lg font-semibold text-[var(--text-primary)]">
-                    {formatTokens(usage.totals.inputTokens + usage.totals.outputTokens)}
-                  </div>
-                </div>
-                <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
-                  <div className="text-[11px] text-[var(--text-muted)]">Est. Spend</div>
-                  <div className="mt-0.5 text-lg font-semibold text-emerald-700 dark:text-emerald-400">
-                    {formatUsd(usage.totals.costUsd)}
-                  </div>
-                </div>
-                <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
-                  <div className="text-[11px] text-[var(--text-muted)]">Failovers</div>
-                  <div className="mt-0.5 text-lg font-semibold text-amber-800 dark:text-amber-400">
-                    {usage.totals.failoverTurns}
-                  </div>
-                </div>
-              </div>
-
-              {usage.byProvider.length > 0 ? (
-                <>
-                  {/* Mobile Usage Cards */}
-                  <div className="space-y-2 sm:hidden">
-                    {usage.byProvider.map((row) => {
-                      const pct = Math.round((row.turns / maxProviderTurns) * 100);
-                      const { label: providerLabel } = resolveProvider(
-                        providerDirectory,
-                        row.key,
-                      );
-                      return (
-                        <div
-                          key={row.key}
-                          className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3 text-xs"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span
-                              className="min-w-0 truncate font-medium text-[var(--text-primary)]"
-                              title={row.key}
-                            >
-                              {providerLabel}
-                            </span>
-                            <span className="shrink-0 font-mono text-emerald-700 dark:text-emerald-400">
-                              {formatUsd(row.costUsd)}
-                            </span>
-                          </div>
-                          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--bg-surface)]">
-                            <div
-                              className="h-full rounded-full bg-indigo-500"
-                              style={{ width: `${pct}%` }}
-                            />
-                          </div>
-                          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
-                            <span>
-                              <strong className="text-[var(--text-primary)]">{row.turns}</strong> turns
-                            </span>
-                            <span className="text-amber-800 dark:text-amber-400">{row.failoverTurns} failovers</span>
-                            <span className="font-mono">
-                              {formatTokens(row.inputTokens + row.outputTokens)} tok
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Desktop Usage Table */}
-                  <div className="hidden overflow-x-auto sm:block">
-                    <table className="w-full text-left text-xs">
-                      <thead>
-                        <tr className="border-b border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
-                          <th className="py-2 pr-3 font-medium">Provider</th>
-                          <th className="py-2 pr-3 font-medium">Share</th>
-                          <th className="py-2 pr-3 font-medium text-right">Turns</th>
-                          <th className="py-2 pr-3 font-medium text-right">Failovers</th>
-                          <th className="py-2 pr-3 font-medium text-right">Tokens</th>
-                          <th className="py-2 font-medium text-right">Cost</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[var(--border-subtle)]">
-                        {usage.byProvider.map((row) => {
-                          const pct = Math.round((row.turns / maxProviderTurns) * 100);
-                          const { label: providerLabel } = resolveProvider(
-                            providerDirectory,
-                            row.key,
-                          );
-                          return (
-                            <tr key={row.key}>
-                              <td
-                                className="py-2.5 pr-3 font-medium text-[var(--text-primary)]"
-                                title={row.key}
-                              >
-                                {providerLabel}
-                              </td>
-                              <td className="w-36 py-2.5 pr-3">
-                                <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
-                                  <div
-                                    className="h-full rounded-full bg-indigo-500"
-                                    style={{ width: `${pct}%` }}
-                                  />
-                                </div>
-                              </td>
-                              <td className="py-2.5 pr-3 text-right">{row.turns}</td>
-                              <td className="py-2.5 pr-3 text-right text-amber-800 dark:text-amber-400">
-                                {row.failoverTurns}
-                              </td>
-                              <td className="py-2.5 pr-3 text-right font-mono text-[var(--text-secondary)]">
-                                {formatTokens(row.inputTokens + row.outputTokens)}
-                              </td>
-                              <td className="py-2.5 text-right font-mono text-emerald-700 dark:text-emerald-400">
-                                {formatUsd(row.costUsd)}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </>
-              ) : (
-                <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-6 text-center text-xs text-[var(--text-muted)]">
-                  No turns recorded in the last {usageDays} day{usageDays === 1 ? '' : 's'}.
-                </div>
-              )}
-            </div>
-          ) : null}
+          {onOpenAnalytics && (
+            <button
+              type="button"
+              onClick={onOpenAnalytics}
+              className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 text-xs font-semibold text-white transition hover:bg-indigo-500"
+            >
+              <BarChart3 className="h-3.5 w-3.5" />
+              View Analytics →
+            </button>
+          )}
         </section>
 
         {/* External OpenAI-compatible API keys (am_...) for /v1/* access */}
@@ -2663,6 +2528,9 @@ export function ProviderFormModal({
   const [id, setId] = useState(provider?.id ?? '');
   const [name, setName] = useState(provider?.name ?? '');
   const [providerKind, setProviderKind] = useState<ProviderKind>(initialKind);
+  const [costTier, setCostTier] = useState<CostTier>(() =>
+    provider ? inferDefaultCostTier(provider) : inferDefaultCostTier({ kind: initialKind }),
+  );
   const [harnessType, setHarnessType] = useState<HarnessType>(provider?.harnessType ?? 'copilot');
   const [modelId, setModelId] = useState(provider?.modelId ?? '');
   const [companionId, setCompanionId] = useState<string>(provider?.companionId ?? '');
@@ -2858,6 +2726,9 @@ export function ProviderFormModal({
 
   const handleSelectKind = (nextKind: ProviderKind) => {
     setProviderKind(nextKind);
+    if (!isEdit) {
+      setCostTier(inferDefaultCostTier({ kind: nextKind }));
+    }
     if (nextKind === 'openrouter') {
       const nextHarness: HarnessType =
         harnessType === 'claude' || harnessType === 'codex' ? harnessType : 'claude';
@@ -3057,6 +2928,7 @@ export function ProviderFormModal({
         const patch: UpdateProviderInput = {
           name: name.trim(),
           kind: providerKind,
+          costTier,
           harnessType,
           modelId: modelId.trim(),
           companionId: effectiveCompanionId || null,
@@ -3090,6 +2962,7 @@ export function ProviderFormModal({
           ...(id.trim() ? { id: id.trim() } : {}),
           name: name.trim(),
           kind: providerKind,
+          costTier,
           harnessType,
           modelId: modelId.trim(),
           ...(effectiveCompanionId ? { companionId: effectiveCompanionId } : {}),
@@ -3191,6 +3064,51 @@ export function ProviderFormModal({
                     role="radio"
                     aria-checked={active}
                     onClick={() => handleSelectKind(opt.value)}
+                    className={`rounded-lg px-2 py-1.5 text-left transition ${
+                      active
+                        ? 'bg-indigo-600 text-white shadow-xs'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <div className="text-[11px] font-semibold leading-tight">{opt.label}</div>
+                    <div
+                      className={`mt-0.5 text-[10px] leading-tight ${
+                        active ? 'text-indigo-100' : 'text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {opt.hint}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Billing Tier Selector */}
+          <div>
+            <span className="mb-1.5 block font-medium text-[var(--text-secondary)]">
+              Billing Tier
+            </span>
+            <div
+              role="radiogroup"
+              aria-label="Billing Tier"
+              className="grid grid-cols-3 gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1"
+            >
+              {(
+                [
+                  { value: 'local', label: 'Local', hint: 'Free / self-hosted' },
+                  { value: 'subscription', label: 'Subscription', hint: 'Flat fee CLI' },
+                  { value: 'metered', label: 'Metered API', hint: 'Actual $ spend' },
+                ] as const
+              ).map((opt) => {
+                const active = costTier === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => setCostTier(opt.value)}
                     className={`rounded-lg px-2 py-1.5 text-left transition ${
                       active
                         ? 'bg-indigo-600 text-white shadow-xs'

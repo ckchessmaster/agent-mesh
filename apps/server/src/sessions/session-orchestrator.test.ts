@@ -3781,7 +3781,8 @@ describe('Session context usage tracking', () => {
     expect(usage2.totalOutputTokens).toBe(500);
     expect(usage2.totalCacheReadTokens).toBe(83_000);
     expect(usage2.totalCacheWriteTokens).toBe(2_000);
-    expect(usage2.totalCostUsd).toBeCloseTo(0.08, 6);
+    // CLI providers default to costTier: 'subscription', so synthetic CLI dollar estimates are zeroed out.
+    expect(usage2.totalCostUsd).toBe(0);
 
     await app.close();
   });

@@ -1,4 +1,4 @@
-import type { HarnessType, ProviderKind } from './schemas/domain.js';
+import type { CostTier, HarnessType, ProviderKind } from './schemas/domain.js';
 
 export const DEFAULT_OPENROUTER_OPENAI_BASE_URL = 'https://openrouter.ai/api/v1';
 export const DEFAULT_OPENROUTER_ANTHROPIC_BASE_URL = 'https://openrouter.ai/api';
@@ -125,4 +125,68 @@ export function isCustomEndpointBaseUrl(baseUrl: string | null | undefined): boo
   }
 
   return !CLOUD_PROVIDER_SUFFIXES.some((suffix) => hostname.endsWith(suffix));
+}
+
+/**
+ * Returns `true` when `baseUrl` targets a loopback, RFC1918 private IPv4,
+ * Tailscale/internal hostname, or `.local` address.
+ */
+export function isLocalOrPrivateBaseUrl(baseUrl: string | null | undefined): boolean {
+  const hostname = parseHttpHostname(baseUrl);
+  if (!hostname) {
+    return false;
+  }
+  if (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '::1' ||
+    hostname === '[::1]' ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname.endsWith('.svc') ||
+    hostname.endsWith('.cluster.local') ||
+    hostname.endsWith('.ts.net')
+  ) {
+    return true;
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (a === 10 || a === 127) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
+/**
+ * Infers a sensible default billing tier when `costTier` is not explicitly set.
+ * - `strata` or local/private self-hosted endpoints -> `'local'`
+ * - CLI accounts without a custom/openrouter remote endpoint -> `'subscription'`
+ * - OpenRouter and external metered APIs -> `'metered'`
+ */
+export function inferDefaultCostTier(input: ProviderKindInput & { costTier?: CostTier | null }): CostTier {
+  if (
+    input.costTier === 'local' ||
+    input.costTier === 'subscription' ||
+    input.costTier === 'metered'
+  ) {
+    return input.costTier;
+  }
+  const kind = resolveProviderKind(input);
+  if (kind === 'strata') {
+    return 'local';
+  }
+  if (kind === 'openrouter') {
+    return 'metered';
+  }
+  if (input.baseUrl && isLocalOrPrivateBaseUrl(input.baseUrl)) {
+    return 'local';
+  }
+  if (kind === 'cli' && (!input.baseUrl || !input.baseUrl.trim())) {
+    return 'subscription';
+  }
+  return 'metered';
 }

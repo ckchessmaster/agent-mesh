@@ -25,6 +25,7 @@ import {
   RepoNotFoundError,
   RepoRequiredError,
   SessionNotFoundError,
+  SessionShippingConflictError,
 } from '../sessions/session-orchestrator.js';
 import type { SessionOrchestrator } from '../sessions/session-orchestrator.js';
 import type { SessionStore } from '../sessions/session-store.js';
@@ -399,6 +400,9 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
         }
         if (err instanceof NoUserMessageToRetryError) {
           return reply.code(400).send({ error: 'no_user_message', message: err.message });
+        }
+        if (err instanceof SessionShippingConflictError) {
+          return reply.code(409).send({ error: 'session_shipping', message: err.message });
         }
         throw err;
       }

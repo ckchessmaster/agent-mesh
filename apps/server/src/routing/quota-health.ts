@@ -4,6 +4,7 @@ import {
   type ProviderHealthProbeTarget,
   type ProviderHealthReportItem,
   type ProviderHealthState,
+  type UsageFailureReason,
 } from '@agentmesh/shared';
 import { resolveCompanionHealthCommand, type CliCompanionDto } from './companion-store.js';
 import type {
@@ -250,6 +251,68 @@ export function classifyProviderFailure(input: ProviderFailureInput): ProviderFa
     return 'auth_failure';
   }
 
+  return 'other';
+}
+
+const TIMEOUT_ERROR_CODES = new Set([
+  '504',
+  'etimedout',
+  'esockettimedout',
+  'turn_timeout',
+  'timeout',
+  'gateway_timeout',
+]);
+
+const TIMEOUT_ERROR_MESSAGE_RE =
+  /\b(?:timed?\s*out(?:\s+after)?|timeout\s+(?:after|exceeded)|inactivity\s+timeout|wall[-\s]?clock\s+timeout|gateway\s+timeout|http(?:\s+status)?\s*[:/]?\s*504|status(?:\s+code)?\s*[:=]?\s*504|etimedout|esockettimedout)\b/i;
+
+const RUNNER_DISCONNECT_CODES = new Set([
+  'runner_disconnected',
+  'companion_offline',
+]);
+
+const CONTEXT_OVERFLOW_CODES = new Set([
+  'vram_exhausted',
+  'context_overflow',
+  'context_length_exceeded',
+]);
+
+/**
+ * Classifies a failed turn attempt into a structured analytics `failureReason`
+ * so Dashboard Reliability & Fallbacks can accurately separate Timeouts (504 /
+ * inactivity / wall-clock) from 429/Quota, Runner Disconnects, Auth Failures,
+ * Context Overflow, and generic Crashes — without changing circuit-breaker
+ * cooldown behavior in `classifyProviderFailure()`.
+ */
+export function classifyUsageFailureReason(input: ProviderFailureInput): UsageFailureReason {
+  const code = input.errorCode?.trim().toLowerCase() ?? '';
+  const msg = input.errorMessage?.trim().toLowerCase() ?? '';
+
+  if (RUNNER_DISCONNECT_CODES.has(code) || /\brunner[_\s-]?disconnected\b/i.test(msg)) {
+    return 'runner_disconnect';
+  }
+
+  if (
+    input.httpStatus === 504 ||
+    TIMEOUT_ERROR_CODES.has(code) ||
+    TIMEOUT_ERROR_MESSAGE_RE.test(msg)
+  ) {
+    return 'timeout';
+  }
+
+  if (
+    CONTEXT_OVERFLOW_CODES.has(code) ||
+    /\b(?:context[_\s-]?(?:length|window)|vram[_\s-]?exhausted|out\s+of\s+memory|kv[_\s-]?cache)\b/i.test(
+      msg,
+    )
+  ) {
+    return 'context_overflow';
+  }
+
+  const kind = classifyProviderFailure(input);
+  if (kind === 'rate_limit') return 'rate_limit';
+  if (kind === 'auth_failure') return 'auth_failure';
+  if (kind === 'service_unavailable' || kind === 'other') return 'crash';
   return 'other';
 }
 

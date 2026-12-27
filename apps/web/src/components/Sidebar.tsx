@@ -11,6 +11,7 @@ import {
   FolderGit2,
   FolderPlus,
   GitBranch,
+  LayoutDashboard,
   LogOut,
   MessageSquare,
   MessageSquarePlus,
@@ -48,13 +49,14 @@ export interface SidebarProps {
   ) => void;
   onDeleteSession: (sessionId: string) => void;
   onOpenReposView: () => void;
+  onOpenDashboardView?: () => void;
   onOpenSkillsView?: () => void;
   onOpenMemoriesView?: () => void;
   onOpenFleetView?: () => void;
   onOpenBenchmarksView?: () => void;
   onOpenRoutingConsole: () => void;
   onOpenSettingsView?: () => void;
-  activeView?: 'chat' | 'project' | 'repos' | 'routing' | 'skills' | 'memories' | 'fleet' | 'benchmarks' | 'settings';
+  activeView?: 'dashboard' | 'chat' | 'project' | 'repos' | 'routing' | 'skills' | 'memories' | 'fleet' | 'benchmarks' | 'settings';
   showSignOut: boolean;
   userName?: string;
   onSignOut: () => void;
@@ -101,6 +103,7 @@ export function Sidebar({
   onUpdateSession,
   onDeleteSession,
   onOpenReposView,
+  onOpenDashboardView,
   onOpenSkillsView,
   onOpenMemoriesView,
   onOpenFleetView,
@@ -342,7 +345,24 @@ export function Sidebar({
       </div>
 
       {/* Quick Action Buttons */}
-      <div className="border-b border-[var(--border-subtle)] p-3">
+      <div className="space-y-1.5 border-b border-[var(--border-subtle)] p-3">
+        {onOpenDashboardView && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenDashboardView();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition ${
+              activeView === 'dashboard'
+                ? 'bg-indigo-500/15 text-indigo-700 ring-1 ring-indigo-500/30 dark:text-indigo-400'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <LayoutDashboard className="h-3.5 w-3.5" />
+            Dashboard
+          </button>
+        )}
         <button
           type="button"
           onClick={() => {

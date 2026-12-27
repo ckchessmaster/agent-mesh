@@ -41,6 +41,22 @@ export const RunnerLabelSchema = z
 export const ProviderKindSchema = z.enum(['cli', 'openrouter', 'custom', 'strata']);
 export type ProviderKind = z.infer<typeof ProviderKindSchema>;
 
+export const CostTierSchema = z.enum(['local', 'subscription', 'metered']);
+export type CostTier = z.infer<typeof CostTierSchema>;
+
+export const UsageFailureReasonSchema = z.enum([
+  'timeout',
+  'rate_limit',
+  'crash',
+  'runner_disconnect',
+  'auth_failure',
+  'context_overflow',
+  'other',
+]);
+export type UsageFailureReason = z.infer<typeof UsageFailureReasonSchema>;
+
+export const DASHBOARD_STALLED_THRESHOLD_MS = 30 * 60 * 1000;
+
 export const RoutingTierSchema = z.enum(['high', 'medium', 'low']);
 export type RoutingTier = z.infer<typeof RoutingTierSchema>;
 

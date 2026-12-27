@@ -125,6 +125,10 @@ export function ProjectDashboard({
 
   const [activeTab, setActiveTab] = useState<ProjectDashboardTab>(initialTab);
 
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab, project.id]);
+
   // Overview quick-start state
   const [quickPrompt, setQuickPrompt] = useState('');
   const [quickMode, setQuickMode] = useState<SessionMode>('grill_me');

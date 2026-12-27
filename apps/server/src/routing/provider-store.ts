@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import {
+  CostTierSchema,
   getDefaultOpenRouterBaseUrl,
   HarnessTypeSchema,
+  inferDefaultCostTier,
   ProviderHealthStateSchema,
   ProviderHttpTimeoutMsSchema,
   ProviderKindSchema,
@@ -12,6 +14,7 @@ import {
   ThinkingLevelSchema,
 } from '@agentmesh/shared';
 import type {
+  CostTier,
   HarnessType,
   ProviderHealthState,
   ProviderKind,
@@ -80,6 +83,7 @@ export const CreateProviderBodySchema = z.object({
     .optional(),
   name: z.string().min(1).max(200),
   kind: ProviderKindSchema.optional(),
+  costTier: CostTierSchema.optional(),
   harnessType: HarnessTypeSchema,
   baseUrl: z.string().url().nullable().optional(),
   modelId: z.string().trim().max(200).optional().default(''),
@@ -104,6 +108,7 @@ export type CreateProviderBody = z.infer<typeof CreateProviderBodySchema>;
 export const UpdateProviderBodySchema = z.object({
   name: z.string().min(1).max(200).optional(),
   kind: ProviderKindSchema.optional(),
+  costTier: CostTierSchema.optional(),
   harnessType: HarnessTypeSchema.optional(),
   baseUrl: z.string().url().nullable().optional(),
   modelId: z.string().trim().max(200).optional(),
@@ -141,6 +146,7 @@ export interface ProviderAccountDto {
   id: string;
   name: string;
   kind: ProviderKind;
+  costTier: CostTier;
   harnessType: HarnessType;
   baseUrl: string | null;
   modelId: string;
@@ -350,6 +356,12 @@ function rowToDto(row: ProviderAccountRow, encryptionKey: Buffer): ProviderAccou
       baseUrl: row.baseUrl,
       quotaConfigJson,
     }),
+    costTier: inferDefaultCostTier({
+      kind: row.kind,
+      costTier: row.costTier,
+      baseUrl: row.baseUrl,
+      quotaConfigJson,
+    }),
     harnessType: row.harnessType,
     baseUrl: row.baseUrl ?? null,
     modelId: row.modelId,
@@ -425,6 +437,12 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
     const resolvedBaseUrl =
       input.baseUrl ??
       (kind === 'openrouter' ? getDefaultOpenRouterBaseUrl(input.harnessType) : null);
+    const costTier = inferDefaultCostTier({
+      kind,
+      costTier: input.costTier,
+      baseUrl: resolvedBaseUrl,
+      quotaConfigJson: input.quotaConfigJson,
+    });
     const encryptedCreds = input.credentials
       ? encryptJson(input.credentials, this.encryptionKey)
       : null;
@@ -446,6 +464,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
           id,
           name: input.name,
           kind,
+          costTier,
           harnessType: input.harnessType,
           baseUrl: resolvedBaseUrl,
           modelId: input.modelId,
@@ -491,6 +510,7 @@ export class DrizzleProviderAccountStore implements ProviderAccountStore {
 
     if (input.name !== undefined) patch.name = input.name;
     if (input.kind !== undefined) patch.kind = input.kind;
+    if (input.costTier !== undefined) patch.costTier = input.costTier;
     if (input.harnessType !== undefined) patch.harnessType = input.harnessType;
     if (input.baseUrl !== undefined) patch.baseUrl = input.baseUrl;
     if (input.modelId !== undefined) patch.modelId = input.modelId;
@@ -633,6 +653,12 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
       id,
       name: input.name,
       kind,
+      costTier: inferDefaultCostTier({
+        kind,
+        costTier: input.costTier,
+        baseUrl: resolvedBaseUrl,
+        quotaConfigJson: input.quotaConfigJson,
+      }),
       harnessType: input.harnessType,
       baseUrl: resolvedBaseUrl,
       modelId: input.modelId,
@@ -688,6 +714,7 @@ export class InMemoryProviderAccountStore implements ProviderAccountStore {
       ...existing,
       name: input.name ?? existing.name,
       kind: input.kind ?? existing.kind,
+      costTier: input.costTier ?? existing.costTier,
       harnessType: input.harnessType ?? existing.harnessType,
       baseUrl: input.baseUrl !== undefined ? input.baseUrl : existing.baseUrl,
       modelId: input.modelId ?? existing.modelId,

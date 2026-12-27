@@ -493,6 +493,51 @@ describe('StrataManager (Managed PolyStrata)', () => {
     expect(badCtx.ok).toBe(false);
   });
 
+  it('clears model/contextTokens/dataDir on explicit null and preserves them when omitted', async () => {
+    const fx = makeFixtures();
+
+    const seeded = await fx.manager.updateConfig({
+      model: 'qwen36',
+      contextTokens: 131_072,
+      dataDir: 'E:\\AI\\LLM\\PolyStrata-data',
+    });
+    expect(seeded.ok).toBe(true);
+    expect(seeded.status.configuredModel).toBe('qwen36');
+    expect(seeded.status.configuredContextTokens).toBe(131_072);
+    expect(seeded.status.dataDir).toBe('E:\\AI\\LLM\\PolyStrata-data');
+
+    // Omitted fields (undefined) must leave existing settings untouched.
+    const untouched = await fx.manager.updateConfig({ autoStartEnabled: true });
+    expect(untouched.ok).toBe(true);
+    expect(untouched.status.configuredModel).toBe('qwen36');
+    expect(untouched.status.configuredContextTokens).toBe(131_072);
+    expect(untouched.status.dataDir).toBe('E:\\AI\\LLM\\PolyStrata-data');
+
+    // Explicit null clears the persisted settings (regression: the daemon
+    // used to coerce null -> undefined, silently dropping the clear).
+    const cleared = await fx.manager.updateConfig({
+      model: null,
+      contextTokens: null,
+      dataDir: null,
+    });
+    expect(cleared.ok).toBe(true);
+    expect(cleared.status.configuredModel).toBeNull();
+    expect(cleared.status.configuredContextTokens).toBeNull();
+    // Clearing dataDir resets to the configured default data directory
+    // (getEffectiveDataDir falls back to config.strata.dataDir when null).
+    expect(cleared.status.dataDir).toBe('C:\\AgentMesh\\.state\\polystrata-data');
+
+    const persistedPath = path.win32.join('C:\\AgentMesh\\.state', 'strata-control.json');
+    const persisted = JSON.parse(fx.files.get(persistedPath) ?? '{}') as {
+      model?: unknown;
+      contextTokens?: unknown;
+      dataDir?: unknown;
+    };
+    expect(persisted.model).toBeNull();
+    expect(persisted.contextTokens).toBeNull();
+    expect(persisted.dataDir).toBeNull();
+  });
+
   it('parses netstat (win32) and ss (linux) listening sockets accurately', () => {
     expect(
       parseListeningSockets(

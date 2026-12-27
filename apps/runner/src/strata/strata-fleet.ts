@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type {
   RunnerStrataInstanceStatus,
+  RunnerStrataStatus,
   StrataControlAction,
   StrataInstallJobStatus,
 } from '@agentmesh/shared';
@@ -198,6 +199,31 @@ export class StrataFleetManager {
     return this.extraManagers.get(instanceId) ?? this.primaryManager;
   }
 
+  /**
+   * Enriches a bare RunnerStrataStatus (from probeStatus/control/updateConfig)
+   * with the fleet instance identity (instanceId + displayName) so consumers
+   * like the tray controller can key entries correctly instead of defaulting
+   * every status to 'default'.
+   */
+  private async enrichStatus(
+    instanceId: string | undefined,
+    status: RunnerStrataStatus,
+  ): Promise<RunnerStrataInstanceStatus> {
+    const resolvedId = instanceId || 'default';
+    // Ensure fleet config is loaded so we can resolve displayName for
+    // non-default instances. loadFleetInstances() is idempotent.
+    await this.loadFleetInstances();
+    const instanceConfig =
+      resolvedId === 'default'
+        ? undefined
+        : this.fleetInstances.find((entry) => entry.instanceId === resolvedId);
+    return {
+      ...status,
+      instanceId: resolvedId,
+      ...(instanceConfig?.displayName ? { displayName: instanceConfig.displayName } : {}),
+    };
+  }
+
   getLogTargets(): Array<{ instanceId: string; logPath: string }> {
     const managers = [this.primaryManager, ...Array.from(this.extraManagers.values())];
     return managers.map((manager) => ({
@@ -244,7 +270,11 @@ export class StrataFleetManager {
     } = {},
   ): Promise<StrataControlOutcome> {
     const manager = this.getManager(instanceId);
-    return manager.control(action, options);
+    const outcome = await manager.control(action, options);
+    return {
+      ...outcome,
+      status: await this.enrichStatus(instanceId, outcome.status),
+    };
   }
 
   async updateConfig(
@@ -260,7 +290,11 @@ export class StrataFleetManager {
     },
   ): Promise<StrataControlOutcome> {
     const manager = this.getManager(instanceId);
-    return manager.updateConfig(input);
+    const outcome = await manager.updateConfig(input);
+    return {
+      ...outcome,
+      status: await this.enrichStatus(instanceId, outcome.status),
+    };
   }
 
   async getCatalog(instanceId: string | undefined) {

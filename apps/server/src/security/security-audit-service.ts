@@ -1,5 +1,6 @@
 import type {
   RunnerSecurityScanResultMessage,
+  ScanAllSecurityResponse,
   SecurityFinding,
   SecurityScan,
   SecuritySummary,
@@ -206,6 +207,67 @@ export class SecurityAuditService {
     }
 
     return createdScans;
+  }
+
+  /**
+   * Triggers a manual security scan across all eligible (non-archived, repo-linked)
+   * projects, skipping any project that already has a `queued` or `running` scan.
+   */
+  async scanAllProjects(
+    triggerType: SecurityTriggerType = 'manual',
+  ): Promise<ScanAllSecurityResponse> {
+    const projects = await this.deps.projectStore.list();
+    const triggered: ScanAllSecurityResponse['triggered'] = [];
+    const skipped: ScanAllSecurityResponse['skipped'] = [];
+    const errors: ScanAllSecurityResponse['errors'] = [];
+
+    for (const project of projects) {
+      if (project.archivedAt) {
+        skipped.push({
+          projectId: project.id,
+          projectName: project.name,
+          reason: 'archived',
+        });
+        continue;
+      }
+
+      const repoLinks = await this.deps.projectStore.listRepoLinks(project.id);
+      if (repoLinks.length === 0) {
+        skipped.push({
+          projectId: project.id,
+          projectName: project.name,
+          reason: 'no_linked_repos',
+        });
+        continue;
+      }
+
+      const latest = await this.deps.securityStore.getLatestScanByProject(project.id);
+      if (latest && (latest.status === 'queued' || latest.status === 'running')) {
+        skipped.push({
+          projectId: project.id,
+          projectName: project.name,
+          reason: 'already_scanning',
+        });
+        continue;
+      }
+
+      try {
+        const scans = await this.triggerProjectScan(project.id, triggerType);
+        triggered.push({
+          projectId: project.id,
+          projectName: project.name,
+          scanCount: scans.length,
+        });
+      } catch (err) {
+        errors.push({
+          projectId: project.id,
+          projectName: project.name,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return { triggered, skipped, errors };
   }
 
   async triggerRescanForMergedSession(

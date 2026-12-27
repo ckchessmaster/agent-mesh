@@ -1,0 +1,635 @@
+import { randomBytes } from 'node:crypto';
+import Fastify from 'fastify';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  DASHBOARD_STALLED_THRESHOLD_MS,
+  inferDefaultCostTier,
+} from '@agentmesh/shared';
+import { DashboardService } from '../dashboard/dashboard-service.js';
+import { InMemoryProjectStore } from '../projects/project-store.js';
+import { InMemoryProviderAccountStore } from '../routing/provider-store.js';
+import {
+  classifyProviderFailure,
+  classifyUsageFailureReason,
+} from '../routing/quota-health.js';
+import { InMemoryUsageLedgerStore } from '../routing/usage-store.js';
+import { registerDashboardRoutes } from '../routes/dashboard.js';
+import { registerSecurityRoutes } from '../routes/security.js';
+import { InMemorySecurityAuditStore } from '../security/security-audit-store.js';
+import { SecurityAuditService } from '../security/security-audit-service.js';
+import { InMemorySessionStore } from '../sessions/session-store.js';
+import { InMemoryShipRunStore } from '../ship/ship-store.js';
+
+const encKey = randomBytes(32);
+
+describe('inferDefaultCostTier', () => {
+  it('classifies strata and local/private endpoints as local', () => {
+    expect(inferDefaultCostTier({ kind: 'strata' })).toBe('local');
+    expect(
+      inferDefaultCostTier({ kind: 'custom', baseUrl: 'http://192.168.50.10:8080/v1' }),
+    ).toBe('local');
+    expect(inferDefaultCostTier({ kind: 'custom', baseUrl: 'http://localhost:11434/v1' })).toBe(
+      'local',
+    );
+  });
+
+  it('classifies cli without remote endpoint as subscription and openrouter as metered', () => {
+    expect(inferDefaultCostTier({ kind: 'cli', baseUrl: null })).toBe('subscription');
+    expect(inferDefaultCostTier({ kind: 'openrouter' })).toBe('metered');
+    expect(
+      inferDefaultCostTier({ kind: 'custom', baseUrl: 'https://api.example.com/v1' }),
+    ).toBe('metered');
+  });
+
+  it('respects explicit costTier override', () => {
+    expect(inferDefaultCostTier({ kind: 'cli', costTier: 'metered' })).toBe('metered');
+  });
+});
+
+describe('classifyUsageFailureReason', () => {
+  it('separates 504 timeouts from generic crashes without altering classifyProviderFailure', () => {
+    const input = {
+      httpStatus: 504,
+      errorCode: 'service_unavailable',
+      errorMessage: 'Turn abc timed out after 120000ms (wall_clock)',
+    };
+    expect(classifyProviderFailure(input)).toBe('service_unavailable');
+    expect(classifyUsageFailureReason(input)).toBe('timeout');
+  });
+
+  it('classifies 429, runner disconnects, auth failures, context overflow, and crashes', () => {
+    expect(classifyUsageFailureReason({ httpStatus: 429, errorCode: '429' })).toBe('rate_limit');
+    expect(classifyUsageFailureReason({ errorCode: 'runner_disconnected' })).toBe(
+      'runner_disconnect',
+    );
+    expect(classifyUsageFailureReason({ httpStatus: 401, errorCode: 'unauthorized' })).toBe(
+      'auth_failure',
+    );
+    expect(classifyUsageFailureReason({ errorCode: 'vram_exhausted' })).toBe('context_overflow');
+    expect(classifyUsageFailureReason({ httpStatus: 500, errorMessage: 'boom' })).toBe('crash');
+  });
+});
+
+describe('DashboardService', () => {
+  async function createFixture() {
+    const projectStore = new InMemoryProjectStore();
+    const sessionStore = new InMemorySessionStore();
+    const providerStore = new InMemoryProviderAccountStore(encKey);
+    const usageStore = new InMemoryUsageLedgerStore();
+    const shipStore = new InMemoryShipRunStore();
+    const securityStore = new InMemorySecurityAuditStore();
+
+    const service = new DashboardService({
+      sessionStore,
+      projectStore,
+      providerStore,
+      usageStore,
+      shipStore,
+      securityStore,
+      listRunners: () => [
+        {
+          runnerId: 'runner-1',
+          hostname: 'gpu-node-1',
+          platform: 'linux',
+          role: 'pooled',
+          labels: ['gpu'],
+          capabilities: [],
+          activeTurnIds: ['turn-1'],
+          maxConcurrentTurns: 2,
+          connectedAt: new Date().toISOString(),
+          lastHeartbeatAt: new Date().toISOString(),
+        } as never,
+      ],
+    });
+
+    return { projectStore, sessionStore, providerStore, usageStore, shipStore, securityStore, service };
+  }
+
+  it('builds Action Queue with stalled safeguard and excludes in_progress / medium findings', async () => {
+    const f = await createFixture();
+    const now = new Date('2026-12-27T19:00:00.000Z');
+    const project = await f.projectStore.create({ name: 'AgentMesh' });
+
+    const waiting = await f.sessionStore.create({
+      projectId: project.id,
+      title: 'Waiting Grill',
+      mode: 'grill_me',
+      phase: 'grill_me',
+      status: 'waiting_user',
+    });
+
+    // Long-running local turn: created 60m ago, but lastActivityAt refreshed 5m ago -> NOT stalled!
+    const longActive = await f.sessionStore.create({
+      projectId: project.id,
+      title: 'Long Local Turn',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'running',
+    });
+    await f.sessionStore.touchLastActivity([longActive.id], new Date(now.getTime() - 5 * 60_000));
+
+    // Truly stalled session: no activity for > 30m -> FLAGGED stalled!
+    const stalled = await f.sessionStore.create({
+      projectId: project.id,
+      title: 'Stalled Turn',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'running',
+    });
+    await f.sessionStore.touchLastActivity(
+      [stalled.id],
+      new Date(now.getTime() - DASHBOARD_STALLED_THRESHOLD_MS - 60_000),
+    );
+
+    const errored = await f.sessionStore.create({
+      projectId: project.id,
+      title: 'Failed Turn',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'error',
+    });
+
+    const failedShipSession = await f.sessionStore.create({
+      projectId: project.id,
+      title: 'Failed Ship Session',
+      mode: 'autopilot',
+      phase: 'ship',
+      status: 'idle',
+    });
+    await f.shipStore.create({
+      sessionId: failedShipSession.id,
+      branchName: 'agentmesh/fail-ship',
+      status: 'failed',
+      lastError: 'CI failed',
+    });
+
+    const scan = await f.securityStore.createScan({
+      projectId: project.id,
+      triggerType: 'manual',
+      status: 'completed',
+    });
+    await f.securityStore.upsertParsedFindings({
+      projectId: project.id,
+      repoId: null,
+      scanId: scan.id,
+      findings: [
+        {
+          fingerprint: 'fp-crit',
+          category: 'vuln',
+          severity: 'critical',
+          ruleId: 'CVE-1',
+          title: 'Critical vuln',
+          description: null,
+          filePath: 'package.json',
+          startLine: 1,
+          packageName: 'pkg',
+          installedVer: '1.0.0',
+          fixedVer: '1.0.1',
+          redactedSnippet: null,
+        },
+        {
+          fingerprint: 'fp-high-ip',
+          category: 'vuln',
+          severity: 'high',
+          ruleId: 'CVE-2',
+          title: 'High in progress',
+          description: null,
+          filePath: 'package.json',
+          startLine: 2,
+          packageName: 'pkg2',
+          installedVer: '1.0.0',
+          fixedVer: '1.0.1',
+          redactedSnippet: null,
+        },
+        {
+          fingerprint: 'fp-med',
+          category: 'vuln',
+          severity: 'medium',
+          ruleId: 'CVE-3',
+          title: 'Medium open',
+          description: null,
+          filePath: 'package.json',
+          startLine: 3,
+          packageName: 'pkg3',
+          installedVer: '1.0.0',
+          fixedVer: '1.0.1',
+          redactedSnippet: null,
+        },
+      ],
+    });
+    const findings = await f.securityStore.listFindingsByProject(project.id);
+    const highIp = findings.find((x) => x.fingerprint === 'fp-high-ip')!;
+    await f.securityStore.markFindingsInProgress(project.id, [highIp.id], waiting.id);
+
+    const overview = await f.service.getOverview(now);
+
+    expect(overview.kpis.needsInput).toBe(1);
+    expect(overview.kpis.running).toBe(2);
+    expect(overview.kpis.openFindings).toBe(1); // Only open critical (in_progress high excluded)
+
+    const queueIds = overview.attentionQueue.map((item) => item.id);
+    expect(queueIds).toContain(`waiting:${waiting.id}`);
+    expect(queueIds).toContain(`stalled:${stalled.id}`);
+    expect(queueIds).not.toContain(`stalled:${longActive.id}`);
+    expect(queueIds).toContain(`failed:${errored.id}`);
+    expect(overview.attentionQueue.some((i) => i.kind === 'failed_ship')).toBe(true);
+    expect(
+      overview.attentionQueue.filter((i) => i.kind === 'security_finding').map((i) => i.title),
+    ).toEqual(['Critical vuln']);
+  });
+
+  it('computes real cost tiers (ignoring fake CLI dollars), fallback causes, and model matrix', async () => {
+    const f = await createFixture();
+    const now = new Date('2026-12-27T19:00:00.000Z');
+    const localProv = await f.providerStore.create({
+      id: 'local-strata',
+      name: 'Local Strata',
+      kind: 'strata',
+      harnessType: 'codex',
+      modelId: 'qwen-32b',
+    });
+    const subProv = await f.providerStore.create({
+      id: 'sub-copilot',
+      name: 'GitHub Copilot',
+      kind: 'cli',
+      harnessType: 'copilot',
+      modelId: 'gpt-5',
+    });
+    const meteredProv = await f.providerStore.create({
+      id: 'metered-or',
+      name: 'OpenRouter',
+      kind: 'openrouter',
+      harnessType: 'claude',
+      modelId: 'sonnet-4',
+    });
+
+    // Legacy synthetic dollars on local/subscription MUST be excluded from meteredCostUsd
+    await f.usageStore.record({
+      providerId: localProv.id,
+      modelId: 'qwen-32b',
+      phase: 'implement',
+      inputTokens: 1000,
+      outputTokens: 500,
+      costUsd: 9.99,
+      durationMs: 4000,
+      outcome: 'success',
+      createdAt: new Date(now.getTime() - 2 * 60_000),
+    });
+    await f.usageStore.record({
+      providerId: subProv.id,
+      modelId: 'gpt-5',
+      phase: 'grill_me',
+      inputTokens: 800,
+      outputTokens: 400,
+      costUsd: 4.5,
+      durationMs: 2500,
+      outcome: '503_failover',
+      failureReason: 'timeout',
+      isFailover: true,
+      createdAt: new Date(now.getTime() - 3 * 60_000),
+    });
+    await f.usageStore.record({
+      providerId: meteredProv.id,
+      modelId: 'sonnet-4',
+      phase: 'pr_review',
+      inputTokens: 600,
+      outputTokens: 300,
+      costUsd: 0.12,
+      durationMs: 3200,
+      outcome: 'success',
+      createdAt: new Date(now.getTime() - 4 * 60_000),
+    });
+    // Prior period entry for delta pts
+    await f.usageStore.record({
+      providerId: meteredProv.id,
+      modelId: 'sonnet-4',
+      phase: 'implement',
+      inputTokens: 500,
+      outputTokens: 200,
+      costUsd: 0.08,
+      durationMs: 3000,
+      outcome: 'success',
+      createdAt: new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000),
+    });
+
+    const analytics = await f.service.getAnalytics({ range: '7d' }, now);
+
+    expect(analytics.kpis.meteredCostUsd).toBe(0.12);
+    expect(analytics.kpis.meteredTurns).toBe(1);
+    expect(analytics.kpis.localOffloadPct).toBeCloseTo(33.3, 1);
+    expect(analytics.kpis.localOffloadDeltaPts).toBeCloseTo(33.3, 1);
+    expect(analytics.kpis.fallbackCount).toBe(1);
+    expect(analytics.kpis.fallbackBreakdown.timeout).toBe(1);
+    expect(analytics.modelMatrix).toHaveLength(3);
+  });
+
+  it('registers dashboard and scan-all routes skipping already-scanning projects', async () => {
+    const f = await createFixture();
+    const pScanning = await f.projectStore.create({ name: 'Already Scanning' });
+    await f.projectStore.linkRepo(pScanning.id, 'repo-1', true);
+    await f.securityStore.createScan({
+      projectId: pScanning.id,
+      repoId: 'repo-1',
+      triggerType: 'manual',
+      status: 'running',
+    });
+
+    const securityService = new SecurityAuditService({
+      securityStore: f.securityStore,
+      projectStore: f.projectStore,
+      repoStore: { getById: vi.fn(), getDecryptedGithubPat: vi.fn() } as never,
+      runnerHub: { hasTrivyRunner: () => true } as never,
+      orchestrator: {} as never,
+    });
+
+    const app = Fastify();
+    registerDashboardRoutes(app, { dashboardService: f.service });
+    registerSecurityRoutes(app, {
+      securityStore: f.securityStore,
+      securityService,
+    });
+
+    const ovRes = await app.inject({ method: 'GET', url: '/api/dashboard/overview' });
+    expect(ovRes.statusCode).toBe(200);
+
+    const anRes = await app.inject({ method: 'GET', url: '/api/dashboard/analytics?range=30d' });
+    expect(anRes.statusCode).toBe(200);
+
+    const scanRes = await app.inject({ method: 'POST', url: '/api/security/scan-all' });
+    expect(scanRes.statusCode).toBe(202);
+    const body = scanRes.json();
+    expect(body.skipped).toEqual([
+      {
+        projectId: pScanning.id,
+        projectName: 'Already Scanning',
+        reason: 'already_scanning',
+      },
+    ]);
+
+    await app.close();
+  });
+
+  it('does not double-count succeeded or cancelled fallback attempts in Analytics or Pulse', async () => {
+    const f = await createFixture();
+    const now = new Date('2026-12-27T19:00:00.000Z');
+    const primary = await f.providerStore.create({
+      id: 'primary-cli',
+      name: 'Primary CLI',
+      kind: 'cli',
+      harnessType: 'copilot',
+      modelId: 'gpt-5',
+    });
+    const fallback = await f.providerStore.create({
+      id: 'fallback-local',
+      name: 'Fallback Local',
+      kind: 'strata',
+      harnessType: 'codex',
+      modelId: 'qwen-32b',
+    });
+
+    // Primary failed and triggered failover (1 real fallback trigger)
+    await f.usageStore.record({
+      providerId: primary.id,
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: '503_failover',
+      failureReason: 'timeout',
+      isFailover: true,
+      durationMs: 5000,
+      createdAt: new Date(now.getTime() - 2 * 60_000),
+    });
+    // Succeeding fallback attempt — even if tagged isFailover=true (legacy), must NOT be counted
+    await f.usageStore.record({
+      providerId: fallback.id,
+      modelId: 'qwen-32b',
+      phase: 'implement',
+      outcome: 'success',
+      isFailover: true,
+      fallbackFromProviderId: primary.id,
+      durationMs: 3000,
+      createdAt: new Date(now.getTime() - 1 * 60_000),
+    });
+
+    const analytics = await f.service.getAnalytics({ range: '7d' }, now);
+    const overview = await f.service.getOverview(now);
+
+    expect(overview.pulse7d.fallbackCount).toBe(1);
+    expect(analytics.kpis.fallbackCount).toBe(1);
+    expect(analytics.kpis.fallbackBreakdown.timeout).toBe(1);
+    expect(analytics.kpis.fallbackBreakdown.other).toBe(0);
+
+    const primaryRow = analytics.modelMatrix.find((r) => r.providerId === primary.id)!;
+    const fallbackRow = analytics.modelMatrix.find((r) => r.providerId === fallback.id)!;
+    expect(primaryRow.fallbackOutPct).toBe(100);
+    expect(fallbackRow.fallbackOutPct).toBe(0);
+  });
+
+  it('rejects retryLastTurn on a shipping session with 409 without clobbering status', async () => {
+    const f = await createFixture();
+    const session = await f.sessionStore.create({
+      title: 'Shipping session',
+      mode: 'autopilot',
+      phase: 'ship',
+      status: 'shipping',
+    });
+    await f.sessionStore.appendMessage({
+      sessionId: session.id,
+      role: 'user',
+      content: 'Ship this feature',
+    });
+
+    const { SessionOrchestrator, SessionShippingConflictError } = await import(
+      '../sessions/session-orchestrator.js'
+    );
+    const { InMemoryRoutingPolicyStore } = await import(
+      '../routing/policy-store.js'
+    );
+    const { QuotaHealthTracker } = await import('../routing/quota-health.js');
+    const { SessionEventBus } = await import('../sessions/event-bus.js');
+    const { InMemoryRepoStore } = await import('../repos/repo-service.js');
+
+    const orchestrator = new SessionOrchestrator({
+      sessionStore: f.sessionStore,
+      repoStore: new InMemoryRepoStore(encKey),
+      providerStore: f.providerStore,
+      policyStore: new InMemoryRoutingPolicyStore(),
+      usageStore: f.usageStore,
+      quotaHealth: new QuotaHealthTracker(f.providerStore),
+      runnerDispatcher: {} as never,
+      eventBus: new SessionEventBus(),
+    });
+
+    await expect(orchestrator.retryLastTurn(session.id)).rejects.toBeInstanceOf(
+      SessionShippingConflictError,
+    );
+    const after = await f.sessionStore.getById(session.id);
+    expect(after?.status).toBe('shipping');
+  });
+
+  it('pushes since filter into SQL in DrizzleSessionStore.listPhaseEvents', async () => {
+    const { DrizzleSessionStore } = await import('../sessions/session-store.js');
+    let whereCalled = false;
+    const fakeDb = {
+      select() {
+        return {
+          from() {
+            return {
+              where() {
+                whereCalled = true;
+                return {
+                  orderBy: async () => [],
+                };
+              },
+              orderBy: async () => [],
+            };
+          },
+        };
+      },
+    };
+    const store = new DrizzleSessionStore(fakeDb as never);
+    const rows = await store.listPhaseEvents(new Date('2026-12-20T00:00:00.000Z'));
+    expect(rows).toEqual([]);
+    expect(whereCalled).toBe(true);
+  });
+
+  it('touches session lastActivityAt on ShipRunner.tickRun even outside pending CI', async () => {
+    const f = await createFixture();
+    const { ShipRunner } = await import('../ship/ship-runner.js');
+    const { InMemoryRepoStore } = await import('../repos/repo-service.js');
+    const repoStore = new InMemoryRepoStore(encKey);
+    const repo = await repoStore.create({
+      slug: 'ck/demo',
+      name: 'demo',
+      cloneUrl: 'https://github.com/ck/demo.git',
+      defaultBranch: 'main',
+    });
+    const session = await f.sessionStore.create({
+      repoId: repo.id,
+      title: 'Long PR review ship',
+      mode: 'autopilot',
+      phase: 'ship',
+      status: 'shipping',
+    });
+    const shipRun = await f.shipStore.create({
+      sessionId: session.id,
+      branchName: 'agentmesh/long-ship',
+      status: 'pr_open',
+      prNumber: 42,
+    });
+    const touchSpy = vi.spyOn(f.sessionStore, 'touchLastActivity');
+    const shipRunner = new ShipRunner({
+      shipStore: f.shipStore,
+      sessionStore: f.sessionStore,
+      repoStore,
+      runnerDispatcher: {} as never,
+      sessionOrchestrator: {} as never,
+      eventBus: { publish: vi.fn() } as never,
+    });
+
+    await shipRunner.tickRun(shipRun);
+    expect(touchSpy).toHaveBeenCalledWith([session.id], expect.any(Date));
+  });
+
+  it('excludes idle/error/archived phase events and benchmark/child sessions from Analytics phaseDurations', async () => {
+    const f = await createFixture();
+    const now = new Date('2026-12-27T19:00:00.000Z');
+    const idleSession = await f.sessionStore.create({
+      title: 'Parked Idle Session',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'idle',
+    });
+    const errorSession = await f.sessionStore.create({
+      title: 'Errored Session',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'error',
+    });
+    const benchSession = await f.sessionStore.create({
+      title: 'Benchmark Cell Session',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'running',
+      benchmarkCellId: 'cell-1',
+    });
+    const childSession = await f.sessionStore.create({
+      title: 'PR Review Child Session',
+      sessionKind: 'pr_review',
+      mode: 'grill_me',
+      phase: 'pr_review',
+      status: 'running',
+    });
+    const activeSession = await f.sessionStore.create({
+      title: 'Real Active Session',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'running',
+    });
+
+    const listSpy = vi.spyOn(f.sessionStore, 'listPhaseEvents').mockResolvedValue([
+      {
+        id: 'ev-idle',
+        sessionId: idleSession.id,
+        phase: 'implement',
+        status: 'idle',
+        enteredAt: new Date(now.getTime() - 6 * 24 * 60 * 60 * 1000).toISOString(),
+        exitedAt: null,
+        durationMs: null,
+      },
+      {
+        id: 'ev-error',
+        sessionId: errorSession.id,
+        phase: 'implement',
+        status: 'error',
+        enteredAt: new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000).toISOString(),
+        exitedAt: null,
+        durationMs: null,
+      },
+      {
+        id: 'ev-bench',
+        sessionId: benchSession.id,
+        phase: 'implement',
+        status: 'running',
+        enteredAt: new Date(now.getTime() - 10 * 60_000).toISOString(),
+        exitedAt: now.toISOString(),
+        durationMs: 10 * 60_000,
+      },
+      {
+        id: 'ev-child',
+        sessionId: childSession.id,
+        phase: 'pr_review',
+        status: 'running',
+        enteredAt: new Date(now.getTime() - 5 * 60_000).toISOString(),
+        exitedAt: now.toISOString(),
+        durationMs: 5 * 60_000,
+      },
+      {
+        id: 'ev-active',
+        sessionId: activeSession.id,
+        phase: 'implement',
+        status: 'running',
+        enteredAt: new Date(now.getTime() - 2 * 60_000).toISOString(),
+        exitedAt: now.toISOString(),
+        durationMs: 2 * 60_000,
+      },
+    ]);
+
+    const analytics = await f.service.getAnalytics({ range: '7d' }, now);
+
+    // Must pass standard session IDs even when projectId is omitted
+    const passedSessionIds = listSpy.mock.calls[0]?.[1];
+    expect(passedSessionIds).toBeDefined();
+    expect(passedSessionIds).toContain(activeSession.id);
+    expect(passedSessionIds).not.toContain(benchSession.id);
+    expect(passedSessionIds).not.toContain(childSession.id);
+
+    // Only the real active session's 2m running window counts as active_compute
+    expect(analytics.speedBottlenecks.phaseDurations).toHaveLength(1);
+    expect(analytics.speedBottlenecks.phaseDurations[0]).toMatchObject({
+      phase: 'implement',
+      kind: 'active_compute',
+      totalMs: 2 * 60_000,
+      eventCount: 1,
+    });
+  });
+});

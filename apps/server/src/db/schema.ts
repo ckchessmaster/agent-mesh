@@ -31,6 +31,7 @@ import type {
   CiStatus,
   CompanionFile,
   ContextBreakdown,
+  CostTier,
   CustomSkillModeHint,
   CustomSkillTriggerMode,
   DelegatedAllowedTool,
@@ -71,6 +72,7 @@ import type {
   ShipRunStatus,
   ThinkingLevel,
   ToolEvent,
+  UsageFailureReason,
 } from '@agentmesh/shared';
 
 export type WorkHoursOverride = 'auto' | 'force_on' | 'force_off';
@@ -156,6 +158,7 @@ export const providerAccounts = pgTable(
     id: text('id').primaryKey(),
     name: text('name').notNull(),
     kind: text('kind').$type<ProviderKind>().notNull().default('cli'),
+    costTier: text('cost_tier').$type<CostTier>().notNull().default('metered'),
     harnessType: text('harness_type').$type<HarnessType>().notNull(),
     baseUrl: text('base_url'),
     modelId: text('model_id').notNull(),
@@ -381,6 +384,8 @@ export const sessions = pgTable(
     queuedPrompts: jsonb('queued_prompts').$type<QueuedPromptItem[]>().notNull().default([]),
     consecutiveFailures: integer('consecutive_failures').notNull().default(0),
     benchmarkCellId: text('benchmark_cell_id'),
+    phaseEnteredAt: timestamp('phase_entered_at', { withTimezone: true }).notNull().defaultNow(),
+    lastActivityAt: timestamp('last_activity_at', { withTimezone: true }).notNull().defaultNow(),
     archivedAt: timestamp('archived_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -390,6 +395,9 @@ export const sessions = pgTable(
     index('idx_sessions_repo_id').on(table.repoId),
     index('idx_sessions_parent_session_id').on(table.parentSessionId),
     index('idx_sessions_status').on(table.status),
+    index('idx_sessions_status_last_activity')
+      .on(table.status, table.lastActivityAt)
+      .where(sql`${table.archivedAt} IS NULL`),
     index('idx_sessions_archived_at').on(table.archivedAt),
     index('idx_sessions_benchmark_cell_id').on(table.benchmarkCellId),
   ],
@@ -455,6 +463,25 @@ export const sessionArtifacts = pgTable(
   ],
 );
 
+export const sessionPhaseEvents = pgTable(
+  'session_phase_events',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    phase: text('phase').$type<SessionPhase>().notNull(),
+    status: text('status').$type<SessionStatus>().notNull(),
+    enteredAt: timestamp('entered_at', { withTimezone: true }).notNull().defaultNow(),
+    exitedAt: timestamp('exited_at', { withTimezone: true }),
+    durationMs: integer('duration_ms'),
+  },
+  (table) => [
+    index('idx_session_phase_events_session_entered').on(table.sessionId, table.enteredAt),
+    index('idx_session_phase_events_entered_at').on(table.enteredAt),
+  ],
+);
+
 export const usageLedger = pgTable(
   'usage_ledger',
   {
@@ -473,11 +500,18 @@ export const usageLedger = pgTable(
     costUsd: doublePrecision('cost_usd').notNull().default(0),
     durationMs: integer('duration_ms').notNull().default(0),
     outcome: text('outcome').notNull().default('success'),
+    failureReason: text('failure_reason').$type<UsageFailureReason>(),
+    isFailover: boolean('is_failover').notNull().default(false),
+    fallbackFromProviderId: text('fallback_from_provider_id'),
+    runnerId: text('runner_id'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
     index('idx_usage_ledger_session_id').on(table.sessionId),
     index('idx_usage_ledger_provider_created').on(table.providerId, table.createdAt),
+    index('idx_usage_ledger_created_at').on(table.createdAt),
+    index('idx_usage_ledger_phase_created').on(table.phase, table.createdAt),
+    index('idx_usage_ledger_session_created').on(table.sessionId, table.createdAt),
   ],
 );
 
@@ -508,7 +542,11 @@ export const shipRuns = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index('idx_ship_runs_session_id').on(table.sessionId)],
+  (table) => [
+    index('idx_ship_runs_session_id').on(table.sessionId),
+    index('idx_ship_runs_created_at').on(table.createdAt),
+    index('idx_ship_runs_status_updated').on(table.status, table.updatedAt),
+  ],
 );
 
 export const pushSubscriptions = pgTable('push_subscriptions', {
@@ -919,6 +957,7 @@ export const schema = {
   providerAccounts,
   routingPolicies,
   sessions,
+  sessionPhaseEvents,
   messages,
   sessionArtifacts,
   usageLedger,
@@ -957,6 +996,8 @@ export type RoutingPolicyRow = typeof routingPolicies.$inferSelect;
 export type NewRoutingPolicyRow = typeof routingPolicies.$inferInsert;
 export type SessionRow = typeof sessions.$inferSelect;
 export type NewSessionRow = typeof sessions.$inferInsert;
+export type SessionPhaseEventRow = typeof sessionPhaseEvents.$inferSelect;
+export type NewSessionPhaseEventRow = typeof sessionPhaseEvents.$inferInsert;
 export type MessageRow = typeof messages.$inferSelect;
 export type NewMessageRow = typeof messages.$inferInsert;
 export type SessionArtifactRow = typeof sessionArtifacts.$inferSelect;

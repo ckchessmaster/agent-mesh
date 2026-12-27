@@ -29,6 +29,11 @@ export function registerSecurityRoutes(
   app: FastifyInstance,
   deps: SecurityRoutesDeps,
 ): void {
+  app.post('/api/security/scan-all', async (_request, reply) => {
+    const result = await deps.securityService.scanAllProjects('manual');
+    return reply.code(202).send(result);
+  });
+
   app.get<{ Params: { id: string } }>(
     '/api/projects/:id/security',
     async (request, reply) => {
