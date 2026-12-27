@@ -431,26 +431,40 @@ function Handle-Command {
   }
 }
 
-$readerTask = [System.Threading.Tasks.Task]::Run([Action]{
+$script:readTask = [Console]::In.ReadLineAsync()
+$script:pollTimer = New-Object System.Windows.Forms.Timer
+$script:pollTimer.Interval = 40
+$script:pollTimer.Add_Tick({
   try {
-    while (-not $script:disposing) {
-      $line = [Console]::In.ReadLine()
+    if ($script:disposing) { return }
+    while ($null -ne $script:readTask -and $script:readTask.IsCompleted) {
+      if ($script:readTask.IsFaulted) {
+        $msg = if ($script:readTask.Exception) { $script:readTask.Exception.Message } else { 'stdin read error' }
+        Send-TrayEvent @{ event = 'error'; message = $msg }
+        $script:disposing = $true
+        [System.Windows.Forms.Application]::Exit()
+        return
+      }
+      $line = $script:readTask.Result
       if ($null -eq $line) {
-        break
+        $script:disposing = $true
+        [System.Windows.Forms.Application]::Exit()
+        return
       }
       $trimmed = $line.Trim()
-      if ($trimmed.Length -eq 0) { continue }
-      Handle-Command $trimmed
+      if ($trimmed.Length -gt 0) {
+        Handle-Command $trimmed
+      }
+      if ($script:disposing) { return }
+      $script:readTask = [Console]::In.ReadLineAsync()
     }
   } catch {
     Send-TrayEvent @{ event = 'error'; message = $_.Exception.Message }
-  } finally {
-    Invoke-UiAction {
-      $script:disposing = $true
-      [System.Windows.Forms.Application]::Exit()
-    }
+    $script:disposing = $true
+    [System.Windows.Forms.Application]::Exit()
   }
 })
+$script:pollTimer.Start()
 
 Send-TrayEvent @{ event = 'ready' }
 
@@ -458,6 +472,7 @@ try {
   [System.Windows.Forms.Application]::Run()
 } finally {
   $script:disposing = $true
+  try { $script:pollTimer.Stop(); $script:pollTimer.Dispose() } catch {}
   try { $script:notifyIcon.Visible = $false } catch {}
   try { $script:notifyIcon.Dispose() } catch {}
   try { $script:menu.Dispose() } catch {}
@@ -515,7 +530,7 @@ export class PowerShellTrayTransport implements TrayTransport {
       this.tempDir,
       `${TRAY_SCRIPT_PREFIX}${process.pid}-${Date.now()}.ps1`,
     );
-    await fs.writeFile(scriptPath, WINDOWS_TRAY_WORKER_SCRIPT, 'utf8');
+    await fs.writeFile(scriptPath, `\uFEFF${WINDOWS_TRAY_WORKER_SCRIPT}`, 'utf8');
     this.scriptPath = scriptPath;
 
     const child = this.spawnImpl(

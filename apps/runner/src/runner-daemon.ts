@@ -2553,6 +2553,7 @@ export class RunnerDaemon {
 
     this.updateInProgress = true;
     this.drainingForUpdate = true;
+    this.onStateChange?.();
     const stagedPath = buildStagedBinaryPath(this.execPath);
 
     try {
@@ -2603,6 +2604,7 @@ export class RunnerDaemon {
     } catch (err) {
       this.updateInProgress = false;
       this.drainingForUpdate = false;
+      this.onStateChange?.();
       emitStatus('failed', {
         message: err instanceof Error ? err.message : String(err),
       });
@@ -2831,6 +2833,7 @@ export class RunnerDaemon {
       resolveDone,
     };
     this.activeTurns.set(message.turnId, record);
+    this.onStateChange?.();
 
     if (message.computerUse === true) {
       this.activeComputerUseTurnIds.add(message.turnId);
@@ -3106,6 +3109,7 @@ export class RunnerDaemon {
       }
       if (this.activeTurns.get(message.turnId) === record) {
         this.activeTurns.delete(message.turnId);
+        this.onStateChange?.();
       }
       if (this.activeComputerUseTurnIds.delete(message.turnId)) {
         void this.reconcileKeepAwake();
