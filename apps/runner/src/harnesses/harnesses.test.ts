@@ -817,6 +817,16 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
         stdout: '',
       }),
     ).toMatchObject({ errorCode: 'auth_failed', httpStatus: 401, retryable: false });
+
+    expect(
+      classifyHarnessError({
+        exitCode: 1,
+        signal: null,
+        aborted: false,
+        stderr: 'aip: credential corrupt storage',
+        stdout: '',
+      }),
+    ).toMatchObject({ errorCode: 'auth_failed', httpStatus: 401, retryable: false });
   });
 
   it('kills the entire subprocess tree (including grandchild) on AbortSignal cancellation', async () => {
@@ -3902,7 +3912,13 @@ process.exit(1);
     const files = [
       {
         relativePath: '.config/aip/session.json',
-        contentBase64: Buffer.from('{"access":"uuid_turn_token"}').toString('base64'),
+        contentBase64: Buffer.from(
+          JSON.stringify({
+            access_token: 'uuid_turn_token',
+            refresh_token: 'refresh_turn',
+            expires_at: 4_102_444_800,
+          }),
+        ).toString('base64'),
       },
     ];
     await applyAuthVaultBundle(stateDir, {

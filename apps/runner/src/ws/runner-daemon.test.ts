@@ -2573,14 +2573,24 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     await fs.mkdir(path.join(homeDir, '.config', 'aip'), { recursive: true });
     await fs.writeFile(
       path.join(homeDir, '.config', 'aip', 'session.json'),
-      '{"access":"fresh_daemon_token"}',
+      JSON.stringify({
+        access_token: 'fresh_daemon_token',
+        refresh_token: 'refresh_daemon',
+        expires_at: 4_102_444_800,
+      }),
     );
 
     // Seed an expired bundle under the companion UUID so we verify re-login does not shadow $HOME
     const staleFiles = [
       {
         relativePath: '.config/aip/session.json',
-        contentBase64: Buffer.from('{"access":"stale_daemon_token"}').toString('base64'),
+        contentBase64: Buffer.from(
+          JSON.stringify({
+            access_token: 'stale_daemon_token',
+            refresh_token: 'refresh_stale',
+            expires_at: 4_102_444_800,
+          }),
+        ).toString('base64'),
       },
     ];
     await applyAuthVaultBundle(stateDir, {
@@ -2603,7 +2613,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       RUNNER_ALLOW_DB_COMPANIONS: 'true',
     });
 
-    let capturedOnExit: (() => Promise<void>) | undefined;
+    let capturedOnExit: ((exitCode: number | null, signal: string | null) => Promise<void>) | undefined;
     daemon = new RunnerDaemon({
       config,
       autoPrepareWorktree: false,
@@ -2678,7 +2688,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       expect(capturedOnExit).toBeDefined();
     });
 
-    await capturedOnExit!();
+    await capturedOnExit!(0, null);
 
     const vaultUpdate = await server.waitForMessage(
       'auth_vault_update',
@@ -2706,7 +2716,13 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     const seedFiles = [
       {
         relativePath: '.config/aip/session.json',
-        contentBase64: Buffer.from('{"access":"seed_token_v1"}').toString('base64'),
+        contentBase64: Buffer.from(
+          JSON.stringify({
+            access_token: 'seed_token_v1',
+            refresh_token: 'refresh_seed',
+            expires_at: 4_102_444_800,
+          }),
+        ).toString('base64'),
       },
     ];
     await applyAuthVaultBundle(stateDir, {
@@ -2725,7 +2741,11 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       await fs.mkdir(path.join(vaultDir, '.config', 'aip'), { recursive: true });
       await fs.writeFile(
         path.join(vaultDir, '.config', 'aip', 'session.json'),
-        JSON.stringify({ access: token }),
+        JSON.stringify({
+          access_token: token,
+          refresh_token: `refresh_${token}`,
+          expires_at: 4_102_444_800,
+        }),
       );
     };
 
@@ -2771,7 +2791,17 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       syncCliAuthStateImpl: skipCliAuthSync,
       checkCompanionsAuthStatusImpl: async () => {
         await rotateVaultToken('rotated_status_token');
-        return [];
+        return [
+          {
+            id: companionUuid,
+            configured: true,
+            name: 'SpenceAI',
+            binary: 'aip',
+            available: true,
+            authenticated: true,
+            detail: 'ok',
+          },
+        ];
       },
       discoverCliModelsImpl: async () => {
         await rotateVaultToken('rotated_models_token');
@@ -2835,6 +2865,7 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
       sessionId: 'sess-refresh',
       turnId: 'turn-refresh',
       harness: 'codex',
+      commandPrefix: ['aip'],
     }));
     await server.waitForMessage('turn_result', (m) => m.requestId === 'req-turn-refresh');
     await server.waitForMessage('auth_vault_update', isRefreshWithToken('rotated_turn_token'));
@@ -3050,7 +3081,13 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
           files: [
             {
               relativePath: '.config/aip/session.json',
-              contentBase64: Buffer.from('{"access":"v2"}').toString('base64'),
+              contentBase64: Buffer.from(
+                JSON.stringify({
+                  access_token: 'v2',
+                  refresh_token: 'refresh_v2',
+                  expires_at: 4_102_444_800,
+                }),
+              ).toString('base64'),
             },
           ],
         },
@@ -3078,7 +3115,13 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
           files: [
             {
               relativePath: '.config/aip/session.json',
-              contentBase64: Buffer.from('{"access":"v3"}').toString('base64'),
+              contentBase64: Buffer.from(
+                JSON.stringify({
+                  access_token: 'v3',
+                  refresh_token: 'refresh_v3',
+                  expires_at: 4_102_444_800,
+                }),
+              ).toString('base64'),
             },
           ],
         },
@@ -3112,6 +3155,211 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     await waitPromise;
     expect(resolved).toBe(true);
     expect(daemon.shouldProbeCompanionCommand('aip')).toBe(false);
+
+    await daemon.stop();
+  }, 15_000);
+
+  it('quarantines corrupt aip session.json before login and skips post-login capture on non-zero exit', async () => {
+    const companionUuid = '99999999-aaaa-4bbb-8ccc-dddddddddddd';
+    const stateDir = await fs.mkdtemp(path.join(testWorkspaceRoot, 'state-quarantine-login-'));
+    const homeDir = await fs.mkdtemp(path.join(stateDir, 'home-'));
+    const corruptPath = path.join(homeDir, '.config', 'aip', 'session.json');
+    await fs.mkdir(path.dirname(corruptPath), { recursive: true });
+    await fs.writeFile(corruptPath, '{"access":"v3"}');
+
+    const config = loadRunnerConfig({
+      ...process.env,
+      RUNNER_ID: 'runner-aip-quarantine-login',
+      RUNNER_SHARED_SECRET: 'secret',
+      SERVER_WS_URL: server.url,
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      STATE_ROOT: stateDir,
+      RUNNER_AUTH_SYNC: 'true',
+      RUNNER_ALLOW_DB_COMPANIONS: 'true',
+    });
+
+    const syncAuthSpy = vi.fn(async () => {});
+    let capturedOnExit:
+      | ((exitCode: number | null, signal: string | null) => Promise<void>)
+      | undefined;
+
+    daemon = new RunnerDaemon({
+      config,
+      autoPrepareWorktree: false,
+      autoManageHarnesses: false,
+      logger: silentLogger,
+      terminalManager: {
+        open: async (opts) => {
+          capturedOnExit = opts.onAfterExit;
+        },
+        write: () => {},
+        resize: () => {},
+        close: () => {},
+        closeAll: () => {},
+      } as unknown as import('../process/terminal-manager.js').TerminalManager,
+      buildCompanionLoginLaunchSpecImpl: ({ loginCommand }) => ({
+        command: loginCommand[0]!,
+        args: loginCommand.slice(1),
+        env: { ...process.env, HOME: homeDir },
+      }),
+      detectCapabilities: async () => [],
+      detectGpusImpl: async () => [],
+      authVaultMirrorOptions: { platform: 'linux', homeDir },
+      syncCliAuthStateImpl: syncAuthSpy,
+    });
+
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest({
+      type: 'sync_companions',
+      companions: [
+        {
+          id: companionUuid,
+          name: 'SpenceAI',
+          binary: 'aip',
+          installMethod: 'script',
+          loginCommand: ['aip', 'login'],
+          authCheckCommand: ['aip', 'status'],
+          stateDirs: [],
+        },
+      ],
+    });
+    await vi.waitFor(() => {
+      expect(daemon!.resolveCompanionVaultKeys('aip')).toContain(companionUuid);
+    });
+
+    server.sendToLatest({
+      type: 'terminal_open',
+      requestId: 'req-term-q',
+      terminalId: 'term-q',
+      sessionId: 'sess-q',
+      cols: 120,
+      rows: 32,
+      cliLoginCompanion: true,
+      cliLoginCompanionId: companionUuid,
+      cliLoginCommand: ['aip', 'login'],
+    });
+
+    const notice = await server.waitForMessage(
+      'terminal_output',
+      (m) => m.terminalId === 'term-q' && m.data.includes('Cleared corrupt aip credential storage'),
+    );
+    expect(notice.data).toContain('Cleared corrupt aip credential storage before login');
+    await expect(fs.stat(corruptPath)).rejects.toThrow();
+
+    await vi.waitFor(() => {
+      expect(capturedOnExit).toBeDefined();
+    });
+
+    // Write valid file, then exit non-zero -> MUST NOT capture or call syncCliAuthStateImpl
+    await fs.writeFile(
+      corruptPath,
+      JSON.stringify({
+        access_token: 'should_not_upload',
+        refresh_token: 'refresh_no',
+        expires_at: 4_102_444_800,
+      }),
+    );
+    await capturedOnExit!(1, null);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(syncAuthSpy).not.toHaveBeenCalled();
+    expect(
+      server.messages.filter((m) => m.type === 'auth_vault_update'),
+    ).toHaveLength(0);
+
+    await daemon.stop();
+  }, 15_000);
+
+  it('skips companion refresh on turns without commandPrefix and on unverified auth checks', async () => {
+    const companionUuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const stateDir = await fs.mkdtemp(path.join(testWorkspaceRoot, 'state-targeted-refresh-'));
+    const config = loadRunnerConfig({
+      ...process.env,
+      RUNNER_ID: 'runner-targeted-refresh',
+      RUNNER_SHARED_SECRET: 'secret',
+      SERVER_WS_URL: server.url,
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      STATE_ROOT: stateDir,
+      RUNNER_AUTH_SYNC: 'true',
+      RUNNER_ALLOW_DB_COMPANIONS: 'true',
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    const turnExecutor: TurnExecutor = {
+      async executeTurn() {
+        return { status: 'completed', finalText: 'ok' };
+      },
+    };
+
+    daemon = new RunnerDaemon({
+      config,
+      turnExecutor,
+      autoPrepareWorktree: false,
+      autoManageHarnesses: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      detectGpusImpl: async () => [],
+      authVaultMirrorOptions: {},
+      syncCliAuthStateImpl: skipCliAuthSync,
+      checkCompanionsAuthStatusImpl: async () => [
+        {
+          id: companionUuid,
+          configured: true,
+          name: 'SpenceAI',
+          binary: 'aip',
+          available: true,
+          authenticated: null,
+          detail: 'unknown',
+        },
+      ],
+    });
+
+    const refreshSpy = vi.spyOn(daemon, 'refreshAppliedCompanionBundles');
+    daemon.start();
+    await server.waitForMessage('runner_hello');
+
+    server.sendToLatest({
+      type: 'sync_companions',
+      companions: [
+        {
+          id: companionUuid,
+          name: 'SpenceAI',
+          binary: 'aip',
+          installMethod: 'script',
+          authCheckCommand: ['aip', 'status'],
+          stateDirs: [],
+        },
+      ],
+    });
+    await vi.waitFor(() => {
+      expect(daemon!.resolveCompanionVaultKeys('aip')).toContain(companionUuid);
+    });
+
+    // Turn without commandPrefix must NOT trigger refreshAppliedCompanionBundles
+    server.sendToLatest(
+      makeDispatchTurn({
+        requestId: 'req-no-prefix',
+        sessionId: 'sess-no-prefix',
+        turnId: 'turn-no-prefix',
+        harness: 'codex',
+      }),
+    );
+    await server.waitForMessage('turn_result', (m) => m.requestId === 'req-no-prefix');
+    expect(refreshSpy).not.toHaveBeenCalled();
+
+    // Auth status returning authenticated: null must NOT trigger refreshAppliedCompanionBundles
+    server.sendToLatest({
+      type: 'cli_auth_status_request',
+      requestId: 'req-status-null',
+      harnesses: [],
+    });
+    await server.waitForMessage(
+      'cli_auth_status_result',
+      (m) => m.requestId === 'req-status-null',
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(refreshSpy).not.toHaveBeenCalled();
 
     await daemon.stop();
   }, 15_000);

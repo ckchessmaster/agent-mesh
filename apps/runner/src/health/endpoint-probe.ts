@@ -210,7 +210,7 @@ export async function probeCustomEndpoint(
 
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const COMMAND_AUTH_ERROR_RE =
-  /\b(not\s+logged\s+in|not\s+authenticated|sign\s+in|login\s+required|unauthorized|401|403|expired\s+token|token\s+expired|run\s+[^\n]*\s+login|re-?authentication\s+required|authentication\s+required|credential\s+unsafe\s+or\s+unavailable\s+(?:storage|lock))\b/i;
+  /\b(not\s+logged\s+in|not\s+authenticated|sign\s+in|login\s+required|unauthorized|401|403|expired\s+token|token\s+expired|run\s+[^\n]*\s+login|re-?authentication\s+required|authentication\s+required|credential\s+(?:unsafe\s+or\s+unavailable\s+(?:storage|lock)|corrupt\s+storage))\b/i;
 const COMMAND_TRANSPORT_ERROR_RE =
   /\b(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ETIMEDOUT|ENOTFOUND|connection\s+(?:refused|failed|reset|closed|timed\s+out|error)|error\s+sending\s+request|service\s+unavailable|timed\s+out|unreachable|502|503|504)\b/i;
 /**
@@ -222,7 +222,7 @@ const COMMAND_TRANSPORT_ERROR_RE =
  * peer runners would clobber tokens that may still be valid.
  */
 const COMMAND_AUTH_REFUSAL_RE =
-  /\b(identity\s+request\s+refused|credential\s+(?:revoked|invalid|expired|rejected|refused)|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused)|token\s+(?:revoked|rejected|refused)|session\s+(?:expired|invalid|revoked))\b/i;
+  /\b(identity\s+request\s+refused|credential\s+(?:revoked|invalid|expired|rejected|refused|corrupt\s+storage)|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused)|token\s+(?:revoked|rejected|refused)|session\s+(?:expired|invalid|revoked))\b/i;
 /**
  * Upstream identity/DNS/Tailscale outages (e.g. `aip: credential identity request
  * unavailable`) are transport failures — NOT missing/revoked credentials.
@@ -381,7 +381,9 @@ export async function probeCompanionHealthCommand(
     if (!res.timedOut && COMMAND_AUTH_ERROR_RE.test(combined) && !COMMAND_TRANSPORT_ERROR_RE.test(combined)) {
       const storageHint = /unsafe\s+or\s+unavailable\s+(?:storage|lock)/i.test(combined)
         ? ' — check directory permissions/ACLs'
-        : '';
+        : /corrupt\s+storage/i.test(combined)
+          ? ' — corrupt credential file; re-authenticate to reset'
+          : '';
       return {
         reachable: true,
         healthState: 'degraded',

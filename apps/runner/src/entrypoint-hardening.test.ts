@@ -184,3 +184,91 @@ describe('entrypoint harden_credential_ancestors', () => {
     expect(await dirMode(workspaces)).toBe('755');
   });
 });
+
+describe('entrypoint atomic state sync and aip session guard', () => {
+  it('atomically syncs valid files with 0600 mode and skips corrupt session.json', async () => {
+    if (process.platform === 'win32') return;
+    const root = await makeTempDir('agentmesh-sync-guard-');
+    const homeDir = path.join(root, 'home');
+    const stateRoot = path.join(root, 'state');
+    await fs.mkdir(path.join(homeDir, '.config', 'aip'), { recursive: true });
+    await fs.mkdir(path.join(stateRoot, '.config', 'aip'), { recursive: true });
+    await fs.writeFile(
+      path.join(homeDir, '.config', 'aip', 'session.json'),
+      '{"access":"v3"}',
+    );
+    await fs.writeFile(
+      path.join(stateRoot, '.config', 'aip', 'session.json'),
+      JSON.stringify({
+        access_token: 'good-existing',
+        refresh_token: 'good-refresh',
+        expires_at: 4_102_444_800,
+      }),
+    );
+    await fs.writeFile(
+      path.join(homeDir, '.config', 'aip', 'config.json'),
+      '{"endpoint":"https://example.invalid"}',
+    );
+
+    const source = await fs.readFile(scriptPath, 'utf8');
+    const fn = extractShellFunction(source, 'sync_runner_state');
+    const runnerPath = path.join(root, 'sync.sh');
+    await fs.writeFile(
+      runnerPath,
+      `#!/usr/bin/env bash\nset -euo pipefail\nSTATE_DIRS=(.config .aip)\n${fn}\nsync_runner_state\necho SYNCED\n`,
+      { encoding: 'utf8', mode: 0o755 },
+    );
+    const { stdout } = await execFileAsync('bash', [runnerPath], {
+      env: { PATH: process.env.PATH, HOME_DIR: homeDir, STATE_ROOT: stateRoot },
+    });
+    expect(stdout).toContain('SYNCED');
+
+    // Corrupt session.json in HOME must NOT overwrite healthy PVC copy
+    const pvcSession = await fs.readFile(
+      path.join(stateRoot, '.config', 'aip', 'session.json'),
+      'utf8',
+    );
+    expect(pvcSession).toContain('good-existing');
+
+    // Valid sibling config.json WAS synced atomically with 0600 mode
+    const syncedConfig = path.join(stateRoot, '.config', 'aip', 'config.json');
+    expect(await fs.readFile(syncedConfig, 'utf8')).toContain('example.invalid');
+    expect(await dirMode(syncedConfig)).toBe('600');
+  });
+
+  it('restores files atomically with 0600 mode and leaves no .tmp files', async () => {
+    if (process.platform === 'win32') return;
+    const root = await makeTempDir('agentmesh-restore-atomic-');
+    const homeDir = path.join(root, 'home');
+    const stateRoot = path.join(root, 'state');
+    await fs.mkdir(path.join(stateRoot, '.config', 'aip'), { recursive: true });
+    await fs.mkdir(path.join(homeDir, '.config', 'aip'), { recursive: true });
+    await fs.writeFile(
+      path.join(stateRoot, '.config', 'aip', 'session.json'),
+      JSON.stringify({
+        access_token: 'restored-ok',
+        refresh_token: 'refresh-ok',
+        expires_at: 4_102_444_800,
+      }),
+    );
+
+    const source = await fs.readFile(scriptPath, 'utf8');
+    const fn = extractShellFunction(source, 'restore_runner_state');
+    const runnerPath = path.join(root, 'restore.sh');
+    await fs.writeFile(
+      runnerPath,
+      `#!/usr/bin/env bash\nset -euo pipefail\nSTATE_DIRS=(.config .aip)\n${fn}\nrestore_runner_state\necho RESTORED\n`,
+      { encoding: 'utf8', mode: 0o755 },
+    );
+    const { stdout } = await execFileAsync('bash', [runnerPath], {
+      env: { PATH: process.env.PATH, HOME_DIR: homeDir, STATE_ROOT: stateRoot },
+    });
+    expect(stdout).toContain('RESTORED');
+
+    const restoredPath = path.join(homeDir, '.config', 'aip', 'session.json');
+    expect(await fs.readFile(restoredPath, 'utf8')).toContain('restored-ok');
+    expect(await dirMode(restoredPath)).toBe('600');
+    const entries = await fs.readdir(path.join(homeDir, '.config', 'aip'));
+    expect(entries).toEqual(['session.json']);
+  });
+});

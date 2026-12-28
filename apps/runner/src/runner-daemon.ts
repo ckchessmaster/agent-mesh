@@ -42,6 +42,7 @@ import {
   applyAuthVaultBundle,
   extractCompanionAuthBundle,
   extractHarnessAuthBundle,
+  quarantineCorruptAipSessionFiles,
   readAuthVaultHashes,
   readAuthVaultVersions,
   rehashAppliedVaultBundle,
@@ -1094,7 +1095,10 @@ export class RunnerDaemon {
             scopeKey,
             '',
             stateDirs,
-            { companionBinary: companion.binary },
+            {
+              ...this.getAuthVaultMirrorOptions(),
+              companionBinary: companion.binary,
+            },
           ).catch(() => null);
           if (!refreshed) return;
           this.logger?.info?.(
@@ -3073,12 +3077,20 @@ export class RunnerDaemon {
           outcome.errorCode === 'companion_offline' ||
           Boolean(
             outcome.error &&
-              /\b(identity\s+request\s+(?:refused|unavailable)|credential\s+(?:revoked|invalid|expired|rejected|refused|unsafe)|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused))\b/i.test(
+              /\b(identity\s+request\s+(?:refused|unavailable)|credential\s+(?:revoked|invalid|expired|rejected|refused|unsafe|corrupt\s+storage)|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused))\b/i.test(
                 outcome.error,
               ),
           );
-        if (!isAuthOrTransportFailure) {
-          await this.refreshAppliedCompanionBundles().catch(() => undefined);
+        const turnCompanionBin = message.commandPrefix?.[0]?.trim();
+        if (
+          finalStatus === 'completed' &&
+          turnCompanionBin &&
+          !isAuthOrTransportFailure
+        ) {
+          const companionKeys = this.resolveCompanionVaultKeys(turnCompanionBin);
+          if (companionKeys.length > 0) {
+            await this.refreshAppliedCompanionBundles(companionKeys).catch(() => undefined);
+          }
         }
       }
 
@@ -3766,16 +3778,11 @@ export class RunnerDaemon {
       // its refresh token there. Push any rotation back to the control plane,
       // skipping companions that failed auth or are unavailable so revoked
       // state is never fanned out to peers.
-      const hasFailedCompanion = companions.some(
-        (c) => !c.available || c.authenticated === false,
-      );
       const healthyCompanionKeys = companions
-        .filter((c) => c.available && c.authenticated !== false)
+        .filter((c) => c.available && c.authenticated === true)
         .flatMap((c) => [c.id, c.name, c.binary].filter((v): v is string => Boolean(v?.trim())));
       if (healthyCompanionKeys.length > 0) {
         await this.refreshAppliedCompanionBundles(healthyCompanionKeys).catch(() => undefined);
-      } else if (!hasFailedCompanion) {
-        await this.refreshAppliedCompanionBundles().catch(() => undefined);
       }
     } catch (err) {
       this.wsClient.send({
@@ -3859,15 +3866,29 @@ export class RunnerDaemon {
       // Companion-backed quota probes read the local vault .config dir; sync
       // any in-place token rotation back to the control plane, skipping any
       // snapshots that reported auth or availability errors.
-      const quotaAuthFailed = snapshots.some(
-        (s) =>
-          s.error &&
-          /\b(401|403|unauthorized|not\s+logged\s+in|login\s+required|identity\s+request\s+(?:refused|unavailable)|credential\s+(?:revoked|invalid|expired|rejected|refused|unsafe)|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused))\b/i.test(
-            s.error,
-          ),
+      const quotaErrorRe =
+        /\b(401|403|unauthorized|not\s+logged\s+in|login\s+required|identity\s+request\s+(?:refused|unavailable)|credential\s+(?:revoked|invalid|expired|rejected|refused|unsafe|corrupt\s+storage)|refresh\s+token\s+(?:revoked|invalid|expired|rejected|refused))\b/i;
+      const targetByProviderId = new Map(
+        message.targets.map((target) => [target.providerId, target]),
       );
-      if (!quotaAuthFailed) {
-        await this.refreshAppliedCompanionBundles().catch(() => undefined);
+      const healthyQuotaCompanionKeys = new Set<string>();
+      for (const snapshot of snapshots) {
+        if (!snapshot.providerId) continue;
+        if (snapshot.error && quotaErrorRe.test(snapshot.error)) {
+          continue;
+        }
+        const target = targetByProviderId.get(snapshot.providerId);
+        const bin =
+          target?.quotaCommand?.[0]?.trim() || target?.commandPrefix?.[0]?.trim();
+        if (!bin) continue;
+        for (const key of this.resolveCompanionVaultKeys(bin)) {
+          healthyQuotaCompanionKeys.add(key);
+        }
+      }
+      if (healthyQuotaCompanionKeys.size > 0) {
+        await this.refreshAppliedCompanionBundles(
+          Array.from(healthyQuotaCompanionKeys),
+        ).catch(() => undefined);
       }
     } catch (err) {
       this.wsClient.send({
@@ -4179,17 +4200,23 @@ export class RunnerDaemon {
             args: launchSpec.args,
             env: launchSpec.env,
             pty: message.pty ?? true,
-            onAfterExit: async () => {
+            onAfterExit: async (exitCode, signal) => {
               try {
                 await launchSpec.cleanup?.();
               } finally {
-                await this.syncCliAuthStateImpl(this.config.stateRoot);
-                if (this.config.authSyncEnabled && message.cliLoginHarness) {
-                  await this.captureAndEmitLoginBundle(
-                    'harness',
-                    message.cliLoginHarness,
-                    message.cliProfile,
-                    launchSpec.env,
+                if (exitCode === 0 && !signal) {
+                  await this.syncCliAuthStateImpl(this.config.stateRoot);
+                  if (this.config.authSyncEnabled && message.cliLoginHarness) {
+                    await this.captureAndEmitLoginBundle(
+                      'harness',
+                      message.cliLoginHarness,
+                      message.cliProfile,
+                      launchSpec.env,
+                    );
+                  }
+                } else {
+                  this.logger?.info?.(
+                    `[runner] Skipping post-login auth capture (exitCode=${exitCode}, signal=${signal ?? 'none'})`,
                   );
                 }
               }
@@ -4228,6 +4255,36 @@ export class RunnerDaemon {
             : undefined) ??
           this.syncedCompanions.find((c) => c.binary === loginBin || c.name === loginBin);
         const companionBinary = matchedCompanion?.binary ?? loginBin;
+        const normalizedCompanionBin = stripWindowsExecutableExtension(
+          path.basename(companionBinary.trim()),
+        ).toLowerCase();
+        if (normalizedCompanionBin === 'aip') {
+          const mirrorOpts = this.getAuthVaultMirrorOptions();
+          const quarantineEnvOpts =
+            this.authVaultMirrorOptions !== undefined
+              ? mirrorOpts
+              : {
+                  platform: mirrorOpts.platform ?? process.platform,
+                  appDataDir: launchSpec.env.APPDATA ?? mirrorOpts.appDataDir,
+                  xdgConfigHome: launchSpec.env.XDG_CONFIG_HOME ?? mirrorOpts.xdgConfigHome,
+                  homeDir: launchSpec.env.HOME ?? mirrorOpts.homeDir,
+                };
+          const quarantined = await quarantineCorruptAipSessionFiles({
+            stateRoot: this.config.stateRoot,
+            companionKeys: this.resolveCompanionVaultKeys(companionBinary),
+            ...quarantineEnvOpts,
+          }).catch(() => ({ quarantinedPaths: [], reasons: [] }));
+          if (quarantined.quarantinedPaths.length > 0) {
+            this.logger?.warn?.(
+              `[runner] Quarantined ${quarantined.quarantinedPaths.length} corrupt aip session file(s) before login: ${quarantined.reasons.join('; ')}`,
+            );
+            callbacks.onOutput(
+              message.terminalId,
+              message.sessionId,
+              `[agentmesh] Cleared corrupt aip credential storage before login (${quarantined.reasons[0]}).\r\n`,
+            );
+          }
+        }
         const loginCompanionStateDirs = this.getEffectiveCompanionStateDirs(
           message.companionStateDirs ?? matchedCompanion?.stateDirs,
           companionBinary,
@@ -4244,27 +4301,33 @@ export class RunnerDaemon {
             args: launchSpec.args,
             env: launchSpec.env,
             pty: message.pty ?? true,
-            onAfterExit: async () => {
+            onAfterExit: async (exitCode, signal) => {
               try {
                 await launchSpec.cleanup?.();
               } finally {
-                await this.syncCliAuthStateImpl(
-                  this.config.stateRoot,
-                  undefined,
-                  extraStateDirs,
-                );
-                if (
-                  this.config.authSyncEnabled &&
-                  message.cliLoginCompanionId &&
-                  loginCompanionStateDirs.length > 0
-                ) {
-                  await this.captureAndEmitLoginBundle(
-                    'companion',
-                    message.cliLoginCompanionId,
-                    '',
-                    launchSpec.env,
-                    loginCompanionStateDirs,
-                    companionBinary,
+                if (exitCode === 0 && !signal) {
+                  await this.syncCliAuthStateImpl(
+                    this.config.stateRoot,
+                    undefined,
+                    extraStateDirs,
+                  );
+                  if (
+                    this.config.authSyncEnabled &&
+                    message.cliLoginCompanionId &&
+                    loginCompanionStateDirs.length > 0
+                  ) {
+                    await this.captureAndEmitLoginBundle(
+                      'companion',
+                      message.cliLoginCompanionId,
+                      '',
+                      launchSpec.env,
+                      loginCompanionStateDirs,
+                      companionBinary,
+                    );
+                  }
+                } else {
+                  this.logger?.info?.(
+                    `[runner] Skipping post-login companion auth capture (exitCode=${exitCode}, signal=${signal ?? 'none'})`,
                   );
                 }
               }
@@ -4493,15 +4556,17 @@ export class RunnerDaemon {
             companion?.binary,
           );
           if (stateDirs.length === 0) continue;
+          const mirrorOpts = this.getAuthVaultMirrorOptions();
           const res = await extractCompanionAuthBundle({
             scopeKey: target.scopeKey,
             stateDirs,
             stateRoot: this.config.stateRoot,
             binary: companion?.binary,
             sourcePreference: target.forceSource ?? 'native',
-            xdgConfigHome: process.env.XDG_CONFIG_HOME,
-            platform: process.platform,
-            appDataDir: process.env.APPDATA,
+            xdgConfigHome: mirrorOpts.xdgConfigHome,
+            homeDir: mirrorOpts.homeDir,
+            platform: mirrorOpts.platform ?? process.platform,
+            appDataDir: mirrorOpts.appDataDir,
           });
           if (res.ok) {
             await applyAuthVaultBundle(
@@ -4595,6 +4660,7 @@ export class RunnerDaemon {
     companionBinary?: string,
   ): Promise<void> {
     try {
+      const mirrorOpts = this.getAuthVaultMirrorOptions();
       const loginHome = loginEnv.HOME || os.homedir();
       const loginXdg =
         loginEnv.XDG_CONFIG_HOME &&
@@ -4617,9 +4683,12 @@ export class RunnerDaemon {
               binary: companionBinary,
               sourceDir: loginHome,
               sourcePreference: 'native',
-              xdgConfigHome: loginXdg,
-              platform: process.platform,
-              appDataDir: loginEnv.APPDATA ?? process.env.APPDATA,
+              xdgConfigHome: loginXdg ?? mirrorOpts.xdgConfigHome,
+              platform: mirrorOpts.platform ?? process.platform,
+              appDataDir:
+                this.authVaultMirrorOptions !== undefined
+                  ? mirrorOpts.appDataDir
+                  : (loginEnv.APPDATA ?? mirrorOpts.appDataDir),
             });
 
       if (res.ok) {

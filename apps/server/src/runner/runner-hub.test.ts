@@ -1812,7 +1812,13 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
           files: [
             {
               relativePath: '.config/aip/session.json',
-              contentBase64: Buffer.from('{"access":"rotated"}').toString('base64'),
+              contentBase64: Buffer.from(
+                JSON.stringify({
+                  access_token: 'rotated',
+                  refresh_token: 'refresh_rotated',
+                  expires_at: 4_102_444_800,
+                }),
+              ).toString('base64'),
             },
           ],
         },
@@ -1848,7 +1854,13 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
           files: [
             {
               relativePath: '.config/aip/session.json',
-              contentBase64: Buffer.from('{"access":"rotated"}').toString('base64'),
+              contentBase64: Buffer.from(
+                JSON.stringify({
+                  access_token: 'rotated',
+                  refresh_token: 'refresh_rotated',
+                  expires_at: 4_102_444_800,
+                }),
+              ).toString('base64'),
             },
           ],
         },
@@ -1880,7 +1892,13 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
           files: [
             {
               relativePath: '.config/aip/session.json',
-              contentBase64: Buffer.from('{"access":"stale"}').toString('base64'),
+              contentBase64: Buffer.from(
+                JSON.stringify({
+                  access_token: 'stale',
+                  refresh_token: 'refresh_stale',
+                  expires_at: 4_102_444_800,
+                }),
+              ).toString('base64'),
             },
           ],
         },
@@ -1908,7 +1926,18 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
       scopeKey: companionId,
       cliProfile: '',
       contentHash: 'hash-aip-v1',
-      files: [{ relativePath: '.config/aip/session.json', contentBase64: 'e30=' }],
+      files: [
+        {
+          relativePath: '.config/aip/session.json',
+          contentBase64: Buffer.from(
+            JSON.stringify({
+              access_token: 'valid-v1',
+              refresh_token: 'refresh_v1',
+              expires_at: 4_102_444_800,
+            }),
+          ).toString('base64'),
+        },
+      ],
     });
 
     const { app, wsUrl } = await startHubApp();
@@ -1988,7 +2017,18 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
           cliProfile: '',
           contentHash: 'hash-aip-v1',
           version: 1,
-          files: [{ relativePath: '.config/aip/session.json', contentBase64: 'e30=' }],
+          files: [
+            {
+              relativePath: '.config/aip/session.json',
+              contentBase64: Buffer.from(
+                JSON.stringify({
+                  access_token: 'valid-v1',
+                  refresh_token: 'refresh_v1',
+                  expires_at: 4_102_444_800,
+                }),
+              ).toString('base64'),
+            },
+          ],
         },
       ],
       nonPortable: [],
@@ -2000,6 +2040,180 @@ describe('RunnerHub cancellation hygiene (suppress trailing events, normalize re
         vaultKey
       ],
     ).toContain('NTFS ACLs');
+  });
+
+  it('rejects corrupt auth_vault_update refreshes without fanning out and re-pushes valid DB copy', async () => {
+    const vaultStore = new InMemoryCliAuthVaultStore();
+    const companionId = 'comp-aip-validate';
+    const validPayload = JSON.stringify({
+      access_token: 'healthy_token',
+      refresh_token: 'healthy_refresh',
+      expires_at: 4_102_444_800,
+    });
+    await vaultStore.upsertBundle({
+      scopeType: 'companion',
+      scopeKey: companionId,
+      cliProfile: '',
+      contentHash: 'hash-healthy',
+      files: [
+        {
+          relativePath: '.config/aip/session.json',
+          contentBase64: Buffer.from(validPayload).toString('base64'),
+        },
+      ],
+    });
+
+    const { app, wsUrl } = await startHubApp();
+    app.ctx.runnerHub.setCliAuthVaultStore(vaultStore);
+    const badRunner = await connectRawRunner(wsUrl, 'runner-bad-refresh', {
+      authSyncEnabled: true,
+      authBundleHashes: { [`companion:${companionId}:`]: 'hash-healthy' },
+    });
+    const peerRunner = await connectRawRunner(wsUrl, 'runner-healthy-peer', {
+      authSyncEnabled: true,
+      authBundleHashes: { [`companion:${companionId}:`]: 'hash-healthy' },
+    });
+    await waitForRunnerRegistered(app, 'runner-bad-refresh');
+    await waitForRunnerRegistered(app, 'runner-healthy-peer');
+
+    const peerUpsertCountBefore = peerRunner.received.filter(
+      (m) => m.type === 'auth_vault_sync' && m.upserts.length > 0,
+    ).length;
+
+    badRunner.send({
+      type: 'auth_vault_update',
+      runnerId: 'runner-bad-refresh',
+      reason: 'refresh',
+      bundles: [
+        {
+          scopeType: 'companion',
+          scopeKey: companionId,
+          cliProfile: '',
+          contentHash: 'hash-corrupt',
+          version: 2,
+          files: [
+            {
+              relativePath: '.config/aip/session.json',
+              contentBase64: Buffer.from('{"access":"v3"}').toString('base64'),
+            },
+          ],
+        },
+      ],
+      nonPortable: [],
+      timestamp: new Date().toISOString(),
+    });
+
+    // Sending runner gets healed back with healthy DB copy
+    await waitForReceived(
+      badRunner,
+      (m) =>
+        m.type === 'auth_vault_sync' &&
+        m.upserts.some((u) => u.contentHash === 'hash-healthy'),
+    );
+
+    // Peer runner never receives the corrupt bundle
+    expect(
+      peerRunner.received.filter((m) => m.type === 'auth_vault_sync' && m.upserts.length > 0)
+        .length,
+    ).toBe(peerUpsertCountBefore);
+
+    // DB still holds healthy bundle
+    const stored = await vaultStore.getDecryptedBundle('companion', companionId, '');
+    expect(stored?.contentHash).toBe('hash-healthy');
+  });
+
+  it('auto-purges pre-existing corrupt vault bundles on startup purge and hello sync', async () => {
+    const companionId = 'comp-aip-legacy-corrupt';
+    const vaultKey = `companion:${companionId}:`;
+    let deletedIds: string[] = [];
+    const corruptBundle = {
+      scopeType: 'companion' as const,
+      scopeKey: companionId,
+      cliProfile: '',
+      contentHash: 'hash-legacy-corrupt',
+      version: 1,
+      files: [
+        {
+          relativePath: '.config/aip/session.json',
+          contentBase64: Buffer.from('{"access":"v3"}').toString('base64'),
+        },
+      ],
+    };
+    let present = true;
+    const fakeStore: import('../auth-vault/cli-auth-vault-store.js').CliAuthVaultStore = {
+      listMetadata: async () =>
+        present
+          ? [
+              {
+                id: 'legacy-corrupt-id',
+                scopeType: 'companion',
+                scopeKey: companionId,
+                cliProfile: '',
+                contentHash: 'hash-legacy-corrupt',
+                version: 1,
+                sourceRunnerId: null,
+                sourcePlatform: null,
+                accountHint: null,
+                fileCount: 1,
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              },
+            ]
+          : [],
+      getMetadataById: async () => null,
+      getMetadataByScope: async () =>
+        present
+          ? {
+              id: 'legacy-corrupt-id',
+              scopeType: 'companion',
+              scopeKey: companionId,
+              cliProfile: '',
+              contentHash: 'hash-legacy-corrupt',
+              version: 1,
+              sourceRunnerId: null,
+              sourcePlatform: null,
+              accountHint: null,
+              fileCount: 1,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            }
+          : null,
+      getDecryptedBundle: async () => (present ? corruptBundle : null),
+      listDecryptedBundles: async () => (present ? [corruptBundle] : []),
+      upsertBundle: async () => {
+        throw new Error('unexpected upsert');
+      },
+      deleteBundle: async (id) => {
+        deletedIds.push(id);
+        present = false;
+        return null;
+      },
+    };
+
+    const { app, wsUrl } = await startHubApp();
+    app.ctx.runnerHub.setCliAuthVaultStore(fakeStore);
+    const runner = await connectRawRunner(wsUrl, 'runner-purge-target', {
+      authSyncEnabled: true,
+      authBundleHashes: { [vaultKey]: 'hash-legacy-corrupt' },
+    });
+    await waitForRunnerRegistered(app, 'runner-purge-target');
+
+    // On hello, pre-sync guard deletes the corrupt row and sends it in `deletes` (not `upserts`)
+    await waitForReceived(
+      runner,
+      (m) =>
+        m.type === 'auth_vault_sync' &&
+        m.upserts.length === 0 &&
+        m.deletes.some((d) => d.scopeType === 'companion' && d.scopeKey === companionId),
+    );
+    expect(deletedIds).toEqual(['legacy-corrupt-id']);
+
+    // Also verify explicit purgeInvalidAuthVaultBundles() broadcasts delete
+    present = true;
+    deletedIds = [];
+    const purgeResult = await app.ctx.runnerHub.purgeInvalidAuthVaultBundles();
+    expect(purgeResult.purgedKeys).toEqual([vaultKey]);
+    expect(deletedIds).toEqual(['legacy-corrupt-id']);
   });
 
   it('forwards POST /api/runners/:runnerId/clear-memory to runner and updates freeMemoryMb', async () => {

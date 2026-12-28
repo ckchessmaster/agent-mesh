@@ -15,7 +15,7 @@ export interface TerminalOpenOptions {
   args?: string[];
   env?: NodeJS.ProcessEnv;
   pty?: boolean;
-  onAfterExit?: () => Promise<void> | void;
+  onAfterExit?: (exitCode: number | null, signal: string | null) => Promise<void> | void;
 }
 
 export interface TerminalCallbacks {
@@ -373,7 +373,7 @@ export class TerminalManager {
         if (options.onAfterExit) {
           void (async () => {
             try {
-              await options.onAfterExit!();
+              await options.onAfterExit!(code, sig);
             } catch {
               // Best-effort post-exit hook
             }

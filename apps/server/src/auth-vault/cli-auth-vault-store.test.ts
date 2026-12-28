@@ -1,6 +1,19 @@
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { InMemoryCliAuthVaultStore } from './cli-auth-vault-store.js';
+import {
+  InMemoryCliAuthVaultStore,
+  InvalidAuthVaultBundleError,
+} from './cli-auth-vault-store.js';
+
+function aipSessionB64(tok: string): string {
+  return Buffer.from(
+    JSON.stringify({
+      access_token: tok,
+      refresh_token: `refresh_${tok}`,
+      expires_at: 4_102_444_800,
+    }),
+  ).toString('base64');
+}
 
 describe('CliAuthVaultStore', () => {
   it('encrypts bundles at rest, deduplicates identical content hashes, and bumps version on change', async () => {
@@ -85,7 +98,7 @@ describe('CliAuthVaultStore', () => {
       scopeType: 'companion',
       scopeKey: 'aip',
       contentHash: 'h1',
-      files: [{ relativePath: '.config/aip/session.json', contentBase64: Buffer.from('v1').toString('base64') }],
+      files: [{ relativePath: '.config/aip/session.json', contentBase64: aipSessionB64('v1') }],
     });
     expect(v1.metadata.version).toBe(1);
 
@@ -94,7 +107,7 @@ describe('CliAuthVaultStore', () => {
       scopeKey: 'aip',
       contentHash: 'h2',
       expectedVersion: 1,
-      files: [{ relativePath: '.config/aip/session.json', contentBase64: Buffer.from('v2').toString('base64') }],
+      files: [{ relativePath: '.config/aip/session.json', contentBase64: aipSessionB64('v2') }],
     });
     expect(v2.changed).toBe(true);
     expect(v2.metadata.version).toBe(2);
@@ -105,7 +118,7 @@ describe('CliAuthVaultStore', () => {
       scopeKey: 'aip',
       contentHash: 'h-stale',
       expectedVersion: 1,
-      files: [{ relativePath: '.config/aip/session.json', contentBase64: Buffer.from('stale').toString('base64') }],
+      files: [{ relativePath: '.config/aip/session.json', contentBase64: aipSessionB64('stale') }],
     });
     expect(stale.changed).toBe(false);
     expect(stale.rejectedReason).toBe('stale_version');
@@ -118,10 +131,44 @@ describe('CliAuthVaultStore', () => {
       contentHash: 'h-login',
       expectedVersion: 1,
       force: true,
-      files: [{ relativePath: '.config/aip/session.json', contentBase64: Buffer.from('fresh').toString('base64') }],
+      files: [{ relativePath: '.config/aip/session.json', contentBase64: aipSessionB64('fresh') }],
     });
     expect(forced.changed).toBe(true);
     expect(forced.rejectedReason).toBeNull();
     expect(forced.metadata.version).toBe(3);
+  });
+
+  it('rejects corrupt, signed_out, and revoked aip session payloads', async () => {
+    const store = new InMemoryCliAuthVaultStore(randomBytes(32));
+    const badPayloads = [
+      '{"access":"v3"}',
+      JSON.stringify({
+        credential_store: { version: 1, state: 'signed_out' },
+        access_token: '',
+        refresh_token: '',
+        expires_at: 0,
+      }),
+      JSON.stringify({
+        access_token: 'tok',
+        refresh_token: '',
+        expires_at: 0,
+      }),
+    ];
+    for (const payload of badPayloads) {
+      await expect(
+        store.upsertBundle({
+          scopeType: 'companion',
+          scopeKey: 'aip',
+          contentHash: `bad-${payload.length}`,
+          files: [
+            {
+              relativePath: '.config/aip/session.json',
+              contentBase64: Buffer.from(payload).toString('base64'),
+            },
+          ],
+        }),
+      ).rejects.toBeInstanceOf(InvalidAuthVaultBundleError);
+    }
+    expect(await store.listMetadata()).toHaveLength(0);
   });
 });

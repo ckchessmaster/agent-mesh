@@ -218,6 +218,7 @@ quarantine_corrupt_sqlite_dbs() {
 
     python3 - "$target_dir" "$mirror_dir" <<'PY'
 import datetime
+import json
 import os
 import shutil
 import sqlite3
@@ -396,10 +397,15 @@ def restore_tree(src_root, dst_root, chmod_exec=False):
             if os.path.islink(src_file) or os.path.islink(dst_file):
                 continue
             try:
-                shutil.copy2(src_file, dst_file)
-                os.chmod(dst_file, 0o755 if chmod_exec else 0o600)
+                tmp_file = f"{dst_file}.tmp.{os.getpid()}"
+                shutil.copy2(src_file, tmp_file)
+                os.chmod(tmp_file, 0o755 if chmod_exec else 0o600)
+                os.replace(tmp_file, dst_file)
             except OSError:
-                pass
+                try:
+                    os.remove(tmp_file)
+                except OSError:
+                    pass
 
 for d in state_dirs:
     restore_tree(os.path.join(state_root, d), os.path.join(home_root, d))
@@ -502,6 +508,7 @@ fi
 sync_runner_state() {
     if command -v python3 >/dev/null 2>&1; then
         python3 - "$HOME_DIR" "$STATE_ROOT" "${STATE_DIRS[@]}" <<'PY' || true
+import json
 import os
 import shutil
 import sqlite3
@@ -567,7 +574,27 @@ def backup_sqlite(src_db, dst_db):
             except sqlite3.Error:
                 pass
 
-def sync_tree(src_root, dst_root):
+def is_aip_session_path(rel_root, fname):
+    if fname.lower() != "session.json":
+        return False
+    norm = os.path.normpath(rel_root).replace("\\", "/").lower()
+    return norm == ".config/aip" or norm == ".aip" or norm.endswith("/.config/aip") or norm.endswith("/.aip")
+
+def is_valid_aip_session_file(file_path):
+    try:
+        if os.path.getsize(file_path) == 0:
+            return False
+        with open(file_path, "r", encoding="utf-8") as fh:
+            parsed = json.load(fh)
+        return (
+            isinstance(parsed, dict)
+            and isinstance(parsed.get("access_token"), str)
+            and len(parsed["access_token"].strip()) > 0
+        )
+    except Exception:
+        return False
+
+def sync_tree(src_root, dst_root, is_exec=False):
     if not os.path.isdir(src_root) or os.path.islink(src_root):
         return
     os.makedirs(dst_root, exist_ok=True)
@@ -615,15 +642,24 @@ def sync_tree(src_root, dst_root):
             if fname.endswith(sqlite_exts):
                 backup_sqlite(src_file, dst_file)
             else:
+                full_rel_dir = os.path.relpath(current_root, home_root)
+                if is_aip_session_path(full_rel_dir, fname) and not is_valid_aip_session_file(src_file):
+                    continue
+                tmp_file = f"{dst_file}.tmp.{os.getpid()}"
                 try:
-                    shutil.copy2(src_file, dst_file)
+                    shutil.copy2(src_file, tmp_file)
+                    os.chmod(tmp_file, 0o755 if is_exec else 0o600)
+                    os.replace(tmp_file, dst_file)
                 except OSError:
-                    pass
+                    try:
+                        os.remove(tmp_file)
+                    except OSError:
+                        pass
 
 for d in state_dirs:
     sync_tree(os.path.join(home_root, d), os.path.join(state_root, d))
 
-sync_tree(os.path.join(home_root, ".local", "bin"), os.path.join(state_root, ".local", "bin"))
+sync_tree(os.path.join(home_root, ".local", "bin"), os.path.join(state_root, ".local", "bin"), is_exec=True)
 try:
     os.chmod(state_root, 0o700)
 except OSError:

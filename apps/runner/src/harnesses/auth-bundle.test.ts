@@ -9,11 +9,20 @@ import {
   extractCompanionAuthBundle,
   extractHarnessAuthBundle,
   getAuthVaultScopeDir,
+  quarantineCorruptAipSessionFiles,
   readAuthVaultHashes,
   rehashAppliedVaultBundle,
   removeAuthVaultBundle,
   resolveVaultAuthDir,
 } from './auth-bundle.js';
+
+function makeAipSessionJson(token: string): string {
+  return JSON.stringify({
+    access_token: token,
+    refresh_token: `refresh_${token}`,
+    expires_at: 4_102_444_800,
+  });
+}
 
 const tempDirs: string[] = [];
 
@@ -233,7 +242,7 @@ describe('auth-bundle extraction, isolation, and rehash', () => {
 
     // aip companion includes .config/aip/session.json, skips locks, and applies with 0700
     await fs.mkdir(path.join(homeDir, '.config', 'aip'), { recursive: true });
-    await fs.writeFile(path.join(homeDir, '.config', 'aip', 'session.json'), '{"access":"tok"}');
+    await fs.writeFile(path.join(homeDir, '.config', 'aip', 'session.json'), makeAipSessionJson('tok'));
     await fs.writeFile(path.join(homeDir, '.config', 'aip', 'session.lock'), '');
     await fs.writeFile(path.join(homeDir, '.config', 'aip', 'update-check'), '123');
 
@@ -267,7 +276,7 @@ describe('auth-bundle extraction, isolation, and rehash', () => {
     const staleFiles = [
       {
         relativePath: '.config/aip/session.json',
-        contentBase64: Buffer.from('{"access":"stale_expired_token"}').toString('base64'),
+        contentBase64: Buffer.from(makeAipSessionJson('stale_expired_token')).toString('base64'),
       },
     ];
     await applyAuthVaultBundle(stateRoot, {
@@ -283,7 +292,7 @@ describe('auth-bundle extraction, isolation, and rehash', () => {
     await fs.mkdir(path.join(homeDir, '.config', 'aip'), { recursive: true });
     await fs.writeFile(
       path.join(homeDir, '.config', 'aip', 'session.json'),
-      '{"access":"fresh_login_token"}',
+      makeAipSessionJson('fresh_login_token'),
     );
 
     // 3. Extract with binary: 'aip', empty stateDirs, and sourceDir: homeDir
@@ -494,7 +503,7 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     await fs.writeFile(path.join(homeDir, '.aip', 'old.json'), '{"stale":true}');
     await fs.writeFile(
       path.join(appDataDir, 'aip', 'session.json'),
-      '{"access":"windows_token"}',
+      makeAipSessionJson('windows_token'),
     );
 
     const res = await extractCompanionAuthBundle({
@@ -523,7 +532,7 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     const filesV1 = [
       {
         relativePath: '.config/aip/session.json',
-        contentBase64: Buffer.from('{"access":"vault_token_v1"}').toString('base64'),
+        contentBase64: Buffer.from(makeAipSessionJson('vault_token_v1')).toString('base64'),
         mode: 0o600,
       },
     ];
@@ -547,7 +556,7 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     // aip rotates its OAuth token in-place inside the vault .config dir
     await fs.writeFile(
       path.join(applied.dir, '.config', 'aip', 'session.json'),
-      '{"access":"rotated_token_v2"}',
+      makeAipSessionJson('rotated_token_v2'),
     );
     const refreshed = await rehashAppliedVaultBundle(
       stateRoot,
@@ -583,7 +592,7 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     const filesV1 = [
       {
         relativePath: '.config/aip/session.json',
-        contentBase64: Buffer.from('{"access":"mirror_token_v1"}').toString('base64'),
+        contentBase64: Buffer.from(makeAipSessionJson('mirror_token_v1')).toString('base64'),
         mode: 0o600,
       },
     ];
@@ -608,7 +617,7 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     await new Promise((r) => setTimeout(r, 10));
     await fs.writeFile(
       path.join(appDataDir, 'aip', 'session.json'),
-      '{"access":"rotated_windows_token_v2"}',
+      makeAipSessionJson('rotated_windows_token_v2'),
     );
 
     const refreshed = await rehashAppliedVaultBundle(
@@ -649,7 +658,7 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     const filesV1 = [
       {
         relativePath: '.config/aip/session.json',
-        contentBase64: Buffer.from('{"access":"linux_token"}').toString('base64'),
+        contentBase64: Buffer.from(makeAipSessionJson('linux_token')).toString('base64'),
         mode: 0o600,
       },
     ];
@@ -666,7 +675,7 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     await fs.mkdir(path.join(appDataDir, 'aip'), { recursive: true });
     await fs.writeFile(
       path.join(appDataDir, 'aip', 'session.json'),
-      '{"access":"stale_windows_token"}',
+      makeAipSessionJson('stale_windows_token'),
     );
 
     const refreshed = await rehashAppliedVaultBundle(
@@ -705,7 +714,7 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     const files = [
       {
         relativePath: '.config/aip/session.json',
-        contentBase64: Buffer.from('{"access":"fresh"}').toString('base64'),
+        contentBase64: Buffer.from(makeAipSessionJson('fresh')).toString('base64'),
         mode: 0o600,
       },
     ];
@@ -735,7 +744,7 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     const files = [
       {
         relativePath: '.config/aip/session.json',
-        contentBase64: Buffer.from('{"access":"vault_token"}').toString('base64'),
+        contentBase64: Buffer.from(makeAipSessionJson('vault_token')).toString('base64'),
         mode: 0o600,
       },
     ];
@@ -784,12 +793,12 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     await fs.mkdir(path.join(homeDir, '.config', 'aip'), { recursive: true });
     await fs.writeFile(
       path.join(homeDir, '.config', 'aip', 'session.json'),
-      '{"access":"stale_dot_config"}',
+      makeAipSessionJson('stale_dot_config'),
     );
     await fs.mkdir(path.join(appDataDir, 'aip'), { recursive: true });
     await fs.writeFile(
       path.join(appDataDir, 'aip', 'session.json'),
-      '{"access":"fresh_appdata"}',
+      makeAipSessionJson('fresh_appdata'),
     );
 
     const extracted = await extractCompanionAuthBundle({
@@ -819,7 +828,7 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     );
     await fs.writeFile(
       path.join(applied.dir, '.config', 'aip', 'session.json'),
-      '{"access":"rotated_v5"}',
+      makeAipSessionJson('rotated_v5'),
     );
     const refreshed = await rehashAppliedVaultBundle(
       stateRoot,
@@ -840,7 +849,7 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     const files = [
       {
         relativePath: '.config/aip/session.json',
-        contentBase64: Buffer.from('{"access":"tok"}').toString('base64'),
+        contentBase64: Buffer.from(makeAipSessionJson('tok')).toString('base64'),
         mode: 0o600,
       },
     ];
@@ -872,7 +881,7 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     const filesV1 = [
       {
         relativePath: '.config/aip/session.json',
-        contentBase64: Buffer.from('{"access":"v1_ok"}').toString('base64'),
+        contentBase64: Buffer.from(makeAipSessionJson('v1_ok')).toString('base64'),
         mode: 0o600,
       },
     ];
@@ -894,7 +903,7 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     const filesV2 = [
       {
         relativePath: '.config/aip/session.json',
-        contentBase64: Buffer.from('{"access":"v2_bad_mirror"}').toString('base64'),
+        contentBase64: Buffer.from(makeAipSessionJson('v2_bad_mirror')).toString('base64'),
         mode: 0o600,
       },
     ];
@@ -978,7 +987,7 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     const files = [
       {
         relativePath: '.config/aip/session.json',
-        contentBase64: Buffer.from('{"access":"tok"}').toString('base64'),
+        contentBase64: Buffer.from(makeAipSessionJson('tok')).toString('base64'),
         mode: 0o600,
       },
     ];
@@ -1008,5 +1017,272 @@ describe('auth-bundle vault-managed file tracking and Windows aip storage', () =
     // Credential file modes from the bundle are preserved (0600, not 0700).
     const fileSt = await fs.stat(path.join(scopeDir, '.config', 'aip', 'session.json'));
     expect(fileSt.mode & 0o777).toBe(0o600);
+  });
+
+  it('never falls back to process.env.APPDATA on win32 when appDataDir is omitted', async () => {
+    const root = await makeTempDir('am-auth-no-appdata-fallback-');
+    const stateRoot = path.join(root, 'state');
+    const ambientAppData = path.join(root, 'ambient-appdata');
+    await fs.mkdir(path.join(ambientAppData, 'aip'), { recursive: true });
+    await fs.writeFile(
+      path.join(ambientAppData, 'aip', 'session.json'),
+      makeAipSessionJson('real_host_token'),
+    );
+
+    const prevAppData = process.env.APPDATA;
+    process.env.APPDATA = ambientAppData;
+    try {
+      const files = [
+        {
+          relativePath: '.config/aip/session.json',
+          contentBase64: Buffer.from(makeAipSessionJson('test_bundle_token')).toString('base64'),
+          mode: 0o600,
+        },
+      ];
+      await applyAuthVaultBundle(
+        stateRoot,
+        {
+          scopeType: 'companion',
+          scopeKey: 'aip-iso',
+          cliProfile: '',
+          contentHash: computeAuthBundleHash(files),
+          version: 1,
+          files,
+        },
+        { platform: 'win32' },
+      );
+
+      // Ambient %APPDATA%\aip\session.json MUST remain untouched
+      expect(
+        await fs.readFile(path.join(ambientAppData, 'aip', 'session.json'), 'utf8'),
+      ).toContain('real_host_token');
+
+      // rehashAppliedVaultBundle with no appDataDir must NOT read ambient %APPDATA%
+      expect(
+        await rehashAppliedVaultBundle(stateRoot, 'companion', 'aip-iso', '', ['.aip'], {
+          companionBinary: 'aip',
+          platform: 'win32',
+        }),
+      ).toBeNull();
+
+      // extractCompanionAuthBundle with no appDataDir must NOT read ambient %APPDATA%
+      const emptyHome = path.join(root, 'empty-home');
+      await fs.mkdir(emptyHome, { recursive: true });
+      const extracted = await extractCompanionAuthBundle({
+        scopeKey: 'aip-iso',
+        stateDirs: ['.aip'],
+        stateRoot,
+        homeDir: emptyHome,
+        sourcePreference: 'native',
+        binary: 'aip',
+        platform: 'win32',
+      });
+      expect(extracted.ok).toBe(false);
+
+      // removeAuthVaultBundle with no appDataDir must NOT delete ambient %APPDATA%
+      await removeAuthVaultBundle(stateRoot, 'companion', 'aip-iso', '', { platform: 'win32' });
+      expect(
+        await fs.readFile(path.join(ambientAppData, 'aip', 'session.json'), 'utf8'),
+      ).toContain('real_host_token');
+    } finally {
+      process.env.APPDATA = prevAppData;
+    }
+  });
+
+  it('rejects corrupt, signed_out, and revoked aip sessions at every boundary', async () => {
+    const root = await makeTempDir('am-auth-aip-validate-');
+    const stateRoot = path.join(root, 'state');
+    const homeDir = path.join(root, 'home');
+    const appDataDir = path.join(root, 'appdata');
+    await fs.mkdir(path.join(homeDir, '.config', 'aip'), { recursive: true });
+    await fs.mkdir(path.join(appDataDir, 'aip'), { recursive: true });
+
+    const invalidPayloads = [
+      '{"access":"v3"}',
+      '{}',
+      JSON.stringify({
+        credential_store: { version: 1, state: 'signed_out' },
+        access_token: '',
+        refresh_token: '',
+        expires_at: 0,
+      }),
+      JSON.stringify({
+        access_token: 'revoked',
+        refresh_token: '',
+        expires_at: 0,
+      }),
+    ];
+
+    for (const payload of invalidPayloads) {
+      const files = [
+        {
+          relativePath: '.config/aip/session.json',
+          contentBase64: Buffer.from(payload).toString('base64'),
+          mode: 0o600,
+        },
+      ];
+      await expect(
+        applyAuthVaultBundle(stateRoot, {
+          scopeType: 'companion',
+          scopeKey: 'aip-invalid',
+          cliProfile: '',
+          contentHash: computeAuthBundleHash(files),
+          version: 1,
+          files,
+        }),
+      ).rejects.toThrow(/Invalid auth bundle/);
+
+      await fs.writeFile(path.join(homeDir, '.config', 'aip', 'session.json'), payload);
+      const extracted = await extractCompanionAuthBundle({
+        scopeKey: 'aip-invalid',
+        stateDirs: [],
+        stateRoot,
+        homeDir,
+        sourcePreference: 'native',
+        binary: 'aip',
+      });
+      expect(extracted.ok).toBe(false);
+    }
+
+    // Valid vault copy must never be overwritten by corrupt %APPDATA% during win32 rehash
+    const validFiles = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from(makeAipSessionJson('healthy_v1')).toString('base64'),
+        mode: 0o600,
+      },
+    ];
+    const applied = await applyAuthVaultBundle(
+      stateRoot,
+      {
+        scopeType: 'companion',
+        scopeKey: 'aip-win-guard',
+        cliProfile: '',
+        contentHash: computeAuthBundleHash(validFiles),
+        version: 1,
+        files: validFiles,
+      },
+      { platform: 'win32', appDataDir },
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    await fs.writeFile(path.join(appDataDir, 'aip', 'session.json'), '{"access":"v3"}');
+    expect(
+      await rehashAppliedVaultBundle(stateRoot, 'companion', 'aip-win-guard', '', [], {
+        companionBinary: 'aip',
+        platform: 'win32',
+        appDataDir,
+      }),
+    ).toBeNull();
+    expect(
+      await fs.readFile(path.join(applied.dir, '.config', 'aip', 'session.json'), 'utf8'),
+    ).toContain('healthy_v1');
+  });
+
+  it('quarantines corrupt session.json files while preserving valid and clean signed_out files', async () => {
+    const root = await makeTempDir('am-auth-quarantine-');
+    const stateRoot = path.join(root, 'state');
+    const homeDir = path.join(root, 'home');
+    const xdgDir = path.join(root, 'xdg');
+    const companionUuid = '88888888-9999-4aaa-bbbb-cccccccccccc';
+    const vaultAipDir = path.join(
+      getAuthVaultScopeDir(stateRoot, 'companion', companionUuid, ''),
+      '.config',
+      'aip',
+    );
+    await fs.mkdir(path.join(xdgDir, 'aip'), { recursive: true });
+    await fs.mkdir(path.join(homeDir, '.config', 'aip'), { recursive: true });
+    await fs.mkdir(path.join(stateRoot, '.config', 'aip'), { recursive: true });
+    await fs.mkdir(vaultAipDir, { recursive: true });
+
+    const corruptXdg = path.join(xdgDir, 'aip', 'session.json');
+    const corruptPvc = path.join(stateRoot, '.config', 'aip', 'session.json');
+    const signedOutHome = path.join(homeDir, '.config', 'aip', 'session.json');
+    const validVault = path.join(vaultAipDir, 'session.json');
+
+    await fs.writeFile(corruptXdg, '{"access":"v3"}');
+    await fs.writeFile(corruptPvc, '{broken');
+    await fs.writeFile(
+      signedOutHome,
+      JSON.stringify({
+        credential_store: { version: 1, state: 'signed_out' },
+        access_token: '',
+        refresh_token: '',
+        expires_at: 0,
+      }),
+    );
+    await fs.writeFile(validVault, makeAipSessionJson('valid_keep'));
+
+    const res = await quarantineCorruptAipSessionFiles({
+      stateRoot,
+      companionKeys: [companionUuid],
+      platform: 'linux',
+      xdgConfigHome: xdgDir,
+      homeDir,
+    });
+    expect(res.quarantinedPaths).toHaveLength(2);
+    expect(res.quarantinedPaths).toContain(path.resolve(corruptXdg));
+    expect(res.quarantinedPaths).toContain(path.resolve(corruptPvc));
+    await expect(fs.stat(corruptXdg)).rejects.toThrow();
+    await expect(fs.stat(corruptPvc)).rejects.toThrow();
+    expect(await fs.readFile(signedOutHome, 'utf8')).toContain('signed_out');
+    expect(await fs.readFile(validVault, 'utf8')).toContain('valid_keep');
+  });
+
+  it('prunes $STATE_ROOT/.config/aip on removeAuthVaultBundle and mirrors POSIX rotations back', async () => {
+    if (process.platform === 'win32') return;
+    const root = await makeTempDir('am-auth-posix-pvc-');
+    const stateRoot = path.join(root, 'state');
+    const xdgDir = path.join(root, 'xdg');
+    await fs.mkdir(path.join(stateRoot, '.config', 'aip'), { recursive: true });
+    await fs.writeFile(
+      path.join(stateRoot, '.config', 'aip', 'session.json'),
+      makeAipSessionJson('pvc_stale'),
+    );
+
+    const files = [
+      {
+        relativePath: '.config/aip/session.json',
+        contentBase64: Buffer.from(makeAipSessionJson('v1_posix')).toString('base64'),
+        mode: 0o600,
+      },
+    ];
+    const applied = await applyAuthVaultBundle(
+      stateRoot,
+      {
+        scopeType: 'companion',
+        scopeKey: 'aip-posix-mirror',
+        cliProfile: '',
+        contentHash: computeAuthBundleHash(files),
+        version: 1,
+        files,
+      },
+      { platform: 'linux', xdgConfigHome: xdgDir },
+    );
+
+    await fs.writeFile(
+      path.join(applied.dir, '.config', 'aip', 'session.json'),
+      makeAipSessionJson('v2_posix_rotated'),
+    );
+    const refreshed = await rehashAppliedVaultBundle(
+      stateRoot,
+      'companion',
+      'aip-posix-mirror',
+      '',
+      ['.aip'],
+      { companionBinary: 'aip', platform: 'linux', xdgConfigHome: xdgDir },
+    );
+    expect(refreshed).not.toBeNull();
+    expect(await fs.readFile(path.join(xdgDir, 'aip', 'session.json'), 'utf8')).toContain(
+      'v2_posix_rotated',
+    );
+
+    await removeAuthVaultBundle(stateRoot, 'companion', 'aip-posix-mirror', '', {
+      platform: 'linux',
+      xdgConfigHome: xdgDir,
+    });
+    await expect(fs.stat(path.join(xdgDir, 'aip', 'session.json'))).rejects.toThrow();
+    await expect(
+      fs.stat(path.join(stateRoot, '.config', 'aip', 'session.json')),
+    ).rejects.toThrow();
   });
 });

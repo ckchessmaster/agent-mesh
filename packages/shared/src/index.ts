@@ -8,6 +8,7 @@ export * from './schemas/settings.js';
 export * from './schemas/benchmarks.js';
 export * from './schemas/dashboard.js';
 export * from './schemas/security.js';
+export * from './auth-vault/aip-session-validator.js';
 export * from './benchmark-artifact.js';
 export * from './benchmark-presets.js';
 export * from './prompts/handoff.js';
