@@ -635,6 +635,21 @@ describe('createRunnerShipHandler tag-collision retry', () => {
       }
       if (args.includes('fetch')) {
         fetchCount += 1;
+        // Real git aborts a non-forced tag fetch when a local tag with a
+        // different OID already exists ("would clobber existing tag"). The
+        // initial fetch runs before any local tag is created, but the
+        // collision-retry refetch must therefore pass --force.
+        if (fetchCount > 1 && !args.includes('--force')) {
+          return {
+            exitCode: 1,
+            signal: null,
+            stdout: '',
+            stderr:
+              ' * [new tag]           v1.2.4 -> v1.2.4\t[rejected] (would clobber existing tag)\nErrors during fetch were encountered.',
+            timedOut: false,
+            aborted: false,
+          };
+        }
         return ok;
       }
       if (args.includes('--list')) {
@@ -704,8 +719,12 @@ describe('createRunnerShipHandler tag-collision retry', () => {
       ghReleaseCreated: false,
     });
 
-    // Initial fetch + exactly one refetch after the rejected push
+    // Initial fetch + exactly one refetch after the rejected push, and the
+    // refetch must be forced so the stale local tag can't block it.
     expect(fetchCount()).toBe(2);
+    expect(
+      gitCalls.filter((a) => a.includes('fetch') && a.includes('--force')).length,
+    ).toBeGreaterThanOrEqual(1);
     // The stale local tag was dropped and the retry tag re-created + pushed
     expect(gitCalls.some((a) => a.includes('-d') && a.includes('v1.2.4'))).toBe(true);
     const retryTagCall = gitCalls.find((a) => a.includes('-a') && a.includes('v1.2.5'));

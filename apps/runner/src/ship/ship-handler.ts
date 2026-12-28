@@ -544,10 +544,12 @@ async function handleCutRelease(ctx: ActionContext): Promise<ShipActionOutcome> 
   const remoteUrl = remoteUrlRes.exitCode === 0 ? remoteUrlRes.stdout.trim() : undefined;
   const gitEnv = buildIsolatedGitEnv(remoteUrl, pat, baseEnv);
 
-  // 1. Fetch latest default/release branch and tags from origin
+  // 1. Fetch latest default/release branch and tags from origin.
+  // `--force` keeps a stale local tag (e.g. left behind by a previous crashed
+  // cut_release attempt) from aborting the fetch with "(would clobber existing tag)".
   const fetchRes = await execCommand(
     'git',
-    ['-C', worktreePath, 'fetch', 'origin', targetBranch, '--tags'],
+    ['-C', worktreePath, 'fetch', 'origin', targetBranch, '--tags', '--force'],
     {
       cwd: worktreePath,
       env: gitEnv,
@@ -704,9 +706,12 @@ async function handleCutRelease(ctx: ActionContext): Promise<ShipActionOutcome> 
       };
     }
 
+    // `--force` is required here: the colliding local tag `nextTag` still exists
+    // with a different OID than origin's, and without --force git aborts the
+    // refetch with "(would clobber existing tag)" before we can re-tag.
     const refetchRes = await execCommand(
       'git',
-      ['-C', worktreePath, 'fetch', 'origin', targetBranch, '--tags'],
+      ['-C', worktreePath, 'fetch', 'origin', targetBranch, '--tags', '--force'],
       {
         cwd: worktreePath,
         env: gitEnv,
