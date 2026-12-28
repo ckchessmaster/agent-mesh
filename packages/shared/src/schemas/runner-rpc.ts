@@ -575,6 +575,10 @@ export const RunnerHelloMessageSchema = z.object({
   capabilities: z.array(RunnerCapabilitySchema),
   activeTurnIds: z.array(z.string().min(1)).default([]),
   selfUpdateSupported: z.boolean().optional(),
+  /** Executable path reported by the runner process. */
+  execPath: z.string().min(1).optional(),
+  /** True when the runner is executing from a temporary staged update binary path. */
+  stagedBinary: z.boolean().optional(),
   desktopLocked: z.boolean().optional(),
   strata: RunnerStrataStatusSchema.nullable().optional(),
   /** When false the runner is an inference-only (Strata-only) host and is never selected for agent turns. */
@@ -638,6 +642,10 @@ export const RunnerInfoSchema = z.object({
   totalMemoryMb: z.number().nonnegative().optional(),
   diskFreeMb: z.number().nonnegative().optional(),
   selfUpdateSupported: z.boolean().optional(),
+  /** Executable path reported by the runner process. */
+  execPath: z.string().min(1).optional(),
+  /** True when the runner is executing from a temporary staged update binary path. */
+  stagedBinary: z.boolean().optional(),
   updateStatus: RunnerUpdateStatusSchema.nullable().optional(),
   desktopLocked: z.boolean().optional(),
   strata: RunnerStrataStatusSchema.nullable().optional(),

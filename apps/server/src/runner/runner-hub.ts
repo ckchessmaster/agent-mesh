@@ -1898,18 +1898,41 @@ export class RunnerHub implements RunnerDispatcher {
             if (matchedTarget) {
               updateStatus = null;
               shouldClearUpdateResultOnRunner = true;
+              this.logger?.info(
+                {
+                  event: 'runner_update_succeeded',
+                  runnerId: message.runnerId,
+                  hostname: message.hostname,
+                  currentVersion: message.version,
+                  targetVersion: pendingUpdate.targetVersion,
+                },
+                'Runner update succeeded',
+              );
             } else if (message.lastUpdateResult) {
+              const targetVersion =
+                message.lastUpdateResult.targetVersion ?? pendingUpdate.targetVersion;
+              const failureMessage =
+                message.lastUpdateResult.status === 'rolled_back'
+                  ? `Rolled back: ${message.lastUpdateResult.message}`
+                  : message.lastUpdateResult.message;
               updateStatus = {
                 state: 'failed',
-                ...(message.lastUpdateResult.targetVersion
-                  ? { targetVersion: message.lastUpdateResult.targetVersion }
-                  : { targetVersion: pendingUpdate.targetVersion }),
-                message:
-                  message.lastUpdateResult.status === 'rolled_back'
-                    ? `Rolled back: ${message.lastUpdateResult.message}`
-                    : message.lastUpdateResult.message,
+                ...(targetVersion ? { targetVersion } : {}),
+                message: failureMessage,
                 updatedAt: message.lastUpdateResult.timestamp,
               };
+              this.logger?.warn(
+                {
+                  event: 'runner_update_reconcile_failed',
+                  runnerId: message.runnerId,
+                  hostname: message.hostname,
+                  currentVersion: message.version,
+                  targetVersion,
+                  status: message.lastUpdateResult.status,
+                  message: message.lastUpdateResult.message,
+                },
+                'Runner reconnected after failed/rolled-back update',
+              );
             } else {
               updateStatus = {
                 state: 'failed',
@@ -1917,6 +1940,16 @@ export class RunnerHub implements RunnerDispatcher {
                 message: 'Runner reconnected on previous version (update may have rolled back)',
                 updatedAt: nowIso,
               };
+              this.logger?.warn(
+                {
+                  event: 'runner_update_reconnected_previous_version',
+                  runnerId: message.runnerId,
+                  hostname: message.hostname,
+                  currentVersion: message.version,
+                  targetVersion: pendingUpdate.targetVersion,
+                },
+                'Runner reconnected on previous version (update may have rolled back)',
+              );
             }
           }
         }
@@ -1933,6 +1966,16 @@ export class RunnerHub implements RunnerDispatcher {
           if (versionSatisfied) {
             updateStatus = null;
             shouldClearUpdateResultOnRunner = true;
+            this.logger?.info(
+              {
+                event: 'runner_update_satisfied',
+                runnerId: message.runnerId,
+                hostname: message.hostname,
+                currentVersion: message.version,
+                targetVersion: targetVer,
+              },
+              'Runner update result satisfied by current version',
+            );
           } else {
             updateStatus = {
               state: 'failed',
@@ -1943,6 +1986,18 @@ export class RunnerHub implements RunnerDispatcher {
                   : message.lastUpdateResult.message,
               updatedAt: message.lastUpdateResult.timestamp,
             };
+            this.logger?.warn(
+              {
+                event: 'runner_update_reconcile_failed',
+                runnerId: message.runnerId,
+                hostname: message.hostname,
+                currentVersion: message.version,
+                targetVersion: targetVer,
+                status: message.lastUpdateResult.status,
+                message: message.lastUpdateResult.message,
+              },
+              'Runner reported persisted update failure/rollback',
+            );
           }
         }
         if (shouldClearUpdateResultOnRunner) {
@@ -2012,6 +2067,8 @@ export class RunnerHub implements RunnerDispatcher {
             connectedAt: nowIso,
             lastHeartbeatAt: nowIso,
             selfUpdateSupported: message.selfUpdateSupported ?? false,
+            ...(message.execPath !== undefined ? { execPath: message.execPath } : {}),
+            ...(message.stagedBinary !== undefined ? { stagedBinary: message.stagedBinary } : {}),
             ...(updateStatus !== undefined ? { updateStatus } : {}),
             ...(message.desktopLocked !== undefined
               ? { desktopLocked: message.desktopLocked }
@@ -2284,6 +2341,21 @@ export class RunnerHub implements RunnerDispatcher {
           ...(message.progressPct !== undefined ? { progressPct: message.progressPct } : {}),
           updatedAt: message.timestamp,
         };
+        const logPayload = {
+          event: 'runner_update_status',
+          runnerId: message.runnerId,
+          hostname: runner.info.hostname,
+          requestId: message.requestId,
+          state: message.state,
+          ...(message.targetVersion !== undefined ? { targetVersion: message.targetVersion } : {}),
+          ...(message.progressPct !== undefined ? { progressPct: message.progressPct } : {}),
+          ...(message.message !== undefined ? { message: message.message } : {}),
+        };
+        if (message.state === 'failed') {
+          this.logger?.warn(logPayload, 'Runner update failed');
+        } else {
+          this.logger?.info(logPayload, 'Runner update status changed');
+        }
         if (message.state === 'failed') {
           const pendingUpdate = this.pendingUpdateTargets.get(message.runnerId);
           if (pendingUpdate) {
@@ -3273,6 +3345,15 @@ export class RunnerHub implements RunnerDispatcher {
       };
     }
 
+    if (initialRunner.info.stagedBinary === true) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'staged_binary_exec_path',
+        message: `Runner "${runnerId}" is running from temporary staged binary${initialRunner.info.execPath ? ` "${initialRunner.info.execPath}"` : ''}. Repoint the runner/scheduled task to the canonical executable path and retry.`,
+      };
+    }
+
     const activeStates = new Set([
       'downloading',
       'verifying',
@@ -3343,6 +3424,15 @@ export class RunnerHub implements RunnerDispatcher {
         statusCode: 400,
         error: 'update_not_supported',
         message: `Runner "${runnerId}" does not support remote self-update (standalone executable required)`,
+      };
+    }
+
+    if (runner.info.stagedBinary === true) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'staged_binary_exec_path',
+        message: `Runner "${runnerId}" is running from temporary staged binary${runner.info.execPath ? ` "${runner.info.execPath}"` : ''}. Repoint the runner/scheduled task to the canonical executable path and retry.`,
       };
     }
 
