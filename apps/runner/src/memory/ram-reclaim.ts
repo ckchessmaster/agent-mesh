@@ -1,7 +1,11 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { ClearMemoryMode, ClearMemoryResult } from '@agentmesh/shared';
+import type {
+  ClearMemoryMode,
+  ClearMemoryProtectedProcess,
+  ClearMemoryResult,
+} from '@agentmesh/shared';
 import { execInProcessGroup, type ExecInProcessGroupResult } from '../process/kill-tree.js';
 import { isRamHelperInstalled, triggerRamHelper } from './windows-ram-helper.js';
 
@@ -55,6 +59,19 @@ const AGGRESSIVE_APP_NAMES_WIN32 = [
   'epicgameslauncher',
   'ollama',
   'lmstudio',
+  // Adobe Creative Cloud tray/UI helpers (excludes AdobeUpdateService & node.exe)
+  'Creative Cloud',
+  'Creative Cloud Helper',
+  'Creative Cloud UI Helper',
+  'Adobe Desktop Service',
+  'CoreSync',
+  'AdobeNotificationClient',
+  'AdobeIPCBroker',
+  // HP Omen tray/background apps (excludes OmenCap)
+  'OmenCommandCenterBackground',
+  'OmenInstallMonitor',
+  // NVIDIA Overlay UI (excludes nvcontainer & NVDisplay.Container)
+  'NVIDIA Overlay',
 ] as const;
 
 const AGGRESSIVE_APP_NAMES_POSIX = new Set([
@@ -288,6 +305,163 @@ if ($privOk) {
 `.trim();
 }
 
+interface Win32MemorySnapshot {
+  standbyCacheMb: number | null;
+  commitUsedMb: number | null;
+  commitLimitMb: number | null;
+  topProtectedProcess: ClearMemoryProtectedProcess | null;
+}
+
+function buildWin32MemorySnapshotScript(
+  protectedPids: readonly number[],
+  protectedSelfPids: readonly number[] = [],
+  includeTopProtected = true,
+): string {
+  const perfBlock = `
+$standbyMb = $null
+$commitUsedMb = $null
+$commitLimitMb = $null
+try {
+  $mem = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop | Select-Object -First 1 StandbyCacheCoreBytes, StandbyCacheNormalPriorityBytes, StandbyCacheReserveBytes, CommittedBytes, CommitLimit
+  if ($mem) {
+    $standbyBytes = [double]($mem.StandbyCacheCoreBytes + $mem.StandbyCacheNormalPriorityBytes + $mem.StandbyCacheReserveBytes)
+    $standbyMb = [math]::Floor($standbyBytes / 1MB)
+    $commitUsedMb = [math]::Floor([double]$mem.CommittedBytes / 1MB)
+    $commitLimitMb = [math]::Floor([double]$mem.CommitLimit / 1MB)
+  }
+} catch {}
+`.trim();
+
+  if (!includeTopProtected) {
+    return `
+$ErrorActionPreference = 'SilentlyContinue'
+${perfBlock}
+@{
+  standbyCacheMb = $standbyMb
+  commitUsedMb = $commitUsedMb
+  commitLimitMb = $commitLimitMb
+  topProtectedProcess = $null
+} | ConvertTo-Json -Compress -Depth 4
+`.trim();
+  }
+
+  const preamble = buildWin32ProtectionPreamble(protectedPids, protectedSelfPids);
+  return `
+$ErrorActionPreference = 'SilentlyContinue'
+${preamble}
+${perfBlock}
+$osPseudo = @('idle', 'system', 'registry', 'memory compression', 'secure system')
+$inferencePrefixes = @('strata', 'polystrata', 'llama')
+$byName = @{}
+foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+  if (-not (Test-ProtectedProcess $p)) { continue }
+  $rawName = "$($p.ProcessName)".Trim()
+  if (-not $rawName) { continue }
+  $lower = $rawName.ToLowerInvariant()
+  if ($osPseudo -contains $lower) { continue }
+  if (-not $byName.ContainsKey($lower)) {
+    $byName[$lower] = @{ name = $rawName; ws = [double]0; priv = [double]0; isInf = $false }
+    foreach ($pref in $inferencePrefixes) {
+      if ($lower.StartsWith($pref)) { $byName[$lower].isInf = $true; break }
+    }
+  }
+  $byName[$lower].ws += [double]$p.WorkingSet64
+  $byName[$lower].priv += [double]$p.PrivateMemorySize64
+}
+$topInf = $null
+$topAny = $null
+foreach ($entry in $byName.Values) {
+  if ($entry.isInf) {
+    if ($null -eq $topInf -or $entry.ws -gt $topInf.ws) { $topInf = $entry }
+  }
+  if ($null -eq $topAny -or $entry.ws -gt $topAny.ws) { $topAny = $entry }
+}
+$picked = if ($null -ne $topInf) { $topInf } else { $topAny }
+$topProtected = $null
+if ($null -ne $picked -and $picked.ws -gt 0) {
+  $topProtected = @{
+    name = $picked.name
+    memoryMb = [math]::Floor($picked.ws / 1MB)
+    privateMemoryMb = [math]::Floor($picked.priv / 1MB)
+  }
+}
+@{
+  standbyCacheMb = $standbyMb
+  commitUsedMb = $commitUsedMb
+  commitLimitMb = $commitLimitMb
+  topProtectedProcess = $topProtected
+} | ConvertTo-Json -Compress -Depth 4
+`.trim();
+}
+
+function parseWin32MemorySnapshot(stdout: string): Win32MemorySnapshot | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      standbyCacheMb?: unknown;
+      commitUsedMb?: unknown;
+      commitLimitMb?: unknown;
+      topProtectedProcess?: {
+        name?: unknown;
+        memoryMb?: unknown;
+        privateMemoryMb?: unknown;
+      } | null;
+    };
+    const toNumOrNull = (v: unknown): number | null =>
+      typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null;
+    let topProtectedProcess: ClearMemoryProtectedProcess | null = null;
+    if (
+      parsed.topProtectedProcess &&
+      typeof parsed.topProtectedProcess.name === 'string' &&
+      parsed.topProtectedProcess.name.trim() &&
+      typeof parsed.topProtectedProcess.memoryMb === 'number' &&
+      Number.isFinite(parsed.topProtectedProcess.memoryMb) &&
+      parsed.topProtectedProcess.memoryMb >= 0
+    ) {
+      topProtectedProcess = {
+        name: parsed.topProtectedProcess.name.trim(),
+        memoryMb: Math.floor(parsed.topProtectedProcess.memoryMb),
+        privateMemoryMb: toNumOrNull(parsed.topProtectedProcess.privateMemoryMb),
+      };
+    }
+    return {
+      standbyCacheMb: toNumOrNull(parsed.standbyCacheMb),
+      commitUsedMb: toNumOrNull(parsed.commitUsedMb),
+      commitLimitMb: toNumOrNull(parsed.commitLimitMb),
+      topProtectedProcess,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function queryWin32MemorySnapshot(
+  execImpl: RamReclaimExecFn,
+  protectedPids: readonly number[],
+  protectedSelfPids: readonly number[],
+  includeTopProtected: boolean,
+): Promise<Win32MemorySnapshot | null> {
+  try {
+    const res = await execImpl(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        buildWin32MemorySnapshotScript(protectedPids, protectedSelfPids, includeTopProtected),
+      ],
+      { timeoutMs: 10_000 },
+    );
+    if (res.exitCode !== 0) return null;
+    return parseWin32MemorySnapshot(res.stdout);
+  } catch {
+    return null;
+  }
+}
+
 function buildWin32CloseAppsScript(
   protectedPids: readonly number[],
   protectedSelfPids: readonly number[] = [],
@@ -394,8 +568,14 @@ export async function clearRunnerMemory(
   const closedProcesses: string[] = [];
   const warnings: string[] = [];
   let strataUnloaded = false;
+  let beforeSnap: Win32MemorySnapshot | null = null;
+  let afterSnap: Win32MemorySnapshot | null = null;
 
   try {
+    if (platform === 'win32') {
+      beforeSnap = await queryWin32MemorySnapshot(execImpl, protectedPids, protectedSelfPids, true);
+    }
+
     // Step 1 (legacy explicit opt-in only): unload Strata. Clear RAM never
     // stops or unloads Strata by default.
     if (unloadStrata && options.onUnloadStrata) {
@@ -569,8 +749,25 @@ export async function clearRunnerMemory(
       }
     }
 
+    if (platform === 'win32') {
+      afterSnap = await queryWin32MemorySnapshot(execImpl, protectedPids, protectedSelfPids, false);
+    }
+
     const afterFreeMb = bytesToMb(getFreeMemBytes());
     const freedMb = afterFreeMb - beforeFreeMb;
+    const standbyCacheBeforeMb = beforeSnap?.standbyCacheMb ?? null;
+    const standbyCacheAfterMb = afterSnap?.standbyCacheMb ?? null;
+    const standbyPurgedMb =
+      standbyCacheBeforeMb !== null && standbyCacheAfterMb !== null
+        ? standbyCacheBeforeMb - standbyCacheAfterMb
+        : null;
+    const commitUsedBeforeMb = beforeSnap?.commitUsedMb ?? null;
+    const commitUsedAfterMb = afterSnap?.commitUsedMb ?? null;
+    const commitLimitMb = afterSnap?.commitLimitMb ?? beforeSnap?.commitLimitMb ?? null;
+    const commitFreedMb =
+      commitUsedBeforeMb !== null && commitUsedAfterMb !== null
+        ? commitUsedBeforeMb - commitUsedAfterMb
+        : null;
 
     return {
       ok: true,
@@ -585,6 +782,14 @@ export async function clearRunnerMemory(
       warnings,
       error: null,
       durationMs: Math.max(0, now() - startedAt),
+      standbyCacheBeforeMb,
+      standbyCacheAfterMb,
+      standbyPurgedMb,
+      commitUsedBeforeMb,
+      commitUsedAfterMb,
+      commitLimitMb,
+      commitFreedMb,
+      topProtectedProcess: beforeSnap?.topProtectedProcess ?? null,
     };
   } catch (err) {
     const afterFreeMb = bytesToMb(getFreeMemBytes());

@@ -40,8 +40,12 @@ describe('clearRunnerMemory', () => {
     expect(result.warnings).toEqual([]);
     expect(result.actions).toContain('Trimmed working sets for 42 process(es)');
     expect(result.actions).toContain('Purged Windows Standby Page List');
-    expect(execImpl).toHaveBeenCalledTimes(1);
-    const script = (execImpl.mock.calls[0] as unknown as [string, readonly string[]])[1].at(-1) ?? '';
+    const reclaimCall = execImpl.mock.calls.find((call) => {
+      const s = (call as unknown as [string, readonly string[]])[1].at(-1) ?? '';
+      return s.includes('EmptyWorkingSet');
+    });
+    expect(reclaimCall).toBeDefined();
+    const script = (reclaimCall as unknown as [string, readonly string[]])[1].at(-1) ?? '';
     expect(script).toContain('public struct LUID');
     expect(script).toContain('public uint LowPart;');
     expect(script).toContain('public int HighPart;');
@@ -153,6 +157,21 @@ describe('clearRunnerMemory', () => {
         return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
       }
       const script = args[args.length - 1] ?? '';
+      if (script.includes('Win32_PerfFormattedData_PerfOS_Memory')) {
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: JSON.stringify({
+            standbyCacheMb: 3000,
+            commitUsedMb: 40000,
+            commitLimitMb: 42400,
+            topProtectedProcess: null,
+          }),
+          stderr: '',
+          timedOut: false,
+          aborted: false,
+        };
+      }
       seenScripts.push(script);
       if (script.includes('Stop-Process')) {
         freeBytes += 2 * 1024 * 1024 * 1024;
@@ -197,6 +216,13 @@ describe('clearRunnerMemory', () => {
     expect(result.closedProcesses).toEqual(['chrome', 'discord', 'wsl']);
     expect(result.freedMb).toBe(6144);
     expect(seenScripts.length).toBe(2);
+    const closeScript = seenScripts.find((s) => s.includes('Stop-Process')) ?? '';
+    expect(closeScript).toContain("'Creative Cloud'");
+    expect(closeScript).toContain("'OmenCommandCenterBackground'");
+    expect(closeScript).toContain("'NVIDIA Overlay'");
+    expect(closeScript).not.toContain("'AdobeUpdateService'");
+    expect(closeScript).not.toContain("'OmenCap'");
+    expect(closeScript).not.toContain("'node'");
     for (const script of seenScripts) {
       expect(script).toContain('4242');
       expect(script).toContain('9999');
@@ -312,5 +338,117 @@ describe('clearRunnerMemory', () => {
     // Unrelated siblings under PID 1 must NOT be protected just because PID 1 was in protectedSelfPids
     expect(protectedSet.has(50)).toBe(false);
     expect(protectedSet.has(300)).toBe(false);
+  });
+
+  it('computes standbyPurgedMb, commitFreedMb, and topProtectedProcess from Win32 snapshots', async () => {
+    let snapCall = 0;
+    const execImpl = vi.fn(async (_cmd: string, args: readonly string[]) => {
+      const script = args[args.length - 1] ?? '';
+      if (script.includes('Win32_PerfFormattedData_PerfOS_Memory')) {
+        snapCall += 1;
+        if (snapCall === 1) {
+          return {
+            exitCode: 0,
+            signal: null,
+            stdout: JSON.stringify({
+              standbyCacheMb: 4200,
+              commitUsedMb: 41200,
+              commitLimitMb: 42400,
+              topProtectedProcess: {
+                name: 'strata-poly',
+                memoryMb: 16200,
+                privateMemoryMb: 23500,
+              },
+            }),
+            stderr: '',
+            timedOut: false,
+            aborted: false,
+          };
+        }
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: JSON.stringify({
+            standbyCacheMb: 700,
+            commitUsedMb: 39350,
+            commitLimitMb: 42400,
+            topProtectedProcess: null,
+          }),
+          stderr: '',
+          timedOut: false,
+          aborted: false,
+        };
+      }
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: JSON.stringify({
+          trimmedCount: 12,
+          privilegeOk: true,
+          modifiedFlushed: true,
+          standbyPurged: true,
+        }),
+        stderr: '',
+        timedOut: false,
+        aborted: false,
+      };
+    });
+
+    const result = await clearRunnerMemory({
+      mode: 'safe',
+      platform: 'win32',
+      execImpl,
+      getFreeMemBytesImpl: () => 4 * 1024 * 1024 * 1024,
+      getTotalMemBytesImpl: () => 32 * 1024 * 1024 * 1024,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.standbyCacheBeforeMb).toBe(4200);
+    expect(result.standbyCacheAfterMb).toBe(700);
+    expect(result.standbyPurgedMb).toBe(3500);
+    expect(result.commitUsedBeforeMb).toBe(41200);
+    expect(result.commitUsedAfterMb).toBe(39350);
+    expect(result.commitLimitMb).toBe(42400);
+    expect(result.commitFreedMb).toBe(1850);
+    expect(result.topProtectedProcess).toEqual({
+      name: 'strata-poly',
+      memoryMb: 16200,
+      privateMemoryMb: 23500,
+    });
+  });
+
+  it('degrades gracefully when Win32 memory snapshot query fails', async () => {
+    const execImpl = vi.fn(async (_cmd: string, args: readonly string[]) => {
+      const script = args[args.length - 1] ?? '';
+      if (script.includes('Win32_PerfFormattedData_PerfOS_Memory')) {
+        throw new Error('CIM timeout');
+      }
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: JSON.stringify({
+          trimmedCount: 8,
+          privilegeOk: true,
+          modifiedFlushed: false,
+          standbyPurged: true,
+        }),
+        stderr: '',
+        timedOut: false,
+        aborted: false,
+      };
+    });
+
+    const result = await clearRunnerMemory({
+      mode: 'safe',
+      platform: 'win32',
+      execImpl,
+      getFreeMemBytesImpl: () => 8 * 1024 * 1024 * 1024,
+      getTotalMemBytesImpl: () => 32 * 1024 * 1024 * 1024,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.standbyPurgedMb).toBeNull();
+    expect(result.commitFreedMb).toBeNull();
+    expect(result.topProtectedProcess).toBeNull();
   });
 });

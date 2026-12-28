@@ -4705,6 +4705,44 @@ describe('Interactive Visual Benchmarks & Arena UI', () => {
     expect(feedbackHtml).toContain('14.0 GB of 64 GB free');
     expect(feedbackHtml).toContain('Closed idle apps: chrome');
     expect(feedbackHtml).toContain('--install-ram-helper');
+
+    const enrichedFeedbackHtml = renderToStaticMarkup(
+      <ClearMemoryFeedback
+        result={{
+          ok: true,
+          mode: 'aggressive',
+          beforeFreeMb: 4300,
+          afterFreeMb: 4300,
+          freedMb: 0,
+          totalMemoryMb: 32472,
+          actions: [
+            'Purged Windows Standby Page List via elevated helper task',
+            'Trimmed working sets for 15 process(es)',
+          ],
+          closedProcesses: ['Creative Cloud'],
+          strataUnloaded: false,
+          warnings: [],
+          error: null,
+          durationMs: 420,
+          standbyCacheBeforeMb: 4100,
+          standbyCacheAfterMb: 600,
+          standbyPurgedMb: 3500,
+          commitUsedBeforeMb: 41165,
+          commitUsedAfterMb: 40200,
+          commitLimitMb: 42400,
+          commitFreedMb: 1850,
+          topProtectedProcess: {
+            name: 'strata-poly',
+            memoryMb: 16200,
+            privateMemoryMb: 23500,
+          },
+        }}
+      />,
+    );
+    expect(enrichedFeedbackHtml).toContain('1.8 GB commit freed');
+    expect(enrichedFeedbackHtml).toContain('already counted in Windows Available RAM');
+    expect(enrichedFeedbackHtml).toContain('Protected: strata-poly holding 15.8 GB (22.9 GB committed)');
+    expect(enrichedFeedbackHtml).toContain('95%');
   });
 
   it('detects PolyStrata busy 409 errors for inline Force Stop confirmation', () => {
