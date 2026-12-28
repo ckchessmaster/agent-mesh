@@ -2117,6 +2117,58 @@ describe('RunnerDaemon WebSocket RPC & Dispatcher', () => {
     expect(mockSessionMonitor.dispose).toHaveBeenCalled();
   });
 
+  it('reports stagedBinary in runner_hello and refuses update_runner when running from a staged binary path', async () => {
+    const config = loadRunnerConfig({
+      SERVER_WS_URL: server.url,
+      RUNNER_SHARED_SECRET: 'secret',
+      RUNNER_ID: 'runner-staged-1',
+      WORKSPACES_ROOT: testWorkspaceRoot,
+      STATE_ROOT: path.join(testWorkspaceRoot, '.state'),
+      HEARTBEAT_INTERVAL_MS: '60000',
+    });
+
+    const stagedExecPath = path.join(testWorkspaceRoot, 'agentmesh-runner-win32-x64.new.exe');
+    const downloadSpy = vi.fn(async () => undefined);
+    const spawnHelperSpy = vi.fn(() => ({}) as import('node:child_process').ChildProcess);
+
+    daemon = new RunnerDaemon({
+      config,
+      turnExecutor: { executeTurn: vi.fn(async () => ({ status: 'completed' as const })) },
+      autoPrepareWorktree: false,
+      logger: silentLogger,
+      detectCapabilities: async () => [],
+      syncCliAuthStateImpl: skipCliAuthSync,
+      selfUpdateSupported: true,
+      execPath: stagedExecPath,
+      downloadAndVerifyBinaryImpl: downloadSpy as unknown as typeof import('../updater/self-updater.js').downloadAndVerifyBinary,
+      spawnDetachedApplyHelperImpl: spawnHelperSpy,
+    });
+    daemon.start();
+
+    const hello = await server.waitForMessage('runner_hello');
+    expect(hello.execPath).toBe(stagedExecPath);
+    expect(hello.stagedBinary).toBe(true);
+
+    server.sendToLatest({
+      type: 'update_runner',
+      requestId: 'upd-staged-1',
+      targetVersion: '3.30.0',
+      downloadUrl:
+        'https://github.com/ckchessmaster/agent-mesh/releases/download/v3.30.0/agentmesh-runner-win32-x64.exe',
+      sha256: 'a'.repeat(64),
+      force: false,
+    });
+
+    const failedMsg = await server.waitForMessage(
+      'runner_update_status',
+      (m) => m.requestId === 'upd-staged-1' && m.state === 'failed',
+    );
+    expect(failedMsg.message).toContain(stagedExecPath);
+    expect(failedMsg.message).toContain('temporary staged binary');
+    expect(downloadSpy).not.toHaveBeenCalled();
+    expect(spawnHelperSpy).not.toHaveBeenCalled();
+  });
+
   it('reports Strata status in runner_hello, handles strata_control and strata_config_update RPCs, and leaves Strata detached on stop()', async () => {
     const config = loadRunnerConfig({
       SERVER_WS_URL: server.url,

@@ -2725,4 +2725,50 @@ describe('runner update result RPC schemas', () => {
     expect(clearMsg.type).toBe('clear_update_result');
     expect(ServerToRunnerMessageSchema.parse(clearMsg)).toEqual(clearMsg);
   });
+
+  it('accepts optional execPath and stagedBinary on RunnerHelloMessageSchema and RunnerInfoSchema', () => {
+    const now = new Date().toISOString();
+    const baseHello = {
+      type: 'runner_hello' as const,
+      runnerId: 'win-runner-2',
+      hostname: 'CHRIS-DESKTOP',
+      platform: 'win32',
+      version: '3.29.5',
+      capabilities: [],
+      timestamp: now,
+    };
+    const omittedHello = RunnerHelloMessageSchema.parse(baseHello);
+    expect(omittedHello.execPath).toBeUndefined();
+    expect(omittedHello.stagedBinary).toBeUndefined();
+
+    const stagedHello = RunnerHelloMessageSchema.parse({
+      ...baseHello,
+      execPath: 'C:\\AgentMesh\\runner\\agentmesh-runner-win32-x64.new.exe',
+      stagedBinary: true,
+    });
+    expect(stagedHello.execPath).toBe('C:\\AgentMesh\\runner\\agentmesh-runner-win32-x64.new.exe');
+    expect(stagedHello.stagedBinary).toBe(true);
+
+    const baseInfo = {
+      runnerId: 'win-runner-2',
+      hostname: 'CHRIS-DESKTOP',
+      platform: 'win32',
+      version: '3.29.5',
+      role: 'local' as const,
+      capabilities: [],
+      connectedAt: now,
+      lastHeartbeatAt: now,
+    };
+    const omittedInfo = RunnerInfoSchema.parse(baseInfo);
+    expect(omittedInfo.execPath).toBeUndefined();
+    expect(omittedInfo.stagedBinary).toBeUndefined();
+
+    const stagedInfo = RunnerInfoSchema.parse({
+      ...baseInfo,
+      execPath: 'C:\\AgentMesh\\runner\\agentmesh-runner-win32-x64.new.exe',
+      stagedBinary: true,
+    });
+    expect(stagedInfo.execPath).toBe('C:\\AgentMesh\\runner\\agentmesh-runner-win32-x64.new.exe');
+    expect(stagedInfo.stagedBinary).toBe(true);
+  });
 });

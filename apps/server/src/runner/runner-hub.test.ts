@@ -2359,6 +2359,135 @@ describe('RunnerHub stale socket guards and WebSocket ping/pong liveness', () =>
     expect(newSock.sent.some((m) => m.type === 'update_runner')).toBe(true);
   });
 
+  it('preserves execPath/stagedBinary, rejects triggerRunnerUpdate for staged binaries, and logs update status/rollback events', async () => {
+    const logger = {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+    };
+    const resolver = {
+      resolveAssetForTarget: vi.fn(async () => ({
+        release: {
+          version: '3.30.0',
+          tagName: 'v3.30.0',
+          publishedAt: new Date().toISOString(),
+          htmlUrl: 'https://example.com',
+          assets: [],
+        },
+        asset: {
+          name: 'runner.exe',
+          downloadUrl: 'https://example.com/runner.exe',
+          sha256: 'c'.repeat(64),
+          size: 100,
+          target: 'win32-x64',
+        },
+      })),
+    } as unknown as RunnerReleaseResolver;
+
+    const hub = new RunnerHub({
+      logger,
+      releaseResolver: resolver,
+      pingIntervalMs: 0,
+      idleStopCheckIntervalMs: 0,
+    });
+    cleanups.push(() => hub.closeAll());
+
+    const stagedPath = 'C:\\AgentMesh\\runner\\agentmesh-runner-win32-x64.new.exe';
+    const stagedSock = createMockSocket();
+    hub.attachSocket(stagedSock as unknown as WebSocket);
+    sendHello(stagedSock, 'win-staged', {
+      version: '3.29.5',
+      execPath: stagedPath,
+      stagedBinary: true,
+    });
+
+    const stagedInfo = hub.listRunners().find((r) => r.runnerId === 'win-staged');
+    expect(stagedInfo?.execPath).toBe(stagedPath);
+    expect(stagedInfo?.stagedBinary).toBe(true);
+
+    const rejected = await hub.triggerRunnerUpdate('win-staged');
+    expect(rejected).toMatchObject({
+      ok: false,
+      statusCode: 400,
+      error: 'staged_binary_exec_path',
+    });
+    if (!rejected.ok) {
+      expect(rejected.message).toContain(stagedPath);
+    }
+    expect(resolver.resolveAssetForTarget).not.toHaveBeenCalled();
+
+    // Normal runner logs runner_update_status transitions and previous-version rollback warning
+    const okSock = createMockSocket();
+    hub.attachSocket(okSock as unknown as WebSocket);
+    sendHello(okSock, 'win-normal', { version: '3.29.5', stagedBinary: false });
+
+    const triggered = await hub.triggerRunnerUpdate('win-normal');
+    expect(triggered.ok).toBe(true);
+
+    okSock.emit(
+      'message',
+      JSON.stringify({
+        type: 'runner_update_status',
+        runnerId: 'win-normal',
+        requestId: 'req-1',
+        state: 'downloading',
+        targetVersion: '3.30.0',
+        progressPct: 40,
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'runner_update_status',
+        runnerId: 'win-normal',
+        state: 'downloading',
+        targetVersion: '3.30.0',
+        progressPct: 40,
+      }),
+      expect.any(String),
+    );
+
+    okSock.emit(
+      'message',
+      JSON.stringify({
+        type: 'runner_update_status',
+        runnerId: 'win-normal',
+        requestId: 'req-1',
+        state: 'failed',
+        targetVersion: '3.30.0',
+        message: 'exit code 2',
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'runner_update_status',
+        runnerId: 'win-normal',
+        state: 'failed',
+        targetVersion: '3.30.0',
+        message: 'exit code 2',
+      }),
+      expect.any(String),
+    );
+
+    // Trigger again and reconnect on previous version -> logs rollback warning
+    const reTriggered = await hub.triggerRunnerUpdate('win-normal');
+    expect(reTriggered.ok).toBe(true);
+    const reconnSock = createMockSocket();
+    hub.attachSocket(reconnSock as unknown as WebSocket);
+    sendHello(reconnSock, 'win-normal', { version: '3.29.5', stagedBinary: false });
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'runner_update_reconnected_previous_version',
+        runnerId: 'win-normal',
+        currentVersion: '3.29.5',
+        targetVersion: '3.30.0',
+      }),
+      expect.stringContaining('previous version'),
+    );
+  });
+
   it('filters non-open sockets in listRunners and attachSocket', () => {
     const hub = new RunnerHub({ pingIntervalMs: 0, idleStopCheckIntervalMs: 0 });
     cleanups.push(() => hub.closeAll());

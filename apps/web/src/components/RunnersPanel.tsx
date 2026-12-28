@@ -1508,6 +1508,15 @@ export function RunnersPanel({
                           Desktop Locked
                         </span>
                       )}
+                      {runner.stagedBinary === true && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-600/40 dark:border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300"
+                          title={`Self-update is blocked while running from temporary staged binary${runner.execPath ? `: ${runner.execPath}` : ''}. Repoint the runner/scheduled task to the canonical executable path.`}
+                        >
+                          <AlertTriangle className="h-2.5 w-2.5" />
+                          Staged Binary
+                        </span>
+                      )}
                       {matchedToken && (
                         <span
                           className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]"
@@ -1750,6 +1759,22 @@ export function RunnersPanel({
                       )}
                     </div>
 
+                    {runner.stagedBinary === true && (
+                      <div className="mt-1 flex items-center gap-1.5 text-[11px] text-amber-800 dark:text-amber-300">
+                        <AlertTriangle className="h-3 w-3 shrink-0" />
+                        <span className="truncate" title={runner.execPath}>
+                          Running from temporary staged binary
+                          {runner.execPath ? (
+                            <>
+                              {' '}
+                              <code className="font-mono text-[10px]">{runner.execPath}</code>
+                            </>
+                          ) : null}
+                          . Repoint the runner/scheduled task to the canonical executable path to enable self-update.
+                        </span>
+                      </div>
+                    )}
+
                     {updateFailed && (
                       <div className="mt-1 flex items-center gap-1.5 text-[11px] text-rose-700 dark:text-rose-400">
                         <ShieldAlert className="h-3 w-3 shrink-0" />
@@ -1812,7 +1837,12 @@ export function RunnersPanel({
                       onTriggerRunnerUpdate && (
                         <button
                           type="button"
-                          disabled={isUpdating}
+                          disabled={isUpdating || runner.stagedBinary === true}
+                          title={
+                            runner.stagedBinary === true
+                              ? `Self-update disabled: runner is running from temporary staged binary${runner.execPath ? ` "${runner.execPath}"` : ''}. Repoint the runner/scheduled task to the canonical executable path.`
+                              : undefined
+                          }
                           onClick={() => void handleTriggerUpdate(runner)}
                           className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-600/40 dark:border-indigo-500/40 bg-indigo-600/20 px-2.5 py-1.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 transition hover:bg-indigo-600/30 disabled:opacity-50"
                         >

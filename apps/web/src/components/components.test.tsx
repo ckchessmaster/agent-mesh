@@ -3174,6 +3174,56 @@ describe('UI component render checks', () => {
       />,
     );
     expect(mismatchHtml).not.toContain('Update to v3.6.4');
+
+    const stagedExecPath = 'C:\\AgentMesh\\runner\\agentmesh-runner-win32-x64.new.exe';
+    const stagedHtml = renderToStaticMarkup(
+      <RunnersPanel
+        runners={[
+          {
+            runnerId: 'win-staged',
+            hostname: 'CHRIS-DESKTOP',
+            platform: 'win32',
+            arch: 'x64',
+            version: '3.29.5',
+            role: 'local',
+            labels: [],
+            priority: 10,
+            dedicated: false,
+            agentExecution: true,
+            capabilities: [],
+            activeTurnIds: [],
+            connectedAt: '2026-12-01T00:00:00.000Z',
+            lastHeartbeatAt: '2026-12-01T00:00:00.000Z',
+            selfUpdateSupported: true,
+            execPath: stagedExecPath,
+            stagedBinary: true,
+            gpuInference: false,
+            gpus: [],
+            strataInstances: [],
+          },
+        ]}
+        latestRelease={{
+          tag: 'v3.30.0',
+          version: '3.30.0',
+          assets: [
+            {
+              target: 'win32-x64',
+              filename: 'agentmesh-runner-win32-x64.exe',
+              downloadUrl:
+                'https://github.com/ckchessmaster/agent-mesh/releases/download/v3.30.0/agentmesh-runner-win32-x64.exe',
+            },
+          ],
+        }}
+        onTriggerRunnerUpdate={vi.fn(async () => {})}
+      />,
+    );
+    expect(stagedHtml).toContain('Staged Binary');
+    expect(stagedHtml).toContain('Running from temporary staged binary');
+    expect(stagedHtml).toContain(stagedExecPath);
+    expect(stagedHtml).toContain('disabled=""');
+    expect(stagedHtml).toContain('Update to v3.30.0');
+
+    expect(html).not.toContain('Staged Binary');
   });
 
   it('renders SkillsView custom skill controls, CustomSkillModal, and Composer slash-command menu options', () => {

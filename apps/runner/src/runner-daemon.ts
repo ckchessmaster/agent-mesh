@@ -101,6 +101,7 @@ import {
   buildStagedBinaryPath,
   clearLastUpdateResult,
   downloadAndVerifyBinary,
+  isStagedUpdateBinaryPath,
   isStandaloneRunnerBinary,
   readLastUpdateResult,
   spawnDetachedApplyHelper,
@@ -1443,6 +1444,8 @@ export class RunnerDaemon {
       capabilities: this.cachedCapabilities ?? [],
       activeTurnIds: this.getActiveTurnIds(),
       selfUpdateSupported: this.selfUpdateSupported,
+      execPath: this.execPath,
+      stagedBinary: isStagedUpdateBinaryPath(this.execPath),
       ...(desktopLocked !== undefined ? { desktopLocked } : {}),
       ...(strata !== null ? { strata } : {}),
       visualCaptureAvailable: detectVisualCaptureAvailable(),
@@ -2588,6 +2591,13 @@ export class RunnerDaemon {
     if (this.updateInProgress) {
       emitStatus('failed', {
         message: 'An update is already in progress on this runner',
+      });
+      return;
+    }
+
+    if (isStagedUpdateBinaryPath(this.execPath)) {
+      emitStatus('failed', {
+        message: `Cannot self-update while running from temporary staged binary "${this.execPath}". Repoint the runner/scheduled task to the canonical executable path and retry.`,
       });
       return;
     }
