@@ -175,4 +175,57 @@ describe('WINDOWS_TRAY_WORKER_SCRIPT', () => {
     // On failure the fallback menu is restored so right-click still works.
     expect(applyBlock).toContain('Initialize-DefaultMenu');
   });
+
+  it('clamps the tooltip at 63 characters (the .NET Framework 4.x NotifyIcon.Text limit)', () => {
+    // Regression: PS 5.1 (.NET Framework 4.x) throws ArgumentOutOfRangeException
+    // for NotifyIcon.Text strings >= 64 chars, which used to kill the tray
+    // worker on the first active turn. The 127/126 clamp (Win32/.NET Core
+    // limit) must not come back.
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain('if ($tooltip.Length -gt 63)');
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain('$tooltip.Substring(0, 62) + [char]0x2026');
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).not.toContain('-gt 127');
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).not.toContain('Substring(0, 126)');
+  });
+
+  it('wraps icon/tooltip updates in try/catch so a failure never exits the worker', () => {
+    const applyBlock = WINDOWS_TRAY_WORKER_SCRIPT.split('function Apply-TrayState')[1]?.split(
+      '$script:menu.Add_Opening',
+    )[0];
+    expect(applyBlock).toBeDefined();
+    // Ordering: guard try -> Icon assignment -> Text assignment -> error catch.
+    // An uncaught exception here used to bubble to the poll timer's catch and
+    // call Application.Exit(), tearing down the tray for the whole session.
+    const tryIdx = applyBlock.indexOf('try {');
+    const iconIdx = applyBlock.indexOf('$script:notifyIcon.Icon = $script:icons[$iconKey]');
+    const textIdx = applyBlock.indexOf('$script:notifyIcon.Text = $tooltip');
+    const guardIdx = applyBlock.indexOf('tray icon/tooltip update failed:');
+    expect(tryIdx).toBeGreaterThan(-1);
+    expect(iconIdx).toBeGreaterThan(tryIdx);
+    expect(textIdx).toBeGreaterThan(iconIdx);
+    expect(guardIdx).toBeGreaterThan(textIdx);
+    // The guard must emit an error event rather than rethrowing.
+    const guardLine = applyBlock
+      .split('\n')
+      .find((line) => line.includes('tray icon/tooltip update failed:'));
+    expect(guardLine).toContain("event = 'error'");
+  });
+
+  it('wraps the Handle-Command switch dispatch in a per-command try/catch', () => {
+    const handleBlock = WINDOWS_TRAY_WORKER_SCRIPT.split('function Handle-Command')[1]?.split(
+      'function Process-ConfirmQueue',
+    )[0];
+    expect(handleBlock).toBeDefined();
+    const switchIdx = handleBlock.indexOf('switch ([string]$cmd.op)');
+    expect(switchIdx).toBeGreaterThan(-1);
+    // The nearest try before the switch must be the command-dispatch guard.
+    const tryIdx = handleBlock.lastIndexOf('try {', switchIdx);
+    expect(tryIdx).toBeGreaterThan(-1);
+    const guardIdx = handleBlock.indexOf("command '$($cmd.op)' failed:");
+    expect(guardIdx).toBeGreaterThan(switchIdx);
+    // The guard must emit an error event rather than rethrowing.
+    const guardLine = handleBlock
+      .split('\n')
+      .find((line) => line.includes("command '$($cmd.op)' failed:"));
+    expect(guardLine).toContain("event = 'error'");
+  });
 });

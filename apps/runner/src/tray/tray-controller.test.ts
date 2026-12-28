@@ -3,13 +3,23 @@ import type { RunnerStrataStatus } from '@agentmesh/shared';
 import { WindowsTrayController } from './tray-controller.js';
 import type { TrayCommand, TrayEvent, TrayTransport, TrayTransportHandlers } from './types.js';
 
-function createFakeTransport() {
+interface FakeTransportOptions {
+  /** Which start() call (1-based) should reject (simulated spawn failure). */
+  failStartOnAttempt?: number;
+}
+
+function createFakeTransport(options: FakeTransportOptions = {}) {
   const sent: TrayCommand[] = [];
   let handlers: TrayTransportHandlers | null = null;
   let disposedCount = 0;
+  let startCount = 0;
 
   const transport: TrayTransport = {
     async start(h) {
+      startCount += 1;
+      if (options.failStartOnAttempt === startCount) {
+        throw new Error('simulated spawn failure');
+      }
       handlers = h;
     },
     send(cmd) {
@@ -26,8 +36,15 @@ function createFakeTransport() {
     get disposedCount() {
       return disposedCount;
     },
+    get startCount() {
+      return startCount;
+    },
     emit(event: TrayEvent) {
       handlers?.onEvent(event);
+    },
+    /** Simulate the worker process exiting (fires handlers.onExit). */
+    exit(code: number | null = 0) {
+      handlers?.onExit?.(code);
     },
   };
 }
@@ -415,5 +432,158 @@ describe('WindowsTrayController', () => {
     );
 
     await ctrl.dispose();
+  });
+
+  describe('worker restart supervision', () => {
+    type ControllerOptions = ConstructorParameters<typeof WindowsTrayController>[0];
+
+    function createController(
+      fake: ReturnType<typeof createFakeTransport>,
+      overrides: Partial<ControllerOptions> = {},
+    ) {
+      return new WindowsTrayController({
+        daemon: createDaemonStub(0, []) as never,
+        transport: fake.transport,
+        logFilePath: 'C:\\AgentMesh\\runner.log',
+        runnerDir: 'C:\\AgentMesh',
+        autostart: {
+          supported: false,
+          getStatus: async () => ({ installed: false }),
+          install: async () => {},
+          uninstall: async () => {},
+        },
+        onQuit: vi.fn(),
+        onRestart: vi.fn(),
+        stateDebounceMs: 0,
+        strataPollIntervalMs: 0,
+        ...overrides,
+      });
+    }
+
+    function restartLogs(logger: { info: ReturnType<typeof vi.fn> }): string[] {
+      return logger.info.mock.calls
+        .map((args) => String(args[0]))
+        .filter((msg) => msg.includes('Restarting tray worker'));
+    }
+
+    it('restarts the worker after an unexpected exit and re-pushes state', async () => {
+      const fake = createFakeTransport();
+      const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const ctrl = createController(fake, {
+        logger,
+        restartBackoffMs: [5],
+        workerHealthyResetMs: 10_000,
+      });
+
+      await ctrl.start();
+      expect(fake.startCount).toBe(1);
+      const updatesBefore = fake.sent.filter((c) => c.op === 'update_state').length;
+
+      fake.exit(0);
+      expect(logger.warn).toHaveBeenCalledWith(
+        '[tray] Tray worker exited unexpectedly (code=0)',
+      );
+      expect(restartLogs(logger)).toHaveLength(1);
+      expect(restartLogs(logger)[0]).toContain('attempt 1/1');
+
+      await new Promise((r) => setTimeout(r, 40));
+      expect(fake.startCount).toBe(2);
+      const updatesAfter = fake.sent.filter((c) => c.op === 'update_state').length;
+      expect(updatesAfter).toBeGreaterThan(updatesBefore);
+
+      await ctrl.dispose();
+    });
+
+    it('stops restarting after the backoff budget is exhausted', async () => {
+      const fake = createFakeTransport();
+      const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const ctrl = createController(fake, {
+        logger,
+        restartBackoffMs: [5, 5],
+        workerHealthyResetMs: 10_000,
+      });
+
+      await ctrl.start();
+      fake.exit(0); // attempt 1/2
+      await new Promise((r) => setTimeout(r, 30));
+      fake.exit(0); // attempt 2/2
+      await new Promise((r) => setTimeout(r, 30));
+      fake.exit(0); // budget exhausted
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(fake.startCount).toBe(3);
+      expect(restartLogs(logger)).toHaveLength(2);
+      expect(logger.warn).toHaveBeenCalledWith(
+        '[tray] Tray worker restart limit reached (2 attempts); continuing headless',
+      );
+
+      await ctrl.dispose();
+    });
+
+    it('resets the restart budget after the worker stays healthy', async () => {
+      const fake = createFakeTransport();
+      const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const ctrl = createController(fake, {
+        logger,
+        restartBackoffMs: [5, 5],
+        workerHealthyResetMs: 10,
+      });
+
+      await ctrl.start();
+      fake.exit(0); // attempt 1/2
+      await new Promise((r) => setTimeout(r, 60)); // restart fires; healthy timer resets budget
+      fake.exit(0); // must be attempt 1/2 again, not 2/2
+      await new Promise((r) => setTimeout(r, 60));
+
+      const logs = restartLogs(logger);
+      expect(logs).toHaveLength(2);
+      expect(logs[0]).toContain('attempt 1/2');
+      expect(logs[1]).toContain('attempt 1/2');
+
+      await ctrl.dispose();
+    });
+
+    it('retries when the restart spawn itself fails', async () => {
+      // Start #1 succeeds; the restart's start #2 fails; the retry (#3) succeeds.
+      const fake = createFakeTransport({ failStartOnAttempt: 2 });
+      const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const ctrl = createController(fake, {
+        logger,
+        restartBackoffMs: [5, 5],
+        workerHealthyResetMs: 10_000,
+      });
+
+      await ctrl.start(); // start #1 succeeds
+      fake.exit(0); // schedules restart attempt 1/2
+      await new Promise((r) => setTimeout(r, 40)); // restart fires; start #2 throws
+
+      expect(logger.warn).toHaveBeenCalledWith(
+        '[tray] Tray worker restart failed: simulated spawn failure',
+      );
+      // The failed restart reschedules and the next attempt succeeds.
+      await new Promise((r) => setTimeout(r, 40));
+      expect(fake.startCount).toBe(3);
+
+      await ctrl.dispose();
+    });
+
+    it('cancels a pending restart when disposed during the backoff delay', async () => {
+      const fake = createFakeTransport();
+      const ctrl = createController(fake, {
+        restartBackoffMs: [50],
+        workerHealthyResetMs: 10_000,
+      });
+
+      await ctrl.start();
+      fake.exit(0); // schedules restart in 50ms
+      await ctrl.dispose();
+      await new Promise((r) => setTimeout(r, 80));
+      expect(fake.startCount).toBe(1);
+
+      // A late worker exit after dispose must not schedule a restart either.
+      fake.exit(0);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(fake.startCount).toBe(1);
+    });
   });
 });

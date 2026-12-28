@@ -116,7 +116,10 @@ describe('tray-model', () => {
   });
 
   describe('truncateTooltip / formatTrayTooltip', () => {
-    it('caps tooltip length at 127 characters with ellipsis', () => {
+    it('caps tooltip length at 63 characters with ellipsis', () => {
+      // .NET Framework 4.x (PowerShell 5.1) NotifyIcon.Text throws for
+      // strings >= 64 chars; the hard cap must match.
+      expect(MAX_WINDOWS_NOTIFY_ICON_TOOLTIP_LENGTH).toBe(63);
       const long = 'a'.repeat(200);
       const result = truncateTooltip(long);
       expect(result.length).toBe(MAX_WINDOWS_NOTIFY_ICON_TOOLTIP_LENGTH);
@@ -133,6 +136,105 @@ describe('tray-model', () => {
         hasRunningStrata: true,
       });
       expect(tip).toBe('AgentMesh: win-pc · 1 active turn · Strata active · v3.2.1');
+    });
+
+    // Regression (tray worker crash on active turns): the full tooltip for
+    // 'Chloe Laptop' + v3.31.2 with an active turn is 65 chars, which throws
+    // ArgumentOutOfRangeException under .NET Framework 4.x and kills the
+    // tray worker. Every realistic state must stay <= 63 chars.
+    describe('63-char NotifyIcon.Text budget (Chloe Laptop / v3.31.2)', () => {
+      const base = {
+        runnerId: 'Chloe Laptop',
+        version: '3.31.2',
+      };
+
+      it('keeps the full idle format when it fits (61 chars)', () => {
+        const tip = formatTrayTooltip({
+          ...base,
+          connected: true,
+          draining: false,
+          activeTurnCount: 0,
+          hasRunningStrata: true,
+        });
+        expect(tip).toBe('AgentMesh: Chloe Laptop · Connected · Strata active · v3.31.2');
+        expect(tip.length).toBe(61);
+      });
+
+      it('compacts the extra note for an active turn, preserving the full version', () => {
+        const tip = formatTrayTooltip({
+          ...base,
+          connected: true,
+          draining: false,
+          activeTurnCount: 1,
+          hasRunningStrata: true,
+        });
+        expect(tip).toBe('AgentMesh: Chloe Laptop · 1 active turn · Strata · v3.31.2');
+        expect(tip.length).toBeLessThanOrEqual(MAX_WINDOWS_NOTIFY_ICON_TOOLTIP_LENGTH);
+        expect(tip).toContain('v3.31.2');
+      });
+
+      it('stays within budget for 2 active turns', () => {
+        const tip = formatTrayTooltip({
+          ...base,
+          connected: true,
+          draining: false,
+          activeTurnCount: 2,
+          hasRunningStrata: true,
+        });
+        expect(tip.length).toBeLessThanOrEqual(MAX_WINDOWS_NOTIFY_ICON_TOOLTIP_LENGTH);
+        expect(tip).toContain('v3.31.2');
+      });
+
+      it('stays within budget while draining', () => {
+        const tip = formatTrayTooltip({
+          ...base,
+          connected: true,
+          draining: true,
+          activeTurnCount: 0,
+          hasRunningStrata: true,
+        });
+        expect(tip.length).toBeLessThanOrEqual(MAX_WINDOWS_NOTIFY_ICON_TOOLTIP_LENGTH);
+        expect(tip).toContain('Chloe Laptop');
+        expect(tip).toContain('v3.31.2');
+      });
+
+      it('stays within budget while reconnecting', () => {
+        const tip = formatTrayTooltip({
+          ...base,
+          connected: false,
+          draining: false,
+          activeTurnCount: 0,
+          hasRunningStrata: true,
+        });
+        expect(tip.length).toBeLessThanOrEqual(MAX_WINDOWS_NOTIFY_ICON_TOOLTIP_LENGTH);
+        expect(tip).toContain('v3.31.2');
+      });
+
+      it('stays within budget with a Strata error note', () => {
+        const tip = formatTrayTooltip({
+          ...base,
+          connected: true,
+          draining: false,
+          activeTurnCount: 0,
+          hasRunningStrata: true,
+          errorNote: 'Strata error (PolyStrata)',
+        });
+        expect(tip.length).toBeLessThanOrEqual(MAX_WINDOWS_NOTIFY_ICON_TOOLTIP_LENGTH);
+        expect(tip).toContain('v3.31.2');
+      });
+
+      it('hard-truncates with ellipsis for a very long runner ID', () => {
+        const tip = formatTrayTooltip({
+          runnerId: 'x'.repeat(100),
+          version: '3.31.2',
+          connected: true,
+          draining: false,
+          activeTurnCount: 1,
+          hasRunningStrata: true,
+        });
+        expect(tip.length).toBe(MAX_WINDOWS_NOTIFY_ICON_TOOLTIP_LENGTH);
+        expect(tip.endsWith('…')).toBe(true);
+      });
     });
   });
 

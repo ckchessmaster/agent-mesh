@@ -287,16 +287,26 @@ function Apply-TrayState {
   if ($null -eq $State) { return }
   $script:currentState = $State
 
-  $iconKey = [string]$State.iconState
-  if ($script:icons.ContainsKey($iconKey)) {
-    $script:notifyIcon.Icon = $script:icons[$iconKey]
+  # .NET Framework 4.x (Windows PowerShell 5.1) NotifyIcon.Text throws
+  # ArgumentOutOfRangeException for strings of 64+ characters, so clamp at
+  # 63 characters (the Win32 / .NET Core 127-char limit does not apply here).
+  $tooltip = [string]$State.tooltip
+  if ($tooltip.Length -gt 63) {
+    $tooltip = $tooltip.Substring(0, 62) + [char]0x2026
   }
 
-  $tooltip = [string]$State.tooltip
-  if ($tooltip.Length -gt 127) {
-    $tooltip = $tooltip.Substring(0, 126) + [char]0x2026
+  # Icon/tooltip failures must never skip menu reconstruction or exit the
+  # worker: an uncaught exception here bubbles to the poll timer's catch,
+  # which calls Application.Exit() and kills the tray until runner restart.
+  try {
+    $iconKey = [string]$State.iconState
+    if ($script:icons.ContainsKey($iconKey)) {
+      $script:notifyIcon.Icon = $script:icons[$iconKey]
+    }
+    $script:notifyIcon.Text = $tooltip
+  } catch {
+    Send-TrayEvent @{ event = 'error'; message = "tray icon/tooltip update failed: $($_.Exception.Message)" }
   }
-  $script:notifyIcon.Text = $tooltip
 
   $script:menu.SuspendLayout()
   try {
@@ -456,42 +466,49 @@ function Handle-Command {
     return
   }
 
-  switch ([string]$cmd.op) {
-    'update_state' {
-      # Already on UI thread — execute synchronously.
-      $state = $cmd.state
-      if ($script:menuOpen) {
-        $script:pendingState = $state
-      } else {
-        Apply-TrayState $state
+  # Per-command guard: a failing command must be reported as an error event,
+  # not allowed to bubble to the poll timer's catch (which calls
+  # Application.Exit() and kills the tray worker for the whole session).
+  try {
+    switch ([string]$cmd.op) {
+      'update_state' {
+        # Already on UI thread — execute synchronously.
+        $state = $cmd.state
+        if ($script:menuOpen) {
+          $script:pendingState = $state
+        } else {
+          Apply-TrayState $state
+        }
+      }
+      'show_balloon' {
+        # Already on UI thread — execute synchronously.
+        $title = [string]$cmd.title
+        $msg = [string]$cmd.message
+        $level = [string]$cmd.level
+        $tipIcon = [System.Windows.Forms.ToolTipIcon]::Info
+        if ($level -eq 'warning') { $tipIcon = [System.Windows.Forms.ToolTipIcon]::Warning }
+        elseif ($level -eq 'error') { $tipIcon = [System.Windows.Forms.ToolTipIcon]::Error }
+        $script:notifyIcon.ShowBalloonTip(4000, $title, $msg, $tipIcon)
+      }
+      'confirm' {
+        # Modal MessageBox blocks the UI thread, so enqueue and process via
+        # BeginInvoke to keep the timer responsive for subsequent commands.
+        $script:confirmQueue.Enqueue(@{
+          id      = [string]$cmd.id
+          title   = [string]$cmd.title
+          message = [string]$cmd.message
+        })
+        Invoke-UiAction { Process-ConfirmQueue }
+      }
+      'dispose' {
+        Invoke-UiAction {
+          $script:disposing = $true
+          [System.Windows.Forms.Application]::Exit()
+        }
       }
     }
-    'show_balloon' {
-      # Already on UI thread — execute synchronously.
-      $title = [string]$cmd.title
-      $msg = [string]$cmd.message
-      $level = [string]$cmd.level
-      $tipIcon = [System.Windows.Forms.ToolTipIcon]::Info
-      if ($level -eq 'warning') { $tipIcon = [System.Windows.Forms.ToolTipIcon]::Warning }
-      elseif ($level -eq 'error') { $tipIcon = [System.Windows.Forms.ToolTipIcon]::Error }
-      $script:notifyIcon.ShowBalloonTip(4000, $title, $msg, $tipIcon)
-    }
-    'confirm' {
-      # Modal MessageBox blocks the UI thread, so enqueue and process via
-      # BeginInvoke to keep the timer responsive for subsequent commands.
-      $script:confirmQueue.Enqueue(@{
-        id      = [string]$cmd.id
-        title   = [string]$cmd.title
-        message = [string]$cmd.message
-      })
-      Invoke-UiAction { Process-ConfirmQueue }
-    }
-    'dispose' {
-      Invoke-UiAction {
-        $script:disposing = $true
-        [System.Windows.Forms.Application]::Exit()
-      }
-    }
+  } catch {
+    Send-TrayEvent @{ event = 'error'; message = "command '$($cmd.op)' failed: $($_.Exception.Message)" }
   }
 }
 
