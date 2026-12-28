@@ -553,6 +553,8 @@ export interface ProjectDto {
   defaultRoutingPreset: string | null;
   homelabNamespaces: string[];
   requiredLabels: string[];
+  /** Default runner target inherited by new sessions (`null` = Auto routing). */
+  preferredRunner: string | null;
   useWorktrees: boolean;
   securityScanEnabled: boolean;
   pinned: boolean;
@@ -626,6 +628,8 @@ export interface CreateProjectInput {
   defaultRoutingPreset?: string | null;
   homelabNamespaces?: string[];
   requiredLabels?: string[];
+  /** `undefined` = server default (Auto); `null` = explicitly Auto. */
+  preferredRunner?: string | null;
   useWorktrees?: boolean;
   repoIds?: string[];
 }
@@ -641,6 +645,8 @@ export interface UpdateProjectInput {
   defaultRoutingPreset?: string | null;
   homelabNamespaces?: string[];
   requiredLabels?: string[];
+  /** `null` clears the default back to Auto routing. */
+  preferredRunner?: string | null;
   useWorktrees?: boolean;
   securityScanEnabled?: boolean;
   pinned?: boolean;
@@ -1096,6 +1102,10 @@ export interface SessionDto {
   computerUse: boolean;
   memoryEnabled: boolean;
   requiredLabels: string[];
+  /** Explicit runner target for this session (`null` = Auto). Source of truth once created. */
+  preferredRunner: string | null;
+  /** Runner that most recently ran a turn here; worktree changes are stranded when the target moves. */
+  lastRunnerId: string | null;
   shipPolicy: Partial<ShipPolicy> | null;
   projectContextSelection: ProjectContextSelection;
   queuedPrompts: QueuedPromptItem[];
@@ -1150,6 +1160,8 @@ export interface CreateSessionInput {
   computerUse?: boolean;
   memoryEnabled?: boolean;
   requiredLabels?: string[] | null;
+  /** Omit to inherit the project default; send `null` explicitly to force Auto. */
+  preferredRunner?: string | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
   initialMessage?: string;

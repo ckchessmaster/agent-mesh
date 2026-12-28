@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ArtifactKind, ProjectLink } from '@agentmesh/shared';
+import { normalizeRunnerTarget } from '@agentmesh/shared';
 import { and, asc, desc, eq, inArray } from 'drizzle-orm';
 import type { Database } from '../db/index.js';
 import {
@@ -31,6 +32,8 @@ export interface ProjectDto {
   defaultRoutingPreset: string | null;
   homelabNamespaces: string[];
   requiredLabels: string[];
+  /** Default runner target for sessions created in this project (`null` = Auto). */
+  preferredRunner: string | null;
   useWorktrees: boolean;
   securityScanEnabled: boolean;
   pinned: boolean;
@@ -94,6 +97,7 @@ export interface CreateProjectInput {
   defaultRoutingPreset?: string | null;
   homelabNamespaces?: string[];
   requiredLabels?: string[];
+  preferredRunner?: string | null;
   useWorktrees?: boolean;
   securityScanEnabled?: boolean;
   repoIds?: string[];
@@ -110,6 +114,7 @@ export interface UpdateProjectInput {
   defaultRoutingPreset?: string | null;
   homelabNamespaces?: string[];
   requiredLabels?: string[];
+  preferredRunner?: string | null;
   useWorktrees?: boolean;
   securityScanEnabled?: boolean;
   pinned?: boolean;
@@ -217,6 +222,7 @@ function projectRowToDto(row: ProjectRow): ProjectDto {
     defaultRoutingPreset: row.defaultRoutingPreset ?? null,
     homelabNamespaces: row.homelabNamespaces ?? [],
     requiredLabels: normalizeProjectLabels(row.requiredLabels),
+    preferredRunner: normalizeRunnerTarget(row.preferredRunner),
     useWorktrees: row.useWorktrees ?? true,
     securityScanEnabled: row.securityScanEnabled ?? false,
     pinned: row.pinned,
@@ -358,6 +364,7 @@ export class DrizzleProjectStore implements ProjectStore {
           defaultRoutingPreset: input.defaultRoutingPreset ?? null,
           homelabNamespaces: input.homelabNamespaces ?? [],
           requiredLabels: normalizeProjectLabels(input.requiredLabels),
+          preferredRunner: normalizeRunnerTarget(input.preferredRunner),
           useWorktrees: input.useWorktrees ?? true,
           securityScanEnabled: input.securityScanEnabled ?? false,
           pinned: false,
@@ -404,6 +411,9 @@ export class DrizzleProjectStore implements ProjectStore {
     if (input.homelabNamespaces !== undefined) patch.homelabNamespaces = input.homelabNamespaces;
     if (input.requiredLabels !== undefined) {
       patch.requiredLabels = normalizeProjectLabels(input.requiredLabels);
+    }
+    if (input.preferredRunner !== undefined) {
+      patch.preferredRunner = normalizeRunnerTarget(input.preferredRunner);
     }
     if (input.useWorktrees !== undefined) patch.useWorktrees = input.useWorktrees;
     if (input.securityScanEnabled !== undefined) {
@@ -757,6 +767,7 @@ export class InMemoryProjectStore implements ProjectStore {
       defaultRoutingPreset: input.defaultRoutingPreset ?? null,
       homelabNamespaces: input.homelabNamespaces ? [...input.homelabNamespaces] : [],
       requiredLabels: normalizeProjectLabels(input.requiredLabels),
+      preferredRunner: normalizeRunnerTarget(input.preferredRunner),
       useWorktrees: input.useWorktrees ?? true,
       securityScanEnabled: input.securityScanEnabled ?? false,
       pinned: false,
@@ -815,6 +826,10 @@ export class InMemoryProjectStore implements ProjectStore {
         input.requiredLabels !== undefined
           ? normalizeProjectLabels(input.requiredLabels)
           : existing.requiredLabels,
+      preferredRunner:
+        input.preferredRunner !== undefined
+          ? normalizeRunnerTarget(input.preferredRunner)
+          : existing.preferredRunner,
       useWorktrees:
         input.useWorktrees !== undefined ? input.useWorktrees : existing.useWorktrees,
       securityScanEnabled:

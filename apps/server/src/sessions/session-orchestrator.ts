@@ -107,6 +107,8 @@ export interface CreateSessionInput {
   computerUse?: boolean;
   memoryEnabled?: boolean;
   requiredLabels?: readonly string[] | null;
+  /** Omit to inherit the project default; pass `null` explicitly to force Auto. */
+  preferredRunner?: string | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
   benchmarkCellId?: string | null;
@@ -645,6 +647,11 @@ export class SessionOrchestrator {
       computerUse: input.computerUse ?? false,
       memoryEnabled: input.memoryEnabled ?? true,
       requiredLabels: normalizeSessionLabels(input.requiredLabels),
+      // `undefined` inherits the project default; an explicit `null` forces Auto.
+      preferredRunner:
+        input.preferredRunner !== undefined
+          ? input.preferredRunner
+          : (project?.preferredRunner ?? null),
       shipPolicy: input.shipPolicy ?? null,
       projectContextSelection: input.projectContextSelection ?? null,
       benchmarkCellId: input.benchmarkCellId ?? null,
@@ -1051,6 +1058,7 @@ export class SessionOrchestrator {
         ...(pat ? { githubPat: pat } : {}),
         ...(effectiveLabels.length > 0 ? { requiredLabels: effectiveLabels } : {}),
         useWorktrees: project ? project.useWorktrees : true,
+        preferredRunner: session.preferredRunner,
       });
 
       if (prepared.dirtyWorktree) {
@@ -1106,6 +1114,26 @@ export class SessionOrchestrator {
   }
 
   /**
+   * Records the runner that most recently executed a turn for this session.
+   *
+   * The hub's `sessionRunnerMap` pin is in-memory only and resets on
+   * control-plane restart, so worktree-locality warnings need this persisted
+   * copy. Best-effort: a failed write must never break turn dispatch.
+   */
+  private async recordLastRunner(
+    sessionId: string,
+    runnerId: string,
+    currentLastRunnerId: string | null | undefined,
+  ): Promise<void> {
+    if (!runnerId || currentLastRunnerId === runnerId) return;
+    try {
+      await this.deps.sessionStore.update(sessionId, { lastRunnerId: runnerId });
+    } catch {
+      // Best-effort telemetry; ignore write failures.
+    }
+  }
+
+  /**
    * Creates a linked child session (`parentSessionId`) on a fresh branch from the repo base,
    * carrying over `spec.md`/`plan.md` artifacts and a compact handoff summary.
    */
@@ -1152,6 +1180,9 @@ export class SessionOrchestrator {
       computerUse: parent.computerUse,
       memoryEnabled: parent.memoryEnabled,
       requiredLabels: parent.requiredLabels,
+      // Carry the parent's target forward explicitly so a fork never silently
+      // re-inherits a (possibly different) project default.
+      preferredRunner: parent.preferredRunner,
       shipPolicy: inheritedShipPolicy,
       projectContextSelection: parent.projectContextSelection,
     });
@@ -1671,6 +1702,7 @@ export class SessionOrchestrator {
       useWorktrees: project ? project.useWorktrees : true,
       includeUntracked: options.includeUntracked ?? true,
       maxBytes: options.maxBytes,
+      preferredRunner: session.preferredRunner,
     });
   }
 
@@ -1875,7 +1907,10 @@ export class SessionOrchestrator {
       // runner does not report capabilities). Pinned overrides bypass this.
       const selectionRequiredLabels = computeEffectiveRequiredLabels(project, session);
       const availableHarnesses =
-        this.deps.runnerDispatcher.getAvailableHarnesses?.(selectionRequiredLabels) ?? null;
+        this.deps.runnerDispatcher.getAvailableHarnesses?.(
+          selectionRequiredLabels,
+          session.preferredRunner,
+        ) ?? null;
       const selection = selectProvider({
         policy: currentPolicy,
         providers,
@@ -2673,6 +2708,7 @@ export class SessionOrchestrator {
                 turnId: work.turnId,
                 harness: provider!.harnessType,
                 requiredLabels: effectiveRequiredLabels,
+                preferredRunner: session.preferredRunner,
                 abortSignal: runAbort.signal,
                 onQueued: (info) => {
                   queuedOnRunner = true;
@@ -2738,6 +2774,11 @@ export class SessionOrchestrator {
           if (!runnerLease) {
             return 'cancelled';
           }
+          await this.recordLastRunner(
+            session.id,
+            runnerLease.runnerId,
+            session.lastRunnerId,
+          );
         }
 
         this.deps.logger?.info(
@@ -2830,6 +2871,7 @@ export class SessionOrchestrator {
             {
               onEvent: onRunnerEvent,
               ...(runnerLease ? { runnerId: runnerLease.runnerId } : {}),
+              preferredRunner: session.preferredRunner,
             },
           );
         } finally {
@@ -2839,6 +2881,16 @@ export class SessionOrchestrator {
               -1,
               strataActivityInstanceId ?? undefined,
             );
+          }
+        }
+        if (!runnerLease) {
+          // No slot lease was configured, so the hub picked the runner
+          // internally; recover it from the hub's pin.
+          const selectedRunnerId = this.deps.runnerDispatcher.getLastRunnerForSession?.(
+            session.id,
+          );
+          if (selectedRunnerId) {
+            await this.recordLastRunner(session.id, selectedRunnerId, session.lastRunnerId);
           }
         }
       } catch (err) {
@@ -2852,7 +2904,10 @@ export class SessionOrchestrator {
           err.reason &&
           (err.reason === 'missing_labels' ||
             err.reason === 'missing_harness' ||
-            err.reason === 'insufficient_disk')
+            err.reason === 'insufficient_disk' ||
+            // An explicit runner target could not be satisfied. Never fail over:
+            // the user asked for this machine, so running elsewhere is wrong.
+            err.reason === 'target_unavailable')
         ) {
           await this.handleUnrecoverableFailure(
             session,

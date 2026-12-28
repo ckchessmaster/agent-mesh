@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   normalizeSessionMode,
+  parseRunnerTarget,
   type Attachment,
   type SessionContextUsage,
   type SessionMode,
@@ -30,6 +31,8 @@ import type {
   ProjectDto,
   ProviderStatusItem,
   RoutingPolicyDto,
+  RunnerDto,
+  RunnerTokenDto,
   SessionDto,
   ShipRunDto,
   SkillInfo,
@@ -42,6 +45,13 @@ import {
   type PendingAttachment,
 } from '../utils/composer';
 import { formatUsd } from '../utils/format';
+import {
+  buildRunnerTargetOptions,
+  getRunnerTargetLabel,
+  getRunnerTargetWarnings,
+  isRunnerTargetOnline,
+  runnerTargetWarningToneClasses,
+} from '../utils/runner-target';
 import {
   ContextBreakdownBar,
   ContextBreakdownList,
@@ -62,6 +72,8 @@ export interface ComposerProps {
   skills?: SkillInfo[];
   projects?: ProjectDto[];
   availableRunnerLabels?: string[];
+  runners?: RunnerDto[];
+  runnerTokens?: RunnerTokenDto[];
   isRunning: boolean;
   contextUsage?: SessionContextUsage | null;
   latestShipRun?: ShipRunDto | null;
@@ -81,6 +93,7 @@ export interface ComposerProps {
   onToggleHomelab: (enabled: boolean) => Promise<void>;
   onToggleComputerUse?: (enabled: boolean) => Promise<void>;
   onChangeRequiredLabels?: (labels: string[]) => Promise<void>;
+  onChangePreferredRunner?: (target: string | null) => Promise<void>;
   onCancel: () => Promise<void>;
   initialContextMenuOpen?: boolean;
 }
@@ -248,6 +261,8 @@ export function Composer({
   skills = [],
   projects = [],
   availableRunnerLabels = [],
+  runners = [],
+  runnerTokens = [],
   isRunning,
   contextUsage = null,
   latestShipRun = null,
@@ -261,6 +276,7 @@ export function Composer({
   onToggleHomelab,
   onToggleComputerUse,
   onChangeRequiredLabels,
+  onChangePreferredRunner,
   onCancel,
   initialContextMenuOpen = false,
 }: ComposerProps) {
@@ -273,10 +289,12 @@ export function Composer({
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [labelsMenuOpen, setLabelsMenuOpen] = useState(false);
+  const [runnerMenuOpen, setRunnerMenuOpen] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(initialContextMenuOpen);
   const [sendMenuOpen, setSendMenuOpen] = useState(false);
   const [labelInput, setLabelInput] = useState('');
   const [savingLabels, setSavingLabels] = useState(false);
+  const [savingRunner, setSavingRunner] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -299,14 +317,16 @@ export function Composer({
     return () => observer.disconnect();
   }, [text]);
 
-  // Close model, labels, context & send menus on outside pointerdown / Escape
+  // Close model, labels, runner, context & send menus on outside pointerdown / Escape
   useEffect(() => {
-    if (!modelMenuOpen && !labelsMenuOpen && !contextMenuOpen && !sendMenuOpen) return;
+    if (!modelMenuOpen && !labelsMenuOpen && !runnerMenuOpen && !contextMenuOpen && !sendMenuOpen)
+      return;
     const onDocPointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (menuRef.current && !menuRef.current.contains(target)) {
         setModelMenuOpen(false);
         setLabelsMenuOpen(false);
+        setRunnerMenuOpen(false);
         setContextMenuOpen(false);
       }
       if (sendMenuRef.current && !sendMenuRef.current.contains(target)) {
@@ -317,6 +337,7 @@ export function Composer({
       if (e.key === 'Escape') {
         setModelMenuOpen(false);
         setLabelsMenuOpen(false);
+        setRunnerMenuOpen(false);
         setContextMenuOpen(false);
         setSendMenuOpen(false);
       }
@@ -327,7 +348,7 @@ export function Composer({
       document.removeEventListener('pointerdown', onDocPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [modelMenuOpen, labelsMenuOpen, contextMenuOpen, sendMenuOpen]);
+  }, [modelMenuOpen, labelsMenuOpen, runnerMenuOpen, contextMenuOpen, sendMenuOpen]);
 
   useEffect(() => {
     if (!isRunning) {
@@ -569,6 +590,34 @@ export function Composer({
   const removeSessionLabel = (label: string) => {
     void persistLabels(sessionLabels.filter((item) => item !== label));
   };
+
+  const sessionPreferredRunner = session.preferredRunner ?? null;
+  const runnerPinned = parseRunnerTarget(sessionPreferredRunner).kind === 'runner';
+  const runnerReachable = isRunnerTargetOnline(sessionPreferredRunner, runners);
+  const runnerOptions = buildRunnerTargetOptions({
+    runners,
+    runnerTokens,
+    currentTarget: sessionPreferredRunner,
+  });
+  const runnerWarnings = getRunnerTargetWarnings({
+    target: sessionPreferredRunner,
+    runners,
+    effectiveRequiredLabels: [...sessionProjectLabels, ...sessionLabels],
+    computerUse: session.computerUse,
+    lastRunnerId: session.lastRunnerId,
+  });
+
+  const persistRunnerTarget = async (value: string) => {
+    if (!onChangePreferredRunner) return;
+    setRunnerMenuOpen(false);
+    setSavingRunner(true);
+    try {
+      // `''` is Auto → explicit `null` so it overrides any project default.
+      await onChangePreferredRunner(value || null);
+    } finally {
+      setSavingRunner(false);
+    }
+  };
   const placeholderText = isRunning
     ? 'Steer or queue follow-up while agent runs… (paste screenshots anytime)'
     : normalizedMode === 'grill_me'
@@ -736,6 +785,7 @@ export function Composer({
                   setContextMenuOpen((prev) => !prev);
                   setModelMenuOpen(false);
                   setLabelsMenuOpen(false);
+                  setRunnerMenuOpen(false);
                 }}
                 className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition hover:opacity-90 ${contextClasses.border}`}
                 title="Session context usage"
@@ -809,7 +859,103 @@ export function Composer({
                 )}
               </button>
             )}
+
+            {/* Runner Target Chip */}
+            {onChangePreferredRunner && (
+              <button
+                type="button"
+                onClick={() => {
+                  setRunnerMenuOpen((prev) => !prev);
+                  setLabelsMenuOpen(false);
+                  setModelMenuOpen(false);
+                }}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
+                  runnerPinned && !runnerReachable
+                    ? 'border-amber-600/45 dark:border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                    : runnerPinned
+                      ? 'border-indigo-600/45 dark:border-indigo-500/45 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+                title={
+                  runnerPinned
+                    ? runnerReachable
+                      ? 'Work is pinned to this runner — it never falls back to another machine'
+                      : 'Pinned runner is offline — work waits instead of falling back'
+                    : 'Which runner executes this session (Auto routing by priority, load & labels)'
+                }
+              >
+                <Server className="h-3.5 w-3.5 shrink-0" />
+                <span className="max-w-[110px] truncate">
+                  {getRunnerTargetLabel(sessionPreferredRunner, runners)}
+                </span>
+                {savingRunner && <Loader2 className="h-3 w-3 shrink-0 animate-spin" />}
+              </button>
+            )}
           </div>
+
+          {runnerMenuOpen && onChangePreferredRunner && (
+            <div className="absolute bottom-full left-0 z-30 mb-2 w-80 max-w-[calc(100vw-1.25rem)] overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 shadow-2xl">
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Runner
+                </span>
+                {savingRunner && (
+                  <Loader2 className="h-3 w-3 animate-spin text-indigo-700 dark:text-indigo-400" />
+                )}
+              </div>
+
+              <div className="max-h-64 space-y-0.5 overflow-y-auto">
+                {runnerOptions.map((opt) => {
+                  const active = (sessionPreferredRunner ?? '') === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      disabled={savingRunner}
+                      onClick={() => void persistRunnerTarget(opt.value)}
+                      className={`flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left transition disabled:opacity-50 ${
+                        active
+                          ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
+                          : 'hover:bg-[var(--bg-elevated)]'
+                      }`}
+                    >
+                      <span className="min-w-0">
+                        <span className="block truncate text-xs font-medium">{opt.label}</span>
+                        {opt.hint && (
+                          <span className="block truncate text-[10px] text-[var(--text-muted)]">
+                            {opt.hint}
+                          </span>
+                        )}
+                      </span>
+                      {!opt.online && (
+                        <span className="shrink-0 rounded-md border border-amber-600/35 dark:border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
+                          Offline
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {runnerWarnings.length > 0 && (
+                <div className="mt-2 space-y-1.5">
+                  {runnerWarnings.map((warning) => (
+                    <div
+                      key={warning.kind}
+                      className={`rounded-xl border px-2.5 py-1.5 text-[11px] ${runnerTargetWarningToneClasses(warning.tone)}`}
+                    >
+                      {warning.message}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <p className="mt-2 text-[10px] text-[var(--text-muted)]">
+                Applies on the next turn. A pinned runner is a hard pin — work waits for it instead
+                of falling back to another machine.
+              </p>
+            </div>
+          )}
 
           {labelsMenuOpen && onChangeRequiredLabels && (
             <div className="absolute bottom-full left-0 z-30 mb-2 w-80 max-w-[calc(100vw-1.25rem)] overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 shadow-2xl">

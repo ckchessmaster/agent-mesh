@@ -20,6 +20,7 @@ import type {
   RunnerCapability,
   RunnerGpuInfo,
   RunnerHarnessSyncStatus,
+  ParsedRunnerTarget,
   RunnerInfo,
   RunnerRole,
   RunnerSecurityScanResultMessage,
@@ -46,6 +47,7 @@ import {
   DEFAULT_POOLED_RUNNER_PRIORITY,
   formatAuthVaultBundleKey,
   matchProviderToStrataRunner,
+  parseRunnerTarget,
   RunnerStartupStatusInputSchema,
   RunnerToServerMessageSchema,
   SetRunnerConcurrencyInputSchema,
@@ -180,14 +182,22 @@ export type ServerDispatchTurnInput = Omit<
   Extract<ServerToRunnerMessage, { type: 'dispatch_turn' }>,
   'type' | 'requestId'
 >;
+/**
+ * `preferredRunner` is a control-plane-only routing hint. It is stripped before
+ * the frame is sent so the runner never sees (or needs to understand) it.
+ */
 export type ServerRequestDiffInput = Omit<
   Extract<ServerToRunnerMessage, { type: 'request_diff' }>,
   'type' | 'requestId'
->;
+> & {
+  preferredRunner?: string | null;
+};
 export type ServerRequestShipActionInput = Omit<
   Extract<ServerToRunnerMessage, { type: 'request_ship_action' }>,
   'type' | 'requestId'
->;
+> & {
+  preferredRunner?: string | null;
+};
 export type ServerRequestWorktreeCleanupInput = Omit<
   Extract<ServerToRunnerMessage, { type: 'request_worktree_cleanup' }>,
   'type' | 'requestId'
@@ -195,7 +205,9 @@ export type ServerRequestWorktreeCleanupInput = Omit<
 export type ServerPrepareBranchInput = Omit<
   Extract<ServerToRunnerMessage, { type: 'prepare_branch' }>,
   'type' | 'requestId'
->;
+> & {
+  preferredRunner?: string | null;
+};
 export type ServerTerminalOpenInput = Omit<
   Extract<ServerToRunnerMessage, { type: 'terminal_open' }>,
   'type' | 'requestId' | 'cols' | 'rows'
@@ -211,6 +223,12 @@ export interface SelectRunnerOptions {
   harness?: HarnessType;
   requiredLabels?: readonly string[];
   minFreeDiskMb?: number;
+  /**
+   * Explicit runner target (`null`/absent = Auto, `'role:pooled'`, or
+   * `'runner:<runnerId>'`). An explicit target is a hard pin: selection is
+   * restricted to matching runners and never falls back to another device.
+   */
+  preferredRunner?: string | null;
 }
 
 export type TerminalStreamEvent =
@@ -231,6 +249,11 @@ export interface DispatchTurnOptions {
   onEvent?: (event: RunnerTurnEvent) => void | Promise<void>;
   /** Optional runnerId pre-selected by `acquireRunnerSlot`. */
   runnerId?: string;
+  /**
+   * Explicit runner target for this turn. Carried on the options bag rather than
+   * the wire payload so it can never be spread into the `dispatch_turn` frame.
+   */
+  preferredRunner?: string | null;
 }
 
 export interface RunnerSlotLease {
@@ -244,6 +267,8 @@ export interface AcquireRunnerSlotOptions {
   harness?: HarnessType;
   requiredLabels?: readonly string[];
   minFreeDiskMb?: number;
+  /** Explicit runner target; see {@link SelectRunnerOptions.preferredRunner}. */
+  preferredRunner?: string | null;
   abortSignal?: AbortSignal;
   onQueued?: (info: {
     position: number;
@@ -254,14 +279,28 @@ export interface AcquireRunnerSlotOptions {
 
 export interface RunnerDispatcher {
   listRunners(): RunnerConnectionInfo[];
-  hasOnlineRunner(harness?: HarnessType, requiredLabels?: readonly string[]): boolean;
+  hasOnlineRunner(
+    harness?: HarnessType,
+    requiredLabels?: readonly string[],
+    preferredRunner?: string | null,
+  ): boolean;
   /**
    * Union of CLI harnesses available across online runners matching
-   * `requiredLabels`. Returns `null` when no runner matches or when
-   * matching runners report no capabilities (older runner binaries), meaning
-   * "unknown" rather than "none" so routing stays unconstrained.
+   * `requiredLabels` (and `preferredRunner`, when set). Returns `null` when no
+   * runner matches or when matching runners report no capabilities (older runner
+   * binaries), meaning "unknown" rather than "none" so routing stays
+   * unconstrained.
    */
-  getAvailableHarnesses?(requiredLabels?: readonly string[]): ReadonlySet<HarnessType> | null;
+  getAvailableHarnesses?(
+    requiredLabels?: readonly string[],
+    preferredRunner?: string | null,
+  ): ReadonlySet<HarnessType> | null;
+  /**
+   * Drops the in-memory worktree pin for a session. Called when the session's
+   * runner target changes so subsequent diff/ship/branch RPCs are not stuck on
+   * the runner that held the previous target's worktree.
+   */
+  clearSessionRunner?(sessionId: string): void;
   acquireRunnerSlot?(options: AcquireRunnerSlotOptions): Promise<RunnerSlotLease>;
   dispatchTurn(
     input: ServerDispatchTurnInput,
@@ -537,7 +576,13 @@ export type RunnerUnavailableReason =
   | 'missing_labels'
   | 'insufficient_disk'
   | 'missing_harness'
-  | 'disconnected';
+  | 'disconnected'
+  /**
+   * An explicit runner target (`role:pooled` or `runner:<id>`) could not be
+   * satisfied. Callers treat this as unrecoverable: never fail over to another
+   * device, because the user asked for this one specifically.
+   */
+  | 'target_unavailable';
 
 export class RunnerUnavailableError extends Error {
   readonly code = 'companion_offline';
@@ -3415,25 +3460,40 @@ export class RunnerHub implements RunnerDispatcher {
     };
   }
 
-  hasOnlineRunner(harness?: HarnessType, requiredLabels?: readonly string[]): boolean {
+  hasOnlineRunner(
+    harness?: HarnessType,
+    requiredLabels?: readonly string[],
+    preferredRunner?: string | null,
+  ): boolean {
     return (
       this.selectLeastLoadedRunner({
         harness,
         requiredLabels,
+        preferredRunner,
       }) !== null
     );
   }
 
-  getAvailableHarnesses(requiredLabels?: readonly string[]): ReadonlySet<HarnessType> | null {
+  getAvailableHarnesses(
+    requiredLabels?: readonly string[],
+    preferredRunner?: string | null,
+  ): ReadonlySet<HarnessType> | null {
     const labels = (requiredLabels ?? []).map((l) => l.trim()).filter(Boolean);
+    const target = parseRunnerTarget(preferredRunner);
     const matches: ConnectedRunner[] = [];
     for (const runner of this.runners.values()) {
       if (runner.socket.readyState !== WS_OPEN) continue;
       // Strata-only inference hosts never receive agent turns.
       if (runner.info.agentExecution === false) continue;
       if (this.drainingRunnerIds.has(runner.info.runnerId)) continue;
-      // Dedicated (label-only) runners are never eligible for untagged dispatches.
-      if (runner.info.dedicated && labels.length === 0) continue;
+      if (target.kind === 'runner') {
+        // An explicit device pin bypasses label-only mode but must match the id.
+        if (runner.info.runnerId !== target.runnerId) continue;
+      } else {
+        if (target.kind === 'role' && runner.info.role !== target.role) continue;
+        // Dedicated (label-only) runners are never eligible for untagged dispatches.
+        if (runner.info.dedicated && labels.length === 0) continue;
+      }
       if (!this.runnerHasLabels(runner, labels)) continue;
       matches.push(runner);
     }
@@ -3501,8 +3561,16 @@ export class RunnerHub implements RunnerDispatcher {
     if (runner.socket.readyState !== WS_OPEN) return false;
     if (runner.info.agentExecution === false) return false;
     if (this.drainingRunnerIds.has(runner.info.runnerId)) return false;
+    const target = parseRunnerTarget(opts.preferredRunner);
     const requiredLabels = (opts.requiredLabels ?? []).map((l) => l.trim()).filter(Boolean);
-    if (runner.info.dedicated && requiredLabels.length === 0) return false;
+    if (target.kind === 'runner') {
+      // An explicit device pin overrides label-only ("dedicated") mode, but the
+      // runner must still be the one the user targeted.
+      if (runner.info.runnerId !== target.runnerId) return false;
+    } else {
+      if (target.kind === 'role' && runner.info.role !== target.role) return false;
+      if (runner.info.dedicated && requiredLabels.length === 0) return false;
+    }
     if (!this.runnerHasLabels(runner, requiredLabels)) return false;
     if (!this.runnerHasHarness(runner, opts.harness)) return false;
     if (!this.runnerHasDiskSpace(runner, opts.minFreeDiskMb)) return false;
@@ -3551,10 +3619,114 @@ export class RunnerHub implements RunnerDispatcher {
     return candidates[0] ?? null;
   }
 
+  /**
+   * Diagnostic for an unsatisfiable explicit target. Every branch reports
+   * `target_unavailable` so callers fail fast instead of failing over: the user
+   * asked for a specific machine, so running the work somewhere else would be
+   * wrong even when another runner is healthy.
+   */
+  private buildTargetUnavailableError(
+    target: Extract<ParsedRunnerTarget, { kind: 'role' | 'runner' }>,
+    opts: SelectRunnerOptions,
+    fallbackMessage: string,
+  ): RunnerUnavailableError {
+    const requiredLabels = (opts.requiredLabels ?? []).map((l) => l.trim()).filter(Boolean);
+    const unavailable = (message: string): RunnerUnavailableError =>
+      new RunnerUnavailableError(message, 'target_unavailable');
+
+    if (target.kind === 'runner') {
+      const id = target.runnerId;
+      const runner = this.runners.get(id);
+      if (!runner || runner.socket.readyState !== WS_OPEN) {
+        return unavailable(`Targeted runner "${id}" is offline`);
+      }
+      if (this.drainingRunnerIds.has(id)) {
+        return unavailable(`Targeted runner "${id}" is draining and not accepting new turns`);
+      }
+      if (runner.info.agentExecution === false) {
+        return unavailable(
+          `Targeted runner "${id}" is Strata-only (agent execution disabled)`,
+        );
+      }
+      const missing = requiredLabels.filter((label) => !runner.info.labels.includes(label));
+      if (missing.length > 0) {
+        return unavailable(
+          `Targeted runner "${id}" is missing required labels [${missing.join(', ')}]`,
+        );
+      }
+      if (opts.harness && !this.runnerHasHarness(runner, opts.harness)) {
+        const available = runner.info.capabilities
+          .filter((cap) => cap.available)
+          .map((cap) => cap.harness);
+        return unavailable(
+          `Targeted runner "${id}" does not support harness "${opts.harness}" — available: [${available.join(', ')}]`,
+        );
+      }
+      if (!this.runnerHasDiskSpace(runner, opts.minFreeDiskMb)) {
+        return unavailable(
+          `Targeted runner "${id}" has insufficient free disk space (needs ${opts.minFreeDiskMb} MB)`,
+        );
+      }
+      // Eligible but saturated: the caller queues rather than failing over.
+      return unavailable(fallbackMessage);
+    }
+
+    const scoped = Array.from(this.runners.values()).filter(
+      (runner) =>
+        runner.socket.readyState === WS_OPEN &&
+        runner.info.role === target.role &&
+        !this.drainingRunnerIds.has(runner.info.runnerId),
+    );
+    if (scoped.length === 0) {
+      return unavailable(`No online ${target.role} runner available`);
+    }
+    const agentCapable = scoped.filter((runner) => runner.info.agentExecution !== false);
+    if (agentCapable.length === 0) {
+      return unavailable(
+        `All ${scoped.length} online ${target.role} runner${scoped.length === 1 ? '' : 's'} ${
+          scoped.length === 1 ? 'is' : 'are'
+        } Strata-only (agent execution disabled)`,
+      );
+    }
+    const labelMatches = requiredLabels.length
+      ? agentCapable.filter((runner) => this.runnerHasLabels(runner, requiredLabels))
+      : agentCapable;
+    if (labelMatches.length === 0) {
+      return unavailable(
+        `No online ${target.role} runner with labels [${requiredLabels.join(', ')}]`,
+      );
+    }
+    if (opts.harness) {
+      const harnessMatches = labelMatches.filter((runner) =>
+        this.runnerHasHarness(runner, opts.harness),
+      );
+      if (harnessMatches.length === 0) {
+        return unavailable(
+          `No online ${target.role} runner supports harness "${opts.harness}"`,
+        );
+      }
+    }
+    if (opts.minFreeDiskMb && opts.minFreeDiskMb > 0) {
+      const diskMatches = labelMatches.filter((runner) =>
+        this.runnerHasDiskSpace(runner, opts.minFreeDiskMb),
+      );
+      if (diskMatches.length === 0) {
+        return unavailable(
+          `No online ${target.role} runner has at least ${opts.minFreeDiskMb} MB free disk space`,
+        );
+      }
+    }
+    return unavailable(fallbackMessage);
+  }
+
   private buildSelectionUnavailableError(
     opts: SelectRunnerOptions,
     fallbackMessage: string,
   ): RunnerUnavailableError {
+    const target = parseRunnerTarget(opts.preferredRunner);
+    if (target.kind !== 'auto') {
+      return this.buildTargetUnavailableError(target, opts, fallbackMessage);
+    }
     const requiredLabels = (opts.requiredLabels ?? []).map((l) => l.trim()).filter(Boolean);
     const online = Array.from(this.runners.values()).filter((r) => r.socket.readyState === WS_OPEN);
 
@@ -3680,10 +3852,14 @@ export class RunnerHub implements RunnerDispatcher {
         Boolean(input.repoRemoteUrl || input.repoLocalPath),
         input.useWorktrees,
       ),
+      preferredRunner: options.preferredRunner,
     };
     let runner: ConnectedRunner | null = null;
     if (options.runnerId) {
       const preselected = this.runners.get(options.runnerId);
+      // `isRunnerEligibleForOptions` enforces the session's target, so a
+      // pre-selected runner that no longer matches it is rejected here rather
+      // than silently receiving work on the wrong machine.
       if (preselected && this.isRunnerEligibleForOptions(preselected, selectOpts)) {
         runner = preselected;
       }
@@ -3836,6 +4012,15 @@ export class RunnerHub implements RunnerDispatcher {
   }
 
   /**
+   * Drops the in-memory worktree pin for a session. Called when the session's
+   * runner target changes so the next diff/ship/branch RPC is not forced onto
+   * the runner that held the previous target's worktree.
+   */
+  clearSessionRunner(sessionId: string): void {
+    this.sessionRunnerMap.delete(sessionId);
+  }
+
+  /**
    * Fire-and-forget `close_browser_session` to the runner that most recently
    * executed a turn for this session, tearing down its persistent Playwright
    * browser. Returns whether the message was handed to an open socket; never
@@ -3917,6 +4102,7 @@ export class RunnerHub implements RunnerDispatcher {
       harness: options.harness,
       requiredLabels: options.requiredLabels,
       minFreeDiskMb: options.minFreeDiskMb,
+      preferredRunner: options.preferredRunner,
     };
 
     const immediate = this.tryReserveRunnerSlot(options.sessionId, options.turnId, selectOpts);
@@ -4023,10 +4209,58 @@ export class RunnerHub implements RunnerDispatcher {
     selectOpts: SelectRunnerOptions,
     opts: { requireEligibleForNewTurn?: boolean; requireFreeSlot?: boolean } = {},
   ): { runner: ConnectedRunner | null; pinnedRunnerId: string | null } {
+    const target = parseRunnerTarget(selectOpts.preferredRunner);
     const pinnedRunnerId = sessionId ? (this.sessionRunnerMap.get(sessionId) ?? null) : null;
+    const requiredLabels = (selectOpts.requiredLabels ?? []).map((l) => l.trim()).filter(Boolean);
+
+    if (target.kind === 'runner') {
+      // Hard pin to one device: ignore the session's soft worktree pin entirely
+      // and never fall back to a different runner, even when it is idle.
+      const pinned = this.runners.get(target.runnerId);
+      const usable =
+        pinned !== undefined &&
+        this.isRunnerEligibleForOptions(pinned, selectOpts) &&
+        (!opts.requireFreeSlot || this.hasFreeSlot(pinned));
+      return {
+        runner: usable ? (pinned as ConnectedRunner) : null,
+        pinnedRunnerId: target.runnerId,
+      };
+    }
+
+    if (target.kind === 'role') {
+      // Reuse the soft pin only when it still satisfies the target role; a pin
+      // pointing at a different role must not hold work here.
+      const pinned = pinnedRunnerId ? this.runners.get(pinnedRunnerId) : undefined;
+      const pinMatchesRole = pinned !== undefined && pinned.info.role === target.role;
+      const isOnlineAndMatchesLabels =
+        pinMatchesRole &&
+        pinned !== undefined &&
+        pinned.socket.readyState === WS_OPEN &&
+        pinned.info.agentExecution !== false &&
+        this.runnerHasLabels(pinned, requiredLabels);
+
+      if (isOnlineAndMatchesLabels) {
+        if (!opts.requireEligibleForNewTurn) {
+          return { runner: pinned, pinnedRunnerId };
+        }
+        const drainingOk = !this.drainingRunnerIds.has(pinned.info.runnerId);
+        const harnessOk = this.runnerHasHarness(pinned, selectOpts.harness);
+        const diskOk = this.runnerHasDiskSpace(pinned, selectOpts.minFreeDiskMb);
+        const slotOk = !opts.requireFreeSlot || this.hasFreeSlot(pinned);
+        if (drainingOk && harnessOk && diskOk && slotOk) {
+          return { runner: pinned, pinnedRunnerId };
+        }
+      }
+      // Never fall back outside the targeted role, and don't report the stale
+      // pin as worktree-owning: the user explicitly asked for this role.
+      const selected = this.selectLeastLoadedRunner(selectOpts, {
+        requireFreeSlot: opts.requireFreeSlot,
+      });
+      return { runner: selected, pinnedRunnerId: selected?.info.runnerId ?? null };
+    }
+
     if (pinnedRunnerId) {
       const pinned = this.runners.get(pinnedRunnerId);
-      const requiredLabels = (selectOpts.requiredLabels ?? []).map((l) => l.trim()).filter(Boolean);
       const isOnlineAndMatchesLabels =
         pinned !== undefined &&
         pinned.socket.readyState === WS_OPEN &&
@@ -4109,14 +4343,25 @@ export class RunnerHub implements RunnerDispatcher {
     input: ServerRequestDiffInput,
     timeoutMs: number = this.defaultRpcTimeoutMs,
   ): Promise<RunnerDiffResultMessage> {
+    // Control-plane-only routing hint: strip before spreading onto the wire frame.
+    const { preferredRunner, ...wirePayload } = input;
     const selectOpts: SelectRunnerOptions = {
       requiredLabels: input.requiredLabels,
+      preferredRunner,
     };
     const { runner: selectedRunner, pinnedRunnerId } = this.selectSessionPinnedRunner(
       input.sessionId,
       selectOpts,
     );
-    if (pinnedRunnerId && selectedRunner?.info.runnerId !== pinnedRunnerId) {
+    // The soft-pin worktree warning applies to Auto routing only. Explicit
+    // targets fall through to buildSelectionUnavailableError, which reports
+    // the exact `target_unavailable` reason (the orchestrator treats that as
+    // unrecoverable instead of failing over).
+    if (
+      parseRunnerTarget(preferredRunner).kind === 'auto' &&
+      pinnedRunnerId &&
+      selectedRunner?.info.runnerId !== pinnedRunnerId
+    ) {
       throw new RunnerUnavailableError(
         `Runner "${pinnedRunnerId}" (which holds this session's worktree) is offline`,
       );
@@ -4145,7 +4390,7 @@ export class RunnerHub implements RunnerDispatcher {
 
       try {
         this.sendToRunner(runner, {
-          ...input,
+          ...wirePayload,
           type: 'request_diff',
           requestId,
         });
@@ -4161,15 +4406,21 @@ export class RunnerHub implements RunnerDispatcher {
     input: ServerRequestShipActionInput,
     timeoutMs: number = 120_000,
   ): Promise<RunnerCommandResultMessage> {
+    // Control-plane-only routing hint: strip before spreading onto the wire frame.
+    const { preferredRunner, ...wirePayload } = input;
     const selectOpts: SelectRunnerOptions = {
       requiredLabels: input.requiredLabels,
+      preferredRunner,
     };
     const { runner: selectedRunner, pinnedRunnerId } = this.selectSessionPinnedRunner(
       input.sessionId,
       selectOpts,
     );
+    // Soft-pin worktree warning for Auto routing only; explicit targets get
+    // the exact `target_unavailable` diagnostic from buildSelectionUnavailableError.
     if (
       input.action === 'push' &&
+      parseRunnerTarget(preferredRunner).kind === 'auto' &&
       pinnedRunnerId &&
       selectedRunner?.info.runnerId !== pinnedRunnerId
     ) {
@@ -4201,7 +4452,7 @@ export class RunnerHub implements RunnerDispatcher {
 
       try {
         this.sendToRunner(runner, {
-          ...input,
+          ...wirePayload,
           type: 'request_ship_action',
           requestId,
         });
@@ -6453,9 +6704,12 @@ export class RunnerHub implements RunnerDispatcher {
     input: ServerPrepareBranchInput,
     timeoutMs: number = 120_000,
   ): Promise<RunnerBranchPreparedResultMessage> {
+    // Control-plane-only routing hint: strip before spreading onto the wire frame.
+    const { preferredRunner, ...wirePayload } = input;
     const selectOpts: SelectRunnerOptions = {
       requiredLabels: input.requiredLabels,
       minFreeDiskMb: this.getRequiredDiskForCheckout(true, input.useWorktrees),
+      preferredRunner,
     };
     const { runner } = this.selectSessionPinnedRunner(input.sessionId, selectOpts);
     if (!runner) {
@@ -6481,7 +6735,7 @@ export class RunnerHub implements RunnerDispatcher {
 
       try {
         this.sendToRunner(runner, {
-          ...input,
+          ...wirePayload,
           type: 'prepare_branch',
           requestId,
         });

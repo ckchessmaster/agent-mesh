@@ -121,6 +121,8 @@ const sampleSession: SessionDto = {
   computerUse: false,
   memoryEnabled: true,
   requiredLabels: [],
+  preferredRunner: null,
+  lastRunnerId: null,
   shipPolicy: { mode: 'auto_merge' },
   projectContextSelection: { fileIds: [], artifactIds: [], envKeys: [] },
   queuedPrompts: [],
@@ -576,6 +578,7 @@ describe('UI component render checks', () => {
       defaultRoutingPreset: null,
       homelabNamespaces: [],
       requiredLabels: ['windows'],
+      preferredRunner: null,
       useWorktrees: true,
       securityScanEnabled: false,
       pinned: false,
@@ -625,6 +628,231 @@ describe('UI component render checks', () => {
     expect(modalHtml).toContain('Runner Labels (optional)');
     expect(modalHtml).toContain('Inherited from project:');
     expect(modalHtml).toContain('windows');
+  });
+
+  it('renders runner target surfaces: Composer chip, SideDrawer Runner card, NewSessionModal selector, and project Default Runner', () => {
+    const chrisDesktop: RunnerDto = {
+      runnerId: 'chris-desktop',
+      hostname: 'CHRIS-DESKTOP',
+      platform: 'win32',
+      version: '3.6.4',
+      role: 'local',
+      labels: ['windows'],
+      priority: 10,
+      dedicated: true,
+      agentExecution: true,
+      capabilities: [{ harness: 'claude', available: true }],
+      activeTurnIds: [],
+      connectedAt: '2026-12-16T00:00:00.000Z',
+      lastHeartbeatAt: '2026-12-16T00:00:00.000Z',
+      gpuInference: false,
+      gpus: [],
+      strataInstances: [],
+    };
+    const pooledRunner: RunnerDto = {
+      ...chrisDesktop,
+      runnerId: 'homelab-1',
+      hostname: 'homelab-1',
+      platform: 'linux',
+      role: 'pooled',
+      dedicated: false,
+      labels: [],
+    };
+    const retiredToken: RunnerTokenDto = {
+      id: 'rtok_desk',
+      name: 'chris-desktop-token',
+      tokenPrefix: 'amr_des…',
+      lastUsedAt: '2026-12-16T00:00:00.000Z',
+      lastRunnerId: 'retired-box',
+      createdAt: '2026-12-01T00:00:00.000Z',
+    };
+    const runners = [chrisDesktop, pooledRunner];
+    const runnerTokens = [retiredToken];
+
+    const pinnedSession: SessionDto = {
+      ...sampleSession,
+      preferredRunner: 'runner:chris-desktop',
+      lastRunnerId: 'retired-box',
+    };
+    const composerProps = {
+      projects: [],
+      providerStatuses: [sampleProviderStatus],
+      isRunning: false,
+      onSend: vi.fn(async () => {}),
+      onChangeMode: vi.fn(async () => {}),
+      onChangeRouting: vi.fn(async () => {}),
+      onToggleHomelab: vi.fn(async () => {}),
+      onCancel: vi.fn(async () => {}),
+    };
+
+    // Pinned chip shows the runner hostname and the hard-pin title.
+    const pinnedHtml = renderToStaticMarkup(
+      <Composer
+        session={pinnedSession}
+        {...composerProps}
+        runners={runners}
+        runnerTokens={runnerTokens}
+        onChangePreferredRunner={vi.fn(async () => {})}
+      />,
+    );
+    expect(pinnedHtml).toContain('CHRIS-DESKTOP');
+    expect(pinnedHtml).toContain('it never falls back to another machine');
+    // The popover option list is not rendered until the chip is clicked.
+    expect(pinnedHtml).not.toContain('Pooled (any cluster runner)');
+
+    // An offline pin renders in amber and keeps the runner id visible.
+    const offlineHtml = renderToStaticMarkup(
+      <Composer
+        session={{ ...sampleSession, preferredRunner: 'runner:ghost-box' }}
+        {...composerProps}
+        runners={runners}
+        runnerTokens={runnerTokens}
+        onChangePreferredRunner={vi.fn(async () => {})}
+      />,
+    );
+    expect(offlineHtml).toContain('ghost-box');
+    expect(offlineHtml).toContain('border-amber');
+
+    // Auto shows the neutral chip label.
+    const autoHtml = renderToStaticMarkup(
+      <Composer
+        session={{ ...sampleSession, preferredRunner: null, lastRunnerId: null }}
+        {...composerProps}
+        runners={runners}
+        runnerTokens={runnerTokens}
+        onChangePreferredRunner={vi.fn(async () => {})}
+      />,
+    );
+    expect(autoHtml).toContain('>Auto<');
+
+    // Without the handler, no runner chip is rendered at all.
+    const noHandlerHtml = renderToStaticMarkup(
+      <Composer session={pinnedSession} {...composerProps} runners={runners} />,
+    );
+    expect(noHandlerHtml).not.toContain('it never falls back to another machine');
+
+    // SideDrawer Runner card: selector, status badge, last-run line, and warnings.
+    const drawerHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="context"
+        onChangeTab={vi.fn()}
+        session={pinnedSession}
+        runners={runners}
+        runnerTokens={runnerTokens}
+        onChangePreferredRunner={vi.fn(async () => {})}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={null}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(drawerHtml).toContain('data-testid="runner-card"');
+    expect(drawerHtml).toContain('data-testid="runner-status-badge"');
+    expect(drawerHtml).toContain('>Online<');
+    expect(drawerHtml).toContain('Last ran on:');
+    expect(drawerHtml).toContain('retired-box');
+    expect(drawerHtml).toContain('value="runner:retired-box"');
+    expect(drawerHtml).toContain('value="role:pooled"');
+    expect(drawerHtml).toContain('Dedicated runner');
+    expect(drawerHtml).toContain('Offline · chris-desktop-token');
+    // Worktree-switch warning names the runner the last turn ran on.
+    expect(drawerHtml).toContain('Last turn ran on retired-box');
+
+    // Without the handler, the drawer renders no Runner card.
+    const drawerPlainHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="context"
+        onChangeTab={vi.fn()}
+        session={pinnedSession}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={null}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(drawerPlainHtml).not.toContain('data-testid="runner-card"');
+
+    // NewSessionModal pre-selects the project default with an inherited hint.
+    const pinnedProject: ProjectDto = {
+      id: 'proj-pinned',
+      slug: 'pinned',
+      name: 'Pinned Project',
+      description: '',
+      icon: 'folder',
+      color: '#6366f1',
+      instructions: '',
+      links: [],
+      defaultRoutingPreset: null,
+      homelabNamespaces: [],
+      requiredLabels: [],
+      preferredRunner: 'role:pooled',
+      useWorktrees: true,
+      securityScanEnabled: false,
+      pinned: false,
+      archivedAt: null,
+      repoIds: [sampleRepo.id],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+    const modalHtml = renderToStaticMarkup(
+      <NewSessionModal
+        projects={[pinnedProject]}
+        defaultProjectId="proj-pinned"
+        repos={[sampleRepo]}
+        defaultRepoId={null}
+        providerStatuses={[sampleProviderStatus]}
+        runners={runners}
+        runnerTokens={runnerTokens}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onRequestAddRepo={vi.fn()}
+      />,
+    );
+    expect(modalHtml).toContain('Runner (optional)');
+    expect(modalHtml).toContain('Inherited from project:');
+    expect(modalHtml).toContain('>Pooled<');
+    expect(modalHtml).toContain('value="role:pooled"');
+    expect(modalHtml).toContain('Pooled (any cluster runner)');
+    expect(modalHtml).toContain('Offline · chris-desktop-token');
+
+    // Project Default Runner selector (RunnerSettingsFields) with dedicated note.
+    const settingsHtml = renderToStaticMarkup(
+      <RunnerSettingsFields
+        requiredLabels={[]}
+        onChangeRequiredLabels={vi.fn()}
+        useWorktrees={true}
+        onChangeUseWorktrees={vi.fn()}
+        preferredRunner="runner:chris-desktop"
+        onChangePreferredRunner={vi.fn()}
+        runners={runners}
+        runnerTokens={runnerTokens}
+      />,
+    );
+    expect(settingsHtml).toContain('Default Runner');
+    expect(settingsHtml).toContain('value="runner:chris-desktop"');
+    expect(settingsHtml).toContain('Dedicated runner');
   });
 
   it('renders the Composer context meter pill and SideDrawer Context Usage card, and hides persistent memory toggles', () => {
@@ -1515,6 +1743,7 @@ describe('UI component render checks', () => {
       defaultRoutingPreset: 'medium',
       homelabNamespaces: ['kube-system'],
       requiredLabels: [],
+      preferredRunner: null,
       useWorktrees: true,
       securityScanEnabled: false,
       pinned: true,
@@ -3189,6 +3418,7 @@ describe('UI component render checks', () => {
       defaultRoutingPreset: null,
       homelabNamespaces: [],
       requiredLabels: [],
+      preferredRunner: null,
       useWorktrees: true,
       securityScanEnabled: false,
       pinned: false,
@@ -5295,6 +5525,7 @@ describe('MCP servers UI', () => {
     defaultRoutingPreset: null,
     homelabNamespaces: [],
     requiredLabels: [],
+    preferredRunner: null,
     useWorktrees: true,
     pinned: false,
     archivedAt: null,

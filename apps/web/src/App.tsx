@@ -1177,6 +1177,20 @@ function WorkspaceShell() {
     }
   };
 
+  const handleChangePreferredRunner = async (preferredRunner: string | null) => {
+    if (!activeSession) return;
+    try {
+      const updated = await apiClient.updateSession(activeSession.id, {
+        preferredRunner,
+      });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setBannerError(
+        err instanceof Error ? err.message : 'Failed to update the session runner target',
+      );
+    }
+  };
+
   const handleCancelTurn = async () => {
     if (!activeSession) return;
     try {
@@ -1690,6 +1704,8 @@ function WorkspaceShell() {
             onUpdateProject={handleUpdateProject}
             onDeleteProject={handleDeleteProject}
             availableRunnerLabels={availableRunnerLabels}
+            runners={runners}
+            runnerTokens={runnerTokens}
             onRefreshDetail={async () => {
               if (activeProjectId) {
                 await Promise.all([loadProjectDetail(activeProjectId), refreshProjectsList()]);
@@ -1762,6 +1778,9 @@ function WorkspaceShell() {
                 onToggleHomelab={handleToggleHomelab}
                 onToggleComputerUse={handleToggleComputerUse}
                 onChangeRequiredLabels={handleUpdateSessionLabels}
+                runners={runners}
+                runnerTokens={runnerTokens}
+                onChangePreferredRunner={handleChangePreferredRunner}
                 onCancel={handleCancelTurn}
               />
             </div>
@@ -1787,6 +1806,9 @@ function WorkspaceShell() {
               }}
               onToggleComputerUse={handleToggleComputerUse}
               onCloseBrowser={handleCloseBrowser}
+              runners={runners}
+              runnerTokens={runnerTokens}
+              onChangePreferredRunner={handleChangePreferredRunner}
               contextUsage={contextUsage}
               onPromoteArtifactToProject={handlePromoteArtifactToProject}
               artifacts={artifacts}
@@ -1841,6 +1863,8 @@ function WorkspaceShell() {
         <ProjectModal
           repos={repos}
           availableRunnerLabels={availableRunnerLabels}
+          runners={runners}
+          runnerTokens={runnerTokens}
           onClose={() => setNewProjectOpen(false)}
           onCreated={(created) => {
             setProjects((prev) => [...prev, created]);
@@ -1901,6 +1925,8 @@ function WorkspaceShell() {
           providerStatuses={providerStatuses}
           policy={routingPolicy}
           availableRunnerLabels={availableRunnerLabels}
+          runners={runners}
+          runnerTokens={runnerTokens}
           onClose={() => setNewSessionState({ open: false, defaultProjectId: null })}
           onCreated={(session) => {
             setSessions((prev) => [session, ...prev]);

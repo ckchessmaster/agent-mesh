@@ -856,6 +856,8 @@ export class ApiClient {
       computerUse?: boolean;
       memoryEnabled?: boolean;
       requiredLabels?: string[] | null;
+      /** `null` forces Auto for this session; applies on the next turn. */
+      preferredRunner?: string | null;
       shipPolicy?: Partial<ShipPolicy> | null;
       projectContextSelection?: Partial<ProjectContextSelection> | null;
     },

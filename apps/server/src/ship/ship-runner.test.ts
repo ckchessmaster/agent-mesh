@@ -1628,6 +1628,28 @@ describe('ShipRunner durable state machine', () => {
     }
   });
 
+  it('threads the session preferredRunner into every requestShipAction', async () => {
+    const h = await createTestHarness();
+    await h.sessionStore.update(h.sessionId, { preferredRunner: 'runner:chris-desktop' });
+
+    await h.shipRunner.startShip(h.sessionId, { mode: 'pr_only' });
+    expect(h.shipActions.length).toBeGreaterThan(0);
+    for (const action of h.shipActions) {
+      expect(action).toMatchObject({ preferredRunner: 'runner:chris-desktop' });
+    }
+  });
+
+  it('omits preferredRunner from ship actions when the session target is Auto', async () => {
+    const h = await createTestHarness();
+    await h.sessionStore.update(h.sessionId, { preferredRunner: null });
+
+    await h.shipRunner.startShip(h.sessionId, { mode: 'pr_only' });
+    expect(h.shipActions.length).toBeGreaterThan(0);
+    for (const action of h.shipActions) {
+      expect(action).not.toHaveProperty('preferredRunner');
+    }
+  });
+
   it('creates a draft GitHub Release after pipeline completion when createGithubRelease and draftGithubRelease are enabled', async () => {
     const h = await createTestHarness();
     h.githubMock.getReleaseByTag.mockResolvedValue(null);
