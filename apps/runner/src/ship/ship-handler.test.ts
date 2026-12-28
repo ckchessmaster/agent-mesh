@@ -608,3 +608,159 @@ describe('createRunnerShipHandler', () => {
     expect(pushTagIdx).toBeGreaterThan(createTagIdx);
   });
 });
+
+describe('createRunnerShipHandler tag-collision retry', () => {
+  function makeReleaseExec(options: {
+    firstTagList: string;
+    retryTagList: string;
+    firstPushFails: boolean;
+    retryPushFails?: boolean;
+    revParseSha?: string;
+  }): {
+    execCommand: ShipCommandRunner;
+    gitCalls: string[][];
+    fetchCount: () => number;
+  } {
+    const gitCalls: string[][] = [];
+    let tagListCount = 0;
+    let fetchCount = 0;
+    const execCommand: ShipCommandRunner = async (cmd, args) => {
+      if (cmd !== 'git') {
+        throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`);
+      }
+      gitCalls.push([...args]);
+      const ok = { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+      if (args.includes('get-url')) {
+        return { ...ok, stdout: 'https://github.com/ckingdon/agent-mesh.git\n' };
+      }
+      if (args.includes('fetch')) {
+        fetchCount += 1;
+        return ok;
+      }
+      if (args.includes('--list')) {
+        tagListCount += 1;
+        return { ...ok, stdout: tagListCount === 1 ? options.firstTagList : options.retryTagList };
+      }
+      if (args.includes('rev-parse')) {
+        return { ...ok, stdout: `${options.revParseSha ?? 'deadbeef12345678'}\n` };
+      }
+      if (args.includes('tag') && args.includes('-a')) {
+        return ok;
+      }
+      if (args.includes('push')) {
+        const ref = args.find((a) => a.startsWith('refs/tags/'));
+        if (ref === 'refs/tags/v1.2.4' && options.firstPushFails) {
+          return {
+            exitCode: 1,
+            signal: null,
+            stdout: '',
+            stderr:
+              ' ! [rejected]                v1.2.4 -> v1.2.4 (fetch first)\nerror: failed to push some refs to',
+            timedOut: false,
+            aborted: false,
+          };
+        }
+        if (ref === 'refs/tags/v1.2.5' && options.retryPushFails) {
+          return {
+            exitCode: 1,
+            signal: null,
+            stdout: '',
+            stderr: 'remote: error byproduct',
+            timedOut: false,
+            aborted: false,
+          };
+        }
+        return ok;
+      }
+      return ok;
+    };
+    return { execCommand, gitCalls, fetchCount: () => fetchCount };
+  }
+
+  it('re-fetches and re-bumps the tag once when the computed tag push collides with a concurrent release', async () => {
+    const { execCommand, gitCalls, fetchCount } = makeReleaseExec({
+      firstTagList: 'v1.2.3\n',
+      retryTagList: 'v1.2.3\nv1.2.4\n',
+      firstPushFails: true,
+      revParseSha: 'cafe1234567890',
+    });
+
+    const handler = createRunnerShipHandler({ execCommand });
+    const outcome = await handler(
+      makeShipRequest({
+        action: 'create_release',
+        policy: ShipPolicySchema.parse({ mode: 'merge_and_release', releaseBump: 'patch' }),
+      }),
+      makeMockWorktreeManager(),
+      new AbortController().signal,
+    );
+
+    expect(outcome.exitCode).toBe(0);
+    expect(JSON.parse(outcome.stdout)).toEqual({
+      releaseTag: 'v1.2.5',
+      releaseUrl: null,
+      targetCommitish: 'cafe1234567890',
+      previousTag: 'v1.2.4',
+      ghReleaseCreated: false,
+    });
+
+    // Initial fetch + exactly one refetch after the rejected push
+    expect(fetchCount()).toBe(2);
+    // The stale local tag was dropped and the retry tag re-created + pushed
+    expect(gitCalls.some((a) => a.includes('-d') && a.includes('v1.2.4'))).toBe(true);
+    const retryTagCall = gitCalls.find((a) => a.includes('-a') && a.includes('v1.2.5'));
+    expect(retryTagCall).toBeDefined();
+    expect(retryTagCall).toContain('cafe1234567890');
+    expect(
+      gitCalls.some((a) => a.includes('push') && a.includes('refs/tags/v1.2.5')),
+    ).toBe(true);
+  });
+
+  it('fails without retrying when a pinned releaseVersion tag push is rejected', async () => {
+    const { execCommand, gitCalls, fetchCount } = makeReleaseExec({
+      firstTagList: 'v1.2.3\n',
+      retryTagList: 'v1.2.3\nv1.2.4\n',
+      firstPushFails: true,
+    });
+
+    const handler = createRunnerShipHandler({ execCommand });
+    const outcome = await handler(
+      makeShipRequest({
+        action: 'create_release',
+        releaseVersion: 'v1.2.4',
+        policy: ShipPolicySchema.parse({ mode: 'merge_and_release', releaseBump: 'patch' }),
+      }),
+      makeMockWorktreeManager(),
+      new AbortController().signal,
+    );
+
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.error).toContain('Failed to push tag v1.2.4');
+    // Pinned tags never trigger the re-bump retry path (only the initial fetch)
+    expect(fetchCount()).toBe(1);
+    expect(gitCalls.filter((a) => a.includes('-a'))).toHaveLength(1);
+  });
+
+  it('surfaces the retry push error when the re-bumped tag also collides', async () => {
+    const { execCommand } = makeReleaseExec({
+      firstTagList: 'v1.2.3\n',
+      retryTagList: 'v1.2.3\nv1.2.4\n',
+      firstPushFails: true,
+      retryPushFails: true,
+    });
+
+    const handler = createRunnerShipHandler({ execCommand });
+    const outcome = await handler(
+      makeShipRequest({
+        action: 'create_release',
+        policy: ShipPolicySchema.parse({ mode: 'merge_and_release', releaseBump: 'patch' }),
+      }),
+      makeMockWorktreeManager(),
+      new AbortController().signal,
+    );
+
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.error).toContain('after collision retry');
+    expect(outcome.error).toContain('v1.2.5');
+  });
+});

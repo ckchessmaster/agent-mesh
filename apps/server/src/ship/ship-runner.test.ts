@@ -3053,3 +3053,179 @@ describe('ShipRunner durable state machine', () => {
     await app.close();
   });
 });
+
+describe('ShipRunner per-repo release serialization', () => {
+  async function createRepoReleasingSession(
+    h: HarnessContext,
+    title: string,
+    branch: string,
+  ): Promise<{ sessionId: string; runId: string }> {
+    const { session } = await h.orchestrator.createSession({
+      repoId: h.repoId,
+      title,
+      branchName: branch,
+      worktreePath: `/worktrees/${branch}`,
+    });
+    const run = await h.shipStore.create({
+      sessionId: session.id,
+      branchName: branch,
+      status: 'releasing',
+    });
+    return { sessionId: session.id, runId: run.id };
+  }
+
+  it('keeps a second same-repo releasing run waiting behind a tagged leader without dispatching create_release', async () => {
+    const h = await createTestHarness();
+    const leader = await createRepoReleasingSession(h, 'Leader task', 'agentmesh/leader');
+    const leaderRun = await h.shipStore.update(leader.runId, { releaseTag: 'v1.2.4' });
+    expect(leaderRun?.releaseTag).toBe('v1.2.4');
+
+    const follower = await createRepoReleasingSession(h, 'Follower task', 'agentmesh/follower');
+    const followerRun = await h.shipStore.getById(follower.runId);
+    expect(followerRun).not.toBeNull();
+
+    const result = await h.shipRunner.tickRun(followerRun!);
+    expect(result.status).toBe('releasing');
+    expect(result.releaseTag).toBeNull();
+    expect(result.pipelineDetails?.releaseWorkflowStatus).toBe('waiting_for_release');
+    expect(result.pipelineDetails?.releaseQueuedBehindRunId).toBe(leader.runId);
+    expect(result.pipelineDetails?.releaseQueuedBehindTag).toBe('v1.2.4');
+
+    // No create_release may be dispatched while the leader holds the repo lock
+    const releaseActions = h.shipActions.filter((a) => a.action === 'create_release');
+    expect(releaseActions).toHaveLength(0);
+
+    const messages1 = await h.sessionStore.listMessages(follower.sessionId);
+    const waitingMsgs = messages1.filter((m) => m.content.includes('Waiting for release'));
+    expect(waitingMsgs).toHaveLength(1);
+    expect(waitingMsgs[0]?.content).toContain('v1.2.4');
+
+    // A second tick must not re-post the waiting chat message (poll-loop spam guard)
+    const secondTick = await h.shipRunner.tickRun((await h.shipStore.getById(follower.runId))!);
+    expect(secondTick.pipelineDetails?.releaseWorkflowStatus).toBe('waiting_for_release');
+    const messages2 = await h.sessionStore.listMessages(follower.sessionId);
+    expect(messages2.filter((m) => m.content.includes('Waiting for release'))).toHaveLength(1);
+  });
+
+  it('elects the earliest untagged releasing run as leader, coalesces followers, and completes them with the leader tag', async () => {
+    const h = await createTestHarness();
+    const leader = await createRepoReleasingSession(h, 'Leader task', 'agentmesh/leader');
+    // Ensure deterministic (createdAt, id) ordering: leader created strictly earlier.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const follower = await createRepoReleasingSession(h, 'Follower task', 'agentmesh/follower');
+
+    const leaderRun = await h.shipStore.getById(leader.runId);
+    const result = await h.shipRunner.tickRun(leaderRun!);
+
+    // Leader dispatched create_release and is watching the pipeline
+    expect(result.releaseTag).toBe('v1.2.4');
+    expect(result.status).toBe('releasing');
+    expect(result.pipelineDetails?.releaseWorkflowStatus).toBe('discovering');
+    expect(result.pipelineDetails?.releaseCoalescedFromRunIds).toEqual([follower.runId]);
+
+    const releaseActions = h.shipActions.filter((a) => a.action === 'create_release');
+    expect(releaseActions).toHaveLength(1);
+    expect(releaseActions[0]?.sessionId).toBe(leader.sessionId);
+
+    // Follower was marked coalesced into the leader and notified exactly once
+    const markedFollower = await h.shipStore.getById(follower.runId);
+    expect(markedFollower?.status).toBe('releasing');
+    expect(markedFollower?.pipelineDetails?.releaseCoalescedIntoRunId).toBe(leader.runId);
+    const followerMsgs = await h.sessionStore.listMessages(follower.sessionId);
+    expect(
+      followerMsgs.filter((m) => m.content.includes('release being cut now')),
+    ).toHaveLength(1);
+
+    // A follower tick while the leader is in-flight waits silently (no dispatch, no spam)
+    const followerTick = await h.shipRunner.tickRun(markedFollower!);
+    expect(followerTick.status).toBe('releasing');
+    const releaseActionsAfterTick = h.shipActions.filter((a) => a.action === 'create_release');
+    expect(releaseActionsAfterTick).toHaveLength(1);
+
+    // Leader pipeline succeeds -> leader and coalesced follower both complete with the tag
+    const finalizedLeader = await h.shipRunner.tickRun(
+      (await h.shipStore.getById(leader.runId))!,
+    );
+    expect(finalizedLeader.status).toBe('completed');
+    expect(finalizedLeader.releaseTag).toBe('v1.2.4');
+
+    const completedFollower = await h.shipStore.getById(follower.runId);
+    expect(completedFollower?.status).toBe('completed');
+    expect(completedFollower?.releaseTag).toBe('v1.2.4');
+    expect(completedFollower?.pipelineDetails?.releasePublished).toBe(true);
+
+    const followerSession = await h.sessionStore.getById(follower.sessionId);
+    expect(followerSession?.status).toBe('idle');
+    expect(followerSession?.phase).toBe('qa');
+    const completionMsgs = await h.sessionStore.listMessages(follower.sessionId);
+    expect(completionMsgs.some((m) => m.content.includes('v1.2.4'))).toBe(true);
+  });
+
+  it('unblocks waiting followers when the leader fails and lets them cut their own follow-up release', async () => {
+    const h = await createTestHarness();
+    const leader = await createRepoReleasingSession(h, 'Leader task', 'agentmesh/leader');
+    await h.shipStore.update(leader.runId, { releaseTag: 'v1.2.4' });
+
+    const follower = await createRepoReleasingSession(h, 'Follower task', 'agentmesh/follower');
+    const waitingResult = await h.shipRunner.tickRun((await h.shipStore.getById(follower.runId))!);
+    expect(waitingResult.pipelineDetails?.releaseWorkflowStatus).toBe('waiting_for_release');
+
+    // Leader release pipeline fails
+    h.githubMock.getReleaseWorkflowStatus.mockResolvedValue({ status: 'failure', runs: [] });
+    const failedLeader = await h.shipRunner.tickRun(
+      (await h.shipStore.getById(leader.runId))!,
+    );
+    expect(failedLeader.status).toBe('failed');
+
+    // Follower is NOT failed; its wait pointers are cleared on the failure sweep
+    const unblocked = await h.shipStore.getById(follower.runId);
+    expect(unblocked?.status).toBe('releasing');
+    expect(unblocked?.pipelineDetails?.releaseQueuedBehindRunId).toBeNull();
+    expect(unblocked?.pipelineDetails?.releaseQueuedBehindTag).toBeNull();
+    expect(unblocked?.pipelineDetails?.releaseWorkflowStatus).not.toBe(
+      'waiting_for_release',
+    );
+
+    // Next tick the follower re-elects itself as leader and cuts the follow-up release
+    const followUp = await h.shipRunner.tickRun(unblocked!);
+    expect(followUp.status).toBe('releasing');
+    expect(followUp.releaseTag).toBe('v1.2.4');
+    const releaseActions = h.shipActions.filter((a) => a.action === 'create_release');
+    expect(releaseActions).toHaveLength(1);
+    expect(releaseActions[0]?.sessionId).toBe(follower.sessionId);
+  });
+
+  it('does not block releases across different repositories', async () => {
+    const h = await createTestHarness();
+    const otherRepo = await h.repoStore.create({
+      name: 'Other Repo',
+      slug: 'other-repo',
+      cloneUrl: 'https://github.com/ckingdon/other-repo.git',
+      defaultBranch: 'main',
+      githubPat: 'ghp_other_repo_pat',
+    });
+    const { session: otherSession } = await h.orchestrator.createSession({
+      repoId: otherRepo.id,
+      title: 'Other repo task',
+      branchName: 'agentmesh/other',
+      worktreePath: '/worktrees/other',
+    });
+    const otherRun = await h.shipStore.create({
+      sessionId: otherSession.id,
+      branchName: 'agentmesh/other',
+      status: 'releasing',
+    });
+    await h.shipStore.update(otherRun.id, { releaseTag: 'v9.9.9' });
+
+    const own = await createRepoReleasingSession(h, 'Own repo task', 'agentmesh/own');
+    const result = await h.shipRunner.tickRun((await h.shipStore.getById(own.runId))!);
+
+    // No same-repo competitor exists, so this run leads immediately despite the
+    // tagged releasing run on a different repo.
+    expect(result.releaseTag).toBe('v1.2.4');
+    expect(result.pipelineDetails?.releaseWorkflowStatus).toBe('discovering');
+    const releaseActions = h.shipActions.filter((a) => a.action === 'create_release');
+    expect(releaseActions).toHaveLength(1);
+    expect(releaseActions[0]?.sessionId).toBe(own.sessionId);
+  });
+});

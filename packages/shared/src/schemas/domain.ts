@@ -365,6 +365,7 @@ export const ShipReleaseWorkflowStateSchema = z.enum([
   'running',
   'passing',
   'failing',
+  'waiting_for_release',
 ]);
 export type ShipReleaseWorkflowState = z.infer<typeof ShipReleaseWorkflowStateSchema>;
 
@@ -391,6 +392,14 @@ export const ShipPipelineDetailsSchema = z.object({
   releaseRerunRequestedAt: z.string().nullable().optional(),
   /** True when the user explicitly skipped release after PR merge (merged-only completion). */
   releaseSkipped: z.boolean().optional(),
+  /** Ship run currently holding the per-repo release lock while this run waits. */
+  releaseQueuedBehindRunId: z.string().nullable().optional(),
+  /** Tag of the release this run is waiting on (null while the leader has not tagged yet). */
+  releaseQueuedBehindTag: z.string().nullable().optional(),
+  /** Leader ship run whose upcoming release will coalesce this run's merged changes. */
+  releaseCoalescedIntoRunId: z.string().nullable().optional(),
+  /** Followers coalesced into the leader's upcoming release (recorded on the leader run). */
+  releaseCoalescedFromRunIds: z.array(z.string()).optional(),
   branchUpdateAttempts: z.number().int().min(0).optional(),
   branchUpdatedFromSha: z.string().nullable().optional(),
   branchUpdatedAt: z.string().nullable().optional(),

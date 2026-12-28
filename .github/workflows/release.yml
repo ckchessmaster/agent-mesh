@@ -15,6 +15,12 @@ permissions:
   contents: write
   packages: write
 
+# Serialize concurrent release runs so back-to-back tags never build in parallel
+# (an older, slower run could otherwise clobber `:latest` or the "Latest" badge).
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   publish-containers-and-helm:
     name: Build & Push Container Images & Helm Chart to GHCR
@@ -32,6 +38,21 @@ jobs:
           echo "VERSION=${VERSION}" >> $GITHUB_OUTPUT
           OWNER_LC=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           echo "OWNER_LC=${OWNER_LC}" >> $GITHUB_OUTPUT
+
+      - name: Determine if this tag is the newest release
+        id: latest_check
+        run: |
+          # Compare the current tag against every existing stable semver tag on the
+          # remote (prereleases ignored). `:latest` is only moved forward, never back.
+          git fetch --tags --force --quiet origin 2>/dev/null || true
+          HIGHEST_STABLE=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' | grep -Ev -- '-' | sort -V | tail -n 1)
+          VERSION="${{ steps.version.outputs.VERSION }}"
+          if [ -z "$HIGHEST_STABLE" ] || [ "$(printf '%s\n%s\n' "${HIGHEST_STABLE#v}" "$VERSION" | sort -V | tail -n 1)" = "$VERSION" ]; then
+            echo "is_latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_latest=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Tag ${{ steps.version.outputs.TAG }} is older than $HIGHEST_STABLE; skipping :latest image tags and the Latest release badge."
+          fi
 
       - name: Configure Docker Hub mirror
         run: |
@@ -76,7 +97,7 @@ jobs:
           push: true
           tags: |
             ghcr.io/${{ steps.version.outputs.OWNER_LC }}/agent-mesh-server:${{ steps.version.outputs.VERSION }}
-            ghcr.io/${{ steps.version.outputs.OWNER_LC }}/agent-mesh-server:latest
+            ${{ steps.latest_check.outputs.is_latest == 'true' && format('ghcr.io/{0}/agent-mesh-server:latest', steps.version.outputs.OWNER_LC) || '' }}
 
       - name: Build & Push Web Image
         uses: docker/build-push-action@v6
@@ -89,7 +110,7 @@ jobs:
             APP_VERSION=${{ steps.version.outputs.VERSION }}
           tags: |
             ghcr.io/${{ steps.version.outputs.OWNER_LC }}/agent-mesh-web:${{ steps.version.outputs.VERSION }}
-            ghcr.io/${{ steps.version.outputs.OWNER_LC }}/agent-mesh-web:latest
+            ${{ steps.latest_check.outputs.is_latest == 'true' && format('ghcr.io/{0}/agent-mesh-web:latest', steps.version.outputs.OWNER_LC) || '' }}
 
       - name: Build & Push Runner Image
         uses: docker/build-push-action@v6
@@ -102,7 +123,7 @@ jobs:
             RUNNER_VERSION=${{ steps.version.outputs.VERSION }}
           tags: |
             ghcr.io/${{ steps.version.outputs.OWNER_LC }}/agent-mesh-runner:${{ steps.version.outputs.VERSION }}
-            ghcr.io/${{ steps.version.outputs.OWNER_LC }}/agent-mesh-runner:latest
+            ${{ steps.latest_check.outputs.is_latest == 'true' && format('ghcr.io/{0}/agent-mesh-runner:latest', steps.version.outputs.OWNER_LC) || '' }}
 
       - name: Setup Helm
         uses: azure/setup-helm@v4
@@ -188,6 +209,24 @@ jobs:
           RAW_TAG="${{ github.event.inputs.tag || github.ref_name }}"
           echo "TAG=${RAW_TAG}" >> $GITHUB_OUTPUT
 
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine if this tag is the newest release
+        id: latest_check
+        run: |
+          git fetch --tags --force --quiet origin 2>/dev/null || true
+          HIGHEST_STABLE=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' | grep -Ev -- '-' | sort -V | tail -n 1)
+          VERSION="${{ steps.version.outputs.TAG }}"
+          VERSION="${VERSION#v}"
+          if [ -z "$HIGHEST_STABLE" ] || [ "$(printf '%s\n%s\n' "${HIGHEST_STABLE#v}" "$VERSION" | sort -V | tail -n 1)" = "$VERSION" ]; then
+            echo "is_latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_latest=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download Windows Runner Artifact
         uses: actions/download-artifact@v4
         with:
@@ -200,6 +239,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.version.outputs.TAG }}
         run: |
+          # Never move GitHub's "Latest" badge backward when publishing an older tag
+          # (backports, re-runs, or out-of-order releases).
+          if [ "${{ steps.latest_check.outputs.is_latest }}" = "true" ]; then
+            LATEST_FLAG=""
+          else
+            LATEST_FLAG="--latest=false"
+            echo "::notice::Tag $TAG is not the newest release; publishing without the Latest badge."
+          fi
           DRAFT_STATE=$(gh release view "$TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft' 2>/dev/null || echo "missing")
           if [ "$DRAFT_STATE" = "missing" ]; then
             echo "Creating draft release $TAG so assets can be attached before publishing..."
@@ -213,7 +260,8 @@ jobs:
               release-assets/agentmesh-runner-win32-x64.exe \
               release-assets/agentmesh-runner-win32-x64.exe.sha256 \
               --clobber
-            gh release edit "$TAG" --repo "$GH_REPO" --draft=false
+            # shellcheck disable=SC2086
+            gh release edit "$TAG" --repo "$GH_REPO" --draft=false $LATEST_FLAG
           elif [ "$DRAFT_STATE" = "true" ]; then
             echo "Uploading assets to existing draft release $TAG and publishing..."
             gh release upload "$TAG" \
@@ -221,7 +269,8 @@ jobs:
               release-assets/agentmesh-runner-win32-x64.exe \
               release-assets/agentmesh-runner-win32-x64.exe.sha256 \
               --clobber
-            gh release edit "$TAG" --repo "$GH_REPO" --draft=false
+            # shellcheck disable=SC2086
+            gh release edit "$TAG" --repo "$GH_REPO" --draft=false $LATEST_FLAG
           else
             IS_IMMUTABLE=$(gh api "repos/${GH_REPO}/releases/tags/${TAG}" --jq '.immutable' 2>/dev/null || echo "false")
             if [ "$IS_IMMUTABLE" = "true" ]; then

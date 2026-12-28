@@ -247,6 +247,25 @@ export function summarizeShipStage(run: ShipRunDto): ShipStageSummary {
       const runs = run.pipelineDetails?.releaseWorkflowRuns ?? [];
       const allJobs = runs.flatMap((r) => r.jobs ?? []);
       if (!run.releaseTag) {
+        if (run.pipelineDetails?.releaseCoalescedIntoRunId) {
+          return {
+            badge: 'Queued',
+            summary: 'Coalesced into release',
+            detail: run.pipelineDetails?.releaseQueuedBehindTag ?? null,
+            tone: 'indigo',
+            spinning: true,
+          };
+        }
+        if (run.pipelineDetails?.releaseWorkflowStatus === 'waiting_for_release') {
+          const behindTag = run.pipelineDetails?.releaseQueuedBehindTag;
+          return {
+            badge: 'Queued',
+            summary: behindTag ? `Waiting for ${behindTag}` : 'Waiting for active release',
+            detail: 'Will coalesce after it finishes',
+            tone: 'indigo',
+            spinning: true,
+          };
+        }
         return {
           badge: 'Tagging',
           summary: 'Tagging release…',

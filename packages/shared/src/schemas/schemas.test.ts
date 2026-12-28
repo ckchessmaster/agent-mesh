@@ -2841,3 +2841,35 @@ describe('RunnerTargetSchema and runner-target helpers', () => {
     expect(() => CreateSessionInputSchema.parse({ preferredRunner: 'runner:' })).toThrow();
   });
 });
+
+describe('ShipPipelineDetails queue/coalesce metadata', () => {
+  it('validates waiting_for_release state and per-repo release queue pointers', () => {
+    const details = ShipPipelineDetailsSchema.parse({
+      releaseWorkflowStatus: 'waiting_for_release',
+      releaseQueuedBehindRunId: 'run-leader',
+      releaseQueuedBehindTag: 'v1.9.0',
+      releaseCoalescedIntoRunId: 'run-other',
+      releaseCoalescedFromRunIds: ['run-a', 'run-b'],
+    });
+
+    expect(details.releaseWorkflowStatus).toBe('waiting_for_release');
+    expect(details.releaseQueuedBehindRunId).toBe('run-leader');
+    expect(details.releaseQueuedBehindTag).toBe('v1.9.0');
+    expect(details.releaseCoalescedIntoRunId).toBe('run-other');
+    expect(details.releaseCoalescedFromRunIds).toEqual(['run-a', 'run-b']);
+  });
+
+  it('accepts null queue pointers and defaults them when omitted', () => {
+    const withNulls = ShipPipelineDetailsSchema.parse({
+      releaseQueuedBehindRunId: null,
+      releaseQueuedBehindTag: null,
+      releaseCoalescedIntoRunId: null,
+    });
+    expect(withNulls.releaseQueuedBehindRunId).toBeNull();
+    expect(withNulls.releaseCoalescedFromRunIds).toBeUndefined();
+
+    const minimal = ShipPipelineDetailsSchema.parse({});
+    expect(minimal.releaseQueuedBehindRunId).toBeUndefined();
+    expect(minimal.releaseCoalescedFromRunIds).toBeUndefined();
+  });
+});

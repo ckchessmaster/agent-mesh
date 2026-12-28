@@ -589,9 +589,9 @@ async function handleCutRelease(ctx: ActionContext): Promise<ShipActionOutcome> 
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
 
-  const latestTag = findLatestSemverTag(tags, tagPrefix);
-  const previousTag = latestTag ?? `${tagPrefix}0.0.0`;
-  const nextTag = req.releaseVersion?.trim() || bumpSemverTag(latestTag, bump, tagPrefix);
+  let latestTag = findLatestSemverTag(tags, tagPrefix);
+  let previousTag = latestTag ?? `${tagPrefix}0.0.0`;
+  let nextTag = req.releaseVersion?.trim() || bumpSemverTag(latestTag, bump, tagPrefix);
 
   // 3. Resolve target commit SHA on origin/<targetBranch> (fallback HEAD)
   let targetCommitish = '';
@@ -683,12 +683,153 @@ async function handleCutRelease(ctx: ActionContext): Promise<ShipActionOutcome> 
     },
   );
   if (pushTagRes.exitCode !== 0) {
-    return {
-      exitCode: pushTagRes.exitCode,
-      stdout: pushTagRes.stdout,
-      stderr: pushTagRes.stderr,
-      error: `Failed to push tag ${nextTag}: ${pushTagRes.stderr.trim() || pushTagRes.stdout.trim()}`,
-    };
+    // Tag-collision retry: a concurrent release may have claimed the same computed
+    // semver tag between our fetch and push. When the tag was not explicitly pinned
+    // (and we are not force-replacing an existing tag), re-fetch origin, recompute
+    // the next tag from the freshest tag list, re-tag, and retry the push once.
+    const pushErrText = `${pushTagRes.stderr}\n${pushTagRes.stdout}`;
+    const isTagCollision =
+      /already exists|fetch first|non-fast-forward|rejected/i.test(pushErrText);
+    const canRetryBump =
+      req.replaceExistingTag !== true &&
+      !req.releaseVersion?.trim() &&
+      isTagCollision;
+
+    if (!canRetryBump) {
+      return {
+        exitCode: pushTagRes.exitCode,
+        stdout: pushTagRes.stdout,
+        stderr: pushTagRes.stderr,
+        error: `Failed to push tag ${nextTag}: ${pushTagRes.stderr.trim() || pushTagRes.stdout.trim()}`,
+      };
+    }
+
+    const refetchRes = await execCommand(
+      'git',
+      ['-C', worktreePath, 'fetch', 'origin', targetBranch, '--tags'],
+      {
+        cwd: worktreePath,
+        env: gitEnv,
+        timeoutMs,
+        signal,
+      },
+    );
+    if (refetchRes.exitCode !== 0) {
+      return {
+        exitCode: refetchRes.exitCode,
+        stdout: refetchRes.stdout,
+        stderr: refetchRes.stderr,
+        error: `Tag ${nextTag} collision; refetch failed: ${refetchRes.stderr.trim() || refetchRes.stdout.trim()}`,
+      };
+    }
+
+    const retryTagListRes = await execCommand(
+      'git',
+      ['-C', worktreePath, 'tag', '--list', `${tagPrefix}*.*.*`],
+      {
+        cwd: worktreePath,
+        env: gitEnv,
+        timeoutMs,
+        signal,
+      },
+    );
+    if (retryTagListRes.exitCode !== 0) {
+      return {
+        exitCode: retryTagListRes.exitCode,
+        stdout: retryTagListRes.stdout,
+        stderr: retryTagListRes.stderr,
+        error: `Tag ${nextTag} collision; failed to re-list git tags: ${retryTagListRes.stderr.trim()}`,
+      };
+    }
+
+    const retryTags = retryTagListRes.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    const retryLatestTag = findLatestSemverTag(retryTags, tagPrefix);
+    const retryNextTag = bumpSemverTag(retryLatestTag, bump, tagPrefix);
+    if (retryNextTag === nextTag) {
+      return {
+        exitCode: pushTagRes.exitCode,
+        stdout: pushTagRes.stdout,
+        stderr: pushTagRes.stderr,
+        error: `Failed to push tag ${nextTag}: ${pushTagRes.stderr.trim() || pushTagRes.stdout.trim()}`,
+      };
+    }
+
+    // Resolve the freshest origin/<targetBranch> SHA for the re-tagged release.
+    let retryCommitish = '';
+    for (const ref of [`origin/${targetBranch}`, 'FETCH_HEAD']) {
+      const revRes = await execCommand('git', ['-C', worktreePath, 'rev-parse', ref], {
+        cwd: worktreePath,
+        env: gitEnv,
+        timeoutMs,
+        signal,
+      });
+      if (revRes.exitCode === 0 && revRes.stdout.trim()) {
+        retryCommitish = revRes.stdout.trim();
+        break;
+      }
+    }
+    if (!retryCommitish) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `Tag ${nextTag} collision; unable to resolve commit SHA for origin/${targetBranch} after refetch`,
+        error: `Tag ${nextTag} collision; unable to resolve commit SHA for origin/${targetBranch} after refetch`,
+      };
+    }
+
+    // Drop the stale local tag from the failed attempt, then re-tag and push once.
+    await execCommand('git', ['-C', worktreePath, 'tag', '-d', nextTag], {
+      cwd: worktreePath,
+      env: gitEnv,
+      timeoutMs,
+      signal,
+    });
+
+    const createRetryTagRes = await execCommand(
+      'git',
+      ['-C', worktreePath, 'tag', '-a', retryNextTag, retryCommitish, '-m', tagMessage],
+      {
+        cwd: worktreePath,
+        env: gitEnv,
+        timeoutMs,
+        signal,
+      },
+    );
+    if (createRetryTagRes.exitCode !== 0) {
+      return {
+        exitCode: createRetryTagRes.exitCode,
+        stdout: createRetryTagRes.stdout,
+        stderr: createRetryTagRes.stderr,
+        error: `Failed to create annotated tag ${retryNextTag} after collision: ${createRetryTagRes.stderr.trim() || createRetryTagRes.stdout.trim()}`,
+      };
+    }
+
+    const retryPushRes = await execCommand(
+      'git',
+      ['-C', worktreePath, 'push', 'origin', `refs/tags/${retryNextTag}`],
+      {
+        cwd: worktreePath,
+        env: gitEnv,
+        timeoutMs,
+        signal,
+      },
+    );
+    if (retryPushRes.exitCode !== 0) {
+      return {
+        exitCode: retryPushRes.exitCode,
+        stdout: retryPushRes.stdout,
+        stderr: retryPushRes.stderr,
+        error: `Failed to push tag ${retryNextTag} after collision retry: ${retryPushRes.stderr.trim() || retryPushRes.stdout.trim()}`,
+      };
+    }
+
+    latestTag = retryLatestTag;
+    previousTag = retryLatestTag ?? `${tagPrefix}0.0.0`;
+    nextTag = retryNextTag;
+    targetCommitish = retryCommitish;
   }
 
   // Server-side ShipRunner handles waiting for tag-triggered release workflows and
