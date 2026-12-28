@@ -5,6 +5,7 @@ import {
   ProjectContextSelectionSchema,
   RoutingTierInputSchema,
   RunnerLabelSchema,
+  RunnerTargetSchema,
   SessionModeSchema,
   SessionPhaseSchema,
   SessionStatusSchema,
@@ -46,6 +47,8 @@ const CreateSessionBodySchema = z.object({
   computerUse: z.boolean().optional(),
   memoryEnabled: z.boolean().optional(),
   requiredLabels: z.array(RunnerLabelSchema).max(32).nullable().optional(),
+  /** Omit to inherit the project default; `null` explicitly forces Auto. */
+  preferredRunner: RunnerTargetSchema.nullable().optional(),
   shipPolicy: ShipPolicySchema.partial().nullable().optional(),
   projectContextSelection: ProjectContextSelectionSchema.partial().nullable().optional(),
   initialMessage: z.string().min(1).optional(),
@@ -68,6 +71,7 @@ const PatchSessionBodySchema = z.object({
   computerUse: z.boolean().optional(),
   memoryEnabled: z.boolean().optional(),
   requiredLabels: z.array(RunnerLabelSchema).max(32).nullable().optional(),
+  preferredRunner: RunnerTargetSchema.nullable().optional(),
   shipPolicy: ShipPolicySchema.partial().nullable().optional(),
   projectContextSelection: ProjectContextSelectionSchema.partial().nullable().optional(),
 });
@@ -159,6 +163,11 @@ export interface SessionRoutesDeps {
       runnerId?: string;
       reason?: string;
     };
+    /**
+     * Drops the hub's in-memory worktree pin so a changed runner target is not
+     * shadowed by the runner that held the previous target's worktree.
+     */
+    clearSessionRunner?: (sessionId: string) => void;
   };
 }
 
@@ -244,9 +253,26 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
           .send({ error: 'not_found', message: `Repository "${parsed.repoId}" not found` });
       }
     }
+    // Capture the prior target so we can drop the hub's worktree pin when it
+    // changes; otherwise diff/ship/branch stay stuck on the old runner.
+    let hadPreferredRunner = false;
+    let previousPreferredRunner: string | null = null;
+    if (parsed.preferredRunner !== undefined) {
+      const existing = await deps.sessionStore.getById(request.params.id);
+      hadPreferredRunner = existing !== null;
+      previousPreferredRunner = existing?.preferredRunner ?? null;
+    }
+
     const session = await deps.sessionStore.update(request.params.id, parsed);
     if (!session) {
       return reply.code(404).send({ error: 'not_found', message: 'Session not found' });
+    }
+    if (
+      hadPreferredRunner &&
+      deps.runnerHub?.clearSessionRunner &&
+      previousPreferredRunner !== (session.preferredRunner ?? null)
+    ) {
+      deps.runnerHub.clearSessionRunner(session.id);
     }
     // Archiving a session tears down its persistent automation browser.
     if (parsed.archivedAt) {

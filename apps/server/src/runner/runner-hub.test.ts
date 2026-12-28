@@ -3324,3 +3324,458 @@ describe('RunnerHub heartbeat capability refresh and missing_harness diagnostics
     expect(listSpy).not.toHaveBeenCalled();
   });
 });
+
+describe('RunnerHub explicit runner targeting (role:pooled and runner:<id> hard pins)', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+  });
+
+  async function startTargetingHub() {
+    const config = loadConfig({
+      NODE_ENV: 'test',
+      STATIC_API_KEY: 'web-admin-key',
+      RUNNER_SHARED_SECRET: 'legacy-shared-secret',
+      MASTER_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
+    });
+    const app = await buildApp({
+      config,
+      openRouterPoller: new OpenRouterBalancePoller({ fetchFn: async () => new Response('{}') }),
+      startShipPoller: false,
+      logger: false,
+    });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const addr = app.server.address() as AddressInfo;
+    cleanups.push(() => app.close());
+    return { app, wsUrl: `ws://127.0.0.1:${addr.port}/ws/runner` };
+  }
+
+  it('hard-pins dispatchTurn to runner:<id>, bypassing the dedicated gate and never falling back', async () => {
+    const { app, wsUrl } = await startTargetingHub();
+
+    const pooledHigh = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'pooled-high',
+      role: 'pooled',
+      priority: 900,
+      diskFreeMb: 50_000,
+    });
+    const desktop = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'chris-desktop',
+      role: 'local',
+      labels: ['godot', 'windows'],
+      priority: 10,
+      dedicated: true,
+      diskFreeMb: 50_000,
+    });
+    cleanups.push(() => pooledHigh.close(), () => desktop.close());
+    await vi.waitFor(() => {
+      expect(app.ctx.runnerHub.listRunners()).toHaveLength(2);
+    });
+
+    // Auto routing skips the dedicated desktop even though it is connected.
+    const auto = await app.ctx.runnerHub.dispatchTurn(makeDispatchInput({ useWorktrees: false }));
+    expect(auto.finalText).toBe('ok from pooled-high');
+
+    // An explicit pin overrides the dedicated (label-only) gate and hard-pins.
+    const pinned = await app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ useWorktrees: false }),
+      { preferredRunner: 'runner:chris-desktop' },
+    );
+    expect(pinned.finalText).toBe('ok from chris-desktop');
+    // pooled-high still only has the Auto turn; it never received pinned work.
+    expect(pooledHigh.received.filter((m) => m.type === 'dispatch_turn')).toHaveLength(1);
+
+    // An offline pin fails fast with target_unavailable naming the runner —
+    // no silent fallback to the healthy pooled runner.
+    await expect(
+      app.ctx.runnerHub.dispatchTurn(
+        makeDispatchInput({ useWorktrees: false }),
+        { preferredRunner: 'runner:ghost-desktop' },
+      ),
+    ).rejects.toMatchObject({
+      name: 'RunnerUnavailableError',
+      reason: 'target_unavailable',
+      message: 'Targeted runner "ghost-desktop" is offline',
+    });
+    expect(pooledHigh.received.filter((m) => m.type === 'dispatch_turn')).toHaveLength(1);
+  });
+
+  it('reports exact target_unavailable diagnostics for Strata-only, label, harness, and disk mismatches', async () => {
+    const { app, wsUrl } = await startTargetingHub();
+
+    const strataOnly = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'strata-box',
+      agentExecution: false,
+      diskFreeMb: 50_000,
+    });
+    const noLabels = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'plain-box',
+      labels: ['linux'],
+      diskFreeMb: 50_000,
+    });
+    const codexOnly = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'codex-box',
+      capabilities: [{ harness: 'codex', available: true }],
+      diskFreeMb: 50_000,
+    });
+    const lowDisk = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'low-disk-box',
+      diskFreeMb: 100,
+    });
+    cleanups.push(
+      () => strataOnly.close(),
+      () => noLabels.close(),
+      () => codexOnly.close(),
+      () => lowDisk.close(),
+    );
+    await vi.waitFor(() => {
+      expect(app.ctx.runnerHub.listRunners()).toHaveLength(4);
+    });
+
+    const expectTargetError = (
+      preferredRunner: string,
+      input: Record<string, unknown>,
+      message: string,
+    ) =>
+      expect(
+        app.ctx.runnerHub.dispatchTurn(makeDispatchInput(input), { preferredRunner }),
+      ).rejects.toMatchObject({
+        name: 'RunnerUnavailableError',
+        reason: 'target_unavailable',
+        message,
+      });
+
+    await expectTargetError(
+      'runner:strata-box',
+      { useWorktrees: false },
+      'Targeted runner "strata-box" is Strata-only (agent execution disabled)',
+    );
+    await expectTargetError(
+      'runner:plain-box',
+      { useWorktrees: false, requiredLabels: ['godot', 'windows'] },
+      'Targeted runner "plain-box" is missing required labels [godot, windows]',
+    );
+    await expectTargetError(
+      'runner:codex-box',
+      { useWorktrees: false },
+      'Targeted runner "codex-box" does not support harness "claude" — available: [codex]',
+    );
+    await expectTargetError(
+      'runner:low-disk-box',
+      {},
+      'Targeted runner "low-disk-box" has insufficient free disk space (needs 2048 MB)',
+    );
+  });
+
+  it('queues on the targeted runner when it is at capacity and releases to the waiter', async () => {
+    const { app, wsUrl } = await startTargetingHub();
+
+    const busy = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'busy-box',
+      maxConcurrentTurns: 1,
+      diskFreeMb: 50_000,
+    });
+    const idleOther = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'idle-other',
+      priority: 900,
+      diskFreeMb: 50_000,
+    });
+    cleanups.push(() => busy.close(), () => idleOther.close());
+    await vi.waitFor(() => {
+      expect(app.ctx.runnerHub.listRunners()).toHaveLength(2);
+    });
+
+    const lease1 = await app.ctx.runnerHub.acquireRunnerSlot({
+      sessionId: 'sess-cap-1',
+      turnId: 'turn-cap-1',
+      preferredRunner: 'runner:busy-box',
+    });
+    expect(lease1.runnerId).toBe('busy-box');
+
+    // busy-box is saturated: the target queues instead of spilling to idle-other.
+    const queuedNotices: number[] = [];
+    const wait2 = app.ctx.runnerHub
+      .acquireRunnerSlot({
+        sessionId: 'sess-cap-2',
+        turnId: 'turn-cap-2',
+        preferredRunner: 'runner:busy-box',
+        onQueued: (info) => queuedNotices.push(info.position),
+      })
+      .then((lease) => lease.runnerId);
+
+    await vi.waitFor(() => {
+      expect(queuedNotices).toEqual([1]);
+    });
+    expect(app.ctx.runnerHub.listRunners().find((r) => r.runnerId === 'idle-other')).toMatchObject({
+      queuedTurns: 0,
+    });
+
+    lease1.release();
+    await expect(wait2).resolves.toBe('busy-box');
+  });
+
+  it('fails fast with a pool-scoped target_unavailable when no pooled runner is online', async () => {
+    const { app, wsUrl } = await startTargetingHub();
+
+    const localOnly = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'local-box',
+      role: 'local',
+      priority: 900,
+      diskFreeMb: 50_000,
+    });
+    cleanups.push(() => localOnly.close());
+    await vi.waitFor(() => {
+      expect(app.ctx.runnerHub.listRunners()).toHaveLength(1);
+    });
+
+    // role:pooled never falls back to a healthy local runner.
+    await expect(
+      app.ctx.runnerHub.dispatchTurn(makeDispatchInput({ useWorktrees: false }), {
+        preferredRunner: 'role:pooled',
+      }),
+    ).rejects.toMatchObject({
+      name: 'RunnerUnavailableError',
+      reason: 'target_unavailable',
+      message: 'No online pooled runner available',
+    });
+    expect(localOnly.received.filter((m) => m.type === 'dispatch_turn')).toHaveLength(0);
+  });
+
+  it('routes role:pooled to pooled runners only and reuses the pooled soft pin', async () => {
+    const { app, wsUrl } = await startTargetingHub();
+
+    const pooledA = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'pooled-a',
+      role: 'pooled',
+      priority: 100,
+      diskFreeMb: 50_000,
+    });
+    const pooledB = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'pooled-b',
+      role: 'pooled',
+      priority: 50,
+      diskFreeMb: 50_000,
+    });
+    const localBox = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'local-preferred',
+      role: 'local',
+      priority: 1000,
+      diskFreeMb: 50_000,
+    });
+    cleanups.push(() => pooledA.close(), () => pooledB.close(), () => localBox.close());
+    await vi.waitFor(() => {
+      expect(app.ctx.runnerHub.listRunners()).toHaveLength(3);
+    });
+
+    // The local runner has the highest priority but role:pooled excludes it.
+    const first = await app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ sessionId: 'sess-role-pin', useWorktrees: false }),
+      { preferredRunner: 'role:pooled' },
+    );
+    expect(first.finalText).toBe('ok from pooled-a');
+    expect(localBox.received.filter((m) => m.type === 'dispatch_turn')).toHaveLength(0);
+
+    // The soft pin now points at pooled-a, which still satisfies role:pooled,
+    // so the next turn reuses it for worktree locality even though pooled-b exists.
+    const second = await app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ sessionId: 'sess-role-pin', useWorktrees: false }),
+      { preferredRunner: 'role:pooled' },
+    );
+    expect(second.finalText).toBe('ok from pooled-a');
+  });
+
+  it('scopes getAvailableHarnesses and hasOnlineRunner to the preferred target', async () => {
+    const { app, wsUrl } = await startTargetingHub();
+
+    const claudePooled = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'claude-pooled',
+      role: 'pooled',
+      capabilities: [{ harness: 'claude', available: true }],
+      diskFreeMb: 50_000,
+    });
+    const codexLocal = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'codex-local',
+      role: 'local',
+      priority: 900,
+      capabilities: [{ harness: 'codex', available: true }],
+      diskFreeMb: 50_000,
+    });
+    cleanups.push(() => claudePooled.close(), () => codexLocal.close());
+    await vi.waitFor(() => {
+      expect(app.ctx.runnerHub.listRunners()).toHaveLength(2);
+    });
+
+    const hub = app.ctx.runnerHub;
+    expect(hub.getAvailableHarnesses?.([], 'role:pooled')).toEqual(new Set(['claude']));
+    expect(hub.getAvailableHarnesses?.([], 'runner:codex-local')).toEqual(new Set(['codex']));
+    expect(hub.getAvailableHarnesses?.([], 'runner:nope')).toBeNull();
+    // Unscoped behavior is unchanged: both harnesses are available fleet-wide.
+    expect(hub.getAvailableHarnesses?.()).toEqual(new Set(['claude', 'codex']));
+    expect(hub.hasOnlineRunner(undefined, [], 'role:pooled')).toBe(true);
+    expect(hub.hasOnlineRunner('gemini', [], 'role:pooled')).toBe(false);
+  });
+
+  it('honors preferredRunner on diff/ship/prepareBranch RPCs and strips it from wire frames', async () => {
+    const { app, wsUrl } = await startTargetingHub();
+
+    const winBox = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'win-box',
+      role: 'local',
+      priority: 10,
+      diskFreeMb: 50_000,
+    });
+    const linuxHigh = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'linux-high',
+      role: 'pooled',
+      priority: 900,
+      diskFreeMb: 50_000,
+    });
+    // Answer prepare_branch so the RPC resolves instead of timing out.
+    winBox.ws.on('message', (raw) => {
+      const parsed = JSON.parse(raw.toString('utf8')) as { type: string; requestId: string };
+      if (parsed.type === 'prepare_branch') {
+        winBox.ws.send(
+          JSON.stringify({
+            type: 'branch_prepared_result',
+            requestId: parsed.requestId,
+            sessionId: 'sess-rpc-target',
+            branchName: 'agentmesh/sess-rpc-target-fix',
+            worktreePath: '/workspaces/sessions/sess-rpc-target',
+          }),
+        );
+      }
+    });
+    cleanups.push(() => winBox.close(), () => linuxHigh.close());
+    await vi.waitFor(() => {
+      expect(app.ctx.runnerHub.listRunners()).toHaveLength(2);
+    });
+
+    const hub = app.ctx.runnerHub;
+    const diffRes = await hub.requestDiff({
+      sessionId: 'sess-rpc-target',
+      worktreePath: '/workspaces/sessions/sess-rpc-target',
+      baseBranch: 'main',
+      preferredRunner: 'runner:win-box',
+    });
+    expect(diffRes.patch).toBe('diff from win-box');
+
+    const pushRes = await hub.requestShipAction({
+      shipRunId: 'ship-target-1',
+      sessionId: 'sess-rpc-target',
+      worktreePath: '/workspaces/sessions/sess-rpc-target',
+      repoRemoteUrl: 'https://github.com/acme/game.git',
+      branchName: 'agentmesh/sess-rpc-target',
+      baseBranch: 'main',
+      action: 'push',
+      preferredRunner: 'runner:win-box',
+    });
+    expect(JSON.parse(pushRes.stdout)).toMatchObject({ runnerId: 'win-box', action: 'push' });
+
+    const branchRes = await hub.prepareBranch(
+      {
+        sessionId: 'sess-rpc-target',
+        worktreePath: '/workspaces/sessions/sess-rpc-target',
+        repoRemoteUrl: 'https://github.com/acme/game.git',
+        baseBranch: 'agentmesh/sess-rpc-target',
+        newBranchName: 'agentmesh/sess-rpc-target-fix',
+        useWorktrees: true,
+        preferredRunner: 'runner:win-box',
+      },
+      5_000,
+    );
+    expect(branchRes.branchName).toBe('agentmesh/sess-rpc-target-fix');
+
+    // preferredRunner is a control-plane-only hint: it never reaches the wire.
+    for (const frame of [...winBox.received, ...linuxHigh.received]) {
+      expect(frame).not.toHaveProperty('preferredRunner');
+    }
+    expect(winBox.received.filter((m) => m.type === 'request_diff')).toHaveLength(1);
+    expect(winBox.received.filter((m) => m.type === 'request_ship_action')).toHaveLength(1);
+    expect(winBox.received.filter((m) => m.type === 'prepare_branch')).toHaveLength(1);
+    expect(linuxHigh.received.filter((m) => m.type === 'request_diff')).toHaveLength(0);
+
+    // An offline target on diff fails fast naming the runner.
+    await expect(
+      hub.requestDiff({
+        sessionId: 'sess-rpc-target',
+        worktreePath: '/workspaces/sessions/sess-rpc-target',
+        baseBranch: 'main',
+        preferredRunner: 'runner:ghost-box',
+      }),
+    ).rejects.toMatchObject({
+      name: 'RunnerUnavailableError',
+      reason: 'target_unavailable',
+      message: 'Targeted runner "ghost-box" is offline',
+    });
+  });
+
+  it('clearSessionRunner drops the stale soft pin and a violating pre-selected runnerId is rejected', async () => {
+    const { app, wsUrl } = await startTargetingHub();
+
+    const winBox = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'win-box-pin',
+      role: 'local',
+      priority: 10,
+      diskFreeMb: 50_000,
+    });
+    cleanups.push(() => winBox.close());
+    await vi.waitFor(() => {
+      expect(app.ctx.runnerHub.listRunners()).toHaveLength(1);
+    });
+
+    await app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ sessionId: 'sess-clear-pin', useWorktrees: false }),
+    );
+    expect(app.ctx.runnerHub.getLastRunnerForSession?.('sess-clear-pin')).toBe('win-box-pin');
+
+    app.ctx.runnerHub.clearSessionRunner?.('sess-clear-pin');
+    // After clearing, a pooled-only target must not be shadowed by the old pin.
+    const pooled = await connectTestRunner(wsUrl, {
+      secret: 'legacy-shared-secret',
+      runnerId: 'pooled-clear',
+      role: 'pooled',
+      priority: 900,
+      diskFreeMb: 50_000,
+    });
+    cleanups.push(() => pooled.close());
+    await vi.waitFor(() => {
+      expect(app.ctx.runnerHub.listRunners()).toHaveLength(2);
+    });
+
+    const diffRes = await app.ctx.runnerHub.requestDiff({
+      sessionId: 'sess-clear-pin',
+      worktreePath: '/workspaces/sessions/sess-clear-pin',
+      baseBranch: 'main',
+      preferredRunner: 'role:pooled',
+    });
+    expect(diffRes.patch).toBe('diff from pooled-clear');
+
+    // A pre-selected runnerId that violates the target is rejected in favor of the target.
+    const result = await app.ctx.runnerHub.dispatchTurn(
+      makeDispatchInput({ sessionId: 'sess-clear-pin', useWorktrees: false }),
+      { runnerId: 'win-box-pin', preferredRunner: 'runner:pooled-clear' },
+    );
+    expect(result.finalText).toBe('ok from pooled-clear');
+  });
+});

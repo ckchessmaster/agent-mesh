@@ -23,6 +23,8 @@ import type {
   ProviderStatusItem,
   RepoDto,
   RoutingPolicyDto,
+  RunnerDto,
+  RunnerTokenDto,
   SessionDto,
 } from '../api/types';
 import {
@@ -31,6 +33,12 @@ import {
   extractClipboardFiles,
   type PendingAttachment,
 } from '../utils/composer';
+import {
+  buildRunnerTargetOptions,
+  getRunnerTargetLabel,
+  getRunnerTargetWarnings,
+  runnerTargetWarningToneClasses,
+} from '../utils/runner-target';
 
 export interface NewSessionModalProps {
   projects: ProjectDto[];
@@ -40,6 +48,8 @@ export interface NewSessionModalProps {
   providerStatuses: ProviderStatusItem[];
   policy?: RoutingPolicyDto | null;
   availableRunnerLabels?: string[];
+  runners?: RunnerDto[];
+  runnerTokens?: RunnerTokenDto[];
   onClose: () => void;
   onCreated: (session: SessionDto) => void;
   onRequestAddRepo: () => void;
@@ -53,6 +63,8 @@ export function NewSessionModal({
   providerStatuses,
   policy = null,
   availableRunnerLabels = [],
+  runners = [],
+  runnerTokens = [],
   onClose,
   onCreated,
   onRequestAddRepo,
@@ -67,6 +79,12 @@ export function NewSessionModal({
   const [computerUse, setComputerUse] = useState(false);
   const [sessionLabels, setSessionLabels] = useState<string[]>([]);
   const [labelInput, setLabelInput] = useState('');
+  // `null` means Auto, not "inherit": an untouched dropdown re-inherits the
+  // project default whenever the project changes (see handleProjectChange).
+  const [preferredRunner, setPreferredRunner] = useState<string | null>(() =>
+    projects.find((p) => p.id === defaultProjectId)?.preferredRunner ?? null,
+  );
+  const [runnerTouched, setRunnerTouched] = useState(false);
   const [initialMessage, setInitialMessage] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
@@ -93,6 +111,30 @@ export function NewSessionModal({
 
   const selectedProject = projects.find((p) => p.id === projectId) ?? null;
   const projectLabels = selectedProject?.requiredLabels ?? [];
+  const projectDefaultRunner = selectedProject?.preferredRunner ?? null;
+
+  // Switching projects re-inherits the runner default — unless the user has
+  // deliberately picked one, which must never be clobbered.
+  const handleProjectChange = (nextProjectId: string) => {
+    setProjectId(nextProjectId);
+    if (!runnerTouched) {
+      setPreferredRunner(projects.find((p) => p.id === nextProjectId)?.preferredRunner ?? null);
+    }
+  };
+
+  const runnerOptions = buildRunnerTargetOptions({
+    runners,
+    runnerTokens,
+    currentTarget: preferredRunner,
+  });
+  const runnerWarnings = getRunnerTargetWarnings({
+    target: preferredRunner,
+    runners,
+    effectiveRequiredLabels: [...projectLabels, ...sessionLabels],
+    computerUse,
+  });
+  const showInheritedRunnerHint =
+    Boolean(selectedProject) && preferredRunner === projectDefaultRunner;
 
   const addSessionLabels = (raw: string) => {
     const parts = raw
@@ -266,6 +308,8 @@ export function NewSessionModal({
         homelabContextEnabled: homelabEnabled,
         computerUse,
         requiredLabels: sessionLabels.length > 0 ? sessionLabels : undefined,
+        // Explicit `null` = Auto (overrides the project default); never `undefined` here.
+        preferredRunner,
         shipPolicy: repoId ? { mode: shipMode } : null,
         projectContextSelection: projectId ? contextSelection : undefined,
         initialMessage: rawPrompt || undefined,
@@ -455,6 +499,47 @@ export function NewSessionModal({
                 <option value="merge_and_release">Merge + Release</option>
               </select>
             </label>
+          </div>
+
+          <div>
+            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+              <Server className="mr-1 inline h-3 w-3 text-indigo-700 dark:text-indigo-400" />
+              Runner (optional)
+            </span>
+            <select
+              value={preferredRunner ?? ''}
+              onChange={(e) => {
+                setRunnerTouched(true);
+                setPreferredRunner(e.target.value || null);
+              }}
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+            >
+              {runnerOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.hint ? `${opt.label} — ${opt.hint}` : opt.label}
+                </option>
+              ))}
+            </select>
+            {showInheritedRunnerHint && (
+              <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+                Inherited from project:{' '}
+                <span className="font-medium text-[var(--text-secondary)]">
+                  {getRunnerTargetLabel(preferredRunner, runners)}
+                </span>
+              </p>
+            )}
+            {runnerWarnings.length > 0 && (
+              <div className="mt-1.5 space-y-1.5">
+                {runnerWarnings.map((warning) => (
+                  <div
+                    key={warning.kind}
+                    className={`rounded-xl border px-2.5 py-1.5 text-[11px] ${runnerTargetWarningToneClasses(warning.tone)}`}
+                  >
+                    {warning.message}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div>

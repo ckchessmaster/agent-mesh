@@ -47,6 +47,8 @@ import type {
   ProviderStatusItem,
   RepoDto,
   RoutingPolicyDto,
+  RunnerDto,
+  RunnerTokenDto,
   SecuritySummary,
   SessionDto,
   UpdateProjectInput,
@@ -94,6 +96,8 @@ export interface ProjectDashboardProps {
   onDeleteProject: (projectId: string, deleteSessions: boolean) => Promise<void>;
   onRefreshDetail: () => Promise<void>;
   availableRunnerLabels?: string[];
+  runners?: RunnerDto[];
+  runnerTokens?: RunnerTokenDto[];
 }
 
 function formatBytes(bytes: number): string {
@@ -120,6 +124,8 @@ export function ProjectDashboard({
   onDeleteProject,
   onRefreshDetail,
   availableRunnerLabels = [],
+  runners = [],
+  runnerTokens = [],
 }: ProjectDashboardProps) {
   const { project, repos, files, artifacts, envVars, usage, shipRuns } = detail;
 
@@ -206,6 +212,9 @@ export function ProjectDashboard({
   const [requiredLabelsDraft, setRequiredLabelsDraft] = useState<string[]>(
     project.requiredLabels ?? [],
   );
+  const [preferredRunnerDraft, setPreferredRunnerDraft] = useState<string | null>(
+    project.preferredRunner ?? null,
+  );
   const [useWorktreesDraft, setUseWorktreesDraft] = useState<boolean>(
     project.useWorktrees ?? true,
   );
@@ -233,6 +242,7 @@ export function ProjectDashboard({
     setRoutingPresetDraft(normalizedPreset);
     setNamespacesDraft(project.homelabNamespaces.join(', '));
     setRequiredLabelsDraft(project.requiredLabels ?? []);
+    setPreferredRunnerDraft(project.preferredRunner ?? null);
     setUseWorktreesDraft(project.useWorktrees ?? true);
     setSecurityScanEnabledDraft(project.securityScanEnabled ?? false);
     setQuickRouting(normalizedPreset);
@@ -580,6 +590,7 @@ export function ProjectDashboard({
         defaultRoutingPreset: routingPresetDraft || null,
         homelabNamespaces: namespaces,
         requiredLabels: requiredLabelsDraft,
+        preferredRunner: preferredRunnerDraft,
         useWorktrees: useWorktreesDraft,
         securityScanEnabled: securityScanEnabledDraft,
       });
@@ -1926,6 +1937,10 @@ export function ProjectDashboard({
                   useWorktrees={useWorktreesDraft}
                   onChangeUseWorktrees={setUseWorktreesDraft}
                   availableRunnerLabels={availableRunnerLabels}
+                  preferredRunner={preferredRunnerDraft}
+                  onChangePreferredRunner={setPreferredRunnerDraft}
+                  runners={runners}
+                  runnerTokens={runnerTokens}
                 />
 
                 <label className="flex items-start gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 text-xs">

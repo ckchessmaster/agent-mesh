@@ -1,5 +1,11 @@
 import { useId, useState } from 'react';
-import { GitBranch, Plus, Tag, X } from 'lucide-react';
+import { GitBranch, Plus, Server, Tag, X } from 'lucide-react';
+import type { RunnerDto, RunnerTokenDto } from '../api/types';
+import {
+  buildRunnerTargetOptions,
+  getRunnerTargetWarnings,
+  runnerTargetWarningToneClasses,
+} from '../utils/runner-target';
 
 export interface RunnerSettingsFieldsProps {
   requiredLabels: string[];
@@ -7,6 +13,11 @@ export interface RunnerSettingsFieldsProps {
   useWorktrees: boolean;
   onChangeUseWorktrees: (useWorktrees: boolean) => void;
   availableRunnerLabels?: string[];
+  /** Explicit runner target inherited by new sessions (`null` = Auto routing). */
+  preferredRunner?: string | null;
+  onChangePreferredRunner?: (target: string | null) => void;
+  runners?: RunnerDto[];
+  runnerTokens?: RunnerTokenDto[];
 }
 
 export function RunnerSettingsFields({
@@ -15,6 +26,10 @@ export function RunnerSettingsFields({
   useWorktrees,
   onChangeUseWorktrees,
   availableRunnerLabels = [],
+  preferredRunner = null,
+  onChangePreferredRunner,
+  runners = [],
+  runnerTokens = [],
 }: RunnerSettingsFieldsProps) {
   const [labelInput, setLabelInput] = useState('');
   const datalistId = useId();
@@ -41,8 +56,56 @@ export function RunnerSettingsFields({
 
   const suggestedLabels = availableRunnerLabels.filter((l) => !requiredLabels.includes(l));
 
+  const runnerOptions = onChangePreferredRunner
+    ? buildRunnerTargetOptions({ runners, runnerTokens, currentTarget: preferredRunner })
+    : [];
+  const targetWarnings = onChangePreferredRunner
+    ? getRunnerTargetWarnings({
+        target: preferredRunner,
+        runners,
+        effectiveRequiredLabels: requiredLabels,
+      })
+    : [];
+
   return (
     <div className="space-y-3">
+      {onChangePreferredRunner && (
+        <div>
+          <label className="block">
+            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+              <Server className="mr-1 inline h-3 w-3 text-indigo-700 dark:text-indigo-400" />
+              Default Runner
+            </span>
+            <select
+              value={preferredRunner ?? ''}
+              onChange={(e) => onChangePreferredRunner(e.target.value || null)}
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+            >
+              {runnerOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.hint ? `${opt.label} — ${opt.hint}` : opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+            Applied to new sessions in this project. Individual sessions can override it.
+          </p>
+          {targetWarnings.length > 0 && (
+            <div className="mt-1.5 space-y-1.5">
+              {targetWarnings.map((warning) => (
+                <div
+                  key={warning.kind}
+                  className={`rounded-xl border px-2.5 py-1.5 text-[11px] ${runnerTargetWarningToneClasses(warning.tone)}`}
+                >
+                  {warning.message}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       <div>
         <label className="block">
           <span className="mb-1 block font-medium text-[var(--text-secondary)]">

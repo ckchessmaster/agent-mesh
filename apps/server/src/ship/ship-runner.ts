@@ -1972,6 +1972,7 @@ export class ShipRunner {
   private async resolveProjectRunnerOptions(session: SessionDto): Promise<{
     requiredLabels?: string[];
     useWorktrees: boolean;
+    preferredRunner?: string | null;
   }> {
     const project =
       session.projectId && this.deps.projectStore
@@ -1981,6 +1982,9 @@ export class ShipRunner {
     return {
       ...(effectiveLabels.length > 0 ? { requiredLabels: effectiveLabels } : {}),
       useWorktrees: project?.useWorktrees ?? true,
+      // Threaded into every ship RPC so push/PR/CI-fix/release all honor the
+      // session's runner target instead of drifting back onto any runner.
+      ...(session.preferredRunner ? { preferredRunner: session.preferredRunner } : {}),
     };
   }
 

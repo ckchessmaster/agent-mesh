@@ -6611,3 +6611,190 @@ describe('Manual cancel lifecycle (no failover, queue clearing, send-now)', () =
     await app.close();
   });
 });
+
+describe('Runner targeting: inheritance, threading, lastRunnerId, fork carry-over, and target_unavailable fail-fast', () => {
+  const headers = { authorization: 'Bearer test-api-key' };
+
+  it('inherits the project default, threads it into dispatch/diff/prepareBranch, records lastRunnerId, and copies it on fork', async () => {
+    const capturedDispatchOpts: Array<DispatchTurnOptions | undefined> = [];
+    const capturedSlotOpts: Array<Record<string, unknown>> = [];
+    const mockRunner = new MockRunnerDispatcher(async (input, opts) => {
+      capturedDispatchOpts.push(opts);
+      return {
+        type: 'turn_result',
+        requestId: `req-${input.turnId}`,
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'Targeted ok',
+        durationMs: 20,
+      };
+    });
+    mockRunner.acquireRunnerSlot = async (options) => {
+      capturedSlotOpts.push(options as unknown as Record<string, unknown>);
+      return {
+        runnerId: 'chris-desktop',
+        release: () => {},
+      };
+    };
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    await app.ready();
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const project = await app.ctx.projectStore.create({
+      name: 'Desktop Pinned',
+      preferredRunner: 'runner:chris-desktop',
+      repoIds: [repo.id],
+    });
+
+    // Session creation inherits the project default when unspecified…
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: { projectId: project.id, repoId: repo.id, title: 'Pinned session' },
+    });
+    expect(sessRes.statusCode).toBe(201);
+    const session = sessRes.json().session;
+    expect(session.preferredRunner).toBe('runner:chris-desktop');
+    expect(session.lastRunnerId).toBeNull();
+
+    // …but an explicit `null` forces Auto over the project default.
+    const autoRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        projectId: project.id,
+        repoId: repo.id,
+        title: 'Auto session',
+        preferredRunner: null,
+      },
+    });
+    expect(autoRes.json().session.preferredRunner).toBeNull();
+
+    // Dispatch threads the target through slot acquisition and dispatch options.
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/messages`,
+      headers,
+      payload: { content: 'build it' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(session.id);
+
+    expect(capturedSlotOpts).toHaveLength(1);
+    expect(capturedSlotOpts[0]?.preferredRunner).toBe('runner:chris-desktop');
+    expect(capturedDispatchOpts).toHaveLength(1);
+    expect(capturedDispatchOpts[0]?.preferredRunner).toBe('runner:chris-desktop');
+
+    // The lease runner is persisted as lastRunnerId for the worktree-switch warning.
+    const detail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}`,
+      headers,
+    });
+    expect(detail.json().session.lastRunnerId).toBe('chris-desktop');
+
+    // Diff and follow-up branch preparation carry the session target.
+    await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}/diff`,
+      headers,
+    });
+    expect((mockRunner.diffRequests.at(-1) as Record<string, unknown>).preferredRunner).toBe(
+      'runner:chris-desktop',
+    );
+
+    const patchRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/follow-up-patch`,
+      headers,
+      payload: {},
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(mockRunner.preparedBranches.at(-1)?.preferredRunner).toBe('runner:chris-desktop');
+
+    // Fork copies the parent's target explicitly (never re-inherits the project default).
+    const forkRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/fork`,
+      headers,
+      payload: { title: 'Follow-up on same runner' },
+    });
+    expect(forkRes.statusCode).toBe(201);
+    expect(forkRes.json().session.parentSessionId).toBe(session.id);
+    expect(forkRes.json().session.preferredRunner).toBe('runner:chris-desktop');
+
+    await app.close();
+  });
+
+  it('surfaces target_unavailable RunnerUnavailableError immediately without provider failover', async () => {
+    const mockRunner = new MockRunnerDispatcher(async (input) => {
+      if (input.prompt.includes('target-offline-trigger')) {
+        throw new RunnerUnavailableError(
+          'Targeted runner "chris-desktop" is offline',
+          'target_unavailable',
+        );
+      }
+      return {
+        type: 'turn_result',
+        requestId: 'req-target-ok',
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        status: 'completed',
+        finalText: 'ok',
+        durationMs: 20,
+      };
+    });
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    await app.ready();
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const sessRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        projectId: null,
+        repoId: repo.id,
+        title: 'Pinned to a machine',
+        preferredRunner: 'runner:chris-desktop',
+      },
+    });
+    const sessionId = sessRes.json().session.id as string;
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers,
+      payload: { content: 'target-offline-trigger' },
+    });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(sessionId);
+
+    // Exactly one dispatch attempt: an explicit target never fails over.
+    expect(mockRunner.dispatches).toHaveLength(1);
+    const detail = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers,
+    });
+    expect(detail.json().session.status).toBe('error');
+    const systemFailureMsg = (detail.json().messages as Array<{ role: string; content: string }>)
+      .filter((m) => m.role === 'system')
+      .at(-1);
+    expect(systemFailureMsg?.content).toContain('Targeted runner "chris-desktop" is offline');
+    // Provider health was not penalized by the targeted-runner failure.
+    const activeProvider = await app.ctx.providerStore.getById('antigravity');
+    expect(activeProvider?.healthState).toBe('healthy');
+
+    await app.close();
+  });
+});

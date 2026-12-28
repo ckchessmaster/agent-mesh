@@ -99,7 +99,12 @@ import {
   RunnerLatestReleaseResponseSchema,
   RunnerListResponseSchema,
   RunnerReleaseInfoSchema,
+  RUNNER_TARGET_POOLED,
   RunnerRoleSchema,
+  RunnerTargetSchema,
+  formatRunnerTarget,
+  normalizeRunnerTarget,
+  parseRunnerTarget,
   RunnerStrataStatusSchema,
   RunnerToServerMessageSchema,
   StrataControlInputSchema,
@@ -2724,5 +2729,115 @@ describe('runner update result RPC schemas', () => {
     });
     expect(clearMsg.type).toBe('clear_update_result');
     expect(ServerToRunnerMessageSchema.parse(clearMsg)).toEqual(clearMsg);
+  });
+});
+
+describe('RunnerTargetSchema and runner-target helpers', () => {
+  it('accepts the canonical Auto, pooled, and per-runner encodings', () => {
+    expect(RunnerTargetSchema.parse('role:pooled')).toBe('role:pooled');
+    expect(RunnerTargetSchema.parse('runner:chris-desktop')).toBe('runner:chris-desktop');
+    // Surrounding whitespace is trimmed by the schema transform.
+    expect(RunnerTargetSchema.parse('  runner:chris-desktop  ')).toBe('runner:chris-desktop');
+    expect(RunnerTargetSchema.parse('runner:' + 'a'.repeat(193))).toBe(
+      'runner:' + 'a'.repeat(193),
+    );
+  });
+
+  it('rejects malformed targets, empty ids, whitespace, and control characters', () => {
+    expect(() => RunnerTargetSchema.parse('')).toThrow();
+    expect(() => RunnerTargetSchema.parse('   ')).toThrow();
+    expect(() => RunnerTargetSchema.parse('role:local')).toThrow();
+    expect(() => RunnerTargetSchema.parse('runner:')).toThrow();
+    expect(() => RunnerTargetSchema.parse('runner:has space')).toThrow();
+    expect(() => RunnerTargetSchema.parse('runner:tab\tid')).toThrow();
+    expect(() => RunnerTargetSchema.parse('runner:ctrl\x00id')).toThrow();
+    expect(() => RunnerTargetSchema.parse('device:chris-desktop')).toThrow();
+    expect(() => RunnerTargetSchema.parse('runner:' + 'a'.repeat(194))).toThrow();
+  });
+
+  it('formatRunnerTarget builds the canonical runner:<id> encoding', () => {
+    expect(formatRunnerTarget('chris-desktop')).toBe('runner:chris-desktop');
+    expect(formatRunnerTarget('  win-godot-1 ')).toBe('runner:win-godot-1');
+    expect(RunnerTargetSchema.parse(formatRunnerTarget('chris-desktop'))).toBe(
+      'runner:chris-desktop',
+    );
+  });
+
+  it('parseRunnerTarget normalizes raw values into a discriminated target', () => {
+    expect(parseRunnerTarget(null)).toEqual({ kind: 'auto' });
+    expect(parseRunnerTarget(undefined)).toEqual({ kind: 'auto' });
+    expect(parseRunnerTarget('')).toEqual({ kind: 'auto' });
+    expect(parseRunnerTarget('   ')).toEqual({ kind: 'auto' });
+    expect(parseRunnerTarget(RUNNER_TARGET_POOLED)).toEqual({ kind: 'role', role: 'pooled' });
+    expect(parseRunnerTarget('runner:chris-desktop')).toEqual({
+      kind: 'runner',
+      runnerId: 'chris-desktop',
+    });
+    expect(parseRunnerTarget('  runner:chris-desktop  ')).toEqual({
+      kind: 'runner',
+      runnerId: 'chris-desktop',
+    });
+    // Malformed legacy values degrade to Auto instead of throwing.
+    expect(parseRunnerTarget('role:local')).toEqual({ kind: 'auto' });
+    expect(parseRunnerTarget('runner:')).toEqual({ kind: 'auto' });
+    expect(parseRunnerTarget('junk')).toEqual({ kind: 'auto' });
+  });
+
+  it('normalizeRunnerTarget collapses blanks to null and rejects invalid targets', () => {
+    expect(normalizeRunnerTarget(null)).toBeNull();
+    expect(normalizeRunnerTarget(undefined)).toBeNull();
+    expect(normalizeRunnerTarget('')).toBeNull();
+    expect(normalizeRunnerTarget('  ')).toBeNull();
+    expect(normalizeRunnerTarget('role:pooled')).toBe('role:pooled');
+    expect(normalizeRunnerTarget(' runner:chris-desktop ')).toBe('runner:chris-desktop');
+    expect(() => normalizeRunnerTarget('role:local')).toThrow();
+  });
+
+  it('carries preferredRunner through project and session schemas', () => {
+    const project = ProjectSchema.parse({
+      id: 'p1',
+      slug: 'p1',
+      name: 'P1',
+      description: '',
+      icon: 'folder',
+      color: '#fff',
+      instructions: '',
+      links: [],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    });
+    expect(project.preferredRunner).toBeNull();
+
+    expect(
+      CreateProjectInputSchema.parse({ name: 'P1', preferredRunner: 'role:pooled' })
+        .preferredRunner,
+    ).toBe('role:pooled');
+    expect(
+      UpdateProjectInputSchema.parse({ preferredRunner: null }).preferredRunner,
+    ).toBeNull();
+    expect(() => CreateProjectInputSchema.parse({ preferredRunner: 'role:local' })).toThrow();
+
+    const session = SessionSchema.parse({
+      id: 's1',
+      projectId: null,
+      repoId: null,
+      parentSessionId: null,
+      title: 'S1',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'idle',
+      worktreePath: '/w/s1',
+      branchName: 'agentmesh/s1',
+      homelabContextEnabled: false,
+      computerUse: false,
+      memoryEnabled: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    });
+    expect(session.preferredRunner).toBeUndefined();
+    expect(session.lastRunnerId).toBeUndefined();
+
+    expect(CreateSessionInputSchema.parse({ preferredRunner: null }).preferredRunner).toBeNull();
+    expect(() => CreateSessionInputSchema.parse({ preferredRunner: 'runner:' })).toThrow();
   });
 });

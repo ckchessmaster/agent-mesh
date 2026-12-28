@@ -1,13 +1,15 @@
 import { useState } from 'react';
 import { Check, FolderPlus, Loader2, X } from 'lucide-react';
 import { apiClient } from '../api/client';
-import type { ProjectDto, RepoDto } from '../api/types';
+import type { ProjectDto, RepoDto, RunnerDto, RunnerTokenDto } from '../api/types';
 import { PROJECT_COLORS, PROJECT_ICONS, ProjectIcon } from './ProjectIcon';
 import { RunnerSettingsFields } from './RunnerSettingsFields';
 
 export interface ProjectModalProps {
   repos: RepoDto[];
   availableRunnerLabels?: string[];
+  runners?: RunnerDto[];
+  runnerTokens?: RunnerTokenDto[];
   onClose: () => void;
   onCreated: (project: ProjectDto) => void;
 }
@@ -15,6 +17,8 @@ export interface ProjectModalProps {
 export function ProjectModal({
   repos,
   availableRunnerLabels = [],
+  runners = [],
+  runnerTokens = [],
   onClose,
   onCreated,
 }: ProjectModalProps) {
@@ -24,6 +28,7 @@ export function ProjectModal({
   const [color, setColor] = useState<string>(PROJECT_COLORS[0]);
   const [selectedRepoIds, setSelectedRepoIds] = useState<string[]>([]);
   const [requiredLabels, setRequiredLabels] = useState<string[]>([]);
+  const [preferredRunner, setPreferredRunner] = useState<string | null>(null);
   const [useWorktrees, setUseWorktrees] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -49,6 +54,7 @@ export function ProjectModal({
         icon,
         color,
         requiredLabels,
+        preferredRunner,
         useWorktrees,
         repoIds: selectedRepoIds,
       });
@@ -196,6 +202,10 @@ export function ProjectModal({
             useWorktrees={useWorktrees}
             onChangeUseWorktrees={setUseWorktrees}
             availableRunnerLabels={availableRunnerLabels}
+            preferredRunner={preferredRunner}
+            onChangePreferredRunner={setPreferredRunner}
+            runners={runners}
+            runnerTokens={runnerTokens}
           />
 
           <div className="flex justify-end gap-2 pt-2">

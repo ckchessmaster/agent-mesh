@@ -227,6 +227,8 @@ export const projects = pgTable('projects', {
   defaultRoutingPreset: text('default_routing_preset'),
   homelabNamespaces: jsonb('homelab_namespaces').$type<string[]>().notNull().default([]),
   requiredLabels: jsonb('required_labels').$type<string[]>().notNull().default([]),
+  /** Default runner target inherited by new sessions (`null` = Auto routing). */
+  preferredRunner: text('preferred_runner'),
   useWorktrees: boolean('use_worktrees').notNull().default(true),
   securityScanEnabled: boolean('security_scan_enabled').notNull().default(false),
   pinned: boolean('pinned').notNull().default(false),
@@ -376,6 +378,10 @@ export const sessions = pgTable(
     computerUse: boolean('computer_use').notNull().default(false),
     memoryEnabled: boolean('memory_enabled').notNull().default(true),
     requiredLabels: jsonb('required_labels').$type<string[]>().notNull().default([]),
+    /** Explicit runner target for this session (`null` = Auto). */
+    preferredRunner: text('preferred_runner'),
+    /** Runner that most recently ran a turn here; survives control-plane restarts. */
+    lastRunnerId: text('last_runner_id'),
     shipPolicy: jsonb('ship_policy').$type<Partial<ShipPolicy>>(),
     projectContextSelection: jsonb('project_context_selection')
       .$type<ProjectContextSelection>()

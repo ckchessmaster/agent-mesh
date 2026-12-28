@@ -38,6 +38,71 @@ export const RunnerLabelSchema = z
     'Runner label must not contain path traversal segments',
   );
 
+/** Canonical target value meaning "any runner with role === 'pooled'". */
+export const RUNNER_TARGET_POOLED = 'role:pooled' as const;
+/** Prefix for a target that pins work to one exact runner id. */
+export const RUNNER_TARGET_PREFIX = 'runner:' as const;
+
+/**
+ * Explicit runner targeting, persisted on projects (as a default) and sessions.
+ *
+ * - `null` → Auto (existing priority / load / label routing)
+ * - `'role:pooled'` → any online runner with `role === 'pooled'`
+ * - `'runner:<runnerId>'` → the one runner matching that id
+ */
+export const RunnerTargetSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(200)
+  .refine(
+    (val) =>
+      val === RUNNER_TARGET_POOLED ||
+      (val.startsWith(RUNNER_TARGET_PREFIX) &&
+        val.length > RUNNER_TARGET_PREFIX.length &&
+        !/[\s\x00-\x1f]/.test(val.slice(RUNNER_TARGET_PREFIX.length))),
+    'Runner target must be "role:pooled" or "runner:<runnerId>"',
+  );
+export type RunnerTarget = z.infer<typeof RunnerTargetSchema>;
+
+/** Builds the `runner:<runnerId>` target encoding for a single runner. */
+export function formatRunnerTarget(runnerId: string): string {
+  return `${RUNNER_TARGET_PREFIX}${runnerId.trim()}`;
+}
+
+export type ParsedRunnerTarget =
+  | { kind: 'auto' }
+  | { kind: 'role'; role: 'pooled' }
+  | { kind: 'runner'; runnerId: string };
+
+/**
+ * Normalizes a raw persisted value into a discriminated target. Blank or
+ * malformed values degrade to `auto` rather than throwing, because these columns
+ * predate the feature and older rows may hold anything.
+ */
+export function parseRunnerTarget(raw: string | null | undefined): ParsedRunnerTarget {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) return { kind: 'auto' };
+  if (trimmed === RUNNER_TARGET_POOLED) return { kind: 'role', role: 'pooled' };
+  if (trimmed.startsWith(RUNNER_TARGET_PREFIX)) {
+    const runnerId = trimmed.slice(RUNNER_TARGET_PREFIX.length).trim();
+    if (runnerId) return { kind: 'runner', runnerId };
+  }
+  return { kind: 'auto' };
+}
+
+/**
+ * Persists a runner target, collapsing blank values to `null` so "Auto" has a
+ * single representation. Values that are not valid targets are rejected rather
+ * than silently downgraded to Auto, which would route work to the wrong machine.
+ */
+export function normalizeRunnerTarget(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return RunnerTargetSchema.parse(trimmed);
+}
+
 export const ProviderKindSchema = z.enum(['cli', 'openrouter', 'custom', 'strata']);
 export type ProviderKind = z.infer<typeof ProviderKindSchema>;
 
@@ -686,6 +751,8 @@ export const ProjectSchema = z.object({
   defaultRoutingPreset: z.string().min(1).nullable().optional(),
   homelabNamespaces: z.array(z.string()).default([]),
   requiredLabels: z.array(RunnerLabelSchema).default([]),
+  /** Default runner target inherited by new sessions (`null` = Auto routing). */
+  preferredRunner: RunnerTargetSchema.nullable().default(null),
   useWorktrees: z.boolean().default(true),
   securityScanEnabled: z.boolean().default(false),
   pinned: z.boolean().default(false),
@@ -706,6 +773,7 @@ export const CreateProjectInputSchema = z.object({
   defaultRoutingPreset: z.string().min(1).nullable().optional(),
   homelabNamespaces: z.array(z.string()).optional(),
   requiredLabels: z.array(RunnerLabelSchema).max(32).optional(),
+  preferredRunner: RunnerTargetSchema.nullable().optional(),
   useWorktrees: z.boolean().optional(),
   securityScanEnabled: z.boolean().optional(),
   repoIds: z.array(z.string().min(1)).optional(),
@@ -723,6 +791,7 @@ export const UpdateProjectInputSchema = z.object({
   defaultRoutingPreset: z.string().min(1).nullable().optional(),
   homelabNamespaces: z.array(z.string()).optional(),
   requiredLabels: z.array(RunnerLabelSchema).max(32).optional(),
+  preferredRunner: RunnerTargetSchema.nullable().optional(),
   useWorktrees: z.boolean().optional(),
   securityScanEnabled: z.boolean().optional(),
   pinned: z.boolean().optional(),
@@ -772,6 +841,10 @@ export const SessionSchema = z.object({
   memoryEnabled: z.boolean().default(true),
   /** Session-specific runner labels; effective labels are the union with project labels (+ `computer-use`). */
   requiredLabels: z.array(RunnerLabelSchema).max(32).default([]),
+  /** Explicit runner target for this session (`null` = Auto). Single source of truth once created. */
+  preferredRunner: RunnerTargetSchema.nullable().optional(),
+  /** Runner that most recently ran a turn on this session; survives server restarts. */
+  lastRunnerId: z.string().min(1).nullable().optional(),
   prNumber: z.number().int().positive().nullable().optional(),
   prUrl: z.string().url().nullable().optional(),
   lastError: z.string().nullable().optional(),
@@ -800,6 +873,8 @@ export const CreateSessionInputSchema = z.object({
   computerUse: z.boolean().optional(),
   memoryEnabled: z.boolean().optional(),
   requiredLabels: z.array(RunnerLabelSchema).max(32).optional(),
+  /** Omit to inherit the project default; send `null` explicitly to force Auto. */
+  preferredRunner: RunnerTargetSchema.nullable().optional(),
   pinned: z.boolean().optional(),
   initialMessage: z.string().min(1).optional(),
 });

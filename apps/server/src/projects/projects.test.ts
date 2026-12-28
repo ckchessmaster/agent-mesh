@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { OpenRouterBalancePoller } from '../routing/quota-health.js';
@@ -483,5 +483,146 @@ describe('isUniqueViolation (drizzle-orm >= 0.44 error wrapping)', () => {
     expect(isUniqueViolation(null)).toBe(false);
     expect(isUniqueViolation(undefined)).toBe(false);
     expect(isUniqueViolation('23505')).toBe(false);
+  });
+});
+
+describe('Preferred runner targeting on projects and sessions', () => {
+  it('persists project preferredRunner on create/patch and inherits or overrides it at session creation', async () => {
+    const { app, headers } = await createTestApp();
+    try {
+      const projRes = await app.inject({
+        method: 'POST',
+        url: '/api/projects',
+        headers,
+        payload: {
+          name: 'Desktop Game',
+          preferredRunner: 'runner:chris-desktop',
+        },
+      });
+      expect(projRes.statusCode).toBe(201);
+      const project = projRes.json().project;
+      expect(project.preferredRunner).toBe('runner:chris-desktop');
+
+      // Sessions created in the project inherit the default when unspecified.
+      const inheritedRes = await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: { projectId: project.id, title: 'Inherited' },
+      });
+      expect(inheritedRes.statusCode).toBe(201);
+      expect(inheritedRes.json().session.preferredRunner).toBe('runner:chris-desktop');
+
+      // An explicit `null` forces Auto, overriding the project default.
+      const explicitAutoRes = await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: { projectId: project.id, title: 'Explicit Auto', preferredRunner: null },
+      });
+      expect(explicitAutoRes.statusCode).toBe(201);
+      expect(explicitAutoRes.json().session.preferredRunner).toBeNull();
+
+      // An explicit different target is stored verbatim.
+      const overrideRes = await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: { projectId: project.id, title: 'Pooled', preferredRunner: 'role:pooled' },
+      });
+      expect(overrideRes.statusCode).toBe(201);
+      expect(overrideRes.json().session.preferredRunner).toBe('role:pooled');
+
+      // Patching the project default persists and can be cleared back to Auto.
+      const patchRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/projects/${project.id}`,
+        headers,
+        payload: { preferredRunner: 'role:pooled' },
+      });
+      expect(patchRes.statusCode).toBe(200);
+      expect(patchRes.json().project.preferredRunner).toBe('role:pooled');
+
+      const clearRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/projects/${project.id}`,
+        headers,
+        payload: { preferredRunner: null },
+      });
+      expect(clearRes.statusCode).toBe(200);
+      expect(clearRes.json().project.preferredRunner).toBeNull();
+
+      // Malformed targets are rejected rather than silently downgraded to Auto.
+      const badRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/projects/${project.id}`,
+        headers,
+        payload: { preferredRunner: 'role:local' },
+      });
+      expect(badRes.statusCode).toBe(400);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('updates session preferredRunner via PATCH and drops the hub worktree pin when it changes', async () => {
+    const { app, headers } = await createTestApp();
+    try {
+      const sessRes = await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: { title: 'Target me' },
+      });
+      expect(sessRes.statusCode).toBe(201);
+      const session = sessRes.json().session;
+      expect(session.preferredRunner).toBeNull();
+
+      const clearSpy = vi
+        .spyOn(app.ctx.runnerHub, 'clearSessionRunner')
+        .mockImplementation(() => {});
+
+      const patchRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/sessions/${session.id}`,
+        headers,
+        payload: { preferredRunner: 'runner:chris-desktop' },
+      });
+      expect(patchRes.statusCode).toBe(200);
+      expect(patchRes.json().session.preferredRunner).toBe('runner:chris-desktop');
+      expect(clearSpy).toHaveBeenCalledWith(session.id);
+
+      // Same-value patch does not needlessly drop the pin.
+      clearSpy.mockClear();
+      const sameRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/sessions/${session.id}`,
+        headers,
+        payload: { preferredRunner: 'runner:chris-desktop' },
+      });
+      expect(sameRes.statusCode).toBe(200);
+      expect(clearSpy).not.toHaveBeenCalled();
+
+      // Unrelated patches never touch the pin.
+      clearSpy.mockClear();
+      await app.inject({
+        method: 'PATCH',
+        url: `/api/sessions/${session.id}`,
+        headers,
+        payload: { title: 'Renamed' },
+      });
+      expect(clearSpy).not.toHaveBeenCalled();
+
+      // Malformed session targets are rejected.
+      const badRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/sessions/${session.id}`,
+        headers,
+        payload: { preferredRunner: 'runner:' },
+      });
+      expect(badRes.statusCode).toBe(400);
+    } finally {
+      await app.close();
+    }
   });
 });

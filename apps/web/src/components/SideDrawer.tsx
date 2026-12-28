@@ -5,6 +5,7 @@ import type {
   SessionContextUsage,
   ShipPolicyMode,
 } from '@agentmesh/shared';
+import { parseRunnerTarget } from '@agentmesh/shared';
 import {
   CheckCircle2,
   Clock,
@@ -26,6 +27,7 @@ import {
   RefreshCw,
   Rocket,
   Save,
+  Server,
   ShieldAlert,
   Tag,
   UploadCloud,
@@ -37,6 +39,8 @@ import type {
   ProjectContextSelection,
   ProjectDetailResponse,
   RetryShipInput,
+  RunnerDto,
+  RunnerTokenDto,
   SessionArtifactDto,
   SessionDto,
   ShipRunDto,
@@ -51,6 +55,13 @@ import {
 } from '../utils/context-usage';
 import { parseUnifiedDiff } from '../utils/diff';
 import { formatRelativeTime, formatUsd } from '../utils/format';
+import {
+  buildRunnerTargetOptions,
+  getRunnerTargetWarnings,
+  isRunnerTargetOnline,
+  runnerDisplayName,
+  runnerTargetWarningToneClasses,
+} from '../utils/runner-target';
 import { computeShipStepState, isActiveShipRunStatus, type ShipStepKey } from '../utils/ship';
 import { ImageLightbox } from './AttachmentImage';
 import {
@@ -77,6 +88,9 @@ export interface SideDrawerProps {
   onUpdateProjectContextSelection?: (selection: ProjectContextSelection) => Promise<void>;
   onToggleComputerUse?: (enabled: boolean) => Promise<void>;
   onCloseBrowser?: () => Promise<void>;
+  runners?: RunnerDto[];
+  runnerTokens?: RunnerTokenDto[];
+  onChangePreferredRunner?: (target: string | null) => Promise<void>;
   contextUsage?: SessionContextUsage | null;
   onPromoteArtifactToProject?: (artifactName: string) => Promise<void>;
   artifacts: SessionArtifactDto[];
@@ -141,6 +155,9 @@ export function SideDrawer({
   onUpdateProjectContextSelection,
   onToggleComputerUse,
   onCloseBrowser,
+  runners = [],
+  runnerTokens = [],
+  onChangePreferredRunner,
   contextUsage = null,
   onPromoteArtifactToProject,
   artifacts,
@@ -174,6 +191,7 @@ export function SideDrawer({
   const [launchingAutopilot, setLaunchingAutopilot] = useState(false);
   const [savingContextSelection, setSavingContextSelection] = useState(false);
   const [savingComputerUse, setSavingComputerUse] = useState(false);
+  const [savingRunner, setSavingRunner] = useState(false);
   const [closingBrowser, setClosingBrowser] = useState(false);
   const [browserCloseNotice, setBrowserCloseNotice] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; filename: string } | null>(
@@ -228,6 +246,67 @@ export function SideDrawer({
     session?.shipPolicy?.releaseBump,
     session?.shipPolicy?.enablePrReview,
   ]);
+
+  // Runner targeting (context tab): options, live reachability, and warnings.
+  const sessionPreferredRunner = session?.preferredRunner ?? null;
+  const runnerOptions = buildRunnerTargetOptions({
+    runners,
+    runnerTokens,
+    currentTarget: sessionPreferredRunner,
+  });
+  const runnerOnline = isRunnerTargetOnline(sessionPreferredRunner, runners);
+  const runnerWarnings = onChangePreferredRunner
+    ? getRunnerTargetWarnings({
+        target: sessionPreferredRunner,
+        runners,
+        effectiveRequiredLabels: [
+          ...(projectDetail?.project.requiredLabels ?? []),
+          ...(session?.requiredLabels ?? []),
+        ],
+        computerUse: Boolean(session?.computerUse),
+        lastRunnerId: session?.lastRunnerId,
+      })
+    : [];
+  const lastRunner = session?.lastRunnerId
+    ? runners.find((r) => r.runnerId === session.lastRunnerId)
+    : undefined;
+  const parsedRunnerTarget = parseRunnerTarget(sessionPreferredRunner);
+  const runnerBadge =
+    parsedRunnerTarget.kind === 'auto'
+      ? {
+          label: 'Auto',
+          cls: 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)]',
+        }
+      : parsedRunnerTarget.kind === 'role'
+        ? runnerOnline
+          ? {
+              label: 'Pooled · online',
+              cls: 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+            }
+          : {
+              label: 'Pooled · offline',
+              cls: 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300',
+            }
+        : runnerOnline
+          ? {
+              label: 'Online',
+              cls: 'border-emerald-600/35 dark:border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+            }
+          : {
+              label: 'Offline',
+              cls: 'border-amber-600/35 dark:border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300',
+            };
+
+  const persistRunnerTarget = async (value: string) => {
+    if (!onChangePreferredRunner) return;
+    setSavingRunner(true);
+    try {
+      // `''` is Auto → explicit `null`, which overrides any project default.
+      await onChangePreferredRunner(value || null);
+    } finally {
+      setSavingRunner(false);
+    }
+  };
 
   const activeRun = shipStatus?.shipRun ?? null;
   // Effective retry limits: server-resolved values (global settings + session
@@ -1559,6 +1638,69 @@ export function SideDrawer({
             {/* Context Usage */}
             {hasContextUsage(contextUsage) && contextUsage && (
               <ContextUsageCard usage={contextUsage} />
+            )}
+
+            {/* Runner Targeting */}
+            {onChangePreferredRunner && (
+              <div
+                className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3.5"
+                data-testid="runner-card"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Server className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
+                    <span className="font-semibold text-[var(--text-primary)]">Runner</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={`rounded-xl border px-2 py-0.5 text-[10px] font-medium ${runnerBadge.cls}`}
+                      data-testid="runner-status-badge"
+                    >
+                      {runnerBadge.label}
+                    </span>
+                    {savingRunner && (
+                      <Loader2 className="h-3 w-3 animate-spin text-indigo-700 dark:text-indigo-400" />
+                    )}
+                  </div>
+                </div>
+                <select
+                  value={sessionPreferredRunner ?? ''}
+                  aria-label="Session runner target"
+                  disabled={savingRunner}
+                  onChange={(e) => void persistRunnerTarget(e.target.value)}
+                  className="mt-2.5 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none disabled:opacity-50"
+                >
+                  {runnerOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.hint ? `${opt.label} — ${opt.hint}` : opt.label}
+                    </option>
+                  ))}
+                </select>
+                {session?.lastRunnerId && (
+                  <p className="mt-1.5 text-[11px] text-[var(--text-muted)]" data-testid="runner-last-run">
+                    Last ran on:{' '}
+                    <span className="font-medium text-[var(--text-secondary)]">
+                      {lastRunner ? runnerDisplayName(lastRunner) : session.lastRunnerId}
+                    </span>
+                  </p>
+                )}
+                <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+                  Applies on the next turn. A pinned runner is a hard pin — work waits for it
+                  instead of falling back to another machine.
+                </p>
+                {runnerWarnings.length > 0 && (
+                  <div className="mt-2 space-y-1.5">
+                    {runnerWarnings.map((warning) => (
+                      <div
+                        key={warning.kind}
+                        className={`rounded-xl border px-2.5 py-1.5 text-[11px] ${runnerTargetWarningToneClasses(warning.tone)}`}
+                      >
+                        {warning.message}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
 
             {/* Computer Use Session Opt-In */}

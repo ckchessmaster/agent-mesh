@@ -12,6 +12,7 @@ import type {
   ShipPolicy,
   ToolEvent,
 } from '@agentmesh/shared';
+import { normalizeRunnerTarget } from '@agentmesh/shared';
 import { and, asc, desc, eq, gte, inArray, isNull, or } from 'drizzle-orm';
 import type { Database } from '../db/index.js';
 import { messages, sessionArtifacts, sessionPhaseEvents, sessions } from '../db/schema.js';
@@ -43,6 +44,10 @@ export interface SessionDto {
   computerUse: boolean;
   memoryEnabled: boolean;
   requiredLabels: string[];
+  /** Explicit runner target for this session (`null` = Auto routing). */
+  preferredRunner: string | null;
+  /** Runner that most recently ran a turn on this session. */
+  lastRunnerId: string | null;
   shipPolicy: Partial<ShipPolicy> | null;
   projectContextSelection: ProjectContextSelection;
   queuedPrompts: QueuedPromptItem[];
@@ -108,6 +113,7 @@ export interface CreateSessionRecordInput {
   computerUse?: boolean;
   memoryEnabled?: boolean;
   requiredLabels?: readonly string[] | null;
+  preferredRunner?: string | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
   benchmarkCellId?: string | null;
@@ -131,6 +137,8 @@ export interface UpdateSessionRecordInput {
   computerUse?: boolean;
   memoryEnabled?: boolean;
   requiredLabels?: readonly string[] | null;
+  preferredRunner?: string | null;
+  lastRunnerId?: string | null;
   shipPolicy?: Partial<ShipPolicy> | null;
   projectContextSelection?: Partial<ProjectContextSelection> | null;
   queuedPrompts?: QueuedPromptItem[];
@@ -284,6 +292,8 @@ function sessionRowToDto(row: SessionRow): SessionDto {
     computerUse: row.computerUse ?? false,
     memoryEnabled: row.memoryEnabled ?? true,
     requiredLabels: normalizeSessionLabels(row.requiredLabels),
+    preferredRunner: normalizeRunnerTarget(row.preferredRunner),
+    lastRunnerId: row.lastRunnerId?.trim() || null,
     shipPolicy: row.shipPolicy ?? null,
     projectContextSelection: normalizeContextSelection(row.projectContextSelection),
     queuedPrompts: row.queuedPrompts ?? [],
@@ -416,6 +426,8 @@ export class DrizzleSessionStore implements SessionStore {
         computerUse: input.computerUse ?? false,
         memoryEnabled: input.memoryEnabled ?? true,
         requiredLabels: normalizeSessionLabels(input.requiredLabels),
+        preferredRunner: normalizeRunnerTarget(input.preferredRunner),
+        lastRunnerId: null,
         shipPolicy: input.shipPolicy ?? null,
         projectContextSelection: normalizeContextSelection(input.projectContextSelection),
         queuedPrompts: [],
@@ -490,6 +502,12 @@ export class DrizzleSessionStore implements SessionStore {
     }
     if (input.requiredLabels !== undefined) {
       patch.requiredLabels = normalizeSessionLabels(input.requiredLabels);
+    }
+    if (input.preferredRunner !== undefined) {
+      patch.preferredRunner = normalizeRunnerTarget(input.preferredRunner);
+    }
+    if (input.lastRunnerId !== undefined) {
+      patch.lastRunnerId = input.lastRunnerId?.trim() || null;
     }
     if (input.shipPolicy !== undefined) patch.shipPolicy = input.shipPolicy;
     if (input.projectContextSelection !== undefined) {
@@ -807,6 +825,8 @@ export class InMemorySessionStore implements SessionStore {
       computerUse: input.computerUse ?? false,
       memoryEnabled: input.memoryEnabled ?? true,
       requiredLabels: normalizeSessionLabels(input.requiredLabels),
+      preferredRunner: normalizeRunnerTarget(input.preferredRunner),
+      lastRunnerId: null,
       shipPolicy: input.shipPolicy ?? null,
       projectContextSelection: normalizeContextSelection(input.projectContextSelection),
       queuedPrompts: [],
@@ -869,6 +889,14 @@ export class InMemorySessionStore implements SessionStore {
         input.requiredLabels !== undefined
           ? normalizeSessionLabels(input.requiredLabels)
           : existing.requiredLabels,
+      preferredRunner:
+        input.preferredRunner !== undefined
+          ? normalizeRunnerTarget(input.preferredRunner)
+          : existing.preferredRunner,
+      lastRunnerId:
+        input.lastRunnerId !== undefined
+          ? input.lastRunnerId?.trim() || null
+          : existing.lastRunnerId,
       shipPolicy: input.shipPolicy !== undefined ? input.shipPolicy : existing.shipPolicy,
       projectContextSelection:
         input.projectContextSelection !== undefined
