@@ -20,7 +20,7 @@ export function UpdateToast({ version, onReload, onDismiss }: UpdateToastProps) 
     <div
       role="status"
       aria-live="polite"
-      className="am-toast-in fixed z-[45] top-[calc(3.5rem+env(safe-area-inset-top,0px)+0.5rem)] left-1/2 w-[calc(100vw-1.5rem)] max-w-sm -translate-x-1/2 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-4 py-3 shadow-2xl backdrop-blur-md sm:top-auto sm:bottom-5 sm:left-auto sm:right-5 sm:w-auto sm:max-w-md sm:translate-x-0 dark:bg-[var(--bg-elevated)]/95"
+      className="am-toast-in fixed z-[45] top-[calc(3.5rem+env(safe-area-inset-top,0px)+0.5rem)] left-1/2 w-[calc(100vw-1.5rem)] max-w-sm -translate-x-1/2 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-3 shadow-2xl sm:top-auto sm:bottom-5 sm:left-auto sm:right-5 sm:w-auto sm:max-w-md sm:translate-x-0 dark:bg-[var(--bg-elevated)]"
     >
       <div className="flex items-center gap-3">
         <div className="min-w-0 flex-1">

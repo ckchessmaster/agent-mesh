@@ -67,9 +67,9 @@ const SESSION_PREVIEW_LIMIT = 5;
 function statusDotClass(status: SessionDto['status']): string {
   switch (status) {
     case 'running':
-      return 'bg-emerald-400 animate-pulse';
+      return 'bg-emerald-400 motion-safe:animate-pulse';
     case 'shipping':
-      return 'bg-indigo-400 animate-pulse';
+      return 'bg-indigo-400 motion-safe:animate-pulse';
     case 'queued':
       return 'bg-sky-400';
     case 'waiting_user':
@@ -764,7 +764,7 @@ export function Sidebar({
       {open && (
         <div className="fixed inset-0 z-40 flex lg:hidden">
           <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-xs"
+            className="fixed inset-0 bg-black/75"
             onClick={onCloseMobile}
           />
           <div className="relative z-10 h-full w-[82vw] max-w-xs shadow-2xl">{content}</div>

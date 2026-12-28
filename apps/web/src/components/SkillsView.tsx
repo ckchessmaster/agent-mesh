@@ -633,7 +633,7 @@ export function SkillsView({
           ) : (
             <div className="space-y-4">
               {/* Mobile Back-to-List Sticky Header */}
-              <div className="sticky top-0 z-10 -mx-3.5 -mt-3.5 mb-1 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/95 px-3.5 py-2.5 backdrop-blur md:hidden">
+              <div className="sticky top-0 z-10 -mx-3.5 -mt-3.5 mb-1 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2.5 md:hidden">
                 <button
                   type="button"
                   onClick={() => setMobileDetailOpen(false)}

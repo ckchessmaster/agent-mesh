@@ -39,7 +39,7 @@ export interface DashboardOverviewTabProps {
   onOverviewLoaded?: (overview: DashboardOverviewResponse) => void;
 }
 
-const POLL_INTERVAL_MS = 15_000;
+const POLL_INTERVAL_MS = 30_000;
 
 function costTierBadgeClass(tier: CostTier | null): string {
   switch (tier) {
@@ -96,8 +96,11 @@ export function DashboardOverviewTab({
   const [actionError, setActionError] = useState<string | null>(null);
   const onOverviewLoadedRef = useRef(onOverviewLoaded);
   onOverviewLoadedRef.current = onOverviewLoaded;
+  const inFlightRef = useRef(false);
 
   const loadOverview = useCallback(async (opts: { silent?: boolean } = {}) => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     if (!opts.silent) setRefreshing(true);
     try {
       const res = await apiClient.getDashboardOverview();
@@ -107,6 +110,7 @@ export function DashboardOverviewTab({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load dashboard overview');
     } finally {
+      inFlightRef.current = false;
       setLoading(false);
       setRefreshing(false);
     }
@@ -123,7 +127,18 @@ export function DashboardOverviewTab({
         void loadOverview({ silent: true });
       }
     }, POLL_INTERVAL_MS);
-    return () => clearInterval(timer);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void loadOverview({ silent: true });
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [loadOverview]);
 
   const handleScanAll = async () => {
@@ -478,6 +493,16 @@ export function DashboardOverviewTab({
             {data && data.attentionQueue.length > 0 ? (
               <div className="space-y-2.5">
                 {data.attentionQueue.map(renderAttentionCard)}
+                {data.attentionQueueTruncated && (
+                  <p
+                    data-testid="attention-queue-truncated"
+                    className="pt-1 text-center text-[11px] text-[var(--text-muted)]"
+                  >
+                    Showing {data.attentionQueue.length} of{' '}
+                    {data.attentionQueueTotal ?? data.attentionQueue.length} items — open a
+                    project&apos;s Security tab to view all findings.
+                  </p>
+                )}
               </div>
             ) : (
               <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] py-8 text-center">
@@ -520,9 +545,9 @@ export function DashboardOverviewTab({
                             s.isStalled
                               ? 'bg-orange-500'
                               : s.status === 'running'
-                                ? 'animate-pulse bg-emerald-400'
+                                ? 'motion-safe:animate-pulse bg-emerald-400'
                                 : s.status === 'shipping'
-                                  ? 'animate-pulse bg-indigo-400'
+                                  ? 'motion-safe:animate-pulse bg-indigo-400'
                                   : s.status === 'waiting_user'
                                     ? 'bg-amber-400'
                                     : 'bg-sky-400'

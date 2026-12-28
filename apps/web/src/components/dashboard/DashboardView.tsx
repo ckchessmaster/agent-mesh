@@ -46,7 +46,7 @@ export function DashboardView({
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-[var(--bg-canvas)] pb-6">
       {/* Sub-navigation tabs */}
-      <div className="sticky top-0 z-10 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3 py-2 backdrop-blur sm:px-6">
+      <div className="sticky top-0 z-10 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 sm:px-6">
         <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-3">
           <div
             role="tablist"

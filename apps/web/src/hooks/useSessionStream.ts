@@ -41,6 +41,10 @@ function reducer(state: LiveStreamState, action: ReducerAction): LiveStreamState
   return applyStreamEvent(state, action.event);
 }
 
+const DELTA_COALESCE_MS = 80;
+
+type DeltaEvent = Extract<RunnerTurnEvent, { type: 'assistant_delta' | 'thought_delta' }>;
+
 export function useSessionStream(
   sessionId: string | null,
   token: string | null,
@@ -73,6 +77,58 @@ export function useSessionStream(
     let source: EventSource | null = null;
     let reconnectTimer: number | null = null;
     let attempt = 0;
+
+    // Coalesce high-frequency assistant_delta / thought_delta bursts so React
+    // re-renders at most once per animation frame / ~80ms window.
+    let pendingAssistantDelta: DeltaEvent | null = null;
+    let pendingThoughtDelta: DeltaEvent | null = null;
+    let flushTimer: number | null = null;
+    let flushRaf: number | null = null;
+
+    const cancelScheduledFlush = () => {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (flushRaf !== null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(flushRaf);
+        flushRaf = null;
+      }
+    };
+
+    const flushPendingDeltas = () => {
+      cancelScheduledFlush();
+      if (pendingThoughtDelta) {
+        const event = pendingThoughtDelta;
+        pendingThoughtDelta = null;
+        dispatch({ type: 'event', event });
+      }
+      if (pendingAssistantDelta) {
+        const event = pendingAssistantDelta;
+        pendingAssistantDelta = null;
+        dispatch({ type: 'event', event });
+      }
+    };
+
+    const scheduleDeltaFlush = () => {
+      if (flushTimer !== null || flushRaf !== null) return;
+      const isHidden =
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      if (!isHidden && typeof window.requestAnimationFrame === 'function') {
+        flushRaf = window.requestAnimationFrame(() => {
+          flushRaf = null;
+          flushTimer = window.setTimeout(() => {
+            flushTimer = null;
+            flushPendingDeltas();
+          }, DELTA_COALESCE_MS);
+        });
+      } else {
+        flushTimer = window.setTimeout(() => {
+          flushTimer = null;
+          flushPendingDeltas();
+        }, DELTA_COALESCE_MS);
+      }
+    };
 
     const connect = () => {
       if (cancelled) return;
@@ -115,6 +171,29 @@ export function useSessionStream(
           if (eventId) {
             lastEventIdRef.current = eventId;
           }
+
+          if (parsed.type === 'assistant_delta') {
+            pendingAssistantDelta = pendingAssistantDelta
+              ? { ...parsed, delta: pendingAssistantDelta.delta + parsed.delta }
+              : parsed;
+            scheduleDeltaFlush();
+            return;
+          }
+
+          if (parsed.type === 'thought_delta') {
+            pendingThoughtDelta = pendingThoughtDelta
+              ? { ...parsed, delta: pendingThoughtDelta.delta + parsed.delta }
+              : parsed;
+            scheduleDeltaFlush();
+            return;
+          }
+
+          // Flush any buffered deltas immediately before discrete events so
+          // ordering is always preserved.
+          if (pendingAssistantDelta || pendingThoughtDelta) {
+            flushPendingDeltas();
+          }
+
           dispatch({ type: 'event', event: parsed });
 
           if (parsed.type === 'turn_started') {
@@ -148,6 +227,7 @@ export function useSessionStream(
 
       source.onerror = () => {
         if (cancelled) return;
+        flushPendingDeltas();
         source?.close();
         source = null;
         attempt += 1;
@@ -182,6 +262,9 @@ export function useSessionStream(
 
     return () => {
       cancelled = true;
+      cancelScheduledFlush();
+      pendingAssistantDelta = null;
+      pendingThoughtDelta = null;
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleWakeOrOnline);
       }

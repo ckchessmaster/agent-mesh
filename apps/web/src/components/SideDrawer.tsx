@@ -1921,7 +1921,7 @@ export function SideDrawer({
 
       {/* Mobile & tablet slide-over sheet */}
       <div className="fixed inset-0 z-40 flex justify-end xl:hidden">
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs" onClick={onClose} />
+        <div className="fixed inset-0 bg-black/75" onClick={onClose} />
         <div className="relative z-10 h-full w-full shadow-2xl sm:w-[92vw] sm:max-w-md">{drawerBody}</div>
       </div>
 
