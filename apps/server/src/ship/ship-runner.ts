@@ -693,6 +693,15 @@ function formatReleaseMessage(run: ShipRunDto, repo: RepoDto): string {
   ].join('\n');
 }
 
+/**
+ * Deterministic ordering for per-repo release leader election:
+ * earliest `createdAt` wins, with `id` as a stable tie-breaker.
+ */
+function compareShipRunOrder(a: ShipRunDto, b: ShipRunDto): number {
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+  return a.id.localeCompare(b.id);
+}
+
 function normalizePipelineDetails(
   existing?: Partial<ShipPipelineDetails> | null,
 ): ShipPipelineDetails {
@@ -722,6 +731,10 @@ function normalizePipelineDetails(
     releaseTagStrategy: existing?.releaseTagStrategy ?? null,
     releaseRerunRequestedAt: existing?.releaseRerunRequestedAt ?? null,
     ...(existing?.releaseSkipped !== undefined ? { releaseSkipped: existing.releaseSkipped } : {}),
+    releaseQueuedBehindRunId: existing?.releaseQueuedBehindRunId ?? null,
+    releaseQueuedBehindTag: existing?.releaseQueuedBehindTag ?? null,
+    releaseCoalescedIntoRunId: existing?.releaseCoalescedIntoRunId ?? null,
+    releaseCoalescedFromRunIds: existing?.releaseCoalescedFromRunIds ?? [],
     updatedAt: existing?.updatedAt ?? null,
   };
 }
@@ -1333,6 +1346,14 @@ export class ShipRunner {
     const session = await this.deps.sessionStore.getById(sessionId);
     if (session && (session.status === 'shipping' || session.status === 'running')) {
       await this.deps.sessionStore.update(sessionId, { status: 'idle' });
+    }
+
+    if (latest.status === 'releasing') {
+      try {
+        await this.unblockReleaseFollowers(latest);
+      } catch {
+        // Best-effort: followers re-elect on their own tick if this fails.
+      }
     }
 
     this.emitShipUpdated(cancelled, 'Ship run cancelled.');
@@ -3207,6 +3228,115 @@ export class ShipRunner {
     return completed;
   }
 
+  /**
+   * Lists other active `releasing` ship runs for the same repository, ordered
+   * deterministically (createdAt, then id) for per-repo release leader election.
+   */
+  private async listSameRepoReleasingRuns(run: ShipRunDto): Promise<ShipRunDto[]> {
+    const session = await this.deps.sessionStore.getById(run.sessionId);
+    if (!session?.repoId) return [];
+    const active = await this.deps.shipStore.listActive();
+    const candidates: ShipRunDto[] = [];
+    for (const other of active) {
+      if (other.id === run.id || other.status !== 'releasing') continue;
+      const otherSession = await this.deps.sessionStore.getById(other.sessionId);
+      if (otherSession?.repoId !== session.repoId) continue;
+      candidates.push(other);
+    }
+    return candidates.sort(compareShipRunOrder);
+  }
+
+  /**
+   * Clears queue/coalesce pointers on same-repo followers waiting on a run that
+   * just failed or was cancelled, so they re-elect a leader and cut the
+   * follow-up release themselves instead of failing with the leader.
+   */
+  private async unblockReleaseFollowers(failedRun: ShipRunDto): Promise<void> {
+    const active = await this.deps.shipStore.listActive();
+    for (const other of active) {
+      if (other.id === failedRun.id || other.status !== 'releasing') continue;
+      const details = normalizePipelineDetails(other.pipelineDetails);
+      const pointsAtFailedRun =
+        details.releaseQueuedBehindRunId === failedRun.id ||
+        details.releaseCoalescedIntoRunId === failedRun.id;
+      if (!pointsAtFailedRun) continue;
+      await this.deps.shipStore.update(other.id, {
+        pipelineDetails: {
+          ...details,
+          releaseWorkflowStatus: 'none',
+          releaseQueuedBehindRunId: null,
+          releaseQueuedBehindTag: null,
+          releaseCoalescedIntoRunId: null,
+          updatedAt: this.getNow().toISOString(),
+        },
+      });
+    }
+  }
+
+  /**
+   * Completes every coalesced follower run folded into the leader's release with
+   * the leader's tag, resets their sessions, and notifies their owners.
+   */
+  private async completeCoalescedFollowers(
+    leaderRun: ShipRunDto,
+    leaderDetails: ShipPipelineDetails,
+    repo: RepoDto,
+    releaseTag: string,
+    releaseUrl: string | null,
+    releasePublished: boolean,
+    releaseDraft: boolean,
+    workflowState: ShipReleaseWorkflowState,
+  ): Promise<void> {
+    const coalescedIds = new Set(leaderDetails.releaseCoalescedFromRunIds ?? []);
+    const active = await this.deps.shipStore.listActive();
+    const followers: ShipRunDto[] = [];
+    for (const other of active) {
+      if (other.id === leaderRun.id || other.status !== 'releasing') continue;
+      const otherDetails = normalizePipelineDetails(other.pipelineDetails);
+      if (
+        coalescedIds.has(other.id) ||
+        otherDetails.releaseCoalescedIntoRunId === leaderRun.id
+      ) {
+        coalescedIds.add(other.id);
+        followers.push(other);
+      }
+    }
+
+    for (const follower of followers) {
+      const followerDetails: ShipPipelineDetails = {
+        ...normalizePipelineDetails(follower.pipelineDetails),
+        releaseWorkflowStatus: workflowState,
+        releasePublished,
+        releaseDraft,
+        releaseQueuedBehindRunId: null,
+        releaseQueuedBehindTag: null,
+        releaseSkipped: false,
+        updatedAt: this.getNow().toISOString(),
+      };
+      const completedFollower =
+        (await this.deps.shipStore.update(follower.id, {
+          releaseTag,
+          releaseUrl,
+          pipelineDetails: followerDetails,
+          status: 'completed',
+          lastError: null,
+        })) ?? follower;
+
+      const followerSession = await this.deps.sessionStore.getById(follower.sessionId);
+      if (!followerSession) continue;
+      await this.deps.sessionStore.update(followerSession.id, { status: 'idle', phase: 'qa' });
+      this.emitShipUpdated(completedFollower, `Released ${releaseTag} (coalesced).`);
+      await this.postChatSummary(
+        followerSession.id,
+        formatReleaseMessage(completedFollower, repo),
+      );
+      await this.notifyPush(followerSession, {
+        title: `Released ${releaseTag}: ${repo.name}`,
+        body: releaseUrl ?? `Release ${releaseTag} completed for ${repo.name}.`,
+      });
+    }
+  }
+
   private async handleReleasingState(
     run: ShipRunDto,
     session: SessionDto,
@@ -3219,7 +3349,116 @@ export class ShipRunner {
       const baseBranch = policy.releaseBranch || policy.defaultBaseBranch || repo.defaultBranch || 'main';
       const pat = await this.deps.repoStore.getDecryptedGithubPat(repo.id);
       const runnerOpts = await this.resolveProjectRunnerOptions(session);
-      const details = normalizePipelineDetails(run.pipelineDetails);
+      let details = normalizePipelineDetails(run.pipelineDetails);
+
+      // If this run was already folded into an in-flight leader's release, wait
+      // silently for that release to finalize instead of dispatching or posting.
+      if (
+        details.releaseCoalescedIntoRunId &&
+        details.releaseCoalescedIntoRunId !== run.id
+      ) {
+        const anchor = await this.deps.shipStore.getById(details.releaseCoalescedIntoRunId);
+        if (anchor && anchor.status === 'releasing') {
+          return run;
+        }
+        // Stale coalesce pointer (leader finished or vanished); clear and re-elect.
+        details = {
+          ...details,
+          releaseCoalescedIntoRunId: null,
+          releaseQueuedBehindRunId: null,
+          releaseQueuedBehindTag: null,
+        };
+      }
+
+      // Per-repo release lock: serialize concurrent releases on the same repo so
+      // two ship runs never compute and push the same next semver tag at once.
+      const sameRepoReleasing = await this.listSameRepoReleasingRuns(run);
+      const taggedLeader = sameRepoReleasing.find((other) => other.releaseTag) ?? null;
+      const untaggedOthers = sameRepoReleasing.filter((other) => !other.releaseTag);
+      const earliestUntaggedOther = untaggedOthers[0] ?? null;
+      const leader =
+        taggedLeader ??
+        (earliestUntaggedOther && compareShipRunOrder(earliestUntaggedOther, run) < 0
+          ? earliestUntaggedOther
+          : run);
+
+      if (leader.id !== run.id) {
+        // Follower: stay in `releasing` with no tag while the leader cuts its release.
+        const leaderTag = leader.releaseTag ?? null;
+        const alreadyWaiting =
+          details.releaseWorkflowStatus === 'waiting_for_release' &&
+          details.releaseQueuedBehindRunId === leader.id &&
+          details.releaseQueuedBehindTag === leaderTag;
+        if (alreadyWaiting) {
+          return run;
+        }
+        const waitingDetails: ShipPipelineDetails = {
+          ...details,
+          releaseWorkflowStatus: 'waiting_for_release',
+          releaseQueuedBehindRunId: leader.id,
+          releaseQueuedBehindTag: leaderTag,
+          releaseCoalescedFromRunIds: [],
+          updatedAt: this.getNow().toISOString(),
+        };
+        const waiting =
+          (await this.deps.shipStore.update(run.id, {
+            pipelineDetails: waitingDetails,
+          })) ?? run;
+        this.emitShipUpdated(
+          waiting,
+          leaderTag
+            ? `Waiting for release ${leaderTag} to finish before releasing.`
+            : 'Waiting for an in-progress release on this repo to finish.',
+        );
+        await this.postChatSummary(
+          session.id,
+          leaderTag
+            ? `Waiting for release \`${leaderTag}\` to finish before releasing.`
+            : 'Waiting for an in-progress release on this repo to finish before releasing.',
+        );
+        return waiting;
+      }
+
+      // This run is the elected release leader for its repo. Clear any stale wait
+      // pointers and record the coalesced batch of untagged same-repo followers,
+      // whose merged commits are already on origin/<targetBranch>.
+      const followers = untaggedOthers;
+      const leaderDetails: ShipPipelineDetails = {
+        ...details,
+        releaseQueuedBehindRunId: null,
+        releaseQueuedBehindTag: null,
+        releaseCoalescedIntoRunId: null,
+        releaseCoalescedFromRunIds: followers.map((f) => f.id),
+        updatedAt: this.getNow().toISOString(),
+      };
+      await this.deps.shipStore.update(run.id, { pipelineDetails: leaderDetails });
+      for (const follower of followers) {
+        const followerDetails = normalizePipelineDetails(follower.pipelineDetails);
+        if (followerDetails.releaseCoalescedIntoRunId === run.id) {
+          continue; // Already marked; avoid duplicate chat notes on repeated ticks.
+        }
+        const markedFollower =
+          (await this.deps.shipStore.update(follower.id, {
+            pipelineDetails: {
+              ...followerDetails,
+              releaseCoalescedIntoRunId: run.id,
+              releaseQueuedBehindRunId: null,
+              releaseQueuedBehindTag: null,
+              updatedAt: this.getNow().toISOString(),
+            },
+          })) ?? follower;
+        const followerSession = await this.deps.sessionStore.getById(follower.sessionId);
+        if (followerSession) {
+          this.emitShipUpdated(
+            markedFollower,
+            'Coalesced into the release being cut now by another ship run on this repo.',
+          );
+          await this.postChatSummary(
+            followerSession.id,
+            'Your merged changes are included in the release being cut now by another ship run on this repo — no separate release is needed.',
+          );
+        }
+      }
 
       let targetReleaseVersion: string | null =
         details.releaseTagStrategy !== 'bump'
@@ -3291,7 +3530,9 @@ export class ShipRunner {
       const releaseTaggedAt = this.getNow().toISOString();
       const releaseTargetSha = parsed?.targetCommitish?.trim() || null;
       const nextDetails: ShipPipelineDetails = {
-        ...normalizePipelineDetails(run.pipelineDetails),
+        // Spread the persisted leader details (carries releaseCoalescedFromRunIds
+        // needed to complete coalesced followers in finalizeRelease).
+        ...leaderDetails,
         releaseTargetSha,
         releaseTaggedAt,
         releaseWorkflowStatus: 'discovering',
@@ -3579,6 +3820,26 @@ export class ShipRunner {
       title: `Released ${releaseTag}: ${repo.name}`,
       body: releaseUrl ?? `Release ${releaseTag} completed for ${repo.name}.`,
     });
+
+    // Complete any same-repo follower runs coalesced into this release. Failures
+    // here are non-fatal: followers stay active and re-elect a leader on the
+    // next tick, cutting their own follow-up release.
+    try {
+      await this.completeCoalescedFollowers(
+        run,
+        details,
+        repo,
+        releaseTag,
+        releaseUrl,
+        releasePublished,
+        releaseDraft,
+        workflowState,
+      );
+    } catch (err) {
+      this.deps.logger?.warn?.(
+        `[ship] completeCoalescedFollowers failed for run ${run.id}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     return completed;
   }
 
@@ -3599,6 +3860,16 @@ export class ShipRunner {
     ciStatus?: CiStatus,
     pipelineDetails?: ShipPipelineDetails | null,
   ): Promise<ShipRunDto> {
+    // A failed releasing run must not strand same-repo followers: clear their
+    // wait/coalesce pointers so they re-elect a leader and cut a follow-up.
+    if (run.status === 'releasing') {
+      try {
+        await this.unblockReleaseFollowers(run);
+      } catch {
+        // Best-effort: followers re-elect on their own tick if this fails.
+      }
+    }
+
     const failed =
       (await this.deps.shipStore.update(run.id, {
         status: 'failed',

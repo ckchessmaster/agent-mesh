@@ -202,3 +202,84 @@ describe('ship UI helpers', () => {
     expect(summary.tone).toBe('emerald');
   });
 });
+
+describe('queued release stage summaries', () => {
+  it('shows a Queued badge for coalesced releasing runs folded into another release', () => {
+    const coalescedRun = makeRun({
+      status: 'releasing',
+      prNumber: 202,
+      mergedAt: '2026-12-28T00:01:00.000Z',
+      pipelineDetails: {
+        prChecks: [],
+        releaseWorkflowStatus: 'running',
+        releaseWorkflowRuns: [],
+        releasePublished: false,
+        releaseDraft: false,
+        releaseCoalescedIntoRunId: 'ship-leader',
+        releaseQueuedBehindTag: 'v3.20.0',
+      },
+    });
+
+    const summary = summarizeShipStage(coalescedRun);
+    expect(summary.badge).toBe('Queued');
+    expect(summary.summary).toBe('Coalesced into release');
+    expect(summary.detail).toBe('v3.20.0');
+    expect(summary.tone).toBe('indigo');
+    expect(summary.spinning).toBe(true);
+  });
+
+  it('shows a Queued badge while waiting for an in-flight release on the same repo', () => {
+    const waitingRun = makeRun({
+      status: 'releasing',
+      prNumber: 203,
+      mergedAt: '2026-12-28T00:01:00.000Z',
+      pipelineDetails: {
+        prChecks: [],
+        releaseWorkflowStatus: 'waiting_for_release',
+        releaseWorkflowRuns: [],
+        releasePublished: false,
+        releaseDraft: false,
+        releaseQueuedBehindRunId: 'ship-leader',
+        releaseQueuedBehindTag: 'v3.20.0',
+      },
+    });
+
+    const summary = summarizeShipStage(waitingRun);
+    expect(summary.badge).toBe('Queued');
+    expect(summary.summary).toBe('Waiting for v3.20.0');
+    expect(summary.detail).toBe('Will coalesce after it finishes');
+
+    // Without a known tag yet, fall back to the generic waiting copy
+    const waitingNoTag = makeRun({
+      status: 'releasing',
+      pipelineDetails: {
+        prChecks: [],
+        releaseWorkflowStatus: 'waiting_for_release',
+        releaseWorkflowRuns: [],
+        releasePublished: false,
+        releaseDraft: false,
+        releaseQueuedBehindRunId: 'ship-leader',
+        releaseQueuedBehindTag: null,
+      },
+    });
+    const fallback = summarizeShipStage(waitingNoTag);
+    expect(fallback.badge).toBe('Queued');
+    expect(fallback.summary).toBe('Waiting for active release');
+  });
+
+  it('still shows Tagging for an untagged releasing run with no queue pointers', () => {
+    const taggingRun = makeRun({
+      status: 'releasing',
+      pipelineDetails: {
+        prChecks: [],
+        releaseWorkflowStatus: 'none',
+        releaseWorkflowRuns: [],
+        releasePublished: false,
+        releaseDraft: false,
+      },
+    });
+    const summary = summarizeShipStage(taggingRun);
+    expect(summary.badge).toBe('Tagging');
+    expect(summary.summary).toBe('Tagging release…');
+  });
+});

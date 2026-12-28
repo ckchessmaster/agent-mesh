@@ -949,7 +949,9 @@ export function SideDrawer({
                     );
 
                     const releasePipelineSummary =
-                      releaseWorkflowStatus === 'discovering'
+                      releaseWorkflowStatus === 'waiting_for_release'
+                        ? 'Waiting for release'
+                        : releaseWorkflowStatus === 'discovering'
                         ? 'Discovering tag-triggered workflows…'
                         : releaseWorkflowStatus === 'running'
                           ? `Running ${releaseWorkflowRuns.length || 1} release workflow${releaseWorkflowRuns.length === 1 ? '' : 's'}…`
