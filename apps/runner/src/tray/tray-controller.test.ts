@@ -326,4 +326,94 @@ describe('WindowsTrayController', () => {
 
     await ctrl.dispose();
   });
+
+  it('logs [tray] lifecycle events (ready, first state, diag, action)', async () => {
+    const fake = createFakeTransport();
+    const daemon = createDaemonStub(0, [makeStrataStatus()]);
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const ctrl = new WindowsTrayController({
+      daemon: daemon as never,
+      transport: fake.transport,
+      logFilePath: 'C:\\AgentMesh\\runner.log',
+      runnerDir: 'C:\\AgentMesh',
+      autostart: {
+        supported: false,
+        getStatus: async () => ({ installed: false }),
+        install: async () => {},
+        uninstall: async () => {},
+      },
+      onQuit: vi.fn(),
+      onRestart: vi.fn(),
+      logger,
+      stateDebounceMs: 0,
+      strataPollIntervalMs: 0,
+    });
+
+    await ctrl.start();
+    // start() already pushed the initial state; 'ready' pushes again but the
+    // first-state log must fire exactly once.
+    fake.emit({ event: 'ready' });
+    fake.emit({ event: 'diag', message: 'menu opening (items=5)' });
+    fake.emit({ event: 'action', action: { type: 'open_logs' } });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(logger.info).toHaveBeenCalledWith('[tray] Worker ready');
+    expect(logger.info).toHaveBeenCalledWith('[tray] menu opening (items=5)');
+    expect(logger.info).toHaveBeenCalledWith('[tray] Action received: open_logs');
+    const firstStateLogs = logger.info.mock.calls.filter((args) =>
+      String(args[0]).startsWith('[tray] First state pushed'),
+    );
+    expect(firstStateLogs).toHaveLength(1);
+    expect(firstStateLogs[0]?.[0]).toContain('iconState=');
+    expect(firstStateLogs[0]?.[0]).toContain('connected=true');
+
+    await ctrl.dispose();
+  });
+
+  it('warns when open_web_ui arrives without a derivable webUiUrl', async () => {
+    const fake = createFakeTransport();
+    const daemon = createDaemonStub(0, []);
+    daemon.getStateSnapshot.mockReturnValue({
+      runnerId: 'win-pc',
+      role: 'local' as const,
+      version: '3.0.0',
+      connected: true,
+      draining: false,
+      activeTurnCount: 0,
+      activeTurnIds: [],
+      serverWsUrl: '',
+    });
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const openTarget = vi.fn();
+    const ctrl = new WindowsTrayController({
+      daemon: daemon as never,
+      transport: fake.transport,
+      logFilePath: 'C:\\AgentMesh\\runner.log',
+      runnerDir: 'C:\\AgentMesh',
+      autostart: {
+        supported: false,
+        getStatus: async () => ({ installed: false }),
+        install: async () => {},
+        uninstall: async () => {},
+      },
+      onQuit: vi.fn(),
+      onRestart: vi.fn(),
+      openTarget,
+      logger,
+      stateDebounceMs: 0,
+      strataPollIntervalMs: 0,
+    });
+
+    await ctrl.start();
+    fake.emit({ event: 'action', action: { type: 'open_web_ui' } });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(logger.info).toHaveBeenCalledWith('[tray] Action received: open_web_ui');
+    expect(openTarget).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      '[tray] open_web_ui requested but no webUiUrl is available',
+    );
+
+    await ctrl.dispose();
+  });
 });

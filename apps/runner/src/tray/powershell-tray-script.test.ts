@@ -84,4 +84,95 @@ describe('WINDOWS_TRAY_WORKER_SCRIPT', () => {
     expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain('[Console]::In.ReadLineAsync()');
     expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain('System.Windows.Forms.Timer');
   });
+
+  it('declares SetForegroundWindow in NativeMethods', () => {
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain(
+      'public static extern bool SetForegroundWindow(System.IntPtr hWnd);',
+    );
+  });
+
+  it('does not rely on passive ContextMenuStrip auto-show', () => {
+    // WinForms' implicit WM_CONTEXTMENU handling can silently fail to
+    // foreground the popup from a hidden process on Windows 11, so the menu
+    // must be shown explicitly by the MouseUp handler instead. Comments may
+    // explain the removal; executable lines must not assign it.
+    const codeLines = WINDOWS_TRAY_WORKER_SCRIPT.split('\n').filter(
+      (line) => !line.trimStart().startsWith('#'),
+    );
+    const offending = codeLines.filter((line) =>
+      line.includes('$script:notifyIcon.ContextMenuStrip'),
+    );
+    expect(offending).toEqual([]);
+  });
+
+  it('shows the context menu explicitly on right-click via SetForegroundWindow + menu.Show', () => {
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain('$script:notifyIcon.Add_MouseUp');
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain(
+      'if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Right) { return }',
+    );
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain(
+      '[AgentMeshTray.NativeMethods]::SetForegroundWindow($script:invoker.Handle)',
+    );
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain(
+      '$script:menu.Show([System.Windows.Forms.Cursor]::Position)',
+    );
+    // Failures must be reported, not swallowed.
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain(
+      "event = 'error'; message = \"right-click menu failed:",
+    );
+  });
+
+  it('leaves single left-click unhandled (no menu, no Web UI)', () => {
+    // Only right button is handled in MouseUp; left must early-return.
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).not.toContain('MouseButtons]::Left');
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).not.toContain('$script:notifyIcon.Add_Click');
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).not.toContain('$script:notifyIcon.Add_MouseClick');
+    // Double-click (not single left-click) is what opens the Web UI.
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain('$script:notifyIcon.Add_DoubleClick');
+  });
+
+  it('seeds the fallback startup menu before the tray icon becomes visible', () => {
+    const script = WINDOWS_TRAY_WORKER_SCRIPT;
+    expect(script).toContain('function Initialize-DefaultMenu');
+    // The standalone call (not the function definition) must run before the
+    // icon is shown, so right-click works even before the first update_state.
+    const callIdx = script.indexOf('\nInitialize-DefaultMenu\n');
+    const visibleIdx = script.indexOf('$script:notifyIcon.Visible = $true');
+    expect(callIdx).toBeGreaterThan(-1);
+    expect(visibleIdx).toBeGreaterThan(-1);
+    expect(callIdx).toBeLessThan(visibleIdx);
+
+    // The fallback menu must contain the agreed items.
+    const initBlock = script
+      .split('function Initialize-DefaultMenu')[1]
+      ?.split('\nInitialize-DefaultMenu\n')[0];
+    expect(initBlock).toBeDefined();
+    expect(initBlock).toContain("'AgentMesh Runner — Starting...'");
+    expect(initBlock).toContain("'Open Logs'");
+    expect(initBlock).toContain("'Open Runner Folder'");
+    expect(initBlock).toContain("'Restart Runner'");
+    expect(initBlock).toContain("'Quit Runner'");
+  });
+
+  it('emits diag events for menu opening and tray clicks', () => {
+    const openingBlock = WINDOWS_TRAY_WORKER_SCRIPT.split('$script:menu.Add_Opening({')[1]?.split(
+      '$script:menu.Add_Closed',
+    )[0];
+    expect(openingBlock).toBeDefined();
+    expect(openingBlock).toContain("event = 'diag'");
+    expect(openingBlock).toContain('menu opening (items=$($script:menu.Items.Count))');
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain("message = 'right_click received'");
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain("message = 'double_click received'");
+  });
+
+  it('reports tray menu rebuild failures instead of swallowing them', () => {
+    const applyBlock = WINDOWS_TRAY_WORKER_SCRIPT.split('function Apply-TrayState')[1]?.split(
+      '$script:menu.Add_Opening',
+    )[0];
+    expect(applyBlock).toBeDefined();
+    expect(applyBlock).toContain('catch');
+    expect(applyBlock).toContain("event = 'error'; message = \"tray menu rebuild failed:");
+    // On failure the fallback menu is restored so right-click still works.
+    expect(applyBlock).toContain('Initialize-DefaultMenu');
+  });
 });

@@ -60,6 +60,7 @@ export type TrayEvent =
   | { event: 'ready' }
   | { event: 'action'; action: TrayAction }
   | { event: 'confirm_result'; id: string; confirmed: boolean }
+  | { event: 'diag'; message: string }
   | { event: 'error'; message: string };
 
 export interface TrayTransportHandlers {
