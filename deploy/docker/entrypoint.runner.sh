@@ -17,7 +17,7 @@ export WORKSPACES_ROOT STATE_ROOT
 npm_config_prefix="${npm_config_prefix:-${STATE_ROOT}/.npm-global}"
 export npm_config_prefix
 
-export PATH="${npm_config_prefix}/bin:${HOME_DIR}/.local/bin:/usr/local/bin:${PATH}"
+export PATH="${npm_config_prefix}/bin:${HOME_DIR}/.local/bin:${HOME_DIR}/.dotnet/tools:/usr/local/dotnet-tools:/usr/local/go/bin:/usr/local/bin:${PATH}"
 export REMOTE_CONTAINERS="${REMOTE_CONTAINERS:-true}"
 
 # Allow direct shell execution when invoked with bash or sh (e.g. debugging)
@@ -903,7 +903,7 @@ touch "${HOME_DIR}/.bashrc"
 sed -i '/^export COPILOT_GITHUB_TOKEN=/d;/^export AGENTMESH_GITHUB_TOKEN=/d;/^export GH_TOKEN=/d;/^export GITHUB_TOKEN=/d' "${HOME_DIR}/.bashrc" 2>/dev/null || true
 
 if ! grep -qF "${npm_config_prefix}/bin" "${HOME_DIR}/.bashrc" 2>/dev/null; then
-    echo "export PATH=\"${npm_config_prefix}/bin:${HOME_DIR}/.local/bin:/usr/local/bin:\$PATH\"" >> "${HOME_DIR}/.bashrc"
+    echo "export PATH=\"${npm_config_prefix}/bin:${HOME_DIR}/.local/bin:${HOME_DIR}/.dotnet/tools:/usr/local/dotnet-tools:/usr/local/go/bin:/usr/local/bin:\$PATH\"" >> "${HOME_DIR}/.bashrc"
 fi
 if ! grep -q 'REMOTE_CONTAINERS' "${HOME_DIR}/.bashrc" 2>/dev/null; then
     echo 'export REMOTE_CONTAINERS="true"' >> "${HOME_DIR}/.bashrc"

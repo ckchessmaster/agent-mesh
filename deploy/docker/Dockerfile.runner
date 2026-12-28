@@ -29,6 +29,8 @@ FROM node:22-bookworm-slim AS runtime
 # Toolchain pin overrides (empty = resolve latest stable at build time)
 ARG GO_VERSION=""
 ARG DOTNET_CHANNEL="STS"
+ARG DOTNET_LTS_CHANNEL="10.0"
+ARG DOTNET_EF_VERSION=""
 ARG HELM_VERSION=""
 ARG TRIVY_VERSION="0.69.3"
 
@@ -44,7 +46,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     XDG_CACHE_HOME="/home/node/.cache" \
     XDG_CONFIG_HOME="/home/node/.config" \
     XDG_DATA_HOME="/home/node/.local/share" \
-    PATH="/workspaces/.state/.npm-global/bin:/home/node/.local/bin:/usr/local/go/bin:/usr/local/bin:${PATH}" \
+    PATH="/workspaces/.state/.npm-global/bin:/home/node/.local/bin:/home/node/.dotnet/tools:/usr/local/dotnet-tools:/usr/local/go/bin:/usr/local/bin:${PATH}" \
     DOTNET_ROOT="/usr/share/dotnet" \
     DOTNET_CLI_HOME="/home/node" \
     DOTNET_CLI_TELEMETRY_OPTOUT="1" \
@@ -100,14 +102,18 @@ RUN printf 'Acquire::ForceIPv4 "true";\nAcquire::Retries "5";\nAcquire::http::Ti
 #    Kept as its own layer so toolchain bumps don't invalidate the npm harness layer above.
 #    Version lookups avoid api.github.com (rate-limited from CI runners); the Helm tag is
 #    resolved via the github.com releases/latest redirect instead.
-RUN echo "==> apt: build tools + Python tooling" \
+RUN echo "==> apt: build tools + Python tooling + CLI utilities" \
     && apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
+        file \
+        gettext-base \
         libicu72 \
         pkg-config \
+        postgresql-client \
         python3-dev \
         python3-pip \
         python3-venv \
+        xxd \
     && rm -rf /var/lib/apt/lists/* \
     && echo "==> uv" \
     && curl -4fsSL --retry 5 --retry-all-errors https://astral.sh/uv/install.sh \
@@ -121,7 +127,7 @@ RUN echo "==> apt: build tools + Python tooling" \
     && curl -4fsSL --retry 5 --retry-all-errors "https://go.dev/dl/${GO_VERSION}.linux-${ARCH}.tar.gz" -o /tmp/go.tgz \
     && tar -C /usr/local -xzf /tmp/go.tgz \
     && rm -f /tmp/go.tgz \
-    && rm -rf /usr/local/go/src /usr/local/go/test /usr/local/go/docs /usr/local/go/api \
+    && rm -rf /usr/local/go/test /usr/local/go/docs /usr/local/go/api \
     && ln -sf /usr/local/go/bin/go /usr/local/bin/go \
     && ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt \
     && echo "==> Helm" \
@@ -137,11 +143,25 @@ RUN echo "==> apt: build tools + Python tooling" \
     && install -m 0755 "/tmp/linux-${ARCH}/helm" /usr/local/bin/helm \
     && rm -rf /tmp/helm.tgz /tmp/helm.sha256 "/tmp/linux-${ARCH}" \
     && DOTNET_CHANNEL="${DOTNET_CHANNEL:-STS}" \
-    && echo "==> .NET SDK (channel ${DOTNET_CHANNEL})" \
+    && DOTNET_LTS_CHANNEL="${DOTNET_LTS_CHANNEL:-10.0}" \
+    && echo "==> .NET SDK (channels ${DOTNET_LTS_CHANNEL} LTS + ${DOTNET_CHANNEL})" \
     && curl -4fsSL --retry 5 --retry-all-errors https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh \
-    && bash /tmp/dotnet-install.sh --channel "${DOTNET_CHANNEL}" --install-dir /usr/share/dotnet --no-path \
+    && bash /tmp/dotnet-install.sh --channel "${DOTNET_LTS_CHANNEL}" --install-dir /usr/share/dotnet --no-path \
+    && if [[ "${DOTNET_CHANNEL}" != "${DOTNET_LTS_CHANNEL}" ]]; then \
+        bash /tmp/dotnet-install.sh --channel "${DOTNET_CHANNEL}" --install-dir /usr/share/dotnet --no-path; \
+    fi \
     && rm -f /tmp/dotnet-install.sh \
     && ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet \
+    && echo "==> dotnet-ef (global tool)" \
+    && DOTNET_EF_VERSION="${DOTNET_EF_VERSION:-$(curl -4fsSL --retry 5 --retry-all-errors https://api.nuget.org/v3-flatcontainer/dotnet-ef/index.json | jq -r '[.versions[] | select(test("^10\\.[0-9]+\\.[0-9]+$"))] | sort_by(. | split(".") | map(tonumber)) | last // empty')}" \
+    && if [[ ! "${DOTNET_EF_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "ERROR: could not resolve a stable dotnet-ef 10.x version from NuGet; set the DOTNET_EF_VERSION build arg to pin it"; exit 1; fi \
+    && echo "==> dotnet-ef ${DOTNET_EF_VERSION}" \
+    && mkdir -p /usr/local/dotnet-tools \
+    && DOTNET_CLI_HOME="/tmp/dotnet-build-home" \
+        NUGET_PACKAGES="/tmp/nuget-packages" \
+        dotnet tool install --tool-path /usr/local/dotnet-tools dotnet-ef --version "${DOTNET_EF_VERSION}" \
+    && rm -rf /tmp/dotnet-build-home /tmp/nuget-packages \
+    && chmod -R a+rX /usr/local/dotnet-tools \
     && echo "==> Trivy ${TRIVY_VERSION}" \
     && if [[ "${TRIVY_VERSION}" == "0.69.4" ]]; then echo "ERROR: Trivy v0.69.4 is blocked due to CVE-2026-33634"; exit 1; fi \
     && case "${ARCH}" in amd64) TRIVY_ARCH="Linux-64bit" ;; arm64) TRIVY_ARCH="Linux-ARM64" ;; *) echo "Unsupported arch ${ARCH}"; exit 1 ;; esac \
@@ -153,7 +173,17 @@ RUN echo "==> apt: build tools + Python tooling" \
     && echo "${TRIVY_SHA}  /tmp/${TRIVY_TAR}" | sha256sum -c - \
     && tar -C /usr/local/bin -xzf "/tmp/${TRIVY_TAR}" trivy \
     && chmod 0755 /usr/local/bin/trivy \
-    && rm -f "/tmp/${TRIVY_TAR}" /tmp/trivy.checksums
+    && rm -f "/tmp/${TRIVY_TAR}" /tmp/trivy.checksums \
+    && echo "==> Toolchain smoke tests" \
+    && test -d /usr/local/go/src/context \
+    && mkdir -p /tmp/go-smoke /tmp/go-smoke-cache \
+    && printf 'package main\nimport ("context"; "fmt")\nfunc main() { fmt.Println(context.Background()) }\n' > /tmp/go-smoke/main.go \
+    && GOTOOLCHAIN=local GOCACHE=/tmp/go-smoke-cache go build -o /tmp/go-smoke/smoke /tmp/go-smoke/main.go \
+    && /tmp/go-smoke/smoke >/dev/null \
+    && rm -rf /tmp/go-smoke /tmp/go-smoke-cache \
+    && dotnet --list-sdks | grep -qE '^10\.' \
+    && dotnet-ef --version >/dev/null \
+    && for bin in file envsubst psql pg_isready xxd; do command -v "${bin}" >/dev/null || { echo "ERROR: expected binary missing from image: ${bin}"; exit 1; }; done
 
 # 2b. Install playwright-core + headless Chromium (with SwiftShader WebGL) for benchmark visual capture
 ENV AGENTMESH_PLAYWRIGHT_DIR="/opt/playwright" \
@@ -214,6 +244,16 @@ ENV RUNNER_VERSION="${RUNNER_VERSION}"
 # Run as the unprivileged built-in `node` user (UID/GID 1000), matching
 # Dockerfile.server and the hardened Helm pod/container security contexts.
 USER node
+
+# Verify the toolchains work as UID 1000 against the read-only image layers
+# (no writable /usr/local, no root-owned state required).
+RUN set -eu; \
+    echo "==> Non-root toolchain verification"; \
+    go version; \
+    test -d "$(go env GOROOT)/src/context"; \
+    dotnet --list-sdks | grep -qE '^10\.'; \
+    dotnet-ef --version >/dev/null; \
+    for bin in file envsubst psql pg_isready xxd; do command -v "${bin}" >/dev/null; done
 
 WORKDIR /workspaces
 
