@@ -837,18 +837,129 @@ export function ChatView({
 
   useEffect(() => {
     shouldAutoScrollRef.current = true;
+    const el = scrollContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
   }, [session?.id]);
 
+  // Direct scroll assignment during streaming prevents continuously restarting
+  // smooth-scroll compositor animations on every token burst.
   useEffect(() => {
     if (!shouldAutoScrollRef.current) return;
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    const el = scrollContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
   }, [
-    messages.length,
     streamState.streamingText.length,
     streamState.liveToolCalls.length,
     streamState.activity.length,
     streamState.notices.length,
   ]);
+
+  useEffect(() => {
+    if (!shouldAutoScrollRef.current) return;
+    if (streamState.isStreaming) {
+      const el = scrollContainerRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+      return;
+    }
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages.length, streamState.isStreaming]);
+
+  const isRunning =
+    isRunningProp ?? Boolean(session?.status === 'running' || streamState.isStreaming);
+  const completedAlreadyRendered = useMemo(
+    () =>
+      Boolean(streamState.completedMessageId) &&
+      messages.some((m) => m.id === streamState.completedMessageId),
+    [messages, streamState.completedMessageId],
+  );
+  const showLiveStreamingBubble = isRunning && !completedAlreadyRendered;
+  const liveActivity = useMemo(() => deriveLiveActivity(streamState), [streamState]);
+  const liveInlineImageSources = useMemo(
+    () => collectInlineImageSources(liveActivity),
+    [liveActivity],
+  );
+
+  const persistedNoticeSummaries = useMemo(() => {
+    const summaries = new Set<string>();
+    for (const msg of messages) {
+      const parsed = parsePersistedNotice(msg);
+      if (parsed) {
+        summaries.add(parsed.summary);
+      } else if (msg.role === 'system') {
+        const trimmed = msg.content.trim();
+        const sepIdx = trimmed.indexOf(' · ');
+        summaries.add(sepIdx >= 0 ? trimmed.slice(0, sepIdx) : trimmed);
+        summaries.add(trimmed);
+      }
+    }
+    return summaries;
+  }, [messages]);
+
+  type TimelineEntry =
+    | { kind: 'message'; id: string; sortMs: number; order: number; message: MessageDto }
+    | { kind: 'notice'; id: string; sortMs: number; order: number; notice: LiveNotice };
+
+  const timelineEntries = useMemo<TimelineEntry[]>(() => {
+    const unpersistedNotices = streamState.notices.filter(
+      (notice) => !persistedNoticeSummaries.has(notice.summary),
+    );
+    return [
+      ...messages.map((message, idx) => ({
+        kind: 'message' as const,
+        id: message.id,
+        sortMs: Date.parse(message.createdAt) || 0,
+        order: idx,
+        message,
+      })),
+      ...unpersistedNotices.map((notice, idx) => ({
+        kind: 'notice' as const,
+        id: `live-notice-${notice.id}`,
+        sortMs: Date.parse(notice.timestamp) || 0,
+        order: messages.length + idx,
+        notice,
+      })),
+    ].sort((a, b) => (a.sortMs !== b.sortMs ? a.sortMs - b.sortMs : a.order - b.order));
+  }, [messages, persistedNoticeSummaries, streamState.notices]);
+
+  const { screenshotsByMessageId, liveScreenshots } = useMemo(() => {
+    const assistantMessages = messages
+      .filter((m) => m.role === 'assistant')
+      .map((m) => ({ msg: m, timeMs: Date.parse(m.createdAt) || 0 }))
+      .sort((a, b) => a.timeMs - b.timeMs);
+
+    const screenshotArtifacts = artifacts.filter(isScreenshotArtifact);
+    const byMsg = new Map<string, SessionArtifactDto[]>();
+    const liveShots: SessionArtifactDto[] = [];
+    const inlineSourcesByMsgId = new Map<string, Set<string>>();
+    const turnStartMs = streamState.turnStartedAt ? Date.parse(streamState.turnStartedAt) || 0 : 0;
+
+    for (const shot of screenshotArtifacts) {
+      const shotMs = Date.parse(shot.updatedAt) || 0;
+      if (showLiveStreamingBubble && turnStartMs > 0 && shotMs >= turnStartMs) {
+        liveShots.push(shot);
+        continue;
+      }
+      const owner =
+        assistantMessages.find((entry) => entry.timeMs >= shotMs) ??
+        assistantMessages[assistantMessages.length - 1];
+      if (!owner) continue;
+      let inlineSources = inlineSourcesByMsgId.get(owner.msg.id);
+      if (!inlineSources) {
+        inlineSources = collectInlineImageSources(resolveMessageActivity(owner.msg));
+        inlineSourcesByMsgId.set(owner.msg.id, inlineSources);
+      }
+      if (inlineSources.has(shot.content)) continue;
+      const list = byMsg.get(owner.msg.id) ?? [];
+      list.push(shot);
+      byMsg.set(owner.msg.id, list);
+    }
+
+    return { screenshotsByMessageId: byMsg, liveScreenshots: liveShots };
+  }, [artifacts, messages, showLiveStreamingBubble, streamState.turnStartedAt]);
 
   if (!session) {
     return (
@@ -910,78 +1021,6 @@ export function ChatView({
         </div>
       </div>
     );
-  }
-
-  const isRunning = isRunningProp ?? (session.status === 'running' || streamState.isStreaming);
-  const completedAlreadyRendered =
-    Boolean(streamState.completedMessageId) &&
-    messages.some((m) => m.id === streamState.completedMessageId);
-  const showLiveStreamingBubble = isRunning && !completedAlreadyRendered;
-  const liveActivity = deriveLiveActivity(streamState);
-
-  const persistedNoticeSummaries = new Set<string>();
-  for (const msg of messages) {
-    const parsed = parsePersistedNotice(msg);
-    if (parsed) {
-      persistedNoticeSummaries.add(parsed.summary);
-    } else if (msg.role === 'system') {
-      const trimmed = msg.content.trim();
-      const sepIdx = trimmed.indexOf(' · ');
-      persistedNoticeSummaries.add(sepIdx >= 0 ? trimmed.slice(0, sepIdx) : trimmed);
-      persistedNoticeSummaries.add(trimmed);
-    }
-  }
-
-  const unpersistedNotices = streamState.notices.filter(
-    (notice) => !persistedNoticeSummaries.has(notice.summary),
-  );
-
-  type TimelineEntry =
-    | { kind: 'message'; id: string; sortMs: number; order: number; message: MessageDto }
-    | { kind: 'notice'; id: string; sortMs: number; order: number; notice: LiveNotice };
-
-  const timelineEntries: TimelineEntry[] = [
-    ...messages.map((message, idx) => ({
-      kind: 'message' as const,
-      id: message.id,
-      sortMs: Date.parse(message.createdAt) || 0,
-      order: idx,
-      message,
-    })),
-    ...unpersistedNotices.map((notice, idx) => ({
-      kind: 'notice' as const,
-      id: `live-notice-${notice.id}`,
-      sortMs: Date.parse(notice.timestamp) || 0,
-      order: messages.length + idx,
-      notice,
-    })),
-  ].sort((a, b) => (a.sortMs !== b.sortMs ? a.sortMs - b.sortMs : a.order - b.order));
-
-  const assistantMessages = messages
-    .filter((m) => m.role === 'assistant')
-    .map((m) => ({ msg: m, timeMs: Date.parse(m.createdAt) || 0 }))
-    .sort((a, b) => a.timeMs - b.timeMs);
-
-  const screenshotArtifacts = artifacts.filter(isScreenshotArtifact);
-  const screenshotsByMessageId = new Map<string, SessionArtifactDto[]>();
-  const liveScreenshots: SessionArtifactDto[] = [];
-  const turnStartMs = streamState.turnStartedAt ? Date.parse(streamState.turnStartedAt) || 0 : 0;
-
-  for (const shot of screenshotArtifacts) {
-    const shotMs = Date.parse(shot.updatedAt) || 0;
-    if (showLiveStreamingBubble && turnStartMs > 0 && shotMs >= turnStartMs) {
-      liveScreenshots.push(shot);
-      continue;
-    }
-    const owner =
-      assistantMessages.find((entry) => entry.timeMs >= shotMs) ??
-      assistantMessages[assistantMessages.length - 1];
-    if (!owner) continue;
-    const inlineSources = collectInlineImageSources(resolveMessageActivity(owner.msg));
-    if (inlineSources.has(shot.content)) continue;
-    const list = screenshotsByMessageId.get(owner.msg.id) ?? [];
-    list.push(shot);
-    screenshotsByMessageId.set(owner.msg.id, list);
   }
 
   return (
@@ -1084,7 +1123,7 @@ export function ChatView({
 
           if (isUser) {
             return (
-              <div key={msg.id} className="flex justify-end">
+              <div key={msg.id} className="am-chat-row-deferred flex justify-end">
                 <div className="max-w-[88%] sm:max-w-[78%]">
                   <div className="rounded-2xl rounded-br-md bg-indigo-600 px-4 py-2.5 text-sm text-white shadow-sm">
                     {msg.attachments.length > 0 && (
@@ -1123,7 +1162,7 @@ export function ChatView({
           const providerLabel = resolveProviderName(msg.providerId, providerNameById, 'Assistant');
 
           return (
-            <div key={msg.id} className="flex items-start gap-2 sm:gap-3">
+            <div key={msg.id} className="am-chat-row-deferred flex items-start gap-2 sm:gap-3">
               <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-indigo-700 dark:text-indigo-400">
                 <Bot className="h-4 w-4" />
               </div>
@@ -1179,6 +1218,8 @@ export function ChatView({
                             <img
                               src={shot.content}
                               alt={shot.name}
+                              loading="lazy"
+                              decoding="async"
                               className="h-28 w-44 object-cover"
                             />
                             <div className="max-w-[176px] truncate px-2 py-1 font-mono text-[10px] text-[var(--text-secondary)]">
@@ -1234,14 +1275,14 @@ export function ChatView({
                   <MarkdownContent content={streamState.streamingText} />
                 ) : (
                   <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
-                    <span className="inline-block h-2 w-2 animate-bounce rounded-full bg-indigo-400" />
+                    <span className="inline-block h-2 w-2 motion-safe:animate-bounce rounded-full bg-indigo-400" />
                     <span>Working in worktree…</span>
                   </div>
                 )}
                 {liveScreenshots.length > 0 && (
                   <div className="mt-3 flex flex-wrap gap-2">
                     {liveScreenshots
-                      .filter((shot) => !collectInlineImageSources(liveActivity).has(shot.content))
+                      .filter((shot) => !liveInlineImageSources.has(shot.content))
                       .map((shot) => (
                         <button
                           key={shot.id}
@@ -1255,6 +1296,8 @@ export function ChatView({
                           <img
                             src={shot.content}
                             alt={shot.name}
+                            loading="lazy"
+                            decoding="async"
                             className="h-28 w-44 object-cover"
                           />
                           <div className="max-w-[176px] truncate px-2 py-1 font-mono text-[10px] text-[var(--text-secondary)]">

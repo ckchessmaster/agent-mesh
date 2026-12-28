@@ -507,7 +507,7 @@ export function SettingsView() {
       </div>
 
       {/* Sticky save bar */}
-      <div className="sticky bottom-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3 py-2.5 backdrop-blur sm:px-4">
+      <div className="sticky bottom-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 sm:px-4">
         <div className="mx-auto flex max-w-4xl items-center justify-between gap-3">
           <span className="text-xs text-[var(--text-muted)]" data-testid="settings-dirty-count">
             {dirtyKeys.length === 0

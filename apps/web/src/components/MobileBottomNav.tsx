@@ -36,7 +36,7 @@ export function MobileBottomNav({
     <nav
       aria-label="Mobile navigation"
       data-testid="mobile-bottom-nav"
-      className="safe-bottom fixed inset-x-0 bottom-0 z-30 flex items-stretch border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur lg:hidden"
+      className="safe-bottom fixed inset-x-0 bottom-0 z-30 flex items-stretch border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] lg:hidden"
     >
       <button
         type="button"

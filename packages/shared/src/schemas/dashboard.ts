@@ -233,6 +233,8 @@ export const DashboardOverviewResponseSchema = z.object({
   kpis: DashboardOverviewKpisSchema,
   pulse7d: DashboardPulse7dSchema,
   attentionQueue: z.array(AttentionQueueItemSchema),
+  attentionQueueTotal: z.number().int().nonnegative().optional(),
+  attentionQueueTruncated: z.boolean().optional(),
   activeSessions: z.array(DashboardActiveSessionSchema),
   runnersAndProviders: z.object({
     runners: z.array(DashboardRunnerSummarySchema),

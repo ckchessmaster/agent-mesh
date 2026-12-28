@@ -736,7 +736,7 @@ export function CliLoginModal({
 
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-end justify-center bg-black/75 p-0 backdrop-blur-xs sm:items-center sm:p-4"
+      className="fixed inset-0 z-[60] flex items-end justify-center bg-black/75 p-0 sm:items-center sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label={`CLI Sign In: ${target === 'companion' ? companionName?.trim() || 'companion' : harness ?? 'cli'}`}

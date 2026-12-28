@@ -44,6 +44,7 @@ export interface ListSecurityFindingsFilter {
   repoId?: string;
   category?: SecurityFindingCategory;
   severity?: SecurityFindingSeverity;
+  severities?: SecurityFindingSeverity[];
   status?: SecurityFindingStatus;
 }
 
@@ -339,6 +340,9 @@ export class DrizzleSecurityAuditStore implements SecurityAuditStore {
     if (filter?.repoId) conditions.push(eq(securityFindings.repoId, filter.repoId));
     if (filter?.category) conditions.push(eq(securityFindings.category, filter.category));
     if (filter?.severity) conditions.push(eq(securityFindings.severity, filter.severity));
+    if (filter?.severities && filter.severities.length > 0) {
+      conditions.push(inArray(securityFindings.severity, filter.severities));
+    }
     if (filter?.status) conditions.push(eq(securityFindings.status, filter.status));
 
     const rows = await this.db
@@ -664,6 +668,9 @@ export class InMemorySecurityAuditStore implements SecurityAuditStore {
       if (filter?.repoId && f.repoId !== filter.repoId) return false;
       if (filter?.category && f.category !== filter.category) return false;
       if (filter?.severity && f.severity !== filter.severity) return false;
+      if (filter?.severities && filter.severities.length > 0 && !filter.severities.includes(f.severity)) {
+        return false;
+      }
       if (filter?.status && f.status !== filter.status) return false;
       return true;
     });

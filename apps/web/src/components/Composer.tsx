@@ -576,7 +576,7 @@ export function Composer({
       : 'Quick one-off Chat (edits & tools enabled — use /grill-me for Plan mode)…';
 
   return (
-    <div className="safe-bottom shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-2.5 pt-2 backdrop-blur sm:px-4">
+    <div className="safe-bottom shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 pt-2 sm:px-4">
       <div className="mx-auto w-full max-w-3xl">
         {/* Post-Ship Follow-up Banner */}
         {isShippedMerged && !isRunning && (onStartFollowUpPatch || onForkSession) && (

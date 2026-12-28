@@ -44,6 +44,7 @@ export interface DashboardServiceDeps {
 }
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MAX_ATTENTION_SECURITY_FINDINGS = 25;
 
 function rangeToDays(range: AnalyticsRange): number {
   if (range === '30d') return 30;
@@ -169,7 +170,10 @@ export class DashboardService {
         const [openSummary, latestScan, openFindings] = await Promise.all([
           this.deps.securityStore.countOpenSummary(project.id),
           this.deps.securityStore.getLatestScanByProject(project.id),
-          this.deps.securityStore.listFindingsByProject(project.id, { status: 'open' }),
+          this.deps.securityStore.listFindingsByProject(project.id, {
+            status: 'open',
+            severities: ['critical', 'high'],
+          }),
         ]);
 
         criticalFindings += openSummary.critical;
@@ -352,11 +356,15 @@ export class DashboardService {
       return b.lastSeenAt.localeCompare(a.lastSeenAt);
     });
 
+    const cappedFindings = attentionFindings.slice(0, MAX_ATTENTION_SECURITY_FINDINGS);
+    const attentionQueueTotal =
+      waitingItems.length + failedAndStalledItems.length + attentionFindings.length;
     const attentionQueue: AttentionQueueItem[] = [
       ...waitingItems,
       ...failedAndStalledItems,
-      ...attentionFindings,
+      ...cappedFindings,
     ];
+    const attentionQueueTruncated = attentionQueue.length < attentionQueueTotal;
 
     activeSessions.sort((a, b) => {
       const rank = (s: DashboardActiveSession) =>
@@ -453,6 +461,8 @@ export class DashboardService {
         medianTurnMs: computePercentile(durations7d, 50),
       },
       attentionQueue,
+      attentionQueueTotal,
+      attentionQueueTruncated,
       activeSessions,
       runnersAndProviders: {
         runners: runnerSummaries,

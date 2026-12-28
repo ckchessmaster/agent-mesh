@@ -27,7 +27,8 @@ export interface UseSessionStreamCallbacks {
 type ReducerAction =
   | { type: 'reset' }
   | { type: 'reset_context_usage' }
-  | { type: 'event'; event: RunnerTurnEvent };
+  | { type: 'event'; event: RunnerTurnEvent }
+  | { type: 'events'; events: RunnerTurnEvent[] };
 
 function reducer(state: LiveStreamState, action: ReducerAction): LiveStreamState {
   if (action.type === 'reset') {
@@ -38,8 +39,22 @@ function reducer(state: LiveStreamState, action: ReducerAction): LiveStreamState
     // so the live SSE accumulator starts over to avoid double-counting.
     return state.contextUsage === null ? state : { ...state, contextUsage: null };
   }
+  if (action.type === 'events') {
+    let next = state;
+    for (const event of action.events) {
+      next = applyStreamEvent(next, event);
+    }
+    return next;
+  }
   return applyStreamEvent(state, action.event);
 }
+
+const DELTA_COALESCE_MS = 80;
+
+type BufferedDelta = {
+  event: Extract<RunnerTurnEvent, { type: 'assistant_delta' | 'thought_delta' }>;
+  eventId?: string;
+};
 
 export function useSessionStream(
   sessionId: string | null,
@@ -73,6 +88,57 @@ export function useSessionStream(
     let source: EventSource | null = null;
     let reconnectTimer: number | null = null;
     let attempt = 0;
+
+    // Coalesce high-frequency assistant_delta / thought_delta bursts so React
+    // re-renders at most once per animation frame / ~80ms window while keeping
+    // each individual event (and its eventId) intact for replay deduplication.
+    let pendingDeltas: BufferedDelta[] = [];
+    let flushTimer: number | null = null;
+    let flushRaf: number | null = null;
+
+    const cancelScheduledFlush = () => {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (flushRaf !== null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(flushRaf);
+        flushRaf = null;
+      }
+    };
+
+    const flushPendingDeltas = () => {
+      cancelScheduledFlush();
+      if (pendingDeltas.length === 0) return;
+      const batch = pendingDeltas;
+      pendingDeltas = [];
+      for (const item of batch) {
+        if (item.eventId) {
+          lastEventIdRef.current = item.eventId;
+        }
+      }
+      dispatch({ type: 'events', events: batch.map((item) => item.event) });
+    };
+
+    const scheduleDeltaFlush = () => {
+      if (flushTimer !== null || flushRaf !== null) return;
+      const isHidden =
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      if (!isHidden && typeof window.requestAnimationFrame === 'function') {
+        flushRaf = window.requestAnimationFrame(() => {
+          flushRaf = null;
+          flushTimer = window.setTimeout(() => {
+            flushTimer = null;
+            flushPendingDeltas();
+          }, DELTA_COALESCE_MS);
+        });
+      } else {
+        flushTimer = window.setTimeout(() => {
+          flushTimer = null;
+          flushPendingDeltas();
+        }, DELTA_COALESCE_MS);
+      }
+    };
 
     const connect = () => {
       if (cancelled) return;
@@ -112,9 +178,23 @@ export function useSessionStream(
         try {
           const parsed = JSON.parse(messageEvent.data) as RunnerTurnEvent;
           const eventId = messageEvent.lastEventId || parsed.eventId;
+
+          if (parsed.type === 'assistant_delta' || parsed.type === 'thought_delta') {
+            pendingDeltas.push({ event: parsed, eventId });
+            scheduleDeltaFlush();
+            return;
+          }
+
+          // Flush any buffered deltas immediately before discrete events so
+          // ordering and lastEventId progression are always preserved.
+          if (pendingDeltas.length > 0) {
+            flushPendingDeltas();
+          }
+
           if (eventId) {
             lastEventIdRef.current = eventId;
           }
+
           dispatch({ type: 'event', event: parsed });
 
           if (parsed.type === 'turn_started') {
@@ -148,6 +228,7 @@ export function useSessionStream(
 
       source.onerror = () => {
         if (cancelled) return;
+        flushPendingDeltas();
         source?.close();
         source = null;
         attempt += 1;
@@ -182,6 +263,9 @@ export function useSessionStream(
 
     return () => {
       cancelled = true;
+      // Flush any buffered deltas before tearing down so token rotation for
+      // the same sessionId never drops chunks or advances lastEventId past them.
+      flushPendingDeltas();
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleWakeOrOnline);
       }

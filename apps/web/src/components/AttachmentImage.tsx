@@ -70,6 +70,8 @@ export function AttachmentPreview({
         <img
           src={src}
           alt={attachment.filename}
+          loading="lazy"
+          decoding="async"
           className={compact ? 'h-full w-full object-cover' : 'max-h-52 w-auto object-contain'}
         />
       ) : (
@@ -106,7 +108,7 @@ export function ImageLightbox({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4"
       onClick={onClose}
     >
       <div

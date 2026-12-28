@@ -1,5 +1,5 @@
-import { useState, type ReactNode } from 'react';
-import ReactMarkdown from 'react-markdown';
+import { memo, useState, type ReactNode } from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy } from 'lucide-react';
 
@@ -56,40 +56,47 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-export function MarkdownContent({ content, className = '' }: { content: string; className?: string }) {
+const REMARK_PLUGINS = [remarkGfm];
+
+const MARKDOWN_COMPONENTS: Components = {
+  pre({ children }) {
+    const child = Array.isArray(children) ? children[0] : children;
+    if (child && typeof child === 'object' && 'props' in child) {
+      const props = (child as { props?: { className?: string; children?: ReactNode } }).props;
+      const match = /language-([\w-]+)/.exec(props?.className ?? '');
+      const code = extractText(props?.children ?? '').replace(/\n$/, '');
+      return <CodeBlock language={match?.[1] ?? ''} code={code} />;
+    }
+    return <pre>{children}</pre>;
+  },
+  a({ href, children }) {
+    return (
+      <a href={href} target="_blank" rel="noopener noreferrer">
+        {children}
+      </a>
+    );
+  },
+  table({ children }) {
+    return (
+      <div className="my-3 max-w-full overflow-x-auto rounded-lg border border-[var(--border-subtle)]">
+        <table className="!my-0">{children}</table>
+      </div>
+    );
+  },
+};
+
+export const MarkdownContent = memo(function MarkdownContent({
+  content,
+  className = '',
+}: {
+  content: string;
+  className?: string;
+}) {
   return (
     <div className={`am-markdown ${className}`}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          pre({ children }) {
-            const child = Array.isArray(children) ? children[0] : children;
-            if (child && typeof child === 'object' && 'props' in child) {
-              const props = (child as { props?: { className?: string; children?: ReactNode } }).props;
-              const match = /language-([\w-]+)/.exec(props?.className ?? '');
-              const code = extractText(props?.children ?? '').replace(/\n$/, '');
-              return <CodeBlock language={match?.[1] ?? ''} code={code} />;
-            }
-            return <pre>{children}</pre>;
-          },
-          a({ href, children }) {
-            return (
-              <a href={href} target="_blank" rel="noopener noreferrer">
-                {children}
-              </a>
-            );
-          },
-          table({ children }) {
-            return (
-              <div className="my-3 max-w-full overflow-x-auto rounded-lg border border-[var(--border-subtle)]">
-                <table className="!my-0">{children}</table>
-              </div>
-            );
-          },
-        }}
-      >
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
         {content}
       </ReactMarkdown>
     </div>
   );
-}
+});

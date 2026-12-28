@@ -152,7 +152,7 @@ export function TopBar({
             : 'Enable Notifications';
 
   return (
-    <header className="safe-top sticky top-0 z-20 shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur">
+    <header className="safe-top sticky top-0 z-20 shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
       <div className="flex h-14 items-center justify-between gap-2 px-2.5 sm:px-4">
         {/* Left: Menu + Context Title */}
         <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -173,7 +173,7 @@ export function TopBar({
                   !serverHealthy
                     ? 'bg-rose-500'
                     : session?.status === 'running'
-                      ? 'animate-pulse bg-emerald-400'
+                      ? 'motion-safe:animate-pulse bg-emerald-400'
                       : isLive
                         ? 'bg-emerald-500'
                         : 'bg-amber-400'
