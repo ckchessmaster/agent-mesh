@@ -1310,6 +1310,13 @@ export const ClearMemoryInputSchema = z.object({
 });
 export type ClearMemoryInput = z.input<typeof ClearMemoryInputSchema>;
 
+export const ClearMemoryProtectedProcessSchema = z.object({
+  name: z.string().min(1),
+  memoryMb: z.number().nonnegative(),
+  privateMemoryMb: z.number().nonnegative().nullable().optional(),
+});
+export type ClearMemoryProtectedProcess = z.infer<typeof ClearMemoryProtectedProcessSchema>;
+
 export const ClearMemoryResultSchema = z.object({
   ok: z.boolean(),
   mode: ClearMemoryModeSchema,
@@ -1323,6 +1330,14 @@ export const ClearMemoryResultSchema = z.object({
   warnings: z.array(z.string()).default([]),
   error: z.string().nullable().optional(),
   durationMs: z.number().int().nonnegative(),
+  standbyCacheBeforeMb: z.number().nonnegative().nullable().optional(),
+  standbyCacheAfterMb: z.number().nonnegative().nullable().optional(),
+  standbyPurgedMb: z.number().nullable().optional(),
+  commitUsedBeforeMb: z.number().nonnegative().nullable().optional(),
+  commitUsedAfterMb: z.number().nonnegative().nullable().optional(),
+  commitLimitMb: z.number().nonnegative().nullable().optional(),
+  commitFreedMb: z.number().nullable().optional(),
+  topProtectedProcess: ClearMemoryProtectedProcessSchema.nullable().optional(),
 });
 export type ClearMemoryResult = z.infer<typeof ClearMemoryResultSchema>;
 

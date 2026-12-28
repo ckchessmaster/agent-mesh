@@ -15,11 +15,16 @@ export function formatFreeMb(afterFreeMb: number, totalMemoryMb?: number | null)
 }
 
 const STANDBY_SKIP_MARKER = 'SeProfileSingleProcessPrivilege';
+const STANDBY_PURGED_MARKER = 'Purged Windows Standby Page List';
+
+function formatMbCompact(mb: number): string {
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
+}
 
 /**
  * Compact feedback banner for the unified Clear RAM action: freed memory,
- * action/protection summary, and an amber note when the Windows standby
- * purge was skipped due to missing elevation.
+ * commit/standby diagnostics, protected-process explanation when freed is
+ * near zero, and an amber note when Windows standby purge lacked elevation.
  */
 export function ClearMemoryFeedback({
   result,
@@ -36,6 +41,18 @@ export function ClearMemoryFeedback({
   const otherWarnings = result.warnings.filter((w) => w !== standbySkipped);
   const summaryParts = result.actions.filter((a) => !a.startsWith('Trimmed working sets'));
   const summary = summaryParts.slice(0, 3).join(' · ');
+  const standbyPurgeRan = result.actions.some((a) => a.includes(STANDBY_PURGED_MARKER));
+  const showStandbyPurgedNote =
+    standbyPurgeRan && result.standbyPurgedMb != null && result.standbyPurgedMb >= 64;
+  const showCommitFreed = result.commitFreedMb != null && result.commitFreedMb >= 64;
+  const commitPct =
+    result.commitUsedAfterMb != null &&
+    result.commitLimitMb != null &&
+    result.commitLimitMb > 0
+      ? Math.round((result.commitUsedAfterMb / result.commitLimitMb) * 100)
+      : null;
+  const showCommitUsage = commitPct != null && commitPct >= 85;
+  const topProtected = result.freedMb < 64 ? result.topProtectedProcess : null;
   const padding = compact ? 'px-2.5 py-1 text-[10px]' : 'px-3 py-1.5 text-[11px]';
 
   return (
@@ -48,7 +65,31 @@ export function ClearMemoryFeedback({
             {formatFreedMb(result.freedMb)} freed
           </span>{' '}
           · {formatFreeMb(result.afterFreeMb, result.totalMemoryMb ?? totalMemoryMb)}
+          {showCommitFreed && (
+            <span className="text-cyan-700 dark:text-cyan-300">
+              {' '}
+              · {formatMbCompact(result.commitFreedMb!)} commit freed
+            </span>
+          )}
           {summary && <span className="text-cyan-700 dark:text-cyan-300"> · {summary}</span>}
+          {showStandbyPurgedNote && (
+            <span className="block text-cyan-700/90 dark:text-cyan-300/90">
+              Standby cache purged: {formatMbCompact(result.standbyPurgedMb!)} (already counted in Windows Available RAM)
+            </span>
+          )}
+          {topProtected && (
+            <span className="block text-cyan-700/90 dark:text-cyan-300/90">
+              Protected: {topProtected.name} holding {formatMbCompact(topProtected.memoryMb)}
+              {topProtected.privateMemoryMb != null &&
+                topProtected.privateMemoryMb > topProtected.memoryMb + 512 &&
+                ` (${formatMbCompact(topProtected.privateMemoryMb)} committed)`}
+            </span>
+          )}
+          {showCommitUsage && (
+            <span className="block text-cyan-700/90 dark:text-cyan-300/90">
+              Commit: {(result.commitUsedAfterMb! / 1024).toFixed(1)} / {(result.commitLimitMb! / 1024).toFixed(1)} GB ({commitPct}%)
+            </span>
+          )}
           {otherWarnings.length > 0 && (
             <span className="block text-cyan-700 dark:text-cyan-300" title={otherWarnings.join('\n')}>
               {otherWarnings[0]}

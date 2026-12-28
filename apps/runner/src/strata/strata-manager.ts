@@ -41,6 +41,9 @@ import {
 const PRESET_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const DEFAULT_STRATA_PORT = 8080;
 const FIREWALL_CACHE_TTL_MS = 5 * 60_000;
+const POST_LOAD_LOW_FREE_RAM_MB = 4096;
+const POST_LOAD_HIGH_COMMIT_PERCENT = 90;
+const COMMIT_PROBE_CACHE_TTL_MS = 30_000;
 const HTTP_PROBE_TIMEOUT_MS = 2_500;
 const MIN_CONTEXT_TOKENS = 1024;
 const MAX_CONTEXT_TOKENS = 2_097_152;
@@ -105,6 +108,7 @@ export interface StrataManagerOptions {
   readDirImpl?: (dirPath: string) => Promise<string[]>;
   getNetworkInterfacesImpl?: () => ReturnType<typeof os.networkInterfaces>;
   getFreeMemBytesImpl?: () => number;
+  getCommitInfoImpl?: () => Promise<{ usedMb: number; limitMb: number } | null>;
   clearMemoryImpl?: (options?: {
     mode?: 'safe' | 'aggressive';
     protectedPids?: readonly number[];
@@ -504,6 +508,7 @@ export class StrataManager {
   private readonly readDirImpl: (dirPath: string) => Promise<string[]>;
   private readonly getNetworkInterfacesImpl: () => ReturnType<typeof os.networkInterfaces>;
   private readonly getFreeMemBytesImpl: () => number;
+  private readonly getCommitInfoImpl: () => Promise<{ usedMb: number; limitMb: number } | null>;
   private readonly clearMemoryImpl: (options?: {
     mode?: 'safe' | 'aggressive';
     protectedPids?: readonly number[];
@@ -542,6 +547,7 @@ export class StrataManager {
   private activeJob: StrataInstallJobStatus | null = null;
   private inFlightOp: { action: StrataControlAction; promise: Promise<StrataControlOutcome> } | null = null;
   private firewallCache = new Map<number, { ok: boolean | null; checkedAt: number }>();
+  private commitInfoCache: { value: { usedMb: number; limitMb: number } | null; checkedAt: number } | null = null;
 
   constructor(options: StrataManagerOptions) {
     this.config = options.config;
@@ -562,6 +568,8 @@ export class StrataManager {
     this.readDirImpl = options.readDirImpl ?? defaultReadDir;
     this.getNetworkInterfacesImpl = options.getNetworkInterfacesImpl ?? os.networkInterfaces;
     this.getFreeMemBytesImpl = options.getFreeMemBytesImpl ?? os.freemem;
+    this.getCommitInfoImpl =
+      options.getCommitInfoImpl ?? (() => this.probeWin32CommitInfoCached());
     this.clearMemoryImpl =
       options.clearMemoryImpl ??
       (async (opts) =>
@@ -1410,11 +1418,6 @@ export class StrataManager {
         : [`http://127.0.0.1:${port}`];
 
     const warnings: string[] = [];
-    if (this.config.strata.minFreeRamMb > 0 && freeMemoryMb < this.config.strata.minFreeRamMb) {
-      warnings.push(
-        `Low free RAM (${freeMemoryMb} MiB < ${this.config.strata.minFreeRamMb} MiB recommended); PolyStrata may fall back to slower SSD expert reads.`,
-      );
-    }
 
     const [{ listenAddresses, bindStatus }, firewallRuleOk] = await Promise.all([
       this.probeListeningSockets(port),
@@ -1552,6 +1555,32 @@ export class StrataManager {
     const contextTokens = liveContextTokens ?? configuredContextTokens ?? activeConfig?.contextTokens ?? null;
     const expectedContextTokens =
       configuredContextTokens ?? this.config.strata.expectedContextTokens ?? activeConfig?.contextTokens ?? liveContextTokens;
+
+    if (state === 'stopped' || state === 'unloaded') {
+      if (this.config.strata.minFreeRamMb > 0 && freeMemoryMb < this.config.strata.minFreeRamMb) {
+        warnings.push(
+          `Low free RAM (${freeMemoryMb} MiB < ${this.config.strata.minFreeRamMb} MiB recommended before loading model); PolyStrata may fall back to slower SSD expert reads.`,
+        );
+      }
+    } else if (state === 'running') {
+      const modelLabel = effectiveModelId ?? 'model';
+      if (freeMemoryMb < POST_LOAD_LOW_FREE_RAM_MB) {
+        warnings.push(
+          `Low available RAM (${freeMemoryMb} MiB free while ${modelLabel} is loaded; < ${POST_LOAD_LOW_FREE_RAM_MB} MiB headroom). Consider closing background apps or lowering context length.`,
+        );
+      }
+      const commitInfo = await this.getCommitInfoImpl().catch(() => null);
+      if (commitInfo && commitInfo.limitMb > 0) {
+        const commitPct = (commitInfo.usedMb / commitInfo.limitMb) * 100;
+        if (commitPct >= POST_LOAD_HIGH_COMMIT_PERCENT) {
+          const usedGb = (commitInfo.usedMb / 1024).toFixed(1);
+          const limitGb = (commitInfo.limitMb / 1024).toFixed(1);
+          warnings.push(
+            `High commit memory usage (${usedGb} / ${limitGb} GB, ${Math.round(commitPct)}%) while ${modelLabel} is loaded; allocations such as pinned buffers may fail or fall back to pageable memory.`,
+          );
+        }
+      }
+    }
 
     const installedModels: StrataInstalledModel[] = await Promise.all(
       configs.map(async (cfg) => {
@@ -2596,5 +2625,44 @@ export class StrataManager {
       error: resolvedError,
       durationMs: Date.now() - startedAt,
     };
+  }
+
+  private async probeWin32CommitInfoCached(): Promise<{ usedMb: number; limitMb: number } | null> {
+    if (this.platform !== 'win32') return null;
+    const nowMs = Date.now();
+    if (this.commitInfoCache && nowMs - this.commitInfoCache.checkedAt < COMMIT_PROBE_CACHE_TTL_MS) {
+      return this.commitInfoCache.value;
+    }
+    let value: { usedMb: number; limitMb: number } | null = null;
+    try {
+      const res = await this.execImpl(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          '$m = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop | Select-Object -First 1 CommittedBytes, CommitLimit; if ($m) { @{ usedMb = [math]::Floor([double]$m.CommittedBytes / 1MB); limitMb = [math]::Floor([double]$m.CommitLimit / 1MB) } | ConvertTo-Json -Compress }',
+        ],
+        { timeoutMs: 10_000 },
+      );
+      if (res.exitCode === 0 && res.stdout.trim()) {
+        const parsed = JSON.parse(res.stdout.trim()) as { usedMb?: unknown; limitMb?: unknown };
+        if (
+          typeof parsed.usedMb === 'number' &&
+          Number.isFinite(parsed.usedMb) &&
+          typeof parsed.limitMb === 'number' &&
+          Number.isFinite(parsed.limitMb) &&
+          parsed.limitMb > 0
+        ) {
+          value = { usedMb: Math.floor(parsed.usedMb), limitMb: Math.floor(parsed.limitMb) };
+        }
+      }
+    } catch {
+      value = null;
+    }
+    this.commitInfoCache = { value, checkedAt: nowMs };
+    return value;
   }
 }
