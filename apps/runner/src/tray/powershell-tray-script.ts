@@ -35,6 +35,8 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -Namespace AgentMeshTray -Name NativeMethods -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
 public static extern bool DestroyIcon(System.IntPtr hIcon);
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+public static extern bool SetForegroundWindow(System.IntPtr hWnd);
 '@
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
@@ -137,8 +139,11 @@ $script:menu = New-Object System.Windows.Forms.ContextMenuStrip
 $script:notifyIcon = New-Object System.Windows.Forms.NotifyIcon
 $script:notifyIcon.Icon = $script:icons.reconnecting
 $script:notifyIcon.Text = 'AgentMesh Runner — Starting...'
-$script:notifyIcon.ContextMenuStrip = $script:menu
-$script:notifyIcon.Visible = $true
+# Do NOT assign $script:notifyIcon.ContextMenuStrip = $script:menu: WinForms'
+# passive WM_CONTEXTMENU auto-show can silently fail to foreground the popup
+# when the process runs hidden (-WindowStyle Hidden / windowsHide: true).
+# The explicit MouseUp handler below calls SetForegroundWindow + menu.Show()
+# instead, so the assignment would only risk double-showing.
 
 $script:menuOpen = $false
 $script:pendingState = $null
@@ -160,6 +165,36 @@ function New-MenuItem {
   }
   return $item
 }
+
+# Seed a minimal fallback menu before the icon becomes visible: WinForms
+# refuses to open an empty ContextMenuStrip, so right-click must work even
+# before the first update_state arrives over stdin.
+function Initialize-DefaultMenu {
+  $script:menu.SuspendLayout()
+  try {
+    $script:menu.Items.Clear()
+    [void]$script:menu.Items.Add((New-MenuItem -Text 'AgentMesh Runner — Starting...' -Enabled $false))
+    [void]$script:menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+    [void]$script:menu.Items.Add((New-MenuItem -Text 'Open Logs' -Enabled $true -OnClick {
+      Send-TrayEvent @{ event = 'action'; action = @{ type = 'open_logs' } }
+    }))
+    [void]$script:menu.Items.Add((New-MenuItem -Text 'Open Runner Folder' -Enabled $true -OnClick {
+      Send-TrayEvent @{ event = 'action'; action = @{ type = 'open_folder' } }
+    }))
+    [void]$script:menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+    [void]$script:menu.Items.Add((New-MenuItem -Text 'Restart Runner' -Enabled $true -OnClick {
+      Send-TrayEvent @{ event = 'action'; action = @{ type = 'restart_runner' } }
+    }))
+    [void]$script:menu.Items.Add((New-MenuItem -Text 'Quit Runner' -Enabled $true -OnClick {
+      Send-TrayEvent @{ event = 'action'; action = @{ type = 'quit_runner' } }
+    }))
+  } finally {
+    $script:menu.ResumeLayout()
+  }
+}
+Initialize-DefaultMenu
+
+$script:notifyIcon.Visible = $true
 
 function Add-StrataInstanceItems {
   param(
@@ -350,6 +385,11 @@ function Apply-TrayState {
         Send-TrayEvent @{ event = 'action'; action = @{ type = 'quit_runner_and_stop_strata' } }
       }))
     }
+  } catch {
+    # Never swallow menu build failures: report them and restore the fallback
+    # menu so right-click still works even if state reconstruction threw.
+    Send-TrayEvent @{ event = 'error'; message = "tray menu rebuild failed: $($_.Exception.Message)" }
+    try { Initialize-DefaultMenu } catch {}
   } finally {
     $script:menu.ResumeLayout()
   }
@@ -357,6 +397,7 @@ function Apply-TrayState {
 
 $script:menu.Add_Opening({
   $script:menuOpen = $true
+  Send-TrayEvent @{ event = 'diag'; message = "menu opening (items=$($script:menu.Items.Count))" }
 })
 
 $script:menu.Add_Closed({
@@ -369,7 +410,25 @@ $script:menu.Add_Closed({
 })
 
 $script:notifyIcon.Add_DoubleClick({
+  Send-TrayEvent @{ event = 'diag'; message = 'double_click received' }
   Send-TrayEvent @{ event = 'action'; action = @{ type = 'open_web_ui' } }
+})
+
+# Explicit right-click handling: WinForms' passive ContextMenuStrip auto-show
+# relies on WM_CONTEXTMENU foregrounding the popup, which can silently fail
+# from a hidden process. Bring the invoker window to the foreground first,
+# then show the menu at the cursor. Single left-click is intentionally a
+# no-op (double-click opens the Web UI).
+$script:notifyIcon.Add_MouseUp({
+  param($s, $e)
+  if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Right) { return }
+  try {
+    Send-TrayEvent @{ event = 'diag'; message = 'right_click received' }
+    [void][AgentMeshTray.NativeMethods]::SetForegroundWindow($script:invoker.Handle)
+    $script:menu.Show([System.Windows.Forms.Cursor]::Position)
+  } catch {
+    Send-TrayEvent @{ event = 'error'; message = "right-click menu failed: $($_.Exception.Message)" }
+  }
 })
 
 # PS 5.1 GetNewClosure() binds $script: variables to a new dynamic module scope,

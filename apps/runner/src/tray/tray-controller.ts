@@ -75,6 +75,7 @@ export class WindowsTrayController {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private pendingConfirms = new Map<string, (confirmed: boolean) => void>();
   private confirmCounter = 0;
+  private firstStatePushed = false;
   private disposed = false;
   private started = false;
 
@@ -168,6 +169,12 @@ export class WindowsTrayController {
       pendingActionLabel: this.pendingActionLabel,
     });
     this.transport.send({ op: 'update_state', state });
+    if (!this.firstStatePushed) {
+      this.firstStatePushed = true;
+      this.logger?.info?.(
+        `[tray] First state pushed (iconState=${state.iconState}, connected=${state.connected}, strata=${state.strataInstances.length})`,
+      );
+    }
   }
 
   private showBalloon(
@@ -227,6 +234,7 @@ export class WindowsTrayController {
     if (this.disposed) return;
     switch (event.event) {
       case 'ready':
+        this.logger?.info?.('[tray] Worker ready');
         this.pushStateNow();
         break;
       case 'confirm_result': {
@@ -237,7 +245,11 @@ export class WindowsTrayController {
         }
         break;
       }
+      case 'diag':
+        this.logger?.info?.(`[tray] ${event.message}`);
+        break;
       case 'action':
+        this.logger?.info?.(`[tray] Action received: ${event.action.type}`);
         void this.handleAction(event.action);
         break;
       case 'error':
@@ -268,6 +280,8 @@ export class WindowsTrayController {
           });
           if (state.webUiUrl) {
             this.openTarget(state.webUiUrl);
+          } else {
+            this.logger?.warn?.('[tray] open_web_ui requested but no webUiUrl is available');
           }
           break;
         }
