@@ -340,6 +340,22 @@ export class TerminalManager {
     const attachChild = (child: ChildProcess, allowPtyFallback: boolean) => {
       let fellBack = false;
 
+      // Writes that race child exit (terminal_input/resize arriving as the
+      // shell or PTY bridge dies) surface as async EPIPE 'error' events on the
+      // write-side pipes. Node rethrows unhandled stream 'error' events as
+      // uncaught exceptions, which would crash the daemon (or a test worker),
+      // so keep a no-op listener attached. Child lifecycle is still tracked
+      // via the ChildProcess 'error'/'close' events below.
+      child.stdin?.on('error', () => {
+        // Best-effort write-side pipe; teardown races are expected.
+      });
+      const spawnResizePipe = child.stdio?.[3];
+      if (spawnResizePipe && typeof (spawnResizePipe as NodeJS.EventEmitter).on === 'function') {
+        (spawnResizePipe as NodeJS.EventEmitter).on('error', () => {
+          // Best-effort resize pipe; teardown races are expected.
+        });
+      }
+
       child.stdout?.on('data', (chunk: Buffer) => {
         callbacks.onOutput(options.terminalId, options.sessionId, chunk.toString('utf8'));
       });
@@ -390,11 +406,18 @@ export class TerminalManager {
 
   write(terminalId: string, data: string): boolean {
     const entry = this.terminals.get(terminalId);
-    if (!entry || !entry.child.stdin || entry.child.stdin.destroyed) {
+    const stdin = entry?.child.stdin;
+    if (!stdin || stdin.destroyed || !stdin.writable) {
       return false;
     }
-    entry.child.stdin.write(data);
-    return true;
+    try {
+      stdin.write(data);
+      return true;
+    } catch {
+      // Stream finished/destroyed between the guard and the write; the
+      // stdin 'error' listener attached at spawn keeps this non-fatal.
+      return false;
+    }
   }
 
   resize(terminalId: string, cols: number, rows: number): boolean {
@@ -407,7 +430,7 @@ export class TerminalManager {
       return false;
     }
     const writable = resizePipe as NodeJS.WritableStream & { destroyed?: boolean };
-    if (writable.destroyed) {
+    if (writable.destroyed || writable.writable === false) {
       return false;
     }
     try {

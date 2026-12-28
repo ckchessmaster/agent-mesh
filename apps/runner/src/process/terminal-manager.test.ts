@@ -169,6 +169,49 @@ describe('TerminalManager PTY & fallback support', () => {
     expect(await runWithTerm('xterm-kitty')).toContain('TERM=xterm-kitty');
   });
 
+  it('swallows EPIPE when stdin/resize writes race an unexpected child death', async () => {
+    if (process.platform === 'win32') return;
+
+    const exitPromise = new Promise<{ code: number | null; signal: string | null }>((resolve) => {
+      void manager.open(
+        {
+          terminalId: 'epipe-1',
+          sessionId: 'sess-epipe',
+          cwd: rootDir,
+          pty: true,
+          command: process.execPath,
+          args: ['-e', 'setTimeout(() => process.exit(0), 5000);'],
+        },
+        {
+          onOutput: () => undefined,
+          onExit: (_tid, _sid, code, signal) => resolve({ code, signal }),
+        },
+      );
+    });
+
+    // Let the PTY bridge start, then SIGKILL it out from under the manager.
+    await new Promise((r) => setTimeout(r, 300));
+    const [bridgePid] = manager.getChildPids();
+    expect(bridgePid).toBeGreaterThan(0);
+    process.kill(bridgePid, 'SIGKILL');
+
+    // Write immediately — synchronously after the kill, before the manager
+    // processes the child's exit — so the stdin/resize pipe writes race the
+    // dead peer. Without an 'error' listener on those pipes the resulting
+    // EPIPE surfaces as an uncaught exception that crashes the worker (this
+    // is what killed the CI runner suite via TerminalManager.write).
+    expect(manager.write('epipe-1', 'x\n')).toBe(true);
+    expect(manager.resize('epipe-1', 100, 40)).toBe(true);
+    for (let i = 0; i < 10; i++) {
+      manager.write('epipe-1', 'retry\n');
+      manager.resize('epipe-1', 120, 40);
+    }
+
+    const { signal } = await exitPromise;
+    expect(signal).toBe('SIGKILL');
+    expect(manager.has('epipe-1')).toBe(false);
+  });
+
   it('defaults COLORTERM to truecolor and allows bypassAllowedRoot for isolated login cwds', async () => {
     const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'am-outside-'));
     try {
