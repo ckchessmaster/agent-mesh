@@ -9,7 +9,12 @@ import {
   shouldConfirmBeforeExit,
   type TrayStrataInput,
 } from './tray-model.js';
-import type { TrayAction, TrayEvent, TrayTransport } from './types.js';
+import type {
+  TrayAction,
+  TrayEvent,
+  TrayTransport,
+  TrayTransportHandlers,
+} from './types.js';
 
 export interface AutostartAdapter {
   supported: boolean;
@@ -34,7 +39,21 @@ export interface WindowsTrayControllerOptions {
   logger?: RunnerWsClientLogger;
   stateDebounceMs?: number;
   strataPollIntervalMs?: number;
+  /**
+   * Backoff delays (ms) for restarting the tray worker after an unexpected
+   * exit. The array length caps the number of restart attempts; after the
+   * last delay the runner continues headless. Defaults to 3 attempts.
+   */
+  restartBackoffMs?: readonly number[];
+  /**
+   * How long the tray worker must stay alive for it to count as healthy,
+   * which resets the restart attempt budget. Defaults to 60s.
+   */
+  workerHealthyResetMs?: number;
 }
+
+const DEFAULT_RESTART_BACKOFF_MS: readonly number[] = [1_000, 5_000, 15_000];
+const DEFAULT_WORKER_HEALTHY_RESET_MS = 60_000;
 
 export function defaultShellOpen(target: string): void {
   if (process.platform === 'win32') {
@@ -66,6 +85,8 @@ export class WindowsTrayController {
   private readonly logger?: RunnerWsClientLogger;
   private readonly stateDebounceMs: number;
   private readonly strataPollIntervalMs: number;
+  private readonly restartBackoffMs: readonly number[];
+  private readonly workerHealthyResetMs: number;
 
   private strataStatuses: TrayStrataInput[] = [];
   private autostartInstalled = false;
@@ -73,6 +94,10 @@ export class WindowsTrayController {
   private pendingActionLabel: string | null = null;
   private pushTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  private healthyTimer: ReturnType<typeof setTimeout> | null = null;
+  private restartAttempts = 0;
+  private transportHandlers: TrayTransportHandlers | null = null;
   private pendingConfirms = new Map<string, (confirmed: boolean) => void>();
   private confirmCounter = 0;
   private firstStatePushed = false;
@@ -92,24 +117,15 @@ export class WindowsTrayController {
     this.logger = options.logger;
     this.stateDebounceMs = options.stateDebounceMs ?? 150;
     this.strataPollIntervalMs = options.strataPollIntervalMs ?? 15_000;
+    this.restartBackoffMs = options.restartBackoffMs ?? DEFAULT_RESTART_BACKOFF_MS;
+    this.workerHealthyResetMs = options.workerHealthyResetMs ?? DEFAULT_WORKER_HEALTHY_RESET_MS;
   }
 
   async start(): Promise<void> {
     if (this.started || this.disposed) return;
     this.started = true;
 
-    await this.transport.start({
-      onEvent: (event) => this.handleEvent(event),
-      onError: (err) => {
-        this.logger?.warn?.(`[tray] ${err.message}`);
-      },
-      onExit: (code) => {
-        if (!this.disposed) {
-          this.logger?.warn?.(`[tray] Tray worker exited unexpectedly (code=${code ?? 'null'})`);
-        }
-        this.resolveAllConfirms(false);
-      },
-    });
+    await this.startTransport();
 
     await Promise.all([
       this.refreshAutostartStatus().catch(() => undefined),
@@ -122,6 +138,86 @@ export class WindowsTrayController {
         void this.refreshStrataStatuses(10_000);
       }, this.strataPollIntervalMs);
       this.pollTimer.unref?.();
+    }
+  }
+
+  private getTransportHandlers(): TrayTransportHandlers {
+    if (!this.transportHandlers) {
+      this.transportHandlers = {
+        onEvent: (event) => this.handleEvent(event),
+        onError: (err) => {
+          this.logger?.warn?.(`[tray] ${err.message}`);
+        },
+        onExit: (code) => this.handleWorkerExit(code),
+      };
+    }
+    return this.transportHandlers;
+  }
+
+  private async startTransport(): Promise<void> {
+    await this.transport.start(this.getTransportHandlers());
+    this.armHealthyTimer();
+  }
+
+  private armHealthyTimer(): void {
+    this.clearHealthyTimer();
+    this.healthyTimer = setTimeout(() => {
+      this.healthyTimer = null;
+      // The worker survived long enough to count as healthy: reset the
+      // restart budget so a future crash gets the full backoff sequence.
+      this.restartAttempts = 0;
+    }, this.workerHealthyResetMs);
+    this.healthyTimer.unref?.();
+  }
+
+  private clearHealthyTimer(): void {
+    if (this.healthyTimer) {
+      clearTimeout(this.healthyTimer);
+      this.healthyTimer = null;
+    }
+  }
+
+  private handleWorkerExit(code: number | null): void {
+    this.clearHealthyTimer();
+    if (!this.disposed) {
+      this.logger?.warn?.(`[tray] Tray worker exited unexpectedly (code=${code ?? 'null'})`);
+    }
+    this.resolveAllConfirms(false);
+    if (!this.disposed) {
+      this.scheduleRestart();
+    }
+  }
+
+  private scheduleRestart(): void {
+    if (this.disposed || this.restartTimer) return;
+    if (this.restartAttempts >= this.restartBackoffMs.length) {
+      this.logger?.warn?.(
+        `[tray] Tray worker restart limit reached (${this.restartBackoffMs.length} attempts); continuing headless`,
+      );
+      return;
+    }
+    const delayMs = this.restartBackoffMs[this.restartAttempts] ?? 0;
+    this.restartAttempts += 1;
+    this.logger?.info?.(
+      `[tray] Restarting tray worker in ${delayMs}ms (attempt ${this.restartAttempts}/${this.restartBackoffMs.length})`,
+    );
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
+      void this.restartTransport();
+    }, delayMs);
+    this.restartTimer.unref?.();
+  }
+
+  private async restartTransport(): Promise<void> {
+    if (this.disposed || !this.started) return;
+    try {
+      await this.startTransport();
+      this.pushStateNow();
+    } catch (err) {
+      this.logger?.warn?.(
+        `[tray] Tray worker restart failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      this.scheduleRestart();
     }
   }
 
@@ -517,6 +613,12 @@ export class WindowsTrayController {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    // Cancel any pending restart so shutdown never spawns a late worker.
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+    this.clearHealthyTimer();
     this.resolveAllConfirms(false);
     try {
       await this.transport.dispose(1_500);
