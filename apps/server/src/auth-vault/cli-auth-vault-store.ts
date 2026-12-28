@@ -1,15 +1,46 @@
 import { randomUUID } from 'node:crypto';
 import { and, asc, eq } from 'drizzle-orm';
-import type {
-  AuthVaultBundleFile,
-  AuthVaultBundleMetadata,
-  AuthVaultBundlePayload,
-  AuthVaultScopeType,
+import {
+  validateAuthVaultBundleFiles,
+  type AipSessionInvalidReason,
+  type AuthVaultBundleFile,
+  type AuthVaultBundleMetadata,
+  type AuthVaultBundlePayload,
+  type AuthVaultScopeType,
 } from '@agentmesh/shared';
 import type { Database } from '../db/index.js';
 import { cliAuthBundles } from '../db/schema.js';
 import type { CliAuthBundleRow } from '../db/schema.js';
 import { decryptJson, encryptJson } from '../security/crypto.js';
+
+export class InvalidAuthVaultBundleError extends Error {
+  readonly file: string;
+  readonly reason: AipSessionInvalidReason;
+  readonly detail: string;
+
+  constructor(params: { file: string; reason: AipSessionInvalidReason; detail: string }) {
+    super(`Invalid auth bundle (${params.file}): ${params.detail}`);
+    this.name = 'InvalidAuthVaultBundleError';
+    this.file = params.file;
+    this.reason = params.reason;
+    this.detail = params.detail;
+  }
+}
+
+function assertValidBundleFiles(input: UpsertCliAuthBundleInput): void {
+  const validation = validateAuthVaultBundleFiles({
+    scopeType: input.scopeType,
+    scopeKey: input.scopeKey,
+    files: input.files,
+  });
+  if (!validation.valid) {
+    throw new InvalidAuthVaultBundleError({
+      file: validation.file,
+      reason: validation.reason,
+      detail: validation.detail,
+    });
+  }
+}
 
 export interface UpsertCliAuthBundleInput {
   scopeType: AuthVaultScopeType;
@@ -177,6 +208,7 @@ export class DrizzleCliAuthVaultStore implements CliAuthVaultStore {
   }
 
   async upsertBundle(input: UpsertCliAuthBundleInput): Promise<UpsertCliAuthBundleResult> {
+    assertValidBundleFiles(input);
     const profile = normalizeProfile(input.cliProfile);
     const now = new Date();
     const existingRows = await this.db
@@ -352,6 +384,7 @@ export class InMemoryCliAuthVaultStore implements CliAuthVaultStore {
   }
 
   async upsertBundle(input: UpsertCliAuthBundleInput): Promise<UpsertCliAuthBundleResult> {
+    assertValidBundleFiles(input);
     const profile = normalizeProfile(input.cliProfile);
     const targetKey = scopeCompositeKey(input.scopeType, input.scopeKey, profile);
     const now = new Date();

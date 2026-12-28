@@ -1237,5 +1237,11 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   // by the onChange wiring (including the API auth-fail limiter) is live.
   systemSettingsService.start();
 
+  // Auto-purge any pre-existing invalid/corrupt Auth Vault bundles (e.g. legacy
+  // corrupt `aip/session.json` rows) so upgrade heals the fleet automatically.
+  await runnerHub
+    .purgeInvalidAuthVaultBundles()
+    .catch((err) => app.log.warn({ err }, 'auth_vault_startup_purge_failed'));
+
   return app;
 }

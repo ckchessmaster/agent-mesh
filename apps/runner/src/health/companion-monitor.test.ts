@@ -533,6 +533,26 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
     expect(res.detail).toContain('check directory permissions/ACLs');
   });
 
+  it('classifies "aip: credential corrupt storage" as degraded (401) with reset hint', async () => {
+    const res = await probeCompanionHealthCommand(['aip', 'status'], {
+      allowedBinaries: ['aip'],
+      execImpl: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'aip: credential corrupt storage',
+        timedOut: false,
+        aborted: false,
+      }),
+    });
+    expect(res).toMatchObject({
+      reachable: true,
+      healthState: 'degraded',
+      httpStatus: 401,
+      authFailure: true,
+    });
+    expect(res.detail).toContain('corrupt credential file; re-authenticate to reset');
+  });
+
   it('tightens aip vault 0660 lock files before running periodic companion probe', async () => {
     if (process.platform === 'win32') return;
     const fs = await import('node:fs/promises');
@@ -740,7 +760,13 @@ describe('CompanionMonitor & probeCompanionEndpoint', () => {
       const files = [
         {
           relativePath: '.config/aip/session.json',
-          contentBase64: Buffer.from('{"access":"uuid_vault_token"}').toString('base64'),
+          contentBase64: Buffer.from(
+            JSON.stringify({
+              access_token: 'uuid_vault_token',
+              refresh_token: 'refresh_vault',
+              expires_at: 4_102_444_800,
+            }),
+          ).toString('base64'),
         },
       ];
       await applyAuthVaultBundle(tmpDir, {

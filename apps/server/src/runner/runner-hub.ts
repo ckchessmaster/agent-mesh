@@ -53,11 +53,15 @@ import {
   TriggerHarnessSyncInputSchema,
   TriggerRunnerUpdateInputSchema,
   UpdateRunnerStrataConfigInputSchema,
+  validateAuthVaultBundleFiles,
   type RunnerUpdateStatus,
 } from '@agentmesh/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { RawData, WebSocket } from 'ws';
-import type { CliAuthVaultStore } from '../auth-vault/cli-auth-vault-store.js';
+import {
+  InvalidAuthVaultBundleError,
+  type CliAuthVaultStore,
+} from '../auth-vault/cli-auth-vault-store.js';
 import type { WebPushService } from '../notifications/webpush.js';
 import type { QuotaHealthTracker } from '../routing/quota-health.js';
 import { verifyRunnerAuth, type RunnerTokenConfig } from '../security/auth.js';
@@ -4569,6 +4573,80 @@ export class RunnerHub implements RunnerDispatcher {
     return result;
   }
 
+  /**
+   * Validates all stored Auth Vault bundles against known credential schemas
+   * (e.g. `aip` `session.json`), deletes any corrupt/invalid rows from Postgres,
+   * and broadcasts deletes to all connected runners so the fleet self-heals.
+   */
+  async purgeInvalidAuthVaultBundles(): Promise<{ purgedKeys: string[] }> {
+    if (!this.cliAuthVaultStore) {
+      return { purgedKeys: [] };
+    }
+    const bundles = await this.cliAuthVaultStore.listDecryptedBundles();
+    const { deletes, purgedKeys } = await this.partitionAndPurgeInvalidBundles(bundles);
+    for (const ref of deletes) {
+      this.broadcastAuthVaultDelete(ref);
+    }
+    return { purgedKeys };
+  }
+
+  private async partitionAndPurgeInvalidBundles(
+    bundles: readonly AuthVaultBundlePayload[],
+  ): Promise<{
+    validBundles: AuthVaultBundlePayload[];
+    deletes: AuthVaultBundleScopeRef[];
+    purgedKeys: string[];
+  }> {
+    const validBundles: AuthVaultBundlePayload[] = [];
+    const deletes: AuthVaultBundleScopeRef[] = [];
+    const purgedKeys: string[] = [];
+
+    for (const bundle of bundles) {
+      const validation = validateAuthVaultBundleFiles({
+        scopeType: bundle.scopeType,
+        scopeKey: bundle.scopeKey,
+        files: bundle.files,
+      });
+      if (validation.valid) {
+        validBundles.push(bundle);
+        continue;
+      }
+
+      const key = formatAuthVaultBundleKey(
+        bundle.scopeType,
+        bundle.scopeKey,
+        bundle.cliProfile,
+      );
+      if (this.cliAuthVaultStore) {
+        const meta = await this.cliAuthVaultStore
+          .getMetadataByScope(bundle.scopeType, bundle.scopeKey, bundle.cliProfile)
+          .catch(() => null);
+        if (meta) {
+          await this.cliAuthVaultStore.deleteBundle(meta.id).catch(() => undefined);
+        }
+      }
+      this.logger?.warn(
+        {
+          scopeType: bundle.scopeType,
+          scopeKey: bundle.scopeKey,
+          cliProfile: bundle.cliProfile,
+          file: validation.file,
+          validationReason: validation.reason,
+          detail: validation.detail,
+        },
+        'auth_vault_corrupt_bundle_purged',
+      );
+      deletes.push({
+        scopeType: bundle.scopeType,
+        scopeKey: bundle.scopeKey,
+        cliProfile: bundle.cliProfile,
+      });
+      purgedKeys.push(key);
+    }
+
+    return { validBundles, deletes, purgedKeys };
+  }
+
   async pushAuthVaultToRunners(runnerId?: string): Promise<{
     runnerIds: string[];
     bundleCount: number;
@@ -4576,10 +4654,12 @@ export class RunnerHub implements RunnerDispatcher {
     if (!this.cliAuthVaultStore) {
       return { runnerIds: [], bundleCount: 0 };
     }
-    const [bundles, authorityByKey] = await Promise.all([
+    const [rawBundles, authorityByKey] = await Promise.all([
       this.cliAuthVaultStore.listDecryptedBundles(),
       this.computeAuthVaultAuthorities(),
     ]);
+    const { validBundles: bundles, deletes } =
+      await this.partitionAndPurgeInvalidBundles(rawBundles);
     const targets = runnerId
       ? ([this.resolveRunner(runnerId)].filter(Boolean) as ConnectedRunner[])
       : Array.from(this.runners.values()).filter(
@@ -4598,7 +4678,7 @@ export class RunnerHub implements RunnerDispatcher {
         this.sendToRunner(runner, {
           type: 'auth_vault_sync',
           upserts: bundles,
-          deletes: [],
+          deletes,
           authoritativeKeys: authKeys,
         });
         syncedIds.push(runner.info.runnerId);
@@ -4642,10 +4722,12 @@ export class RunnerHub implements RunnerDispatcher {
     runnerHashes: Record<string, string>,
   ): Promise<void> {
     if (!this.cliAuthVaultStore || runner.info.authSyncEnabled === false) return;
-    const [bundles, keysByRunner] = await Promise.all([
+    const [rawBundles, keysByRunner] = await Promise.all([
       this.cliAuthVaultStore.listDecryptedBundles(),
       this.reconcileAuthVaultAuthorities(runner.info.runnerId),
     ]);
+    const { validBundles: bundles, deletes } =
+      await this.partitionAndPurgeInvalidBundles(rawBundles);
     const authKeys = keysByRunner[runner.info.runnerId] ?? [];
     runner.info.authoritativeKeys = authKeys;
     const hasCompanionBundles = bundles.some((bundle) => bundle.scopeType === 'companion');
@@ -4655,11 +4737,11 @@ export class RunnerHub implements RunnerDispatcher {
     });
     // Always notify connecting runners of `authoritativeKeys` (even `[]`) when
     // companion bundles exist so non-authority peers with matching hashes stay passive.
-    if (upserts.length === 0 && authKeys.length === 0 && !hasCompanionBundles) return;
+    if (upserts.length === 0 && deletes.length === 0 && authKeys.length === 0 && !hasCompanionBundles) return;
     this.sendToRunner(runner, {
       type: 'auth_vault_sync',
       upserts,
-      deletes: [],
+      deletes,
       authoritativeKeys: authKeys,
     });
   }
@@ -4741,6 +4823,33 @@ export class RunnerHub implements RunnerDispatcher {
             }
           }
         } catch (err) {
+          if (err instanceof InvalidAuthVaultBundleError) {
+            this.logger?.warn(
+              {
+                runnerId,
+                reason: message.reason,
+                scopeType: bundle.scopeType,
+                scopeKey: bundle.scopeKey,
+                file: err.file,
+                validationReason: err.reason,
+                detail: err.detail,
+              },
+              'auth_vault_invalid_bundle_rejected',
+            );
+            if (message.reason === 'refresh') {
+              const existingMeta = await this.cliAuthVaultStore
+                .getMetadataByScope(bundle.scopeType, bundle.scopeKey, bundle.cliProfile)
+                .catch(() => null);
+              if (existingMeta) {
+                staleRejects.push({
+                  scopeType: bundle.scopeType,
+                  scopeKey: bundle.scopeKey,
+                  cliProfile: bundle.cliProfile,
+                });
+              }
+            }
+            continue;
+          }
           this.logger?.warn(
             {
               runnerId,

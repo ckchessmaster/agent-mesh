@@ -503,7 +503,8 @@ describe('entrypoint ensure_tailscale_dns (split-DNS helper)', () => {
 
   it('tightens restored non-executable state files to 0o600 so aip rejects no group-writable credentials', async () => {
     const source = await fs.readFile(scriptPath, 'utf8');
-    expect(source).toContain('os.chmod(dst_file, 0o755 if chmod_exec else 0o600)');
+    expect(source).toContain('os.chmod(tmp_file, 0o755 if chmod_exec else 0o600)');
+    expect(source).toContain('os.replace(tmp_file, dst_file)');
     expect(source).toContain('find "$aip_dir" -maxdepth 1 -type f -exec chmod 600 {} +');
   });
 });

@@ -711,6 +711,13 @@ export function CliLoginModal({
           'Cannot reach the aip credential/identity service (check network/Tailscale DNS on this runner). Re-logging in will not fix this until connectivity is restored.',
       };
     }
+    if (/\bcredential\s+corrupt\s+storage\b/i.test(plain)) {
+      return {
+        tone: 'amber' as const,
+        message:
+          'Corrupt aip credential storage detected. Click Restart to clear the corrupt file and sign in cleanly, or use Clear Vault on the Routing Console.',
+      };
+    }
     if (/\bcredential\s+unsafe\s+or\s+unavailable\s+storage\b/i.test(plain)) {
       return {
         tone: 'amber' as const,

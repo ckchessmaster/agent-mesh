@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   formatAuthVaultBundleKey,
+  validateAipSessionJson,
+  validateAuthVaultBundleFiles,
   type AuthVaultBundleFile,
   type AuthVaultBundlePayload,
   type AuthVaultScopeType,
@@ -238,7 +240,7 @@ export interface ApplyAuthVaultBundleOptions {
 function resolveCompanionAipMirrorDir(options: ApplyAuthVaultBundleOptions): string {
   const platform = options.platform ?? process.platform;
   if (platform === 'win32') {
-    const appData = (options.appDataDir ?? process.env.APPDATA ?? '').trim();
+    const appData = (options.appDataDir ?? '').trim();
     return appData ? path.join(appData, 'aip') : '';
   }
   const explicitXdg = options.xdgConfigHome?.trim();
@@ -410,6 +412,15 @@ export async function applyAuthVaultBundle(
     });
   }
 
+  const validation = validateAuthVaultBundleFiles({
+    scopeType: bundle.scopeType,
+    scopeKey: bundle.scopeKey,
+    files: bundle.files,
+  });
+  if (!validation.valid) {
+    throw new Error(`Invalid auth bundle (${validation.file}): ${validation.detail}`);
+  }
+
   return withHashesLock(async () => {
     const hashes = await readHashesRecord(stateRoot);
     const key = formatAuthVaultBundleKey(bundle.scopeType, bundle.scopeKey, bundle.cliProfile);
@@ -521,18 +532,33 @@ export async function removeAuthVaultBundle(
       : null;
 
     // Remove mirrored native files (e.g. `%APPDATA%\aip/*` or `~/.config/aip/*`)
-    // so clearing the vault actually logs out native CLI tools and a subsequent
-    // Capture from Runner cannot re-import cleared credentials.
+    // and K8s PVC state copies so clearing the vault actually logs out native
+    // CLI tools and neither Capture from Runner nor entrypoint restore_runner_state
+    // can resurrect cleared/corrupt credentials.
     if (scopeType === 'companion' && previousMirroredFiles && previousMirroredFiles.length > 0) {
-      const mirrorDir = resolveCompanionAipMirrorDir(options);
-      if (mirrorDir) {
+      const platform = options.platform ?? process.platform;
+      const mirrorDirs: string[] = [];
+      const nativeMirrorDir = resolveCompanionAipMirrorDir(options);
+      if (nativeMirrorDir) {
+        mirrorDirs.push(nativeMirrorDir);
+      }
+      if (platform !== 'win32') {
+        mirrorDirs.push(
+          path.join(stateRoot, '.config', 'aip'),
+          path.join(stateRoot, '.aip'),
+        );
+      }
+      const seenDirs = new Set<string>();
+      for (const mirrorDir of mirrorDirs) {
         const resolvedMirror = path.resolve(mirrorDir);
+        if (seenDirs.has(resolvedMirror)) continue;
+        seenDirs.add(resolvedMirror);
         for (const rawRel of previousMirroredFiles) {
           const rel = rawRel.replace(/\\/g, '/');
           if (!isSafeRelativeVaultPath(rel)) continue;
           const targetPath = path.resolve(mirrorDir, rel);
           if (!targetPath.startsWith(resolvedMirror + path.sep)) continue;
-          await fs.rm(targetPath, { force: true });
+          await fs.rm(targetPath, { force: true }).catch(() => undefined);
         }
       }
     }
@@ -1057,8 +1083,7 @@ export async function extractCompanionAuthBundle(
     dirs.add('.config/aip');
   }
 
-  const appDataDir = options.appDataDir ?? (platform === 'win32' ? process.env.APPDATA : undefined);
-  const trimmedAppData = appDataDir?.trim();
+  const trimmedAppData = options.appDataDir?.trim();
 
   // On Windows native capture, read `%APPDATA%\aip` FIRST so a stale
   // `~/.config/aip` copy never masks a fresh `aip.exe login`.
@@ -1112,7 +1137,19 @@ export async function extractCompanionAuthBundle(
       !f.relativePath.endsWith('.lock'),
   );
 
-  return buildBundlePayload('companion', options.scopeKey, '', filtered, null);
+  const result = buildBundlePayload('companion', options.scopeKey, '', filtered, null);
+  if (!result.ok) {
+    return result;
+  }
+  const validation = validateAuthVaultBundleFiles(result.bundle);
+  if (!validation.valid) {
+    return {
+      ok: false,
+      portable: true,
+      detail: `Refusing to capture invalid companion credential (${validation.file}): ${validation.detail}`,
+    };
+  }
+  return result;
 }
 
 /**
@@ -1156,6 +1193,12 @@ export interface RehashAppliedVaultBundleOptions {
   platform?: NodeJS.Platform;
   /** Windows `%APPDATA%` override for the `aip.exe` credential mirror read-back. */
   appDataDir?: string;
+  /** Linux/macOS XDG config home override used to mirror rotated `.config/aip/*` bundles. */
+  xdgConfigHome?: string;
+  /** Home directory override used when mirroring rotated `.config/aip/*` bundles on POSIX. */
+  homeDir?: string;
+  /** Optional ACL helper override for Windows native mirroring. */
+  execFn?: Win32AclExecFn;
 }
 
 /**
@@ -1194,6 +1237,12 @@ async function syncWin32AipAppDataIntoVault(
         if (SKIP_FILE_EXTS.has(ext)) continue;
         const buf = await readFileWithinLimit(full);
         if (!buf || buf.byteLength > MAX_VAULT_FILE_BYTES) continue;
+        if (rel.toLowerCase() === 'session.json') {
+          const validation = validateAipSessionJson(buf);
+          if (!validation.valid) {
+            continue;
+          }
+        }
         const vaultPath = path.join(vaultAipDir, rel);
         let vaultBuf: Buffer | null = null;
         try {
@@ -1257,6 +1306,7 @@ export async function rehashAppliedVaultBundle(
     const baseVersion = previousEntry?.version ?? null;
 
     let extracted: ExtractAuthBundleResult;
+    let updatedMirroredFiles: string[] | undefined;
     if (scopeType === 'harness') {
       extracted = await extractHarnessAuthBundle({
         harness: scopeKey as HarnessType,
@@ -1268,9 +1318,7 @@ export async function rehashAppliedVaultBundle(
       // Windows: read rotated `aip.exe` credentials from %APPDATA%\aip back into
       // the vault dir before hashing, so the refresh syncs to peer runners.
       const platform = options.platform ?? process.platform;
-      const appDataDir =
-        options.appDataDir?.trim() ||
-        (platform === 'win32' ? process.env.APPDATA?.trim() : undefined);
+      const appDataDir = options.appDataDir?.trim() || undefined;
       const normalizedBinary = options.companionBinary
         ? stripWindowsExecutableExtension(path.basename(options.companionBinary.trim())).toLowerCase()
         : '';
@@ -1289,6 +1337,30 @@ export async function rehashAppliedVaultBundle(
         platform: options.platform,
         appDataDir: platform === 'win32' ? appDataDir : undefined,
       });
+      if (
+        extracted.ok &&
+        extracted.bundle.contentHash !== previousHash &&
+        platform !== 'win32' &&
+        isAipScope &&
+        (options.xdgConfigHome?.trim() || options.homeDir?.trim())
+      ) {
+        const aipFiles = extracted.bundle.files.filter((file) =>
+          file.relativePath.replace(/\\/g, '/').startsWith('.config/aip/'),
+        );
+        const mirrorDir = resolveCompanionAipMirrorDir({
+          platform,
+          xdgConfigHome: options.xdgConfigHome,
+          homeDir: options.homeDir,
+        });
+        if (mirrorDir && aipFiles.length > 0) {
+          updatedMirroredFiles = await mirrorCompanionAipFiles(
+            mirrorDir,
+            aipFiles,
+            previousEntry?.mirroredFiles ?? null,
+            { platform, execFn: options.execFn },
+          ).catch(() => undefined);
+        }
+      }
     }
 
     if (!extracted.ok) return null;
@@ -1303,7 +1375,7 @@ export async function rehashAppliedVaultBundle(
       // Preserve the vault-managed and mirrored file sets so subsequent syncs
       // still know which auth files to prune after an in-place OAuth refresh.
       managedFiles: previousEntry?.managedFiles,
-      mirroredFiles: previousEntry?.mirroredFiles,
+      mirroredFiles: updatedMirroredFiles ?? previousEntry?.mirroredFiles,
     };
     await writeHashesRecord(stateRoot, hashes);
 
@@ -1313,4 +1385,126 @@ export async function rehashAppliedVaultBundle(
       ...(baseVersion !== null ? { baseVersion } : {}),
     };
   });
+}
+
+export interface QuarantineCorruptAipOptions {
+  stateRoot: string;
+  companionKeys?: readonly string[];
+  platform?: NodeJS.Platform;
+  appDataDir?: string;
+  xdgConfigHome?: string;
+  homeDir?: string;
+}
+
+export interface QuarantineCorruptAipResult {
+  quarantinedPaths: string[];
+  reasons: string[];
+}
+
+/**
+ * Inspects native, PVC, and applied companion vault `aip/session.json` paths
+ * and moves any file that fails `aip`'s decoder (`corruptForCli: true`) into
+ * `$STATE_ROOT/corrupt-backups/aip/` before launching `aip login`.
+ *
+ * Valid signed-in files and clean `signed_out` records are left untouched.
+ */
+export async function quarantineCorruptAipSessionFiles(
+  options: QuarantineCorruptAipOptions,
+): Promise<QuarantineCorruptAipResult> {
+  const platform = options.platform ?? process.platform;
+  const candidatePaths: string[] = [];
+  const nativeMirrorDir = resolveCompanionAipMirrorDir({
+    platform,
+    appDataDir: options.appDataDir,
+    xdgConfigHome: options.xdgConfigHome,
+    homeDir: options.homeDir,
+  });
+  if (nativeMirrorDir) {
+    candidatePaths.push(path.join(nativeMirrorDir, 'session.json'));
+  }
+  if (platform !== 'win32') {
+    const homeDir = options.homeDir?.trim();
+    if (homeDir) {
+      candidatePaths.push(path.join(homeDir, '.config', 'aip', 'session.json'));
+    }
+    candidatePaths.push(
+      path.join(options.stateRoot, '.config', 'aip', 'session.json'),
+      path.join(options.stateRoot, '.aip', 'session.json'),
+    );
+  }
+  for (const rawKey of options.companionKeys ?? []) {
+    const key = rawKey?.trim();
+    if (!key) continue;
+    candidatePaths.push(
+      path.join(
+        getAuthVaultScopeDir(options.stateRoot, 'companion', key, ''),
+        '.config',
+        'aip',
+        'session.json',
+      ),
+    );
+  }
+
+  const seen = new Set<string>();
+  const quarantinedPaths: string[] = [];
+  const reasons: string[] = [];
+  const backupDir = path.join(options.stateRoot, 'corrupt-backups', 'aip');
+
+  for (const candidate of candidatePaths) {
+    const resolved = path.resolve(candidate);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+
+    let stat: fsSync.Stats;
+    try {
+      stat = await fs.lstat(resolved);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) continue;
+
+    let corruptDetail: string | null = null;
+    if (stat.size > MAX_VAULT_FILE_BYTES) {
+      corruptDetail = `aip session.json exceeds ${MAX_VAULT_FILE_BYTES} bytes`;
+    } else {
+      let buf: Buffer;
+      try {
+        buf = await fs.readFile(resolved);
+      } catch {
+        continue;
+      }
+      const validation = validateAipSessionJson(buf);
+      if (!validation.valid && validation.corruptForCli) {
+        corruptDetail = validation.detail;
+      }
+    }
+
+    if (!corruptDetail) continue;
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const rand = crypto.randomBytes(4).toString('hex');
+    const backupPath = path.join(backupDir, `session.json.corrupt.${stamp}-${rand}`);
+    try {
+      await fs.mkdir(backupDir, { recursive: true, mode: 0o700 });
+      try {
+        await fs.rename(resolved, backupPath);
+      } catch {
+        const raw = await fs.readFile(resolved).catch(() => null);
+        if (raw) {
+          await fs.writeFile(backupPath, raw, { mode: 0o600 }).catch(() => undefined);
+        }
+        await fs.rm(resolved, { force: true });
+      }
+      if (platform !== 'win32') {
+        await fs.chmod(backupPath, 0o600).catch(() => undefined);
+      }
+    } catch {
+      await fs.rm(resolved, { force: true }).catch(() => undefined);
+    }
+
+    quarantinedPaths.push(resolved);
+    reasons.push(corruptDetail);
+  }
+
+  return { quarantinedPaths, reasons };
 }

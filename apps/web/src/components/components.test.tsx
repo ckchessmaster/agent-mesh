@@ -1354,6 +1354,22 @@ describe('UI component render checks', () => {
     expect(companionModalHtml).toContain('https://aip.example.com/device');
     expect(companionModalHtml).toContain('AIP1-2345');
 
+    const corruptModalHtml = renderToStaticMarkup(
+      <CliLoginModal
+        target="companion"
+        companionName="aip"
+        onClose={vi.fn()}
+        onCompleted={vi.fn()}
+        initialState={{
+          status: 'exited',
+          output: 'aip: credential corrupt storage',
+          exitCode: 1,
+        }}
+      />,
+    );
+    expect(corruptModalHtml).toContain('Corrupt aip credential storage detected');
+    expect(corruptModalHtml).toContain('Click Restart to clear the corrupt file');
+
     const wrapperProviderHtml = renderToStaticMarkup(
       <ProviderFormModal
         provider={{

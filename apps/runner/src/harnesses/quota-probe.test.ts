@@ -717,7 +717,13 @@ describe('probeProviderQuotas', () => {
     const files = [
       {
         relativePath: '.config/aip/session.json',
-        contentBase64: Buffer.from('{"access":"uuid_quota_token"}').toString('base64'),
+        contentBase64: Buffer.from(
+          JSON.stringify({
+            access_token: 'uuid_quota_token',
+            refresh_token: 'refresh_quota',
+            expires_at: 4_102_444_800,
+          }),
+        ).toString('base64'),
       },
     ];
     await applyAuthVaultBundle(stateDir, {
