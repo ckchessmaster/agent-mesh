@@ -42,17 +42,8 @@ jobs:
       - name: Determine if this tag is the newest release
         id: latest_check
         run: |
-          # Compare the current tag against every existing stable semver tag on the
-          # remote (prereleases ignored). `:latest` is only moved forward, never back.
-          git fetch --tags --force --quiet origin 2>/dev/null || true
-          HIGHEST_STABLE=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' | grep -Ev -- '-' | sort -V | tail -n 1)
-          VERSION="${{ steps.version.outputs.VERSION }}"
-          if [ -z "$HIGHEST_STABLE" ] || [ "$(printf '%s\n%s\n' "${HIGHEST_STABLE#v}" "$VERSION" | sort -V | tail -n 1)" = "$VERSION" ]; then
-            echo "is_latest=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "is_latest=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Tag ${{ steps.version.outputs.TAG }} is older than $HIGHEST_STABLE; skipping :latest image tags and the Latest release badge."
-          fi
+          # Prereleases never claim :latest; stable tags only move it forward.
+          bash scripts/release-is-latest.sh "${{ steps.version.outputs.TAG }}" >> "$GITHUB_OUTPUT"
 
       - name: Configure Docker Hub mirror
         run: |
@@ -217,15 +208,7 @@ jobs:
       - name: Determine if this tag is the newest release
         id: latest_check
         run: |
-          git fetch --tags --force --quiet origin 2>/dev/null || true
-          HIGHEST_STABLE=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' | grep -Ev -- '-' | sort -V | tail -n 1)
-          VERSION="${{ steps.version.outputs.TAG }}"
-          VERSION="${VERSION#v}"
-          if [ -z "$HIGHEST_STABLE" ] || [ "$(printf '%s\n%s\n' "${HIGHEST_STABLE#v}" "$VERSION" | sort -V | tail -n 1)" = "$VERSION" ]; then
-            echo "is_latest=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "is_latest=false" >> "$GITHUB_OUTPUT"
-          fi
+          bash scripts/release-is-latest.sh "${{ steps.version.outputs.TAG }}" >> "$GITHUB_OUTPUT"
 
       - name: Download Windows Runner Artifact
         uses: actions/download-artifact@v4
