@@ -137,7 +137,7 @@ export class DashboardService {
 
     const [projects, allSessions, providers, recentUsage] = await Promise.all([
       this.deps.projectStore.list(),
-      this.deps.sessionStore.list({ includeArchived: false }),
+      this.deps.sessionStore.list({ includeArchived: false, includeChildSessions: true }),
       this.deps.providerStore.list(),
       this.deps.usageStore.list({ since: sevenDaysAgo, until: now }),
     ]);
@@ -145,9 +145,14 @@ export class DashboardService {
     const activeProjects = projects.filter((p) => !p.archivedAt);
     const projectMap = new Map(projects.map((p) => [p.id, p]));
     const providerMap = new Map<string, ProviderAccountDto>(providers.map((p) => [p.id, p]));
-    const standardSessionIds = allSessions.map((s) => s.id);
-    const standardSessionSet = new Set(standardSessionIds);
-    const sessionById = new Map<string, SessionDto>(allSessions.map((s) => [s.id, s]));
+    // Operational views (KPIs, Attention Queue, Active Sessions, ship runs) stay scoped to
+    // standard top-level sessions; the 7d pulse strip additionally counts `pr_review` child
+    // sessions so PR review turns are not silently dropped. Benchmark sessions remain excluded
+    // because `includeBenchmarkSessions` is omitted above.
+    const standardSessions = allSessions.filter((s) => s.sessionKind === 'standard');
+    const standardSessionIds = standardSessions.map((s) => s.id);
+    const pulseSessionSet = new Set(allSessions.map((s) => s.id));
+    const sessionById = new Map<string, SessionDto>(standardSessions.map((s) => [s.id, s]));
 
     const allShipRuns = await this.deps.shipStore.listBySessionIds(standardSessionIds);
     const latestShipBySession = new Map<string, ShipRunDto>();
@@ -235,7 +240,7 @@ export class DashboardService {
     let running = 0;
     let shipping = 0;
 
-    for (const session of allSessions) {
+    for (const session of standardSessions) {
       const projectName = session.projectId ? (projectMap.get(session.projectId)?.name ?? null) : null;
       const lastActivityMs = Date.parse(session.lastActivityAt || session.updatedAt);
       const elapsedMs = Number.isFinite(lastActivityMs)
@@ -374,9 +379,9 @@ export class DashboardService {
       return b.lastActivityAt.localeCompare(a.lastActivityAt);
     });
 
-    // 7d pulse strip (exclude benchmark/child sessions when sessionId present)
+    // 7d pulse strip (include standard + pr_review child sessions; exclude benchmark sessions)
     const filteredUsage7d = recentUsage.filter(
-      (u) => !u.sessionId || standardSessionSet.has(u.sessionId),
+      (u) => !u.sessionId || pulseSessionSet.has(u.sessionId),
     );
     let success7d = 0;
     let total7d = 0;
@@ -488,15 +493,22 @@ export class DashboardService {
     const since = new Date(nowMs - days * MS_PER_DAY);
     const priorSince = new Date(nowMs - 2 * days * MS_PER_DAY);
 
+    // Include `pr_review` child sessions so their usage_ledger entries and phase events count
+    // toward Analytics; benchmark sessions stay excluded (`includeBenchmarkSessions` omitted).
     const [allSessions, providers] = await Promise.all([
       this.deps.sessionStore.list({
         includeArchived: true,
+        includeChildSessions: true,
         projectId: params.projectId,
       }),
       this.deps.providerStore.list(),
     ]);
 
     const providerMap = new Map(providers.map((p) => [p.id, p]));
+    // Ship runs are keyed to standard parent sessions only.
+    const standardSessionIds = allSessions
+      .filter((s) => s.sessionKind === 'standard')
+      .map((s) => s.id);
     const scopedSessionIds = params.projectId ? allSessions.map((s) => s.id) : undefined;
     const allUsage = await this.deps.usageStore.list({
       since: priorSince,
@@ -693,12 +705,12 @@ export class DashboardService {
         : null;
 
     // Phase durations from session_phase_events (distinguishes active compute vs waiting_user vs ship wait).
-    // Always scope to non-benchmark, standard sessions matching `usableEntries` and `allShipRuns`,
-    // and ignore parked/terminal statuses (`idle`, `error`, `archived`) so open parked rows never
-    // inflate `active_compute` across the entire query window.
-    const standardSessionIdsForPhase = scopedSessionIds ?? allSessions.map((s) => s.id);
+    // Always scope to non-benchmark sessions (standard + pr_review child sessions) matching
+    // `usableEntries`, and ignore parked/terminal statuses (`idle`, `error`, `archived`) so open
+    // parked rows never inflate `active_compute` across the entire query window.
+    const analyticsSessionIdsForPhase = scopedSessionIds ?? allSessions.map((s) => s.id);
     const phaseEvents: SessionPhaseEventDto[] = this.deps.sessionStore.listPhaseEvents
-      ? await this.deps.sessionStore.listPhaseEvents(since, standardSessionIdsForPhase)
+      ? await this.deps.sessionStore.listPhaseEvents(since, analyticsSessionIdsForPhase)
       : [];
 
     const phaseDurationAcc = new Map<string, PhaseDurationRow>();
@@ -735,8 +747,8 @@ export class DashboardService {
       phaseDurationAcc.set(key, existing);
     }
 
-    // Ship quality & autonomy
-    const allShipRuns = await this.deps.shipStore.listBySessionIds(allSessions.map((s) => s.id));
+    // Ship quality & autonomy (ship runs are keyed to standard parent sessions)
+    const allShipRuns = await this.deps.shipStore.listBySessionIds(standardSessionIds);
     const windowShips = allShipRuns.filter((r) => {
       const ts = Date.parse(r.createdAt);
       return Number.isFinite(ts) && ts >= sinceMs && ts <= nowMs;
