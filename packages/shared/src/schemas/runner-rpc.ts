@@ -1565,11 +1565,24 @@ export const TurnAttachmentInputSchema = z.object({
 });
 export type TurnAttachmentInput = z.infer<typeof TurnAttachmentInputSchema>;
 
+/**
+ * A project file the user opted into for this session that the server could not
+ * stage into the runner worktree (oversized, missing from object storage, stale
+ * record, or unreadable). Surfaced to the runner so it can warn the agent instead
+ * of the file silently vanishing from `.agentmesh/project-files/`.
+ */
+export const TurnProjectSkippedFileSchema = z.object({
+  filename: z.string().min(1),
+  reason: z.string().min(1),
+});
+export type TurnProjectSkippedFile = z.infer<typeof TurnProjectSkippedFileSchema>;
+
 export const TurnProjectContextSchema = z.object({
   projectId: z.string().min(1),
   projectName: z.string().min(1),
   instructions: z.string().nullable().optional(),
   files: z.array(TurnProjectFileInputSchema).default([]),
+  skippedFiles: z.array(TurnProjectSkippedFileSchema).default([]),
 });
 export type TurnProjectContext = z.infer<typeof TurnProjectContextSchema>;
 

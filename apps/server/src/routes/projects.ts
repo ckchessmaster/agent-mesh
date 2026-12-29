@@ -181,6 +181,13 @@ export function registerProjectRoutes(app: FastifyInstance, deps: ProjectRoutesD
       deps.shipStore.listBySessionIds(sessionIds),
     ]);
 
+    // Surface the live staging/upload cap so the UI can warn about files that will
+    // be skipped on turn dispatch. Resolved per-request because it is user-configurable.
+    const maxAttachmentBytes =
+      typeof deps.maxAttachmentBytes === 'function'
+        ? deps.maxAttachmentBytes()
+        : deps.maxAttachmentBytes;
+
     return {
       project: {
         ...project,
@@ -192,6 +199,7 @@ export function registerProjectRoutes(app: FastifyInstance, deps: ProjectRoutesD
       envVars,
       usage,
       shipRuns,
+      maxAttachmentBytes,
     };
   });
 

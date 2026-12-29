@@ -58,6 +58,7 @@ import {
   ServerTestMcpServerRequestMessageSchema,
   TestMcpServerResultSchema,
   TurnMcpServerSpecSchema,
+  TurnProjectContextSchema,
   UpdateMcpServerInputSchema,
   validateMcpServerName,
   validateMcpServerUrl,
@@ -475,8 +476,30 @@ describe('shared Zod contracts', () => {
     expect(dispatch.type).toBe('dispatch_turn');
     if (dispatch.type === 'dispatch_turn') {
       expect(dispatch.projectContext?.files).toHaveLength(1);
+      // skippedFiles defaults to an empty array when the server omits it, so
+      // older servers (pre-skippedFiles) keep validating cleanly.
+      expect(dispatch.projectContext?.skippedFiles).toEqual([]);
       expect(dispatch.repoLocalPath).toBeNull();
     }
+
+    // Round-trip a projectContext that carries skippedFiles entries.
+    const withSkipped = TurnProjectContextSchema.parse({
+      projectId: 'proj_1',
+      projectName: 'Home Server',
+      instructions: null,
+      files: [],
+      skippedFiles: [
+        { filename: 'big-spec.pdf', reason: 'exceeds max staging size (31457280 > 26214400 bytes)' },
+        { filename: 'missing.pdf', reason: 'file object not found in storage' },
+      ],
+    });
+    expect(withSkipped.files).toEqual([]);
+    expect(withSkipped.skippedFiles).toEqual([
+      { filename: 'big-spec.pdf', reason: 'exceeds max staging size (31457280 > 26214400 bytes)' },
+      { filename: 'missing.pdf', reason: 'file object not found in storage' },
+    ]);
+    // Re-serializing preserves the skipped files for the runner.
+    expect(TurnProjectContextSchema.parse(JSON.parse(JSON.stringify(withSkipped))).skippedFiles).toHaveLength(2);
   });
 
   it('validates MessageActivityItem, githubPat RPC fields, mode normalization, and turn activity accumulation', () => {

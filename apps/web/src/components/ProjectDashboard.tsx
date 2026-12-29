@@ -128,6 +128,8 @@ export function ProjectDashboard({
   runnerTokens = [],
 }: ProjectDashboardProps) {
   const { project, repos, files, artifacts, envVars, usage, shipRuns } = detail;
+  // Live per-file staging cap from system settings; fall back to 25 MiB for older servers.
+  const maxStagingBytes = detail.maxAttachmentBytes ?? 26_214_400;
 
   const [activeTab, setActiveTab] = useState<ProjectDashboardTab>(initialTab);
 
@@ -929,9 +931,20 @@ export function ProjectDashboard({
                             className="accent-indigo-600"
                           />
                           <span className="truncate">{f.filename}</span>
+                          <span className="ml-auto shrink-0 text-[10px] text-[var(--text-muted)]">
+                            {formatBytes(f.sizeBytes)}
+                          </span>
+                          {f.sizeBytes > maxStagingBytes && (
+                            <span className="shrink-0 rounded bg-rose-500/15 px-1 py-0.5 text-[9px] font-medium text-rose-700 dark:text-rose-400">
+                              Over limit
+                            </span>
+                          )}
                         </label>
                       ))}
                     </div>
+                    <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+                      Checked files stage into <code className="font-mono">.agentmesh/project-files/</code> on turn start.
+                    </p>
                   </div>
 
                   <div>
@@ -1375,8 +1388,8 @@ export function ProjectDashboard({
                     Project Files ({files.length})
                   </h3>
                   <p className="text-[11px] text-[var(--text-muted)]">
-                    Stored in S3/object storage; opt-in per session to stage into{' '}
-                    <code className="font-mono">.agentmesh/project-files/</code>.
+                    Stored in S3/object storage; up to {formatBytes(maxStagingBytes)} per file; opt-in
+                    per session to stage into <code className="font-mono">.agentmesh/project-files/</code>.
                   </p>
                 </div>
                 <input
@@ -1419,6 +1432,11 @@ export function ProjectDashboard({
                         <div className="text-[10px] text-[var(--text-muted)]">
                           {formatBytes(f.sizeBytes)} · {f.mimeType} · {formatRelativeTime(f.createdAt)}
                         </div>
+                        {f.sizeBytes > maxStagingBytes && (
+                          <div className="mt-1 inline-flex items-center gap-1 rounded-md bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:text-rose-400">
+                            Exceeds {formatBytes(maxStagingBytes)} staging limit — will be skipped
+                          </div>
+                        )}
                       </div>
                       <div className="flex items-center gap-1">
                         <button

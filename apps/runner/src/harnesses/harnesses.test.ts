@@ -24,6 +24,11 @@ import {
   recordDiscoveredModelContextWindows,
   type HarnessTurnRequest,
 } from './index.js';
+import {
+  formatPromptWithContext,
+  stageProjectFiles,
+  type StageSkippedFile,
+} from './attachments.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -1164,6 +1169,145 @@ describe('CLI Harness Adapters & HarnessTurnExecutor', () => {
     } as Partial<TurnExecutionRequest>);
     await executor.executeTurn(req2, () => {}, new AbortController().signal);
     await expect(fs.access(projFilesDir)).rejects.toThrow();
+  });
+
+  it('injects server-provided projectContext.skippedFiles into the composed prompt as a warning', async () => {
+    await execFileAsync('git', ['init'], { cwd: worktreeDir });
+
+    const promptCapture = path.join(rootDir, 'skipped-prompt.txt');
+    const stubBin = await writeStubCli(
+      binDir,
+      'skipped-cli',
+      `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(promptCapture)}, JSON.stringify(process.argv.slice(2)));
+      process.stdout.write(JSON.stringify({ type: 'result', session_id: 'skip-s1', result: 'ok' }) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stubBin },
+    });
+
+    // A valid file is staged alongside a server-reported skipped file.
+    const req = makeTurnRequest(worktreeDir, {
+      harness: 'claude',
+      projectContext: {
+        projectId: 'proj-1',
+        projectName: 'Home Server',
+        instructions: null,
+        files: [{ filename: 'notes.md', contentUtf8: '# Notes' }],
+        skippedFiles: [
+          { filename: 'big-spec.pdf', reason: 'exceeds max staging size (31457280 > 26214400 bytes)' },
+        ],
+      },
+    } as Partial<TurnExecutionRequest>);
+
+    const res = await executor.executeTurn(req, () => {}, new AbortController().signal);
+    expect(res.status).toBe('completed');
+
+    const argv: string[] = JSON.parse(await fs.readFile(promptCapture, 'utf8'));
+    const joinedArgv = argv.join(' ');
+    expect(joinedArgv).toContain('Project knowledge files staged on disk');
+    expect(joinedArgv).toContain('notes.md');
+    expect(joinedArgv).toContain('could not be staged on disk');
+    expect(joinedArgv).toContain('big-spec.pdf');
+    expect(joinedArgv).toContain('exceeds max staging size');
+  });
+
+  it('still warns when every selected project file was skipped (no staged files, no instructions)', async () => {
+    await execFileAsync('git', ['init'], { cwd: worktreeDir });
+
+    const promptCapture = path.join(rootDir, 'skipped-only-prompt.txt');
+    const stubBin = await writeStubCli(
+      binDir,
+      'skipped-only-cli',
+      `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(promptCapture)}, JSON.stringify(process.argv.slice(2)));
+      process.stdout.write(JSON.stringify({ type: 'result', session_id: 'skip-s2', result: 'ok' }) + '\\n');
+      `,
+    );
+
+    const executor = new HarnessTurnExecutor({
+      stateRoot: stateDir,
+      binaryOverrides: { claude: stubBin },
+    });
+
+    const req = makeTurnRequest(worktreeDir, {
+      harness: 'claude',
+      projectContext: {
+        projectId: 'proj-1',
+        projectName: 'Home Server',
+        instructions: null,
+        files: [],
+        skippedFiles: [{ filename: 'missing.pdf', reason: 'file object not found in storage' }],
+      },
+    } as Partial<TurnExecutionRequest>);
+
+    const res = await executor.executeTurn(req, () => {}, new AbortController().signal);
+    expect(res.status).toBe('completed');
+
+    const argv: string[] = JSON.parse(await fs.readFile(promptCapture, 'utf8'));
+    const joinedArgv = argv.join(' ');
+    expect(joinedArgv).not.toContain('Project knowledge files staged on disk');
+    expect(joinedArgv).toContain('could not be staged on disk');
+    expect(joinedArgv).toContain('missing.pdf');
+    expect(joinedArgv).toContain('file object not found in storage');
+  });
+
+  it('stageProjectFiles reports missing payload/URL and failed downloads via onSkipped while staging siblings', async () => {
+    const skipped: StageSkippedFile[] = [];
+    const fetchImpl = vi.fn(async () => new Response('boom', { status: 500 }));
+
+    const staged = await stageProjectFiles(
+      worktreeDir,
+      [
+        { filename: 'good.md', contentUtf8: '# Good' },
+        { filename: 'no-payload.pdf' }, // no contentBase64, contentUtf8, or url
+        { filename: 'remote.pdf', url: 'https://example.com/remote.pdf' }, // download fails
+      ],
+      {
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        onSkipped: (entry) => skipped.push(entry),
+      },
+    );
+
+    // The valid sibling is still staged on disk.
+    expect(staged).toHaveLength(1);
+    const projFilesDir = path.join(worktreeDir, '.agentmesh', 'project-files');
+    expect((await fs.readdir(projFilesDir)).sort()).toEqual(['good.md']);
+
+    // Both problematic files are reported with clear, distinct reasons.
+    expect(skipped).toHaveLength(2);
+    const noPayload = skipped.find((s) => s.filename === 'no-payload.pdf');
+    const remote = skipped.find((s) => s.filename === 'remote.pdf');
+    expect(noPayload?.reason).toContain('no file payload or download URL provided');
+    expect(remote?.reason).toContain('failed to stage on disk');
+    expect(remote?.reason).toContain('500');
+  });
+
+  it('formatPromptWithContext renders a skipped-project-files warning block', () => {
+    const prompt = formatPromptWithContext(
+      'Do the thing',
+      null,
+      [],
+      {
+        projectName: 'Home Server',
+        stagedProjectFiles: [path.join(worktreeDir, '.agentmesh', 'project-files', 'notes.md')],
+        skippedProjectFiles: [
+          { filename: 'big.pdf', reason: 'exceeds max staging size' },
+          { filename: 'gone.pdf', reason: 'file object not found in storage' },
+        ],
+      },
+    );
+    expect(prompt).toContain('Project knowledge files staged on disk');
+    expect(prompt).toContain('notes.md');
+    expect(prompt).toContain('could not be staged on disk');
+    expect(prompt).toContain('- big.pdf: exceeds max staging size');
+    expect(prompt).toContain('- gone.pdf: file object not found in storage');
+    expect(prompt).toContain('Do the thing');
   });
 
   it('enforces consistent Plan (read-only) vs Autopilot CLI flags across all 4 harnesses', async () => {

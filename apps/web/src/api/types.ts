@@ -623,6 +623,12 @@ export interface ProjectDetailResponse {
   envVars: ProjectEnvVarDto[];
   usage: UsageRollupResult;
   shipRuns: ShipRunDto[];
+  /**
+   * Live per-file staging/upload cap in bytes (system settings `maxAttachmentBytes`).
+   * Optional for backward compatibility with older servers; the UI falls back to
+   * 25 MiB (26_214_400) when absent.
+   */
+  maxAttachmentBytes?: number;
 }
 
 export interface CreateProjectInput {

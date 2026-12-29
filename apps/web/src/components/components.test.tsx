@@ -57,7 +57,7 @@ import { McpScopeFields } from './McpScopeFields';
 import { McpServerModal } from './McpServerModal';
 import { SkillsAndMcpView } from './SkillsAndMcpView';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
-import { NewSessionModal } from './NewSessionModal';
+import { NewSessionModal, ProjectContextFilePicker } from './NewSessionModal';
 import { ProjectDashboard } from './ProjectDashboard';
 import { ProjectModal } from './ProjectModal';
 import { RepoModal } from './RepoModal';
@@ -2267,6 +2267,202 @@ describe('UI component render checks', () => {
 
     expect(extractClipboardFiles(fakeItems)).toEqual([imgFile, txtFile]);
     expect(extractClipboardImageFiles(fakeItems)).toEqual([imgFile]);
+  });
+
+  it('surfaces project file staging sizes, limits, and over-limit warnings across ProjectDashboard, SideDrawer, and the New Session file picker', () => {
+    const maxAttachmentBytes = 1_048_576; // 1 MiB (the settings schema minimum)
+    const stagingProject: ProjectDto = {
+      id: 'proj-staging',
+      slug: 'staging',
+      name: 'Staging Project',
+      description: '',
+      icon: 'folder',
+      color: '#6366f1',
+      instructions: '',
+      links: [],
+      defaultRoutingPreset: null,
+      homelabNamespaces: [],
+      requiredLabels: [],
+      preferredRunner: null,
+      useWorktrees: true,
+      securityScanEnabled: false,
+      pinned: false,
+      archivedAt: null,
+      repoIds: [],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const smallFile = {
+      id: 'file-small',
+      projectId: 'proj-staging',
+      filename: 'small-notes.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 2048, // 2.0 KB — under the limit, opted in
+      storageKey: 'sessions/project-proj-staging/small-notes.md',
+      url: '/api/attachments/sessions/project-proj-staging/small-notes.md',
+      sha256: null,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    };
+    const bigFile = {
+      id: 'file-big',
+      projectId: 'proj-staging',
+      filename: 'huge-spec.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 2_097_152, // 2.0 MB — over the 1 MiB limit
+      storageKey: 'sessions/project-proj-staging/huge-spec.pdf',
+      url: '/api/attachments/sessions/project-proj-staging/huge-spec.pdf',
+      sha256: null,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    };
+    const uncheckedFile = {
+      id: 'file-unchecked',
+      projectId: 'proj-staging',
+      filename: 'unchecked.txt',
+      mimeType: 'text/plain',
+      sizeBytes: 4096, // 4.0 KB — under the limit, NOT opted in
+      storageKey: 'sessions/project-proj-staging/unchecked.txt',
+      url: '/api/attachments/sessions/project-proj-staging/unchecked.txt',
+      sha256: null,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const stagingDetail: ProjectDetailResponse = {
+      project: stagingProject,
+      repos: [],
+      files: [smallFile, bigFile, uncheckedFile],
+      artifacts: [],
+      envVars: [],
+      usage: {
+        since: null,
+        until: null,
+        totals: {
+          turns: 0,
+          successTurns: 0,
+          failoverTurns: 0,
+          errorTurns: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+          durationMs: 0,
+        },
+        byProvider: [],
+        byDay: [],
+        byPhase: [],
+      },
+      shipRuns: [],
+      maxAttachmentBytes,
+    };
+
+    // --- ProjectDashboard Files tab: live limit copy + over-limit badge ---
+    const dashboardFilesHtml = renderToStaticMarkup(
+      <ProjectDashboard
+        detail={stagingDetail}
+        allRepos={[sampleRepo]}
+        sessions={[]}
+        providerStatuses={[]}
+        initialTab="files"
+        onSelectSession={vi.fn()}
+        onCreateSession={vi.fn(async () => {})}
+        onUpdateSession={vi.fn(async () => {})}
+        onDeleteSession={vi.fn(async () => {})}
+        onOpenNewRepoAndLink={vi.fn()}
+        onOpenEditRepo={vi.fn()}
+        onUpdateProject={vi.fn(async () => {})}
+        onDeleteProject={vi.fn(async () => {})}
+        onRefreshDetail={vi.fn(async () => {})}
+      />,
+    );
+    expect(dashboardFilesHtml).toContain('up to 1.0 MB per file');
+    expect(dashboardFilesHtml).toContain('small-notes.md');
+    expect(dashboardFilesHtml).toContain('huge-spec.pdf');
+    // Only the over-limit file is flagged; the two under-limit files are not.
+    expect(dashboardFilesHtml).toContain('Exceeds 1.0 MB staging limit — will be skipped');
+    expect(dashboardFilesHtml.match(/will be skipped/g)).toHaveLength(1);
+
+    // --- SideDrawer Context tab: sizes, over-limit badge, and "Not opted in" ---
+    const drawerSession: SessionDto = {
+      ...sampleSession,
+      id: 'sess-staging',
+      projectId: 'proj-staging',
+      repoId: null,
+      branchName: null,
+      worktreePath: '/scratch/sess-staging',
+      title: 'Staging session',
+      // Only the small file is opted in; the big + unchecked files are not.
+      projectContextSelection: { fileIds: ['file-small'], artifactIds: [], envKeys: [] },
+    };
+    const drawerContextHtml = renderToStaticMarkup(
+      <SideDrawer
+        open={true}
+        onClose={vi.fn()}
+        activeTab="context"
+        onChangeTab={vi.fn()}
+        session={drawerSession}
+        projectDetail={stagingDetail}
+        onUpdateProjectContextSelection={vi.fn(async () => {})}
+        onPromoteArtifactToProject={vi.fn(async () => {})}
+        artifacts={[]}
+        onSaveArtifact={vi.fn(async () => {})}
+        onExecuteAutopilot={vi.fn(async () => {})}
+        diff={null}
+        diffLoading={false}
+        diffError={null}
+        onRefreshDiff={vi.fn(async () => {})}
+        shipStatus={null}
+        shipLoading={false}
+        shipError={null}
+        onRefreshShip={vi.fn(async () => {})}
+        onStartShip={vi.fn(async () => {})}
+        onCancelShip={vi.fn(async () => {})}
+      />,
+    );
+    expect(drawerContextHtml).toContain('max 1.0 MB each');
+    expect(drawerContextHtml).toContain('2.0 KB'); // small file size
+    expect(drawerContextHtml).toContain('2.0 MB'); // big file size
+    expect(drawerContextHtml).toContain('Exceeds 1.0 MB limit — skipped on turn');
+    // The SideDrawer renders its body twice (desktop pane + mobile sheet), so each
+    // file row appears twice. Exactly one file per render is under-limit-and-unchecked
+    // ("Not opted in") and exactly one is over-limit (badge) — and the over-limit file
+    // must show the badge INSTEAD of "Not opted in". Equal counts prove neither label
+    // leaks onto the checked file or the over-limit file.
+    const notOptedCount = (drawerContextHtml.match(/Not opted in/g) ?? []).length;
+    const overLimitBadgeCount = (
+      drawerContextHtml.match(/Exceeds 1\.0 MB limit — skipped on turn/g) ?? []
+    ).length;
+    expect(notOptedCount).toBeGreaterThan(0);
+    expect(overLimitBadgeCount).toBeGreaterThan(0);
+    expect(notOptedCount).toBe(overLimitBadgeCount);
+
+    // --- New Session file picker (extracted presentational component) ---
+    const pickerHtml = renderToStaticMarkup(
+      <ProjectContextFilePicker
+        files={[smallFile, bigFile, uncheckedFile]}
+        maxStagingBytes={maxAttachmentBytes}
+        selectedFileIds={['file-small']}
+        onToggleFile={vi.fn()}
+        onSelectAll={vi.fn()}
+        onClearAll={vi.fn()}
+      />,
+    );
+    expect(pickerHtml).toContain('2.0 KB');
+    expect(pickerHtml).toContain('2.0 MB');
+    expect(pickerHtml).toContain('Over 1.0 MB limit');
+    expect(pickerHtml).toContain('Files are opt-in and only checked items stage into');
+    expect(pickerHtml).toContain('.agentmesh/project-files/');
+
+    // The picker renders nothing when there are no files.
+    const emptyPickerHtml = renderToStaticMarkup(
+      <ProjectContextFilePicker
+        files={[]}
+        maxStagingBytes={maxAttachmentBytes}
+        selectedFileIds={[]}
+        onToggleFile={vi.fn()}
+        onSelectAll={vi.fn()}
+        onClearAll={vi.fn()}
+      />,
+    );
+    expect(emptyPickerHtml).toBe('');
   });
 
   it('renders mobile-responsive TopBar navigation, SkillsView back bar, SideDrawer diff wrap toggle, scrollable modals, and wrapped markdown tables', () => {

@@ -124,10 +124,21 @@ async function resolveUniqueDestPath(dir: string, filename: string): Promise<str
   }
 }
 
+export interface StageSkippedFile {
+  filename: string;
+  reason: string;
+}
+
 export interface StageAttachmentsOptions {
   signal?: AbortSignal;
   headers?: Record<string, string>;
   fetchImpl?: typeof fetch;
+  /**
+   * Reports a project file that could not be staged on disk (missing payload/URL,
+   * failed download, or write error) so the caller can surface it to the agent
+   * instead of the file silently vanishing. Only used by `stageProjectFiles`.
+   */
+  onSkipped?: (entry: StageSkippedFile) => void;
 }
 
 /**
@@ -249,31 +260,47 @@ export async function stageProjectFiles(
   for (let i = 0; i < files.length; i += 1) {
     const file = files[i]!;
     const safeName = sanitizeFilename(file.filename, i);
-    const destPath = await resolveUniqueDestPath(projectFilesDir, safeName);
 
-    if (file.contentBase64 !== undefined) {
-      await fs.writeFile(destPath, Buffer.from(file.contentBase64, 'base64'));
-      staged.push(destPath);
-      continue;
-    }
+    try {
+      const destPath = await resolveUniqueDestPath(projectFilesDir, safeName);
 
-    if (file.contentUtf8 !== undefined) {
-      await fs.writeFile(destPath, file.contentUtf8, 'utf8');
-      staged.push(destPath);
-      continue;
-    }
-
-    if (file.url && isHttpUrl(file.url)) {
-      const response = await fetchFn(file.url, {
-        headers: options.headers,
-        signal: options.signal,
-      });
-      if (!response.ok) {
-        throw new Error(`Failed to download project file "${file.filename}": HTTP ${response.status}`);
+      if (file.contentBase64 !== undefined) {
+        await fs.writeFile(destPath, Buffer.from(file.contentBase64, 'base64'));
+        staged.push(destPath);
+        continue;
       }
-      const arrayBuf = await response.arrayBuffer();
-      await fs.writeFile(destPath, Buffer.from(arrayBuf));
-      staged.push(destPath);
+
+      if (file.contentUtf8 !== undefined) {
+        await fs.writeFile(destPath, file.contentUtf8, 'utf8');
+        staged.push(destPath);
+        continue;
+      }
+
+      if (file.url && isHttpUrl(file.url)) {
+        const response = await fetchFn(file.url, {
+          headers: options.headers,
+          signal: options.signal,
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const arrayBuf = await response.arrayBuffer();
+        await fs.writeFile(destPath, Buffer.from(arrayBuf));
+        staged.push(destPath);
+        continue;
+      }
+
+      // No inline payload and no downloadable URL: report rather than silently drop.
+      options.onSkipped?.({
+        filename: file.filename,
+        reason: 'no file payload or download URL provided',
+      });
+    } catch (err) {
+      // A single failed file must not abort staging the remaining project files.
+      options.onSkipped?.({
+        filename: file.filename,
+        reason: `failed to stage on disk: ${err instanceof Error ? err.message : String(err)}`,
+      });
     }
   }
 
@@ -284,6 +311,12 @@ export interface FormatPromptContextOptions {
   projectName?: string | null;
   projectInstructions?: string | null;
   stagedProjectFiles?: readonly string[];
+  /**
+   * Project files the user opted into that could not be staged on disk (reported by
+   * the server and/or the runner). Injected as an explicit warning so the agent never
+   * assumes a selected file was never attached.
+   */
+  skippedProjectFiles?: readonly StageSkippedFile[];
 }
 
 /**
@@ -315,6 +348,14 @@ export function formatPromptWithContext(
     const lines = projectFiles.map((p) => `- ${p}`);
     sections.push(
       `[Project knowledge files staged on disk — inspect directly as needed:\n${lines.join('\n')}\n]`,
+    );
+  }
+
+  const skippedProjectFiles = projectOptions?.skippedProjectFiles ?? [];
+  if (skippedProjectFiles.length > 0) {
+    const lines = skippedProjectFiles.map((f) => `- ${f.filename}: ${f.reason}`);
+    sections.push(
+      `[Project knowledge files selected for this session that could not be staged on disk — report these to the user instead of assuming they were not attached:\n${lines.join('\n')}\n]`,
     );
   }
 

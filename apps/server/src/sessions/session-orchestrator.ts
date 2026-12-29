@@ -33,6 +33,7 @@ import type {
   TurnMemoryContext,
   TurnProjectContext,
   TurnProjectFileInput,
+  TurnProjectSkippedFile,
   TurnSkillContext,
   TurnUsageSummary,
 } from '@agentmesh/shared';
@@ -4048,37 +4049,113 @@ export class SessionOrchestrator {
       envKeys: [],
     };
     const stagedFiles: TurnProjectFileInput[] = [];
-    const maxFileBytes = 5 * 1024 * 1024;
+    const skippedFiles: TurnProjectSkippedFile[] = [];
+    // Track the staging cap so every opt-in file that cannot be staged is reported
+    // (logged + surfaced on `projectContext.skippedFiles`) instead of silently dropped.
+    const recordSkip = (
+      entry: { fileId?: string; filename: string; reason: string },
+      extra: Record<string, unknown> = {},
+    ): void => {
+      skippedFiles.push({ filename: entry.filename, reason: entry.reason });
+      this.deps.logger?.warn(
+        {
+          event: 'project_file_skipped',
+          sessionId: session.id,
+          projectId: project.id,
+          fileId: entry.fileId ?? null,
+          filename: entry.filename,
+          reason: entry.reason,
+          ...extra,
+        },
+        'Skipped project file during context staging',
+      );
+    };
+    // Match resolveTurnAttachments: the staging cap follows the live upload cap
+    // (system settings `maxAttachmentBytes`) rather than a hardcoded 5 MiB, so files
+    // that uploaded cleanly are never silently skipped.
+    const maxFileBytes = this.deps.getMaxAttachmentBytes?.() ?? 25 * 1024 * 1024;
 
-    if (selection.fileIds.length > 0 && this.deps.attachmentStorage) {
-      const files = await this.deps.projectStore.listFiles(project.id);
-      const selectedFileSet = new Set(selection.fileIds);
-      for (const file of files) {
-        if (!selectedFileSet.has(file.id)) continue;
-        if (file.sizeBytes > maxFileBytes) continue;
-        try {
-          const streamResult = await this.deps.attachmentStorage.getAttachmentStream(file.storageKey);
-          if (!streamResult) continue;
-          const chunks: Buffer[] = [];
-          let totalBytes = 0;
-          for await (const chunk of streamResult.stream) {
-            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-            totalBytes += buf.byteLength;
-            if (totalBytes > maxFileBytes) {
-              chunks.length = 0;
-              break;
+    if (selection.fileIds.length > 0) {
+      if (!this.deps.attachmentStorage) {
+        // Object storage is not configured on the server: report every opted-in file
+        // rather than dropping the selection without a trace.
+        const files = await this.deps.projectStore.listFiles(project.id);
+        const nameById = new Map(files.map((f) => [f.id, f.filename]));
+        for (const fileId of selection.fileIds) {
+          recordSkip(
+            { fileId, filename: nameById.get(fileId) ?? fileId, reason: 'object storage unavailable on server' },
+            { skippedCount: selection.fileIds.length },
+          );
+        }
+      } else {
+        const files = await this.deps.projectStore.listFiles(project.id);
+        const selectedFileSet = new Set(selection.fileIds);
+        const fileById = new Map(files.map((f) => [f.id, f]));
+
+        // Stale selection: the session opted into a fileId that no longer has a
+        // project_files record (e.g. the file was deleted after the session was created).
+        for (const fileId of selection.fileIds) {
+          if (!fileById.has(fileId)) {
+            recordSkip({ fileId, filename: fileId, reason: 'project file record no longer exists' });
+          }
+        }
+
+        for (const file of files) {
+          if (!selectedFileSet.has(file.id)) continue;
+
+          if (file.sizeBytes > maxFileBytes) {
+            recordSkip(
+              { fileId: file.id, filename: file.filename, reason: `exceeds max staging size (${file.sizeBytes} > ${maxFileBytes} bytes)` },
+              { sizeBytes: file.sizeBytes, maxFileBytes },
+            );
+            continue;
+          }
+
+          try {
+            const streamResult = await this.deps.attachmentStorage.getAttachmentStream(file.storageKey);
+            if (!streamResult) {
+              recordSkip(
+                { fileId: file.id, filename: file.filename, reason: 'file object not found in storage' },
+                { storageKey: file.storageKey },
+              );
+              continue;
             }
-            chunks.push(buf);
+            const chunks: Buffer[] = [];
+            let totalBytes = 0;
+            let overflowed = false;
+            for await (const chunk of streamResult.stream) {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+              totalBytes += buf.byteLength;
+              if (totalBytes > maxFileBytes) {
+                overflowed = true;
+                break;
+              }
+              chunks.push(buf);
+            }
+            if (overflowed) {
+              recordSkip(
+                { fileId: file.id, filename: file.filename, reason: `stream exceeded max staging size (${maxFileBytes} bytes)` },
+                { maxFileBytes },
+              );
+              continue;
+            }
+            if (chunks.length > 0 || file.sizeBytes === 0) {
+              stagedFiles.push({
+                filename: file.filename,
+                mimeType: file.mimeType,
+                contentBase64: Buffer.concat(chunks).toString('base64'),
+              });
+            }
+          } catch (err) {
+            recordSkip(
+              {
+                fileId: file.id,
+                filename: file.filename,
+                reason: `storage read failed: ${err instanceof Error ? err.message : String(err)}`,
+              },
+              { storageKey: file.storageKey },
+            );
           }
-          if (chunks.length > 0 || file.sizeBytes === 0) {
-            stagedFiles.push({
-              filename: file.filename,
-              mimeType: file.mimeType,
-              contentBase64: Buffer.concat(chunks).toString('base64'),
-            });
-          }
-        } catch {
-          // Best-effort: skip unreadable project file
         }
       }
     }
@@ -4110,12 +4187,13 @@ export class SessionOrchestrator {
 
     const trimmedInstructions = project.instructions.trim();
     const projectContext: TurnProjectContext | null =
-      trimmedInstructions.length > 0 || stagedFiles.length > 0
+      trimmedInstructions.length > 0 || stagedFiles.length > 0 || skippedFiles.length > 0
         ? {
             projectId: project.id,
             projectName: project.name,
             instructions: trimmedInstructions || null,
             files: stagedFiles,
+            skippedFiles,
           }
         : null;
 

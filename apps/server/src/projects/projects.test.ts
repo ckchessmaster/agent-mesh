@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { OpenRouterBalancePoller } from '../routing/quota-health.js';
+import { InMemoryAttachmentStorage, type AttachmentStorage } from '../storage/s3.js';
 import { isUniqueViolation } from './project-store.js';
 import type {
   DispatchTurnOptions,
@@ -82,7 +83,45 @@ class MockProjectRunnerDispatcher implements RunnerDispatcher {
   }
 }
 
-async function createTestApp() {
+/**
+ * Attachment storage wrapper that delegates to an in-memory store but lets a test
+ * inject per-key failures: `nullKey` makes the object disappear (stream -> null) and
+ * `throwKey` makes the read throw, exercising the server's skipped-file paths.
+ */
+class ControllableAttachmentStorage implements AttachmentStorage {
+  readonly mode = 'memory' as const;
+  private readonly inner = new InMemoryAttachmentStorage();
+  private readonly nullKeys = new Set<string>();
+  private readonly throwKeys = new Set<string>();
+
+  nullKey(storageKey: string): void {
+    this.nullKeys.add(storageKey);
+  }
+  throwKey(storageKey: string): void {
+    this.throwKeys.add(storageKey);
+  }
+
+  async uploadAttachment(input: Parameters<AttachmentStorage['uploadAttachment']>[0]) {
+    return this.inner.uploadAttachment(input);
+  }
+  async getAttachmentStream(storageKey: string) {
+    if (this.throwKeys.has(storageKey)) {
+      throw new Error('simulated storage read failure');
+    }
+    if (this.nullKeys.has(storageKey)) {
+      return null;
+    }
+    return this.inner.getAttachmentStream(storageKey);
+  }
+  async deleteAttachment(storageKey: string): Promise<void> {
+    return this.inner.deleteAttachment(storageKey);
+  }
+  async healthCheck() {
+    return this.inner.healthCheck();
+  }
+}
+
+async function createTestApp(attachmentStorage?: AttachmentStorage) {
   const runner = new MockProjectRunnerDispatcher();
   const config = loadConfig({
     NODE_ENV: 'test',
@@ -95,6 +134,7 @@ async function createTestApp() {
     openRouterPoller: new OpenRouterBalancePoller({ fetchFn: async () => new Response('{}') }),
     startShipPoller: false,
     logger: false,
+    ...(attachmentStorage ? { attachmentStorage } : {}),
   });
 
   await app.ctx.providerStore.create({
@@ -107,6 +147,22 @@ async function createTestApp() {
   });
 
   return { app, runner, headers: { authorization: 'Bearer test-key' } };
+}
+
+/** Builds a multipart/form-data body (as a Buffer, so binary payloads survive intact). */
+function buildMultipartUpload(
+  filename: string,
+  contentType: string,
+  content: Buffer | string,
+  boundary: string,
+): Buffer {
+  const head = Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${contentType}\r\n\r\n`,
+    'utf8',
+  );
+  const body = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+  return Buffer.concat([head, body, tail]);
 }
 
 describe('Projects API, context delivery, and repo-less sessions', () => {
@@ -460,6 +516,261 @@ describe('Projects API, context delivery, and repo-less sessions', () => {
       expect(patchRes.statusCode).toBe(200);
       expect(patchRes.json().project.requiredLabels).toEqual(['godot', 'gpu:rtx']);
       expect(patchRes.json().project.useWorktrees).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('returns the live maxAttachmentBytes on project detail and reflects settings changes', async () => {
+    const { app, headers } = await createTestApp();
+    try {
+      const projRes = await app.inject({
+        method: 'POST',
+        url: '/api/projects',
+        headers,
+        payload: { name: 'Cap Probe' },
+      });
+      expect(projRes.statusCode).toBe(201);
+      const proj = projRes.json().project;
+
+      // Boots at the 25 MiB code default.
+      const detailRes = await app.inject({
+        method: 'GET',
+        url: `/api/projects/${proj.id}`,
+        headers,
+      });
+      expect(detailRes.statusCode).toBe(200);
+      expect(detailRes.json().maxAttachmentBytes).toBe(26_214_400);
+
+      // Lowering the cap live is reflected on the next detail fetch (no restart).
+      const patchRes = await app.inject({
+        method: 'PATCH',
+        url: '/api/settings',
+        headers,
+        payload: { maxAttachmentBytes: 2_097_152 },
+      });
+      expect(patchRes.statusCode).toBe(200);
+
+      const detailRes2 = await app.inject({
+        method: 'GET',
+        url: `/api/projects/${proj.id}`,
+        headers,
+      });
+      expect(detailRes2.json().maxAttachmentBytes).toBe(2_097_152);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('stages a project file larger than the old hardcoded 5 MiB cap when within maxAttachmentBytes', async () => {
+    const { app, runner, headers } = await createTestApp();
+    try {
+      const projRes = await app.inject({
+        method: 'POST',
+        url: '/api/projects',
+        headers,
+        payload: { name: 'Big File Project' },
+      });
+      const proj = projRes.json().project;
+
+      // 6 MiB PDF — between the old hardcoded 5 MiB staging cap and the 25 MiB default.
+      const bigPdf = Buffer.alloc(6 * 1024 * 1024, 0x41);
+      const boundary = '----BigPdfBoundary';
+      const uploadRes = await app.inject({
+        method: 'POST',
+        url: `/api/projects/${proj.id}/files`,
+        headers: { ...headers, 'content-type': `multipart/form-data; boundary=${boundary}` },
+        payload: buildMultipartUpload('big-spec.pdf', 'application/pdf', bigPdf, boundary),
+      });
+      expect(uploadRes.statusCode).toBe(201);
+      const uploaded = uploadRes.json().file;
+      expect(uploaded.sizeBytes).toBe(6 * 1024 * 1024);
+
+      const sessRes = await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: {
+          projectId: proj.id,
+          repoId: null,
+          title: 'Stage big PDF',
+          projectContextSelection: { fileIds: [uploaded.id], artifactIds: [], envKeys: [] },
+          initialMessage: 'Summarize the spec',
+        },
+      });
+      expect(sessRes.statusCode).toBe(201);
+      const session = sessRes.json().session;
+      await app.ctx.sessionOrchestrator.waitForSessionIdle(session.id);
+
+      expect(runner.dispatches).toHaveLength(1);
+      const dispatched = runner.dispatches[0]!;
+      // The 6 MiB file stages cleanly now that the cap tracks maxAttachmentBytes.
+      expect(dispatched.projectContext?.files.map((f) => f.filename)).toEqual(['big-spec.pdf']);
+      expect(dispatched.projectContext?.skippedFiles).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('reports an oversize selected file in skippedFiles with the live cap and still builds projectContext when it is the only selection', async () => {
+    const { app, runner, headers } = await createTestApp();
+    try {
+      // No instructions, so a skipped-only selection is the sole reason for projectContext.
+      const projRes = await app.inject({
+        method: 'POST',
+        url: '/api/projects',
+        headers,
+        payload: { name: 'Skip Only', instructions: '' },
+      });
+      const proj = projRes.json().project;
+
+      // Upload a 2 MiB file under the default 25 MiB cap, then lower the cap to 1 MiB.
+      const boundary = '----OversizeBoundary';
+      const uploadRes = await app.inject({
+        method: 'POST',
+        url: `/api/projects/${proj.id}/files`,
+        headers: { ...headers, 'content-type': `multipart/form-data; boundary=${boundary}` },
+        payload: buildMultipartUpload(
+          'oversize.bin',
+          'application/octet-stream',
+          Buffer.alloc(2 * 1024 * 1024, 0x42),
+          boundary,
+        ),
+      });
+      expect(uploadRes.statusCode).toBe(201);
+      const uploaded = uploadRes.json().file;
+      expect(uploaded.sizeBytes).toBe(2 * 1024 * 1024);
+
+      const patchRes = await app.inject({
+        method: 'PATCH',
+        url: '/api/settings',
+        headers,
+        payload: { maxAttachmentBytes: 1_048_576 },
+      });
+      expect(patchRes.statusCode).toBe(200);
+
+      const sessRes = await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers,
+        payload: {
+          projectId: proj.id,
+          repoId: null,
+          title: 'Only skipped selection',
+          projectContextSelection: { fileIds: [uploaded.id], artifactIds: [], envKeys: [] },
+          initialMessage: 'Inspect the selected file',
+        },
+      });
+      expect(sessRes.statusCode).toBe(201);
+      const session = sessRes.json().session;
+      await app.ctx.sessionOrchestrator.waitForSessionIdle(session.id);
+
+      expect(runner.dispatches).toHaveLength(1);
+      const dispatched = runner.dispatches[0]!;
+      // projectContext is still populated even though the only selected item was
+      // skipped and the project has no instructions (warn & continue, never null).
+      expect(dispatched.projectContext).not.toBeNull();
+      expect(dispatched.projectContext?.instructions ?? '').toBe('');
+      expect(dispatched.projectContext?.files).toEqual([]);
+      expect(dispatched.projectContext?.skippedFiles).toEqual([
+        {
+          filename: 'oversize.bin',
+          reason: 'exceeds max staging size (2097152 > 1048576 bytes)',
+        },
+      ]);
+      // The reason cites the LIVE cap (1 MiB = 1048576), not the old hardcoded 5 MiB
+      // (5242880), proving the staging cap tracks getMaxAttachmentBytes().
+      expect(dispatched.projectContext?.skippedFiles[0]?.reason).toContain('1048576');
+      expect(dispatched.projectContext?.skippedFiles[0]?.reason).not.toContain('5242880');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('reports missing storage objects, read failures, and stale file ids in skippedFiles while still dispatching', async () => {
+    const storage = new ControllableAttachmentStorage();
+    const { app, runner, headers } = await createTestApp(storage);
+    try {
+      const projRes = await app.inject({
+        method: 'POST',
+        url: '/api/projects',
+        headers,
+        payload: { name: 'Skip Modes', instructions: '' },
+      });
+      const proj = projRes.json().project;
+
+      const upload = async (filename: string, content: string) => {
+        const boundary = `----${filename}Boundary`;
+        const res = await app.inject({
+          method: 'POST',
+          url: `/api/projects/${proj.id}/files`,
+          headers: { ...headers, 'content-type': `multipart/form-data; boundary=${boundary}` },
+          payload: buildMultipartUpload(filename, 'application/octet-stream', content, boundary),
+        });
+        expect(res.statusCode).toBe(201);
+        return res.json().file;
+      };
+
+      const missing = await upload('missing.bin', 'missing-bytes');
+      const throwing = await upload('throwing.bin', 'throw-bytes');
+      const stale = await upload('stale.bin', 'stale-bytes');
+
+      // Simulate a vanished object and a throwing read for two of the three files.
+      storage.nullKey(missing.storageKey);
+      storage.throwKey(throwing.storageKey);
+
+      // Delete the third file's record entirely (selection will still reference it).
+      const delRes = await app.inject({
+        method: 'DELETE',
+        url: `/api/projects/${proj.id}/files/${stale.id}`,
+        headers,
+      });
+      expect(delRes.statusCode).toBe(204);
+
+      const dispatchFor = async (title: string, fileIds: string[]) => {
+        const sessRes = await app.inject({
+          method: 'POST',
+          url: '/api/sessions',
+          headers,
+          payload: {
+            projectId: proj.id,
+            repoId: null,
+            title,
+            projectContextSelection: { fileIds, artifactIds: [], envKeys: [] },
+            initialMessage: 'Inspect the selected project file',
+          },
+        });
+        expect(sessRes.statusCode).toBe(201);
+        const session = sessRes.json().session;
+        await app.ctx.sessionOrchestrator.waitForSessionIdle(session.id);
+        const dispatched = runner.dispatches.find((d) => d.sessionId === session.id);
+        expect(dispatched).toBeDefined();
+        return dispatched!;
+      };
+
+      const missingDispatch = await dispatchFor('Missing object', [missing.id]);
+      expect(missingDispatch.projectContext?.files).toEqual([]);
+      expect(missingDispatch.projectContext?.skippedFiles).toEqual([
+        { filename: 'missing.bin', reason: 'file object not found in storage' },
+      ]);
+
+      const throwingDispatch = await dispatchFor('Read failure', [throwing.id]);
+      expect(throwingDispatch.projectContext?.files).toEqual([]);
+      expect(throwingDispatch.projectContext?.skippedFiles).toHaveLength(1);
+      expect(throwingDispatch.projectContext?.skippedFiles[0]?.filename).toBe('throwing.bin');
+      expect(throwingDispatch.projectContext?.skippedFiles[0]?.reason).toContain('storage read failed');
+      expect(throwingDispatch.projectContext?.skippedFiles[0]?.reason).toContain(
+        'simulated storage read failure',
+      );
+
+      const staleDispatch = await dispatchFor('Stale id', [stale.id]);
+      expect(staleDispatch.projectContext?.files).toEqual([]);
+      expect(staleDispatch.projectContext?.skippedFiles).toEqual([
+        { filename: stale.id, reason: 'project file record no longer exists' },
+      ]);
+
+      // All three turns still dispatched (warn & continue, never a silent drop).
+      expect(runner.dispatches).toHaveLength(3);
     } finally {
       await app.close();
     }

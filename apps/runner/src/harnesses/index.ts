@@ -44,6 +44,7 @@ import {
   stageProjectFiles,
   stageTurnAttachments,
 } from './attachments.js';
+import type { StageSkippedFile } from './attachments.js';
 import {
   buildComputerUseSystemPrompt,
   buildMemorySystemPrompt,
@@ -714,6 +715,11 @@ export class HarnessTurnExecutor implements TurnExecutor {
       }
     }
 
+    // Seed with files the server could not stage, then collect any runner-side
+    // staging failures so both reach the agent as an explicit prompt warning.
+    const skippedProjectFiles: StageSkippedFile[] = [
+      ...(req.projectContext?.skippedFiles ?? []),
+    ];
     const stagedProjectFiles = await stageProjectFiles(
       req.worktreePath,
       req.projectContext?.files ?? [],
@@ -721,6 +727,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
         signal,
         headers: Object.keys(downloadHeaders).length > 0 ? downloadHeaders : undefined,
         fetchImpl: this.fetchImpl,
+        onSkipped: (entry) => skippedProjectFiles.push(entry),
       },
     );
 
@@ -845,6 +852,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
         projectName: req.projectContext?.projectName,
         projectInstructions: req.projectContext?.instructions,
         stagedProjectFiles,
+        skippedProjectFiles,
       },
     );
 
@@ -1499,7 +1507,8 @@ export class HarnessTurnExecutor implements TurnExecutor {
           planModeChars +
           (req.handoffBrief?.length ?? 0) +
           (req.projectContext?.instructions?.length ?? 0) +
-          stagedProjectFiles.length * 80;
+          stagedProjectFiles.length * 80 +
+          skippedProjectFiles.length * 80;
         contextBreakdown = estimateContextBreakdown({
           currentContextTokens: effectiveContextTokens,
           repoInstructionFiles,
