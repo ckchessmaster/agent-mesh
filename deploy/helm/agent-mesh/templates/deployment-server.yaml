@@ -2,6 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "agent-mesh.serverServiceName" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "agent-mesh.labels" . | nindent 4 }}
     app.kubernetes.io/component: server

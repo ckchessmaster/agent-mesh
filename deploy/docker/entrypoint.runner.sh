@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The runner image runs as the unprivileged `node` user (1000:1000) with
+# The runner image runs as the unprivileged `node` user (10001:10001) with
 # HOME=/home/node backed by a writable emptyDir in Kubernetes. Never hardcode
 # /root here: the same script also runs as UID 0 in the Tailscale split-DNS
 # mode, where HOME stays /home/node but every path must resolve via $HOME.
@@ -428,7 +428,7 @@ PY
 
 restore_runner_state
 
-# Tighten existing group-writable aip credential files on the PVC (fsGroup: 1000
+# Tighten existing group-writable aip credential files on the PVC (fsGroup: 10001
 # sets 0660, which aip rejects as unsafe credential storage).
 for aip_dir in "${STATE_ROOT}/.config/aip" "${STATE_ROOT}/.aip"; do
     if [[ -d "$aip_dir" ]]; then

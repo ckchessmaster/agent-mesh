@@ -58,6 +58,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
+# Remap the built-in `node` user/group to UID/GID 10001 (> 10000) so the image
+# satisfies Trivy KSV-0020/KSV-0021 (containers must not run with UIDs that can
+# collide with host user table entries). Done before any COPY/chown layers so
+# every artifact below is owned by the numeric ID; the `node` username and
+# /home/node home are preserved.
+RUN groupmod -g 10001 node && usermod -u 10001 -g 10001 node
+
 # 1. Install core dev tools, GitHub CLI (gh), kubectl, and all 4 coding CLI harnesses
 RUN printf 'Acquire::ForceIPv4 "true";\nAcquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' > /etc/apt/apt.conf.d/99network-resilience \
     && apt-get update && apt-get install -y --no-install-recommends \
@@ -195,17 +202,17 @@ RUN mkdir -p /opt/playwright \
 
 # 3. Copy compiled runner daemon and production dependencies
 WORKDIR /app
-COPY --from=builder --chown=node:node /app/package.json ./package.json
-COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=10001:10001 /app/package.json ./package.json
+COPY --from=builder --chown=10001:10001 /app/node_modules ./node_modules
 # npm does not always hoist workspace deps to the root node_modules; copy the
 # per-workspace node_modules dirs so nested production deps are present at
 # runtime (builder guarantees these dirs exist via mkdir -p).
-COPY --from=builder --chown=node:node /app/packages/shared/node_modules ./packages/shared/node_modules
-COPY --from=builder --chown=node:node /app/apps/runner/node_modules ./apps/runner/node_modules
-COPY --from=builder --chown=node:node /app/packages/shared/package.json ./packages/shared/package.json
-COPY --from=builder --chown=node:node /app/packages/shared/dist ./packages/shared/dist
-COPY --from=builder --chown=node:node /app/apps/runner/package.json ./apps/runner/package.json
-COPY --from=builder --chown=node:node /app/apps/runner/dist ./apps/runner/dist
+COPY --from=builder --chown=10001:10001 /app/packages/shared/node_modules ./packages/shared/node_modules
+COPY --from=builder --chown=10001:10001 /app/apps/runner/node_modules ./apps/runner/node_modules
+COPY --from=builder --chown=10001:10001 /app/packages/shared/package.json ./packages/shared/package.json
+COPY --from=builder --chown=10001:10001 /app/packages/shared/dist ./packages/shared/dist
+COPY --from=builder --chown=10001:10001 /app/apps/runner/package.json ./apps/runner/package.json
+COPY --from=builder --chown=10001:10001 /app/apps/runner/dist ./apps/runner/dist
 
 # 4. Install read-only Homelab diagnostic helpers & runner entrypoint
 COPY deploy/docker/bin/homelab-pods /usr/local/bin/homelab-pods
@@ -235,17 +242,18 @@ RUN chmod 0755 \
         /home/node/.cache \
     && printf '{"storeTokenPlaintext":true}\n' > /home/node/.copilot/settings.json \
     && chmod 600 /home/node/.copilot/settings.json \
-    && chown -R node:node /home/node /workspaces \
+    && chown -R 10001:10001 /home/node /workspaces \
     && git config --system --add safe.directory '*'
 
 ARG RUNNER_VERSION="3.0.0"
 ENV RUNNER_VERSION="${RUNNER_VERSION}"
 
-# Run as the unprivileged built-in `node` user (UID/GID 1000), matching
-# Dockerfile.server and the hardened Helm pod/container security contexts.
+# Run as the unprivileged built-in `node` user (remapped to UID/GID 10001),
+# matching Dockerfile.server and the hardened Helm pod/container security
+# contexts.
 USER node
 
-# Verify the toolchains work as UID 1000 against the read-only image layers
+# Verify the toolchains work as UID 10001 against the read-only image layers
 # (no writable /usr/local, no root-owned state required).
 RUN set -eu; \
     echo "==> Non-root toolchain verification"; \
@@ -256,5 +264,12 @@ RUN set -eu; \
     for bin in file envsubst psql pg_isready xxd; do command -v "${bin}" >/dev/null; done
 
 WORKDIR /workspaces
+
+# The runner daemon has no local HTTP port (it connects outbound to the server
+# via WebSocket), so the health check verifies the daemon process itself is
+# alive (procps/pgrep is installed in step 1). Kubernetes ignores Docker
+# HEALTHCHECK and uses server-side runner heartbeats instead.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD pgrep -f "apps/runner/dist/index.js" >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.runner.sh"]
