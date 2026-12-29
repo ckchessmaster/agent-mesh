@@ -6,6 +6,8 @@ import {
   buildOidcUserManagerSettings,
   isOidcCallbackLocation,
   oidcUserToAuthenticatedUser,
+  pendingRetryFromRefreshFailure,
+  shouldClearSessionAfterRefreshFailure,
   shouldPreserveOidcLogin,
 } from './AuthProvider';
 
@@ -137,6 +139,46 @@ describe('AuthProvider helpers', () => {
 
     expect(html).toContain('Retry connection');
     expect(html).not.toMatch(/Retry connection \(\d+s\)/);
+  });
+
+  it('raises a pending-retry notice only for 429 refresh failures and clears stale ones otherwise', () => {
+    // 429 keeps/raises the manual-retry notice (with Retry-After when present).
+    const rateLimited = new ApiError(
+      429,
+      'Too many failed authentication attempts.',
+      'too_many_requests',
+      30,
+    );
+    const notice = pendingRetryFromRefreshFailure(rateLimited);
+    expect(notice).not.toBeNull();
+    expect(notice?.retryAfterSec).toBe(30);
+    expect(typeof notice?.startedAtMs).toBe('number');
+
+    // Any other failure must CLEAR a stale notice: otherwise a transient 429
+    // from minutes ago would permanently suppress genuine session wipes
+    // (setUnauthorizedHandler / onAccessTokenExpired consult this state).
+    expect(pendingRetryFromRefreshFailure(new ApiError(401, 'Unauthorized'))).toBeNull();
+    expect(pendingRetryFromRefreshFailure(new ApiError(500, 'boom'))).toBeNull();
+    expect(pendingRetryFromRefreshFailure(new ApiError(429, 'no retry-after'))).toMatchObject({
+      retryAfterSec: undefined,
+    });
+    expect(pendingRetryFromRefreshFailure(new Error('network down'))).toBeNull();
+    expect(pendingRetryFromRefreshFailure(undefined)).toBeNull();
+  });
+
+  it('wipes the session only after a genuine (non-rate-limited) refresh failure', () => {
+    const pending = { startedAtMs: Date.now() };
+
+    // A successful refresh never wipes, notice or no notice.
+    expect(shouldClearSessionAfterRefreshFailure(true, null)).toBe(false);
+    expect(shouldClearSessionAfterRefreshFailure(true, pending)).toBe(false);
+
+    // Failed refresh with a live 429 notice preserves the login so the Retry
+    // button stays meaningful (no dead button, no wiped token).
+    expect(shouldClearSessionAfterRefreshFailure(false, pending)).toBe(false);
+
+    // Failed refresh with no notice (real expiry / rejection) wipes.
+    expect(shouldClearSessionAfterRefreshFailure(false, null)).toBe(true);
   });
 
   it('omits the Retry connection button when no pending OIDC retry is active', () => {

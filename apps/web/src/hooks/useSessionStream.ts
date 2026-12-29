@@ -83,6 +83,15 @@ export async function resolveStreamTokenGate(
   return { connect: true, token: fresh || currentToken };
 }
 
+/**
+ * Exponential reconnect backoff: attempt 1 waits 1 s, doubling per attempt up
+ * to a 15 s cap. Shared by error-driven reconnects and token-gate retries so
+ * repeated gate failures back off instead of hammering `ensureFreshToken`.
+ */
+export function reconnectBackoffDelayMs(attempt: number): number {
+  return Math.min(15_000, 1000 * Math.pow(2, Math.min(Math.max(attempt - 1, 0), 4)));
+}
+
 export interface UseSessionStreamOptions {
   /**
    * Optional token-freshness gate for wake-up and reconnect attempts. When
@@ -197,15 +206,18 @@ export function useSessionStream(
 
     const scheduleReconnect = () => {
       if (cancelled) return;
-      const delayMs = Math.min(15_000, 1000 * Math.pow(2, Math.min(attempt - 1, 4)));
+      const delayMs = reconnectBackoffDelayMs(attempt);
       reconnectTimer = window.setTimeout(() => {
         void (async () => {
           if (cancelled) return;
           const ok = await ensureFreshBeforeConnect();
           if (cancelled) return;
           if (!ok) {
-            // Token unavailable (refresh failed): back off and retry later
-            // instead of opening a doomed stale-token connection.
+            // Token unavailable (refresh failed, e.g. a 429 lockout): count
+            // this as a failed attempt so the exponential backoff spreads
+            // retries out (1s, 2s, 4s, 8s, ... 15s cap) instead of polling
+            // ensureFreshToken every second indefinitely.
+            attempt += 1;
             scheduleReconnect();
             return;
           }

@@ -53,6 +53,31 @@ export function shouldPreserveOidcLogin(err: unknown, hasAccessToken: boolean): 
   return hasAccessToken && err instanceof ApiError && err.status === 429;
 }
 
+/**
+ * Computes the pending OIDC retry state after a failed refresh attempt: only
+ * a `429` (server rate-limiting) keeps a manual-retry notice alive; every
+ * other failure returns `null` so a STALE 429 notice can never linger and
+ * later suppress a genuine session wipe (or leave a dead Retry button).
+ */
+export function pendingRetryFromRefreshFailure(err: unknown): PendingOidcRetry | null {
+  if (err instanceof ApiError && err.status === 429) {
+    return { retryAfterSec: err.retryAfterSec, startedAtMs: Date.now() };
+  }
+  return null;
+}
+
+/**
+ * Decides whether a failed OIDC refresh should wipe the session. A refresh
+ * that failed while rate-limiting (pendingOidcRetry live) preserves the login
+ * for the manual Retry button; only genuine (non-429) failures clear it.
+ */
+export function shouldClearSessionAfterRefreshFailure(
+  refreshed: boolean,
+  pendingRetry: PendingOidcRetry | null,
+): boolean {
+  return !refreshed && !pendingRetry;
+}
+
 export function oidcUserToAuthenticatedUser(oidcUser: {
   profile: Pick<User['profile'], 'sub' | 'name' | 'preferred_username' | 'email'>;
 }): AuthenticatedUser {
@@ -143,12 +168,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const manager = userManagerRef.current;
       setActiveToken(null);
       setActiveUser(null);
+      // The session is gone: a leftover pending retry would render a dead
+      // "Retry connection" button on the sign-in screen.
+      applyPendingOidcRetry(null);
       setAuthError(errorMessage);
       if (manager) {
         await manager.removeUser().catch(() => {});
       }
     },
-    [setActiveToken, setActiveUser],
+    [applyPendingOidcRetry, setActiveToken, setActiveUser],
   );
 
   const refreshOidcSession = useCallback(
@@ -171,6 +199,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               setActiveToken(existing.access_token);
               const me = await apiClient.getMe({ skipAuthRecovery: true });
               if (me.user) {
+                applyPendingOidcRetry(null);
                 setActiveUser(me.user);
                 return true;
               }
@@ -178,24 +207,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
             const renewed = await manager.signinSilent();
             if (!renewed?.access_token) {
+              applyPendingOidcRetry(null);
               return false;
             }
             setActiveToken(renewed.access_token);
             const me = await apiClient.getMe({ skipAuthRecovery: true });
             if (!me.user) {
+              applyPendingOidcRetry(null);
               return false;
             }
+            applyPendingOidcRetry(null);
             setActiveUser(me.user);
             return true;
           } catch (err) {
-            if (err instanceof ApiError && err.status === 429) {
+            // Only a 429 keeps (or raises) the manual-retry notice; any other
+            // failure clears a stale one so it can never suppress a later
+            // genuine session wipe or leave a dead Retry button behind.
+            const nextPending = pendingRetryFromRefreshFailure(err);
+            applyPendingOidcRetry(nextPending);
+            if (nextPending) {
               // The server is rate-limiting, not rejecting an expired session:
               // keep the stored OIDC user/token intact and offer a manual retry
               // instead of wiping the login.
-              applyPendingOidcRetry({
-                retryAfterSec: err.retryAfterSec,
-                startedAtMs: Date.now(),
-              });
               setAuthError(
                 'Signed in with Authentik, but the server is temporarily rate-limiting requests. Wait a moment and retry.',
               );
@@ -252,15 +285,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (currentUser.authMethod === 'oidc_jwt' && userManagerRef.current) {
         const renewed = await refreshOidcSession(userManagerRef.current);
         if (renewed) {
-          applyPendingOidcRetry(null);
           return true;
         }
-        if (pendingOidcRetryRef.current) {
-          // The refresh failed because the server is rate-limiting (429), not
-          // because the session expired: preserve the login for a manual retry.
-          return false;
+        if (shouldClearSessionAfterRefreshFailure(renewed, pendingOidcRetryRef.current)) {
+          await clearAuthSession('Your session has expired. Please sign in again.');
         }
-        await clearAuthSession('Your session has expired. Please sign in again.');
+        // Otherwise the refresh failed while rate-limiting (429): the login is
+        // preserved for the manual Retry button instead of being wiped.
         return false;
       }
 
@@ -333,9 +364,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           const onAccessTokenExpired = () => {
             if (cancelled) return;
             void refreshOidcSession(manager).then((ok) => {
-              if (!ok && !cancelled && userRef.current?.authMethod === 'oidc_jwt') {
+              if (
+                !cancelled &&
+                userRef.current?.authMethod === 'oidc_jwt' &&
+                shouldClearSessionAfterRefreshFailure(ok, pendingOidcRetryRef.current)
+              ) {
                 void clearAuthSession('Your session has expired. Please sign in again.');
               }
+              // A 429 failure keeps the login alive for the manual Retry
+              // button instead of wiping it out from under the user.
             });
           };
 
@@ -344,6 +381,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             void manager.getUser().then((storedUser) => {
               if (
                 !cancelled &&
+                // Never wipe while a 429 rate-limit notice is live: the renew
+                // failure may be the lockout, not an expired session.
+                !pendingOidcRetryRef.current &&
                 (!storedUser || storedUser.expired) &&
                 userRef.current?.authMethod === 'oidc_jwt'
               ) {
@@ -378,10 +418,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               if (storedUser.expired || (storedUser.expires_in ?? 0) <= 60) {
                 void refreshOidcSession(manager).then((ok) => {
                   if (
-                    !ok &&
-                    storedUser.expired &&
                     !cancelled &&
-                    userRef.current?.authMethod === 'oidc_jwt'
+                    storedUser.expired &&
+                    userRef.current?.authMethod === 'oidc_jwt' &&
+                    shouldClearSessionAfterRefreshFailure(ok, pendingOidcRetryRef.current)
                   ) {
                     void clearAuthSession('Your session has expired. Please sign in again.');
                   }
@@ -510,6 +550,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           } else if (!cancelled && existingOidcUser?.expired) {
             const renewed = await refreshOidcSession(manager);
             if (!cancelled && renewed) {
+              setReady(true);
+              return;
+            }
+            if (!cancelled && pendingOidcRetryRef.current) {
+              // The refresh failed because the server is rate-limiting (429),
+              // not because the session is beyond repair: keep the stored
+              // token so the Retry button has something to verify instead of
+              // wiping into a dead button.
+              setActiveToken(existingOidcUser.access_token);
               setReady(true);
               return;
             }
