@@ -530,7 +530,7 @@ describe('DashboardService', () => {
     expect(touchSpy).toHaveBeenCalledWith([session.id], expect.any(Date));
   });
 
-  it('excludes idle/error/archived phase events and benchmark/child sessions from Analytics phaseDurations', async () => {
+  it('excludes idle/error/archived phase events and benchmark sessions while including pr_review child sessions in Analytics phaseDurations', async () => {
     const f = await createFixture();
     const now = new Date('2026-12-27T19:00:00.000Z');
     const idleSession = await f.sessionStore.create({
@@ -616,21 +616,206 @@ describe('DashboardService', () => {
 
     const analytics = await f.service.getAnalytics({ range: '7d' }, now);
 
-    // Must pass standard session IDs even when projectId is omitted
+    // Must pass standard + pr_review child session IDs even when projectId is omitted
     const passedSessionIds = listSpy.mock.calls[0]?.[1];
     expect(passedSessionIds).toBeDefined();
     expect(passedSessionIds).toContain(activeSession.id);
+    expect(passedSessionIds).toContain(childSession.id);
     expect(passedSessionIds).not.toContain(benchSession.id);
-    expect(passedSessionIds).not.toContain(childSession.id);
 
-    // Only the real active session's 2m running window counts as active_compute
-    expect(analytics.speedBottlenecks.phaseDurations).toHaveLength(1);
-    expect(analytics.speedBottlenecks.phaseDurations[0]).toMatchObject({
+    // Active compute windows: pr_review child (5m) and standard active session (2m) both count;
+    // benchmark, idle, and error events stay excluded. Sorted by totalMs descending.
+    const durations = analytics.speedBottlenecks.phaseDurations;
+    expect(durations).toHaveLength(2);
+    const reviewRow = durations.find((d) => d.phase === 'pr_review');
+    expect(reviewRow).toMatchObject({
+      phase: 'pr_review',
+      kind: 'active_compute',
+      totalMs: 5 * 60_000,
+      eventCount: 1,
+    });
+    const implementRow = durations.find((d) => d.phase === 'implement');
+    expect(implementRow).toMatchObject({
       phase: 'implement',
       kind: 'active_compute',
       totalMs: 2 * 60_000,
       eventCount: 1,
     });
+  });
+
+  it('counts pr_review child session usage in Analytics for All Projects and project-filtered views', async () => {
+    const f = await createFixture();
+    const now = new Date('2026-12-27T19:00:00.000Z');
+    const subProv = await f.providerStore.create({
+      id: 'sub-review-copilot',
+      name: 'Review Copilot',
+      kind: 'cli',
+      harnessType: 'copilot',
+      modelId: 'gpt-5',
+    });
+
+    const project = await f.projectStore.create({ name: 'Review Analytics' });
+    const parent = await f.sessionStore.create({
+      projectId: project.id,
+      title: 'Parent ship session',
+      mode: 'autopilot',
+      phase: 'ship',
+      status: 'idle',
+    });
+    const child = await f.sessionStore.create({
+      projectId: project.id,
+      parentSessionId: parent.id,
+      sessionKind: 'pr_review',
+      title: 'PR Review: #42',
+      mode: 'autopilot',
+      phase: 'pr_review',
+      status: 'idle',
+    });
+    const benchSession = await f.sessionStore.create({
+      title: 'Benchmark session',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'running',
+      benchmarkCellId: 'cell-1',
+    });
+
+    // Usage recorded against the real child session id (as SessionOrchestrator does)
+    await f.usageStore.record({
+      sessionId: child.id,
+      providerId: subProv.id,
+      modelId: 'gpt-5',
+      phase: 'pr_review',
+      inputTokens: 1000,
+      outputTokens: 500,
+      durationMs: 3000,
+      outcome: 'success',
+      createdAt: new Date(now.getTime() - 30 * 60_000),
+    });
+    await f.usageStore.record({
+      sessionId: parent.id,
+      providerId: subProv.id,
+      modelId: 'gpt-5',
+      phase: 'implement',
+      inputTokens: 200,
+      outputTokens: 100,
+      durationMs: 2000,
+      outcome: 'success',
+      createdAt: new Date(now.getTime() - 60 * 60_000),
+    });
+    await f.usageStore.record({
+      sessionId: benchSession.id,
+      providerId: subProv.id,
+      modelId: 'gpt-5',
+      phase: 'implement',
+      inputTokens: 50,
+      outputTokens: 25,
+      durationMs: 1000,
+      outcome: 'success',
+      createdAt: new Date(now.getTime() - 90 * 60_000),
+    });
+
+    const cases: Array<{ range: '7d'; projectId?: string }> = [
+      { range: '7d' },
+      { range: '7d', projectId: project.id },
+    ];
+    for (const params of cases) {
+      const analytics = await f.service.getAnalytics(params, now);
+
+      // Benchmark turns stay excluded; parent + pr_review child both count
+      expect(analytics.kpis.totalTurns).toBe(2);
+
+      // Review bucket now populated from the pr_review child session
+      const review = analytics.costTierByPhase.find((b) => b.bucket === 'review')!;
+      expect(review).toMatchObject({
+        subscriptionTurns: 1,
+        subscriptionTokens: 1500,
+      });
+      const implement = analytics.costTierByPhase.find((b) => b.bucket === 'implement')!;
+      expect(implement).toMatchObject({
+        subscriptionTurns: 1,
+        subscriptionTokens: 300,
+      });
+
+      // Model capability matrix Review column reflects the child session
+      const matrixRow = analytics.modelMatrix.find((r) => r.providerId === subProv.id)!;
+      expect(matrixRow.phases.review).toEqual({ turns: 1, successRate: 100 });
+
+      expect(analytics.projectId).toBe(params.projectId ?? null);
+    }
+  });
+
+  it('includes pr_review child turns in Overview pulse7d while keeping operational views standard-only', async () => {
+    const f = await createFixture();
+    const now = new Date('2026-12-27T19:00:00.000Z');
+    const subProv = await f.providerStore.create({
+      id: 'sub-pulse-copilot',
+      name: 'Pulse Copilot',
+      kind: 'cli',
+      harnessType: 'copilot',
+      modelId: 'gpt-5',
+    });
+
+    const project = await f.projectStore.create({ name: 'Pulse Review' });
+    const parent = await f.sessionStore.create({
+      projectId: project.id,
+      title: 'Parent idle session',
+      mode: 'autopilot',
+      phase: 'ship',
+      status: 'idle',
+    });
+    const child = await f.sessionStore.create({
+      projectId: project.id,
+      parentSessionId: parent.id,
+      sessionKind: 'pr_review',
+      title: 'PR Review: #7',
+      mode: 'autopilot',
+      phase: 'pr_review',
+      status: 'running',
+    });
+    const benchSession = await f.sessionStore.create({
+      title: 'Benchmark session',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'running',
+      benchmarkCellId: 'cell-2',
+    });
+
+    await f.usageStore.record({
+      sessionId: child.id,
+      providerId: subProv.id,
+      modelId: 'gpt-5',
+      phase: 'pr_review',
+      inputTokens: 100,
+      outputTokens: 50,
+      durationMs: 2000,
+      outcome: 'success',
+      createdAt: new Date(now.getTime() - 5 * 60_000),
+    });
+    await f.usageStore.record({
+      sessionId: benchSession.id,
+      providerId: subProv.id,
+      modelId: 'gpt-5',
+      phase: 'implement',
+      inputTokens: 10,
+      outputTokens: 5,
+      durationMs: 1000,
+      outcome: 'success',
+      createdAt: new Date(now.getTime() - 4 * 60_000),
+    });
+
+    const overview = await f.service.getOverview(now);
+
+    // Pulse strip counts the pr_review child turn and excludes the benchmark turn
+    expect(overview.pulse7d.totalTurns).toBe(1);
+    expect(overview.pulse7d.medianTurnMs).toBe(2000);
+
+    // Operational views remain standard-only: an idle parent yields no running KPI,
+    // and the running pr_review child / benchmark sessions never surface.
+    expect(overview.kpis.running).toBe(0);
+    expect(overview.activeSessions.map((s) => s.id)).not.toContain(child.id);
+    expect(overview.activeSessions.map((s) => s.id)).not.toContain(benchSession.id);
+    expect(overview.attentionQueue.map((i) => i.sessionId)).not.toContain(child.id);
+    expect(overview.attentionQueue.map((i) => i.sessionId)).not.toContain(benchSession.id);
   });
 
   describe('Ready to Ship', () => {
