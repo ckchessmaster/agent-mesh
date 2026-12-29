@@ -25,7 +25,7 @@ import type { ProjectDto, RepoDto, SessionDto, ShipRunDto, WorkHoursOverride } f
 import type { PushState } from '../hooks/usePushNotifications';
 import type { StreamConnectionState } from '../hooks/useSessionStream';
 import type { ThemeMode } from '../hooks/useTheme';
-import { isActiveShipRunStatus, summarizeShipStage } from '../utils/ship';
+import { isActiveShipRunStatus, shipStageToneClasses, summarizeShipStage } from '../utils/ship';
 import { ProjectIcon } from './ProjectIcon';
 
 export type WorkspaceView =
@@ -581,14 +581,7 @@ export function TopBar({
             (isActiveShipRunStatus(shipRun.status) || shipRun.status === 'failed') &&
             (() => {
               const stage = summarizeShipStage(shipRun);
-              const toneClasses =
-                stage.tone === 'rose'
-                  ? 'border-rose-600/45 dark:border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-400 hover:bg-rose-500/25'
-                  : stage.tone === 'amber'
-                    ? 'border-amber-600/45 dark:border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300 hover:bg-amber-500/25'
-                    : stage.tone === 'emerald'
-                      ? 'border-emerald-600/45 dark:border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/25'
-                      : 'border-indigo-600/45 dark:border-indigo-500/45 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/25';
+              const toneClasses = shipStageToneClasses(stage.tone);
               return (
                 <button
                   type="button"

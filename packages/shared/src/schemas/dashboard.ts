@@ -1,11 +1,13 @@
 import { z } from 'zod';
 import {
+  CiStatusSchema,
   CostTierSchema,
   HarnessTypeSchema,
   ProviderHealthStateSchema,
   SessionPhaseSchema,
   SessionStatusSchema,
   ShipPolicyModeSchema,
+  ShipReleaseWorkflowStateSchema,
   ShipRunStatusSchema,
   UsageFailureReasonSchema,
 } from './domain.js';
@@ -143,10 +145,61 @@ export const AttentionQueueItemSchema = z.discriminatedUnion('kind', [
 ]);
 export type AttentionQueueItem = z.infer<typeof AttentionQueueItemSchema>;
 
+/** Attached `pr_review` child session for an actively reviewing ship run. */
+export const DashboardActiveShipReviewSchema = z.object({
+  sessionId: z.string(),
+  status: SessionStatusSchema,
+  providerName: z.string().nullable(),
+  lastActivityAt: z.string(),
+});
+export type DashboardActiveShipReview = z.infer<typeof DashboardActiveShipReviewSchema>;
+
+/**
+ * Compact projection of an active ship run onto a dashboard active session.
+ * Mirrors only summary fields the Dashboard needs (stage label, check counts,
+ * active job/step, release pointers, reviewer session) — never full
+ * `pipelineDetails` step arrays — so the polled overview payload stays small.
+ */
+export const DashboardActiveShipSchema = z.object({
+  id: z.string(),
+  status: ShipRunStatusSchema,
+  branchName: z.string(),
+  prNumber: z.number().int().nullable(),
+  prUrl: z.string().nullable(),
+  ciStatus: CiStatusSchema,
+  ciFixAttempts: z.number().int().nonnegative(),
+  reviewFixAttempts: z.number().int().nonnegative(),
+  ciChecksTotal: z.number().int().nonnegative(),
+  ciChecksCompleted: z.number().int().nonnegative(),
+  releaseJobsTotal: z.number().int().nonnegative(),
+  releaseJobsCompleted: z.number().int().nonnegative(),
+  activeJobName: z.string().nullable(),
+  activeStepName: z.string().nullable(),
+  releaseTag: z.string().nullable(),
+  releaseWorkflowStatus: ShipReleaseWorkflowStateSchema,
+  releaseQueuedBehindTag: z.string().nullable(),
+  releaseCoalescedIntoRunId: z.string().nullable(),
+  lastError: z.string().nullable(),
+  review: DashboardActiveShipReviewSchema.nullable(),
+});
+export type DashboardActiveShip = z.infer<typeof DashboardActiveShipSchema>;
+
+/** Count of active ship runs grouped by the stage they are working on. */
+export const DashboardShippingBreakdownSchema = z.object({
+  pushing: z.number().int().nonnegative(),
+  ci: z.number().int().nonnegative(),
+  reviewing: z.number().int().nonnegative(),
+  fixing: z.number().int().nonnegative(),
+  merging: z.number().int().nonnegative(),
+  releasing: z.number().int().nonnegative(),
+});
+export type DashboardShippingBreakdown = z.infer<typeof DashboardShippingBreakdownSchema>;
+
 export const DashboardOverviewKpisSchema = z.object({
   needsInput: z.number().int().nonnegative(),
   running: z.number().int().nonnegative(),
   shipping: z.number().int().nonnegative(),
+  shippingBreakdown: DashboardShippingBreakdownSchema.optional(),
   openFindings: z.number().int().nonnegative(),
   openFindingsTotal: z.number().int().nonnegative(),
   criticalFindings: z.number().int().nonnegative(),
@@ -178,6 +231,7 @@ export const DashboardActiveSessionSchema = z.object({
   lastActivityAt: z.string(),
   elapsedMs: z.number().int().nonnegative(),
   isStalled: z.boolean(),
+  activeShip: DashboardActiveShipSchema.nullable().default(null),
 });
 export type DashboardActiveSession = z.infer<typeof DashboardActiveSessionSchema>;
 
