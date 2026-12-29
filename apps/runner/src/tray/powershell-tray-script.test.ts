@@ -102,6 +102,24 @@ describe('WINDOWS_TRAY_WORKER_SCRIPT', () => {
     expect(disposeBlock).toContain('Invoke-UiAction');
   });
 
+  it('casts deferred UI actions to System.Action so BeginInvoke binds in PS 5.1', () => {
+    // PS 5.1 cannot convert a bare ScriptBlock to System.Delegate, so
+    // BeginInvoke($Action) always threw "Cannot find an overload" and the
+    // swallowing catch silently killed every deferred action: confirm
+    // dialogs never appeared (Quit/Restart with active turns hung forever)
+    // and the dispose command never exited the worker. The cast to the
+    // concrete System.Action delegate type is what makes the binder work.
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain(
+      '[void]$script:invoker.BeginInvoke([System.Action]$Action)',
+    );
+    // Executable lines must not pass the bare ScriptBlock (comments may
+    // explain the removed call).
+    const codeLines = WINDOWS_TRAY_WORKER_SCRIPT.split('\n').filter(
+      (line) => !line.trimStart().startsWith('#'),
+    );
+    expect(codeLines.some((line) => line.includes('BeginInvoke($Action)'))).toBe(false);
+  });
+
   it('reads stdin on a dedicated background thread, never on the STA UI thread', () => {
     // Regression (#293): in PS 5.1, [Console]::In is a SyncTextReader whose
     // async read method blocks the calling thread synchronously inside
@@ -387,7 +405,17 @@ describe.runIf(process.platform === 'win32')(
           '-File',
           scriptPath,
         ],
-        { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+        {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          // The vitest host-env sandbox relocates HOME/USERPROFILE, which can
+          // make PowerShell 5.1 fall back to writing its ModuleAnalysisCache
+          // relative to the working directory (apps/runner) instead of the
+          // user profile. Run the child from the test's own temp dir (removed
+          // in the finally block) so any such artifact lands there, not in
+          // the repo tree.
+          cwd: tempDir,
+        },
       );
       child.stdin?.on('error', () => {});
 

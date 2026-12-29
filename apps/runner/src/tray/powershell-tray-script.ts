@@ -529,7 +529,13 @@ function Invoke-UiAction {
   param([scriptblock]$Action)
   if ($script:disposing -or $script:invoker.IsDisposed) { return }
   try {
-    [void]$script:invoker.BeginInvoke($Action)
+    # PS 5.1 cannot convert a bare ScriptBlock to System.Delegate, so
+    # BeginInvoke($Action) always threw "Cannot find an overload" and the
+    # catch below swallowed it — silently killing every deferred action
+    # (confirm dialogs never appeared; dispose never exited the worker).
+    # Casting to System.Action first gives the binder a concrete delegate
+    # type it can bind from a ScriptBlock.
+    [void]$script:invoker.BeginInvoke([System.Action]$Action)
   } catch {}
 }
 
