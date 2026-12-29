@@ -80,6 +80,39 @@ describe('runner Dockerfile toolchain guards', () => {
     }
   });
 
+  it('remaps the node user to UID/GID 10001 before copying runtime artifacts', async () => {
+    const dockerfile = await dockerfilePromise;
+    expect(dockerfile).toMatch(/groupmod\s+-g\s+10001\s+node\s+&&\s+usermod\s+-u\s+10001\s+-g\s+10001\s+node/);
+    // Every runtime COPY must use the numeric owner (KSV-0020/KSV-0021 need
+    // UIDs > 10000; `node:node` would resolve to the remapped ID but hides it).
+    expect(dockerfile).not.toMatch(/--chown=node:node/);
+    expect(dockerfile).toMatch(/--chown=10001:10001/);
+    expect(dockerfile).toMatch(/chown\s+-R\s+10001:10001\s+\/home\/node\s+\/workspaces/);
+    // The runtime user stays the named `node` account (now 10001:10001).
+    expect(dockerfile).toMatch(/^USER node$/m);
+  });
+
+  it('defines an exec-form anchored pgrep HEALTHCHECK for the runner daemon (DS-0026)', async () => {
+    const dockerfile = await dockerfilePromise;
+    const healthcheck = dockerfile.match(/HEALTHCHECK[^\n]*\n\s+CMD\s+(.+)\n/);
+    expect(healthcheck).not.toBeNull();
+    const cmd = healthcheck![1]!;
+    // Exec form (JSON array) is required: shell form runs `/bin/sh -c
+    // '<pattern>'` and pgrep -f matches that wrapper's own command line,
+    // making the check always pass.
+    expect(cmd.startsWith('["pgrep", "-f",')).toBe(true);
+    // The ^...$-anchored pattern matches only the main daemon
+    // (`exec node /app/apps/runner/dist/index.js`) and excludes the
+    // --desktop/--memory/--skills-mcp-server helper re-entries.
+    expect(cmd).toContain('^(/usr/local/bin/)?node /app/apps/runner/dist/index\\\\.js$');
+    // Guard against regressing to a shell-form pgrep check.
+    expect(dockerfile).not.toMatch(/^\s*CMD\s+pgrep\b/m);
+    const healthcheckIdx = dockerfile.indexOf('HEALTHCHECK');
+    const entrypointIdx = dockerfile.indexOf('ENTRYPOINT');
+    expect(healthcheckIdx).toBeGreaterThan(-1);
+    expect(healthcheckIdx).toBeLessThan(entrypointIdx);
+  });
+
   it('checks the CLI utilities and dotnet-ef work as non-root before ENTRYPOINT', async () => {
     const dockerfile = await dockerfilePromise;
     const userNodeIdx = dockerfile.indexOf('USER node');

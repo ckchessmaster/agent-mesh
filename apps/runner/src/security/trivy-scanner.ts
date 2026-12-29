@@ -172,7 +172,10 @@ export async function runTrivySecurityScan(
           sarifPath,
           repoDir,
         ],
-        { timeoutMs },
+        // Run from the cloned repo root so Trivy resolves the repository's own
+        // .trivyignore (maintained ignore justifications) instead of the runner
+        // daemon's working directory.
+        { cwd: repoDir, timeoutMs },
       ),
     );
 

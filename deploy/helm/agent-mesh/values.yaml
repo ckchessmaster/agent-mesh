@@ -122,17 +122,23 @@ server:
   env: {}
   # Hardened pod/container security contexts. readOnlyRootFilesystem requires
   # the /tmp emptyDir mounted by deployment-server.yaml (server writes nothing
-  # to local disk; attachments go to S3 or in-memory storage).
+  # to local disk; attachments go to S3 or in-memory storage). UID/GID 10001
+  # (> 10000, Trivy KSV-0020/KSV-0021) matches the remapped `node` user in
+  # Dockerfile.server; runAsUser/runAsGroup are set at BOTH pod and container
+  # level so container-level scans see them too.
   podSecurityContext:
     runAsNonRoot: true
-    runAsUser: 1000
-    runAsGroup: 1000
-    fsGroup: 1000
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
     seccompProfile:
       type: RuntimeDefault
   securityContext:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
     capabilities:
       drop:
         - ALL
@@ -198,23 +204,30 @@ runner:
   # When set, acts as an explicit restriction even for DB companions.
   allowedWrapperBinaries: ""
   # Hardened pod/container security contexts for the default (non-Tailscale) runner.
-  # The runner image runs as the non-root `node` user (1000:1000) with a read-only
-  # root filesystem; writable state lives on the /workspaces PVC plus the /tmp,
-  # /home/node, and /dev/shm emptyDir mounts rendered by deployment-runner.yaml.
-  # UPGRADE NOTE: existing root-owned PVC data needs a one-time
-  # `chown -R 1000:1000 /workspaces` (see NOTES.txt); fsGroup: 1000 alone only
-  # fixes group ownership of files created after the upgrade.
+  # The runner image runs as the non-root `node` user (remapped to 10001:10001,
+  # > 10000 per Trivy KSV-0020/KSV-0021) with a read-only root filesystem;
+  # writable state lives on the /workspaces PVC plus the /tmp, /home/node, and
+  # /dev/shm emptyDir mounts rendered by deployment-runner.yaml. runAsUser and
+  # runAsGroup are set at BOTH pod and container level so container-level scans
+  # see them too.
+  # UPGRADE NOTE: existing PVC data owned by root:root or the previous 1000:1000
+  # runner needs a one-time `chown -R 10001:10001 /workspaces` (see NOTES.txt);
+  # fsGroup: 10001 alone only fixes group ownership of files created after the
+  # upgrade and cannot fix 0700/0600 credential files.
   podSecurityContext:
     runAsNonRoot: true
-    runAsUser: 1000
-    runAsGroup: 1000
-    fsGroup: 1000
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
     fsGroupChangePolicy: OnRootMismatch
     seccompProfile:
       type: RuntimeDefault
   securityContext:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
     capabilities:
       drop:
         - ALL
@@ -236,11 +249,12 @@ runner:
     # so the runner must stay UID 0 with a writable rootfs in this mode. Consequence: Trivy
     # scans of a `--set runner.tailscale.enabled=true` render still report KSV-0014/KSV-0118
     # on the runner (and on the tailscale sidecar when userspaceMode=false) by design.
+    # fsGroup stays 10001 so PVC ownership matches the default-mode runner.
     runnerPodSecurityContext:
       runAsNonRoot: false
       runAsUser: 0
       runAsGroup: 0
-      fsGroup: 1000
+      fsGroup: 10001
       fsGroupChangePolicy: OnRootMismatch
       seccompProfile:
         type: RuntimeDefault

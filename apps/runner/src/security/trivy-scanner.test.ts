@@ -35,26 +35,32 @@ describe('trivy-installer helpers', () => {
 });
 
 describe('runTrivySecurityScan', () => {
-  it('clones shallowly, runs trivy fs --format sarif, returns SARIF, and cleans up temp dir', async () => {
+  it('clones shallowly, runs trivy fs --format sarif from the repo cwd, returns SARIF, and cleans up temp dir', async () => {
     let capturedTmpDir = '';
-    const execMock = vi.fn(async (cmd: string, args: string[]) => {
-      if (cmd === 'git' && args[0] === 'clone') {
-        const repoDir = args[args.length - 1];
-        capturedTmpDir = path.dirname(repoDir);
-        await fs.mkdir(repoDir, { recursive: true });
+    let capturedTrivyCwd: string | undefined;
+    let capturedTrivyTimeoutMs: number | undefined;
+    const execMock = vi.fn(
+      async (cmd: string, args: string[], opts?: { cwd?: string; timeoutMs?: number }) => {
+        if (cmd === 'git' && args[0] === 'clone') {
+          const repoDir = args[args.length - 1];
+          capturedTmpDir = path.dirname(repoDir);
+          await fs.mkdir(repoDir, { recursive: true });
+          return { exitCode: 0, stdout: '', stderr: '', timedOut: false };
+        }
+        if (cmd === 'git' && args.includes('rev-parse')) {
+          return { exitCode: 0, stdout: 'deadbeef1234\n', stderr: '', timedOut: false };
+        }
+        if (cmd === '/usr/local/bin/trivy' && args[0] === 'fs') {
+          capturedTrivyCwd = opts?.cwd;
+          capturedTrivyTimeoutMs = opts?.timeoutMs;
+          const outIdx = args.indexOf('--output');
+          const outPath = args[outIdx + 1];
+          await fs.writeFile(outPath, JSON.stringify({ version: '2.1.0', runs: [] }), 'utf8');
+          return { exitCode: 0, stdout: '', stderr: '', timedOut: false };
+        }
         return { exitCode: 0, stdout: '', stderr: '', timedOut: false };
-      }
-      if (cmd === 'git' && args.includes('rev-parse')) {
-        return { exitCode: 0, stdout: 'deadbeef1234\n', stderr: '', timedOut: false };
-      }
-      if (cmd === '/usr/local/bin/trivy' && args[0] === 'fs') {
-        const outIdx = args.indexOf('--output');
-        const outPath = args[outIdx + 1];
-        await fs.writeFile(outPath, JSON.stringify({ version: '2.1.0', runs: [] }), 'utf8');
-        return { exitCode: 0, stdout: '', stderr: '', timedOut: false };
-      }
-      return { exitCode: 0, stdout: '', stderr: '', timedOut: false };
-    });
+      },
+    );
 
     const res = await runTrivySecurityScan(
       {
@@ -82,6 +88,10 @@ describe('runTrivySecurityScan', () => {
     expect(res.scannerVersion).toBe('0.69.3');
     expect(res.sarifJson).toContain('"2.1.0"');
     expect(capturedTmpDir).not.toBe('');
+    // trivy fs must run from the cloned repo root so the repository's own
+    // .trivyignore is honored (not the daemon's working directory).
+    expect(capturedTrivyCwd).toBe(path.join(capturedTmpDir, 'repo'));
+    expect(capturedTrivyTimeoutMs).toBe(10 * 60 * 1000);
     await expect(fs.access(capturedTmpDir)).rejects.toThrow();
   });
 

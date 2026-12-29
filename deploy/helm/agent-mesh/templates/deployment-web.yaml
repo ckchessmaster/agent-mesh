@@ -2,6 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "agent-mesh.webServiceName" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "agent-mesh.labels" . | nindent 4 }}
     app.kubernetes.io/component: web
@@ -24,11 +25,13 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      # UID/GID 10001 (> 10000, Trivy KSV-0020/KSV-0021) matches the numeric
+      # runtime user in Dockerfile.web; set at BOTH pod and container level.
       securityContext:
         runAsNonRoot: true
-        runAsUser: 101
-        runAsGroup: 101
-        fsGroup: 101
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -38,6 +41,9 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
             capabilities:
               drop:
                 - ALL

@@ -33,20 +33,25 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 
-COPY --from=builder --chown=node:node /app/package.json ./package.json
-COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+# Remap the built-in `node` user/group to UID/GID 10001 (> 10000) so the image
+# satisfies Trivy KSV-0020/KSV-0021; `USER node` below then resolves to the
+# numeric ID while keeping the username and /etc/passwd lookup intact.
+RUN groupmod -g 10001 node && usermod -u 10001 -g 10001 node
+
+COPY --from=builder --chown=10001:10001 /app/package.json ./package.json
+COPY --from=builder --chown=10001:10001 /app/node_modules ./node_modules
 # npm does not always hoist workspace deps to the root node_modules (e.g.
 # drizzle-orm@0.45.4 is nested under apps/server/). Copy the per-workspace
 # node_modules dirs so nested production deps are present at runtime. The
 # builder guarantees these dirs exist (mkdir -p), so the COPY never fails even
 # when everything is hoisted.
-COPY --from=builder --chown=node:node /app/packages/shared/node_modules ./packages/shared/node_modules
-COPY --from=builder --chown=node:node /app/apps/server/node_modules ./apps/server/node_modules
-COPY --from=builder --chown=node:node /app/packages/shared/package.json ./packages/shared/package.json
-COPY --from=builder --chown=node:node /app/packages/shared/dist ./packages/shared/dist
-COPY --from=builder --chown=node:node /app/apps/server/package.json ./apps/server/package.json
-COPY --from=builder --chown=node:node /app/apps/server/dist ./apps/server/dist
-COPY --from=builder --chown=node:node /app/apps/server/drizzle ./apps/server/drizzle
+COPY --from=builder --chown=10001:10001 /app/packages/shared/node_modules ./packages/shared/node_modules
+COPY --from=builder --chown=10001:10001 /app/apps/server/node_modules ./apps/server/node_modules
+COPY --from=builder --chown=10001:10001 /app/packages/shared/package.json ./packages/shared/package.json
+COPY --from=builder --chown=10001:10001 /app/packages/shared/dist ./packages/shared/dist
+COPY --from=builder --chown=10001:10001 /app/apps/server/package.json ./apps/server/package.json
+COPY --from=builder --chown=10001:10001 /app/apps/server/dist ./apps/server/dist
+COPY --from=builder --chown=10001:10001 /app/apps/server/drizzle ./apps/server/drizzle
 
 USER node
 
