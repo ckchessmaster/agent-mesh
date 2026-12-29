@@ -72,6 +72,7 @@ const SETTING_FIELD_SCHEMAS = {
   memoryPromptBudgetChars: z.number().int().min(500).max(32_000),
   memoryPromptMaxItems: z.number().int().min(1).max(100),
   securityAuditIntervalMs: z.number().int().min(60_000).max(86_400_000),
+  apiAuthFailRateLimitMax: z.number().int().min(1).max(1_000),
   // Ship Pipeline
   shipPollIntervalMs: z.number().int().min(5_000).max(300_000),
   shipMaxCiFixAttempts: z.number().int().min(0).max(10),
@@ -163,6 +164,9 @@ export const PatchSystemSettingsInputSchema = z
     memoryPromptMaxItems: nullableOptional(SETTING_FIELD_SCHEMAS.memoryPromptMaxItems),
     securityAuditIntervalMs: nullableOptional(
       SETTING_FIELD_SCHEMAS.securityAuditIntervalMs,
+    ),
+    apiAuthFailRateLimitMax: nullableOptional(
+      SETTING_FIELD_SCHEMAS.apiAuthFailRateLimitMax,
     ),
     shipPollIntervalMs: nullableOptional(SETTING_FIELD_SCHEMAS.shipPollIntervalMs),
     shipMaxCiFixAttempts: nullableOptional(SETTING_FIELD_SCHEMAS.shipMaxCiFixAttempts),
@@ -304,11 +308,12 @@ export const SYSTEM_SETTINGS_SECTIONS: readonly SystemSettingSectionDescriptor[]
       id: 'memory_security',
       label: 'Memory & Security',
       description:
-        'Memory prompt injection budget and the periodic security audit interval.',
+        'Memory prompt injection budget, the periodic security audit interval, and the Web API auth-fail lockout limit.',
       keys: [
         'memoryPromptBudgetChars',
         'memoryPromptMaxItems',
         'securityAuditIntervalMs',
+        'apiAuthFailRateLimitMax',
       ],
     },
     {
@@ -374,6 +379,7 @@ export const SYSTEM_SETTING_DEFAULTS: SystemSettingsValues = {
   memoryPromptBudgetChars: 4_000,
   memoryPromptMaxItems: 15,
   securityAuditIntervalMs: 3_600_000,
+  apiAuthFailRateLimitMax: 60,
   shipPollIntervalMs: 15_000,
   shipMaxCiFixAttempts: 3,
   shipMaxReviewFixAttempts: 2,

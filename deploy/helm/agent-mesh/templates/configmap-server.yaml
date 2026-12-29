@@ -23,6 +23,7 @@ data:
   {{- if .Values.server.config.corsOrigin }}
   CORS_ORIGIN: {{ .Values.server.config.corsOrigin | quote }}
   {{- end }}
+  API_AUTH_FAIL_RATE_LIMIT_MAX: {{ .Values.server.config.apiAuthFailRateLimitMax | default 60 | quote }}
   {{- if .Values.server.config.publicAppUrl }}
   PUBLIC_APP_URL: {{ .Values.server.config.publicAppUrl | quote }}
   {{- else if and $.Values.ingress.enabled $.Values.ingress.host }}

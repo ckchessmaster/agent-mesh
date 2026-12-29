@@ -150,6 +150,30 @@ export function applyShipUpdatedEvent(
 }
 
 /**
+ * Decides whether a `ship_updated` SSE event should trigger the coalesced
+ * refetch pair (`GET /ship` + `GET /sessions/:id`). Refetches only when the
+ * event transitions `(shipRunId, status)` into a milestone status
+ * (`releasing` / `completed` / `failed` / `cancelled`); repeated progress-only
+ * events with the same status never re-trigger it, so a burst of `releasing`
+ * updates during a release workflow produces at most one refetch pair.
+ */
+export function shouldRefetchOnShipUpdated(
+  prev: { shipRunId: string; status: string } | null,
+  ev: { shipRunId: string; status: string },
+): boolean {
+  if (
+    ev.status !== 'releasing' &&
+    ev.status !== 'completed' &&
+    ev.status !== 'failed' &&
+    ev.status !== 'cancelled'
+  ) {
+    return false;
+  }
+  if (!prev) return true;
+  return prev.shipRunId !== ev.shipRunId || prev.status !== ev.status;
+}
+
+/**
  * Splices a freshly returned ship run into ship status state (start / retry /
  * skip-review mutations), deduplicating history and preserving the
  * server-resolved `effectivePolicy` so retry limits stay live.
@@ -199,7 +223,7 @@ function readInitialUrlState(): {
 }
 
 function WorkspaceShell() {
-  const { authenticated, config, user, token, signOut } = useAuth();
+  const { authenticated, config, user, token, signOut, ensureFreshToken } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const { pushState, busy: pushBusy, error: pushError, togglePush } =
     usePushNotifications(authenticated);
@@ -256,6 +280,10 @@ function WorkspaceShell() {
   const [shipStatus, setShipStatus] = useState<ShipStatusResponse | null>(null);
   const [shipLoading, setShipLoading] = useState(false);
   const [shipError, setShipError] = useState<string | null>(null);
+  // Last (shipRunId, status) applied from SSE, used to coalesce refetches so a
+  // burst of same-status `ship_updated` events fires at most one refetch pair.
+  const lastShipStatusRef = useRef<{ shipRunId: string; status: string } | null>(null);
+  const shipRefetchTimerRef = useRef<number | null>(null);
 
   // Providers & Routing policy
   const [providerStatuses, setProviderStatuses] = useState<ProviderStatusItem[]>([]);
@@ -932,18 +960,27 @@ function WorkspaceShell() {
     onShipUpdated: (ev) => {
       setShipStatus((prev) => applyShipUpdatedEvent(prev, ev));
       if (activeSessionId && ev.sessionId === activeSessionId) {
-        // Apply SSE payload directly for in-progress transitions; only refetch full ship
-        // history & session detail on terminal / release transitions.
-        if (
-          ev.status === 'releasing' ||
-          ev.status === 'completed' ||
-          ev.status === 'failed' ||
-          ev.status === 'cancelled'
-        ) {
-          void refreshShip(activeSessionId);
-          void loadSessionDetail(activeSessionId);
+        // Apply the SSE payload directly for instant UI progress. Only refetch
+        // full ship history & session detail on (shipRunId, status) transitions
+        // into milestone states, coalesced through one trailing debounce so a
+        // release-workflow event burst never storms the API.
+        if (shouldRefetchOnShipUpdated(lastShipStatusRef.current, ev)) {
+          if (shipRefetchTimerRef.current !== null) {
+            window.clearTimeout(shipRefetchTimerRef.current);
+          }
+          shipRefetchTimerRef.current = window.setTimeout(() => {
+            shipRefetchTimerRef.current = null;
+            void (async () => {
+              // Refresh a stale token first so wake-ups don't fire doomed
+              // stale-token requests (no-op for dev bypass / static keys).
+              await ensureFreshToken();
+              void refreshShip(activeSessionId);
+              void loadSessionDetail(activeSessionId);
+            })();
+          }, 250);
         }
       }
+      lastShipStatusRef.current = { shipRunId: ev.shipRunId, status: ev.status };
     },
     onModelSwitched: () => {
       if (activeSessionId) {
@@ -963,9 +1000,25 @@ function WorkspaceShell() {
       void refreshSessionsList();
       void refreshRoutingAndProviders(false).catch(() => {});
     },
+  }, {
+    // OIDC sessions: wake-up and reconnect attempts wait for a single-flight
+    // token refresh instead of firing doomed stale-token connections.
+    ensureFreshToken: user?.authMethod === 'oidc_jwt' ? ensureFreshToken : undefined,
   });
 
   resetLiveContextUsageRef.current = resetContextUsage;
+
+  // Reset ship refetch coalescing state on session change / unmount so a
+  // pending debounce timer can never refetch a session the user left.
+  useEffect(() => {
+    lastShipStatusRef.current = null;
+    return () => {
+      if (shipRefetchTimerRef.current !== null) {
+        window.clearTimeout(shipRefetchTimerRef.current);
+        shipRefetchTimerRef.current = null;
+      }
+    };
+  }, [activeSessionId]);
 
   // Effective context usage: server-hydrated totals + live SSE turns since hydration.
   const contextUsage = useMemo(
@@ -983,11 +1036,20 @@ function WorkspaceShell() {
 
     const resync = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      void loadSessionDetail(activeSessionId);
-      void refreshSessionsList();
-      if (rightDrawerOpen && rightDrawerTab === 'ship') {
-        void refreshShip(activeSessionId);
-      }
+      void (async () => {
+        if (user?.authMethod === 'oidc_jwt') {
+          // Refresh the (possibly expired) token first — single-flight, shared
+          // with the SSE reconnect gate — and abort the resync burst when the
+          // session is unrecoverable instead of firing stale-token 401s.
+          const fresh = await ensureFreshToken();
+          if (!fresh) return;
+        }
+        void loadSessionDetail(activeSessionId);
+        void refreshSessionsList();
+        if (rightDrawerOpen && rightDrawerTab === 'ship') {
+          void refreshShip(activeSessionId);
+        }
+      })();
     };
 
     document.addEventListener('visibilitychange', resync);
@@ -1001,6 +1063,8 @@ function WorkspaceShell() {
     activeSessionId,
     rightDrawerOpen,
     rightDrawerTab,
+    user,
+    ensureFreshToken,
     loadSessionDetail,
     refreshSessionsList,
     refreshShip,

@@ -2086,7 +2086,10 @@ describe('System settings boot + live wiring', () => {
         mcpDelegatedCallTimeoutMs: 45_000,
         mcpDelegatedMaxResponseBytes: 4_194_304,
         mcpDelegatedCacheTtlMs: 60_000,
-        mcpAuthFailRateLimitMax: 2,
+        // The Web/REST auth-fail limiter is configured independently from the
+        // MCP endpoint's `mcpAuthFailRateLimitMax` budget.
+        apiAuthFailRateLimitMax: 2,
+        mcpAuthFailRateLimitMax: 15,
         shipMaxCiFixAttempts: 7,
         shipMaxReviewFixAttempts: 6,
       },
@@ -2117,9 +2120,51 @@ describe('System settings boot + live wiring', () => {
       maxReviewFixAttempts: 6,
     });
 
-    // Auth-fail limiter honours the boot override: with max=2 the third
-    // failed-auth request within the window is locked out with 429
-    // (the code default of 15 would still return 401).
+    // Web API auth-fail limiter honours the boot override: with max=2 the
+    // third failed-auth request within the window is locked out with 429
+    // (the code default of 60 would still return 401).
+    const bad = { authorization: 'Bearer definitely-not-a-valid-key' };
+    const r1 = await app.inject({ method: 'GET', url: '/api/settings', headers: bad });
+    const r2 = await app.inject({ method: 'GET', url: '/api/settings', headers: bad });
+    const r3 = await app.inject({ method: 'GET', url: '/api/settings', headers: bad });
+    expect(r1.statusCode).toBe(401);
+    expect(r2.statusCode).toBe(401);
+    expect(r3.statusCode).toBe(429);
+
+    await app.close();
+  });
+
+  it('keeps mcpAuthFailRateLimitMax independent from the Web API auth-fail limiter', async () => {
+    const store = new InMemorySystemSettingsStore();
+    await store.patchOverrides({ mcpAuthFailRateLimitMax: 2 }, 'tester');
+    const app = await buildApp({
+      config: createTestConfig(),
+      systemSettingsStore: store,
+    });
+
+    // With only the MCP limit set low, the Web/REST limiter keeps its own
+    // default budget (60): repeated bad credentials stay 401, never 429.
+    const bad = { authorization: 'Bearer definitely-not-a-valid-key' };
+    for (let i = 0; i < 5; i += 1) {
+      const res = await app.inject({ method: 'GET', url: '/api/settings', headers: bad });
+      expect(res.statusCode).toBe(401);
+    }
+
+    await app.close();
+  });
+
+  it('applies apiAuthFailRateLimitMax live via PATCH without a restart', async () => {
+    const app = await buildApp({ config: createTestConfig() });
+
+    const patch = await app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: authHeaders,
+      payload: { apiAuthFailRateLimitMax: 2 },
+    });
+    expect(patch.statusCode).toBe(200);
+
+    // The live limiter now locks out after 2 failed auths in the window.
     const bad = { authorization: 'Bearer definitely-not-a-valid-key' };
     const r1 = await app.inject({ method: 'GET', url: '/api/settings', headers: bad });
     const r2 = await app.inject({ method: 'GET', url: '/api/settings', headers: bad });

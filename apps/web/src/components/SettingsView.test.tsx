@@ -107,7 +107,7 @@ describe('SettingsView render', () => {
       (sum, section) => sum + section.keys.length,
       0,
     );
-    expect(totalKeys).toBe(35);
+    expect(totalKeys).toBe(36);
     // Every section key must have UI metadata (label/kind) — drift guard
     // against the shared settings schema.
     for (const section of SYSTEM_SETTINGS_SECTIONS) {

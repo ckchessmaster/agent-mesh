@@ -1,6 +1,6 @@
 import type { RunnerTurnEvent } from '@agentmesh/shared';
 import { describe, expect, it } from 'vitest';
-import { applyShipUpdatedEvent, withUpdatedShipRun } from './App';
+import { applyShipUpdatedEvent, shouldRefetchOnShipUpdated, withUpdatedShipRun } from './App';
 import type { ShipRunDto, ShipStatusResponse } from './api/types';
 
 type ShipUpdatedEvent = Extract<RunnerTurnEvent, { type: 'ship_updated' }>;
@@ -103,5 +103,64 @@ describe('ship status state merging (App.tsx)', () => {
     expect(next.effectivePolicy).toBeUndefined();
     expect(next.shipRun?.id).toBe('ship-new');
     expect(next.history).toEqual([run]);
+  });
+});
+
+describe('shouldRefetchOnShipUpdated (App.tsx coalescing gate)', () => {
+  it('refetches once on transition into a milestone status', () => {
+    expect(shouldRefetchOnShipUpdated(null, { shipRunId: 'ship-1', status: 'releasing' })).toBe(
+      true,
+    );
+    expect(
+      shouldRefetchOnShipUpdated(
+        { shipRunId: 'ship-1', status: 'pr_reviewing' },
+        { shipRunId: 'ship-1', status: 'releasing' },
+      ),
+    ).toBe(true);
+    expect(
+      shouldRefetchOnShipUpdated(
+        { shipRunId: 'ship-1', status: 'releasing' },
+        { shipRunId: 'ship-1', status: 'completed' },
+      ),
+    ).toBe(true);
+  });
+
+  it('never re-triggers on repeated same-status progress events', () => {
+    const releasing = { shipRunId: 'ship-1', status: 'releasing' } as const;
+    // A release-workflow burst keeps emitting the same (shipRunId, status).
+    expect(shouldRefetchOnShipUpdated(releasing, { ...releasing })).toBe(false);
+    expect(
+      shouldRefetchOnShipUpdated(
+        { shipRunId: 'ship-1', status: 'completed' },
+        { shipRunId: 'ship-1', status: 'completed' },
+      ),
+    ).toBe(false);
+  });
+
+  it('ignores non-milestone statuses entirely', () => {
+    expect(
+      shouldRefetchOnShipUpdated(null, { shipRunId: 'ship-1', status: 'ci_running' }),
+    ).toBe(false);
+    expect(
+      shouldRefetchOnShipUpdated(
+        { shipRunId: 'ship-1', status: 'ci_running' },
+        { shipRunId: 'ship-1', status: 'releasing' },
+      ),
+    ).toBe(true);
+    expect(
+      shouldRefetchOnShipUpdated(
+        { shipRunId: 'ship-1', status: 'releasing' },
+        { shipRunId: 'ship-1', status: 'ci_running' },
+      ),
+    ).toBe(false);
+  });
+
+  it('refetches when a brand-new ship run starts releasing', () => {
+    expect(
+      shouldRefetchOnShipUpdated(
+        { shipRunId: 'ship-1', status: 'completed' },
+        { shipRunId: 'ship-2', status: 'releasing' },
+      ),
+    ).toBe(true);
   });
 });

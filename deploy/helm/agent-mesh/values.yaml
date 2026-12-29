@@ -71,6 +71,10 @@ server:
     runnerUpdateGithubRepo: "ckchessmaster/agent-mesh"
     trustProxy: "loopback,uniquelocal"
     corsOrigin: ""
+    # Failed Web/REST auth attempts per minute per IP before lockout (the global
+    # apiAuthFailLimiter). Valid OIDC JWTs bypass the lockout; /mcp uses the
+    # separate server.config.mcp.authFailRateLimitMax below.
+    apiAuthFailRateLimitMax: 60
     # Canonical public Web UI URL used for deep links returned by MCP tools (e.g. sessionUrl).
     # Defaults to https://<ingress.host> when ingress.enabled=true.
     publicAppUrl: ""

@@ -56,15 +56,65 @@ type BufferedDelta = {
   eventId?: string;
 };
 
+export interface StreamTokenGateResult {
+  /** False when the gate reported no usable token: skip opening EventSource. */
+  connect: boolean;
+  /** Token to use for the stream URL (fresh token wins over the prop token). */
+  token: string | null;
+}
+
+/**
+ * Runs the optional token-freshness gate before a wake/reconnect. Without a
+ * gate the current token is used as-is; with a gate, a `null` result aborts
+ * the (re)connect (doomed stale-token connection) and a returned token
+ * replaces the current one.
+ */
+export async function resolveStreamTokenGate(
+  ensureFreshToken: (() => Promise<string | null>) | undefined,
+  currentToken: string | null,
+): Promise<StreamTokenGateResult> {
+  if (!ensureFreshToken) {
+    return { connect: true, token: currentToken };
+  }
+  const fresh = await ensureFreshToken();
+  if (fresh === null) {
+    return { connect: false, token: currentToken };
+  }
+  return { connect: true, token: fresh || currentToken };
+}
+
+/**
+ * Exponential reconnect backoff: attempt 1 waits 1 s, doubling per attempt up
+ * to a 15 s cap. Shared by error-driven reconnects and token-gate retries so
+ * repeated gate failures back off instead of hammering `ensureFreshToken`.
+ */
+export function reconnectBackoffDelayMs(attempt: number): number {
+  return Math.min(15_000, 1000 * Math.pow(2, Math.min(Math.max(attempt - 1, 0), 4)));
+}
+
+export interface UseSessionStreamOptions {
+  /**
+   * Optional token-freshness gate for wake-up and reconnect attempts. When
+   * provided, it is awaited before (re)opening the EventSource so a woken tab
+   * refreshes an expired OIDC token first instead of firing doomed
+   * stale-token requests. Returning `null` aborts the (re)connect; the hook
+   * simply retries later.
+   */
+  ensureFreshToken?: () => Promise<string | null>;
+}
+
 export function useSessionStream(
   sessionId: string | null,
   token: string | null,
   callbacks: UseSessionStreamCallbacks = {},
+  options: UseSessionStreamOptions = {},
 ) {
   const [state, dispatch] = useReducer(reducer, undefined, createInitialStreamState);
   const [connectionState, setConnectionState] = useState<StreamConnectionState>('disconnected');
   const callbacksRef = useRef(callbacks);
   callbacksRef.current = callbacks;
+  const ensureFreshTokenRef = useRef(options.ensureFreshToken);
+  ensureFreshTokenRef.current = options.ensureFreshToken;
   const tokenRef = useRef(token);
   tokenRef.current = token;
   const lastEventIdRef = useRef<string | null>(null);
@@ -138,6 +188,42 @@ export function useSessionStream(
           flushPendingDeltas();
         }, DELTA_COALESCE_MS);
       }
+    };
+
+    /**
+     * Awaits the optional token-freshness gate before a (re)connect; returns
+     * false only when the gate explicitly reports no usable token.
+     */
+    const ensureFreshBeforeConnect = async (): Promise<boolean> => {
+      const gate = await resolveStreamTokenGate(
+        ensureFreshTokenRef.current,
+        tokenRef.current,
+      );
+      if (!gate.connect) return false;
+      if (gate.token) tokenRef.current = gate.token;
+      return true;
+    };
+
+    const scheduleReconnect = () => {
+      if (cancelled) return;
+      const delayMs = reconnectBackoffDelayMs(attempt);
+      reconnectTimer = window.setTimeout(() => {
+        void (async () => {
+          if (cancelled) return;
+          const ok = await ensureFreshBeforeConnect();
+          if (cancelled) return;
+          if (!ok) {
+            // Token unavailable (refresh failed, e.g. a 429 lockout): count
+            // this as a failed attempt so the exponential backoff spreads
+            // retries out (1s, 2s, 4s, 8s, ... 15s cap) instead of polling
+            // ensureFreshToken every second indefinitely.
+            attempt += 1;
+            scheduleReconnect();
+            return;
+          }
+          connect();
+        })();
+      }, delayMs);
     };
 
     const connect = () => {
@@ -233,11 +319,13 @@ export function useSessionStream(
         source = null;
         attempt += 1;
         setConnectionState('reconnecting');
-        if (attempt === 1) {
+        // Only probe auth on the first disconnect of a cycle, and skip it when
+        // a token-freshness gate is wired (the gate itself refreshes and
+        // recovers, so a parallel probe would race the refresh).
+        if (attempt === 1 && !ensureFreshTokenRef.current) {
           callbacksRef.current.onAuthCheck?.();
         }
-        const delayMs = Math.min(15_000, 1000 * Math.pow(2, Math.min(attempt - 1, 4)));
-        reconnectTimer = window.setTimeout(connect, delayMs);
+        scheduleReconnect();
       };
     };
 
@@ -248,7 +336,12 @@ export function useSessionStream(
       }
       if (!source || source.readyState !== EventSource.OPEN) {
         attempt = 0;
-        connect();
+        void (async () => {
+          const ok = await ensureFreshBeforeConnect();
+          if (cancelled) return;
+          if (!ok) return;
+          connect();
+        })();
       }
     };
 

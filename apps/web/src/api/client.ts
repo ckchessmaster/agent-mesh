@@ -143,13 +143,24 @@ import type {
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  /** Seconds until the client may retry, parsed from a numeric `Retry-After` header (e.g. on 429). */
+  readonly retryAfterSec?: number;
 
-  constructor(status: number, message: string, code = 'api_error') {
+  constructor(status: number, message: string, code = 'api_error', retryAfterSec?: number) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.retryAfterSec = retryAfterSec;
   }
+}
+
+/** Parses a numeric `Retry-After` header (delta-seconds only); clamped to >= 1. */
+export function parseRetryAfterSec(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const seconds = Number(header.trim());
+  if (!Number.isFinite(seconds)) return undefined;
+  return Math.max(1, Math.ceil(seconds));
 }
 
 export type TokenProvider = () => string | null;
@@ -267,7 +278,12 @@ export class ApiClient {
         const text = await response.text().catch(() => '');
         if (text) message = text.slice(0, 240);
       }
-      throw new ApiError(response.status, message, code);
+      throw new ApiError(
+        response.status,
+        message,
+        code,
+        parseRetryAfterSec(response.headers.get('retry-after')),
+      );
     }
 
     if (isJson) {
