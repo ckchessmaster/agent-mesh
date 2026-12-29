@@ -1341,6 +1341,16 @@ function WorkspaceShell() {
     }
   };
 
+  // Archive from the dashboard "Ready to Ship" section. Propagates errors back
+  // to the caller (DashboardOverviewTab shows its inline banner) instead of
+  // swallowing them like handleUpdateSessionFields.
+  const handleArchiveSessionFromDashboard = async (sessionId: string) => {
+    const updated = await apiClient.updateSession(sessionId, {
+      archivedAt: new Date().toISOString(),
+    });
+    setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+  };
+
   const handleCreateSessionFromDashboard = async (input: CreateSessionInput) => {
     const res = await apiClient.createSession(input);
     setSessions((prev) => [res.session, ...prev]);
@@ -1633,6 +1643,7 @@ function WorkspaceShell() {
             onOpenFleet={() => setActiveView('fleet')}
             onOpenRouting={() => setActiveView('routing')}
             onOverviewLoaded={handleOverviewLoaded}
+            onArchiveSession={handleArchiveSessionFromDashboard}
           />
         ) : activeView === 'fleet' ? (
           <FleetView

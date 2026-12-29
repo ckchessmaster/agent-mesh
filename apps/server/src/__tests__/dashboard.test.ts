@@ -817,4 +817,363 @@ describe('DashboardService', () => {
     expect(overview.attentionQueue.map((i) => i.sessionId)).not.toContain(child.id);
     expect(overview.attentionQueue.map((i) => i.sessionId)).not.toContain(benchSession.id);
   });
+
+  describe('Ready to Ship', () => {
+    async function createReadySession(
+      f: Awaited<ReturnType<typeof createFixture>>,
+      opts: {
+        title: string;
+        activityMinutesAgo: number;
+        now: Date;
+        projectId?: string;
+        repoId?: string | null;
+        phase?: 'implement' | 'qa' | 'chat';
+        status?: 'idle' | 'running' | 'waiting_user' | 'error' | 'shipping';
+        usageOutcome?: 'success' | 'error' | 'cancelled' | '503_failover' | null;
+        priorFailoverUsage?: boolean;
+        archived?: boolean;
+      },
+    ) {
+      const session = await f.sessionStore.create({
+        projectId: opts.projectId,
+        repoId: opts.repoId === undefined ? 'repo-1' : opts.repoId,
+        title: opts.title,
+        mode: 'autopilot',
+        phase: opts.phase ?? 'implement',
+        status: opts.status ?? 'idle',
+        branchName: `agentmesh/${opts.title.toLowerCase().replace(/\s+/g, '-')}`,
+        shipPolicy: { mode: 'auto_merge' },
+      });
+      if (opts.priorFailoverUsage) {
+        await f.usageStore.record({
+          sessionId: session.id,
+          providerId: 'prov-1',
+          modelId: 'gpt-5',
+          phase: 'implement',
+          outcome: '503_failover',
+          failureReason: 'timeout',
+          isFailover: true,
+          createdAt: new Date(opts.now.getTime() - 2 * 24 * 60 * 60 * 1000),
+        });
+      }
+      if (opts.usageOutcome !== null && opts.usageOutcome !== undefined) {
+        await f.usageStore.record({
+          sessionId: session.id,
+          providerId: 'prov-1',
+          modelId: 'gpt-5',
+          phase: 'implement',
+          outcome: opts.usageOutcome,
+          createdAt: new Date(
+            opts.now.getTime() - opts.activityMinutesAgo * 60_000,
+          ),
+        });
+      }
+      if (opts.archived) {
+        await f.sessionStore.update(session.id, {
+          archivedAt: new Date(opts.now.getTime() - 60_000).toISOString(),
+        });
+      }
+      await f.sessionStore.touchLastActivity(
+        [session.id],
+        new Date(opts.now.getTime() - opts.activityMinutesAgo * 60_000),
+      );
+      return session;
+    }
+
+    it('includes idle implement repo-backed sessions with a successful latest turn (even >7d old)', async () => {
+      const f = await createFixture();
+      const now = new Date('2026-12-27T19:00:00.000Z');
+      const project = await f.projectStore.create({ name: 'AgentMesh' });
+
+      // Coding finished 10 days ago — outside the 7d pulse window, but still ready to ship.
+      const old = await createReadySession(f, {
+        title: 'Old Finished Coding',
+        activityMinutesAgo: 10 * 24 * 60,
+        now,
+        projectId: project.id,
+        usageOutcome: 'success',
+      });
+      // Previous turn failed over, latest turn succeeded.
+      const recovered = await createReadySession(f, {
+        title: 'Recovered Failover',
+        activityMinutesAgo: 90,
+        now,
+        projectId: project.id,
+        usageOutcome: 'success',
+        priorFailoverUsage: true,
+      });
+      // Only a cancelled ship run: not disqualifying, still ready to ship.
+      const cancelledShip = await createReadySession(f, {
+        title: 'Cancelled Ship Only',
+        activityMinutesAgo: 30,
+        now,
+        projectId: project.id,
+        usageOutcome: 'success',
+      });
+      await f.shipStore.create({
+        sessionId: cancelledShip.id,
+        branchName: 'agentmesh/cancelled-ship',
+        status: 'cancelled',
+      });
+
+      const overview = await f.service.getOverview(now);
+
+      expect(overview.readyToShipTotal).toBe(3);
+      expect(overview.readyToShip.map((s) => s.id)).toEqual([
+        cancelledShip.id,
+        recovered.id,
+        old.id,
+      ]);
+      expect(overview.readyToShip[0]).toMatchObject({
+        id: cancelledShip.id,
+        title: 'Cancelled Ship Only',
+        projectId: project.id,
+        projectName: 'AgentMesh',
+        repoId: 'repo-1',
+        phase: 'implement',
+        shipPolicyMode: 'auto_merge',
+      });
+    });
+
+    it('excludes repo-less, wrong-phase, non-idle, never-run, failed/cancelled-turn, archived, and shipped sessions', async () => {
+      const f = await createFixture();
+      const now = new Date('2026-12-27T19:00:00.000Z');
+      const project = await f.projectStore.create({ name: 'AgentMesh' });
+
+      const repoless = await createReadySession(f, {
+        title: 'Chat Only',
+        activityMinutesAgo: 10,
+        now,
+        projectId: project.id,
+        repoId: null,
+        usageOutcome: 'success',
+      });
+      const wrongPhase = await createReadySession(f, {
+        title: 'In QA',
+        activityMinutesAgo: 10,
+        now,
+        projectId: project.id,
+        phase: 'qa',
+        usageOutcome: 'success',
+      });
+      const running = await createReadySession(f, {
+        title: 'Still Running',
+        activityMinutesAgo: 10,
+        now,
+        projectId: project.id,
+        status: 'running',
+        usageOutcome: 'success',
+      });
+      const neverRan = await createReadySession(f, {
+        title: 'Fresh Session',
+        activityMinutesAgo: 5,
+        now,
+        projectId: project.id,
+        usageOutcome: null,
+      });
+      const erroredTurn = await createReadySession(f, {
+        title: 'Errored Turn',
+        activityMinutesAgo: 10,
+        now,
+        projectId: project.id,
+        usageOutcome: 'error',
+      });
+      const cancelledTurn = await createReadySession(f, {
+        title: 'Cancelled Turn',
+        activityMinutesAgo: 10,
+        now,
+        projectId: project.id,
+        usageOutcome: 'cancelled',
+      });
+      const archived = await createReadySession(f, {
+        title: 'Archived Session',
+        activityMinutesAgo: 10,
+        now,
+        projectId: project.id,
+        usageOutcome: 'success',
+        archived: true,
+      });
+      const activeShip = await createReadySession(f, {
+        title: 'Active Ship',
+        activityMinutesAgo: 10,
+        now,
+        projectId: project.id,
+        usageOutcome: 'success',
+      });
+      await f.shipStore.create({
+        sessionId: activeShip.id,
+        branchName: 'agentmesh/active-ship',
+        status: 'pr_open',
+      });
+      const completedShip = await createReadySession(f, {
+        title: 'Completed Ship',
+        activityMinutesAgo: 10,
+        now,
+        projectId: project.id,
+        usageOutcome: 'success',
+      });
+      await f.shipStore.create({
+        sessionId: completedShip.id,
+        branchName: 'agentmesh/completed-ship',
+        status: 'completed',
+      });
+      const failedShip = await createReadySession(f, {
+        title: 'Failed Ship',
+        activityMinutesAgo: 10,
+        now,
+        projectId: project.id,
+        usageOutcome: 'success',
+      });
+      await f.shipStore.create({
+        sessionId: failedShip.id,
+        branchName: 'agentmesh/failed-ship',
+        status: 'failed',
+        lastError: 'CI failed',
+      });
+      // Merged ship run behind a newer cancelled run must still disqualify.
+      const mergedThenCancelled = await createReadySession(f, {
+        title: 'Merged Behind Cancelled',
+        activityMinutesAgo: 10,
+        now,
+        projectId: project.id,
+        usageOutcome: 'success',
+      });
+      const mergedRun = await f.shipStore.create({
+        sessionId: mergedThenCancelled.id,
+        branchName: 'agentmesh/merged-run',
+        status: 'completed',
+      });
+      await f.shipStore.update(mergedRun.id, { mergedAt: now });
+      await f.shipStore.create({
+        sessionId: mergedThenCancelled.id,
+        branchName: 'agentmesh/cancelled-later',
+        status: 'cancelled',
+      });
+
+      const overview = await f.service.getOverview(now);
+
+      expect(overview.readyToShipTotal).toBe(0);
+      expect(overview.readyToShip).toEqual([]);
+      const excludedIds = [
+        repoless.id,
+        wrongPhase.id,
+        running.id,
+        neverRan.id,
+        erroredTurn.id,
+        cancelledTurn.id,
+        archived.id,
+        activeShip.id,
+        completedShip.id,
+        failedShip.id,
+        mergedThenCancelled.id,
+      ];
+      expect(overview.readyToShip.map((s) => s.id)).not.toEqual(
+        expect.arrayContaining(excludedIds),
+      );
+    });
+
+    it('caps readyToShip at 10 rows while reporting the full total, newest activity first', async () => {
+      const f = await createFixture();
+      const now = new Date('2026-12-27T19:00:00.000Z');
+      const project = await f.projectStore.create({ name: 'AgentMesh' });
+
+      const sessions = [];
+      for (let i = 0; i < 12; i += 1) {
+        sessions.push(
+          await createReadySession(f, {
+            title: `Ready ${i}`,
+            activityMinutesAgo: i * 10,
+            now,
+            projectId: project.id,
+            usageOutcome: 'success',
+          }),
+        );
+      }
+
+      const overview = await f.service.getOverview(now);
+
+      expect(overview.readyToShipTotal).toBe(12);
+      expect(overview.readyToShip).toHaveLength(10);
+      // Newest activity first: session 0 (10m ago ... wait, i=0 is most recent) through 9.
+      expect(overview.readyToShip.map((s) => s.id)).toEqual(
+        sessions.slice(0, 10).map((s) => s.id),
+      );
+    });
+
+    it('returns the newest ledger row per session from DrizzleUsageLedgerStore.listLatestBySessionIds', async () => {
+      const { DrizzleUsageLedgerStore } = await import('../routing/usage-store.js');
+
+      const row = (
+        id: string,
+        sessionId: string,
+        outcome: string,
+        minutesAgo: number,
+      ) => ({
+        id,
+        sessionId,
+        providerId: 'prov-1',
+        modelId: 'gpt-5',
+        phase: 'implement',
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        contextTokens: null,
+        contextWindowTokens: null,
+        contextBreakdown: null,
+        costUsd: 0,
+        durationMs: 100,
+        outcome,
+        failureReason: null,
+        isFailover: false,
+        fallbackFromProviderId: null,
+        runnerId: null,
+        createdAt: new Date(Date.parse('2026-12-27T19:00:00.000Z') - minutesAgo * 60_000),
+      });
+
+      // Rows arrive ordered (sessionId asc, createdAt desc, id desc) from SQL.
+      const fakeRows = [
+        row('s1-new', 's1', 'success', 5),
+        row('s1-old', 's1', 'error', 60),
+        row('s2-only', 's2', 'cancelled', 10),
+      ];
+      let orderByCalled = false;
+      const fakeDb = {
+        select() {
+          return {
+            from() {
+              return {
+                where() {
+                  return {
+                    orderBy: async () => {
+                      orderByCalled = true;
+                      return fakeRows;
+                    },
+                  };
+                },
+              };
+            },
+          };
+        },
+      };
+      const store = new DrizzleUsageLedgerStore(fakeDb as never);
+
+      const map = await store.listLatestBySessionIds(['s1', 's2']);
+      expect(orderByCalled).toBe(true);
+      expect(map.size).toBe(2);
+      expect(map.get('s1')!.id).toBe('s1-new');
+      expect(map.get('s1')!.outcome).toBe('success');
+      expect(map.get('s2')!.id).toBe('s2-only');
+
+      // Empty input short-circuits without touching the database.
+      const throwingDb = {
+        select() {
+          throw new Error('should not query for empty session ids');
+        },
+      };
+      const emptyStore = new DrizzleUsageLedgerStore(throwingDb as never);
+      const empty = await emptyStore.listLatestBySessionIds([]);
+      expect(empty.size).toBe(0);
+    });
+  });
 });

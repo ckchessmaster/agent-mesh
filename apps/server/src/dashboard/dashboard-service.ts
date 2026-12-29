@@ -12,6 +12,7 @@ import {
   type DashboardAnalyticsResponse,
   type DashboardOverviewResponse,
   type DashboardRecentShip,
+  type DashboardReadyToShipSession,
   type DashboardSecurityProjectSummary,
   type FallbackCauseBreakdown,
   type ModelCapabilityRow,
@@ -45,6 +46,7 @@ export interface DashboardServiceDeps {
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const MAX_ATTENTION_SECURITY_FINDINGS = 25;
+const MAX_READY_TO_SHIP_SESSIONS = 10;
 
 function rangeToDays(range: AnalyticsRange): number {
   if (range === '30d') return 30;
@@ -156,12 +158,74 @@ export class DashboardService {
 
     const allShipRuns = await this.deps.shipStore.listBySessionIds(standardSessionIds);
     const latestShipBySession = new Map<string, ShipRunDto>();
+    // Sessions with any merged / active / completed / failed ship run are excluded
+    // from "Ready to Ship" — checked across ALL ship runs, not just the latest, so a
+    // prior merged/completed PR cannot slip through behind a later cancelled run.
+    const disqualifiedShipSessionIds = new Set<string>();
     for (const run of allShipRuns) {
       const prev = latestShipBySession.get(run.sessionId);
       if (!prev || run.updatedAt.localeCompare(prev.updatedAt) > 0) {
         latestShipBySession.set(run.sessionId, run);
       }
+      if (
+        run.mergedAt !== null ||
+        isActiveShipRunStatus(run.status) ||
+        run.status === 'completed' ||
+        run.status === 'failed'
+      ) {
+        disqualifiedShipSessionIds.add(run.sessionId);
+      }
     }
+
+    // Candidates: idle autopilot coding sessions with a linked repo that have not
+    // been shipped/actively shipping yet. Latest-turn outcome is resolved below so
+    // never-run and cancelled/error-ended sessions are excluded. Scoped to standard
+    // top-level sessions: `pr_review` child sessions are reviewers, not shippable
+    // work, and their ship runs (if any) are keyed to the parent session.
+    const readyToShipCandidates = standardSessions.filter(
+      (session) =>
+        session.status === 'idle' &&
+        session.phase === 'implement' &&
+        session.repoId !== null &&
+        !disqualifiedShipSessionIds.has(session.id),
+    );
+    const latestUsageBySession =
+      readyToShipCandidates.length > 0
+        ? await this.deps.usageStore.listLatestBySessionIds(
+            readyToShipCandidates.map((s) => s.id),
+          )
+        : new Map<string, UsageLedgerEntryDto>();
+
+    const allReadyToShip: DashboardReadyToShipSession[] = [];
+    for (const session of readyToShipCandidates) {
+      const latestUsage = latestUsageBySession.get(session.id);
+      if (latestUsage?.outcome !== 'success') continue;
+
+      const projectName = session.projectId
+        ? (projectMap.get(session.projectId)?.name ?? null)
+        : null;
+      const provider = session.activeProviderId
+        ? providerMap.get(session.activeProviderId) ?? null
+        : null;
+      allReadyToShip.push({
+        id: session.id,
+        title: session.title,
+        projectId: session.projectId,
+        projectName,
+        repoId: session.repoId!,
+        branchName: session.branchName,
+        phase: session.phase,
+        shipPolicyMode: session.shipPolicy?.mode ?? null,
+        providerId: provider?.id ?? null,
+        providerName: provider?.name ?? null,
+        costTier: provider?.costTier ?? null,
+        harnessType: provider?.harnessType ?? null,
+        lastActivityAt: session.lastActivityAt || session.updatedAt,
+      });
+    }
+    allReadyToShip.sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+    const readyToShipTotal = allReadyToShip.length;
+    const readyToShip = allReadyToShip.slice(0, MAX_READY_TO_SHIP_SESSIONS);
 
     // Security summary & open critical/high findings only (in_progress excluded from queue)
     const securityByProject: DashboardSecurityProjectSummary[] = [];
@@ -469,6 +533,8 @@ export class DashboardService {
       attentionQueueTotal,
       attentionQueueTruncated,
       activeSessions,
+      readyToShip,
+      readyToShipTotal,
       runnersAndProviders: {
         runners: runnerSummaries,
         providers: providerSummaries,
