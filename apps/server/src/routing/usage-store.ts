@@ -6,7 +6,7 @@ import {
   type SessionPhase,
   type UsageFailureReason,
 } from '@agentmesh/shared';
-import { and, desc, eq, gte, inArray, lte } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, lte } from 'drizzle-orm';
 import type { Database } from '../db/index.js';
 import { usageLedger } from '../db/schema.js';
 import type { UsageLedgerRow } from '../db/schema.js';
@@ -103,8 +103,28 @@ export interface UsageRollupResult {
 export interface UsageLedgerStore {
   record(input: CreateUsageEntryInput): Promise<UsageLedgerEntryDto>;
   list(filter?: UsageRollupFilter): Promise<UsageLedgerEntryDto[]>;
+  /** Latest ledger entry per session id (newest `createdAt`, ties broken by `id`). */
+  listLatestBySessionIds(sessionIds: string[]): Promise<Map<string, UsageLedgerEntryDto>>;
   getProviderRollingUsage(now?: Date): Promise<Map<string, ProviderUsageStats>>;
   getRollup(filter?: UsageRollupFilter): Promise<UsageRollupResult>;
+}
+
+/**
+ * Shared dedupe helper: given ledger rows already ordered newest-first per
+ * session (and any order across sessions), keep the first entry seen per
+ * session id. Used by {@link UsageLedgerStore.listLatestBySessionIds}.
+ */
+export function pickLatestEntryPerSession(
+  entries: UsageLedgerEntryDto[],
+): Map<string, UsageLedgerEntryDto> {
+  const latest = new Map<string, UsageLedgerEntryDto>();
+  for (const entry of entries) {
+    if (!entry.sessionId) continue;
+    if (!latest.has(entry.sessionId)) {
+      latest.set(entry.sessionId, entry);
+    }
+  }
+  return latest;
 }
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -422,6 +442,25 @@ export class DrizzleUsageLedgerStore implements UsageLedgerStore {
     return rows.map(rowToDto);
   }
 
+  async listLatestBySessionIds(sessionIds: string[]): Promise<Map<string, UsageLedgerEntryDto>> {
+    if (sessionIds.length === 0) {
+      return new Map();
+    }
+    // Drizzle has no DISTINCT ON; fetch rows for the candidate sessions ordered
+    // (sessionId asc, createdAt desc, id desc) and keep the newest row per session
+    // in JS. Backed by idx_usage_ledger_session_created for the sessionIds filter.
+    const rows = await this.db
+      .select()
+      .from(usageLedger)
+      .where(inArray(usageLedger.sessionId, sessionIds))
+      .orderBy(
+        asc(usageLedger.sessionId),
+        desc(usageLedger.createdAt),
+        desc(usageLedger.id),
+      );
+    return pickLatestEntryPerSession(rows.map(rowToDto));
+  }
+
   async getProviderRollingUsage(now: Date = new Date()): Promise<Map<string, ProviderUsageStats>> {
     const since = new Date(now.getTime() - MS_PER_WEEK);
     const entries = await this.list({ since, until: new Date(now.getTime() + 60_000) });
@@ -482,6 +521,21 @@ export class InMemoryUsageLedgerStore implements UsageLedgerStore {
         return true;
       })
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async listLatestBySessionIds(sessionIds: string[]): Promise<Map<string, UsageLedgerEntryDto>> {
+    if (sessionIds.length === 0) {
+      return new Map();
+    }
+    const sessionSet = new Set(sessionIds);
+    const relevant = this.entries.filter(
+      (e) => e.sessionId !== null && sessionSet.has(e.sessionId),
+    );
+    relevant.sort((a, b) => {
+      const cmp = b.createdAt.localeCompare(a.createdAt);
+      return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+    });
+    return pickLatestEntryPerSession(relevant);
   }
 
   async getProviderRollingUsage(now: Date = new Date()): Promise<Map<string, ProviderUsageStats>> {
