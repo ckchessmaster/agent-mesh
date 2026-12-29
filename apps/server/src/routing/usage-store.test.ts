@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { UsageLedgerEntryDto } from './usage-store.js';
-import { computeSessionContextUsage } from './usage-store.js';
+import { computeSessionContextUsage, InMemoryUsageLedgerStore } from './usage-store.js';
 
 function makeEntry(overrides: Partial<UsageLedgerEntryDto> = {}): UsageLedgerEntryDto {
   return {
@@ -174,5 +174,63 @@ describe('computeSessionContextUsage', () => {
     const recoveredZero = computeSessionContextUsage([inflatedOnly]);
     expect(recoveredZero!.currentContextTokens).toBe(0);
     expect(recoveredZero!.contextBreakdown).toBeNull();
+  });
+});
+
+describe('InMemoryUsageLedgerStore.listLatestBySessionIds', () => {
+  it('returns the newest row per session, ignores unrelated ids, and short-circuits on empty input', async () => {
+    const store = new InMemoryUsageLedgerStore();
+    await store.record({
+      sessionId: 's1',
+      providerId: 'p1',
+      modelId: 'm1',
+      phase: 'implement',
+      outcome: 'error',
+      createdAt: new Date('2026-12-01T00:00:00.000Z'),
+    });
+    await store.record({
+      sessionId: 's1',
+      providerId: 'p1',
+      modelId: 'm1',
+      phase: 'implement',
+      outcome: 'success',
+      createdAt: new Date('2026-12-02T00:00:00.000Z'),
+    });
+    await store.record({
+      sessionId: 's2',
+      providerId: 'p1',
+      modelId: 'm1',
+      phase: 'implement',
+      outcome: 'cancelled',
+      createdAt: new Date('2026-12-03T00:00:00.000Z'),
+    });
+    // Unrelated session and null-session rows must never leak into results.
+    await store.record({
+      sessionId: 'other',
+      providerId: 'p1',
+      modelId: 'm1',
+      phase: 'implement',
+      outcome: 'success',
+      createdAt: new Date('2026-12-04T00:00:00.000Z'),
+    });
+    await store.record({
+      sessionId: null,
+      providerId: 'p1',
+      modelId: 'm1',
+      phase: 'implement',
+      outcome: 'success',
+      createdAt: new Date('2026-12-05T00:00:00.000Z'),
+    });
+
+    const map = await store.listLatestBySessionIds(['s1', 's2', 'missing']);
+    expect(map.size).toBe(2);
+    expect(map.get('s1')!.outcome).toBe('success');
+    expect(map.get('s1')!.createdAt).toBe('2026-12-02T00:00:00.000Z');
+    expect(map.get('s2')!.outcome).toBe('cancelled');
+    expect(map.has('missing')).toBe(false);
+    expect(map.has('other')).toBe(false);
+
+    const empty = await store.listLatestBySessionIds([]);
+    expect(empty.size).toBe(0);
   });
 });

@@ -17,6 +17,7 @@ export interface DashboardViewProps {
   onOpenFleet?: () => void;
   onOpenRouting?: () => void;
   onOverviewLoaded?: (overview: DashboardOverviewResponse) => void;
+  onArchiveSession?: (sessionId: string) => Promise<void>;
 }
 
 export function DashboardView({
@@ -30,6 +31,7 @@ export function DashboardView({
   onOpenFleet,
   onOpenRouting,
   onOverviewLoaded,
+  onArchiveSession,
 }: DashboardViewProps) {
   const [pulseVersion, setPulseVersion] = useState(0);
   const onOverviewLoadedRef = useRef(onOverviewLoaded);
@@ -103,6 +105,7 @@ export function DashboardView({
             onOpenFleet={onOpenFleet}
             onOpenRouting={onOpenRouting}
             onOverviewLoaded={handleOverviewLoaded}
+            onArchiveSession={onArchiveSession}
           />
         ) : (
           <DashboardAnalyticsTab projects={projects} />

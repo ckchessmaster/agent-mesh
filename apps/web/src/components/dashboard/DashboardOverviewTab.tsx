@@ -22,10 +22,10 @@ import {
 import { apiClient } from '../../api/client';
 import type {
   AttentionQueueItem,
-  CostTier,
   DashboardOverviewResponse,
 } from '../../api/types';
 import { formatDurationMs, formatRelativeTime } from '../../utils/format';
+import { costTierBadgeClass, ReadyToShipSection } from './ReadyToShipSection';
 
 export interface DashboardOverviewTabProps {
   refreshKey?: number;
@@ -37,22 +37,10 @@ export interface DashboardOverviewTabProps {
   onOpenFleet?: () => void;
   onOpenRouting?: () => void;
   onOverviewLoaded?: (overview: DashboardOverviewResponse) => void;
+  onArchiveSession?: (sessionId: string) => Promise<void>;
 }
 
 const POLL_INTERVAL_MS = 30_000;
-
-function costTierBadgeClass(tier: CostTier | null): string {
-  switch (tier) {
-    case 'local':
-      return 'border-emerald-600/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400';
-    case 'subscription':
-      return 'border-sky-600/35 bg-sky-500/15 text-sky-700 dark:text-sky-400';
-    case 'metered':
-      return 'border-amber-600/35 bg-amber-500/15 text-amber-800 dark:text-amber-300';
-    default:
-      return 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)]';
-  }
-}
 
 function phaseBadgeLabel(phase: string): string {
   switch (phase) {
@@ -85,6 +73,7 @@ export function DashboardOverviewTab({
   onOpenFleet,
   onOpenRouting,
   onOverviewLoaded,
+  onArchiveSession,
 }: DashboardOverviewTabProps) {
   const [data, setData] = useState<DashboardOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -93,6 +82,7 @@ export function DashboardOverviewTab({
   const [scanningAll, setScanningAll] = useState(false);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [busyArchiveId, setBusyArchiveId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const onOverviewLoadedRef = useRef(onOverviewLoaded);
   onOverviewLoadedRef.current = onOverviewLoaded;
@@ -202,6 +192,28 @@ export function DashboardOverviewTab({
       setActionError(err instanceof Error ? err.message : 'Action failed');
     } finally {
       setBusyActionId(null);
+    }
+  };
+
+  const handleArchiveSession = async (sessionId: string) => {
+    setActionError(null);
+    setBusyArchiveId(sessionId);
+    try {
+      if (onArchiveSession) {
+        await onArchiveSession(sessionId);
+      } else {
+        await apiClient.updateSession(sessionId, {
+          archivedAt: new Date().toISOString(),
+        });
+      }
+      // Silently refetch so the row disappears and header counts stay accurate.
+      await loadOverview({ silent: true });
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Failed to archive session',
+      );
+    } finally {
+      setBusyArchiveId(null);
     }
   };
 
@@ -471,7 +483,7 @@ export function DashboardOverviewTab({
 
       {/* Main 70/30 asymmetric grid */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-10">
-        {/* Left 70%: Action Queue + Active Sessions */}
+        {/* Left 70%: Action Queue + Active Sessions + Ready to Ship */}
         <div className="space-y-4 lg:col-span-7">
           {/* Needs Your Attention (Hero Panel) */}
           <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
@@ -600,6 +612,16 @@ export function DashboardOverviewTab({
               </div>
             )}
           </section>
+
+          {/* Ready to Ship: finished autopilot coding sessions awaiting a ship */}
+          <ReadyToShipSection
+            sessions={data?.readyToShip ?? []}
+            total={data?.readyToShipTotal ?? data?.readyToShip?.length ?? 0}
+            busyArchiveId={busyArchiveId}
+            onOpenSession={onOpenSession}
+            onOpenShipSession={onOpenShipSession}
+            onArchiveSession={(sessionId) => void handleArchiveSession(sessionId)}
+          />
         </div>
 
         {/* Right 30%: System Status */}
