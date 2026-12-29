@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import type { ShipRunDto } from '../api/types';
+import type { DashboardActiveShip, DashboardShippingBreakdown, ShipRunDto } from '../api/types';
 import {
   computeShipStepState,
   formatPipelineDuration,
+  formatShippingBreakdown,
   isActiveShipRunStatus,
+  shipStageToneClasses,
+  summarizeActiveShipStage,
   summarizeShipStage,
 } from './ship';
 
@@ -281,5 +284,359 @@ describe('queued release stage summaries', () => {
     const summary = summarizeShipStage(taggingRun);
     expect(summary.badge).toBe('Tagging');
     expect(summary.summary).toBe('Tagging release…');
+  });
+});
+
+/**
+ * Mirrors the server's `buildDashboardActiveShip` projection so the parity test
+ * below compares the Dashboard card against the TopBar pill for the same run.
+ */
+function activeShipFromRun(run: ShipRunDto): DashboardActiveShip {
+  const prChecks = run.pipelineDetails?.prChecks ?? [];
+  const releaseJobs = (run.pipelineDetails?.releaseWorkflowRuns ?? []).flatMap(
+    (r) => r.jobs ?? [],
+  );
+  const jobs =
+    run.status === 'releasing' ? releaseJobs : run.status === 'ci_running' ? prChecks : [];
+  const activeJob =
+    jobs.find((j) => j.status === 'in_progress') ??
+    jobs.find((j) => j.status !== 'completed') ??
+    null;
+  const activeStep = activeJob?.steps.find((s) => s.status === 'in_progress') ?? null;
+  return {
+    id: run.id,
+    status: run.status,
+    branchName: run.branchName,
+    prNumber: run.prNumber ?? null,
+    prUrl: run.prUrl ?? null,
+    ciStatus: run.ciStatus,
+    ciFixAttempts: run.ciFixAttempts,
+    reviewFixAttempts: run.reviewFixAttempts ?? 0,
+    ciChecksTotal: prChecks.length,
+    ciChecksCompleted: prChecks.filter((j) => j.status === 'completed').length,
+    releaseJobsTotal: releaseJobs.length,
+    releaseJobsCompleted: releaseJobs.filter((j) => j.status === 'completed').length,
+    activeJobName: activeJob?.name ?? null,
+    activeStepName: activeStep?.name ?? null,
+    releaseTag: run.releaseTag ?? null,
+    releaseWorkflowStatus: run.pipelineDetails?.releaseWorkflowStatus ?? 'none',
+    releaseQueuedBehindTag: run.pipelineDetails?.releaseQueuedBehindTag ?? null,
+    releaseCoalescedIntoRunId: run.pipelineDetails?.releaseCoalescedIntoRunId ?? null,
+    lastError: run.lastError ?? run.error ?? null,
+    review: run.reviewSessionId
+      ? {
+          sessionId: run.reviewSessionId,
+          status: 'running',
+          providerName: null,
+          lastActivityAt: '2026-12-29T12:00:00.000Z',
+        }
+      : null,
+  };
+}
+
+function makeActiveShip(overrides: Partial<DashboardActiveShip> = {}): DashboardActiveShip {
+  return {
+    id: 'ship-1',
+    status: 'ci_running',
+    branchName: 'agentmesh/test',
+    prNumber: null,
+    prUrl: null,
+    ciStatus: 'unknown',
+    ciFixAttempts: 0,
+    reviewFixAttempts: 0,
+    ciChecksTotal: 0,
+    ciChecksCompleted: 0,
+    releaseJobsTotal: 0,
+    releaseJobsCompleted: 0,
+    activeJobName: null,
+    activeStepName: null,
+    releaseTag: null,
+    releaseWorkflowStatus: 'none',
+    releaseQueuedBehindTag: null,
+    releaseCoalescedIntoRunId: null,
+    lastError: null,
+    review: null,
+    ...overrides,
+  };
+}
+
+describe('summarizeActiveShipStage', () => {
+  it('renders pushing / pr_open stages', () => {
+    expect(summarizeActiveShipStage(makeActiveShip({ status: 'pushing' })).badge).toBe('Pushing');
+    expect(
+      summarizeActiveShipStage(makeActiveShip({ status: 'pushing' })).detail,
+      'agentmesh/test',
+    ).toBe('agentmesh/test');
+    expect(summarizeActiveShipStage(makeActiveShip({ status: 'pr_open', prNumber: 42 }))).toEqual({
+      badge: 'PR Open',
+      summary: 'PR #42',
+      detail: null,
+      tone: 'indigo',
+      spinning: true,
+    });
+  });
+
+  it('renders CI progress with check counts and the active step', () => {
+    expect(summarizeActiveShipStage(makeActiveShip({ status: 'ci_running' }))).toEqual({
+      badge: 'CI',
+      summary: 'CI running',
+      detail: null,
+      tone: 'indigo',
+      spinning: true,
+    });
+    expect(
+      summarizeActiveShipStage(
+        makeActiveShip({
+          status: 'ci_running',
+          ciChecksTotal: 4,
+          ciChecksCompleted: 2,
+          activeJobName: 'Build',
+          activeStepName: 'Run vitest',
+        }),
+      ),
+    ).toEqual({
+      badge: 'CI 2/4',
+      summary: 'CI 2/4 · Build',
+      detail: 'Run vitest',
+      tone: 'indigo',
+      spinning: true,
+    });
+  });
+
+  it('renders fix stages in amber with the PR number as detail', () => {
+    expect(
+      summarizeActiveShipStage(
+        makeActiveShip({ status: 'ci_fixing', ciFixAttempts: 2, prNumber: 42 }),
+      ),
+    ).toEqual({
+      badge: 'CI Fix',
+      summary: 'Fixing CI (2)',
+      detail: 'PR #42',
+      tone: 'amber',
+      spinning: true,
+    });
+    expect(
+      summarizeActiveShipStage(
+        makeActiveShip({ status: 'pr_review_fixing', reviewFixAttempts: 1, prNumber: 42 }),
+      ),
+    ).toEqual({
+      badge: 'Review Fix',
+      summary: 'Fixing review findings (1)',
+      detail: 'PR #42',
+      tone: 'amber',
+      spinning: true,
+    });
+  });
+
+  it('renders review, merge, and releasing stages', () => {
+    expect(
+      summarizeActiveShipStage(
+        makeActiveShip({ status: 'pr_reviewing', prNumber: 42, review: null }),
+      ),
+    ).toEqual({
+      badge: 'PR Review',
+      summary: 'Reviewing PR #42',
+      detail: null,
+      tone: 'indigo',
+      spinning: true,
+    });
+    expect(
+      summarizeActiveShipStage(makeActiveShip({ status: 'merging', prNumber: 42 })).summary,
+    ).toBe('Merging #42');
+
+    expect(
+      summarizeActiveShipStage(
+        makeActiveShip({
+          status: 'releasing',
+          releaseTag: 'v1.8.2',
+          releaseJobsTotal: 2,
+          releaseJobsCompleted: 0,
+          activeJobName: 'publish',
+          activeStepName: 'Build image',
+        }),
+      ),
+    ).toEqual({
+      badge: 'Release 0/2',
+      summary: 'Release 0/2 · publish',
+      detail: 'Build image',
+      tone: 'indigo',
+      spinning: true,
+    });
+
+    expect(
+      summarizeActiveShipStage(
+        makeActiveShip({
+          status: 'releasing',
+          releaseWorkflowStatus: 'waiting_for_release',
+          releaseQueuedBehindTag: 'v3.20.0',
+        }),
+      ).summary,
+    ).toBe('Waiting for v3.20.0');
+
+    expect(
+      summarizeActiveShipStage(
+        makeActiveShip({
+          status: 'releasing',
+          releaseTag: 'v1.8.2',
+          releaseWorkflowStatus: 'discovering',
+        }),
+      ),
+    ).toEqual({
+      badge: 'Release',
+      summary: 'Watching v1.8.2',
+      detail: 'Discovering workflows…',
+      tone: 'indigo',
+      spinning: true,
+    });
+  });
+
+  it('renders a failed ship run without a spinner', () => {
+    expect(
+      summarizeActiveShipStage(
+        makeActiveShip({ status: 'failed', lastError: 'release workflow failed' }),
+      ),
+    ).toEqual({
+      badge: 'Failed',
+      summary: 'Ship failed',
+      detail: 'release workflow failed',
+      tone: 'rose',
+      spinning: false,
+    });
+  });
+
+  it('matches summarizeShipStage exactly for the same underlying ship run', () => {
+    const runs: ShipRunDto[] = [
+      makeRun({ status: 'pushing' }),
+      makeRun({ status: 'pr_open', prNumber: 42 }),
+      makeRun({ status: 'ci_running', ciStatus: 'pending' }),
+      makeRun({
+        status: 'ci_running',
+        ciStatus: 'pending',
+        pipelineDetails: {
+          prChecks: [
+            { id: 1, name: 'Lint', status: 'completed', conclusion: 'success', steps: [] },
+            {
+              id: 2,
+              name: 'Typecheck, Build & Test',
+              status: 'in_progress',
+              conclusion: null,
+              steps: [
+                { number: 1, name: 'Checkout', status: 'completed', conclusion: 'success' },
+                { number: 2, name: 'Run Vitest', status: 'in_progress', conclusion: null },
+              ],
+            },
+          ],
+          releaseWorkflowStatus: 'none',
+          releaseWorkflowRuns: [],
+          releasePublished: false,
+          releaseDraft: false,
+        },
+      }),
+      makeRun({ status: 'ci_fixing', ciFixAttempts: 2, prNumber: 7 }),
+      makeRun({ status: 'pr_reviewing', prNumber: 42, reviewSessionId: 'sess-review' }),
+      makeRun({ status: 'pr_review_fixing', reviewFixAttempts: 1, prNumber: 8 }),
+      makeRun({ status: 'merging', prNumber: 9 }),
+      makeRun({
+        status: 'releasing',
+        pipelineDetails: {
+          prChecks: [],
+          releaseWorkflowStatus: 'running',
+          releaseWorkflowRuns: [],
+          releasePublished: false,
+          releaseDraft: false,
+          releaseCoalescedIntoRunId: 'ship-leader',
+          releaseQueuedBehindTag: 'v3.20.0',
+        },
+      }),
+      makeRun({
+        status: 'releasing',
+        prNumber: 10,
+        releaseTag: 'v1.8.2',
+        pipelineDetails: {
+          prChecks: [],
+          releaseWorkflowStatus: 'running',
+          releaseWorkflowRuns: [
+            {
+              id: 9001,
+              name: 'Release',
+              status: 'in_progress',
+              conclusion: null,
+              jobs: [
+                {
+                  id: 301,
+                  name: 'publish-containers-and-helm',
+                  status: 'in_progress',
+                  conclusion: null,
+                  steps: [
+                    {
+                      number: 1,
+                      name: 'Build & Push Server Image',
+                      status: 'in_progress',
+                      conclusion: null,
+                    },
+                  ],
+                },
+                {
+                  id: 302,
+                  name: 'build-windows-runner',
+                  status: 'queued',
+                  conclusion: null,
+                  steps: [],
+                },
+              ],
+            },
+          ],
+          releasePublished: false,
+          releaseDraft: false,
+        },
+      }),
+      makeRun({ status: 'failed', lastError: 'boom', prNumber: 12 }),
+    ];
+
+    for (const run of runs) {
+      expect(summarizeActiveShipStage(activeShipFromRun(run))).toEqual(summarizeShipStage(run));
+    }
+  });
+});
+
+describe('formatShippingBreakdown', () => {
+  const zero: DashboardShippingBreakdown = {
+    pushing: 0,
+    ci: 0,
+    reviewing: 0,
+    fixing: 0,
+    merging: 0,
+    releasing: 0,
+  };
+
+  it('falls back to the static copy when missing or all zero', () => {
+    expect(formatShippingBreakdown()).toBe('in CI/PR');
+    expect(formatShippingBreakdown(zero)).toBe('in CI/PR');
+  });
+
+  it('joins only the non-zero buckets', () => {
+    expect(formatShippingBreakdown({ ...zero, ci: 1 })).toBe('1 CI');
+    expect(
+      formatShippingBreakdown({ ...zero, ci: 1, reviewing: 1, fixing: 2 }),
+    ).toBe('1 CI · 1 review · 2 fixing');
+    expect(
+      formatShippingBreakdown({
+        pushing: 1,
+        ci: 2,
+        reviewing: 3,
+        fixing: 4,
+        merging: 5,
+        releasing: 6,
+      }),
+    ).toBe('1 pushing · 2 CI · 3 review · 4 fixing · 5 merging · 6 releasing');
+  });
+});
+
+describe('shipStageToneClasses', () => {
+  it('maps each tone to distinct border/background/text classes', () => {
+    expect(shipStageToneClasses('amber')).toContain('border-amber-600/45');
+    expect(shipStageToneClasses('rose')).toContain('border-rose-600/45');
+    expect(shipStageToneClasses('emerald')).toContain('border-emerald-600/45');
+    expect(shipStageToneClasses('indigo')).toContain('border-indigo-600/45');
   });
 });

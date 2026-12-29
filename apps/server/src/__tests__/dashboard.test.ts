@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   DASHBOARD_STALLED_THRESHOLD_MS,
   inferDefaultCostTier,
+  type ShipPipelineDetails,
 } from '@agentmesh/shared';
 import { DashboardService } from '../dashboard/dashboard-service.js';
 import { InMemoryProjectStore } from '../projects/project-store.js';
@@ -816,6 +817,331 @@ describe('DashboardService', () => {
     expect(overview.activeSessions.map((s) => s.id)).not.toContain(benchSession.id);
     expect(overview.attentionQueue.map((i) => i.sessionId)).not.toContain(child.id);
     expect(overview.attentionQueue.map((i) => i.sessionId)).not.toContain(benchSession.id);
+  });
+
+  describe('Active ship stage projection', () => {
+    function pipeline(
+      overrides: Partial<ShipPipelineDetails> = {},
+    ): ShipPipelineDetails {
+      return {
+        prChecks: [],
+        releaseWorkflowStatus: 'none',
+        releasePublished: false,
+        releaseDraft: false,
+        ...overrides,
+      };
+    }
+
+    it('projects ci_running check counts and the active job/step onto the session', async () => {
+      const f = await createFixture();
+      const now = new Date('2026-12-29T12:00:00.000Z');
+      const session = await f.sessionStore.create({
+        title: 'CI in flight',
+        mode: 'autopilot',
+        phase: 'ship',
+        status: 'shipping',
+      });
+      await f.shipStore.create({
+        sessionId: session.id,
+        branchName: 'agentmesh/ci',
+        status: 'ci_running',
+        prNumber: 42,
+        ciStatus: 'pending',
+        pipelineDetails: pipeline({
+          prChecks: [
+            { id: 1, name: 'Lint', status: 'completed', conclusion: 'success', steps: [] },
+            {
+              id: 2,
+              name: 'Typecheck, Build & Test',
+              status: 'in_progress',
+              conclusion: null,
+              steps: [
+                { number: 1, name: 'Checkout', status: 'completed', conclusion: 'success' },
+                { number: 2, name: 'Run Vitest', status: 'in_progress', conclusion: null },
+              ],
+            },
+          ],
+        }),
+      });
+
+      const overview = await f.service.getOverview(now);
+      const row = overview.activeSessions.find((s) => s.id === session.id)!;
+      expect(row.activeShip).toMatchObject({
+        status: 'ci_running',
+        branchName: 'agentmesh/ci',
+        prNumber: 42,
+        ciStatus: 'pending',
+        ciChecksTotal: 2,
+        ciChecksCompleted: 1,
+        activeJobName: 'Typecheck, Build & Test',
+        activeStepName: 'Run Vitest',
+        review: null,
+      });
+      expect(overview.kpis.shipping).toBe(1);
+      expect(overview.kpis.shippingBreakdown).toMatchObject({ pushing: 0, ci: 1, fixing: 0 });
+    });
+
+    it('attaches the pr_review child session while pr_reviewing', async () => {
+      const f = await createFixture();
+      const provider = await f.providerStore.create({
+        id: 'reviewer-prov',
+        name: 'Spence AI',
+        kind: 'cli',
+        harnessType: 'claude',
+        modelId: 'opus-4-5',
+      });
+      const session = await f.sessionStore.create({
+        title: 'Reviewing PR',
+        mode: 'autopilot',
+        phase: 'ship',
+        status: 'shipping',
+      });
+      const reviewer = await f.sessionStore.create({
+        parentSessionId: session.id,
+        sessionKind: 'pr_review',
+        title: 'PR Review: #42',
+        mode: 'autopilot',
+        phase: 'pr_review',
+        status: 'running',
+      });
+      await f.sessionStore.update(reviewer.id, { activeProviderId: provider.id });
+      await f.shipStore.create({
+        sessionId: session.id,
+        branchName: 'agentmesh/review',
+        status: 'pr_reviewing',
+        prNumber: 42,
+        reviewSessionId: reviewer.id,
+      });
+
+      const overview = await f.service.getOverview(new Date('2026-12-29T12:00:00.000Z'));
+      const row = overview.activeSessions.find((s) => s.id === session.id)!;
+      expect(row.activeShip?.status).toBe('pr_reviewing');
+      expect(row.activeShip?.review).toMatchObject({
+        sessionId: reviewer.id,
+        status: 'running',
+        providerName: 'Spence AI',
+      });
+      expect(overview.kpis.shippingBreakdown).toMatchObject({ reviewing: 1 });
+      // The reviewer child session is never listed as an active session of its own.
+      expect(overview.activeSessions.map((s) => s.id)).not.toContain(reviewer.id);
+    });
+
+    it('counts CI and review fix turns running under a running session as fixing', async () => {
+      const f = await createFixture();
+      const now = new Date('2026-12-29T12:00:00.000Z');
+      const ciFix = await f.sessionStore.create({
+        title: 'Fixing CI',
+        mode: 'autopilot',
+        phase: 'ship',
+        status: 'running',
+      });
+      await f.shipStore.create({
+        sessionId: ciFix.id,
+        branchName: 'agentmesh/ci-fix',
+        status: 'ci_fixing',
+        prNumber: 7,
+        ciFixAttempts: 2,
+      });
+      const reviewFix = await f.sessionStore.create({
+        title: 'Fixing review findings',
+        mode: 'autopilot',
+        phase: 'ship',
+        status: 'running',
+      });
+      await f.shipStore.create({
+        sessionId: reviewFix.id,
+        branchName: 'agentmesh/review-fix',
+        status: 'pr_review_fixing',
+        prNumber: 8,
+        reviewFixAttempts: 1,
+      });
+
+      const overview = await f.service.getOverview(now);
+      expect(overview.kpis.shipping).toBe(0);
+      expect(overview.kpis.running).toBe(2);
+      expect(overview.kpis.shippingBreakdown).toMatchObject({ fixing: 2 });
+      expect(
+        overview.activeSessions.find((s) => s.id === ciFix.id)?.activeShip,
+      ).toMatchObject({ status: 'ci_fixing', ciFixAttempts: 2, prNumber: 7 });
+      expect(
+        overview.activeSessions.find((s) => s.id === reviewFix.id)?.activeShip,
+      ).toMatchObject({ status: 'pr_review_fixing', reviewFixAttempts: 1, prNumber: 8 });
+    });
+
+    it('projects release pointers and release job progress', async () => {
+      const f = await createFixture();
+      const now = new Date('2026-12-29T12:00:00.000Z');
+      const queued = await f.sessionStore.create({
+        title: 'Queued release',
+        mode: 'autopilot',
+        phase: 'ship',
+        status: 'shipping',
+      });
+      await f.shipStore.create({
+        sessionId: queued.id,
+        branchName: 'agentmesh/queued',
+        status: 'releasing',
+        prNumber: 9,
+        pipelineDetails: pipeline({
+          releaseWorkflowStatus: 'running',
+          releaseCoalescedIntoRunId: 'ship-leader',
+          releaseQueuedBehindTag: 'v3.20.0',
+        }),
+      });
+      const tagging = await f.sessionStore.create({
+        title: 'Releasing with jobs',
+        mode: 'autopilot',
+        phase: 'ship',
+        status: 'shipping',
+      });
+      const taggingRun = await f.shipStore.create({
+        sessionId: tagging.id,
+        branchName: 'agentmesh/release',
+        status: 'releasing',
+        prNumber: 10,
+        pipelineDetails: pipeline({
+          releaseWorkflowStatus: 'running',
+          releaseWorkflowRuns: [
+            {
+              id: 9001,
+              name: 'Release',
+              status: 'in_progress',
+              conclusion: null,
+              jobs: [
+                {
+                  id: 301,
+                  name: 'publish-containers-and-helm',
+                  status: 'in_progress',
+                  conclusion: null,
+                  steps: [
+                    {
+                      number: 1,
+                      name: 'Build & Push Server Image',
+                      status: 'in_progress',
+                      conclusion: null,
+                    },
+                  ],
+                },
+                { id: 302, name: 'build-windows-runner', status: 'queued', conclusion: null, steps: [] },
+              ],
+            },
+          ],
+        }),
+      });
+      await f.shipStore.update(taggingRun.id, { releaseTag: 'v1.8.2' });
+
+      const overview = await f.service.getOverview(now);
+      const queuedRow = overview.activeSessions.find((s) => s.id === queued.id)!;
+      expect(queuedRow.activeShip).toMatchObject({
+        status: 'releasing',
+        releaseTag: null,
+        releaseWorkflowStatus: 'running',
+        releaseQueuedBehindTag: 'v3.20.0',
+        releaseCoalescedIntoRunId: 'ship-leader',
+      });
+
+      const releasingRow = overview.activeSessions.find((s) => s.id === tagging.id)!;
+      expect(releasingRow.activeShip).toMatchObject({
+        status: 'releasing',
+        releaseTag: 'v1.8.2',
+        releaseJobsTotal: 2,
+        releaseJobsCompleted: 0,
+        activeJobName: 'publish-containers-and-helm',
+        activeStepName: 'Build & Push Server Image',
+      });
+      expect(overview.kpis.shippingBreakdown).toMatchObject({ releasing: 2 });
+    });
+
+    it('leaves activeShip null for non-shipping sessions and terminal ship runs', async () => {
+      const f = await createFixture();
+      const now = new Date('2026-12-29T12:00:00.000Z');
+      const plain = await f.sessionStore.create({
+        title: 'Plain implement session',
+        mode: 'autopilot',
+        phase: 'implement',
+        status: 'running',
+      });
+      const completed = await f.sessionStore.create({
+        title: 'Completed ship',
+        mode: 'autopilot',
+        phase: 'ship',
+        status: 'shipping',
+      });
+      await f.shipStore.create({
+        sessionId: completed.id,
+        branchName: 'agentmesh/done',
+        status: 'completed',
+        prNumber: 11,
+        mergedAt: new Date('2026-12-29T11:00:00.000Z'),
+      });
+      const cancelled = await f.sessionStore.create({
+        title: 'Cancelled ship',
+        mode: 'autopilot',
+        phase: 'ship',
+        status: 'shipping',
+      });
+      await f.shipStore.create({
+        sessionId: cancelled.id,
+        branchName: 'agentmesh/cancelled',
+        status: 'cancelled',
+      });
+      const staleFailed = await f.sessionStore.create({
+        title: 'Stale failed ship',
+        mode: 'autopilot',
+        phase: 'ship',
+        status: 'idle',
+      });
+      await f.shipStore.create({
+        sessionId: staleFailed.id,
+        branchName: 'agentmesh/stale-failed',
+        status: 'failed',
+        lastError: 'CI failed',
+      });
+
+      const overview = await f.service.getOverview(now);
+      expect(overview.activeSessions.find((s) => s.id === plain.id)?.activeShip).toBeNull();
+      expect(overview.activeSessions.find((s) => s.id === completed.id)?.activeShip).toBeNull();
+      expect(overview.activeSessions.find((s) => s.id === cancelled.id)?.activeShip).toBeNull();
+      expect(
+        overview.activeSessions.find((s) => s.id === staleFailed.id),
+      ).toBeUndefined();
+      expect(overview.kpis.shippingBreakdown).toMatchObject({
+        pushing: 0,
+        ci: 0,
+        reviewing: 0,
+        fixing: 0,
+        merging: 0,
+        releasing: 0,
+      });
+    });
+
+    it('surfaces a failed ship run on a shipping session for recovery', async () => {
+      const f = await createFixture();
+      const now = new Date('2026-12-29T12:00:00.000Z');
+      const session = await f.sessionStore.create({
+        title: 'Ship blew up',
+        mode: 'autopilot',
+        phase: 'ship',
+        status: 'shipping',
+      });
+      await f.shipStore.create({
+        sessionId: session.id,
+        branchName: 'agentmesh/boom',
+        status: 'failed',
+        prNumber: 12,
+        lastError: 'release workflow failed',
+      });
+
+      const overview = await f.service.getOverview(now);
+      const row = overview.activeSessions.find((s) => s.id === session.id)!;
+      expect(row.activeShip).toMatchObject({
+        status: 'failed',
+        prNumber: 12,
+        lastError: 'release workflow failed',
+      });
+      // A failed run is not in flight, so it does not inflate the shipping breakdown.
+      expect(overview.kpis.shippingBreakdown?.fixing).toBe(0);
+    });
   });
 
   describe('Ready to Ship', () => {

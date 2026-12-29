@@ -9,16 +9,20 @@ import {
   type CostTier,
   type CostTierPhaseBucket,
   type DashboardActiveSession,
+  type DashboardActiveShip,
+  type DashboardActiveShipReview,
   type DashboardAnalyticsResponse,
   type DashboardOverviewResponse,
   type DashboardRecentShip,
   type DashboardReadyToShipSession,
   type DashboardSecurityProjectSummary,
+  type DashboardShippingBreakdown,
   type FallbackCauseBreakdown,
   type ModelCapabilityRow,
   type ModelLatencyRow,
   type PhaseDurationRow,
   type ProviderReliabilityRow,
+  type ShipPipelineJob,
   type ShipRunStatus,
   type UsageFailureReason,
 } from '@agentmesh/shared';
@@ -123,6 +127,130 @@ function formatPhaseLabel(phase: string, status: string): string {
   }
 }
 
+/**
+ * First job that is still in progress (falling back to the first non-completed
+ * job) plus the step inside it that is in progress. Mirrors the chat TopBar
+ * helper so the Dashboard and the chat pill agree on "what is running right
+ * now".
+ */
+function findActiveJobAndStep(jobs: ShipPipelineJob[]): {
+  job: ShipPipelineJob | null;
+  stepName: string | null;
+} {
+  const activeJob =
+    jobs.find((j) => j.status === 'in_progress') ??
+    jobs.find((j) => j.status !== 'completed') ??
+    null;
+  if (!activeJob) return { job: null, stepName: null };
+  const activeStep = activeJob.steps.find((st) => st.status === 'in_progress');
+  return { job: activeJob, stepName: activeStep?.name ?? null };
+}
+
+function emptyShippingBreakdown(): DashboardShippingBreakdown {
+  return { pushing: 0, ci: 0, reviewing: 0, fixing: 0, merging: 0, releasing: 0 };
+}
+
+/**
+ * Buckets an active ship run into the coarse stages surfaced on the Shipping
+ * KPI card. Terminal statuses (completed / failed / cancelled) contribute
+ * nothing — only genuinely in-flight runs are counted.
+ */
+function incrementShippingBreakdown(
+  breakdown: DashboardShippingBreakdown,
+  status: ShipRunStatus,
+): void {
+  switch (status) {
+    case 'pending':
+    case 'pushing':
+    case 'pr_open':
+      breakdown.pushing += 1;
+      break;
+    case 'ci_running':
+      breakdown.ci += 1;
+      break;
+    case 'pr_reviewing':
+      breakdown.reviewing += 1;
+      break;
+    case 'ci_fixing':
+    case 'pr_review_fixing':
+      breakdown.fixing += 1;
+      break;
+    case 'merging':
+      breakdown.merging += 1;
+      break;
+    case 'releasing':
+      breakdown.releasing += 1;
+      break;
+    case 'completed':
+    case 'failed':
+    case 'cancelled':
+      break;
+  }
+}
+
+/**
+ * Projects a ship run onto the compact `DashboardActiveShip` shape the
+ * Dashboard Overview cards render. Only summary fields are carried over — never
+ * the full `pipelineDetails` step arrays — so the polled overview payload stays
+ * small. Job/step detail is populated only for the stages that display it
+ * (`ci_running` from PR checks, `releasing` from release workflow runs).
+ */
+function buildDashboardActiveShip(
+  run: ShipRunDto,
+  allSessionById: Map<string, SessionDto>,
+  providerMap: Map<string, ProviderAccountDto>,
+): DashboardActiveShip {
+  const prChecks = run.pipelineDetails?.prChecks ?? [];
+  const releaseJobs = (run.pipelineDetails?.releaseWorkflowRuns ?? []).flatMap(
+    (r) => r.jobs ?? [],
+  );
+  // `activeJobName` / `activeStepName` describe whichever pipeline the current
+  // stage renders: PR checks while CI runs, release workflow jobs while releasing.
+  const jobsForProgress =
+    run.status === 'releasing' ? releaseJobs : run.status === 'ci_running' ? prChecks : [];
+  const { job, stepName } = findActiveJobAndStep(jobsForProgress);
+
+  let review: DashboardActiveShipReview | null = null;
+  if (run.status === 'pr_reviewing') {
+    const reviewSessionId = run.reviewSessionId ?? run.pipelineDetails?.reviewSessionId ?? null;
+    const reviewSession = reviewSessionId ? allSessionById.get(reviewSessionId) : undefined;
+    if (reviewSession) {
+      const provider = reviewSession.activeProviderId
+        ? (providerMap.get(reviewSession.activeProviderId) ?? null)
+        : null;
+      review = {
+        sessionId: reviewSession.id,
+        status: reviewSession.status,
+        providerName: provider?.name ?? null,
+        lastActivityAt: reviewSession.lastActivityAt || reviewSession.updatedAt,
+      };
+    }
+  }
+
+  return {
+    id: run.id,
+    status: run.status,
+    branchName: run.branchName,
+    prNumber: run.prNumber,
+    prUrl: run.prUrl,
+    ciStatus: run.ciStatus,
+    ciFixAttempts: run.ciFixAttempts,
+    reviewFixAttempts: run.reviewFixAttempts,
+    ciChecksTotal: prChecks.length,
+    ciChecksCompleted: prChecks.filter((j) => j.status === 'completed').length,
+    releaseJobsTotal: releaseJobs.length,
+    releaseJobsCompleted: releaseJobs.filter((j) => j.status === 'completed').length,
+    activeJobName: job?.name ?? null,
+    activeStepName: stepName,
+    releaseTag: run.releaseTag,
+    releaseWorkflowStatus: run.pipelineDetails?.releaseWorkflowStatus ?? 'none',
+    releaseQueuedBehindTag: run.pipelineDetails?.releaseQueuedBehindTag ?? null,
+    releaseCoalescedIntoRunId: run.pipelineDetails?.releaseCoalescedIntoRunId ?? null,
+    lastError: run.lastError,
+    review,
+  };
+}
+
 export class DashboardService {
   private readonly getNow: () => Date;
   private readonly stalledThresholdMs: number;
@@ -155,6 +283,9 @@ export class DashboardService {
     const standardSessionIds = standardSessions.map((s) => s.id);
     const pulseSessionSet = new Set(allSessions.map((s) => s.id));
     const sessionById = new Map<string, SessionDto>(standardSessions.map((s) => [s.id, s]));
+    // Index over ALL sessions (including `pr_review` child sessions) so an actively
+    // reviewing ship run can resolve its attached reviewer session without another query.
+    const allSessionById = new Map<string, SessionDto>(allSessions.map((s) => [s.id, s]));
 
     const allShipRuns = await this.deps.shipStore.listBySessionIds(standardSessionIds);
     const latestShipBySession = new Map<string, ShipRunDto>();
@@ -303,6 +434,11 @@ export class DashboardService {
     let needsInput = 0;
     let running = 0;
     let shipping = 0;
+    // `kpis.shipping` keeps its existing meaning (sessions whose status is
+    // `shipping`) so current semantics and tests are untouched. This breakdown
+    // additionally counts every in-flight ship run, including CI / review fix
+    // turns that run under `status: 'running'` on the parent session.
+    const shippingBreakdown = emptyShippingBreakdown();
 
     for (const session of standardSessions) {
       const projectName = session.projectId ? (projectMap.get(session.projectId)?.name ?? null) : null;
@@ -371,6 +507,12 @@ export class DashboardService {
       }
 
       const latestShip = latestShipBySession.get(session.id);
+      const shipRunActive = latestShip ? isActiveShipRunStatus(latestShip.status) : false;
+      if (shipRunActive && latestShip) {
+        // Counted whether the parent session is `shipping` or `running` (the latter
+        // covers active `ci_fixing` / `pr_review_fixing` turns).
+        incrementShippingBreakdown(shippingBreakdown, latestShip.status);
+      }
       if (latestShip && latestShip.status === 'failed' && session.status !== 'shipping') {
         failedAndStalledItems.push({
           kind: 'failed_ship',
@@ -391,6 +533,11 @@ export class DashboardService {
         const provider = session.activeProviderId
           ? providerMap.get(session.activeProviderId) ?? null
           : null;
+        // Show live ship progress while a run is in flight, plus a failed run that
+        // still owns a `shipping` session (its recovery state matters on the card).
+        const showShip =
+          latestShip &&
+          (shipRunActive || (latestShip.status === 'failed' && session.status === 'shipping'));
         activeSessions.push({
           id: session.id,
           title: session.title,
@@ -407,6 +554,9 @@ export class DashboardService {
           lastActivityAt: session.lastActivityAt || session.updatedAt,
           elapsedMs,
           isStalled,
+          activeShip: showShip
+            ? buildDashboardActiveShip(latestShip, allSessionById, providerMap)
+            : null,
         });
       }
     }
@@ -518,6 +668,7 @@ export class DashboardService {
         needsInput,
         running,
         shipping,
+        shippingBreakdown,
         openFindings: criticalFindings + highFindings,
         openFindingsTotal,
         criticalFindings,

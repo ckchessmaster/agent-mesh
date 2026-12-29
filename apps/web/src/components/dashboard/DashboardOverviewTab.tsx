@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
-  Clock,
   ExternalLink,
   GitMerge,
   Loader2,
@@ -25,7 +24,9 @@ import type {
   DashboardOverviewResponse,
 } from '../../api/types';
 import { formatDurationMs, formatRelativeTime } from '../../utils/format';
-import { costTierBadgeClass, ReadyToShipSection } from './ReadyToShipSection';
+import { formatShippingBreakdown } from '../../utils/ship';
+import { ActiveSessionsSection, phaseBadgeLabel } from './ActiveSessionsSection';
+import { ReadyToShipSection } from './ReadyToShipSection';
 
 export interface DashboardOverviewTabProps {
   refreshKey?: number;
@@ -40,28 +41,16 @@ export interface DashboardOverviewTabProps {
   onArchiveSession?: (sessionId: string) => Promise<void>;
 }
 
-const POLL_INTERVAL_MS = 30_000;
+/**
+ * Adaptive polling: 10s while there is live work worth watching (running /
+ * queued / shipping sessions, or any in-flight ship run), 30s when idle. Both
+ * cadences stay gated on tab visibility and the in-flight guard below.
+ */
+const ACTIVE_POLL_INTERVAL_MS = 10_000;
+const IDLE_POLL_INTERVAL_MS = 30_000;
 
-function phaseBadgeLabel(phase: string): string {
-  switch (phase) {
-    case 'grill_me':
-      return 'Grill / Plan';
-    case 'implement':
-      return 'Implement';
-    case 'pr_review':
-      return 'Review';
-    case 'ci_fix':
-      return 'CI Fix';
-    case 'ship':
-      return 'Shipping';
-    case 'qa':
-      return 'QA';
-    case 'triage':
-      return 'Triage';
-    default:
-      return 'Chat';
-  }
-}
+const SHIPPING_BREAKDOWN_TOOLTIP =
+  'Active ship runs by stage. CI and review fix turns run inside the session, so they are counted under Running.';
 
 export function DashboardOverviewTab({
   refreshKey = 0,
@@ -111,12 +100,25 @@ export function DashboardOverviewTab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshKey]);
 
+  // Re-arms only when the boolean flips, so a steady stream of polls does not
+  // reset the interval (which would starve the idle cadence).
+  const hasActiveWork = useMemo(() => {
+    return (data?.activeSessions ?? []).some(
+      (s) =>
+        s.status === 'running' ||
+        s.status === 'queued' ||
+        s.status === 'shipping' ||
+        s.activeShip !== null,
+    );
+  }, [data]);
+
   useEffect(() => {
+    const intervalMs = hasActiveWork ? ACTIVE_POLL_INTERVAL_MS : IDLE_POLL_INTERVAL_MS;
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') {
         void loadOverview({ silent: true });
       }
-    }, POLL_INTERVAL_MS);
+    }, intervalMs);
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
@@ -129,7 +131,7 @@ export function DashboardOverviewTab({
       clearInterval(timer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [loadOverview]);
+  }, [loadOverview, hasActiveWork]);
 
   const handleScanAll = async () => {
     setScanningAll(true);
@@ -423,13 +425,21 @@ export function DashboardOverviewTab({
           </div>
         </div>
 
-        <div className="min-w-[140px] shrink-0 snap-start rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 sm:min-w-0">
+        <div
+          className="min-w-[140px] shrink-0 snap-start rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 sm:min-w-0"
+          title={SHIPPING_BREAKDOWN_TOOLTIP}
+        >
           <div className="text-[11px] font-medium text-[var(--text-muted)]">Shipping</div>
           <div className="mt-1 flex items-baseline gap-2">
             <span className="text-2xl font-bold text-indigo-700 dark:text-indigo-400">
               {kpis.shipping}
             </span>
-            <span className="text-[11px] text-[var(--text-muted)]">in CI/PR</span>
+            <span
+              data-testid="overview-shipping-breakdown"
+              className="truncate text-[11px] text-[var(--text-muted)]"
+            >
+              {formatShippingBreakdown(kpis.shippingBreakdown)}
+            </span>
           </div>
         </div>
 
@@ -529,89 +539,12 @@ export function DashboardOverviewTab({
             )}
           </section>
 
-          {/* Active Sessions */}
-          <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-                <Clock className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
-                Active Sessions
-              </h3>
-              <span className="text-[11px] text-[var(--text-muted)]">
-                {data?.activeSessions.length ?? 0} active
-              </span>
-            </div>
-
-            {data && data.activeSessions.length > 0 ? (
-              <div className="space-y-2">
-                {data.activeSessions.map((s) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => onOpenSession(s.id)}
-                    className="flex w-full flex-col gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3 text-left transition hover:border-indigo-500/40 sm:flex-row sm:items-center sm:justify-between"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span
-                          className={`h-2 w-2 shrink-0 rounded-full ${
-                            s.isStalled
-                              ? 'bg-orange-500'
-                              : s.status === 'running'
-                                ? 'motion-safe:animate-pulse bg-emerald-400'
-                                : s.status === 'shipping'
-                                  ? 'motion-safe:animate-pulse bg-indigo-400'
-                                  : s.status === 'waiting_user'
-                                    ? 'bg-amber-400'
-                                    : 'bg-sky-400'
-                          }`}
-                        />
-                        <span className="truncate text-sm font-medium text-[var(--text-primary)]">
-                          {s.title}
-                        </span>
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
-                        {s.projectName && (
-                          <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[var(--text-secondary)]">
-                            {s.projectName}
-                          </span>
-                        )}
-                        <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-medium text-indigo-700 dark:text-indigo-300">
-                          {phaseBadgeLabel(s.phase)}
-                        </span>
-                        {s.shipPolicyMode && (
-                          <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[var(--text-muted)]">
-                            {s.shipPolicyMode}
-                          </span>
-                        )}
-                        {s.providerName && (
-                          <span
-                            className={`rounded border px-1.5 py-0.5 font-medium ${costTierBadgeClass(s.costTier)}`}
-                          >
-                            {s.providerName}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)] sm:flex-col sm:items-end sm:gap-0.5">
-                      <span className="font-mono">
-                        {formatRelativeTime(s.lastActivityAt)}
-                      </span>
-                      {s.isStalled && (
-                        <span className="font-semibold text-orange-600 dark:text-orange-400">
-                          Stalled &gt;30m
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <div className="rounded-xl border border-dashed border-[var(--border-subtle)] py-6 text-center text-xs text-[var(--text-muted)]">
-                No active sessions right now. Start one with <strong>+ New Session</strong>.
-              </div>
-            )}
-          </section>
+          {/* Active Sessions: live ship-stage badges matching the chat TopBar pill */}
+          <ActiveSessionsSection
+            sessions={data?.activeSessions ?? []}
+            onOpenSession={onOpenSession}
+            onOpenShipSession={onOpenShipSession}
+          />
 
           {/* Ready to Ship: finished autopilot coding sessions awaiting a ship */}
           <ReadyToShipSection
