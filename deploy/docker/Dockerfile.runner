@@ -269,7 +269,13 @@ WORKDIR /workspaces
 # via WebSocket), so the health check verifies the daemon process itself is
 # alive (procps/pgrep is installed in step 1). Kubernetes ignores Docker
 # HEALTHCHECK and uses server-side runner heartbeats instead.
+#
+# Exec form (JSON array) is required: shell form runs `/bin/sh -c '<pattern>'`,
+# and pgrep -f would match that wrapper's own command line, making the check
+# always pass. The ^...$ anchor matches only the main daemon
+# (`exec node /app/apps/runner/dist/index.js` with no args) and excludes the
+# --desktop/--memory/--skills-mcp-server helper re-entries of the same script.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD pgrep -f "apps/runner/dist/index.js" >/dev/null || exit 1
+    CMD ["pgrep", "-f", "^(/usr/local/bin/)?node /app/apps/runner/dist/index\\.js$"]
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.runner.sh"]

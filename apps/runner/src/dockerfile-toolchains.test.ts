@@ -92,9 +92,21 @@ describe('runner Dockerfile toolchain guards', () => {
     expect(dockerfile).toMatch(/^USER node$/m);
   });
 
-  it('defines a pgrep-based HEALTHCHECK for the runner daemon (DS-0026)', async () => {
+  it('defines an exec-form anchored pgrep HEALTHCHECK for the runner daemon (DS-0026)', async () => {
     const dockerfile = await dockerfilePromise;
-    expect(dockerfile).toMatch(/HEALTHCHECK[\s\S]*?pgrep\s+-f\s+"apps\/runner\/dist\/index\.js"/);
+    const healthcheck = dockerfile.match(/HEALTHCHECK[^\n]*\n\s+CMD\s+(.+)\n/);
+    expect(healthcheck).not.toBeNull();
+    const cmd = healthcheck![1]!;
+    // Exec form (JSON array) is required: shell form runs `/bin/sh -c
+    // '<pattern>'` and pgrep -f matches that wrapper's own command line,
+    // making the check always pass.
+    expect(cmd.startsWith('["pgrep", "-f",')).toBe(true);
+    // The ^...$-anchored pattern matches only the main daemon
+    // (`exec node /app/apps/runner/dist/index.js`) and excludes the
+    // --desktop/--memory/--skills-mcp-server helper re-entries.
+    expect(cmd).toContain('^(/usr/local/bin/)?node /app/apps/runner/dist/index\\\\.js$');
+    // Guard against regressing to a shell-form pgrep check.
+    expect(dockerfile).not.toMatch(/^\s*CMD\s+pgrep\b/m);
     const healthcheckIdx = dockerfile.indexOf('HEALTHCHECK');
     const entrypointIdx = dockerfile.indexOf('ENTRYPOINT');
     expect(healthcheckIdx).toBeGreaterThan(-1);
