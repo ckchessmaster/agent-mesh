@@ -7,6 +7,7 @@ import {
   isOidcCallbackLocation,
   oidcUserToAuthenticatedUser,
   pendingRetryFromRefreshFailure,
+  preservedOidcTokenAfterRefreshFailure,
   shouldClearSessionAfterRefreshFailure,
   shouldPreserveOidcLogin,
 } from './AuthProvider';
@@ -179,6 +180,54 @@ describe('AuthProvider helpers', () => {
 
     // Failed refresh with no notice (real expiry / rejection) wipes.
     expect(shouldClearSessionAfterRefreshFailure(false, null)).toBe(true);
+  });
+
+  it('preserves the refreshed token over the stored snapshot on 429 refresh failures', () => {
+    // refreshOidcSession stores a freshly renewed token via signinSilent()
+    // BEFORE its verification getMe call can hit the 429, so the current
+    // (renewed) token must win over the pre-refresh snapshot.
+    expect(
+      preservedOidcTokenAfterRefreshFailure('renewed-token', 'expired-snapshot'),
+    ).toBe('renewed-token');
+    expect(
+      preservedOidcTokenAfterRefreshFailure('fresh-token', 'rejected-token'),
+    ).toBe('fresh-token');
+    // Nothing renewed yet: fall back to the stored snapshot.
+    expect(preservedOidcTokenAfterRefreshFailure(null, 'expired-snapshot')).toBe(
+      'expired-snapshot',
+    );
+    // Empty-string current token is treated as "nothing renewed".
+    expect(preservedOidcTokenAfterRefreshFailure('', 'stored')).toBe('stored');
+    expect(preservedOidcTokenAfterRefreshFailure(null, null)).toBeNull();
+  });
+
+  it('expired-user bootstrap 429: preserves login and retries with the renewed token', () => {
+    // Refresh failed while rate-limiting after signinSilent() renewed the
+    // token: must NOT wipe, and Retry must verify the renewed token.
+    const pending = pendingRetryFromRefreshFailure(
+      new ApiError(429, 'Too many failed authentication attempts.', 'too_many_requests', 20),
+    );
+    expect(pending).not.toBeNull();
+    expect(shouldClearSessionAfterRefreshFailure(false, pending)).toBe(false);
+    expect(
+      preservedOidcTokenAfterRefreshFailure('renewed-token', 'expired-snapshot'),
+    ).toBe('renewed-token');
+
+    // A genuine (non-429) refresh failure still wipes, as before.
+    expect(pendingRetryFromRefreshFailure(new ApiError(401, 'rejected'))).toBeNull();
+    expect(shouldClearSessionAfterRefreshFailure(false, null)).toBe(true);
+  });
+
+  it('non-expired bootstrap 401->429: keeps the preserved session instead of wiping', () => {
+    // /api/auth/me returned 401, the silent renewal stored a fresh token, and
+    // the renewal's verification getMe then hit the 429 lockout: the session
+    // must be preserved (no clearAuthSession) with the fresh token retained.
+    const pending = pendingRetryFromRefreshFailure(new ApiError(429, 'rate limited'));
+    expect(pending).not.toBeNull();
+    expect(shouldClearSessionAfterRefreshFailure(false, pending)).toBe(false);
+    expect(
+      preservedOidcTokenAfterRefreshFailure('fresh-token', 'rejected-snapshot'),
+    ).toBe('fresh-token');
   });
 
   it('omits the Retry connection button when no pending OIDC retry is active', () => {

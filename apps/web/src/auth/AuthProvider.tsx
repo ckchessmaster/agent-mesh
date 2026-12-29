@@ -78,6 +78,21 @@ export function shouldClearSessionAfterRefreshFailure(
   return !refreshed && !pendingRetry;
 }
 
+/**
+ * Picks the token to preserve when a bootstrap refresh failed while
+ * rate-limiting (429). `refreshOidcSession` may already have stored a freshly
+ * renewed token via `signinSilent()` before its verification `getMe` call hit
+ * the 429, so the current token (if any) MUST win over the pre-refresh stored
+ * snapshot — otherwise the Retry button would send the old (possibly expired
+ * or server-rejected) token and trigger a 401 wipe of the preserved login.
+ */
+export function preservedOidcTokenAfterRefreshFailure(
+  refreshedToken: string | null,
+  storedToken: string | null,
+): string | null {
+  return refreshedToken || storedToken;
+}
+
 export function oidcUserToAuthenticatedUser(oidcUser: {
   profile: Pick<User['profile'], 'sub' | 'name' | 'preferred_username' | 'email'>;
 }): AuthenticatedUser {
@@ -542,9 +557,31 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                   setReady(true);
                   return;
                 }
-                await clearAuthSession(
-                  'Your session expired or was rejected by the server. Please sign in again.',
-                );
+                if (
+                  !cancelled &&
+                  shouldClearSessionAfterRefreshFailure(
+                    renewed,
+                    pendingOidcRetryRef.current,
+                  )
+                ) {
+                  await clearAuthSession(
+                    'Your session expired or was rejected by the server. Please sign in again.',
+                  );
+                  return;
+                }
+                if (!cancelled) {
+                  // The silent renewal may have stored a FRESH token before
+                  // its verification getMe hit the 429: preserve that token
+                  // (not the just-rejected snapshot) for the Retry button.
+                  setActiveToken(
+                    preservedOidcTokenAfterRefreshFailure(
+                      tokenRef.current,
+                      existingOidcUser.access_token,
+                    ),
+                  );
+                  setReady(true);
+                  return;
+                }
               }
             }
           } else if (!cancelled && existingOidcUser?.expired) {
@@ -555,10 +592,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             }
             if (!cancelled && pendingOidcRetryRef.current) {
               // The refresh failed because the server is rate-limiting (429),
-              // not because the session is beyond repair: keep the stored
-              // token so the Retry button has something to verify instead of
-              // wiping into a dead button.
-              setActiveToken(existingOidcUser.access_token);
+              // not because the session is beyond repair: keep a token for the
+              // Retry button instead of wiping into a dead button. If
+              // signinSilent() already stored a freshly renewed token before
+              // the verification 429, that token wins over the pre-refresh
+              // (expired) snapshot — otherwise Retry would resend the expired
+              // token and trigger a 401 wipe.
+              setActiveToken(
+                preservedOidcTokenAfterRefreshFailure(
+                  tokenRef.current,
+                  existingOidcUser.access_token,
+                ),
+              );
               setReady(true);
               return;
             }
